@@ -7,7 +7,14 @@
 #include <xmmintrin.h>
 #endif
 
-#if defined(__x86_64__) && defined(__ELF__) && defined(__has_attribute)
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define DAL_SHARED_TSAN_BUILD
+#endif
+#endif
+
+// An instrumented ELF resolver may run before the TSan runtime is initialized.
+#if defined(__x86_64__) && defined(__ELF__) && defined(__has_attribute) && !defined(__SANITIZE_THREAD__) && !defined(DAL_SHARED_TSAN_BUILD)
 #if __has_attribute(target_clones)
 // Dispatch once per sweep so the explicit product residual can use hardware FMA.
 #define DAL_SHARED_FMA_SWEEP __attribute__((target_clones("fma", "default")))
@@ -566,3 +573,4 @@ namespace Dal::AAD::SharedSecondOrderDetail {
 } // namespace Dal::AAD::SharedSecondOrderDetail
 
 #undef DAL_SHARED_FMA_SWEEP
+#undef DAL_SHARED_TSAN_BUILD
