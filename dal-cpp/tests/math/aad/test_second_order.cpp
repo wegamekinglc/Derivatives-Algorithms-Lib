@@ -3,6 +3,7 @@
 #include <cmath>
 #include <future>
 #include <limits>
+#include <string>
 
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/aad/secondorder.hpp>
@@ -145,6 +146,62 @@ TEST(AADSecondOrderTest, PreservesRepresentableTailAndSubnormalDirection) {
     const auto subnormal = EvaluateSecondOrder(square, {1.0}, Matrix_<>(1, 1, seed));
     EXPECT_EQ(subnormal.DirectionalDerivatives()[0], 2.0 * seed);
     EXPECT_EQ(subnormal.HessianProducts()(0, 0), 2.0 * seed);
+}
+
+TEST(AADSecondOrderTest, RoundsProtectedDerivativesDirectlyToTheSubnormalGrid) {
+    constexpr double grid = std::numeric_limits<double>::denorm_min();
+    constexpr double low = 0x1p-55;
+    struct RoundingCase_ {
+        double coefficient_, correction_, units_;
+    };
+    const RoundingCase_ cases[] = {
+        {0.5, -low, 0.0}, {0.5, 0.0, 0.0}, {0.5, low, 1.0}, {1.5, -low, 1.0}, {1.5, 0.0, 2.0}, {1.5, low, 2.0},
+    };
+    for (const auto& test : cases) {
+        const SecondOrderFunction_ price = [&](const auto& x) -> SecondOrderNumber_ { return test.coefficient_ * x[0] + test.correction_ * x[0]; };
+        for (double sign : {1.0, -1.0}) {
+            SCOPED_TRACE(test.coefficient_);
+            SCOPED_TRACE(test.correction_);
+            SCOPED_TRACE(sign);
+            const auto risk = EvaluateSecondOrder(price, {0.0}, Matrix_<>(1, 1, sign * grid));
+            const double slope = risk.DirectionalDerivatives()[0];
+            EXPECT_EQ(slope, sign * test.units_ * grid);
+            EXPECT_EQ(std::signbit(slope), sign < 0.0);
+            EXPECT_EQ(risk.HessianProducts()(0, 0), 0.0);
+            EXPECT_EQ(risk.Execution().safePathActivations_, 1U);
+        }
+    }
+}
+
+TEST(AADSecondOrderTest, RejectsProtectedFiniteRangeOverflowHiddenInTheLowLimb) {
+    constexpr double maximum = std::numeric_limits<double>::max();
+    constexpr double low = 0x1p968;
+    const Matrix_<> seed(1, 1, 1.0);
+    for (double sign : {1.0, -1.0}) {
+        SCOPED_TRACE(sign);
+        const auto evaluate = [&](double correction) {
+            const SecondOrderFunction_ price = [&](const auto& x) -> SecondOrderNumber_ {
+                return (sign * maximum) * x[0] + (sign * correction) * x[0];
+            };
+            return EvaluateSecondOrder(price, {0.0}, seed);
+        };
+        for (double correction : {0.0, -low}) {
+            const auto finite = evaluate(correction);
+            EXPECT_EQ(finite.Gradient()[0], sign * maximum);
+            EXPECT_EQ(finite.DirectionalDerivatives()[0], sign * maximum);
+            EXPECT_EQ(finite.HessianProducts()(0, 0), 0.0);
+            EXPECT_EQ(finite.Execution().safePathActivations_, 1U);
+        }
+        try {
+            (void)evaluate(low);
+            ADD_FAILURE() << "expected the same-sign residual to exceed the finite range";
+        } catch (const SecondOrderError_& error) {
+            EXPECT_EQ(error.Reason().Switch(), Reason::NUMERICAL_FAILURE);
+            EXPECT_EQ(error.Stage().Switch(), Stage::RESULT);
+            EXPECT_EQ(error.DirectionIndex(), 0U);
+            EXPECT_NE(std::string(error.what()).find("protected derivative exceeds the finite double range"), std::string::npos);
+        }
+    }
 }
 
 TEST(AADSecondOrderTest, CountsForwardAndReverseProtectionAndBudgetsProtectedScratch) {

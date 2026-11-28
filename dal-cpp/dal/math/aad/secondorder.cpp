@@ -277,15 +277,52 @@ namespace Dal::AAD {
 
             double Publish(double value) { return FinitePrimal(value); }
 
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+            bool ResidualIncreasesMagnitude(const Wide_& value) {
+                return value.lo_.fraction_ != 0.0 && std::signbit(value.lo_.fraction_) == std::signbit(value.hi_.fraction_);
+            }
+
+            bool ExceedsFiniteDoubleRange(const Wide_& value) {
+                if (!std::isfinite(value.hi_.fraction_) || !std::isfinite(value.lo_.fraction_))
+                    return true;
+                constexpr int MAX_EXPONENT = std::numeric_limits<double>::max_exponent;
+                constexpr double MAX_FRACTION = 1.0 - std::numeric_limits<double>::epsilon() / 2.0;
+                if (value.hi_.exponent_ != MAX_EXPONENT)
+                    return value.hi_.exponent_ > MAX_EXPONENT;
+                // The normalized high limb already rounds to 53 bits. Only
+                // when it is exactly at the limit can the low limb cross it.
+                return std::abs(value.hi_.fraction_) == MAX_FRACTION && ResidualIncreasesMagnitude(value);
+            }
+
+            double RoundSubnormal(const Wide_& value) {
+                constexpr int GRID_EXPONENT = std::numeric_limits<double>::min_exponent - std::numeric_limits<double>::digits;
+                const double units = std::abs(value.hi_.AtExponent(GRID_EXPONENT));
+                const double whole = std::floor(units);
+                const double fraction = units - whole;
+                // Every midpoint on this grid is representable at the
+                // high limb's precision. At a midpoint the exact low limb
+                // selects the side, or an exact tie rounds to the even cell.
+                const bool roundMidpoint = value.lo_.fraction_ == 0.0 ? std::fmod(whole, 2.0) != 0.0 : ResidualIncreasesMagnitude(value);
+                const bool increment = fraction > 0.5 || (fraction == 0.5 && roundMidpoint);
+                return std::copysign(std::scalbn(whole + increment, GRID_EXPONENT), value.hi_.fraction_);
+            }
+#endif
+
             double Publish(const Wide_& value) {
 #if LDBL_MAX_EXP == DBL_MAX_EXP
-                const double total = value.Value().AtExponent(0);
+                if (ExceedsFiniteDoubleRange(value))
+                    Error(Reason::NUMERICAL_FAILURE, "protected derivative exceeds the finite double range");
+                if (value.hi_.fraction_ == 0.0)
+                    return value.hi_.fraction_ + value.lo_.fraction_;
+                if (value.hi_.exponent_ < std::numeric_limits<double>::min_exponent)
+                    return RoundSubnormal(value);
+                return value.hi_.AtExponent(0);
 #else
                 const long double total = value.Value();
-#endif
                 if (!std::isfinite(total) || std::abs(total) > std::numeric_limits<double>::max())
                     Error(Reason::NUMERICAL_FAILURE, "protected derivative exceeds the finite double range");
                 return static_cast<double>(total);
+#endif
             }
 
             void CheckRecording(Arena_& arena) {
