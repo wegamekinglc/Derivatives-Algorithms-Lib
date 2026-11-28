@@ -75,7 +75,11 @@ namespace Dal::AAD::SecondOrderDetail {
                 Promote("exponential underflow");
             return Guard(value);
         } else {
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+            return Wide_(WideLimb_::Exp(x));
+#else
             return Wide_(std::exp(static_cast<long double>(x)));
+#endif
         }
     }
 
@@ -86,7 +90,11 @@ namespace Dal::AAD::SecondOrderDetail {
                 Promote("power underflow");
             return Guard(value);
         } else {
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+            return Wide_(WideLimb_::Pow(x, exponent));
+#else
             return Wide_(std::pow(static_cast<long double>(x), static_cast<long double>(exponent)));
+#endif
         }
     }
 

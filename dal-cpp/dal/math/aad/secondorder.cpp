@@ -278,7 +278,11 @@ namespace Dal::AAD {
             double Publish(double value) { return FinitePrimal(value); }
 
             double Publish(const Wide_& value) {
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+                const double total = value.Value().AtExponent(0);
+#else
                 const long double total = value.Value();
+#endif
                 if (!std::isfinite(total) || std::abs(total) > std::numeric_limits<double>::max())
                     Error(Reason::NUMERICAL_FAILURE, "protected derivative exceeds the finite double range");
                 return static_cast<double>(total);

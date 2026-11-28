@@ -1,11 +1,16 @@
 #pragma once
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
+
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+#include <dal/math/aad/detail/secondorderwidelimb.hpp>
+#endif
 
 namespace Dal::AAD::SecondOrderDetail {
     using Reason = SecondOrderErrorReason_::Value_;
@@ -18,19 +23,23 @@ namespace Dal::AAD::SecondOrderDetail {
     [[noreturn]] void Error(Reason reason, const char* message);
     void CheckLargeSum(double a, double b, double sum);
 
+#if LDBL_MAX_EXP != DBL_MAX_EXP
+    using WideLimb_ = long double;
+#endif
+
     // The two limbs retain absorbed terms through cancellation. The extended
     // exponent range also keeps the local derivative of erfc in the tail.
     struct Wide_ {
-        long double hi_ = 0.0L, lo_ = 0.0L;
+        WideLimb_ hi_ = 0.0L, lo_ = 0.0L;
 
         Wide_() = default;
-        Wide_(long double value) : hi_(value), lo_(0.0L) {}
-        Wide_(long double hi, long double lo) : hi_(hi), lo_(lo) {}
-        [[nodiscard]] long double Value() const { return hi_ + lo_; }
+        Wide_(WideLimb_ value) : hi_(value), lo_(0.0L) {}
+        Wide_(WideLimb_ hi, WideLimb_ lo) : hi_(hi), lo_(lo) {}
+        [[nodiscard]] WideLimb_ Value() const { return hi_ + lo_; }
     };
 
-    inline Wide_ AddWide(long double a, long double b) {
-        const long double sum = a + b, fromB = sum - a;
+    inline Wide_ AddWide(WideLimb_ a, WideLimb_ b) {
+        const WideLimb_ sum = a + b, fromB = sum - a;
         return {sum, (a - (sum - fromB)) + (b - fromB)};
     }
 
@@ -42,7 +51,8 @@ namespace Dal::AAD::SecondOrderDetail {
     inline Wide_ operator-(const Wide_& a, const Wide_& b) { return a + (-b); }
     inline Wide_ operator*(const Wide_& a, const Wide_& b) {
         const auto product = a.hi_ * b.hi_;
-        const auto residual = std::fma(a.hi_, b.hi_, -product);
+        using std::fma;
+        const auto residual = fma(a.hi_, b.hi_, -product);
         return AddWide(product, residual + (a.hi_ * b.lo_ + a.lo_ * b.hi_) + a.lo_ * b.lo_);
     }
     inline Wide_ operator/(const Wide_& a, const Wide_& b) {
