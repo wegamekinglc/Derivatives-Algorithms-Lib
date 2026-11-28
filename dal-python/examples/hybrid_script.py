@@ -15,11 +15,20 @@ components = [
 provider = dal.HybridConstantCorrelationData_New("joint", ["FA", "FB"], correlation)
 model = dal.HybridModelData_New("two-equity", "USD", components, provider)
 product = dal.Product_New([dal.Date_(2027, 9, 27)], ["pay PAYS FIX(EQ[A]) * FIX(EQ[B])"])
-simulation = dal.MonteCarloSettings_(use_bb=True, enable_aad=True, compiled=True)
+simulation = dal.MonteCarloSettings_(
+    use_bb=True,
+    enable_aad=True,
+    compiled=True,
+    second_order_inputs=["spot:EQ[A]", "spot:EQ[B]", "vol:EQ[A]"],
+)
 result = dal.MonteCarlo_ValueWithSettings(product, model, 16384, simulation=simulation)
 if abs(result["PV"] - 12000.0 * math.exp(0.35 * 0.20 * 0.30)) >= 50.0:
     raise ValueError("hybrid cross-moment price exceeded its Monte Carlo tolerance")
-print(f"PV={result['PV']:.4f}, d_spot:EQ[A]={result['d_spot:EQ[A]']:.4f}, d_spot:EQ[B]={result['d_spot:EQ[B]']:.4f}")
+print(
+    f"PV={result['PV']:.4f}, d_spot:EQ[A]={result['d_spot:EQ[A]']:.4f}, "
+    f"d_spot:EQ[B]={result['d_spot:EQ[B]']:.4f}, gamma_A={result['d2_spot:EQ[A]']:.4f}, "
+    f"gamma_B={result['d2_spot:EQ[B]']:.4f}, volga_A={result['d2_vol:EQ[A]']:.4f}"
+)
 
 today = dal.Date_(2026, 9, 27)
 middle = dal.Date_(2027, 3, 27)

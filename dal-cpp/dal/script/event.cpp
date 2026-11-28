@@ -221,6 +221,7 @@ namespace Dal::Script {
 
         // Const metadata is finalized after condition folding.
         ConstProcess();
+        maxNestedIfs_ = maxNestedIfs;
         preProcessed_ = true;
 
         return maxNestedIfs;

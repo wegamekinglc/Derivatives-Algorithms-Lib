@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/forwardoverreverse.hpp>
 
 namespace Dal {
     using std::sqrt;

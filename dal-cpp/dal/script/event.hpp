@@ -136,6 +136,7 @@ namespace Dal::Script {
 
         //  Set by PreProcess().
         bool preProcessed_ = false;
+        size_t maxNestedIfs_ = 0;
         String_ preparationError_;
         [[noreturn]] void ThrowPreparationError() const;
         void RequirePreparedFixings() const {
@@ -180,6 +181,7 @@ namespace Dal::Script {
         [[nodiscard]] const Vector_<Vector_<>>& VectorValues() const { return vectorValues_; }
         [[nodiscard]] const Vector_<>& TimeLine() const { return timeLine_; }
         [[nodiscard]] const Vector_<AAD::SampleDef_>& DefLine() const { return defLine_; }
+        [[nodiscard]] size_t MaxNestedIfs() const { return maxNestedIfs_; }
 
         template <class E_> void InitializeHistoricalState(E_* evaluator) const {
             using T_ = typename std::decay_t<decltype(evaluator->VarVals())>::value_type;

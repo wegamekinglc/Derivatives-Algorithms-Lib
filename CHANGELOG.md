@@ -16,6 +16,15 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-11-29
+
+- Monte Carlo pricing accepts named diagonal second-order selections and returns
+  Gamma/Volga-style results through the ordinary C++ and Python value interfaces.
+  The previous BumpOverAAD curvature engines and their direction/step APIs are
+  removed. See [selected second-order risk](docs/methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
+- Native second-order AAD supports smooth pointwise/shared Hessian products and
+  fixed-plan Dupire quote Greeks. See [Dupire quote Greeks](docs/models/dupire.md#fixed-plan-european-call-quote-greeks).
+
 ## 2026-11-23
 
 - C++, Python and Excel expose same-currency staged portfolio quote DV01,
@@ -433,22 +442,22 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - **Excel LSMC policy curvature** — sealed native EXERCISE plans and owning
   results expose Frozen/RetrainedBump finite-step products, complete simulation
   settings and detached baseline-policy arrays and metadata. See
-  [the worksheet interface](docs/excel/README.md#native-lsmc-policy-curvature).
+  the worksheet interface.
 
 - **Excel segmented Monte Carlo risk** — immutable native settings and sealed
   script plans expose owning means, complete raw gradients and common-path
   finite-step Hessian products, exact uint64 scramble keys and separate path
-  resource limits. See [the worksheet interface](docs/excel/README.md#segmented-blackscholes-monte-carlo-risk).
+  resource limits. See the worksheet interface.
 
 - **Excel rate quote curvature** — owning native calibration snapshots,
   portfolio settings and results expose full recalibrated rate quote gradients,
   signed finite-step Hessian products and separate numeric/recording limits.
-  See [the worksheet interface](docs/excel/README.md#rate-quote-gamma-and-hessian-products).
+  See the worksheet interface.
 
 - **Excel Dupire quote curvature** — immutable worksheet requests, plans and
   results expose full recalibrated quote gradients, signed finite-step Hessian
   products, complete quote metadata and separate native numeric budgets. See
-  [the worksheet interface](docs/excel/README.md#dupire-quote-gamma-and-hessian-products).
+  the worksheet interface.
 
 - **Excel European PDE risk** — immutable worksheet settings, requests and
   results expose native fixed-grid call/put prices, all six first derivatives,
@@ -466,54 +475,54 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - **LSMC financial interfaces** — public C++ and Python own closed Black–Scholes
   EXERCISE preparation and expose frozen/retrained policy curvature with complete
   passive policy metadata and separate inner/outer steps. See
-  [the Python interface](docs/python/README.md#native-lsmc-policy-curvature).
+  the Python interface.
 - **Segmented Monte Carlo financial interfaces** — public C++ and Python own
   frozen Black–Scholes script preparation and expose segmented mean gradients
   and common-path finite-step Hessian products with explicit sampling and memory
-  budgets. See [the Python interface](docs/python/README.md#segmented-blackscholes-monte-carlo-risk).
+  budgets. See the Python interface.
 - **Python rate quote curvature** — immutable four-family calibration snapshots
   and weighted native rate portfolios expose recalibrated raw quote gradients,
   Gamma/cross-Gamma and Hessian products with explicit steps and budgets. See
-  [the Python interface](docs/python/README.md#rate-quote-gamma-and-hessian-products).
+  the Python interface.
 - **Python Dupire quote curvature** — typed owning requests, plans and results
   expose recalibrated common-path Gamma, cross-Gamma and Hessian-vector estimates,
   with raw quote axes, explicit steps and numeric budgets. See
-  [the Python interface](docs/python/README.md#dupire-quote-gamma-and-hessian-products).
+  the Python interface.
 - **Smooth native second derivatives** — an opt-in C++ forward-over-reverse
   number and request driver compute smooth directional Hessian products without
   an outer finite-difference step, with scoped recording budgets and explicit
   capability limits. See
-  [the prototype contract](docs/methodology/aad.md#smooth-native-forward-over-reverse-prototype).
+  [the forward-over-reverse contract](docs/methodology/aad.md#smooth-native-forward-over-reverse).
 - **Native LSMC policy curvature** — Black–Scholes C++ requests distinguish
   curvature conditional on one frozen policy from differences of retrained
   policy-secanted gradients, with common paths, active historical constants
   and explicit inner/outer steps. Model provenance rejects Hybrid and custom
   preparations before training. See
-  [LSMC policy curvature](docs/methodology/aad.md#native-lsmc-policy-curvature).
+  LSMC policy curvature.
 - **Native rate-trade quote curvature** — weighted native rate and XCCY
   portfolios expose full recalibrated quote gradients and Hessian products,
   with an owning market, fixed historical observations and explicit PV currency.
-  See [rate-trade quote curvature](docs/methodology/aad.md#native-rate-trade-quote-curvature).
+  See rate-trade quote curvature.
 - **Cross-currency quote curvature** — staged basis and joint cross-currency
   snapshots support full recalibration for native Gamma, cross-Gamma and HVP
   estimates, with sealed fixed curve blocks and historical rate/FX fixings.
   Fresh square inverse refinement retains the strict numerical admission check.
-  See [rate quote curvature](docs/methodology/aad.md#recalibrated-rate-quote-curvature).
+  See rate quote curvature.
 - **Recalibrated rate quote curvature** — owning single-curve and same-currency
   joint snapshots rebuild exact square calibrations and their native analytic
   quote mappings for Gamma, cross-Gamma and HVP estimates, including direct
   objective quote dependence. See
-  [rate quote curvature](docs/methodology/aad.md#recalibrated-rate-quote-curvature).
+  rate quote curvature.
 - **Monte Carlo Dupire quote curvature** — C++ financial requests estimate
   Gamma, cross-Gamma and HVPs through full quote recalibration and rebuilt
   model/direct dependencies on common paths, with frozen historical fixings
   and owning raw-coordinate results. See
-  [MC quote curvature](docs/methodology/aad.md#common-path-c-monte-carlo-quote-curvature).
+  MC quote curvature.
 - **Recalibrated Dupire quote curvature** — explicit native scalar objectives
   produce quote Gamma, cross-Gamma and HVP estimates with a complete calibration,
   objective gradient and native calibration pullback at every quote point.
   Sealed base samples and fixed grids preserve the numerical calibration boundary.
-  See [Dupire quote curvature](docs/methodology/aad.md#recalibrated-dupire-quote-curvature).
+  See Dupire quote curvature.
 
 ## 2026-10-09
 
@@ -521,11 +530,11 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   estimates difference segmented native mean gradients over sealed common paths,
   with complete bump-domain admission, owning preparation/smoothing provenance
   and intersected per-path recording budgets. See
-  [Monte Carlo curvature](docs/methodology/aad.md#common-path-segmented-monte-carlo-curvature).
+  Monte Carlo curvature.
 - **Native directional curvature** — explicit bump-over-AAD requests return
   owning base gradients and Gamma/cross-Gamma/Hessian-vector estimates from
   fresh native recordings, with complete bump admission and separate numeric
-  and tape budgets. See [directional curvature](docs/methodology/aad.md#directional-curvature-with-bump-over-aad).
+  and tape budgets. See directional curvature.
 - **Monte Carlo normal precision** — C++, Python and Excel settings explicitly
   select fast or precise inverse-normal conversion across valuation and risk
   replay. MRG32 and IRN now default to fast conversion, changing normal draws,

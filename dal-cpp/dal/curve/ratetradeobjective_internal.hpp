@@ -1,7 +1,7 @@
 #pragma once
 
 #include <dal/curve/rateparameterjacobian.hpp>
-#include <dal/math/aad/bumpoveraad.hpp>
+#include <dal/math/aad/recording.hpp>
 
 namespace Dal::RateCashflowPricingInternal {
     struct RateTradeObjectiveSettings_ {

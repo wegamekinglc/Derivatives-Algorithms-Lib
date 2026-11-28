@@ -4,7 +4,6 @@
 #include <iostream>
 #include <string>
 
-#include <dal/math/aad/bumpoveraad.hpp>
 #include <dal/math/aad/forwardoverreverse.hpp>
 #include <dal/math/aad/implicitroot.hpp>
 #include <dal/math/aad/native.hpp>
@@ -88,19 +87,12 @@ namespace {
         Matrix_<> directions(1, 2);
         directions(0, 0) = 1.0;
         directions(0, 1) = -0.5;
-        AAD::BumpOverAADRequest_ bumps;
-        bumps.directions_ = directions;
-        bumps.steps_ = {1e-3};
-        const auto finiteStep =
-            AAD::EvaluateBumpOverAAD([](AAD::RecordingScope_*, const Vector_<AAD::Number_>& x) { return Quadratic(x); }, {2.0, -1.0}, bumps);
         AAD::ForwardOverReverseRequest_ smooth;
         smooth.directions_ = directions;
         const auto mixed = AAD::EvaluateForwardOverReverse(
             [](AAD::RecordingScope_*, const Vector_<AAD::ForwardOverReverseNumber_>& x) { return Quadratic(x); }, {2.0, -1.0}, smooth);
-        Compare("Finite-step HVP: x coordinate", finiteStep.HessianProducts()(0, 0), 5.0);
-        Compare("Finite-step HVP: y coordinate", finiteStep.HessianProducts()(0, 1), -3.0);
-        Compare("Smooth prototype HVP: x", mixed.HessianProducts()(0, 0), 5.0);
-        Compare("Smooth prototype HVP: y", mixed.HessianProducts()(0, 1), -3.0);
+        Compare("Smooth HVP: x", mixed.HessianProducts()(0, 0), 5.0);
+        Compare("Smooth HVP: y", mixed.HessianProducts()(0, 1), -3.0);
     }
 } // namespace
 
@@ -113,7 +105,7 @@ int main() {
     ImplicitRoot();
     StructuralJacobian();
     DirectionalCurvature();
-    std::cout << "All references passed. Forward-over-reverse is an opt-in smooth prototype.\n";
+    std::cout << "All references passed. Forward-over-reverse computed the smooth directional Hessian.\n";
     AAD::Clear(*AAD::Tape());
     return 0;
 }

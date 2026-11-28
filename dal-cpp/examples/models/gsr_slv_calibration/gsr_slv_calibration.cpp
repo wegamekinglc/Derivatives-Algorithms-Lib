@@ -250,6 +250,7 @@ namespace {
         execution.smooth_ = 1e-8;
         const auto plain = Script::MCSimulation<double>(product, model, paths, valuation, execution);
         execution.enableAad_ = true;
+        execution.secondOrderInputs_ = {"STRIKE", "volOfVol"};
         const auto adjoint = Script::MCSimulation<AAD::Number_>(product, model, paths, valuation, execution);
         const double plainPv = plain.aggregated_ / paths, adjointPv = adjoint.aggregated_ / paths;
         REQUIRE(std::abs(adjointPv - plainPv) <= 1e-10, "AAD and plain PV differ");
@@ -258,6 +259,10 @@ namespace {
         for (const auto& name : adjoint.names_) {
             REQUIRE(std::isfinite(adjoint[name]), "Non-finite AAD result");
             risks.emplace("d_" + Text(name), adjoint[name]);
+        }
+        for (const auto& name : adjoint.SecondOrderNames()) {
+            REQUIRE(std::isfinite(adjoint.SecondOrder(name)), "Non-finite second-order AAD result");
+            risks.emplace("d2_" + Text(name), adjoint.SecondOrder(name));
         }
         return {plainPv, std::move(risks)};
     }

@@ -5,6 +5,7 @@
 
 #include <dal/curve/ratetradeobjective_internal.hpp>
 #include <dal/indice/detail/fixingobserver.hpp>
+#include <dal/math/aad/native.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/storage/_repository.hpp>
 #include <dal/storage/globals.hpp>
@@ -36,13 +37,27 @@ namespace {
         void BeforeHistory(const Dal::String_&) override { ++histories_; }
     };
 
-    Dal::AAD::BumpOverAADRequest_ ObjectiveDirection(int count) {
-        Dal::AAD::BumpOverAADRequest_ request;
-        request.directions_ = Dal::Matrix_<>(1, count, 0.0);
-        for (int column = 0; column < count; ++column)
-            request.directions_(0, column) = 1.0 / (column + 1);
-        request.steps_ = {1.0e-4};
-        return request;
+    struct ObjectiveResult_ {
+        double value_;
+        Dal::Vector_<> gradient_;
+    };
+
+    ObjectiveResult_ EvaluateObjective(const Dal::AAD::NativeScalarFunction_& function, const Dal::Vector_<>& point) {
+        Dal::AAD::RecordingScope_ recording;
+        Dal::Vector_<Dal::AAD::Number_> inputs(point.size());
+        for (size_t i = 0; i < point.size(); ++i)
+            recording.RegisterInput(inputs[i], point[i]);
+        recording.StartRecording();
+        auto output = function(&recording, inputs);
+        recording.FinishRecording();
+        recording.ClearAdjoints();
+        Dal::AAD::NativeOperations_::SetSeed(output, 1.0);
+        recording.Reverse();
+        ObjectiveResult_ result{Dal::AAD::Value(output), Dal::Vector_<>(point.size())};
+        for (size_t i = 0; i < point.size(); ++i)
+            result.gradient_[i] = Dal::AAD::NativeOperations_::ReadAdjoint(inputs[i]);
+        recording.Close();
+        return result;
     }
 } // namespace
 
@@ -91,12 +106,12 @@ TEST(RateParameterJacobianTest, TestTradeObjectiveCapturesFixingsAndOwners) {
     }
     globals.Store(fixing, 0.7);
     const Dal::Vector_<> point{0.020, 0.004, 0.025, 0.03};
-    const auto result = Dal::AAD::EvaluateBumpOverAAD(captured.objective_, point, ObjectiveDirection(4));
+    const auto result = EvaluateObjective(captured.objective_, point);
     ASSERT_EQ(captured.currency_, Dal::Ccy_("USD"));
-    ASSERT_NEAR(result.Value(), expected, 1.0e-10);
-    ASSERT_NEAR(result.Gradient()[0], -discountTime * expected, 1.0e-10);
+    ASSERT_NEAR(result.value_, expected, 1.0e-10);
+    ASSERT_NEAR(result.gradient_[0], -discountTime * expected, 1.0e-10);
     for (int column = 1; column < 4; ++column)
-        ASSERT_EQ(result.Gradient()[column], 0.0);
+        ASSERT_EQ(result.gradient_[column], 0.0);
     ASSERT_EQ(reads.histories_, 1);
 }
 
@@ -114,9 +129,9 @@ TEST(RateParameterJacobianTest, TestTradeObjectiveRejectsMalformedCaptureAndTail
     ASSERT_THROW((void)Dal::RateCashflowPricingInternal::NewRateTradeObjective({trade}, market, axis, settings), Dal::Exception_);
     settings.trailingInputs_ = 1;
     const auto captured = Dal::RateCashflowPricingInternal::NewRateTradeObjective({trade}, market, axis, settings);
-    ASSERT_THROW((void)Dal::AAD::EvaluateBumpOverAAD(captured.objective_, {0.02}, ObjectiveDirection(1)), Dal::Exception_);
-    const auto result = Dal::AAD::EvaluateBumpOverAAD(captured.objective_, {0.02, 0.03}, ObjectiveDirection(2));
-    ASSERT_EQ(result.Gradient()[1], 0.0);
+    ASSERT_THROW((void)EvaluateObjective(captured.objective_, {0.02}), Dal::Exception_);
+    const auto result = EvaluateObjective(captured.objective_, {0.02, 0.03});
+    ASSERT_EQ(result.gradient_[1], 0.0);
 }
 
 TEST(RateParameterJacobianTest, TestTradeObjectiveConcurrentPreparedRequests) {
@@ -127,15 +142,12 @@ TEST(RateParameterJacobianTest, TestTradeObjectiveConcurrentPreparedRequests) {
     settings.weights_ = {0.75, -0.5};
     const auto captured = Dal::RateCashflowPricingInternal::NewRateTradeObjective(trades, market, axis, settings);
     const Dal::Vector_<> point{0.020, 0.005, 0.010};
-    const auto request = ObjectiveDirection(3);
-    const auto expected = Dal::AAD::EvaluateBumpOverAAD(captured.objective_, point, request);
-    auto first = std::async(std::launch::async, [&] { return Dal::AAD::EvaluateBumpOverAAD(captured.objective_, point, request); });
-    auto second = std::async(std::launch::async, [&] { return Dal::AAD::EvaluateBumpOverAAD(captured.objective_, point, request); });
+    const auto expected = EvaluateObjective(captured.objective_, point);
+    auto first = std::async(std::launch::async, [&] { return EvaluateObjective(captured.objective_, point); });
+    auto second = std::async(std::launch::async, [&] { return EvaluateObjective(captured.objective_, point); });
     for (auto* future : {&first, &second}) {
         const auto actual = future->get();
-        ASSERT_EQ(actual.Value(), expected.Value());
-        ASSERT_EQ(actual.Gradient(), expected.Gradient());
-        for (int column = 0; column < 3; ++column)
-            ASSERT_EQ(actual.HessianProducts()(0, column), expected.HessianProducts()(0, column));
+        ASSERT_EQ(actual.value_, expected.value_);
+        ASSERT_EQ(actual.gradient_, expected.gradient_);
     }
 }

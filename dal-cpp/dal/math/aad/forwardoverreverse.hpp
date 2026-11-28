@@ -27,6 +27,7 @@ namespace Dal::AAD {
         ForwardOverReverseNumber_& operator-=(const ForwardOverReverseNumber_& rhs);
         ForwardOverReverseNumber_& operator*=(const ForwardOverReverseNumber_& rhs);
         ForwardOverReverseNumber_& operator/=(const ForwardOverReverseNumber_& rhs);
+        ForwardOverReverseNumber_& operator=(double value) { return *this = ForwardOverReverseNumber_(value); }
         ForwardOverReverseNumber_& operator+=(double rhs);
         ForwardOverReverseNumber_& operator-=(double rhs);
         ForwardOverReverseNumber_& operator*=(double rhs);
@@ -56,6 +57,27 @@ namespace Dal::AAD {
     ForwardOverReverseNumber_ erfc(const ForwardOverReverseNumber_& value);
     ForwardOverReverseNumber_ NCDF(const ForwardOverReverseNumber_& value);
     ForwardOverReverseNumber_ NPDF(const ForwardOverReverseNumber_& value);
+    ForwardOverReverseNumber_ abs(const ForwardOverReverseNumber_& value);
+
+    [[nodiscard]] inline double Value(const ForwardOverReverseNumber_& value) { return value.Value(); }
+    [[nodiscard]] inline bool operator==(const ForwardOverReverseNumber_& lhs, const ForwardOverReverseNumber_& rhs) { return lhs.Value() == rhs.Value(); }
+    [[nodiscard]] inline bool operator!=(const ForwardOverReverseNumber_& lhs, const ForwardOverReverseNumber_& rhs) { return !(lhs == rhs); }
+    [[nodiscard]] inline bool operator<(const ForwardOverReverseNumber_& lhs, const ForwardOverReverseNumber_& rhs) { return lhs.Value() < rhs.Value(); }
+    [[nodiscard]] inline bool operator>(const ForwardOverReverseNumber_& lhs, const ForwardOverReverseNumber_& rhs) { return rhs < lhs; }
+    [[nodiscard]] inline bool operator<=(const ForwardOverReverseNumber_& lhs, const ForwardOverReverseNumber_& rhs) { return !(rhs < lhs); }
+    [[nodiscard]] inline bool operator>=(const ForwardOverReverseNumber_& lhs, const ForwardOverReverseNumber_& rhs) { return !(lhs < rhs); }
+    [[nodiscard]] inline bool operator==(const ForwardOverReverseNumber_& lhs, double rhs) { return lhs.Value() == rhs; }
+    [[nodiscard]] inline bool operator!=(const ForwardOverReverseNumber_& lhs, double rhs) { return !(lhs == rhs); }
+    [[nodiscard]] inline bool operator<(const ForwardOverReverseNumber_& lhs, double rhs) { return lhs.Value() < rhs; }
+    [[nodiscard]] inline bool operator>(const ForwardOverReverseNumber_& lhs, double rhs) { return lhs.Value() > rhs; }
+    [[nodiscard]] inline bool operator<=(const ForwardOverReverseNumber_& lhs, double rhs) { return lhs.Value() <= rhs; }
+    [[nodiscard]] inline bool operator>=(const ForwardOverReverseNumber_& lhs, double rhs) { return lhs.Value() >= rhs; }
+    [[nodiscard]] inline bool operator==(double lhs, const ForwardOverReverseNumber_& rhs) { return rhs == lhs; }
+    [[nodiscard]] inline bool operator!=(double lhs, const ForwardOverReverseNumber_& rhs) { return !(rhs == lhs); }
+    [[nodiscard]] inline bool operator<(double lhs, const ForwardOverReverseNumber_& rhs) { return lhs < rhs.Value(); }
+    [[nodiscard]] inline bool operator>(double lhs, const ForwardOverReverseNumber_& rhs) { return lhs > rhs.Value(); }
+    [[nodiscard]] inline bool operator<=(double lhs, const ForwardOverReverseNumber_& rhs) { return lhs <= rhs.Value(); }
+    [[nodiscard]] inline bool operator>=(double lhs, const ForwardOverReverseNumber_& rhs) { return lhs >= rhs.Value(); }
 
     using NativeDirectionalFunction_ = std::function<ForwardOverReverseNumber_(RecordingScope_*, const Vector_<ForwardOverReverseNumber_>&)>;
 
@@ -66,7 +88,7 @@ namespace Dal::AAD {
     };
 
     struct ForwardOverReverseExecution_ {
-        String_ method_ = "NativeForwardOverReversePrototype";
+        String_ method_ = "NativeForwardOverReverse";
         size_t callbackEvaluations_ = 0;
         size_t recordings_ = 0;
         size_t reverseSweeps_ = 0;
@@ -77,7 +99,6 @@ namespace Dal::AAD {
 
     struct ForwardOverReverseCapabilities_ {
         bool smoothDirectionalProducts_ = true;
-        bool prototype_ = true;
         bool independentNesting_ = false;
         bool reverseEvents_ = false;
         bool nonsmoothOperators_ = false;

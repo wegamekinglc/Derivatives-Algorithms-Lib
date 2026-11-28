@@ -620,6 +620,23 @@ namespace Dal::Script {
                 *value = other;
         }
 
+        template <class C_>
+        FORCE_INLINE void SmoothCompiledExtremum(AAD::ForwardOverReverseNumber_* value,
+                                                 const AAD::ForwardOverReverseNumber_& other,
+                                                 C_ compare,
+                                                 double smoothing) {
+            const double gap = AAD::Value(*value) - AAD::Value(other);
+            const bool maximum = compare(1.0, 0.0);
+            if (gap >= smoothing)
+                *value = maximum ? *value : other;
+            else if (gap <= -smoothing)
+                *value = maximum ? other : *value;
+            else {
+                const auto width = *value - other + smoothing;
+                *value = maximum ? other + width * width / (4.0 * smoothing) : *value - width * width / (4.0 * smoothing);
+            }
+        }
+
         template <class T_, class P_>
         FORCE_INLINE size_t EvalCompiledSum(const CompiledEventView_<T_, P_>& event, size_t i, EvalState_<T_>* statePtr) {
             auto& state = *statePtr;
@@ -741,11 +758,22 @@ namespace Dal::Script {
             const double scalar = event.constStream_[event.nodeStream_[i + 1]];
             if constexpr (Left_) {
                 TraceCompiledExtremum(event, i, scalar, value, compare);
-                if (!compare(AAD::Value(value), scalar))
+                if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                    if (statePtr->defEps_ > 0.0)
+                        SmoothCompiledExtremum(&value, AAD::ForwardOverReverseNumber_(scalar), compare, statePtr->defEps_);
+                    else if (!compare(AAD::Value(value), scalar))
+                        value = scalar;
+                } else if (!compare(AAD::Value(value), scalar))
                     value = scalar;
             } else {
                 TraceCompiledExtremum(event, i, value, scalar, compare);
-                UpdateCompiledConstantExtremum(&value, scalar, compare);
+                if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                    if (statePtr->defEps_ > 0.0)
+                        SmoothCompiledExtremum(&value, AAD::ForwardOverReverseNumber_(scalar), compare, statePtr->defEps_);
+                    else
+                        UpdateCompiledConstantExtremum(&value, scalar, compare);
+                } else
+                    UpdateCompiledConstantExtremum(&value, scalar, compare);
             }
             return i + 2;
         }
@@ -759,7 +787,13 @@ namespace Dal::Script {
             case Max2: {
                 const T_ y = dStack.TopAndPop();
                 TraceCompiledExtremum(event, i, dStack.Top(), y, std::greater<>());
-                UpdateCompiledExtremum(&dStack.Top(), y, std::greater<>());
+                if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                    if (state.defEps_ > 0.0)
+                        SmoothCompiledExtremum(&dStack.Top(), y, std::greater<>(), state.defEps_);
+                    else
+                        UpdateCompiledExtremum(&dStack.Top(), y, std::greater<>());
+                } else
+                    UpdateCompiledExtremum(&dStack.Top(), y, std::greater<>());
                 ++i;
                 return i;
             }
@@ -770,7 +804,13 @@ namespace Dal::Script {
             case Min2: {
                 const T_ y = dStack.TopAndPop();
                 TraceCompiledExtremum(event, i, dStack.Top(), y, std::less<>());
-                UpdateCompiledExtremum(&dStack.Top(), y, std::less<>());
+                if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                    if (state.defEps_ > 0.0)
+                        SmoothCompiledExtremum(&dStack.Top(), y, std::less<>(), state.defEps_);
+                    else
+                        UpdateCompiledExtremum(&dStack.Top(), y, std::less<>());
+                } else
+                    UpdateCompiledExtremum(&dStack.Top(), y, std::less<>());
                 ++i;
                 return i;
             }

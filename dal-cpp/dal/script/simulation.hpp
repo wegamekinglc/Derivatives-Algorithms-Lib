@@ -16,6 +16,7 @@
 
 #include <dal/concurrency/threadpool.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/forwardoverreverse.hpp>
 #include <dal/math/aad/profiling.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/aad/weightedroot.hpp>
@@ -44,12 +45,21 @@ namespace Dal::Script {
         double aggregated_;
         Vector_<> risks_;
         Vector_<String_> names_;
+        Vector_<> secondOrderRisks_;
+        Vector_<String_> secondOrderNames_;
         std::map<String_, size_t> results_;
+        std::map<String_, size_t> secondOrderResults_;
 
         [[nodiscard]] FORCE_INLINE double operator[](const String_& name) const {
             const auto it = results_.find(name);
             REQUIRE2(it != results_.end(), "simulation result '" + name + "' is not available", ScriptError_);
             return risks_[it->second];
+        }
+        [[nodiscard]] const Vector_<String_>& SecondOrderNames() const { return secondOrderNames_; }
+        [[nodiscard]] FORCE_INLINE double SecondOrder(const String_& name) const {
+            const auto it = secondOrderResults_.find(name);
+            REQUIRE2(it != secondOrderResults_.end(), "second-order simulation result '" + name + "' is not available", ScriptError_);
+            return secondOrderRisks_[it->second];
         }
     };
 
@@ -1374,6 +1384,159 @@ namespace Dal::Script {
         return MCAADSimulationWithObjective(product, modelData, nPaths, rsg, useBb, compiled, maxNestedIfs, eps);
     }
 
+    namespace Detail {
+        inline SimResults_ MakeSecondOrderResult(const Vector_<String_>& names, const Vector_<String_>& secondOrderNames) {
+            SimResults_ result(names);
+            result.secondOrderNames_ = secondOrderNames;
+            result.secondOrderRisks_.Resize(secondOrderNames.size());
+            for (size_t i = 0; i < secondOrderNames.size(); ++i)
+                result.secondOrderResults_[secondOrderNames[i]] = i;
+            return result;
+        }
+
+        inline Matrix_<> SecondOrderDirections(const Vector_<String_>& names, const Vector_<String_>& selected) {
+            Matrix_<> directions(static_cast<int>(selected.size()), static_cast<int>(names.size()), 0.0);
+            Vector_<bool> used(names.size(), false);
+            for (int row = 0; row < directions.Rows(); ++row) {
+                const auto& name = selected[row];
+                const auto it = std::find(names.begin(), names.end(), name);
+                REQUIRE2(it != names.end(), "InvalidSecondOrderInput: unknown parameter '" + name + "'", ScriptError_);
+                const size_t column = static_cast<size_t>(it - names.begin());
+                REQUIRE2(!used[column], "InvalidSecondOrderInput: duplicate parameter '" + name + "'", ScriptError_);
+                used[column] = true;
+                directions(row, static_cast<int>(column)) = 1.0;
+            }
+            return directions;
+        }
+
+        template <class P_> size_t SecondOrderNestedIfs(const P_& product) { return product.MaxNestedIfs(); }
+
+        template <class P_>
+        AAD::ForwardOverReverseResult_ EvaluateSecondOrderBatch(const P_& product,
+                                                                const Handle_<ModelData_>& modelData,
+                                                                const MonteCarloSettings_& settings,
+                                                                const PathBatch_& batch,
+                                                                const Vector_<>& point,
+                                                                const Matrix_<>& directions,
+                                                                size_t modelParameters) {
+            const auto function = [&](AAD::RecordingScope_*, const Vector_<AAD::ForwardOverReverseNumber_>& inputs) {
+                using Dual = AAD::ForwardOverReverseNumber_;
+                auto model = CreateModel<Dual>(modelData);
+                REQUIRE2(model->Parameters().size() == modelParameters, "InvalidSecondOrderInput: model parameter count changed", ScriptError_);
+                for (size_t i = 0; i < modelParameters; ++i)
+                    *model->Parameters()[i] = inputs[i];
+                model->Allocate(product.TimeLine(), product.DefLine());
+                model->Init(product.TimeLine(), product.DefLine());
+                auto random = CreateRNG(settings.rsg_, *model, settings.useBb_, std::nullopt, Detail::NormalPrecision(product));
+                Vector_<> gauss(model->SimDim());
+                Scenario_<Dual> path;
+                AllocatePath(product.DefLine(), path);
+                InitializePath(path);
+                auto evaluator = product.template BuildEvalState<Dual>(Detail::SecondOrderNestedIfs(product), settings.smooth_);
+                for (size_t i = modelParameters; i < inputs.size(); ++i)
+                    evaluator.ConstVarVals()[i - modelParameters] = inputs[i];
+                if constexpr (std::is_base_of_v<PreparedScript_, P_>)
+                    product.InitializeHistoricalState(&evaluator);
+                evaluator.InitRecordingConstants();
+                std::optional<ScriptCompiled_> compiledStorage;
+                const ScriptCompiled_* program = nullptr;
+                if constexpr (Detail::HasCompiledProgram_<P_>::value)
+                    program = &product.CompiledProgram(true);
+                else {
+                    compiledStorage = product.Compile(true);
+                    program = &*compiledStorage;
+                }
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                Dual sum(0.0);
+                for (size_t i = 0; i < batch.pathCount_; ++i) {
+                    if (random)
+                        random->FillNormal(&gauss);
+                    model->GeneratePath(gauss, &path);
+                    ValidateSimulationPath(path);
+                    program->Evaluate(path, evaluator);
+                    const auto& payoff = evaluator.VarVals()[product.PayOffIdx()];
+                    REQUIRE2(std::isfinite(AAD::Value(payoff)), "InvalidPayoff: non-finite path value", ScriptError_);
+                    sum += payoff;
+                }
+                return sum;
+            };
+            AAD::ForwardOverReverseRequest_ request;
+            request.directions_ = directions;
+            return AAD::EvaluateForwardOverReverse(function, point, request);
+        }
+    } // namespace Detail
+
+    template <class P_>
+    SimResults_ MCSecondOrderSimulation(const P_& product,
+                                        const Handle_<ModelData_>& modelData,
+                                        size_t nPaths,
+                                        const MonteCarloSettings_& settings) {
+        product.RequireExecutable();
+        Detail::ValidateAADHistory(product);
+        REQUIRE2(nPaths > 0, "InvalidPathCount: number of paths must be positive", ScriptError_);
+        REQUIRE2(settings.compiled_.value_or(DEFAULT_COMPILED), "UnsupportedSecondOrder: compiled evaluation is required", ScriptError_);
+        REQUIRE2(!Detail::RequiresLsmc(product), "UnsupportedSecondOrder: live EXERCISE products are not supported", ScriptError_);
+        REQUIRE2(!settings.usePassiveConstants_, "UnsupportedSecondOrder: passive constants are not available", ScriptError_);
+        const auto metadata = CreateModel<double>(modelData);
+        const auto names = Vector::Join(metadata->ParameterLabels(), product.ConstVarNames());
+        const auto directions = Detail::SecondOrderDirections(names, settings.secondOrderInputs_);
+        auto values = Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_);
+        if (product.EventDates().empty())
+            return values;
+        metadata->Allocate(product.TimeLine(), product.DefLine());
+        metadata->Init(product.TimeLine(), product.DefLine());
+        Vector_<> point;
+        point.reserve(names.size());
+        for (const auto* parameter : metadata->Parameters())
+            point.push_back(*parameter);
+        const auto initial = product.template BuildEvalState<double>();
+        point.Append(initial.ConstVarVals());
+        const size_t modelParameters = metadata->Parameters().size();
+        const BatchPlan_ plan(nPaths, 1);
+        Vector_<SimResults_> batches;
+        batches.reserve(plan.BatchCount());
+        for (size_t i = 0; i < plan.BatchCount(); ++i)
+            batches.push_back(Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_));
+        Detail::RunSimulationBatches(ThreadPool_::GetInstance(), plan, nullptr,
+                                     [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_>) {
+                                         const auto evaluated = Detail::EvaluateSecondOrderBatch(
+                                             product, modelData, settings, batch, point, directions, modelParameters);
+                                         batches[index].aggregated_ = evaluated.Value();
+                                         batches[index].risks_ = evaluated.Gradient();
+                                         for (int row = 0; row < directions.Rows(); ++row)
+                                             for (int column = 0; column < directions.Cols(); ++column)
+                                                 if (directions(row, column) == 1.0)
+                                                     batches[index].secondOrderRisks_[row] = evaluated.HessianProducts()(row, column);
+                                     });
+        for (const auto& batch : batches) {
+            values.aggregated_ += batch.aggregated_;
+            for (size_t i = 0; i < values.risks_.size(); ++i)
+                values.risks_[i] += batch.risks_[i];
+            for (size_t i = 0; i < values.secondOrderRisks_.size(); ++i)
+                values.secondOrderRisks_[i] += batch.secondOrderRisks_[i];
+        }
+        const double divisor = static_cast<double>(nPaths);
+        for (double& value : values.risks_)
+            value /= divisor;
+        for (double& value : values.secondOrderRisks_)
+            value /= divisor;
+        return values;
+    }
+
+    template <class T_>
+    SimResults_ MCSimulation(const ScriptProduct_& product,
+                             const Handle_<ModelData_>& modelData,
+                             size_t nPaths,
+                             const MonteCarloSettings_& settings) {
+        if (!settings.secondOrderInputs_.empty()) {
+            REQUIRE2((!std::is_same_v<T_, double>), "UnsupportedExecutionMode: second-order risk requires AAD evaluation", ScriptError_);
+            return MCSecondOrderSimulation(product, modelData, nPaths, settings);
+        }
+        return MCSimulation<T_>(product, modelData, nPaths, settings.rsg_, settings.useBb_, settings.compiled_,
+                                static_cast<int>(product.MaxNestedIfs()), settings.smooth_);
+    }
+
     template <>
     inline SimResults_ MCSimulation<AAD::Number_>(const ScriptProduct_& product,
                                                   const Handle_<ModelData_>& modelData,
@@ -1418,7 +1581,7 @@ namespace Dal::Script {
     SimResults_ MCSimulation(const ScriptProductData_& data,
                              const Handle_<ModelData_>& modelData,
                              size_t nPaths,
-                             const ScriptValuationSettings_& settings,
+                             const ScriptValuationSettings_& settings = {},
                              const MonteCarloSettings_& simulation = {},
                              const Handle_<MarketFixingSnapshot_>& snapshot = {},
                              const ScriptProductSettings_& contract = {}) {
@@ -1437,8 +1600,13 @@ namespace Dal::Script {
             market->ValidatePaths(nPaths, execution.rsg_);
         const auto prepared = PrepareScript(data, model.get(), valuation, execution, {}, contract);
         prepare.Finish();
-        if constexpr (!std::is_same_v<T_, double>)
+        if constexpr (!std::is_same_v<T_, double>) {
+            if (!execution.secondOrderInputs_.empty())
+                return MCSecondOrderSimulation(prepared, modelCopy, nPaths, execution);
             return MCAADSimulation(prepared, modelCopy, nPaths, execution.rsg_, execution.useBb_, execution.compiled_, -1, execution.smooth_);
+        } else {
+            REQUIRE2(execution.secondOrderInputs_.empty(), "UnsupportedExecutionMode: second-order risk requires AAD evaluation", ScriptError_);
+        }
         return MCDoubleSimulation(prepared, model.get(), nPaths, execution.rsg_, execution.useBb_, execution.compiled_, true);
     }
 } // namespace Dal::Script

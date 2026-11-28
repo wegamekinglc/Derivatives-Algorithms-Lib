@@ -132,6 +132,8 @@ namespace Dal {
 
         void ValidateSimulationSettings(const MonteCarloSettings_& settings) {
             ValidatePassiveConstantSettings(settings);
+            REQUIRE2(settings.secondOrderInputs_.empty() || (settings.compiled_.value_or(DEFAULT_COMPILED) && !settings.usePassiveConstants_),
+                     "UnsupportedSecondOrder: requires compiled AAD without passive constants", ScriptError_);
             REQUIRE2(!settings.lsmcCheckpointBlockEvents_ || *settings.lsmcCheckpointBlockEvents_ > 0,
                      "InvalidSetting: lsmcCheckpointBlockEvents must be positive", ScriptError_);
             REQUIRE2(!settings.lsmcTrainingMemoryMb_ || *settings.lsmcTrainingMemoryMb_ > 0, "InvalidSetting: lsmcTrainingMemoryMb must be positive",

@@ -17,6 +17,7 @@ model = dal.BSModelData_New(SPOT, VOL, RATE, DIV)
 # A put exercisable on the listed dates only: EXERCISE-only products, no PAYS.
 exercise = f"EXERCISE MAX({STRIKE} - spot(), 0.0)"
 european = dal.Product_New([MATURITY], [exercise])  # exercise at maturity only
+terminal_put = dal.Product_New([MATURITY], [f"pay PAYS MAX({STRIKE} - spot(), 0.0)"])
 bermudan = dal.Product_New([MID, MATURITY], [exercise, exercise])
 weekly_dates = [EVAL.AddDays(7 * week) for week in range(1, 79)]
 american = dal.Product_New(weekly_dates, [exercise] * len(weekly_dates))
@@ -33,6 +34,14 @@ def value(product):
 european_pv = value(european)
 bermudan_pv = value(bermudan)
 american_pv = value(american)
+terminal_risk = dal.MonteCarlo_ValueWithSettings(
+    terminal_put,
+    model,
+    NPATHS,
+    simulation=dal.MonteCarloSettings_(second_order_inputs=["spot", "vol"]),
+)
+if terminal_risk["d2_spot"] <= 0.0:
+    raise RuntimeError("Terminal put Gamma must be positive")
 
 # The weekly grid and the two-date set are not nested, so their ordering is not
 # a theorem — with these fixed seeds the gap is ~0.25; the guards catch gross
@@ -60,4 +69,5 @@ print(f"European put (exercise at maturity only): {european_pv:.4f}")
 print(f"Bermudan put, 2 exercise dates, {NPATHS} paths: {bermudan_pv:.4f}")
 print(f"American put, weekly exercise (78 dates): {american_pv:.4f}")
 print(f"Early-exercise premium (weekly - European): {american_pv - european_pv:.4f}")
+print(f"Terminal put Gamma={terminal_risk['d2_spot']:.8f}, Volga={terminal_risk['d2_vol']:.8f}")
 print(f"Exercise rates per date (4096 paths): [{', '.join(format_float(rate, 4) for rate in rates)}]")

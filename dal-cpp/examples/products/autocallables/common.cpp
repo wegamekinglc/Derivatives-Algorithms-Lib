@@ -114,7 +114,11 @@ namespace Dal::Examples::Autocallables {
             Script::MonteCarloSettings_ simulation;
             simulation.compiled_ = true;
             simulation.smooth_ = 0.001;
-            const auto plain = Script::MCSimulation<double>(product, model, paths, {}, simulation);
+            simulation.secondOrderInputs_ = terms.worstOf_ ? Vector_<String_>{"spot:EQ[A]", "spot:EQ[B]", "vol:EQ[A]"}
+                                                            : Vector_<String_>{"spot", "vol"};
+            auto plainSettings = simulation;
+            plainSettings.secondOrderInputs_.clear();
+            const auto plain = Script::MCSimulation<double>(product, model, paths, {}, plainSettings);
             const auto aad = Script::MCSimulation<AAD::Number_>(product, model, paths, {}, simulation);
             const double pv = plain.aggregated_ / static_cast<double>(paths);
             const double aadPv = aad.aggregated_ / static_cast<double>(paths);
@@ -128,6 +132,11 @@ namespace Dal::Examples::Autocallables {
             for (size_t i = 0; i < aad.names_.size(); ++i) {
                 REQUIRE(std::isfinite(aad.risks_[i]), "autocallable derivatives must be finite");
                 std::cout << std::left << std::setw(42) << aad.names_[i] << std::right << std::setw(20) << ExampleFloat(aad.risks_[i], 6) << '\n';
+            }
+            for (const auto& name : aad.SecondOrderNames()) {
+                const double value = aad.SecondOrder(name);
+                REQUIRE(std::isfinite(value), "autocallable second-order derivatives must be finite");
+                std::cout << std::left << std::setw(42) << "d2_" + name << std::right << std::setw(20) << ExampleFloat(value, 6) << '\n';
             }
             std::cout << std::string(62, '-') << "\nDerivatives hold contract terms fixed; rate/vol/div inputs are decimal units.\n";
             return 0;

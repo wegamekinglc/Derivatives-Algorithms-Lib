@@ -60,15 +60,11 @@ on other toolchains.
 | `<dal-public/src/global.hpp>`              | `InitGlobalData`, `SetEvaluationDate`, `GetEvaluationDate`                                                            |
 | `<dal-public/src/script.hpp>`              | `NewScriptProduct`, `DescribeScriptProduct`, `DebugScriptProduct`, `DebugScriptProductJson`, `DebugScriptProductTree` |
 | `<dal-public/src/models.hpp>`              | `NewBSModelData`, `NewLocalVolSurfaceDataFromIVS`, `NewBSLocalVolModelData`                                           |
-| `<dal-public/src/value.hpp>`               | Monte Carlo value, scalar/weighted/blocked risk, and script diagnostics                                               |
+| `<dal-public/src/value.hpp>`               | Monte Carlo value, named second-order selection, scalar/weighted/blocked risk, and script diagnostics                 |
 | `<dal-public/src/portfoliorisk.hpp>`       | Ordered portfolio axes and owning weighted/Jacobian results                                                           |
-| `<dal-public/src/bumpoveraad.hpp>`         | Shared finite-step direction, step, payload, and recording-budget contracts                                           |
 | `<dal-public/src/calibrationrisk.hpp>`     | Owning common calibration pullback and quote-risk results                                                             |
 | `<dal-public/src/dupireriskrequest.hpp>`   | Sealed financial Dupire-to-quote risk requests and direct bindings                                                    |
-| `<dal-public/src/dupirecurvature.hpp>`     | `PlanDupireScriptCurvature`, `ValueByMonteCarloWithDupireCurvature`                                                   |
-| `<dal-public/src/ratecurvature.hpp>`       | `NewRateCalibration`, `EvaluateRateTradeQuoteCurvature`                                                               |
-| `<dal-public/src/montecarlocurvature.hpp>` | `PlanBlackScholesMonteCarlo`, segmented mean gradients and common-path curvature                                      |
-| `<dal-public/src/lsmccurvature.hpp>`       | `PlanBlackScholesLsmc`, `ValueByBlackScholesLsmcWithCurvature`                                                        |
+| `<dal-public/src/dupirequotesecondorder.hpp>` | Fixed-plan Dupire quote Vega, Volga and Hessian-vector products                                                  |
 | `<dal-public/src/europeanpderisk.hpp>`     | `EuropeanPdeRiskRequest_`, `EvaluateEuropeanPdeRisk`                                                                  |
 | `<dal-public/src/earlyexercisepde.hpp>`    | `EarlyExercisePdeRequest_`, `EvaluateEarlyExercisePde`, owning prices and exercise diagnostics                        |
 | `<dal-public/src/random.hpp>`              | Pseudo/Sobol constructors and uniform/normal matrix fills                                                             |

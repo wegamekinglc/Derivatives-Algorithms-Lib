@@ -86,6 +86,8 @@ void init_bindings_risk(py::module_& m) {
         .def_property_readonly("reported_jacobian", &RiskResult_::ReportedJacobian)
         .def_property_readonly("input_axis", [](const RiskResult_& value) { return CopyRiskVector(value.InputAxis()); })
         .def_property_readonly("complete_input_axis", [](const RiskResult_& value) { return CopyRiskVector(value.CompleteInputAxis()); })
+        .def_property_readonly("second_order_names", [](const RiskResult_& value) { return RiskTextVector(value.SecondOrderNames()); })
+        .def_property_readonly("second_order_values", [](const RiskResult_& value) { return CopyRiskVector(value.SecondOrderValues()); })
         .def_property_readonly("provenance", [](const RiskResult_& value) { return value.Provenance(); })
         .def_property_readonly("legacy_values", &LegacyValues);
 

@@ -10,7 +10,7 @@ Structured payoffs and their script representation, pricing and sensitivities.
 
 | Program                                                  | Build target                  | Shows                                                                |
 |----------------------------------------------------------|-------------------------------|----------------------------------------------------------------------|
-| [autocallables](products/autocallables/)                 | `autocallables` (builds ten)  | Ten autocallable structures, double prices and smoothed AAD risk     |
+| [autocallables](products/autocallables/)                 | `autocallables` (builds ten)  | Ten structures with double prices, AAD Greeks and selected second-order risk |
 | [average_option_script](products/average_option_script/) | `average_option_script`       | Arithmetic-average call: conditional quadrature, Monte Carlo and AAD |
 | [basket_mc](products/basket_mc/)                         | `basket_mc`                   | Two-asset basket call and a conditional Black reference              |
 | [digital](products/digital/)                             | `digital`                     | Digital option pricing and sensitivities                             |
@@ -48,7 +48,8 @@ reproduce the published spot and forward payer swap values under the 0.762% and
 The [market F/D workflow](models/market_iv_local_vol/) builds as
 `dal_market_iv_local_vol_example`, links only core, and is registered with CTest
 and installed under `bin`. It prints fit residuals, identities, vanilla prices,
-forward/DF checks and preparation counters. It builds with public and bindings off.
+forward/DF checks and preparation counters. This specialized model is price-only;
+second-order MC examples use other supported models. It builds with public and bindings off.
 
 Complex model construction, calibration and pricing with GSR, SLV and hybrid composition.
 
@@ -66,7 +67,7 @@ Numerical methods and comparison results: Monte Carlo, PDEs, AAD, sampling and p
 | Program                                                     | Build target              | Shows                                                                         |
 |-------------------------------------------------------------|---------------------------|-------------------------------------------------------------------------------|
 | [aad](methods/aad/)                                         | `aad`                     | Native AAD and analytic Black Greeks                                          |
-| [aad_financial](methods/aad_financial/)                     | `aad_financial`           | Weighted and blocked risk, shared portfolios, segmented MC and LSMC curvature |
+| [aad_financial](methods/aad_financial/)                     | `aad_financial`           | Weighted/blocked risk, shared portfolios and selected MC second-order risk |
 | [aad_operators](methods/aad_operators/)                     | `aad_operators`           | Recorded solves and roots, structural Jacobians and HVPs                      |
 | [aad_second_order](methods/aad_second_order/)               | `aad_second_order`         | Pointwise Black–Scholes Gamma, Vanna, Volga and HVPs                           |
 | [american_put_mc](methods/american_put_mc/)                 | `american_put_mc`         | Compare LSMC early exercise with European and PDE references                  |
@@ -78,7 +79,7 @@ Numerical methods and comparison results: Monte Carlo, PDEs, AAD, sampling and p
 | [excelwriter](methods/excelwriter/)                         | `excelwriter`             | Export numerical results to Excel (MSVC and Office only)                      |
 | [fix_mc](methods/fix_mc/)                                   | `fix_mc`                  | Monte Carlo scenarios with historical and simulated fixings                   |
 | [sobol](methods/sobol/)                                     | `sobol`                   | Sobol quasi-random sampling                                                   |
-| [vanilla](methods/vanilla/)                                 | `vanilla`                 | Compare analytic, Monte Carlo, finite-difference and AAD results              |
+| [vanilla](methods/vanilla/)                                 | `vanilla`                 | Compare analytic and Monte Carlo prices, Delta, Vega, Gamma and Volga        |
 
 ## Build and run
 

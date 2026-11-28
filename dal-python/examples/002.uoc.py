@@ -42,7 +42,13 @@ elif model_name == "local_vol":
 else:
     raise ValueError(f"{model_name} is not a supported model type")
 
-res = MonteCarlo_Value(product, model, n_paths, rsg, use_bb, True)
+second_order = ["spot", "vol"] if model_name == "bs" else ["spot:EQ[UOC]", "STRIKE"]
+res = MonteCarlo_ValueWithSettings(
+    product,
+    model,
+    n_paths,
+    simulation=MonteCarloSettings_(smooth=0.1, second_order_inputs=second_order),
+)
 vega = 0.0
 rows = []
 for k, v in res.items():

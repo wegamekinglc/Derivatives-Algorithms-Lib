@@ -66,4 +66,7 @@ namespace Dal {
 
         THROW("can't find matched model type");
     }
+
+    extern template std::unique_ptr<AAD::Model_<AAD::ForwardOverReverseNumber_>>
+    CreateModel<AAD::ForwardOverReverseNumber_>(const Handle_<ModelData_>& model_data);
 } // namespace Dal
