@@ -2,10 +2,11 @@
 
 #include <cmath>
 #include <cstring>
-#include <future>
 #include <sstream>
 
 #include <dal/math/analytics/detail/conditionalbasketcallrisk.hpp>
+
+#include "second_order_test_support.hpp"
 
 using namespace Dal;
 using namespace Dal::AAD;
@@ -13,6 +14,7 @@ using namespace Dal::AAD;
 namespace {
     using ConditionalBasketDetail::FixedConditionalBasketCall_;
     namespace Tape = SecondOrderDetail;
+    namespace TestSupport = SecondOrderTestSupport;
 
     bool SameBits(double left, double right) { return std::memcmp(&left, &right, sizeof(double)) == 0; }
 
@@ -60,30 +62,29 @@ namespace {
         EXPECT_STREQ(Tape::LastSecondOrderProtection(), reason);
 
         const auto run = [&](const SecondOrderOptions_& options = {}) { return plan.Evaluate(point, direction, options); };
-        const auto cold = std::async(std::launch::async, [&] { return run().Execution().peakTapeBytes_; }).get();
-        const auto hot = std::async(std::launch::async, [&] {
-            const auto reject = [&](size_t cap) {
-                try {
-                    (void)run({{}, cap});
-                    ADD_FAILURE() << "one byte under the exact cap must fail";
-                } catch (const SecondOrderError_& error) {
-                    EXPECT_EQ(error.Reason().Switch(), SecondOrderErrorReason_::Value_::BUDGET_EXCEEDED);
-                    EXPECT_EQ(error.DirectionIndex(), 0U);
-                }
-            };
-            reject(cold - 1);
-            EXPECT_EQ(run({{}, cold}).Execution().peakTapeBytes_, cold);
-            const auto exact = run().Execution().peakTapeBytes_;
-            EXPECT_EQ(run({{}, exact}).Execution().peakTapeBytes_, exact);
-            reject(exact - 1);
-            EXPECT_EQ(run().Execution().peakTapeBytes_, cold);
-            return exact;
-        }).get();
+        const auto cold = TestSupport::RunOnFreshThread(run);
+        const auto coldPeak = cold.Execution().peakTapeBytes_;
+        TestSupport::RunOnFreshThread([&] { TestSupport::ExpectExactTapeCap(run, cold); });
+        TestSupport::RunOnFreshThread([&] { TestSupport::CheckTapeBudgetFailure(run, coldPeak); });
+
+        const auto hot = TestSupport::MeasureWarmTape(run);
+        const auto hotPeak = hot.Execution().peakTapeBytes_;
+        TestSupport::RunOnFreshThread([&] {
+            (void)run();
+            TestSupport::ExpectExactTapeCap(run, hot);
+        });
+        TestSupport::RunOnFreshThread([&] {
+            (void)run();
+            TestSupport::CheckTapeBudgetFailure(run, hotPeak);
+            const auto recovered = run();
+            EXPECT_EQ(recovered.Execution().peakTapeBytes_, coldPeak);
+            TestSupport::ExpectSameValues(recovered, cold);
+        });
         std::ostringstream observed;
         observed << std::hexfloat << actual.DirectionalDerivatives()[0];
         testing::Test::RecordProperty("directional", observed.str());
-        testing::Test::RecordProperty("cold_cap", std::to_string(cold));
-        testing::Test::RecordProperty("hot_cap", std::to_string(hot));
+        testing::Test::RecordProperty("cold_cap", std::to_string(coldPeak));
+        testing::Test::RecordProperty("hot_cap", std::to_string(hotPeak));
     }
 
     FixedConditionalBasketCall_::Nodes_ AbsorbingNodes() {

@@ -8,12 +8,15 @@
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/aad/secondorder.hpp>
 
+#include "second_order_test_support.hpp"
+
 using namespace Dal;
 using namespace Dal::AAD;
 
 namespace {
     using Reason = SecondOrderErrorReason_::Value_;
     using Stage = SecondOrderStage_::Value_;
+    namespace TestSupport = SecondOrderTestSupport;
 
     template <class F_> void CheckError(const F_& evaluate, Reason reason, Stage stage, std::optional<size_t> row = {}) {
         try {
@@ -217,17 +220,16 @@ TEST(AADSecondOrderTest, CountsForwardAndReverseProtectionAndBudgetsProtectedScr
         const SecondOrderNumber_ scaled = square * 1e8;
         return scaled * 1e8;
     };
-    const auto reverse = [&](std::optional<size_t> cap) {
-        return std::async(std::launch::async, [&, cap] { return EvaluateSecondOrder(reversePrice, {0.0}, Matrix_<>(1, 1, 1e-20), {{}, cap}); }).get();
+    const auto reverse = [&](const SecondOrderOptions_& options = {}) {
+        return TestSupport::RunOnFreshThread([&] { return EvaluateSecondOrder(reversePrice, {0.0}, Matrix_<>(1, 1, 1e-20), options); });
     };
-    const auto protectedRisk = reverse({});
+    const auto protectedRisk = reverse();
     EXPECT_DOUBLE_EQ(protectedRisk.HessianProducts()(0, 0), 2e-4);
     EXPECT_EQ(protectedRisk.Execution().safePathActivations_, 1U);
     EXPECT_EQ(protectedRisk.Execution().recordings_, 2U);
     EXPECT_EQ(protectedRisk.Execution().reverseSweeps_, 2U);
-    const size_t exact = protectedRisk.Execution().peakTapeBytes_;
-    EXPECT_DOUBLE_EQ(reverse(exact).HessianProducts()(0, 0), 2e-4);
-    CheckError([&] { (void)reverse(exact - 1); }, Reason::BUDGET_EXCEEDED, Stage::REVERSE, 0);
+    TestSupport::ExpectExactTapeCap(reverse, protectedRisk);
+    TestSupport::CheckTapeBudgetFailure(reverse, protectedRisk.Execution().peakTapeBytes_, Stage::REVERSE);
 }
 
 TEST(AADSecondOrderTest, ValidatesRequestedZeroDirectionsAndTrueOverflow) {
@@ -282,34 +284,36 @@ TEST(AADSecondOrderTest, SeparatesBudgetAdmissionAndGrowthOverlap) {
     };
     const Matrix_<> direction(1, 1, 1.0);
     const auto cold = [&](const SecondOrderOptions_& options) {
-        return std::async(std::launch::async,
-                          [&, options] {
-                              EXPECT_EQ(NativeThread::retainedTape, nullptr);
-                              auto value = EvaluateSecondOrder(longPrice, {1.0}, direction, options);
-                              EXPECT_EQ(NativeThread::retainedTape, nullptr);
-                              return value;
-                          })
-            .get();
+        return TestSupport::RunOnFreshThread([&] {
+            EXPECT_EQ(NativeThread::retainedTape, nullptr);
+            auto value = EvaluateSecondOrder(longPrice, {1.0}, direction, options);
+            EXPECT_EQ(NativeThread::retainedTape, nullptr);
+            return value;
+        });
     };
     const auto first = cold({});
     EXPECT_EQ(first.Execution().numericPayloadBytes_, SecondOrderPayloadBytes(1, 1));
     EXPECT_GT(first.Execution().peakTapeBytes_, first.Execution().retainedTapeBytes_);
     const auto exact = cold({first.Execution().numericPayloadBytes_, first.Execution().peakTapeBytes_});
-    EXPECT_DOUBLE_EQ(exact.Value(), first.Value());
-    CheckError([&] { (void)cold({{}, first.Execution().peakTapeBytes_ - 1}); }, Reason::BUDGET_EXCEEDED, Stage::RECORDING, 0);
+    EXPECT_EQ(exact.Execution().numericPayloadBytes_, first.Execution().numericPayloadBytes_);
+    EXPECT_EQ(exact.Execution().peakTapeBytes_, first.Execution().peakTapeBytes_);
+    TestSupport::ExpectSameValues(exact, first);
+    TestSupport::CheckTapeBudgetFailure(cold, first.Execution().peakTapeBytes_, Stage::RECORDING);
     CheckError([&] { (void)cold({first.Execution().numericPayloadBytes_ - 1, {}}); }, Reason::BUDGET_EXCEEDED, Stage::VALIDATION);
     CheckError([&] { (void)cold({{}, 0}); }, Reason::BUDGET_EXCEEDED, Stage::RECORDING, 0);
     CheckError([] { (void)SecondOrderPayloadBytes(0, 0); }, Reason::INVALID_INPUT, Stage::VALIDATION);
     CheckError([] { (void)EvaluateSecondOrder(square, {1.0}, Matrix_<>()); }, Reason::INVALID_INPUT, Stage::VALIDATION);
-    const auto warm = EvaluateSecondOrder(longPrice, {1.0}, direction);
-    EXPECT_GT(SecondOrderDetail::LastSecondOrderLogicalPeak(), 64U * 1024U);
-    EXPECT_LE(warm.Execution().retainedTapeBytes_, 8U * 1024U * 1024U);
-    const auto tiny = EvaluateSecondOrder(square, {1.0}, direction);
-    EXPECT_LE(SecondOrderDetail::LastSecondOrderLogicalPeak(), 64U * 1024U);
-    EXPECT_LE(tiny.Execution().retainedTapeBytes_, 256U * 1024U);
-    const auto constrained = EvaluateSecondOrder(square, {1.0}, direction, {{}, 4096});
-    EXPECT_LE(constrained.Execution().peakTapeBytes_, 4096U);
-    EXPECT_LE(constrained.Execution().retainedTapeBytes_, 4096U);
+    TestSupport::RunOnFreshThread([&] {
+        const auto large = EvaluateSecondOrder(longPrice, {1.0}, direction);
+        EXPECT_GT(SecondOrderDetail::LastSecondOrderLogicalPeak(), 64U * 1024U);
+        EXPECT_LE(large.Execution().retainedTapeBytes_, 8U * 1024U * 1024U);
+        const auto tiny = EvaluateSecondOrder(square, {1.0}, direction);
+        EXPECT_LE(SecondOrderDetail::LastSecondOrderLogicalPeak(), 64U * 1024U);
+        EXPECT_LE(tiny.Execution().retainedTapeBytes_, 256U * 1024U);
+        const auto constrained = EvaluateSecondOrder(square, {1.0}, direction, {{}, 4096});
+        EXPECT_LE(constrained.Execution().peakTapeBytes_, 4096U);
+        EXPECT_LE(constrained.Execution().retainedTapeBytes_, 4096U);
+    });
 }
 
 TEST(AADSecondOrderTest, RejectsStaleHandlesBeforeReadingSlots) {

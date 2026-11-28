@@ -4,10 +4,11 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
-#include <future>
 #include <limits>
 
 #include <dal/math/analytics/detail/spotcallrisk.hpp>
+
+#include "second_order_test_support.hpp"
 
 using namespace Dal;
 using namespace Dal::AAD;
@@ -17,6 +18,7 @@ namespace {
     using Reason = SecondOrderErrorReason_::Value_;
     using Stage = SecondOrderStage_::Value_;
     namespace Tape = SecondOrderDetail;
+    namespace TestSupport = SecondOrderTestSupport;
 
     const FixedSpotCall_ CALL(100.0, 1.7, 0.03, 0.01);
     const Vector_<> POINT{103.0, 0.24};
@@ -174,28 +176,46 @@ TEST(SpotCallSecondOrderTest, PreservesBothWeightsWhenAxesRepeatTheSameSlot) {
 
 TEST(SpotCallSecondOrderTest, EnforcesExactCapsAndPreservesFirstFailureWhenCleanupAlsoFails) {
     for (double seed : {1.0, 0x1p30}) {
+        SCOPED_TRACE(seed);
         Matrix_<> direction(1, 2, 0.0);
         direction(0, 0) = seed;
         const auto run = [&](const SecondOrderOptions_& options = {}) { return CALL.Evaluate(POINT, direction, options); };
-        const auto cold = std::async(std::launch::async, [&] { return run().Execution().peakTapeBytes_; }).get();
-        std::async(std::launch::async, [&] {
-            CheckError([&] { (void)run({{}, cold - 1}); }, Reason::BUDGET_EXCEEDED, Stage::REVERSE, 0);
-            EXPECT_EQ(run({{}, cold}).Execution().peakTapeBytes_, cold);
-            const auto hot = run().Execution().peakTapeBytes_;
-            EXPECT_EQ(run({{}, hot}).Execution().peakTapeBytes_, hot);
+        const auto cold = TestSupport::RunOnFreshThread(run);
+        const auto coldPeak = cold.Execution().peakTapeBytes_;
+        TestSupport::RunOnFreshThread([&] { TestSupport::ExpectExactTapeCap(run, cold); });
+        TestSupport::RunOnFreshThread([&] { TestSupport::CheckTapeBudgetFailure(run, coldPeak, Stage::REVERSE); });
+
+        const auto hot = TestSupport::MeasureWarmTape(run);
+        const auto hotPeak = hot.Execution().peakTapeBytes_;
+        TestSupport::RunOnFreshThread([&] {
+            (void)run();
+            TestSupport::ExpectExactTapeCap(run, hot);
+        });
+        const auto first = TestSupport::RunOnFreshThread([&] {
+            (void)run();
+            return TestSupport::CheckTapeBudgetFailure(run, hotPeak, Stage::RECORDING);
+        });
+        ASSERT_TRUE(first.has_value());
+        TestSupport::RunOnFreshThread([&] {
+            (void)run();
             {
                 const CleanupFailure_ inject;
-                CheckError([&] { (void)run({{}, hot - 1}); }, Reason::BUDGET_EXCEEDED, Stage::RECORDING, 0);
+                EXPECT_EQ(TestSupport::CheckTapeBudgetFailure(run, hotPeak, Stage::RECORDING), first);
             }
-            EXPECT_EQ(run().Execution().peakTapeBytes_, cold);
+            const auto checkRecovery = [&] {
+                const auto recovered = run();
+                EXPECT_EQ(recovered.Execution().peakTapeBytes_, coldPeak);
+                TestSupport::ExpectSameValues(recovered, cold);
+            };
+            checkRecovery();
             {
                 const CleanupFailure_ inject;
                 CheckError([&] { (void)run(); }, Reason::LIFECYCLE, Stage::CLEANUP);
             }
-            EXPECT_EQ(run().Execution().peakTapeBytes_, cold);
+            checkRecovery();
             const auto payload = SecondOrderPayloadBytes(2, direction.Rows());
             CheckError([&] { (void)run({payload - 1, {}}); }, Reason::BUDGET_EXCEEDED, Stage::VALIDATION);
             EXPECT_EQ(run({payload, {}}).Execution().numericPayloadBytes_, payload);
-        }).get();
+        });
     }
 }

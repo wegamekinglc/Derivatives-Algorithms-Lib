@@ -7,12 +7,15 @@
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/aad/sharedsecondorder.hpp>
 
+#include "second_order_test_support.hpp"
+
 using namespace Dal;
 using namespace Dal::AAD;
 
 namespace {
     using Reason = SecondOrderErrorReason_::Value_;
     using Stage = SecondOrderStage_::Value_;
+    namespace TestSupport = SecondOrderTestSupport;
 
     template <class F_> void CheckError(const F_& function, Reason reason, Stage stage, std::optional<size_t> row = {}) {
         try {
@@ -564,7 +567,7 @@ TEST(AADSharedSecondOrderTest, TestOrdinaryRoundingAndExactCancellationStayShare
 
 TEST(AADSharedSecondOrderTest, TestCaughtRecordingErrorStopsLaterOperationsBeforeTheyAppend) {
     bool attemptedLater = false;
-    std::exception_ptr first;
+    std::optional<TestSupport::ErrorDetails_> first;
     const auto kernel = [&](const auto& x) {
         using T_ = std::decay_t<decltype(x[0])>;
         const T_ prior = x[0] * x[0];
@@ -575,17 +578,21 @@ TEST(AADSharedSecondOrderTest, TestCaughtRecordingErrorStopsLaterOperationsBefor
             try {
                 const T_ invalid = log(x[0]);
                 (void)invalid;
-            } catch (const SecondOrderError_&) {
-                first = std::current_exception();
+            } catch (const SecondOrderError_& error) {
+                EXPECT_EQ(error.Reason().Switch(), Reason::OUTSIDE_DOMAIN);
+                EXPECT_EQ(error.Stage().Switch(), Stage::RECORDING);
+                EXPECT_FALSE(error.DirectionIndex().has_value());
+                EXPECT_PRED_FORMAT2(::testing::IsSubstring, "log requires a positive operand", error.what());
+                first = TestSupport::ErrorDetails(error);
             }
-            EXPECT_TRUE(first);
+            EXPECT_TRUE(first.has_value());
             attemptedLater = true;
             try {
                 const T_ later = x[0] * x[0];
                 (void)later;
                 ADD_FAILURE() << "a failed graph accepted a later operation";
-            } catch (const SecondOrderError_&) {
-                EXPECT_EQ(std::current_exception(), first);
+            } catch (const SecondOrderError_& error) {
+                EXPECT_EQ(std::optional{TestSupport::ErrorDetails(error)}, first);
             }
             EXPECT_EQ(tape->size_, before);
         }
@@ -596,9 +603,7 @@ TEST(AADSharedSecondOrderTest, TestCaughtRecordingErrorStopsLaterOperationsBefor
         (void)EvaluateSharedSecondOrder(kernel, {-1.0}, directions);
         ADD_FAILURE() << "a failed graph published its result";
     } catch (const SecondOrderError_& error) {
-        EXPECT_EQ(std::current_exception(), first);
-        EXPECT_EQ(error.Reason().Switch(), Reason::OUTSIDE_DOMAIN);
-        EXPECT_EQ(error.Stage().Switch(), Stage::RECORDING);
+        EXPECT_EQ(std::optional{TestSupport::ErrorDetails(error)}, first);
     }
     EXPECT_TRUE(attemptedLater);
     EXPECT_DOUBLE_EQ(EvaluateSharedSecondOrder(square, {-1.0}, directions).Value(), 1.0);

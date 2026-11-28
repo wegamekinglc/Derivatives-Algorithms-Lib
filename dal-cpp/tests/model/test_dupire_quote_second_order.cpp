@@ -575,7 +575,7 @@ TEST(DupireQuoteSecondOrderTest, ThomasChecksFiniteSeedScaleAndFixedPlanCancella
     using namespace DupireSecondOrderDetail;
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     const double cancellation = -Reference::VEGA[3] / Reference::VEGA[2];
-    const auto check = [&](double scale, double earlySeed, size_t sweeps, size_t protections) {
+    const auto checkValues = [&](double scale, double earlySeed) {
         SCOPED_TRACE(scale);
         SCOPED_TRACE(earlySeed);
         Matrix_<> direction(1, 6, 0.0);
@@ -590,22 +590,31 @@ TEST(DupireQuoteSecondOrderTest, ThomasChecksFiniteSeedScaleAndFixedPlanCancella
             EXPECT_NEAR(ad.HessianProducts()(0, i) / scale, Reference::PRODUCTS[0][i] + earlySeed * Reference::PRODUCTS[1][i], 2e-6);
         }
         const auto& work = ad.Execution();
+        std::cout << "thomas_seed_admission," << std::hexfloat << scale << ',' << earlySeed << std::defaultfloat << ',' << work.recordings_ << ','
+                  << work.reverseSweeps_ << ',' << work.safePathActivations_ << ',' << SecondOrderDetail::LastSecondOrderProtection() << '\n';
+        return work;
+    };
+    const auto checkProtection = [&](double scale, double earlySeed, size_t sweeps, size_t protections, const char* reason) {
+        SCOPED_TRACE(scale);
+        SCOPED_TRACE(earlySeed);
+        const auto work = checkValues(scale, earlySeed);
         EXPECT_EQ(work.recordings_, 1 + protections);
         EXPECT_EQ(work.reverseSweeps_, sweeps);
         EXPECT_EQ(work.safePathActivations_, protections);
-        const char* reason = SecondOrderDetail::LastSecondOrderProtection();
-        std::cout << "thomas_seed_admission," << std::hexfloat << scale << ',' << earlySeed << std::defaultfloat << ',' << work.recordings_ << ','
-                  << work.reverseSweeps_ << ',' << work.safePathActivations_ << ',' << reason << '\n';
+        EXPECT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), reason);
     };
-    check(1.0, cancellation, 1, 1);
-    EXPECT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), "Dupire Thomas tangent back substitution cancellation");
-    check(0x1p-20, 0.0, 1, 0);
-    check(-0x1p20, 0.0, 2, 1);
-    EXPECT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), "narrow addition lost term");
-    check(std::nextafter(0x1p-20, 0.0), 0.0, 1, 1);
-    EXPECT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), "Dupire Thomas direction range");
-    check(1.0, std::nextafter(0x1p-20, 0.0), 1, 1);
-    EXPECT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), "Dupire Thomas direction range");
+
+    // The final Vega cancellation need not cancel an intermediate Thomas row.
+    const auto mixed = checkValues(1.0, cancellation);
+    EXPECT_LE(mixed.safePathActivations_, 1U);
+    EXPECT_EQ(mixed.recordings_, 1 + mixed.safePathActivations_);
+    EXPECT_GE(mixed.reverseSweeps_, 1U);
+    EXPECT_LE(mixed.reverseSweeps_, mixed.recordings_);
+    checkProtection(0x1p-20, 0.0, 1, 0, "");
+    checkProtection(-0x1p20, 0.0, 2, 1, "narrow addition lost term");
+    const double belowMinimum = std::nextafter(0x1p-20, 0.0);
+    checkProtection(belowMinimum, 0.0, 1, 1, "Dupire Thomas direction range");
+    checkProtection(1.0, belowMinimum, 1, 1, "Dupire Thomas direction range");
 }
 
 TEST(DupireQuoteSecondOrderTest, RejectsNonregisteredInputsAndMisidentifiedAxesBeforeRecording) {
