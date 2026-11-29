@@ -105,8 +105,14 @@ Verified native `/1` and `/2` contracts also have a separate fixed-contract
 Price [quote-risk workflow](#same-source-script-curve-quote-risk): register all
 fit and prospective PV tables in `compounded_ois` before calibration. Full and
 PV-only require a square full-rank EXACT root and matching frozen context.
-An unregistered/rebound PV, live-quote payoff, non-Price measure or stale context
-returns owning Unavailable diagnostics; numeric getters reject access.
+The Price entry returns owning Unavailable diagnostics for unregistered or
+rebound PVs, live-quote payoffs, non-Price measures or stale contexts. For
+the decimal par rate and signed bp/bp sensitivities, call
+`CompoundedOisParRate_ValueWithQuoteRisk(instrument, tables, snapshot, context)`.
+Pass an optional `request=dal.CompoundedOisParRateRequest_(quote_ids=[...])`
+to select quotes in caller order. Check `result.available` before reading
+`result.par_rate` or `result.sensitivity_bp_per_bp`. See the
+[registered risk contract](../ccy-curves/compounded-ois.md#registered-price-and-parrate-quote-risk).
 ON/ON2 remain unsupported by general script/MC and legacy tenor staging.
 
 `CompoundedOis_Get_ObservationSchedule(tables)` returns a 22-column table.
@@ -507,6 +513,8 @@ same-axis mid/bid/ask set. `MarketIvSurfaceAsLegacyIVS(snapshot)` accepts only
 explicit `FLAT_CARRY`; inherited legacy LocalVol remains finite differences.
 See the [method and defaults](../models/market-iv-surface.md) for the global
 certificate's scope, local fitting/quality limits, budgets and model boundaries.
+For paired script PV after refitting the surface and rebuilding the model, see
+[script PV quote risk](../models/market-iv-surface.md#script-pv-quote-risk-in-the-sdk-python-and-excel).
 
 ## Market-grid local-volatility Monte Carlo
 
@@ -1059,16 +1067,16 @@ deposit example covering the batch and aggregation calls is in the
 
 ## Python quote-space DV01
 
-Python exposes `RateQuoteRiskProvenanceConfig_`, all four supported provenance
-builders, and `AggregateRatePortfolioQuoteRisk` as keyword-only calls. They
-release the GIL around native construction or aggregation and return read-only
-objects. The axis/state fingerprint schemes, stable availability reasons,
-price-per-decimal and DV01 units, and `UnconvertedByActualPvCcy` policy are
-identical to C++.
+The five provenance builders take a `RateQuoteRiskProvenanceConfig_` that
+binds calibration blocks to market components. The builders and
+`AggregateRatePortfolioQuoteRisk` are keyword-only, release the GIL around native
+work, and return read-only results. The fingerprints, availability reasons,
+price-per-decimal and DV01 units, and `UnconvertedByActualPvCcy` policy match C++.
 
 Read `source.state.scheme` for the actual state domain: `/3` for single-curve
-and both XCCY kinds, `/4` for generic joint calibration. The historical
-`RateQuoteRiskStateFingerprintScheme()` still returns `/1`. Exact valuation and
+and both XCCY kinds, `/4` for generic joint and sequential same-currency
+multi-curve calibration. The historical `RateQuoteRiskStateFingerprintScheme()`
+still returns `/1`. Exact valuation and
 fixing fractions, including unused history, participate in identity. Historical
 `/1` and `/2` sources remain inspectable metadata but cannot be matched or used
 for live aggregation/pullback. Native scheme and snapshot errors propagate as
@@ -1081,8 +1089,13 @@ prints both fingerprints, the policy, and every bucket. The
 [joint XCCY example](../../dal-python/examples/007.xccy_joint_calibration.py) also
 constructs joint provenance. The [generic joint example](../../dal-python/examples/010.generic_joint_quote_risk.py)
 uses constructible spec/options, `CalibrateJointMultiCurveBundle`, owning result
-curves, and `BuildJointMultiCurveQuoteRiskProvenance`. Ordinary staged
-multi-curve chain rules remain outside the supported Python surface.
+curves, and `BuildJointMultiCurveQuoteRiskProvenance`. For sequential
+same-currency discount and forward stages, call
+`CalibrateMultiCurveBundle(spec, record_quote_risk=True)`. Build the market
+with the fitted curves, bind `stage:0` and `stage:1` to their market component
+keys, then call
+`BuildStagedMultiCurveQuoteRiskProvenance(result=fit, bound_market=market, config=config)`.
+See the [sequential calibration contract](../yield-curves/construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting).
 
 `Storable_` exposes read-only `name` and `type` properties, and the native
 `YieldCurve_` / `CurveBlock_` / `Bag_` hierarchy is bound for archive

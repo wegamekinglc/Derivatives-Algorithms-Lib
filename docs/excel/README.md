@@ -74,11 +74,15 @@ Getters copy owning data and perform no valuation; settled rates remain blank.
 Native partials retain native units. Verified `/1` and `/2` contracts also use
 the [fixed-contract quote-risk workflow](#same-source-script-curve-quote-risk)
 after all fit/PV preparations are registered before calibration. Snapshot and
-each PV have separate availability checks; live-quote, non-Price, stale or
-unregistered-PV requests retain owning Unavailable diagnostics, and their
-numeric getters reject access. Raw units retain currency and actual N;
-signed DV01 is `raw*1e-4`. General script/MC and legacy tenor staging still
-reject ON/ON2. Session handles are not calibration replay archives; rebuild
+each PV have separate availability checks. The Price entry retains owning
+Unavailable diagnostics for live-quote payoffs, non-Price measures, stale
+contexts and unregistered PVs. Raw units retain currency and actual N, and
+signed DV01 is `raw*1e-4`. For the decimal par rate and signed bp/bp slopes,
+use `COMPOUNDEDOISPARRATE.VALUEWITHQUOTERISK(instrument,tables,snapshot,context)`
+and read the summary and sensitivity spills. See the
+[registered risk contract](../ccy-curves/compounded-ois.md#registered-price-and-parrate-quote-risk).
+General script/MC and legacy tenor staging still reject ON/ON2.
+Session handles do not archive fit or snapshot state. Rebuild
 the XLL with matching core/public headers and libraries after layout changes.
 
 The native OPER tests are `CompoundedOisNativeExcelTest.*`. For real Excel,
@@ -846,11 +850,11 @@ native budgets exclude worksheet cells and getter copies. Failed fits retain
 diagnostics but snapshot access returns the existing Excel error text.
 
 The [method guide](../models/market-iv-surface.md) defines continuous certificate
-scope, local-fit limitations, all defaults and compatibility. Excel's old
-BS/Merton `DUPIRECALIBRATION.NEW` dispatch does not accept a market snapshot
-as a legacy IVS; analytic grid export is the new path. The four native Windows
-OPER/XLL regression tests remain unexecuted locally and require final-head CI;
-portable/shim checks do not establish Windows execution.
+scope, local-fit limitations, defaults and compatibility. Use
+`MARKETIVDUPIRERESULT.GET.SURFACE` for analytic grid export. For paired script PV
+after refitting quotes, see the
+[script PV quote-risk worksheet entry points](../models/market-iv-surface.md#script-pv-quote-risk-in-the-sdk-python-and-excel)
+and the [Windows Excel runner](../../dal-excel/tests/windows/run-market-iv-script-refit.py).
 
 ## Dupire quote risk
 
@@ -1187,11 +1191,13 @@ DV01 is price per `+1 bp`. Rows remain separated by actual PV currency under
 `UnconvertedByActualPvCcy`, with no FX conversion. A paste-ready worksheet
 recipe is in [dal-excel/examples/008.quote_risk.md](../../dal-excel/examples/008.quote_risk.md).
 
-New factories report state `/3` for single-curve and both XCCY kinds, and `/4`
-for generic joint provenance. `CALIBRATIONPULLBACK.GET.PROVENANCE` exposes the
-actual `state_scheme`; axis domains and spill columns are unchanged. State
-identity includes exact valuation and every fixing fraction. Historical `/1`
-and `/2` sources are metadata only: live aggregation reports
+Provenance uses axis `/1` and state `/3` for single-curve and both XCCY kinds,
+and axis `/2` and state `/4` for generic joint and sequential same-currency
+multi-curve kinds. `CALIBRATIONPULLBACK.GET.PROVENANCE` exposes `state_scheme`
+for admitted dense curve sources. The sequential block mapping is supported by
+the portfolio spill and returns `QUOTE_RISK_DENSE_MAPPING_REQUIRED` in the
+pullback constructor. State identity includes exact valuation and every fixing
+fraction. For historical `/1` and `/2` sources, live aggregation reports
 `QUOTE_RISK_STATE_SCHEME_NOT_SUPPORTED`, and pullback constructors/execution
 report the native error without replacing the caller's output handle. Correct
 retries remain valid. No archive or workbook handle restoration protocol is

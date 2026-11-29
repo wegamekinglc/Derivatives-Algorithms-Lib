@@ -498,10 +498,12 @@ proxy.
 The calibration-time provenance freezes:
 
 - the ordered parameter and residual ranges plus coordinate metadata;
-- the effective inverse and tolerance scaling;
+- the effective inverse and tolerance scaling for dense mappings, or the
+  checked own-stage factors and base Jacobians for sequential mappings;
 - a caller-supplied calibration ID and parameter-block-to-market-component map;
 - axis `/1` and state `/3` fingerprints for single-curve and both XCCY kinds;
-- axis `/2` and state `/4` fingerprints for generic joint calibration.
+- axis `/2` and state `/4` fingerprints for generic joint and sequential
+  same-currency multi-curve calibration.
 
 State uses exact date/binary64-fraction time keys. Historical state `/1` and
 `/2` is metadata only; see the
@@ -519,10 +521,10 @@ returns `std::string` so comparison preserves case-sensitive byte identity.
 The dense inverse transform domains are exact single-curve calibration, simultaneous
 domestic/foreign/basis XCCY calibration, staged XCCY basis calibration, and
 [generic joint multi-curve calibration](joint-quote-risk.md) with an
-explicit inverse request. The generic joint domain uses v2 fingerprints and
-defines its underdetermined mapping with a fixed initial-Jacobian affine chart;
-the three existing domains retain v1. Sequential discount and forward stages
-use a [block transpose solve](construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting).
+explicit inverse request. Generic joint calibration defines its
+underdetermined mapping with a fixed initial-Jacobian affine chart.
+Sequential discount and forward stages use a
+[block transpose solve](construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting).
 Dense-only consumers report `QUOTE_RISK_DENSE_MAPPING_REQUIRED` for that mapping.
 The dense transform accepts either `ANALYTIC` or `BUMPED` inverse
 construction; an approximate solve or unavailable inverse remains an explicit
@@ -540,7 +542,8 @@ calibration entry point.
 PV totals and quote buckets are grouped by the trade's actual PV currency under
 `UnconvertedByActualPvCcy`; no FX conversion or cross-currency netting is
 performed. Within one currency and provenance, eligible trade gradients are
-summed before applying the inverse:
+summed before applying the quote mapping. The dense effective inverse gives
+the quote sensitivity $D_i$ and its DV01.
 
 $$
 D_i = \left(\sum_t g_t\right)^{\mathsf T} E_{:,i}/\tau,

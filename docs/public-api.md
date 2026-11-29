@@ -146,11 +146,12 @@ Partials are raw native derivatives. Verified `/1` and `/2` fixed contracts can
 also use the separate [quote-risk snapshot](#same-source-script-curve-quote-risk)
 after all fit and prospective PV tables are registered in `compoundedOis_`
 before calibration. A new/rebound PV requires new evidenced preparation and
-fit context. Price/raw/DV01 retain actual N and direction. The Price entry
-rejects a ParRate request. Core C++ callers can request signed bp/bp
-sensitivities through the snapshot's dedicated
-[`ValueCompoundedOisParRateWithQuoteRisk` entry](ccy-curves/compounded-ois.md#registered-price-and-parrate-quote-risk).
-Both operations require a fixed contract and a matching frozen context.
+fit context. Price/raw/DV01 retain actual N and direction. Call
+`ValueCompoundedOisParRateWithQuoteRisk(instrument, tables, snapshot, context, request)`
+from `dal-public/src/scriptcurvequoterisk.hpp` for the decimal par rate and
+signed bp/bp sensitivities. The optional request selects quote IDs in caller
+order. Both operations require a fixed contract and a matching frozen context.
+See the [registered Price and ParRate risk contract](ccy-curves/compounded-ois.md#registered-price-and-parrate-quote-risk).
 
 Prepared tables and results own passive data; C++ references require their
 owner to remain alive. Verified `/2` preparation archives do not persist fit

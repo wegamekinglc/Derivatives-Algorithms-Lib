@@ -854,12 +854,14 @@ Register every fit and prospective PV table in `compounded_ois` before
 calibration. Verified `/1` and `/2` contracts use the same owning
 `ScriptCurveQuoteRiskSnapshot_New` and
 `CalibrationInstrument_ValueWithQuoteRisk` entries for square full-rank
-EXACT roots. Full/PV-only admission and each PV's availability are separate;
-stale contexts, unregistered/rebound PVs, live-quote payoffs and non-Price
-measures return owning Unavailable diagnostics. Numeric getters reject
-unavailable values. K/N/source stay fixed, raw units are currency per decimal
-quote rate and signed DV01 is raw times `1e-4`. General MC and legacy tenor
-staging still reject ON/ON2.
+EXACT roots. Check snapshot risk availability and each PV's availability
+separately. The Price entry reports stale contexts, unregistered or rebound PVs,
+live-quote payoffs and non-Price measures through owning diagnostics. K/N/source
+stay fixed. Raw units are currency per decimal quote rate and signed DV01 is raw
+times `1e-4`. Use `CompoundedOisParRate_ValueWithQuoteRisk` for the decimal
+par rate and signed bp/bp sensitivities. See the
+[registered risk contract](../docs/ccy-curves/compounded-ois.md#registered-price-and-parrate-quote-risk).
+General MC and legacy tenor staging still reject ON/ON2.
 
 Run the four-mode example from the repository root with a matching module:
 
@@ -1114,19 +1116,21 @@ rates and checks every PV and node derivative against ordinary pricing.
 Freeze calibration provenance with
 `BuildSingleCurveQuoteRiskProvenance`,
 `BuildJointXccyQuoteRiskProvenance`,
-`BuildStagedXccyBasisQuoteRiskProvenance`, or
-`BuildJointMultiCurveQuoteRiskProvenance`, then call
+`BuildStagedXccyBasisQuoteRiskProvenance`,
+`BuildJointMultiCurveQuoteRiskProvenance` or
+`BuildStagedMultiCurveQuoteRiskProvenance`, then call
 `AggregateRatePortfolioQuoteRisk(trades=..., market=..., provenances=...)`.
-All five functions are keyword-only, release the GIL around native work, and
-return read-only results.
+These calls are keyword-only, release the GIL around native work, and return
+read-only results.
 
 Each bucket contains its calibration/axis identity, ordered quote coordinate,
 actual PV currency, `d_pv_d_decimal_quote`, and `dv01`. The former is price per
 `+1.0` decimal quote move; `dv01` is price per `+1 bp` and therefore equals the
 former times `1e-4`. Axis/state schemes are
 `dal.quote-risk-axis/1+jcs+sha256` and
-`dal.quote-risk-state/3+jcs+sha256` for the three existing domains. Generic joint
-provenance uses axis `/2` and state `/4`; fingerprint values begin with `sha256:`.
+`dal.quote-risk-state/3+jcs+sha256` for single-curve and both XCCY kinds.
+Generic joint and sequential same-currency multi-curve provenance use axis
+`/2` and state `/4`. Fingerprint values begin with `sha256:`.
 Read the actual domain from `provenance.state.scheme`. Historical state `/1` and
 `/2` is metadata only; rebuild from precise inputs before live use. See the
 [migration contract](../docs/public-api.md#exact-quote-risk-state-and-historical-migration).
