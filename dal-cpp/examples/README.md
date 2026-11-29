@@ -69,7 +69,7 @@ Numerical methods and comparison results: Monte Carlo, PDEs, AAD, sampling and p
 | [aad](methods/aad/)                                         | `aad`                     | Native AAD and analytic Black Greeks                                          |
 | [aad_financial](methods/aad_financial/)                     | `aad_financial`           | Weighted/blocked risk, shared portfolios and selected MC second-order risk |
 | [aad_operators](methods/aad_operators/)                     | `aad_operators`           | Recorded solves and roots, structural Jacobians and HVPs                      |
-| [aad_second_order](methods/aad_second_order/)               | `aad_second_order`         | Pointwise Black–Scholes Gamma, Vanna, Volga and HVPs                           |
+| [aad_second_order](methods/aad_second_order/)               | `aad_second_order`         | Single-direction Volga and shared Black–Scholes Gamma, Vanna, Volga and HVPs |
 | [lsmc_second_order](methods/lsmc_second_order/)             | `lsmc_second_order`        | Frozen-policy second-order risk for a Bermudan put and swaption               |
 | [american_put_mc](methods/american_put_mc/)                 | `american_put_mc`         | Compare LSMC early exercise with European and PDE references                  |
 | [concurrency](methods/concurrency/)                         | `concurrency`             | Compare serial and parallel execution                                         |
