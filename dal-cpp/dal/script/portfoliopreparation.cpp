@@ -96,6 +96,8 @@ namespace Dal::Script::Detail {
         const auto sealed = portfolio;
         REQUIRE2(sealed, "InvalidScriptPortfolio: portfolio must not be null; field=portfolio", ScriptError_);
         REQUIRE2(numPaths > 0, "InvalidPortfolioPaths: path count must be positive; field=numPaths", ScriptError_);
+        REQUIRE2(simulation.secondOrderInputs_.empty(), "UnsupportedSecondOrder: portfolio valuation does not project second_order_inputs",
+                 ScriptError_);
         const auto settings = ResolveValuationSettings(valuation);
         const auto execution = simulation;
         const auto admission = beforeHistory;

@@ -487,7 +487,8 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
                    lsmc_pricing_seed=None, lsmc_policy_risk_mode="Frozen",
                    lsmc_policy_bump_relative=0.001, normal_precision="Default",
                    lsmc_checkpoint_block_events=None, lsmc_training_memory_mb=None,
-                   second_order_inputs=[])
+                   second_order_inputs=[],
+                   lsmc_second_order_recording_capacity_budget_bytes=None)
 ```
 
 | Field                                     | Accepted input / default                                                                                        | Property result                     |
@@ -509,6 +510,11 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
 | `lsmc_policy_risk_mode`                   | Exact `Frozen` (default) or `RetrainedBump`; the latter requires AAD                                            | `str`                               |
 | `lsmc_policy_bump_relative`               | Finite Python `int` / `float` in `(0, 0.1]`, excluding bool and enums; default `0.001`                          | `float`                             |
 | `second_order_inputs`                     | List/tuple of unique model/script parameter names; default `[]` computes no second-order risks                    | Detached `list[str]`                |
+
+`lsmc_second_order_recording_capacity_budget_bytes` takes a nonnegative integer
+or `None`. It caps the recording capacity and cleanup reserve of each
+frozen-policy second-order replay batch. See the
+[Bermudan examples](../docs/examples.md#frozen-policy-bermudan-risk).
 
 `lsmc_checkpoint_block_events` and `lsmc_training_memory_mb` accept the same
 positive integer inputs as `lsmc_training_paths` and default to `None`.

@@ -38,6 +38,7 @@ set(DAL_EXAMPLE_TARGETS
     aad_operators
     aad_financial
     aad_second_order
+    lsmc_second_order
     digital
     concurrency
     curve_calibration

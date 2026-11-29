@@ -9,6 +9,7 @@ add_subdirectory(european_fd)
 add_subdirectory(early_exercise_pde_risk)
 add_subdirectory(european_mc)
 add_subdirectory(fix_mc)
+add_subdirectory(lsmc_second_order)
 add_subdirectory(sobol)
 add_subdirectory(vanilla)
 

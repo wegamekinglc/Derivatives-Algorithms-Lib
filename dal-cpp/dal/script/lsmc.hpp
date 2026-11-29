@@ -162,4 +162,5 @@ namespace Dal::Script {
     //  adjoint of that policy's fuzzy price. RetrainedBump also adds a common-path
     //  finite secant of regenerated policies for model and script-constant inputs.
     SimResults_ MCLsmcAadSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths);
+    SimResults_ MCLsmcSecondOrderSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths);
 } // namespace Dal::Script

@@ -298,11 +298,12 @@ namespace Dal::Script {
         size_t batchSize_;
 
     public:
-        BatchPlan_(size_t nPaths, size_t nThreads) : nPaths_(nPaths), batchSize_(0) {
+        BatchPlan_(size_t nPaths, size_t nThreads, size_t maxBatchSize = BATCH_SIZE) : nPaths_(nPaths), batchSize_(0) {
             REQUIRE(nThreads > 0, "number of Monte Carlo threads must be positive");
+            REQUIRE(maxBatchSize > 0, "maximum Monte Carlo batch size must be positive");
             if (nPaths_ > 0) {
                 const size_t pathsPerThread = nPaths_ / nThreads + static_cast<size_t>(nPaths_ % nThreads != 0);
-                batchSize_ = std::min(BATCH_SIZE, pathsPerThread);
+                batchSize_ = std::min(maxBatchSize, pathsPerThread);
             }
         }
 
@@ -1473,7 +1474,6 @@ namespace Dal::Script {
             ValidateAADHistory(product);
             REQUIRE2(nPaths > 0, "InvalidPathCount: number of paths must be positive", ScriptError_);
             REQUIRE2(settings.compiled_.value_or(DEFAULT_COMPILED), "UnsupportedSecondOrder: compiled evaluation is required", ScriptError_);
-            REQUIRE2(!RequiresLsmc(product), "UnsupportedSecondOrder: live EXERCISE products are not supported", ScriptError_);
             REQUIRE2(!settings.usePassiveConstants_, "UnsupportedSecondOrder: passive constants are not available", ScriptError_);
         }
     } // namespace Detail
@@ -1525,6 +1525,16 @@ namespace Dal::Script {
         std::transform(values.risks_.begin(), values.risks_.end(), values.risks_.begin(), normalize);
         std::transform(values.secondOrderRisks_.begin(), values.secondOrderRisks_.end(), values.secondOrderRisks_.begin(), normalize);
         return values;
+    }
+
+    inline SimResults_ MCSecondOrderSimulation(const PreparedScript_& product,
+                                               const Handle_<ModelData_>& modelData,
+                                               size_t nPaths,
+                                               const MonteCarloSettings_& settings) {
+        if (!Detail::RequiresLsmc(product))
+            return MCSecondOrderSimulation<PreparedScript_>(product, modelData, nPaths, settings);
+        Detail::ValidateSecondOrderSimulation(product, nPaths, settings);
+        return MCLsmcSecondOrderSimulation(product, modelData, nPaths);
     }
 
     template <class T_>

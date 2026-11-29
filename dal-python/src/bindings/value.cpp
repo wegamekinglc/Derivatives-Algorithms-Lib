@@ -106,6 +106,10 @@ namespace {
         return result.value_or(Vector_<String_>{});
     }
 
+    std::optional<size_t> LsmcSecondOrderRecordingBudget(const py::handle& value) {
+        return RequestBudget(value, {"MonteCarloSettings_; lsmc_second_order_recording_capacity_budget_bytes", "InvalidLsmcSecondOrderBudget"});
+    }
+
     bool Boolean(const py::handle& value, const char* field) {
         if (!PyBool_Check(value.ptr()))
             throw py::type_error(InputContext(value, std::string("MonteCarloSettings_; ") + field, "bool"));
@@ -267,7 +271,7 @@ void init_bindings_value(py::module_& m) {
                          const py::object& lsmcValidationPaths, const py::object& lsmcRqmcReplicates, const py::object& lsmcTrainingSeed,
                          const py::object& lsmcPricingSeed, const py::object& lsmcPolicyRiskMode, const py::object& lsmcPolicyBumpRelative,
                          const py::object& normalPrecision, const py::object& checkpointBlock, const py::object& trainingMemory,
-                         const py::object& secondOrderInputs) {
+                         const py::object& secondOrderInputs, const py::object& lsmcSecondOrderRecordingBudget) {
                  MonteCarloSettings_ settings{Method(method),
                                             Boolean(useBb, "use_bb / simulation.useBb_"),
                                             Boolean(enableAad, "enable_aad / simulation.enableAad_"),
@@ -285,6 +289,7 @@ void init_bindings_value(py::module_& m) {
                                             CheckpointCount(checkpointBlock, "lsmc_checkpoint_block_events", "lsmcCheckpointBlockEvents_"),
                                             CheckpointCount(trainingMemory, "lsmc_training_memory_mb", "lsmcTrainingMemoryMb_")};
                  settings.secondOrderInputs_ = SecondOrderInputs(secondOrderInputs);
+                 settings.lsmcSecondOrderRecordingCapacityBudgetBytes_ = LsmcSecondOrderRecordingBudget(lsmcSecondOrderRecordingBudget);
                  return settings;
              }),
              py::kw_only(), py::arg("method") = "sobol", py::arg("use_bb") = false, py::arg("enable_aad") = false,
@@ -294,7 +299,7 @@ void init_bindings_value(py::module_& m) {
              py::arg("lsmc_pricing_seed") = py::none(), py::arg("lsmc_policy_risk_mode") = "Frozen",
              py::arg("lsmc_policy_bump_relative") = Script::DEFAULT_LSMC_POLICY_BUMP_RELATIVE, py::arg("normal_precision") = "Default",
              py::arg("lsmc_checkpoint_block_events") = py::none(), py::arg("lsmc_training_memory_mb") = py::none(),
-             py::arg("second_order_inputs") = py::list())
+             py::arg("second_order_inputs") = py::list(), py::arg("lsmc_second_order_recording_capacity_budget_bytes") = py::none())
         .def_property(
             "lsmc_checkpoint_block_events", [](const MonteCarloSettings_& settings) { return settings.lsmcCheckpointBlockEvents_; },
             [](MonteCarloSettings_* settings, const py::object& value) {
@@ -355,7 +360,13 @@ void init_bindings_value(py::module_& m) {
             [](MonteCarloSettings_* settings, const py::object& value) { settings->lsmcPolicyBumpRelative_ = LsmcPolicyBumpRelative(value); })
         .def_property(
             "second_order_inputs", [](const MonteCarloSettings_& settings) { return RiskTextVector(settings.secondOrderInputs_); },
-            [](MonteCarloSettings_* settings, const py::object& value) { settings->secondOrderInputs_ = SecondOrderInputs(value); });
+            [](MonteCarloSettings_* settings, const py::object& value) { settings->secondOrderInputs_ = SecondOrderInputs(value); })
+        .def_property(
+            "lsmc_second_order_recording_capacity_budget_bytes",
+            [](const MonteCarloSettings_& settings) { return settings.lsmcSecondOrderRecordingCapacityBudgetBytes_; },
+            [](MonteCarloSettings_* settings, const py::object& value) {
+                settings->lsmcSecondOrderRecordingCapacityBudgetBytes_ = LsmcSecondOrderRecordingBudget(value);
+            });
 
     m.def(
         "MonteCarlo_ValueWithSettings",

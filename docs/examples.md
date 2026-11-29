@@ -105,6 +105,20 @@ ctest --test-dir build/core-second-order -C Release --output-on-failure \
   -R '^(aad_second_order|dupire_quote_second_order)$' -V
 ```
 
+### Frozen-policy Bermudan risk
+
+[`lsmc_second_order`](../dal-cpp/examples/methods/lsmc_second_order/) uses
+`DAL::cpp` to price a Black–Scholes Bermudan put and a one-factor GSR
+Bermudan swaption. Each table reports PV, first derivatives and selected
+diagonal second derivatives in the model and script's original coordinates.
+Build it using the core-only configuration above.
+
+```bash
+cmake --build build/core-second-order --config Release --target lsmc_second_order --parallel 4
+ctest --test-dir build/core-second-order -C Release --output-on-failure -R '^lsmc_second_order$' -V
+python dal-python/examples/024.lsmc_second_order.py
+```
+
 ### Public facade and owning results
 
 The independent [`aad_public_risk.cpp`](../dal-public/examples/aad_public_risk/aad_public_risk.cpp)

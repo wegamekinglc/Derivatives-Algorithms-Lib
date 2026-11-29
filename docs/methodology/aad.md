@@ -2251,10 +2251,8 @@ selects AAD at that facade boundary. Python exposes the field as
 Each selected input contributes one unit direction per batch. The engine uses
 the same paths for the price, full gradient and selected curvature, aggregates
 batch sums in path order and divides risks by the total path count. It does not
-reprice at perturbed market points. No step size, direction matrix, tape budget
-or execution-statistics object is exposed by the pricing interface. Current
-second-order requests require compiled evaluation and reject passive-constant
-mode and live `EXERCISE` products. The specialized market-IV local-volatility
+reprice at perturbed market points. Second-order requests require compiled
+evaluation and reject passive-constant mode. The specialized market-IV local-volatility
 model remains price-only; Hybrid local-volatility components do not share that
 restriction.
 
@@ -2266,9 +2264,38 @@ conditions use a cubic smoothstep within their declared band for the same reason
 This is not an unbiased
 Gamma estimator for the original discontinuous payoff: smoothing bias and Monte
 Carlo sampling error remain separate. Analytic Black–Scholes checks in the core
-suite cover both a smooth polynomial and a smoothed vanilla call. Other
-non-smooth program semantics and frozen/retrained exercise-policy responses are
-not implied by these checks.
+suite cover both a smooth polynomial and a smoothed vanilla call.
+
+### Live exercise with a frozen policy
+
+Compiled, unconditional `EXERCISE` supports second-order risk for single-asset
+Black–Scholes and standalone one-factor GSR with positive Gaussian pivots
+on advancing intervals. Use `Frozen`, a finite positive `smooth` width and
+scalar smooth script operations. Use `MAX(x, 0)` or `MAX(0, x)` for active
+extrema. Constant `MAX` expressions use the ordinary constant fold.
+Empty selections retain the ordinary pricing
+or first-order mode.
+
+Hard LSMC trains the continuation coefficients once at the base point. Replay
+keeps the coefficients, normalization and basis fixed, and differentiates the
+model, live features, continuation prediction, payoffs and numeraires on the
+same simulated paths. PV, first derivatives and the selected `d2_*` values
+describe the same C² replay price. First-order-only Frozen requests retain their
+own smoothing convention.
+
+For width $w$, the positive part joins zero to $x$ over $0<x<w$ using
+$w(6t^3-8t^4+3t^5)$ with $t=x/w$. This preserves the zero-payoff branch.
+The exercise weight multiplies a quintic smoothstep on the gap
+$[-w/2,w/2]$ by one on the positive-payoff interval $[0,w]$. The value,
+slope and curvature agree at each join. On a path, exercising replaces that
+event's payments and discounted continuation. Payments at earlier events are retained.
+
+`lsmcSecondOrderRecordingCapacityBudgetBytes_` in C++ and
+`lsmc_second_order_recording_capacity_budget_bytes` in Python optionally cap
+the tape capacity and cleanup reserve for each replay batch per worker.
+Each batch contains at most 64 paths, independent of thread count and direction.
+An absent cap leaves that batch bound in effect. A cap of zero
+is enforced. The training memory budget is separate.
 
 ## Examples
 

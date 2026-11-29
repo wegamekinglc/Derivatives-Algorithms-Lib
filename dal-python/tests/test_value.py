@@ -467,3 +467,33 @@ def test_mc_structured_risk_retains_second_order_results():
     assert result.second_order_names == ["spot"]
     assert result.second_order_values == [pytest.approx(2.0)]
     assert result.legacy_values["d2_spot"] == pytest.approx(2.0)
+
+
+def test_frozen_live_exercise_second_order_projection_and_replay_budget():
+    today = dal.Date_(2026, 10, 10)
+    valuation = dal.ScriptValuationSettings_(evaluation_date=today)
+    product = dal.Product_New(
+        [dal.Date_(2027, 4, 10), dal.Date_(2027, 10, 10)],
+        ["EXERCISE MAX(100 - spot(), 0)"] * 2,
+    )
+    model = dal.BSModelData_New(spot=100.0, vol=0.2, rate=0.05, div=0.0)
+    settings = dal.MonteCarloSettings_(smooth=2.0, lsmc_training_paths=256, second_order_inputs=["vol", "spot"])
+    ordinary = dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)
+    structured = dal.MonteCarlo_ValueWithRisk(
+        product, model, 129, request=dal.RiskRequest_(inputs=["model:0"]), valuation=valuation, simulation=settings,
+    )
+    assert structured.second_order_names == ["vol", "spot"]
+    assert structured.second_order_values == [ordinary["d2_vol"], ordinary["d2_spot"]]
+    assert structured.legacy_values["PV"] == ordinary["PV"]
+    assert structured.legacy_values["d_spot"] == ordinary["d_spot"]
+    assert settings.lsmc_second_order_recording_capacity_budget_bytes is None
+    settings.lsmc_second_order_recording_capacity_budget_bytes = 0
+    with pytest.raises(RuntimeError, match="Tape capacity budget exceeded"):
+        dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)
+    settings.second_order_inputs = None
+    settings.enable_aad = True
+    old = dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)
+    assert "d2_spot" not in old
+    assert "d_spot" in old
+    with pytest.raises(TypeError, match="lsmc_second_order_recording_capacity_budget_bytes"):
+        dal.MonteCarloSettings_(lsmc_second_order_recording_capacity_budget_bytes=True)

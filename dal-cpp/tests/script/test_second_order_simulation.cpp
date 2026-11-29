@@ -86,3 +86,49 @@ TEST(SecondOrderSimulationTest, TestEmptySelectionPreservesFirstOrderResult) {
     ASSERT_DOUBLE_EQ(result["spot"], 400.0);
     ASSERT_TRUE(result.SecondOrderNames().empty());
 }
+
+TEST(SecondOrderSimulationTest, TestFrozenExercisePreservesZeroAndPositivePartJoin) {
+    RegisterAll_::Init(1);
+    const Date_ today(2026, 10, 1);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    MonteCarloSettings_ settings;
+    settings.smooth_ = 1.0;
+    settings.secondOrderInputs_ = {"X"};
+    const Handle_<ModelData_> model(new BSModelData_("bs", 100.0, 0.2, 0.0, 0.0));
+    for (const char* payoff : {"MAX(X, 0)", "MAX(0, X)"}) {
+        for (double x : {-0.5, 0.0, 1.0, 1.5}) {
+            SCOPED_TRACE(payoff);
+            SCOPED_TRACE(x);
+            const ScriptProductData_ product("", {Cell_("X"), Cell_(today.AddDays(1))}, {String_(std::to_string(x)), "EXERCISE " + String_(payoff)});
+            const auto result = MCSimulation<AAD::Number_>(product, model, 16, valuation, settings);
+            ASSERT_DOUBLE_EQ(result.aggregated_ / 16.0, std::max(x, 0.0));
+            ASSERT_DOUBLE_EQ(result["X"], x > 0.0 ? 1.0 : 0.0);
+            ASSERT_DOUBLE_EQ(result.SecondOrder("X"), 0.0);
+        }
+    }
+}
+
+TEST(SecondOrderSimulationTest, TestFrozenExerciseBlendsSameDayPaymentWithContinuation) {
+    const Date_ today(2026, 10, 1);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    MonteCarloSettings_ settings;
+    settings.smooth_ = 1.0;
+    settings.lsmcTrainingPaths_ = 32;
+    settings.secondOrderInputs_ = {"X"};
+    const Handle_<ModelData_> model(new BSModelData_("bs", 100.0, 0.2, 0.0, 0.0));
+    const Vector_<Cell_> dates{Cell_("X"), Cell_(today.AddDays(1)), Cell_(today.AddDays(2)), Cell_(today.AddDays(3))};
+    const struct {
+        const char* exercise_;
+        double pv_, slope_, curvature_;
+    } cases[] = {{"0", 13.0, 0.0, 0.0}, {"11", 13.0, 0.5, 3.75}, {"30", 32.0, 1.0, 0.0}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.exercise_);
+        const ScriptProductData_ product("", dates, {test.exercise_, "pay PAYS 2", "pay PAYS 3 EXERCISE X", "pay PAYS 8"});
+        const auto result = MCSimulation<AAD::Number_>(product, model, 16, valuation, settings);
+        ASSERT_NEAR(result.aggregated_ / 16.0, test.pv_, 1e-12);
+        ASSERT_NEAR(result["X"], test.slope_, 1e-12);
+        ASSERT_NEAR(result.SecondOrder("X"), test.curvature_, 1e-11);
+    }
+}

@@ -18,6 +18,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-11-29
 
+- Compiled Bermudan scripts with a frozen LSMC policy expose native second-order
+  risks for single-asset Black–Scholes and one-factor GSR through the ordinary
+  Monte Carlo value interfaces. [Live exercise risk](docs/methodology/aad.md#live-exercise-with-a-frozen-policy)
 - Monte Carlo pricing accepts named diagonal second-order selections and returns
   Gamma/Volga-style results through the ordinary C++ and Python value interfaces.
   The previous BumpOverAAD curvature engines and their direction/step APIs are

@@ -822,6 +822,19 @@ namespace Dal::AAD {
         }
 
     public:
+        [[nodiscard]] bool HasPositiveGaussianPivots() const {
+            for (const auto& step : steps_) {
+                if (!step.advances_)
+                    continue;
+                for (int i = 0; i < step.lower_.Rows(); ++i) {
+                    const double pivot = Value(step.lower_(i, i));
+                    if (!std::isfinite(pivot) || pivot <= 0.0)
+                        return false;
+                }
+            }
+            return true;
+        }
+
         [[nodiscard]] size_t SimDim() const override {
             return productTimeLine_.empty() ? 0 : NumFactors() * (productTimeLine_.size() - static_cast<size_t>(productTimeLine_.front() == 0.0));
         }

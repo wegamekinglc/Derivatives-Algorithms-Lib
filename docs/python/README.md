@@ -764,7 +764,7 @@ The field accepts a list or tuple of strings and returns a detached list from
 its property. Unknown or duplicate names raise `RuntimeError` before pricing.
 Selecting any second-order input automatically uses AAD; `enable_aad=True` is
 not required. Current requests require compiled evaluation and reject passive
-constants and live `EXERCISE` products. The specialized market-grid local-vol
+constants. The specialized market-grid local-vol
 model remains price-only.
 
 The price, gradient and selected curvature use common paths and bounded batches.
@@ -776,6 +776,19 @@ unbiased estimator for the original kinked payoff. The
 Vega, Gamma and Volga, while the
 [native risk example](../../dal-python/examples/017.native_aad_risk.py) checks
 exact polynomial curvature.
+
+For live `EXERCISE`, use compiled evaluation, `lsmc_policy_risk_mode="Frozen"`
+and a positive `smooth` width. The eligible Black–Scholes and one-factor GSR
+paths return PV and first- and second-order risks from the same
+[C² exercise replay](../methodology/aad.md#live-exercise-with-a-frozen-policy).
+Set `lsmc_second_order_recording_capacity_budget_bytes` to cap each worker's
+replay batch, including cleanup reserve. Omitting it or passing `None` leaves
+the replay batch bound in effect. An empty `second_order_inputs` keeps the
+ordinary valuation and first-order semantics.
+
+```bash
+python dal-python/examples/024.lsmc_second_order.py
+```
 
 ## Matrix and local-volatility surface input
 

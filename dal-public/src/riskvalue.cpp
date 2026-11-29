@@ -1,4 +1,5 @@
 #include <array>
+#include <type_traits>
 
 #include <dal/platform/platform.hpp>
 #include <dal/script/blockedreplay.hpp>
@@ -232,8 +233,11 @@ namespace Dal {
             XGLOBAL::ValuationMutationGuard_ valuationGuard;
             REQUIRE2(numPath > 0, "InvalidPathCount: numPath must be a positive integer; numPath=" + String_(std::to_string(numPath)), ScriptError_);
             auto execution = simulation;
-            if (!execution.secondOrderInputs_.empty())
+            if (!execution.secondOrderInputs_.empty()) {
+                REQUIRE2((std::is_same_v<R_, Script::RiskRequest_>),
+                         "UnsupportedSecondOrder: this risk entry point does not project second_order_inputs", ScriptError_);
                 execution.enableAad_ = true;
+            }
             const auto requested = request;
             auto valuationCopy = valuation;
             const auto productCopy = SnapshotRiskProduct(product, requested);

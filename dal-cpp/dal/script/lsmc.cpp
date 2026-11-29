@@ -21,6 +21,8 @@
 #include <dal/math/buffercapacity.hpp>
 #include <dal/math/matrix/cholesky.hpp>
 #include <dal/math/matrix/squarematrix.hpp>
+#include <dal/model/gsr.hpp>
+#include <dal/script/detail/lsmcsecondorder.hpp>
 #include <dal/script/detail/traininggaussians.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/regressionqr.hpp>
@@ -1562,9 +1564,14 @@ namespace Dal::Script {
                     for (size_t feature = 0; feature < nFeatures; ++feature)
                         state[feature] = features[day * nFeatures + feature];
                     const T_ continuation = RegressionPredict(regressions[day], state);
-                    const T_ gap = h[day] - continuation;
-                    const T_ degree = CSpr(gap, scan.days_[day].eps_, constants) * CSpr(h[day], 0.0, scan.days_[day].eps_, constants) * cond[day];
-                    value = degree * h[day] + (1.0 - degree) * value;
+                    const double width = scan.days_[day].eps_;
+                    if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                        value = Detail::C2ExerciseBlend(h[day], continuation, value, width);
+                    } else {
+                        const T_ gap = h[day] - continuation;
+                        const T_ degree = CSpr(gap, width, constants) * CSpr(h[day], 0.0, width, constants) * cond[day];
+                        value = degree * h[day] + (1.0 - degree) * value;
+                    }
                 }
             }
             return value / path[eventToSample.front()].numeraire_;
@@ -1620,12 +1627,13 @@ namespace Dal::Script {
         }
 #endif
 
-        template <class T_> FuzzyReplayWorkspace_<T_> MakeFuzzyReplayWorkspace(const FuzzyReplayContext_& ctx) {
+        template <class T_>
+        FuzzyReplayWorkspace_<T_> MakeFuzzyReplayWorkspace(const FuzzyReplayContext_& ctx, std::unique_ptr<AAD::Model_<T_>> model) {
             const auto& prepared = ctx.prepared_;
             const auto& scan = ctx.scan_;
             const auto& simulation = prepared.Simulation();
             FuzzyReplayWorkspace_<T_> ws;
-            ws.model_ = CreateModel<T_>(ctx.modelData_);
+            ws.model_ = std::move(model);
             ws.model_->Allocate(prepared.TimeLine(), prepared.DefLine());
             if constexpr (std::is_same_v<T_, double>)
                 ws.model_->Init(prepared.TimeLine(), prepared.DefLine());
@@ -1636,11 +1644,15 @@ namespace Dal::Script {
             ws.sinks_.eventToExercise_ = &scan.eventToExercise_;
             ws.sinks_.payoffIdx_ = prepared.PayOffIdx();
             ws.sinks_.plan_ = &prepared.Plan();
-            ws.pays_ = Vector_<T_>(scan.eventToPays_.size(), 0.0);
-            ws.h_ = Vector_<T_>(scan.days_.size(), 0.0);
-            ws.cond_ = Vector_<T_>(scan.days_.size(), 1.0);
-            ws.features_ = Vector_<T_>(scan.days_.size() * prepared.Plan().RegressionFeatureCount(), 0.0);
+            ws.pays_ = Vector_<T_>(scan.eventToPays_.size(), T_(0.0));
+            ws.h_ = Vector_<T_>(scan.days_.size(), T_(0.0));
+            ws.cond_ = Vector_<T_>(scan.days_.size(), T_(1.0));
+            ws.features_ = Vector_<T_>(scan.days_.size() * prepared.Plan().RegressionFeatureCount(), T_(0.0));
             return ws;
+        }
+
+        template <class T_> FuzzyReplayWorkspace_<T_> MakeFuzzyReplayWorkspace(const FuzzyReplayContext_& ctx) {
+            return MakeFuzzyReplayWorkspace(ctx, CreateModel<T_>(ctx.modelData_));
         }
 
         template <class T_> void BindFuzzyReplaySinks(FuzzyReplayWorkspace_<T_>* ws) {
@@ -2040,6 +2052,158 @@ namespace Dal::Script {
 #endif
         }
 
+        template <class... N_> bool IsLsmcReplayNode(const Node_& node) { return ((typeid(node) == typeid(N_)) || ...); }
+
+        bool IsZeroConstant(const ExprTree_& node) {
+            const auto& expression = static_cast<const ExprNode_&>(*node);
+            return expression.isConst_ && expression.constVal_ == 0.0;
+        }
+
+        void ValidateSecondOrderReplayNode(const Node_& node, bool live) {
+            if (const auto* exercise = dynamic_cast<const NodeExercise_*>(&node)) {
+                REQUIRE2(exercise->arguments_.size() == 1, "UnsupportedSecondOrder: conditional EXERCISE; " + exercise->source_.Describe(),
+                         ScriptError_);
+            } else if (const auto* maximum = dynamic_cast<const NodeMax_*>(&node)) {
+                REQUIRE2(maximum->isConst_ || (live && (IsZeroConstant(maximum->arguments_[0]) || IsZeroConstant(maximum->arguments_[1]))),
+                         "UnsupportedSecondOrder: only MAX(x, 0) and MAX(0, x) are supported in live EXERCISE", ScriptError_);
+            } else {
+                REQUIRE2((IsLsmcReplayNode<NodeAssign_, NodePays_, NodeCollect_, NodeVar_, NodeConstVar_, NodeConst_, NodeSpot_, NodeFix_, NodeAdd_,
+                                           NodeSub_, NodeMulti_, NodeDiv_, NodePow_, NodeUPlus_, NodeUMinus_, NodeSqrt_, NodeLog_, NodeExp_>(node)),
+                         "UnsupportedSecondOrder: live EXERCISE requires scalar smooth operations without IF or variable extrema", ScriptError_);
+            }
+            for (const auto& child : node.arguments_)
+                ValidateSecondOrderReplayNode(*child, live);
+        }
+
+        void ValidateSecondOrderReplayScript(const Vector_<Event_>& events, bool live) {
+            for (const auto& event : events)
+                for (const auto& statement : event)
+                    ValidateSecondOrderReplayNode(*statement, live);
+        }
+
+        void ValidateSecondOrderReplay(const PreparedScript_& prepared, const AAD::Model_<double>& model, const LsmcPlan_& scan) {
+            const auto* gsr = dynamic_cast<const AAD::GSR_<double>*>(&model);
+            REQUIRE2(typeid(model) == typeid(AAD::BlackScholes_<double>) || (gsr && gsr->NumFactors() == 1 && gsr->HasPositiveGaussianPivots()),
+                     "UnsupportedSecondOrder: live EXERCISE requires single-asset Black-Scholes or standalone one-factor GSR with positive variance",
+                     ScriptError_);
+            for (const auto& day : scan.days_)
+                REQUIRE2(Detail::ValidExerciseWidth(day.eps_), "UnsupportedSecondOrder: live EXERCISE requires a finite positive smoothing width",
+                         ScriptError_);
+            ValidateSecondOrderReplayScript(prepared.Product().Events(), true);
+            ValidateSecondOrderReplayScript(prepared.Product().PastEvents(), false);
+        }
+
+        using Dual = AAD::ForwardOverReverseNumber_;
+
+        struct SecondOrderReplayInputs_ {
+            Vector_<> point_;
+            Matrix_<> directions_;
+            Vector_<size_t> diagonals_;
+            Vector_<ModelObservation_> discountSlots_;
+            size_t modelParameters_;
+        };
+
+        SecondOrderReplayInputs_
+        MakeSecondOrderReplayInputs(const PreparedScript_& prepared, const AAD::Model_<double>& model, const Vector_<String_>& names) {
+            SecondOrderReplayInputs_ input{
+                {}, Detail::SecondOrderDirections(names, prepared.Simulation().secondOrderInputs_), {}, {}, model.Parameters().size()};
+            input.point_.reserve(names.size());
+            for (const auto* parameter : model.Parameters())
+                input.point_.push_back(*parameter);
+            input.point_.Append(prepared.Product().ConstVarValues());
+            for (int row = 0; row < input.directions_.Rows(); ++row)
+                for (int column = 0; column < input.directions_.Cols(); ++column)
+                    if (input.directions_(row, column) == 1.0)
+                        input.diagonals_.push_back(column);
+            for (const auto& request : prepared.Plan().Requests())
+                if (request.modelSlot_ && dynamic_cast<const Index::DF_*>(request.index_.get()))
+                    input.discountSlots_.push_back(*request.modelSlot_);
+            return input;
+        }
+
+        void ValidateReplayDiscounts(const Scenario_<Dual>& path, const Vector_<ModelObservation_>& discounts) {
+            for (const auto& slot : discounts)
+                REQUIRE2(AAD::Value(path[slot.sampleId_].observations_[slot.outputId_]) > 0.0,
+                         "InvalidSimulationPath: live EXERCISE replay requires positive discount observations", ScriptError_);
+        }
+
+        Dual ReplaySecondOrderPaths(const FuzzyReplayContext_& ctx,
+                                    const SecondOrderReplayInputs_& input,
+                                    const Vector_<Dual>& active,
+                                    const PathBatch_& batch) {
+            const auto& prepared = ctx.prepared_;
+            auto model = CreateModel<Dual>(ctx.modelData_);
+            for (size_t i = 0; i < input.modelParameters_; ++i)
+                *model->Parameters()[i] = active[i];
+            auto ws = MakeFuzzyReplayWorkspace(ctx, std::move(model));
+            BindFuzzyReplaySinks(&ws);
+            ws.model_->Init(prepared.TimeLine(), prepared.DefLine());
+            auto evaluator = prepared.BuildEvalState<Dual>();
+            for (size_t i = input.modelParameters_; i < active.size(); ++i)
+                evaluator.ConstVarVals()[i - input.modelParameters_] = active[i];
+            prepared.InitializeHistoricalState(&evaluator);
+            evaluator.InitRecordingConstants();
+            if (ws.random_)
+                ws.random_->SkipNormalTo(ctx.pricingOffset_ + batch.firstPath_);
+            Dual sum(0.0);
+            for (size_t i = 0; i < batch.pathCount_; ++i) {
+                ws.pays_.Fill(Dual(0.0));
+                if (ws.random_)
+                    ws.random_->FillNormal(&ws.gauss_);
+                ws.model_->GeneratePath(ws.gauss_, &ws.path_);
+                ValidateSimulationPath(ws.path_);
+                ValidateReplayDiscounts(ws.path_, input.discountSlots_);
+                CompiledEvaluateFuzzyPath(ws, prepared, *ctx.compiled_, evaluator);
+                sum += FuzzyPathValue(ctx.scan_, ws.pays_, ws.h_, ws.cond_, ws.features_, ctx.regressions_, prepared.Plan(), ws.path_,
+                                      evaluator.SmoothingConstants());
+            }
+#if defined(DAL_ENABLE_AAD_PROFILING)
+            CaptureReplayArrays(ws, evaluator);
+#endif
+            AAD::CaptureTapeForProfiling();
+            return sum;
+        }
+
+        void EvaluateSecondOrderReplayBatch(const FuzzyReplayContext_& ctx,
+                                            const SecondOrderReplayInputs_& input,
+                                            const PathBatch_& batch,
+                                            Detail::WeightedAADBatchValues_* partial) {
+            AAD::ForwardOverReverseRequest_ request;
+            request.directions_ = input.directions_;
+            request.recordingCapacityBudgetBytes_ = ctx.prepared_.Simulation().lsmcSecondOrderRecordingCapacityBudgetBytes_;
+            const auto result = AAD::EvaluateForwardOverReverse(
+                [&](AAD::RecordingScope_*, const Vector_<Dual>& active) { return ReplaySecondOrderPaths(ctx, input, active, batch); }, input.point_,
+                request);
+            partial->aggregated_ = result.Value();
+            partial->risks_ = result.Gradient();
+            for (size_t row = 0; row < input.diagonals_.size(); ++row)
+                partial->componentSums_[row] = result.HessianProducts()(static_cast<int>(row), static_cast<int>(input.diagonals_[row]));
+        }
+
+        void
+        AccumulateSecondOrderReplicate(const FuzzyReplayContext_& ctx, const SecondOrderReplayInputs_& input, size_t nPaths, SimResults_* result) {
+            const AAD::ProfilingSpan_ replay(AAD::AADProfilingPhase_::Value_::LSM_REPLAY);
+            constexpr size_t REPLAY_BATCH_SIZE = 64;
+            const BatchPlan_ plan(nPaths, 1, REPLAY_BATCH_SIZE);
+            using Partial = Detail::WeightedAADBatchValues_;
+            const size_t capacity = Detail::ChunkPartialCapacity(
+                plan.BatchCount(), Detail::NumericPartialBytes(Detail::ProfileArrays(result->risks_, result->secondOrderRisks_), sizeof(double)));
+            Detail::OrderedChunkResults_<Partial> partials(
+                Detail::MakeSimulationPartials(capacity, [&] { return Partial(result->risks_.size(), result->secondOrderRisks_.size()); }));
+            Detail::RunChunkWorkers(
+                ThreadPool_::GetInstance(), plan, &partials, nullptr,
+                [&](const auto& run) {
+                    run([&](const PathBatch_& batch, Partial* partial, std::unique_ptr<Random_>) {
+                        EvaluateSecondOrderReplayBatch(ctx, input, batch, partial);
+                    });
+                },
+                [&](const Partial& partial) {
+                    result->aggregated_ += partial.aggregated_;
+                    result->risks_ += partial.risks_;
+                    result->secondOrderRisks_ += partial.componentSums_;
+                });
+        }
+
     } // namespace
 
     ExerciseRegression_ SolveExerciseRegression(const Vector_<>& x, const Vector_<>& targets, const Vector_<char>& included, int degree) {
@@ -2147,5 +2311,45 @@ namespace Dal::Script {
                                     fuzzyCompiled, batchPlan, counts, trainingKey, nPaths, &results, nullptr, gaussians ? &*gaussians : nullptr);
         }
         return results;
+    }
+
+    SimResults_ MCLsmcSecondOrderSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths) {
+        AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
+        const auto& simulation = prepared.Simulation();
+        const auto& product = prepared.Product();
+        auto model = CreateModel<double>(modelData);
+        const auto names = Vector::Join(model->ParameterLabels(), product.ConstVarNames());
+        const auto input = MakeSecondOrderReplayInputs(prepared, *model, names);
+        model->Allocate(prepared.TimeLine(), prepared.DefLine());
+        model->Init(prepared.TimeLine(), prepared.DefLine());
+        const auto scan = ScanEvents(product.Events(), simulation.smooth_);
+        ValidateSecondOrderReplay(prepared, *model, scan);
+        const auto counts = LsmcPathCounts(simulation, nPaths);
+        const auto hardCompiled = ScriptCompiled_::Build(product.Events(), false, prepared.PlanHandle(), false, true);
+        const auto& compiled = prepared.CompiledProgram(true);
+        const auto trainingKey =
+            counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(false, simulation.lsmcTrainingSeed_.value_or(0))) : std::nullopt;
+        prepare.Finish();
+        const auto trained = [&] {
+            LsmcStorage_ storage;
+            LsmcContext_ ctx{prepared, model.get(), scan, storage, &hardCompiled, nullptr, trainingKey};
+            return TrainFrozenPolicy(ctx, counts);
+        }();
+        auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+        for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
+            const auto pricingKey = counts.replicates_ > 1
+                                        ? std::optional<uint64_t>(LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate))
+                                        : std::nullopt;
+            const FuzzyReplayContext_ ctx{prepared,  modelData, scan, trained.regressions_, &compiled, counts.pricingOffset_ + replicate * nPaths,
+                                          pricingKey};
+            AccumulateSecondOrderReplicate(ctx, input, nPaths, &result);
+        }
+        result.aggregated_ /= static_cast<double>(counts.replicates_);
+        const double divisor = static_cast<double>(counts.replicates_ * nPaths);
+        for (double& gradient : result.risks_)
+            gradient /= divisor;
+        for (double& diagonal : result.secondOrderRisks_)
+            diagonal /= divisor;
+        return result;
     }
 } // namespace Dal::Script
