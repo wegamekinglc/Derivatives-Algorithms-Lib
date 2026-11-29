@@ -166,6 +166,7 @@ namespace {
             ASSERT_NO_FATAL_FAILURE(CheckError(rejected, {"InvalidMarketIvRequest", field, "array dimensions/storage"}));
         }
     }
+} // namespace
 
 TEST(ScriptExcelRawTest, TestEarlyExercisePdeSettingsEntireBlankRangesUseDefaults) {
     Excel::ScriptTestInitialize(1);
