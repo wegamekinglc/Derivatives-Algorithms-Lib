@@ -32,13 +32,21 @@ result = dal.MonteCarlo_ValueWithSettings(
     model,
     4096,
     valuation=valuation,
-    simulation=dal.MonteCarloSettings_(enable_aad=True, compiled=True),
+    simulation=dal.MonteCarloSettings_(enable_aad=True, compiled=True, second_order_inputs=["spot", "SCALE"]),
 )
 if not math.isclose(result["PV"], 260.0, rel_tol=0.0, abs_tol=2.6e-10):
     raise RuntimeError(f"Expected PV=260.0 within 2.6e-10; got {result['PV']!r}")
 if not math.isclose(result["d_SCALE"], 80.0, rel_tol=0.0, abs_tol=1e-10):
     raise RuntimeError(f"Expected d_SCALE=80.0 within 1e-10; got {result['d_SCALE']!r}")
-if not all(key == "PV" or key.startswith("d_") for key in result):
+if not all(
+    math.isclose(result[key], 0.0, rel_tol=0.0, abs_tol=1e-10)
+    for key in ("d2_spot", "d2_SCALE")
+):
+    raise RuntimeError(
+        "Linear historical fixing must have zero selected curvature; "
+        f"got d2_spot={result['d2_spot']!r}, d2_SCALE={result['d2_SCALE']!r}"
+    )
+if not all(key == "PV" or key.startswith("d_") or key.startswith("d2_") for key in result):
     raise RuntimeError(f"Expected only PV/d_ result keys; got {list(result)!r}")
 description = dal.Product_Describe(product)
 explanation = dal.ScriptValuation_Explain(product, model, valuation=valuation)

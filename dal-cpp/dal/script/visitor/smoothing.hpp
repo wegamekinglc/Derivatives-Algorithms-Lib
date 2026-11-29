@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include <dal/math/aad/forwardoverreverse.hpp>
 #include <dal/math/operators.hpp>
 #include <dal/platform/host.hpp>
 
@@ -48,7 +49,11 @@ namespace Dal::Script {
             return constants.Zero();
         if (x > halfEps)
             return constants.One();
-        return (x + halfEps) / eps;
+        if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+            const T_ t = (x + halfEps) / eps;
+            return t * t * (3.0 - 2.0 * t);
+        } else
+            return (x + halfEps) / eps;
     }
 
     template <class T_> FORCE_INLINE T_ CSpr(const T_& x, double lb, double rb, const SmoothingConstants_<T_>& constants) {
@@ -56,7 +61,11 @@ namespace Dal::Script {
             return constants.Zero();
         if (x > rb)
             return constants.One();
-        return (x - lb) / (rb - lb);
+        if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+            const T_ t = (x - lb) / (rb - lb);
+            return t * t * (3.0 - 2.0 * t);
+        } else
+            return (x - lb) / (rb - lb);
     }
 
     template <class T_> FORCE_INLINE T_ BFly(const T_& x, double eps, const SmoothingConstants_<T_>& constants) {

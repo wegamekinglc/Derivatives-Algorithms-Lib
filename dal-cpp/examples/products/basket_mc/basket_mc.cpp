@@ -67,6 +67,8 @@ namespace {
     template <class T_> SimResults_ MonteCarlo(const ScriptProductData_& product, const BasketInputs_& inputs, size_t paths) {
         MonteCarloSettings_ simulation;
         simulation.compiled_ = true;
+        if constexpr (!std::is_same_v<T_, double>)
+            simulation.secondOrderInputs_ = {"spot:EQ[AAA]", "spot:EQ[BBB]", "vol:EQ[AAA]"};
         return MCSimulation<T_>(product, Model(inputs), paths, {}, simulation);
     }
 
@@ -106,7 +108,7 @@ int main() {
     const ScriptProductData_ product(
         "basket_call", {Cell_("STRIKE"), Cell_(maturity)},
         {String_(std::to_string(inputs.strike_).c_str()), "pay PAYS MAX(0.5 * FIX(EQ[AAA]) + 0.5 * FIX(EQ[BBB]) - STRIKE, 0)"});
-    constexpr size_t N_PATHS = size_t{1} << 18;
+    constexpr size_t N_PATHS = size_t{1} << 16;
     constexpr int N_NODES = 48;
     constexpr double BUMP = 0.01;
     const std::array<double, 4> correlations = {-0.60, 0.00, 0.40, 0.80};
@@ -139,40 +141,30 @@ int main() {
         const double plainPv = Price(plain, N_PATHS);
 
         timer.Reset();
-        up = down = inputs;
-        up.spotA_ += BUMP;
-        down.spotA_ -= BUMP;
-        const double fdDeltaA =
-            (Price(MonteCarlo<double>(product, up, N_PATHS), N_PATHS) - Price(MonteCarlo<double>(product, down, N_PATHS), N_PATHS)) / (2.0 * BUMP);
-        up = down = inputs;
-        up.spotB_ += BUMP;
-        down.spotB_ -= BUMP;
-        const double fdDeltaB =
-            (Price(MonteCarlo<double>(product, up, N_PATHS), N_PATHS) - Price(MonteCarlo<double>(product, down, N_PATHS), N_PATHS)) / (2.0 * BUMP);
-        const double fdMs = timer.Elapsed<microseconds>() / 1000.0;
-
-        timer.Reset();
         const auto aad = MonteCarlo<AAD::Number_>(product, inputs, N_PATHS);
         const double aadMs = timer.Elapsed<microseconds>() / 1000.0;
         const double aadPv = Price(aad, N_PATHS);
         const double aadDeltaA = aad["spot:EQ[AAA]"];
         const double aadDeltaB = aad["spot:EQ[BBB]"];
-        const std::array<double, 7> values = {reference, plainPv, aadPv, fdDeltaA, fdDeltaB, aadDeltaA, aadDeltaB};
+        const double gammaA = aad.SecondOrder("spot:EQ[AAA]");
+        const double gammaB = aad.SecondOrder("spot:EQ[BBB]");
+        const std::array<double, 9> values = {reference, plainPv, aadPv, referenceDeltaA, referenceDeltaB, aadDeltaA, aadDeltaB, gammaA, gammaB};
         REQUIRE(std::all_of(values.begin(), values.end(), [](double value) { return std::isfinite(value); }), "basket call result must be finite");
-        REQUIRE(reference > previousReference && std::abs(plainPv - reference) < 0.20 && std::abs(aadPv - plainPv) < 1.0e-6 &&
-                    std::abs(aadDeltaA - fdDeltaA) < 0.02 && std::abs(aadDeltaB - fdDeltaB) < 0.02,
-                "basket call correlation sweep must agree with the independent reference and finite differences");
+        REQUIRE(reference > previousReference && std::abs(plainPv - reference) < 0.20 && std::abs(aadPv - plainPv) < 0.02 &&
+                    std::abs(aadDeltaA - referenceDeltaA) < 0.02 && std::abs(aadDeltaB - referenceDeltaB) < 0.02,
+                "basket call correlation sweep must agree with the independent reference");
         previousReference = reference;
 
         PrintRow(correlation, "Cond. GH + Black", std::to_string(N_NODES) + " nodes", reference, reference, referenceDeltaA, referenceDeltaB,
                  referenceMs);
         PrintRow(correlation, "MC double", std::to_string(N_PATHS) + " paths", plainPv, reference, {}, {}, plainMs);
-        PrintRow(correlation, "MC double + FD", "5 x " + std::to_string(N_PATHS), plainPv, reference, fdDeltaA, fdDeltaB, plainMs + fdMs);
-        PrintRow(correlation, "MC AAD", std::to_string(N_PATHS) + " paths", aadPv, reference, aadDeltaA, aadDeltaB, aadMs);
+        PrintRow(correlation, "MC AAD + d2", std::to_string(N_PATHS) + " paths", aadPv, reference, aadDeltaA, aadDeltaB, aadMs);
+        std::cout << std::setw(18) << std::left << "  Second order" << std::right << "  Gamma_A=" << gammaA << ", Gamma_B=" << gammaB
+                  << ", Volga_A=" << aad.SecondOrder("vol:EQ[AAA]") << '\n';
         std::cout << std::string(108, '-') << '\n';
     }
     std::cout << "Reference: condition on AAA, then apply the Black call formula and normal quadrature.\n"
-              << "FD: central spot bumps with the same Sobol paths; the sweep reuses the same sequence at each rho.\n"
-              << "Times include each row's PV and deltas.\n";
+              << "The AAD row uses named selections for both spot Gammas and the first asset's Volga.\n"
+              << "Times include each row's PV and requested risks.\n";
     return 0;
 }

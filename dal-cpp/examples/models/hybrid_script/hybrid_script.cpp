@@ -30,10 +30,12 @@ int main() {
     simulation.useBb_ = true;
     simulation.enableAad_ = true;
     simulation.compiled_ = true;
+    simulation.secondOrderInputs_ = {"spot:EQ[A]", "spot:EQ[B]", "vol:EQ[A]"};
     constexpr size_t PATHS = 16384;
     const auto result = Script::MCSimulation<AAD::Number_>(product, model, PATHS, {}, simulation);
     std::cout << std::fixed << std::setprecision(4) << "PV=" << result.aggregated_ / PATHS << ", d_spot:EQ[A]=" << result["spot:EQ[A]"]
-              << ", d_spot:EQ[B]=" << result["spot:EQ[B]"] << '\n';
+              << ", d_spot:EQ[B]=" << result["spot:EQ[B]"] << ", gamma_A=" << result.SecondOrder("spot:EQ[A]")
+              << ", gamma_B=" << result.SecondOrder("spot:EQ[B]") << ", volga_A=" << result.SecondOrder("vol:EQ[A]") << '\n';
 
     auto termSettings = settings;
     const double middleTime = (Date_(2027, 3, 27) - Date_(2026, 9, 27)) / DAYS_PER_YEAR;
@@ -42,7 +44,8 @@ int main() {
     const Handle_<ModelData_> termModel(new HybridModelData_("two-equity-term-rate", termSettings));
     const Script::ScriptProductData_ termProduct("term-rate", {Cell_(Date_(2027, 9, 27))}, {"pay PAYS FIX(EQ[A]) + 25"});
     const auto termResult = Script::MCSimulation<AAD::Number_>(termProduct, termModel, PATHS, {}, simulation);
-    std::cout << "Term rate PV=" << termResult.aggregated_ / PATHS << ", d_logdf:USD:2=" << termResult["logdf:USD:2"] << '\n';
+    std::cout << "Term rate PV=" << termResult.aggregated_ / PATHS << ", d_logdf:USD:2=" << termResult["logdf:USD:2"]
+              << ", gamma_A=" << termResult.SecondOrder("spot:EQ[A]") << '\n';
 
     const Vector_<Cell_> exerciseDates = {Cell_(Date_(2027, 3, 27)), Cell_(Date_(2027, 9, 27))};
     const Vector_<String_> exerciseEvents = {"a = FIX(EQ[A])\nb = FIX(EQ[B])\nEXERCISE MAX(a - b + 60, 0)", "EXERCISE MAX(b - a + 60, 0)"};
@@ -55,9 +58,12 @@ int main() {
     simulation.lsmcValidationPaths_ = 2048;
     auto hardSimulation = simulation;
     hardSimulation.enableAad_ = false;
+    hardSimulation.secondOrderInputs_.clear();
+    auto exerciseSimulation = simulation;
+    exerciseSimulation.secondOrderInputs_.clear();
     constexpr size_t EXERCISE_PATHS = 32768;
     const double oneStatePv = Script::MCSimulation<double>(oneState, model, EXERCISE_PATHS, {}, hardSimulation).aggregated_ / EXERCISE_PATHS;
-    const auto exercise = Script::MCSimulation<AAD::Number_>(bermudan, model, EXERCISE_PATHS, {}, simulation);
+    const auto exercise = Script::MCSimulation<AAD::Number_>(bermudan, model, EXERCISE_PATHS, {}, exerciseSimulation);
     const double time = (Date_(2027, 3, 27) - Date_(2026, 9, 27)) / 365.0;
     const double width = std::sqrt(0.20 * 0.20 + 0.30 * 0.30 - 2.0 * 0.35 * 0.20 * 0.30) * std::sqrt(time);
     const double d1 = (std::log(120.0 / 100.0) + 0.5 * width * width) / width;

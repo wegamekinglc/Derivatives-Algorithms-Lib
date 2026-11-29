@@ -3,12 +3,15 @@
 #include <cmath>
 #include <functional>
 #include <future>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
 #include <limits>
 #include <new>
+#include <sstream>
 #include <string>
 #include <utility>
 
-#include <dal/math/aad/bumpoveraad.hpp>
 #include <dal/math/aad/forwardoverreverse.hpp>
 #include <dal/math/aad/linearsolve.hpp>
 #include <dal/math/aad/native.hpp>
@@ -26,6 +29,26 @@ namespace {
     }
 
     ForwardOverReverseNumber_ Squared(RecordingScope_*, const Vector_<ForwardOverReverseNumber_>& x) { return x[0] * x[0]; }
+
+    bool NativeMultiplyRecordsPrimalFirst() {
+        const auto mode = SetNumResultsForAAD(false, 1);
+        RecordingScope_ recording;
+        Number_ x, v;
+        recording.RegisterInput(x, 0.5);
+        recording.RegisterInput(v, 0.5);
+        recording.StartRecording();
+        const auto formPair = [](Number_ primal, Number_ tangent) { return std::make_pair(primal, tangent); };
+        (void)formPair(x * x, v * x + x * v);
+        return std::prev(Tape()->nodes_.End(), 2)->NumArguments() == 2;
+    }
+
+    auto SquareTimesShift(double offset) {
+        return [offset](RecordingScope_*, const auto& x) {
+            const auto square = x[0] * x[0];
+            const auto rest = offset * (x[0] * x[0]);
+            return square * x[1] + rest;
+        };
+    }
 } // namespace
 
 TEST(AADForwardOverReverseTest, TestQuarticProductIsIndependentOfAnOuterStep) {
@@ -69,7 +92,7 @@ TEST(AADForwardOverReverseTest, TestSignedCrossProductsWorkCountsAndOwningResult
     for (int row = 0; row < 3; ++row)
         for (int column = 0; column < 3; ++column)
             ASSERT_DOUBLE_EQ(result.HessianProducts()(row, column), expected[row][column]);
-    ASSERT_EQ(result.Execution().method_, "NativeForwardOverReversePrototype");
+    ASSERT_EQ(result.Execution().method_, "NativeForwardOverReverse");
     ASSERT_EQ(result.Execution().recordings_, 3);
     ASSERT_EQ(result.Execution().reverseSweeps_, 4);
     ASSERT_EQ(result.Execution().numericPayloadBytes_, 28 * sizeof(double));
@@ -78,7 +101,6 @@ TEST(AADForwardOverReverseTest, TestSignedCrossProductsWorkCountsAndOwningResult
     ASSERT_DOUBLE_EQ(result.Directions()(0, 0), 1.0);
     ASSERT_DOUBLE_EQ(result.Point()[0], 2.0);
     ASSERT_TRUE(ForwardOverReverseCapabilities().smoothDirectionalProducts_);
-    ASSERT_TRUE(ForwardOverReverseCapabilities().prototype_);
     ASSERT_FALSE(ForwardOverReverseCapabilities().independentNesting_);
     ASSERT_FALSE(ForwardOverReverseCapabilities().reverseEvents_);
     ASSERT_FALSE(ForwardOverReverseCapabilities().nonsmoothOperators_);
@@ -103,11 +125,12 @@ TEST(AADForwardOverReverseTest, TestUnaryPrimitivesAgainstIndependentDerivatives
     const double density = std::exp(-0.5 * x * x) / std::sqrt(2.0 * std::acos(-1.0));
     const double erfcPrime = -2.0 * std::exp(-x * x) / std::sqrt(std::acos(-1.0));
     const Unary functions[] = {[](const auto& a) { return exp(a); },  [](const auto& a) { return log(a); },  [](const auto& a) { return sqrt(a); },
-                               [](const auto& a) { return erfc(a); }, [](const auto& a) { return NCDF(a); }, [](const auto& a) { return NPDF(a); }};
-    const double values[] = {std::exp(x), std::log(x), std::sqrt(x), std::erfc(x), 0.5 * std::erfc(-x / std::sqrt(2.0)), density};
-    const double first[] = {std::exp(x), 1.0 / x, 0.5 / std::sqrt(x), erfcPrime, density, -x * density};
-    const double second[] = {std::exp(x), -1.0 / (x * x), -0.25 / (x * std::sqrt(x)), -2.0 * x * erfcPrime, -x * density, (x * x - 1.0) * density};
-    for (size_t i = 0; i < 6; ++i) {
+                               [](const auto& a) { return erfc(a); }, [](const auto& a) { return NCDF(a); }, [](const auto& a) { return NPDF(a); },
+                               [](const auto& a) { return abs(a); }};
+    const double values[] = {std::exp(x), std::log(x), std::sqrt(x), std::erfc(x), 0.5 * std::erfc(-x / std::sqrt(2.0)), density, x};
+    const double first[] = {std::exp(x), 1.0 / x, 0.5 / std::sqrt(x), erfcPrime, density, -x * density, 1.0};
+    const double second[] = {std::exp(x), -1.0 / (x * x), -0.25 / (x * std::sqrt(x)), -2.0 * x * erfcPrime, -x * density, (x * x - 1.0) * density, 0.0};
+    for (size_t i = 0; i < 7; ++i) {
         SCOPED_TRACE(i);
         const auto result =
             EvaluateForwardOverReverse([&](RecordingScope_*, const auto& a) { return functions[i](a[0]); }, {x}, Direction({direction}));
@@ -137,6 +160,68 @@ TEST(AADForwardOverReverseTest, TestZeroTangentsAndPassiveIntegerPowersRetainCur
     const auto tiny = EvaluateForwardOverReverse(Squared, {0.0}, Direction({1e-200}));
     ASSERT_DOUBLE_EQ(tiny.DirectionalDerivatives()[0], 0.0);
     ASSERT_DOUBLE_EQ(tiny.HessianProducts()(0, 0), 2e-200);
+}
+
+TEST(AADForwardOverReverseTest, TestZeroSeedsShareLeafWithoutDiscardingSignedZero) {
+    size_t registeredNodes = 0;
+    bool negativeZero = false;
+    const auto result = EvaluateForwardOverReverse(
+        [&](RecordingScope_*, const auto& x) {
+            registeredNodes = Tape()->nodes_.OccupiedSlots();
+            negativeZero = std::signbit(x[1].DirectionalDerivative());
+            return x[0] * x[1];
+        },
+        {2.0, 3.0}, Direction({0.0, -0.0}));
+    ASSERT_EQ(registeredNodes, 4);
+    ASSERT_TRUE(negativeZero);
+    ASSERT_EQ(result.Gradient(), (Vector_<>{3.0, 2.0}));
+    ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 0), 0.0);
+    ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 1), 0.0);
+}
+
+TEST(AADForwardOverReverseTest, TestNormalCdfRetainsTailCutoffAndTinyDirection) {
+    constexpr double direction = 1e-200;
+    for (double x : {-std::nextafter(10.0, 11.0), -10.0, 10.0, std::nextafter(10.0, 11.0)}) {
+        SCOPED_TRACE(x);
+        const auto result =
+            EvaluateForwardOverReverse([](RecordingScope_*, const auto& input) { return NCDF(input[0]); }, {x}, Direction({direction}));
+        const double density = std::abs(x) <= 10.0 ? std::exp(-0.5 * x * x) / std::sqrt(2.0 * std::acos(-1.0)) : 0.0;
+        ASSERT_DOUBLE_EQ(result.Gradient()[0], density);
+        ASSERT_DOUBLE_EQ(result.DirectionalDerivatives()[0], direction * density);
+        ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 0), direction * (-x * density));
+    }
+}
+
+TEST(AADForwardOverReverseTest, TestPrimalGradientRetainsItsAccumulationOrder) {
+    const auto result = EvaluateForwardOverReverse(
+        [](RecordingScope_*, const auto& x) {
+            const auto small = x[0] + 1.0;
+            const auto plus = 1e16 * x[0];
+            const auto minus = -1e16 * x[0];
+            return plus + minus + small;
+        },
+        {0.0}, Direction({1.0}));
+    ASSERT_DOUBLE_EQ(result.Gradient()[0], 1.0);
+    ASSERT_DOUBLE_EQ(result.DirectionalDerivatives()[0], 1.0);
+    ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 0), 0.0);
+}
+
+TEST(AADForwardOverReverseTest, TestPairedRecordingPreservesHvpCancellationOrder) {
+    const bool primalFirst = NativeMultiplyRecordsPrimalFirst();
+    const auto result = EvaluateForwardOverReverse(SquareTimesShift(-1e16), {0.5, 1e16}, Direction({0.5, 1.0}));
+    ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 0), primalFirst ? 1.0 : 0.0);
+    ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 1), 0.5);
+}
+
+TEST(AADForwardOverReverseTest, TestPairedRecordingPreservesHvpAtOverflowBoundary) {
+    const auto evaluate = []() { return EvaluateForwardOverReverse(SquareTimesShift(1e308), {0.5, -1e308}, Direction({0.5, 1e308})); };
+    if (NativeMultiplyRecordsPrimalFirst()) {
+        const auto result = evaluate();
+        ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 0), 1e308);
+        ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 1), 0.5);
+    } else {
+        ASSERT_THROW((void)evaluate(), Exception_);
+    }
 }
 
 TEST(AADForwardOverReverseTest, TestActivePowersAgainstIndependentMixedDerivatives) {
@@ -199,24 +284,19 @@ TEST(AADForwardOverReverseTest, TestBlackScholesGammaVannaVolgaAgainstAnalyticFo
     const double volga = vega * d1 * d2 / vol;
     ForwardOverReverseRequest_ request;
     request.directions_ = Matrix_<>(3, 2, 0.0);
-    request.directions_(0, 0) = 1.0;
-    request.directions_(1, 1) = 1.0;
+    request.directions_(0, 0) = request.directions_(1, 1) = 1.0;
     request.directions_(2, 0) = -2.0;
     request.directions_(2, 1) = 0.5;
-    const auto kernel = [=](RecordingScope_*, const auto& x) {
-        const auto first = (log(x[0] / strike) + (rate - q + 0.5 * x[1] * x[1]) * time) / (x[1] * rootTime);
-        return x[0] * discounted * NCDF(first) - strike * discount * NCDF(first - x[1] * rootTime);
-    };
-    const auto result = EvaluateForwardOverReverse(kernel, {spot, vol}, request);
-    BumpOverAADRequest_ gradientOnly;
-    gradientOnly.directions_ = Matrix_<>(0, 2);
-    const auto native = EvaluateBumpOverAAD(kernel, {spot, vol}, gradientOnly);
+    const auto result = EvaluateForwardOverReverse(
+        [=](RecordingScope_*, const auto& x) {
+            const auto first = (log(x[0] / strike) + (rate - q + 0.5 * x[1] * x[1]) * time) / (x[1] * rootTime);
+            return x[0] * discounted * NCDF(first) - strike * discount * NCDF(first - x[1] * rootTime);
+        },
+        {spot, vol}, request);
     const double price = spot * delta - strike * discount * 0.5 * std::erfc(-d2 / std::sqrt(2.0));
     ASSERT_NEAR(result.Value(), price, 1e-11);
     ASSERT_NEAR(result.Gradient()[0], delta, 1e-11);
     ASSERT_NEAR(result.Gradient()[1], vega, 1e-10);
-    ASSERT_NEAR(result.Gradient()[0], native.Gradient()[0], 1e-12);
-    ASSERT_NEAR(result.Gradient()[1], native.Gradient()[1], 1e-12);
     const double expected[3][2] = {{gamma, vanna}, {vanna, volga}, {-2.0 * gamma + 0.5 * vanna, -2.0 * vanna + 0.5 * volga}};
     for (int row = 0; row < 3; ++row)
         for (int column = 0; column < 2; ++column)
@@ -475,15 +555,4 @@ TEST(AADForwardOverReverseTest, TestConcurrentIndependentCallersOwnDetachedResul
         ASSERT_DOUBLE_EQ(results[i].HessianProducts()(0, 0), -4.0);
         ASSERT_DOUBLE_EQ(results[i].HessianProducts()(0, 1), 3.0);
     }
-}
-
-TEST(AADForwardOverReverseTest, TestSmoothGradientAgreesWithSeparateNativeRecording) {
-    const auto kernel = [](RecordingScope_*, const auto& x) { return exp(x[0] * x[1]) + log(x[0]) + NCDF(x[1]) + pow(x[0], 3.0); };
-    BumpOverAADRequest_ gradientOnly;
-    gradientOnly.directions_ = Matrix_<>(0, 2);
-    const auto native = EvaluateBumpOverAAD(kernel, {2.0, 0.3}, gradientOnly);
-    const auto mixed = EvaluateForwardOverReverse(kernel, {2.0, 0.3}, Direction({1.0, -2.0}));
-    ASSERT_DOUBLE_EQ(mixed.Value(), native.Value());
-    ASSERT_NEAR(mixed.Gradient()[0], native.Gradient()[0], 1e-12);
-    ASSERT_NEAR(mixed.Gradient()[1], native.Gradient()[1], 1e-12);
 }

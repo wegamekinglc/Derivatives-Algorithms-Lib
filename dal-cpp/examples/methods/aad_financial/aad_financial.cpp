@@ -9,8 +9,6 @@
 #include <dal/concurrency/threadpool.hpp>
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/initall.hpp>
-#include <dal/script/lsmccurvature.hpp>
-#include <dal/script/montecarlocurvature.hpp>
 #include <dal/script/portfoliobatch.hpp>
 #include <dal/script/simulation.hpp>
 
@@ -87,57 +85,18 @@ namespace {
                 "Expected one shared model group and one scenario per path");
     }
 
-    AAD::BumpOverAADRequest_ SpotDirection(size_t coordinates) {
-        AAD::BumpOverAADRequest_ request;
-        request.directions_ = Matrix_<>(1, static_cast<int>(coordinates), 0.0);
-        request.directions_(0, 0) = 1.0;
-        request.steps_ = {0.1};
-        return request;
-    }
-
-    void SegmentedCurvature() {
-        const Script::ScriptProductData_ product("quadratic", {Cell_("SCALE"), Cell_(Date_(2027, 4, 10)), Cell_(Date_(2027, 10, 10))},
-                                                 {"2", "pay PAYS SCALE * spot() ^ 2", "pay PAYS SCALE * spot() ^ 2"});
-        const auto preparation =
-            std::make_shared<const Script::BlackScholesSegmentedPreparation_>(Script::PrepareBlackScholesSegmentedScript(product, Valuation()));
-        const Script::BlackScholesSegmentedPath_ kernel(preparation);
-        const Vector_<> point{100.0, 0.2, 0.03, 0.01, 2.0};
-        Script::SegmentedMonteCarloSettings_ settings;
-        settings.firstPath_ = 7;
-        settings.path_.segmentSteps_ = 1;
-        const auto risk = Script::EvaluateBlackScholesMonteCarloCurvature(kernel, point, 33, SpotDirection(point.size()), settings);
-        Compare("Common-path spot Delta", risk.Base().MeanGradient()[0], 2.0 * risk.Base().MeanValue() / point[0]);
-        Compare("Common-path spot Gamma", risk.HessianProducts()(0, 0), 2.0 * risk.Base().MeanValue() / (point[0] * point[0]));
-        REQUIRE(risk.Execution().gradientEvaluations_ == 3, "Expected base/plus/minus complete gradients");
-        std::cout << "  Segmented MC: two payment dates, 33 paths, offset 7, one-step segments, outer step 0.1.\n";
-    }
-
-    void PolicyCurvature() {
-        const Script::ScriptProductData_ product("bermudan", {Cell_(Date_(2027, 4, 10)), Cell_(Date_(2027, 10, 10))},
-                                                 {"EXERCISE MAX(100 - spot(), 0)", "EXERCISE MAX(100 - spot(), 0)"});
-        const Vector_<> point{100.0, 0.2, 0.05, 0.0};
-        std::cout << "\nBermudan put: finite-path, finite-step estimates (raw spot units)\n"
-                  << std::left << std::setw(20) << "Policy estimator" << std::right << std::setw(18) << "PV" << std::setw(18) << "Spot Delta"
-                  << std::setw(18) << "Spot HVP" << '\n'
-                  << std::string(74, '-') << '\n';
-        for (const auto* policy : {"Frozen", "RetrainedBump"}) {
-            auto simulation = Simulation();
-            simulation.lsmcTrainingPaths_ = 256;
-            simulation.lsmcPolicyRiskMode_ = policy;
-            simulation.lsmcPolicyBumpRelative_ = 0.002;
-            AAD::BlackScholes_<> model(1.0, 0.0);
-            const auto prepared = std::make_shared<const Script::PreparedScript_>(Script::PrepareScript(product, &model, Valuation(), simulation));
-            const auto risk = Script::EvaluateBlackScholesLsmcCurvature(prepared, point, 129, SpotDirection(point.size()));
-            REQUIRE(std::isfinite(risk.Value()) && std::isfinite(risk.Gradient()[0]) && std::isfinite(risk.HessianProducts()(0, 0)),
-                    "Expected finite LSMC estimator");
-            REQUIRE(risk.BasePolicy().size() == 2 && risk.Execution().gradientEvaluations_ == 3,
-                    "Expected two retained policies and three gradients");
-            std::cout << std::left << std::setw(20) << policy << std::right << std::setw(18) << risk.Value() << std::setw(18) << risk.Gradient()[0]
-                      << std::setw(18) << risk.HessianProducts()(0, 0) << '\n';
-        }
-        std::cout << "Outer spot step 0.1; RetrainedBump inner relative step 0.002.\n"
-                  << "Frozen holds the fitted policy fixed; RetrainedBump differences the retrained gradient estimator.\n"
-                  << "129 pricing / 256 training paths illustrate the API; assess step and sampling error for production.\n";
+    void MonteCarloSecondOrder() {
+        const Script::ScriptProductData_ product("quadratic", {Cell_("SCALE"), Cell_(Date_(2027, 10, 10))},
+                                                 {"2", "pay PAYS SCALE * spot() ^ 2"});
+        const Handle_<ModelData_> model(new BSModelData_("bs", 100.0, 0.2, 0.03, 0.01));
+        auto settings = Simulation();
+        settings.secondOrderInputs_ = {"spot", "SCALE"};
+        const auto risk = Script::MCSimulation<AAD::Number_>(product, model, 33, Valuation(), settings);
+        const double value = risk.aggregated_ / 33.0;
+        Compare("Monte Carlo spot Delta", risk["spot"], 2.0 * value / 100.0);
+        Compare("Monte Carlo spot Gamma", risk.SecondOrder("spot"), 2.0 * value / 10000.0);
+        Compare("Monte Carlo scale curvature", risk.SecondOrder("SCALE"), 0.0);
+        std::cout << "  Ordinary MC pricing returned Delta and selected diagonal second-order risks in one request.\n";
     }
 } // namespace
 
@@ -147,7 +106,6 @@ int main() {
     Examples::PrintReferenceHeader("Core financial AAD: raw-coordinate references");
     WeightedAndBlockedRisk();
     SharedOwnerPortfolio();
-    SegmentedCurvature();
-    PolicyCurvature();
+    MonteCarloSecondOrder();
     return 0;
 }

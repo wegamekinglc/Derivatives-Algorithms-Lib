@@ -65,10 +65,14 @@ namespace {
              const Handle_<MarketFixingSnapshot_>& snapshot,
              double expected) {
         const Handle_<ModelData_> modelData(new BSModelData_("bsmodel", SPOT, VOL, RATE));
-        const SimResults_ results = MCSimulation<double>(product, modelData, N_PATHS, settings, {}, snapshot);
+        MonteCarloSettings_ simulation;
+        simulation.secondOrderInputs_ = {"spot"};
+        const SimResults_ results = MCSimulation<AAD::Number_>(product, modelData, N_PATHS, settings, simulation, snapshot);
         const double price = results.aggregated_ / static_cast<double>(N_PATHS);
+        REQUIRE(std::isfinite(price) && std::isfinite(results.SecondOrder("spot")), "fixing scenario must return finite PV and Gamma");
         std::cout << std::setw(52) << std::left << scenario << std::setw(14) << std::right << std::fixed << std::setprecision(6) << price
-                  << std::setw(14) << std::right << expected << std::setw(12) << std::right << (price - expected) / expected * 1.0e4 << std::endl;
+                  << std::setw(14) << std::right << expected << std::setw(12) << std::right << (price - expected) / expected * 1.0e4
+                  << std::setw(14) << results["spot"] << std::setw(14) << results.SecondOrder("spot") << std::endl;
     }
 } // namespace
 
@@ -80,8 +84,8 @@ int main() {
               << std::string(70, '=') << "\n\n"
               << "evaluation date: " << Date::ToString(EVAL_DATE) << "  (fixings before this date are historical)\n\n";
     std::cout << std::setw(52) << std::left << "Scenario" << std::setw(14) << std::right << "MC price" << std::setw(14) << std::right << "expected"
-              << std::setw(12) << std::right << "Diff (bps)" << std::endl;
-    std::cout << std::string(92, '-') << '\n';
+              << std::setw(12) << std::right << "Diff (bps)" << std::setw(14) << "Delta" << std::setw(14) << "Gamma" << std::endl;
+    std::cout << std::string(120, '-') << '\n';
 
     // 1) future fixing: the value comes from the simulated model paths
     Run("future fixing (simulated model paths)", PayFixing(FUTURE_FIXING), ScriptValuationSettings_(), {}, Forward(FUTURE_FIXING) * Discount(MATURITY));
@@ -110,6 +114,6 @@ int main() {
     requireHistorical.todayFixingPolicy_ = TodayFixingPolicy_::Value_::REQUIREHISTORICAL;
     Run("today fixing, policy = REQUIREHISTORICAL", PayFixing(EVAL_DATE), requireHistorical, {}, TODAY_VALUE * Discount(MATURITY));
 
-    std::cout << std::string(92, '-') << "\n\n";
+    std::cout << std::string(120, '-') << "\n\n";
     return 0;
 }

@@ -21,6 +21,11 @@ int main() {
     request.selection_.reportFactors_ = Vector_<>{0.01, 0.001};
     request.weights_ = Vector_<>{2.0, -1.0, 0.5};
     const auto result = ValueByMonteCarloWithWeightedRisk(product, model, 33, request, valuation);
+    const auto quadratic = NewScriptProduct("quadratic", {Cell_(Date_(2027, 10, 10))}, {"pay PAYS spot() * spot()"});
+    MonteCarloSettings_ secondOrder;
+    secondOrder.secondOrderInputs_ = {"spot"};
+    const auto curvature = ValueByMonteCarlo(quadratic, model, 33, valuation, secondOrder);
+    Examples::Compare("Monte Carlo Gamma", curvature.at("d2_spot"), 2.0 * curvature.at("PV") / 10000.0);
     model = {};
     product = {};
     Examples::PrintReferenceHeader("Public facade: owning weighted risk with reordered/scaled coordinates");

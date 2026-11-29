@@ -413,3 +413,91 @@ def test_mc_value_compiled_flag_parity_aad():
     assert res_compiled.keys() == res_tree_walk.keys()  # nosec B101 - pytest assertions are intentional
     for key in res_compiled:
         assert abs(res_compiled[key] - res_tree_walk[key]) < 1e-8  # nosec B101 - pytest assertions are intentional
+
+
+def test_mc_second_order_uses_named_settings_and_plain_dictionary_results():
+    product = dal.Product_New(
+        ["SCALE", dal.Date_(2026, 10, 1)], ["2", "pay PAYS SCALE * spot() ^ 2"]
+    )
+    model = dal.BSModelData_New(spot=100.0, vol=0.2, rate=0.03, div=0.01)
+    settings = dal.MonteCarloSettings_(second_order_inputs=["spot", "SCALE"])
+    assert settings.second_order_inputs == ["spot", "SCALE"]
+
+    result = dal.MonteCarlo_ValueWithSettings(
+        product,
+        model,
+        16,
+        valuation=dal.ScriptValuationSettings_(evaluation_date=dal.Date_(2026, 10, 1)),
+        simulation=settings,
+    )
+
+    assert result["PV"] == pytest.approx(20000.0)
+    assert result["d_spot"] == pytest.approx(400.0)
+    assert result["d2_spot"] == pytest.approx(4.0)
+    assert result["d2_SCALE"] == pytest.approx(0.0)
+    assert "d2_vol" not in result
+
+
+def test_mc_second_order_rejects_unknown_and_duplicate_inputs():
+    product = dal.Product_New([dal.Date_(2026, 10, 1)], ["pay PAYS spot() ^ 2"])
+    model = dal.BSModelData_New(spot=100.0, vol=0.2, rate=0.03, div=0.01)
+    valuation = dal.ScriptValuationSettings_(evaluation_date=dal.Date_(2026, 10, 1))
+    for selection in (["unknown"], ["spot", "spot"]):
+        with pytest.raises(RuntimeError, match="InvalidSecondOrderInput"):
+            dal.MonteCarlo_ValueWithSettings(
+                product,
+                model,
+                16,
+                valuation=valuation,
+                simulation=dal.MonteCarloSettings_(second_order_inputs=selection),
+            )
+
+
+def test_mc_structured_risk_retains_second_order_results():
+    product = dal.Product_New([dal.Date_(2026, 10, 1)], ["pay PAYS spot() ^ 2"])
+    model = dal.BSModelData_New(spot=100.0, vol=0.2, rate=0.03, div=0.01)
+    result = dal.MonteCarlo_ValueWithRisk(
+        product,
+        model,
+        16,
+        request=dal.RiskRequest_(inputs=["model:0"]),
+        valuation=dal.ScriptValuationSettings_(evaluation_date=dal.Date_(2026, 10, 1)),
+        simulation=dal.MonteCarloSettings_(second_order_inputs=["spot"]),
+    )
+    assert result.second_order_names == ["spot"]
+    assert result.second_order_values == [pytest.approx(2.0)]
+    assert result.legacy_values["d2_spot"] == pytest.approx(2.0)
+
+
+def test_frozen_live_exercise_second_order_projection_and_replay_budget():
+    today = dal.Date_(2026, 10, 10)
+    valuation = dal.ScriptValuationSettings_(evaluation_date=today)
+    product = dal.Product_New(
+        [dal.Date_(2027, 4, 10), dal.Date_(2027, 10, 10)],
+        ["EXERCISE MAX(100 - spot(), 0)"] * 2,
+    )
+    model = dal.BSModelData_New(spot=100.0, vol=0.2, rate=0.05, div=0.0)
+    settings = dal.MonteCarloSettings_(smooth=2.0, lsmc_training_paths=256, second_order_inputs=["vol", "spot"])
+    ordinary = dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)
+    structured = dal.MonteCarlo_ValueWithRisk(
+        product, model, 129, request=dal.RiskRequest_(inputs=["model:0"]), valuation=valuation, simulation=settings,
+    )
+    assert structured.second_order_names == ["vol", "spot"]
+    assert structured.second_order_values == [ordinary["d2_vol"], ordinary["d2_spot"]]
+    assert structured.legacy_values["PV"] == ordinary["PV"]
+    assert structured.legacy_values["d_spot"] == ordinary["d_spot"]
+    assert settings.lsmc_second_order_recording_capacity_budget_bytes is None
+    settings.lsmc_second_order_recording_capacity_budget_bytes = 0
+    with pytest.raises(RuntimeError, match="Tape capacity budget exceeded"):
+        dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)
+    with pytest.raises(RuntimeError, match="Tape capacity budget exceeded"):
+        dal.MonteCarlo_ValueWithRisk(
+            product, model, 129, request=dal.RiskRequest_(inputs=["model:0"]), valuation=valuation, simulation=settings,
+        )
+    settings.second_order_inputs = None
+    settings.enable_aad = True
+    old = dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)
+    assert "d2_spot" not in old
+    assert "d_spot" in old
+    with pytest.raises(TypeError, match="lsmc_second_order_recording_capacity_budget_bytes"):
+        dal.MonteCarloSettings_(lsmc_second_order_recording_capacity_budget_bytes=True)

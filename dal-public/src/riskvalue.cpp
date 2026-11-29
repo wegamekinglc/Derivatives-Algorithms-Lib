@@ -1,4 +1,5 @@
 #include <array>
+#include <type_traits>
 
 #include <dal/platform/platform.hpp>
 #include <dal/script/blockedreplay.hpp>
@@ -231,7 +232,12 @@ namespace Dal {
                                 const F_& evaluate) {
             XGLOBAL::ValuationMutationGuard_ valuationGuard;
             REQUIRE2(numPath > 0, "InvalidPathCount: numPath must be a positive integer; numPath=" + String_(std::to_string(numPath)), ScriptError_);
-            const auto execution = simulation;
+            auto execution = simulation;
+            if (!execution.secondOrderInputs_.empty()) {
+                REQUIRE2((std::is_same_v<R_, Script::RiskRequest_>),
+                         "UnsupportedSecondOrder: this risk entry point does not project second_order_inputs", ScriptError_);
+                execution.enableAad_ = true;
+            }
             const auto requested = request;
             auto valuationCopy = valuation;
             const auto productCopy = SnapshotRiskProduct(product, requested);
@@ -281,11 +287,13 @@ namespace Dal {
                                       const auto& planned, const auto& provenance, size_t) {
                                       const size_t paths = static_cast<size_t>(numPath);
                                       const auto source =
-                                          execution.enableAad_
-                                              ? Script::MCSimulation<AAD::Number_>(prepared, modelCopy, paths, execution.rsg_, execution.useBb_,
-                                                                                   execution.compiled_, -1, execution.smooth_)
-                                              : Script::MCDoubleSimulation(prepared, model, paths, execution.rsg_, execution.useBb_,
-                                                                           execution.compiled_, true);
+                                          !execution.secondOrderInputs_.empty()
+                                              ? Script::MCSecondOrderSimulation(prepared, modelCopy, paths, execution)
+                                              : execution.enableAad_
+                                                    ? Script::MCSimulation<AAD::Number_>(prepared, modelCopy, paths, execution.rsg_, execution.useBb_,
+                                                                                         execution.compiled_, -1, execution.smooth_)
+                                                    : Script::MCDoubleSimulation(prepared, model, paths, execution.rsg_, execution.useBb_,
+                                                                                 execution.compiled_, true);
                                       return Script::ProjectMonteCarloRiskResult(source, numPath, axis, planned, provenance);
                                   });
     }

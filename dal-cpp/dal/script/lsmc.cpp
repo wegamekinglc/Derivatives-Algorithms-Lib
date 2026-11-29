@@ -10,21 +10,22 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
 
-#include <dal/math/aad/detail/gradientbumps.hpp>
 #include <dal/math/aad/native.hpp>
 #include <dal/math/aad/tapecapacity.hpp>
 #include <dal/math/buffercapacity.hpp>
 #include <dal/math/matrix/cholesky.hpp>
 #include <dal/math/matrix/squarematrix.hpp>
+#include <dal/model/gsr.hpp>
+#include <dal/script/detail/lsmcsecondorder.hpp>
 #include <dal/script/detail/traininggaussians.hpp>
 #include <dal/script/lsmc.hpp>
-#include <dal/script/lsmccurvature.hpp>
 #include <dal/script/regressionqr.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/script/visitor/compiler.hpp>
@@ -1564,9 +1565,14 @@ namespace Dal::Script {
                     for (size_t feature = 0; feature < nFeatures; ++feature)
                         state[feature] = features[day * nFeatures + feature];
                     const T_ continuation = RegressionPredict(regressions[day], state);
-                    const T_ gap = h[day] - continuation;
-                    const T_ degree = CSpr(gap, scan.days_[day].eps_, constants) * CSpr(h[day], 0.0, scan.days_[day].eps_, constants) * cond[day];
-                    value = degree * h[day] + (1.0 - degree) * value;
+                    const double width = scan.days_[day].eps_;
+                    if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                        value = Detail::C2ExerciseBlend(h[day], continuation, value, width);
+                    } else {
+                        const T_ gap = h[day] - continuation;
+                        const T_ degree = CSpr(gap, width, constants) * CSpr(h[day], 0.0, width, constants) * cond[day];
+                        value = degree * h[day] + (1.0 - degree) * value;
+                    }
                 }
             }
             return value / path[eventToSample.front()].numeraire_;
@@ -1622,12 +1628,13 @@ namespace Dal::Script {
         }
 #endif
 
-        template <class T_> FuzzyReplayWorkspace_<T_> MakeFuzzyReplayWorkspace(const FuzzyReplayContext_& ctx) {
+        template <class T_>
+        FuzzyReplayWorkspace_<T_> MakeFuzzyReplayWorkspace(const FuzzyReplayContext_& ctx, std::unique_ptr<AAD::Model_<T_>> model) {
             const auto& prepared = ctx.prepared_;
             const auto& scan = ctx.scan_;
             const auto& simulation = prepared.Simulation();
             FuzzyReplayWorkspace_<T_> ws;
-            ws.model_ = CreateModel<T_>(ctx.modelData_);
+            ws.model_ = std::move(model);
             ws.model_->Allocate(prepared.TimeLine(), prepared.DefLine());
             if constexpr (std::is_same_v<T_, double>)
                 ws.model_->Init(prepared.TimeLine(), prepared.DefLine());
@@ -1638,11 +1645,15 @@ namespace Dal::Script {
             ws.sinks_.eventToExercise_ = &scan.eventToExercise_;
             ws.sinks_.payoffIdx_ = prepared.PayOffIdx();
             ws.sinks_.plan_ = &prepared.Plan();
-            ws.pays_ = Vector_<T_>(scan.eventToPays_.size(), 0.0);
-            ws.h_ = Vector_<T_>(scan.days_.size(), 0.0);
-            ws.cond_ = Vector_<T_>(scan.days_.size(), 1.0);
-            ws.features_ = Vector_<T_>(scan.days_.size() * prepared.Plan().RegressionFeatureCount(), 0.0);
+            ws.pays_ = Vector_<T_>(scan.eventToPays_.size(), T_(0.0));
+            ws.h_ = Vector_<T_>(scan.days_.size(), T_(0.0));
+            ws.cond_ = Vector_<T_>(scan.days_.size(), T_(1.0));
+            ws.features_ = Vector_<T_>(scan.days_.size() * prepared.Plan().RegressionFeatureCount(), T_(0.0));
             return ws;
+        }
+
+        template <class T_> FuzzyReplayWorkspace_<T_> MakeFuzzyReplayWorkspace(const FuzzyReplayContext_& ctx) {
+            return MakeFuzzyReplayWorkspace(ctx, CreateModel<T_>(ctx.modelData_));
         }
 
         template <class T_> void BindFuzzyReplaySinks(FuzzyReplayWorkspace_<T_>* ws) {
@@ -2009,8 +2020,7 @@ namespace Dal::Script {
                                       std::optional<uint64_t> pricingKey,
                                       SimResults_* results,
                                       Vector_<>* riskTotals,
-                                      const CurvatureReplay_* curvature = nullptr,
-                                      LsmcCurvatureExecution_* execution = nullptr) {
+                                      const CurvatureReplay_* curvature = nullptr) {
             AAD::ProfilingSpan_ replay(AAD::AADProfilingPhase_::Value_::LSM_REPLAY);
             const FuzzyReplayContext_ ctx{prepared, modelData, scan, regressions, fuzzyCompiled, pricingOffset, pricingKey};
             auto* pool = ThreadPool_::GetInstance();
@@ -2041,147 +2051,175 @@ namespace Dal::Script {
                 return AAD::ProfilingMemoryStatistics_{{}, {}, resultArrays, {}};
             });
 #endif
-            if (execution)
-                for (const auto& statistics : capacities) {
-                    execution->maxBatchTapeBytes_ = std::max(execution->maxBatchTapeBytes_, statistics.tapeBytes_);
-                    execution->maxBatchCleanupReserveBytes_ = std::max(execution->maxBatchCleanupReserveBytes_, statistics.cleanupBytes_);
-                }
         }
 
-        std::unique_ptr<AAD::BlackScholes_<double>> MakeLsmcCurvatureModel(const PreparedScript_& prepared, const Vector_<>& point) {
-            auto model = std::make_unique<AAD::BlackScholes_<double>>(point[0], point[1], point[2], point[3]);
-            model->Allocate(prepared.TimeLine(), prepared.DefLine());
-            model->Init(prepared.TimeLine(), prepared.DefLine());
-            return model;
+        template <class... N_> bool IsLsmcReplayNode(const Node_& node) { return ((typeid(node) == typeid(N_)) || ...); }
+
+        bool IsZeroConstant(const ExprTree_& node) {
+            const auto& expression = static_cast<const ExprNode_&>(*node);
+            return expression.isConst_ && expression.constVal_ == 0.0;
         }
 
-        void ValidateLsmcCurvatureInnerModel(
-            const PreparedScript_& prepared, const AAD::Model_<double>& model, size_t parameter, double value, double step) {
-            REQUIRE2(model.ValidParameterValue(parameter, value + step), "InvalidLsmcPolicyBump: upper model domain", ScriptError_);
-            for (double sign : {-1.0, 1.0}) {
-                const double bumped = value + sign * step;
-                if (!model.ValidParameterValue(parameter, bumped))
-                    continue;
-                REQUIRE2(bumped != value, "InvalidLsmcPolicyBump: inner model step does not change coordinate", ScriptError_);
-                auto inner = model.Clone();
-                *inner->Parameters()[parameter] = bumped;
-                inner->Init(prepared.TimeLine(), prepared.DefLine());
+        void ValidateSecondOrderReplayNode(const Node_& node, bool live) {
+            if (const auto* exercise = dynamic_cast<const NodeExercise_*>(&node)) {
+                REQUIRE2(exercise->arguments_.size() == 1, "UnsupportedSecondOrder: conditional EXERCISE; " + exercise->source_.Describe(),
+                         ScriptError_);
+            } else if (const auto* maximum = dynamic_cast<const NodeMax_*>(&node)) {
+                REQUIRE2(maximum->isConst_ || (live && (IsZeroConstant(maximum->arguments_[0]) || IsZeroConstant(maximum->arguments_[1]))),
+                         "UnsupportedSecondOrder: only MAX(x, 0) and MAX(0, x) are supported in live EXERCISE", ScriptError_);
+            } else {
+                REQUIRE2((IsLsmcReplayNode<NodeAssign_, NodePays_, NodeCollect_, NodeVar_, NodeConstVar_, NodeConst_, NodeSpot_, NodeFix_, NodeAdd_,
+                                           NodeSub_, NodeMulti_, NodeDiv_, NodePow_, NodeUPlus_, NodeUMinus_, NodeSqrt_, NodeLog_, NodeExp_>(node)),
+                         "UnsupportedSecondOrder: live EXERCISE requires scalar smooth operations without IF or variable extrema", ScriptError_);
             }
+            for (const auto& child : node.arguments_)
+                ValidateSecondOrderReplayNode(*child, live);
         }
 
-        void ValidateLsmcCurvatureInnerSteps(const PreparedScript_& prepared, const AAD::Model_<double>& model, const Vector_<>& point) {
-            for (size_t j = 0; j < point.size(); ++j) {
-                const double step = prepared.Simulation().lsmcPolicyBumpRelative_ * std::max(1.0, std::abs(point[j]));
-                const bool representable = j < 4 ? ValidModelPolicyBump(point[j], step) : ValidConstantPolicyBump(point[j], step);
-                REQUIRE2(representable, "InvalidLsmcPolicyBump: coordinate cannot be bumped", ScriptError_);
-                if (j < 4)
-                    ValidateLsmcCurvatureInnerModel(prepared, model, j, point[j], step);
-            }
+        void ValidateSecondOrderReplayScript(const Vector_<Event_>& events, bool live) {
+            for (const auto& event : events)
+                for (const auto& statement : event)
+                    ValidateSecondOrderReplayNode(*statement, live);
         }
 
-        void ValidateLsmcCurvaturePoint(const PreparedScript_& prepared, const Vector_<>& point, const String_& context) {
-            try {
-                const auto model = MakeLsmcCurvatureModel(prepared, point);
-                if (prepared.Simulation().lsmcPolicyRiskMode_ == "RetrainedBump")
-                    ValidateLsmcCurvatureInnerSteps(prepared, *model, point);
-            } catch (const Exception_& error) {
-                THROW("LsmcCurvature: " + context + "; " + error.what());
-            }
+        auto ReplayControls(const MonteCarloSettings_& settings) {
+            return std::tie(settings.rsg_, settings.useBb_, settings.enableAad_, settings.smooth_, settings.lsmcBasisDegree_,
+                            settings.lsmcTrainingPaths_, settings.lsmcValidationPaths_, settings.lsmcRqmcReplicates_, settings.lsmcTrainingSeed_,
+                            settings.lsmcPricingSeed_, settings.lsmcPolicyRiskMode_, settings.lsmcPolicyBumpRelative_, settings.normalPrecision_,
+                            settings.lsmcCheckpointBlockEvents_, settings.lsmcTrainingMemoryMb_, settings.usePassiveConstants_);
         }
 
-        void ValidateLsmcCurvatureInputs(const PreparedScript_& prepared, const Vector_<>& point, size_t pathCount) {
-            REQUIRE2(!prepared.AllExpired() && prepared.Product().ContainsExercise(), "LsmcCurvature: live EXERCISE preparation required",
+        void ValidatePreparedReplaySettings(const MonteCarloSettings_& prepared, const MonteCarloSettings_& requested) {
+            REQUIRE2(prepared.secondOrderInputs_ == requested.secondOrderInputs_,
+                     "InvalidSecondOrderInput: second_order_inputs differ from the preparation snapshot", ScriptError_);
+            REQUIRE2(prepared.lsmcSecondOrderRecordingCapacityBudgetBytes_ == requested.lsmcSecondOrderRecordingCapacityBudgetBytes_,
+                     "UnsupportedSecondOrder: lsmcSecondOrderRecordingCapacityBudgetBytes_ differs from the preparation snapshot", ScriptError_);
+            REQUIRE2(prepared.compiled_.value_or(DEFAULT_COMPILED) == requested.compiled_.value_or(DEFAULT_COMPILED) &&
+                         ReplayControls(prepared) == ReplayControls(requested),
+                     "UnsupportedSecondOrder: live EXERCISE execution settings differ from the preparation snapshot", ScriptError_);
+        }
+
+        void ValidateSecondOrderReplay(const PreparedScript_& prepared, const AAD::Model_<double>& model, const LsmcPlan_& scan) {
+            const auto* gsr = dynamic_cast<const AAD::GSR_<double>*>(&model);
+            REQUIRE2(typeid(model) == typeid(AAD::BlackScholes_<double>) || (gsr && gsr->NumFactors() == 1 && gsr->HasPositiveGaussianPivots()),
+                     "UnsupportedSecondOrder: live EXERCISE requires single-asset Black-Scholes or standalone one-factor GSR with positive variance",
                      ScriptError_);
-            prepared.RequireExecutable();
-            REQUIRE2(prepared.PreparedModelType() == typeid(AAD::BlackScholes_<double>),
-                     "LsmcCurvature: preparation must originate from native BlackScholes", ScriptError_);
-            ValidateSimulationSettings(prepared.Simulation());
-            REQUIRE2(prepared.Simulation().enableAad_, "LsmcCurvature: native AAD preparation required", ScriptError_);
-            REQUIRE2(pathCount > 0, "LsmcCurvature: positive pricing path count required", ScriptError_);
-            REQUIRE2(point.size() == 4 + prepared.Product().ConstVarValues().size(),
-                     "LsmcCurvature: expected spot/vol/rate/div followed by script constants", ScriptError_);
+            for (const auto& day : scan.days_)
+                REQUIRE2(Detail::ValidExerciseWidth(day.eps_), "UnsupportedSecondOrder: live EXERCISE requires a finite positive smoothing width",
+                         ScriptError_);
+            ValidateSecondOrderReplayScript(prepared.Product().Events(), true);
+            ValidateSecondOrderReplayScript(prepared.Product().PastEvents(), false);
         }
 
-        struct LsmcCurvatureContext_ {
-            const PreparedScript_& prepared_;
-            const LsmcPlan_& scan_;
-            const PathCounts_& counts_;
-            const BatchPlan_& batches_;
-            const ScriptCompiled_* hardCompiled_;
-            const ScriptCompiled_* fuzzyCompiled_;
-            std::optional<uint64_t> trainingKey_;
-            size_t pathCount_;
-            size_t capacityLimit_;
+        using Dual = AAD::ForwardOverReverseNumber_;
+
+        struct SecondOrderReplayInputs_ {
+            Vector_<> point_;
+            Matrix_<> directions_;
+            Vector_<size_t> diagonals_;
+            Vector_<ModelObservation_> discountSlots_;
+            size_t modelParameters_;
         };
 
-        Vector_<ExerciseRegression_>
-        TrainLsmcCurvaturePolicy(const LsmcCurvatureContext_& ctx, AAD::Model_<double>* model, const Vector_<>& constants, const String_& position) {
-            try {
-                LsmcStorage_ storage;
-                LsmcContext_ training{ctx.prepared_, model, ctx.scan_, storage, ctx.hardCompiled_, nullptr, ctx.trainingKey_, &constants};
-                return TrainFrozenPolicy(training, ctx.counts_).regressions_;
-            } catch (const Exception_& error) {
-                THROW("LsmcCurvature: " + position + "; " + error.what());
-            }
+        SecondOrderReplayInputs_
+        MakeSecondOrderReplayInputs(const PreparedScript_& prepared, const AAD::Model_<double>& model, const Vector_<String_>& names) {
+            SecondOrderReplayInputs_ input{
+                {}, Detail::SecondOrderDirections(names, prepared.Simulation().secondOrderInputs_), {}, {}, model.Parameters().size()};
+            input.point_.reserve(names.size());
+            for (const auto* parameter : model.Parameters())
+                input.point_.push_back(*parameter);
+            input.point_.Append(prepared.Product().ConstVarValues());
+            for (int row = 0; row < input.directions_.Rows(); ++row)
+                for (int column = 0; column < input.directions_.Cols(); ++column)
+                    if (input.directions_(row, column) == 1.0)
+                        input.diagonals_.push_back(column);
+            for (const auto& request : prepared.Plan().Requests())
+                if (request.modelSlot_ && dynamic_cast<const Index::DF_*>(request.index_.get()))
+                    input.discountSlots_.push_back(*request.modelSlot_);
+            return input;
         }
 
-        SimResults_ AccumulateLsmcCurvaturePolicy(const LsmcCurvatureContext_& ctx,
-                                                  const Handle_<ModelData_>& data,
-                                                  const Vector_<ExerciseRegression_>& policy,
-                                                  const Vector_<String_>& labels,
-                                                  const Vector_<>& constants,
-                                                  LsmcCurvatureExecution_* execution) {
-            const CurvatureReplay_ replay{constants, ctx.capacityLimit_};
-            SimResults_ result(Vector::Join(labels, ctx.prepared_.ConstVarNames()));
-            Vector_<> totals(result.risks_.size(), 0.0);
-            for (size_t replicate = 0; replicate < ctx.counts_.replicates_; ++replicate) {
-                const std::optional<uint64_t> key =
-                    ctx.counts_.replicates_ > 1
-                        ? std::optional<uint64_t>(LsmcScrambleKey(true, ctx.prepared_.Simulation().lsmcPricingSeed_.value_or(0), replicate))
-                        : std::nullopt;
-                AccumulateFuzzyReplicate(ctx.prepared_, data, ctx.scan_, policy, ctx.fuzzyCompiled_, ctx.batches_,
-                                         ctx.counts_.pricingOffset_ + replicate * ctx.pathCount_, key, &result, &totals, &replay, execution);
-            }
-            result.aggregated_ /= static_cast<double>(ctx.counts_.replicates_);
-            for (size_t j = 0; j < totals.size(); ++j)
-                result.risks_[j] = totals[j] / static_cast<double>(ctx.counts_.replicates_ * ctx.pathCount_);
-            return result;
+        void ValidateReplayDiscounts(const Scenario_<Dual>& path, const Vector_<ModelObservation_>& discounts) {
+            for (const auto& slot : discounts)
+                REQUIRE2(AAD::Value(path[slot.sampleId_].observations_[slot.outputId_]) > 0.0,
+                         "InvalidSimulationPath: live EXERCISE replay requires positive discount observations", ScriptError_);
         }
 
-        void ValidateLsmcCurvatureGradient(const SimResults_& result) {
-            REQUIRE2(std::isfinite(result.aggregated_), "LsmcCurvature: non-finite value", ScriptError_);
-            for (double risk : result.risks_)
-                REQUIRE2(std::isfinite(risk), "LsmcCurvature: non-finite gradient", ScriptError_);
+        Dual ReplaySecondOrderPaths(const FuzzyReplayContext_& ctx,
+                                    const SecondOrderReplayInputs_& input,
+                                    const Vector_<Dual>& active,
+                                    const PathBatch_& batch) {
+            const auto& prepared = ctx.prepared_;
+            auto model = CreateModel<Dual>(ctx.modelData_);
+            for (size_t i = 0; i < input.modelParameters_; ++i)
+                *model->Parameters()[i] = active[i];
+            auto ws = MakeFuzzyReplayWorkspace(ctx, std::move(model));
+            BindFuzzyReplaySinks(&ws);
+            ws.model_->Init(prepared.TimeLine(), prepared.DefLine());
+            auto evaluator = prepared.BuildEvalState<Dual>();
+            for (size_t i = input.modelParameters_; i < active.size(); ++i)
+                evaluator.ConstVarVals()[i - input.modelParameters_] = active[i];
+            prepared.InitializeHistoricalState(&evaluator);
+            evaluator.InitRecordingConstants();
+            if (ws.random_)
+                ws.random_->SkipNormalTo(ctx.pricingOffset_ + batch.firstPath_);
+            Dual sum(0.0);
+            for (size_t i = 0; i < batch.pathCount_; ++i) {
+                ws.pays_.Fill(Dual(0.0));
+                if (ws.random_)
+                    ws.random_->FillNormal(&ws.gauss_);
+                ws.model_->GeneratePath(ws.gauss_, &ws.path_);
+                ValidateSimulationPath(ws.path_);
+                ValidateReplayDiscounts(ws.path_, input.discountSlots_);
+                CompiledEvaluateFuzzyPath(ws, prepared, *ctx.compiled_, evaluator);
+                sum += FuzzyPathValue(ctx.scan_, ws.pays_, ws.h_, ws.cond_, ws.features_, ctx.regressions_, prepared.Plan(), ws.path_,
+                                      evaluator.SmoothingConstants());
+            }
+#if defined(DAL_ENABLE_AAD_PROFILING)
+            CaptureReplayArrays(ws, evaluator);
+#endif
+            AAD::CaptureTapeForProfiling();
+            return sum;
         }
 
-        struct LsmcCurvatureGradient_ {
-            SimResults_ result_;
-            [[nodiscard]] const Vector_<>& Gradient() const { return result_.risks_; }
-        };
+        void EvaluateSecondOrderReplayBatch(const FuzzyReplayContext_& ctx,
+                                            const SecondOrderReplayInputs_& input,
+                                            const PathBatch_& batch,
+                                            Detail::WeightedAADBatchValues_* partial) {
+            AAD::ForwardOverReverseRequest_ request;
+            request.directions_ = input.directions_;
+            request.recordingCapacityBudgetBytes_ = ctx.prepared_.Simulation().lsmcSecondOrderRecordingCapacityBudgetBytes_;
+            const auto result = AAD::EvaluateForwardOverReverse(
+                [&](AAD::RecordingScope_*, const Vector_<Dual>& active) { return ReplaySecondOrderPaths(ctx, input, active, batch); }, input.point_,
+                request);
+            partial->aggregated_ = result.Value();
+            partial->risks_ = result.Gradient();
+            for (size_t row = 0; row < input.diagonals_.size(); ++row)
+                partial->componentSums_[row] = result.HessianProducts()(static_cast<int>(row), static_cast<int>(input.diagonals_[row]));
+        }
 
-        LsmcCurvatureGradient_ EvaluateLsmcCurvatureGradient(const LsmcCurvatureContext_& ctx,
-                                                             const Vector_<>& point,
-                                                             const Vector_<ExerciseRegression_>& basePolicy,
-                                                             const String_& position,
-                                                             LsmcCurvatureExecution_* execution) {
-            try {
-                const Handle_<ModelData_> data(new BSModelData_("", point[0], point[1], point[2], point[3]));
-                auto model = MakeLsmcCurvatureModel(ctx.prepared_, point);
-                const Vector_<> constants(point.begin() + 4, point.end());
-                const bool retrained = ctx.prepared_.Simulation().lsmcPolicyRiskMode_ == "RetrainedBump";
-                std::optional<Vector_<ExerciseRegression_>> retrainedPolicy;
-                if (retrained && position != "base")
-                    retrainedPolicy.emplace(TrainLsmcCurvaturePolicy(ctx, model.get(), constants, position));
-                const auto& policy = retrainedPolicy ? *retrainedPolicy : basePolicy;
-                auto result = AccumulateLsmcCurvaturePolicy(ctx, data, policy, model->ParameterLabels(), constants, execution);
-                if (retrained)
-                    AddRetrainedPolicyRisks(ctx.prepared_, data, *model, ctx.scan_, policy, ctx.hardCompiled_, ctx.fuzzyCompiled_, ctx.batches_,
-                                            ctx.counts_, ctx.trainingKey_, ctx.pathCount_, &result, &constants);
-                ValidateLsmcCurvatureGradient(result);
-                return {std::move(result)};
-            } catch (const Exception_& error) {
-                THROW("LsmcCurvature: " + position + "; " + error.what());
-            }
+        void
+        AccumulateSecondOrderReplicate(const FuzzyReplayContext_& ctx, const SecondOrderReplayInputs_& input, size_t nPaths, SimResults_* result) {
+            const AAD::ProfilingSpan_ replay(AAD::AADProfilingPhase_::Value_::LSM_REPLAY);
+            constexpr size_t REPLAY_BATCH_SIZE = 64;
+            const BatchPlan_ plan(nPaths, 1, REPLAY_BATCH_SIZE);
+            using Partial = Detail::WeightedAADBatchValues_;
+            const size_t capacity = Detail::ChunkPartialCapacity(
+                plan.BatchCount(), Detail::NumericPartialBytes(Detail::ProfileArrays(result->risks_, result->secondOrderRisks_), sizeof(double)));
+            Detail::OrderedChunkResults_<Partial> partials(
+                Detail::MakeSimulationPartials(capacity, [&] { return Partial(result->risks_.size(), result->secondOrderRisks_.size()); }));
+            Detail::RunChunkWorkers(
+                ThreadPool_::GetInstance(), plan, &partials, nullptr,
+                [&](const auto& run) {
+                    run([&](const PathBatch_& batch, Partial* partial, std::unique_ptr<Random_>) {
+                        EvaluateSecondOrderReplayBatch(ctx, input, batch, partial);
+                    });
+                },
+                [&](const Partial& partial) {
+                    result->aggregated_ += partial.aggregated_;
+                    result->risks_ += partial.risks_;
+                    result->secondOrderRisks_ += partial.componentSums_;
+                });
         }
 
     } // namespace
@@ -2292,66 +2330,56 @@ namespace Dal::Script {
         }
         return results;
     }
-    BlackScholesLsmcCurvatureResult_ EvaluateBlackScholesLsmcCurvature(std::shared_ptr<const PreparedScript_> prepared,
-                                                                       const Vector_<>& parameters,
-                                                                       size_t pathCount,
-                                                                       const AAD::BumpOverAADRequest_& bumps) {
-        namespace Bumps = AAD::GradientBumpsDetail;
-        AAD::RequireRecordingModeChangeAllowed();
-        REQUIRE2(prepared, "LsmcCurvature: prepared script must be present", ScriptError_);
-        Vector_<> fixedPoint = parameters;
-        AAD::BumpOverAADRequest_ fixedBumps = bumps;
-        ValidateLsmcCurvatureInputs(*prepared, fixedPoint, pathCount);
-        const auto& simulation = prepared->Simulation();
-        LsmcCurvatureExecution_ execution;
-        execution.numericPayloadBytes_ = Bumps::Validate(fixedPoint, fixedBumps);
-        execution.gradientEvaluations_ = Bumps::Sum(1, Bumps::Product(2, fixedBumps.steps_.size()));
-        execution.recordingCapacityBudgetBytes_ = fixedBumps.recordingCapacityBudgetBytes_;
-        execution.method_ =
-            simulation.lsmcPolicyRiskMode_ == "RetrainedBump" ? "BumpOverRetrainedNativeLsmcPolicySecant" : "BumpOverFrozenNativeLsmcAAD";
-        ValidateLsmcCurvaturePoint(*prepared, fixedPoint, "base");
-        for (int row = 0; row < fixedBumps.directions_.Rows(); ++row) {
-            const String_ context = Bumps::DirectionContext(row);
-            ValidateLsmcCurvaturePoint(*prepared, Bumps::BumpedPoint(fixedPoint, fixedBumps, row, 1.0), context + "; plus");
-            ValidateLsmcCurvaturePoint(*prepared, Bumps::BumpedPoint(fixedPoint, fixedBumps, row, -1.0), context + "; minus");
+
+    SimResults_ MCLsmcSecondOrderSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths) {
+        AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
+        const auto& simulation = prepared.Simulation();
+        const auto& product = prepared.Product();
+        auto model = CreateModel<double>(modelData);
+        const auto names = Vector::Join(model->ParameterLabels(), product.ConstVarNames());
+        const auto input = MakeSecondOrderReplayInputs(prepared, *model, names);
+        model->Allocate(prepared.TimeLine(), prepared.DefLine());
+        model->Init(prepared.TimeLine(), prepared.DefLine());
+        const auto scan = ScanEvents(product.Events(), simulation.smooth_);
+        ValidateSecondOrderReplay(prepared, *model, scan);
+        const auto counts = LsmcPathCounts(simulation, nPaths);
+        const auto hardCompiled = ScriptCompiled_::Build(product.Events(), false, prepared.PlanHandle(), false, true);
+        const auto& compiled = prepared.CompiledProgram(true);
+        const auto trainingKey =
+            counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(false, simulation.lsmcTrainingSeed_.value_or(0))) : std::nullopt;
+        prepare.Finish();
+        const auto trained = [&] {
+            LsmcStorage_ storage;
+            LsmcContext_ ctx{prepared, model.get(), scan, storage, &hardCompiled, nullptr, trainingKey};
+            return TrainFrozenPolicy(ctx, counts);
+        }();
+        auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+        for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
+            const auto pricingKey = counts.replicates_ > 1
+                                        ? std::optional<uint64_t>(LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate))
+                                        : std::nullopt;
+            const FuzzyReplayContext_ ctx{prepared,  modelData, scan, trained.regressions_, &compiled, counts.pricingOffset_ + replicate * nPaths,
+                                          pricingKey};
+            AccumulateSecondOrderReplicate(ctx, input, nPaths, &result);
         }
-        const auto scan = ScanEvents(prepared->Product().Events(), simulation.smooth_);
-        const auto counts = LsmcPathCounts(simulation, pathCount);
-        const BatchPlan_ batches(pathCount, 1);
-        std::optional<ScriptCompiled_> hardCompiled;
-        if (simulation.compiled_.value_or(DEFAULT_COMPILED))
-            hardCompiled.emplace(ScriptCompiled_::Build(prepared->Product().Events(), false, prepared->PlanHandle(), false, true));
-        const LsmcCurvatureContext_ ctx{
-            *prepared,
-            scan,
-            counts,
-            batches,
-            hardCompiled ? &*hardCompiled : nullptr,
-            simulation.compiled_.value_or(DEFAULT_COMPILED) ? &prepared->CompiledProgram(true) : nullptr,
-            counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(false, simulation.lsmcTrainingSeed_.value_or(0))) : std::nullopt,
-            pathCount,
-            fixedBumps.recordingCapacityBudgetBytes_.value_or(std::numeric_limits<size_t>::max())};
-        auto model = MakeLsmcCurvatureModel(*prepared, fixedPoint);
-        const Vector_<> baseConstants(fixedPoint.begin() + 4, fixedPoint.end());
-        auto policy = TrainLsmcCurvaturePolicy(ctx, model.get(), baseConstants, "base");
-        execution.trainingPaths_ = counts.training_;
-        execution.validationPaths_ = counts.validation_;
-        execution.pathsPerReplicate_ = pathCount;
-        execution.pricingReplicates_ = counts.replicates_;
-        auto* tape = AAD::Tape();
-        const AAD::NumResultsResetterForAAD_ mode(tape, tape->multi_, tape->numAdj_);
-        tape->multi_ = false;
-        tape->numAdj_ = 1;
-        auto evaluated = Bumps::Evaluate(
-            [&](const Vector_<>& point, const String_& context) { return EvaluateLsmcCurvatureGradient(ctx, point, policy, context, &execution); },
-            fixedPoint, fixedBumps);
-        return {evaluated.base_.result_.aggregated_ / pathCount,
-                std::move(evaluated.base_.result_.risks_),
-                std::move(fixedPoint),
-                std::move(fixedBumps),
-                std::move(evaluated.products_),
-                std::move(prepared),
-                std::move(policy),
-                execution};
+        result.aggregated_ /= static_cast<double>(counts.replicates_);
+        const double divisor = static_cast<double>(counts.replicates_ * nPaths);
+        for (double& gradient : result.risks_)
+            gradient /= divisor;
+        for (double& diagonal : result.secondOrderRisks_)
+            diagonal /= divisor;
+        return result;
+    }
+
+    SimResults_ MCSecondOrderSimulation(const PreparedScript_& product,
+                                        const Handle_<ModelData_>& modelData,
+                                        size_t nPaths,
+                                        const MonteCarloSettings_& settings) {
+        if (!Detail::RequiresLsmc(product))
+            return MCSecondOrderSimulation<PreparedScript_>(product, modelData, nPaths, settings);
+        const auto& execution = product.Simulation();
+        ValidatePreparedReplaySettings(execution, settings);
+        Detail::ValidateSecondOrderSimulation(product, nPaths, execution);
+        return MCLsmcSecondOrderSimulation(product, modelData, nPaths);
     }
 } // namespace Dal::Script

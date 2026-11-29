@@ -1,4 +1,4 @@
-"""Owning risk, shared portfolios, common-path curvature and fixed-grid PDE risk."""
+"""Owning risk, shared portfolios, selected second-order Monte Carlo risk and fixed-grid PDE risk."""
 
 import math
 
@@ -8,13 +8,6 @@ from risk_report import compare, print_reference_header
 
 VALUATION = dal.ScriptValuationSettings_(evaluation_date=dal.Date_(2026, 10, 10))
 MATURITY = dal.Date_(2027, 10, 10)
-
-
-def spot_direction(coordinates):
-    return dal.BumpOverAADRequest_(
-        directions=dal.DoubleMatrix_([[1.0, *([0.0] * (coordinates - 1))]]),
-        steps=[0.1],
-    )
 
 
 def weighted_and_blocked_risk():
@@ -56,46 +49,16 @@ def shared_owner_portfolio():
         raise RuntimeError("Expected one shared model owner")
 
 
-def segmented_curvature():
+def monte_carlo_second_order():
     product = dal.Product_New(["SCALE", MATURITY], ["2", "pay PAYS SCALE * spot() ^ 2"])
-    plan = dal.BlackScholesMonteCarloPlan_New(product, valuation=VALUATION)
-    point = [100.0, 0.2, 0.03, 0.01, *plan.script_constants]
-    risk = dal.BlackScholesMonteCarlo_Get_Curvature(
-        plan, point, 33, spot_direction(len(point)),
-        settings=dal.SegmentedMonteCarloSettings_(first_path=7, segment_steps=1),
+    model = dal.BSModelData_New(100.0, 0.2, 0.03, 0.01)
+    risk = dal.MonteCarlo_ValueWithSettings(
+        product, model, 33, valuation=VALUATION,
+        simulation=dal.MonteCarloSettings_(second_order_inputs=["spot", "SCALE"]),
     )
-    # For each common path the payoff is proportional to initial spot squared.
-    compare("Common-path spot Delta", risk.base.gradient[0], 2 * risk.base.value / point[0])
-    compare("Common-path spot Gamma", risk.hessian_products[0, 0], 2 * risk.base.value / point[0] ** 2)
-    if risk.execution.gradient_evaluations != 3:
-        raise RuntimeError("Expected base/plus/minus complete gradients")
-
-
-def policy_curvature():
-    product = dal.Product_New(
-        [dal.Date_(2027, 4, 10), MATURITY], ["EXERCISE MAX(100 - spot(), 0)"] * 2
-    )
-    point = [100.0, 0.2, 0.05, 0.0]
-    print("\nBermudan put: finite-path, finite-step estimates (raw spot units)")
-    print(f"{'Policy estimator':<20}{'PV':>18}{'Spot Delta':>18}{'Spot HVP':>18}\n{'-' * 74}")
-    for policy in ["Frozen", "RetrainedBump"]:
-        plan = dal.BlackScholesLsmcPlan_New(
-            product, valuation=VALUATION,
-            simulation=dal.MonteCarloSettings_(
-                enable_aad=True, compiled=True, lsmc_training_paths=256,
-                lsmc_policy_risk_mode=policy, lsmc_policy_bump_relative=0.002,
-            ),
-        )
-        risk = dal.BlackScholesLsmc_Get_Curvature(plan, point, 129, spot_direction(len(point)))
-        values = [risk.value, risk.gradient[0], risk.hessian_products[0, 0]]
-        if not all(math.isfinite(value) for value in values):
-            raise RuntimeError("Expected finite LSMC estimator")
-        if len(risk.base_policy) != 2 or risk.execution.gradient_evaluations != 3:
-            raise RuntimeError("Expected two retained policies and three gradients")
-        print(f"{policy:<20}" + "".join(f"{value:>18.8f}" for value in values))
-    print("Outer spot step 0.1; RetrainedBump inner relative step 0.002.")
-    print("Frozen holds the fitted policy fixed; RetrainedBump differences the retrained gradient estimator.")
-    print("129 pricing / 256 training paths illustrate the API; assess step and sampling error for production.")
+    compare("Common-path spot Delta", risk["d_spot"], 2 * risk["PV"] / 100.0)
+    compare("Common-path spot Gamma", risk["d2_spot"], 2 * risk["PV"] / 100.0 ** 2)
+    compare("Scale curvature", risk["d2_SCALE"], 0.0)
 
 
 def pde_risk():
@@ -116,8 +79,7 @@ def main():
     print_reference_header("Native financial AAD: raw-coordinate references")
     weighted_and_blocked_risk()
     shared_owner_portfolio()
-    segmented_curvature()
-    policy_curvature()
+    monte_carlo_second_order()
     pde_risk()
     print("Native AAD risk examples passed.")
 

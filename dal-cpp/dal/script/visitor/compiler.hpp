@@ -23,6 +23,7 @@ As long as this comment is preserved at the Top of the file
 #include <array>
 #include <dal/math/aad/sample.hpp>
 #include <dal/math/stacks.hpp>
+#include <dal/script/detail/lsmcsecondorder.hpp>
 #include <dal/script/node.hpp>
 #include <dal/script/observationplan.hpp>
 #include <dal/script/visitor.hpp>
@@ -615,9 +616,32 @@ namespace Dal::Script {
                 *value = other;
         }
 
-        template <class T_, class C_> FORCE_INLINE void UpdateCompiledConstantExtremum(T_* value, double other, C_ compare) {
-            if (compare(other, AAD::Value(*value)))
-                *value = other;
+        template <class C_>
+        FORCE_INLINE void SmoothCompiledExtremum(AAD::ForwardOverReverseNumber_* value,
+                                                 const AAD::ForwardOverReverseNumber_& other,
+                                                 C_ compare,
+                                                 double smoothing) {
+            const double gap = AAD::Value(*value) - AAD::Value(other);
+            const bool maximum = compare(1.0, 0.0);
+            if (gap >= smoothing)
+                *value = maximum ? *value : other;
+            else if (gap <= -smoothing)
+                *value = maximum ? other : *value;
+            else {
+                const auto width = *value - other + smoothing;
+                *value = maximum ? other + width * width / (4.0 * smoothing) : *value - width * width / (4.0 * smoothing);
+            }
+        }
+
+        template <class T_, class C_>
+        FORCE_INLINE void UpdateCompiledBinaryExtremum(T_* value, const T_& other, double smoothing, C_ compare) {
+            if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                if (smoothing > 0.0)
+                    SmoothCompiledExtremum(value, other, compare, smoothing);
+                else
+                    UpdateCompiledExtremum(value, other, compare);
+            } else
+                UpdateCompiledExtremum(value, other, compare);
         }
 
         template <class T_, class P_>
@@ -739,14 +763,23 @@ namespace Dal::Script {
         FORCE_INLINE size_t EvalCompiledConstantExtremum(const CompiledEventView_<T_, P_>& event, size_t i, EvalState_<T_>* statePtr, C_ compare) {
             auto& value = statePtr->dStack_.Top();
             const double scalar = event.constStream_[event.nodeStream_[i + 1]];
-            if constexpr (Left_) {
+            if constexpr (Left_)
                 TraceCompiledExtremum(event, i, scalar, value, compare);
-                if (!compare(AAD::Value(value), scalar))
-                    value = scalar;
-            } else {
+            else
                 TraceCompiledExtremum(event, i, value, scalar, compare);
-                UpdateCompiledConstantExtremum(&value, scalar, compare);
+            if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                if (statePtr->lsmcFuzzySinks_) {
+                    value = C2PositivePart(value, statePtr->defEps_);
+                    return i + 2;
+                }
+                if (statePtr->defEps_ > 0.0) {
+                    SmoothCompiledExtremum(&value, AAD::ForwardOverReverseNumber_(scalar), compare, statePtr->defEps_);
+                    return i + 2;
+                }
             }
+            const bool replace = Left_ ? !compare(AAD::Value(value), scalar) : compare(scalar, AAD::Value(value));
+            if (replace)
+                value = scalar;
             return i + 2;
         }
 
@@ -759,7 +792,7 @@ namespace Dal::Script {
             case Max2: {
                 const T_ y = dStack.TopAndPop();
                 TraceCompiledExtremum(event, i, dStack.Top(), y, std::greater<>());
-                UpdateCompiledExtremum(&dStack.Top(), y, std::greater<>());
+                UpdateCompiledBinaryExtremum(&dStack.Top(), y, state.defEps_, std::greater<>());
                 ++i;
                 return i;
             }
@@ -770,7 +803,7 @@ namespace Dal::Script {
             case Min2: {
                 const T_ y = dStack.TopAndPop();
                 TraceCompiledExtremum(event, i, dStack.Top(), y, std::less<>());
-                UpdateCompiledExtremum(&dStack.Top(), y, std::less<>());
+                UpdateCompiledBinaryExtremum(&dStack.Top(), y, state.defEps_, std::less<>());
                 ++i;
                 return i;
             }

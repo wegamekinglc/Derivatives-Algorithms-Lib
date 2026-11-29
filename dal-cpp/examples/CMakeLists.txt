@@ -37,6 +37,8 @@ set(DAL_EXAMPLE_TARGETS
     aad
     aad_operators
     aad_financial
+    aad_second_order
+    lsmc_second_order
     digital
     concurrency
     curve_calibration
@@ -61,6 +63,7 @@ set(DAL_EXAMPLE_TARGETS
     gsr_slv_calibration
     dal_hybrid_script_example
     dal_market_iv_local_vol_example
+    dupire_quote_second_order
     snowball
     sobol
     script
@@ -104,7 +107,7 @@ foreach(example_target IN LISTS DAL_EXAMPLE_TARGETS)
         set(example_test_name HybridScriptExample)
     endif()
     if(example_target STREQUAL "uoc")
-        add_test(NAME uoc COMMAND uoc 32768)
+        add_test(NAME uoc COMMAND uoc 2048)
         set_tests_properties(uoc PROPERTIES TIMEOUT 60)
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)

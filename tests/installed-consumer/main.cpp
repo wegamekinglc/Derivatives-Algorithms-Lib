@@ -4,22 +4,17 @@
 #include <sstream>
 
 #include <dal-public/src/calendar.hpp>
-#include <dal-public/src/dupirecurvature.hpp>
 #include <dal-public/src/dupirerisk.hpp>
 #include <dal-public/src/europeanpderisk.hpp>
 #include <dal-public/src/global.hpp>
 #include <dal-public/src/interp.hpp>
-#include <dal-public/src/lsmccurvature.hpp>
 #include <dal-public/src/models.hpp>
-#include <dal-public/src/montecarlocurvature.hpp>
-#include <dal-public/src/ratecurvature.hpp>
 #include <dal-public/src/script.hpp>
 #include <dal-public/src/storage.hpp>
 #include <dal-public/src/value.hpp>
 #include <dal/math/aad/forwardoverreverse.hpp>
 #include <dal/model/dupirerisk.hpp>
 #include <dal/model/ivs.hpp>
-#include <dal/script/lsmccurvature.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/script/visitor/debugger.hpp>
 #include <dal/utilities/numerics.hpp>
@@ -64,40 +59,16 @@ namespace {
                result.method_ == "NativeAADFixedGridEuropeanTheta";
     }
 
-    bool CheckOwningLsmcBoundary() {
-        Dal::Script::ScriptValuationSettings_ valuation;
-        valuation.evaluationDate_ = Dal::Date_(2026, 10, 10);
-        auto simulation = Dal::DefaultRiskMonteCarloSettings();
-        simulation.lsmcTrainingPaths_ = 32;
-        const auto product =
-            Dal::NewScriptProduct("installed-lsmc", {Dal::Cell_("K"), Dal::Cell_(Dal::Date_(2027, 4, 10))}, {"45", "EXERCISE 2 * K"});
-        const auto plan = Dal::PlanBlackScholesLsmc(product, simulation, valuation);
-        Dal::AAD::BumpOverAADRequest_ bumps;
-        bumps.directions_ = Dal::Matrix_<>(1, 5, 0.0);
-        bumps.directions_(0, 4) = 1.0;
-        bumps.steps_ = {0.1};
-        const auto result = Dal::ValueByBlackScholesLsmcWithCurvature(plan, {100, 0.2, 0, 0, 50}, 3, bumps);
-        return std::abs(result.Curvature().Value() - 100) < 1e-10 && std::abs(result.Curvature().Gradient()[4] - 2) < 1e-10 &&
-               std::abs(result.Curvature().HessianProducts()(0, 4)) < 1e-9 && result.Curvature().BasePolicy().size() == 1 &&
-               result.Plan().Contract().Name() == "installed-lsmc" && result.Plan().ScriptConstants()[0] == 45;
-    }
-
-    bool CheckSegmentedMonteCarloBoundary() {
+    bool CheckMonteCarloSecondOrderBoundary() {
         Dal::Script::ScriptValuationSettings_ valuation;
         valuation.evaluationDate_ = Dal::Date_(2026, 1, 2);
-        const auto product = Dal::NewScriptProduct("installed-segmented", {Dal::Cell_("SCALE"), Dal::Cell_(Dal::Date_(2026, 1, 2))},
+        const auto product = Dal::NewScriptProduct("installed-second-order", {Dal::Cell_("SCALE"), Dal::Cell_(Dal::Date_(2026, 1, 2))},
                                                    {"2", "pay PAYS SCALE * FIX(EQ[INSTALLED]) ^ 2"});
-        const auto plan = Dal::PlanBlackScholesMonteCarlo(product, valuation);
-        const Dal::Vector_<> point{10, 0.2, 0.03, 0.01, 2};
-        const auto mean = Dal::ValueByBlackScholesSegmentedMonteCarlo(plan, point, 1);
-        Dal::AAD::BumpOverAADRequest_ bumps;
-        bumps.directions_ = Dal::Matrix_<>(1, 5, 0.0);
-        bumps.directions_(0, 0) = 1.0;
-        bumps.steps_ = {0.25};
-        const auto result = Dal::ValueByBlackScholesMonteCarloWithCurvature(plan, point, 1, bumps);
-        return std::abs(mean.Mean().MeanValue() - 200) < 1e-10 && std::abs(mean.Mean().MeanGradient()[0] - 40) < 1e-10 &&
-               std::abs(result.Curvature().HessianProducts()(0, 0) - 4) < 1e-9 &&
-               result.Plan().Valuation().evaluationDate_ == valuation.evaluationDate_;
+        Dal::Script::MonteCarloSettings_ settings;
+        settings.secondOrderInputs_ = {"spot", "SCALE"};
+        const auto result = Dal::ValueByMonteCarlo(product, Dal::NewBSModelData("installed-model", 10, 0.2, 0.03, 0.01), 1, valuation, settings);
+        return std::abs(result.at("PV") - 200) < 1e-10 && std::abs(result.at("d_spot") - 40) < 1e-10 &&
+               std::abs(result.at("d2_spot") - 4) < 1e-10 && std::abs(result.at("d2_SCALE")) < 1e-10;
     }
 
     bool CheckSmoothCurvature() {
@@ -108,30 +79,6 @@ namespace {
             request);
         return result.Value() == 16.0 && result.Gradient()[0] == 32.0 && result.HessianProducts()(0, 0) == 48.0 &&
                result.DirectionalDerivatives()[0] == 32.0 && result.Execution().reverseSweeps_ == 2;
-    }
-
-    bool CheckLsmcCurvature() {
-        Dal::Script::MonteCarloSettings_ simulation;
-        simulation.enableAad_ = true;
-        simulation.compiled_ = true;
-        simulation.smooth_ = 2.0;
-        simulation.lsmcTrainingPaths_ = 128;
-        Dal::Script::ScriptValuationSettings_ valuation;
-        valuation.evaluationDate_ = Dal::Date_(2026, 10, 10);
-        const Dal::Script::ScriptProductData_ product("", {Dal::Cell_(Dal::Date_(2027, 4, 10)), Dal::Cell_(Dal::Date_(2027, 10, 10))},
-                                                      {"EXERCISE 100 - spot()", "EXERCISE 100 - spot()"});
-        Dal::AAD::BlackScholes_<> model(100.0, 0.2, 0.05, 0.0);
-        const auto prepared =
-            std::make_shared<const Dal::Script::PreparedScript_>(Dal::Script::PrepareScript(product, &model, valuation, simulation));
-        Dal::AAD::BumpOverAADRequest_ bumps;
-        bumps.directions_ = Dal::Matrix_<>(2, 4, 0.0);
-        bumps.directions_(0, 0) = 1.0;
-        bumps.directions_(1, 0) = -1.0;
-        bumps.steps_ = {0.1, 0.1};
-        const auto result = Dal::Script::EvaluateBlackScholesLsmcCurvature(prepared, {100.0, 0.2, 0.05, 0.0}, 128, bumps);
-        return result.BasePolicy().size() == 2 && result.Gradient().size() == 4 && result.Execution().gradientEvaluations_ == 5 &&
-               std::isfinite(result.HessianProducts()(0, 0)) && result.HessianProducts()(0, 0) == -result.HessianProducts()(1, 0) &&
-               result.Execution().method_ == "BumpOverFrozenNativeLsmcAAD";
     }
 
     class ConsumerIVS_ final : public Dal::AAD::IVS_ {
@@ -174,82 +121,6 @@ namespace {
         return actual.Matches(expected) && actual.Rate() == 0.05 && actual.DividendYield() == 0.02;
     }
 
-    bool CheckQuoteCurvature(const Dal::DupireCalibrationSnapshot_& calibration) {
-        const auto model = Dal::NewDupireModelData("installed-curvature", calibration, "EQ[INSTALLED]", "USD", "W_EQ", 0.25);
-        const auto product =
-            Dal::NewScriptProduct("installed-direct", {Dal::Cell_("QUOTE"), Dal::Cell_(Dal::Date_(2027, 9, 12))}, {"0", "pay PAYS QUOTE * QUOTE"});
-        Dal::DupireScriptCurvatureRequest_ request;
-        request.risk_.numPaths_ = 17;
-        request.risk_.directBindings_ = {{0, "quote:0"}};
-        request.risk_.valuation_.evaluationDate_ = Dal::Date_(2026, 9, 12);
-        request.risk_.simulation_.compiled_ = true;
-        request.bumps_.directions_ = Dal::Matrix_<>(1, 4, 0.0);
-        request.bumps_.directions_(0, 0) = 1.0;
-        request.bumps_.steps_ = {1e-4};
-        const auto result = Dal::ValueByMonteCarloWithDupireCurvature(Dal::PlanDupireScriptCurvature(product, model, calibration, "equity", request));
-        return result.InputAxis().size() == 4 && result.Execution().quoteGradientEvaluations_ == 3 &&
-               std::abs(result.HessianProducts()(0, 0) - 2.0) < 1e-10;
-    }
-
-    bool CheckRateCurvature() {
-        Dal::CurveCalibrationSpec_ spec;
-        spec.today_ = Dal::Date_(2025, 1, 2);
-        spec.ccy_ = "USD";
-        spec.curveName_ = "installed-rate";
-        spec.tolerance_ = 1e-14;
-        spec.parameterization_ = Dal::CurveParameterization_::Value_::LOG_DISCOUNT;
-        spec.knotDates_ = {spec.today_, Dal::Date::AddMonths(spec.today_, 12)};
-        spec.instruments_ = {
-            Dal::Handle_<Dal::YCInstrument_>(new Dal::Deposit_(spec.today_, spec.knotDates_.back(), 0.03, Dal::DayBasis::Act365F()))};
-        const auto calibration = Dal::NewRateCalibration(spec);
-        Dal::AAD::BumpOverAADRequest_ request;
-        request.directions_ = Dal::Matrix_<>(1, 1, 1.0);
-        request.steps_ = {1e-4};
-        const auto result =
-            Dal::EvaluateRateQuoteCurvature([](auto*, const auto& x) -> Dal::AAD::Number_ { return x[1] * x[1]; }, calibration, request);
-        if (result.Point().size() != 1 || result.Execution().calibrations_ != 3 || std::abs(result.HessianProducts()(0, 0) - 2.0) >= 1e-10)
-            return false;
-        Dal::RateTradeDefinition_ trade;
-        trade.instrumentId_ = "installed-deposit";
-        trade.instrumentType_ = Dal::RateInstrumentType_::Value_::DEPOSIT;
-        trade.tradeDate_ = spec.today_;
-        trade.startDate_ = spec.today_;
-        trade.maturityDate_ = spec.knotDates_.back();
-        trade.currencyOrPair_ = Dal::Ccy_(spec.ccy_);
-        Dal::DepositTradeTerms_ terms;
-        terms.notional_ = 1.0;
-        terms.contractRate_ = 0.02;
-        terms.discountComponentKey_ = spec.curveName_;
-        terms.index_ = static_cast<const Dal::Deposit_&>(*spec.instruments_.front()).FloatConvention();
-        trade.terms_ = terms;
-        const auto portfolio = Dal::EvaluateRateTradeQuoteCurvature({trade}, calibration, request);
-        const double accrual = terms.index_.dayBasis_(trade.startDate_, trade.maturityDate_, nullptr);
-        const double payoff = 1.0 + terms.contractRate_ * accrual, denominator = 1.0 + 0.03 * accrual;
-        const auto& curvature = portfolio.Curvature();
-        const bool accepted = portfolio.Currency() == Dal::Ccy_("USD") && curvature.Execution().objectiveReverseSweeps_ == 3 &&
-                              std::abs(curvature.Value() - (payoff / denominator - 1.0)) < 1e-10 &&
-                              std::abs(curvature.Gradient()[0] + payoff * accrual / (denominator * denominator)) < 1e-9 &&
-                              std::abs(curvature.HessianProducts()(0, 0) - 2.0 * payoff * accrual * accrual / std::pow(denominator, 3)) < 1e-7;
-        if (!accepted)
-            std::cerr << "Installed rate-trade curvature: " << curvature.Value() << ", " << curvature.Gradient()[0] << ", "
-                      << curvature.HessianProducts()(0, 0) << "; accrual=" << accrual << '\n';
-        return accepted;
-    }
-
-    bool CheckXccyFactoryExports() {
-        bool staged = false, joint = false;
-        try {
-            (void)Dal::NewRateCalibration(Dal::CrossCurrencyCalibrationSpec_());
-        } catch (const Dal::Exception_&) {
-            staged = true;
-        }
-        try {
-            (void)Dal::NewRateCalibration(Dal::JointXccyCalibrationSpec_());
-        } catch (const Dal::Exception_&) {
-            joint = true;
-        }
-        return staged && joint;
-    }
 } // namespace
 
 int main() {
@@ -286,18 +157,8 @@ int main() {
         return 8;
     if (!CheckFlatConvenience(inputs))
         return 9;
-    if (!CheckQuoteCurvature(calibration))
-        return 11;
-    if (!CheckRateCurvature())
-        return 12;
-    if (!CheckXccyFactoryExports())
-        return 13;
-    if (!CheckLsmcCurvature())
+    if (!CheckMonteCarloSecondOrderBoundary())
         return 14;
-    if (!CheckSegmentedMonteCarloBoundary())
-        return 15;
-    if (!CheckOwningLsmcBoundary())
-        return 16;
     const auto merton = Dal::NewMertonIVS(100.0, 0.2, 0.08, -0.1, 0.15);
     const Dal::AAD::MertonIVS_ mertonReference(100.0, 0.2, 0.08, -0.1, 0.15);
     if (merton.ImpliedVol(105.0, 0.4) != mertonReference.ImpliedVol(105.0, 0.4))

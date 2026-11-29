@@ -84,18 +84,24 @@ namespace Dal {
         const auto settings = CheckedValuation(productCopy, modelCopy, valuation);
         Script::ValidateSimulationSettings(execution);
         const size_t numPaths = static_cast<size_t>(nPaths);
-        const auto results = execution.enableAad_ ? Script::MCSimulation<AAD::Number_>(*productCopy, modelCopy, numPaths, settings, execution)
-                                                  : Script::MCSimulation<double>(*productCopy, modelCopy, numPaths, settings, execution);
+        const bool withRisk = execution.enableAad_ || !execution.secondOrderInputs_.empty();
+        const auto results = withRisk ? Script::MCSimulation<AAD::Number_>(*productCopy, modelCopy, numPaths, settings, execution)
+                                      : Script::MCSimulation<double>(*productCopy, modelCopy, numPaths, settings, execution);
         const double pv = results.aggregated_ / static_cast<double>(numPaths);
         REQUIRE2(std::isfinite(pv), "InvalidPayoff: non-finite Monte Carlo mean; output=PV", ScriptError_);
         std::map<String_, double> res;
         res["PV"] = pv;
-        if (execution.enableAad_)
+        if (withRisk)
             for (const auto& n : results.names_) {
                 const double risk = results[n];
                 REQUIRE2(std::isfinite(risk), "InvalidRisk: non-finite Monte Carlo sensitivity; output=PV; input=" + n, ScriptError_);
                 res["d_" + n] = risk;
             }
+        for (const auto& n : results.SecondOrderNames()) {
+            const double risk = results.SecondOrder(n);
+            REQUIRE2(std::isfinite(risk), "InvalidRisk: non-finite Monte Carlo second-order sensitivity; output=PV; input=" + n, ScriptError_);
+            res["d2_" + n] = risk;
+        }
         return res;
     }
 } // namespace Dal

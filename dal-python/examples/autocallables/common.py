@@ -112,6 +112,10 @@ def value(case, paths):
     results = {}
     for name, aad in (("plain", False), ("aad", True)):
         simulation = dal.MonteCarloSettings_(method="sobol", use_bb=False, enable_aad=aad, smooth=SMOOTH, compiled=True)
+        if aad:
+            simulation.second_order_inputs = (
+                ["spot:EQ[A]", "spot:EQ[B]", "vol:EQ[A]"] if case.worst_of else ["spot", "vol"]
+            )
         result = dal.MonteCarlo_ValueWithSettings(product, model, paths, simulation=simulation)
         if not all(math.isfinite(number) for number in result.values()):
             raise ValueError(f"{case.slug}: non-finite {name} result")

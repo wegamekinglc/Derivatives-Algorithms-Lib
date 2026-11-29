@@ -241,8 +241,9 @@ exercise events array is empty either way) and returns the
 `dal.script-simulation/1` exercise diagnostics dictionary. Low-level `dal._dal`
 and `dal.dal` diagnostics return raw JSON strings with the same schemas.
 Diagnostics are not loadable archives; Python has no public script-product
-serializer. Value results contain only already-normalized `PV` and optional
-`d_` parameter risks, with no fixing-risk or diagnostic keys.
+serializer. Value results contain only already-normalized `PV`, optional `d_` parameter
+risks and explicitly selected `d2_` diagonal risks, with no fixing-risk or
+diagnostic keys.
 
 Existing three-to-eight-argument `MonteCarlo_Value` retains its original
 keywords/defaults and valid flag/float conversions. It cannot take the new
@@ -707,231 +708,87 @@ are read-only and detached. Copy/deepcopy retain owning passive values. Planning
 and execution release the GIL after copying typed inputs. See the
 [native automatic request boundaries](../methodology/aad.md#automatic-c-dupire-risk-requests).
 
-## Dupire quote Gamma and Hessian products
+## Fixed-plan native Dupire quote Greeks
 
-`DupireScriptCurvaturePlan_New` plans finite-step differences of complete native
-quote gradients, recalibrating the surface at every perturbed quote point.
-`DupireScriptCurvatureResult_New(plan)` executes the sealed plan on common paths.
-Use an existing `DupireScriptRiskRequest_` to specify paths, valuation, simulation
-and any direct script-constant quote bindings:
+Use `DupireQuoteSecondOrderPlan_New(calibration, *, strike, maturity,
+underlying_id, currency, grid)` with an existing `DupireCalibrationSnapshot_`.
+The registered contract uses strike 105, maturity 1.0 and grid `(0.8, 81, 64)`
+in the order log-spot half-width, space nodes and time steps. The
+[fixed-plan contract](../models/dupire.md#fixed-plan-european-call-quote-greeks)
+specifies the exact quote spreads, grids and floating-point environment.
 
-```python
-directions = dal.DoubleMatrix_(1, 6, 0.0)
-directions[0, 3] = 1.0
-bumps = dal.BumpOverAADRequest_(directions=directions, steps=[0.0002])
-request = dal.DupireScriptCurvatureRequest_(risk=risk_request, bumps=bumps)
-plan = dal.DupireScriptCurvaturePlan_New(
-    product, hybrid, calibration, "Z_LOCAL", request,
-)
-result = dal.DupireScriptCurvatureResult_New(plan)
-gamma = result.hessian_products[0, 3]
-gradient = result.gradient
+`DupireQuoteSecondOrderResult_New(plan, *, input_axis, directions,
+numeric_payload_budget_bytes=None, recording_capacity_budget_bytes=None)`
+accepts a list or tuple of `(quote_id, strike, maturity)` entries in
+`plan.input_axis` order and a `DoubleMatrix_` with six columns. Use
+`DoubleMatrix_(0, 6)` for price and Vega only. One direction uses pointwise
+AAD, and multiple directions use the shared primal graph when qualified.
+
+The owning result exposes `value`, `point`, `input_axis`, `gradient`,
+`directions`, `directional_derivatives`, `hessian_products`, `quote_unit`
+and `method`. Row `i` of `hessian_products` is $Hv_i$, and column `j`
+uses quote `j` of the plan. For a unit seed at `quote:3`, columns 3, 2
+and 1 give Volga, cross-tenor and cross-strike curvature. Vega and curvature
+are in price units per decimal volatility and per squared decimal volatility.
+
+From the repository root with the updated `dal` package installed, run the
+[six-quote example](../../dal-python/examples/023.dupire_quote_second_order.py)
+to print both execution methods, all six Vegas and a signed mixed HVP.
+
+```bash
+python dal-python/examples/023.dupire_quote_second_order.py
 ```
 
-Direction columns follow the complete raw strike-major decimal-vol spread axis,
-available as `result.input_axis`. Unit rows select Gamma/cross-Gamma; signed rows
-select Hessian-vector products. First-order input subsets and report factors
-affect `result.base.quote_risk` only; `gradient` and `hessian_products` retain
-the complete raw axis. Steps are finite, positive and explicit, one per direction
-row. All-zero direction rows reject. A `DoubleMatrix_(0, quote_count)` with
-`steps=[]` requests the base gradient without curvature rows.
+## Selected Monte Carlo second-order risk
 
-The bump constructor is keyword-only and copies a native `DoubleMatrix_` and a
-list/tuple of real steps. It excludes bool/enums and implicit matrix conversion.
-Optional `numeric_payload_budget_bytes` and `recording_capacity_budget_bytes`
-accept nonnegative size_t integers or `None`; zero remains an explicit cap.
-The Dupire planner rejects recording-cap requests because a caller-thread tape
-cap cannot constrain parallel worker tapes. The numeric cap covers the combined
-bump/base result payload described in the
-[native financial contract](../methodology/aad.md#common-path-c-monte-carlo-quote-curvature).
-External first-order direct seeds and exercise policies also reject.
-
-Requests, plans and results support copy/deepcopy. All container, matrix and
-nested getters return detached values. Plans expose `base_plan`, `point`,
-`directions`, `steps` and `numeric_payload_bytes`; results add `base`, `gradient`,
-`input_axis`, `hessian_products` and `execution`. Execution reports `method`,
-`quote_gradient_evaluations` (`1+2*direction_count`), `paths_per_evaluation` and
-`numeric_payload_bytes`. Planning freezes the evaluation date and fixing snapshot;
-native planning/execution release the GIL after owning typed Python inputs.
-The method is a finite-step estimator, with the native first-order smoothing and
-calibration stencil constraints. This entry does not select the smooth C++
-forward-over-reverse prototype.
-
-## Rate quote Gamma and Hessian products
-
-`RateCalibration_New(spec)` captures an owning immutable calibration snapshot.
-It accepts native single-curve, joint multi-curve, staged XCCY and joint XCCY
-specifications, restricted to supported exact square systems. `point` contains
-raw decimal quotes in `provenance.axis.quotes` order; `parameters` contains the
-solved free coordinates. Staged XCCY exposes basis quotes only; its other curves
-remain fixed. `RateCalibration_Recalibrate(calibration, quotes)` returns a new
-snapshot from a copied list/tuple of finite real quotes with the same axis.
-
-Use existing `RateTradeDefinition_` values and the shared bump request:
+Pass unique model or script-constant names in `second_order_inputs`; no separate
+curvature request, direction matrix, bump size or tape object is needed. The
+ordinary value dictionary then includes one `d2_<name>` diagonal Hessian entry
+per selection. `MonteCarlo_ValueWithRisk` retains the same selection as
+`second_order_names` / `second_order_values` and includes `d2_` in
+`legacy_values`. An empty list preserves the existing price/first-order path.
 
 ```python
-calibration = dal.RateCalibration_New(spec)
-directions = dal.DoubleMatrix_(1, len(calibration.point), 0.0)
-directions[0, 0] = 1.0
-bumps = dal.BumpOverAADRequest_(directions=directions, steps=[0.0002])
-settings = dal.RateTradeQuoteCurvatureSettings_(weights=[1.0, -0.5])
-result = dal.RateTradeQuoteCurvature([trade_a, trade_b], calibration, bumps, settings=settings)
-value = result.curvature.value
-gradient = result.curvature.gradient
-gamma = result.curvature.hessian_products[0, 0]
+settings = dal.MonteCarloSettings_(
+    smooth=0.25,
+    second_order_inputs=["spot", "vol"],
+)
+result = dal.MonteCarlo_ValueWithSettings(
+    product, model, 65_536, valuation=valuation, simulation=settings
+)
+gamma = result["d2_spot"]
+volga = result["d2_vol"]
 ```
 
-Trades support the native deposit, FRA, future, IRS, basis-swap, OIS and XCCY
-families. Use curve component keys from calibration provenance for free curves;
-joint declarations retain distinct keys even when display names repeat. All
-trades must have the same actual PV currency, returned as `result.currency`.
-This entry performs no currency conversion. Missing or empty weights mean unit
-weights; supplied finite weights must match the trade count. Negative and zero
-weights are allowed, and every trade is validated even at zero weight.
+The field accepts a list or tuple of strings and returns a detached list from
+its property. Unknown or duplicate names raise `RuntimeError` before pricing.
+Selecting any second-order input automatically uses AAD; `enable_aad=True` is
+not required. Current requests require compiled evaluation and reject passive
+constants. The specialized market-grid local-vol
+model remains price-only.
 
-`RateTradeQuoteCurvatureSettings_(*, weights=None, fixings=None)` optionally
-retains an immutable `MarketFixingSnapshot_` for additional trade history.
-It must agree with saved calibration observations. Without an explicit snapshot,
-missing required history is captured once from global fixings. Calibration
-sources, valuation inputs and historical observations stay fixed during bumps.
+The price, gradient and selected curvature use common paths and bounded batches.
+`MAX`/`MIN` payoffs use the local `smooth` approximation described in the
+[methodology](../methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
+Gamma therefore carries both smoothing and sampling error; it is not an
+unbiased estimator for the original kinked payoff. The
+[European example](../../dal-python/examples/001.european.py) prints Delta,
+Vega, Gamma and Volga, while the
+[native risk example](../../dal-python/examples/017.native_aad_risk.py) checks
+exact polynomial curvature.
 
-The finite-step method `BumpOverRecalibratedNativeRateAAD` recalibrates and
-recomputes the full quote gradient at every point. With M directions, execution
-reports `1+2*M` calibrations, quote gradients and objective reverse sweeps.
-`DoubleMatrix_(0, quote_count)` and `steps=[]` request the base gradient only.
-Products retain raw quote units and signs; choose explicit positive steps using
-convergence checks. These estimates do not enable general native higher order.
+For live `EXERCISE`, use compiled evaluation, `lsmc_policy_risk_mode="Frozen"`
+and a positive `smooth` width. The eligible Black–Scholes and one-factor GSR
+paths return PV and first- and second-order risks from the same
+[C² exercise replay](../methodology/aad.md#live-exercise-with-a-frozen-policy).
+Set `lsmc_second_order_recording_capacity_budget_bytes` to cap each worker's
+replay batch, including cleanup reserve. Omitting it or passing `None` leaves
+the replay batch bound in effect. An empty `second_order_inputs` keeps the
+ordinary valuation and first-order semantics.
 
-The numeric budget covers `8*(1+2*N+2*N*M+M)` bytes for N quotes and M directions,
-excluding solver/source storage, getter copies and allocator overhead. The
-separate recording cap constrains caller-thread recalibration and objective
-tapes, including cleanup reserve. Both optional caps preserve zero. Execution
-also reports `numeric_payload_bytes`, `peak_tape_bytes` and `cleanup_reserve_bytes`.
-Vectors, matrices, nested results and provenance getters are detached; snapshots,
-settings and results support copy/deepcopy. Factories release the GIL after
-copying typed inputs. See the
-[native financial contract](../methodology/aad.md#native-rate-trade-quote-curvature).
-
-## Segmented Black–Scholes Monte Carlo risk
-
-Prepare a closed native Black–Scholes script once, then reuse its frozen contract
-and historical observations for explicit parameter points:
-
-```python
-valuation = dal.ScriptValuationSettings_(evaluation_date=dal.Date_(2026, 1, 2))
-product = dal.Product_New(
-    ["SCALE", dal.Date_(2027, 1, 2)],
-    ["2", "pay PAYS SCALE * FIX(EQ[UNDERLYING]) ^ 2"],
-)
-plan = dal.BlackScholesMonteCarloPlan_New(product, valuation=valuation)
-point = [100.0, 0.2, 0.03, 0.01, *plan.script_constants]
-settings = dal.SegmentedMonteCarloSettings_(first_path=7, segment_steps=64)
-mean = dal.BlackScholesMonteCarlo_Get_Risk(plan, point, 129, settings=settings)
-bumps = dal.BumpOverAADRequest_(
-    directions=dal.DoubleMatrix_([[1.0, 0.0, 0.0, 0.0, 0.0]]), steps=[0.25]
-)
-risk = dal.BlackScholesMonteCarlo_Get_Curvature(
-    plan, point, 129, bumps, settings=settings
-)
-spot_gamma = risk.hessian_products[0, 0]
+```bash
+python dal-python/examples/024.lsmc_second_order.py
 ```
-
-Columns follow `plan.parameter_labels`: spot, volatility, continuously compounded
-rate, dividend yield, then script constants. Points must be lists or tuples of
-finite real numbers; no coordinate scaling is applied. The path count follows
-the positive integer contract above. Plan creation resolves history; subsequent
-evaluations replay the sealed observations and do not read global history again.
-`valuation`, `smoothing`, `contract_dates`, `contract_events`, `contract_settings`
-and `observations` identify the preparation. An optional `smoothing` factory
-argument selects the compiled native first-order smoothing width. EXERCISE
-requires the separate policy estimator and is rejected by this preparation.
-
-Keyword-only settings expose `rsg` (sobol/mrg32/irn), `use_bb`, absolute
-`first_path`, optional Sobol-only uint64 `scramble_key`, `normal_precision`
-(Default/Fast/Precise), positive `segment_steps` and optional
-`checkpoint_capacity_budget_bytes` / `recording_capacity_budget_bytes`.
-Explicit zero caps remain zero. Fixed 32-path batches preserve native reduction
-order. Defaults select Sobol, offset zero, no bridge and 64-step segments.
-
-Mean results expose `value`, `gradient`, `point`, `parameter_labels`, `settings`,
-`execution` and the owning `plan`. Curvature exposes `base` with the mean and
-gradient, plus point, directions, actual steps, products, settings, execution
-and plan. Containers/settings are detached copies; copy/deepcopy may safely
-share immutable native preparation. Numerical calls release the Python GIL.
-
-The curvature method is `BumpOverSegmentedNativeAAD`: each row differences
-complete native mean gradients on the same absolute paths. Its `1+2M`
-`gradient_evaluations` count is distinct from segment reverse sweeps. Empty
-directions retain the base gradient and a `0 x N` product. Numeric payload uses
-the shared bump request's owning-double formula and excludes preparation,
-tasks and random buffers. The smaller path/bump recording limit applies;
-execution reports that effective limit and per-path tape/checkpoint/cleanup
-maxima, excluding aggregate memory and RSS. These are finite-step secants;
-nonsmooth payoffs have separate step and sampling errors. See the
-[native methodology](../methodology/aad.md#common-path-segmented-monte-carlo-curvature).
-
-## Native LSMC policy curvature
-
-Prepare a closed Black–Scholes EXERCISE contract and seal its valuation,
-historical observations and simulation settings before requesting curvature:
-
-```python
-product = dal.Product_New(
-    ["K", dal.Date_(2027, 4, 10), dal.Date_(2027, 10, 10)],
-    ["50", "EXERCISE 2 * K - spot()", "EXERCISE 2 * K - spot()"],
-)
-simulation = dal.MonteCarloSettings_(
-    enable_aad=True, compiled=True, smooth=2.0,
-    lsmc_training_paths=256, lsmc_policy_risk_mode="Frozen",
-)
-plan = dal.BlackScholesLsmcPlan_New(
-    product, simulation=simulation,
-    valuation=dal.ScriptValuationSettings_(evaluation_date=dal.Date_(2026, 10, 10)),
-)
-point = [100.0, 0.2, 0.05, 0.0, *plan.script_constants]
-bumps = dal.BumpOverAADRequest_(
-    directions=dal.DoubleMatrix_([[1.0, 0.0, 0.0, 0.0, 0.0]]), steps=[0.1],
-)
-risk = dal.BlackScholesLsmc_Get_Curvature(plan, point, 129, bumps)
-spot_gamma = risk.hessian_products[0, 0]
-base_policy = risk.base_policy
-```
-
-The point uses raw spot, volatility, rate, dividend yield, then script constants
-in `plan.parameter_labels` order. Planning copies the contract and resolves
-history once; evaluation replays those sealed observations with the supplied
-constant values. `simulation=None` uses native-risk defaults with AAD enabled.
-An explicitly disabled AAD setting, expired exercise or a contract without live
-EXERCISE is rejected. Settings and numeric arguments are copied before GIL
-release; no active Python scalar, objective or model callback is accepted.
-
-`Frozen` fits one base policy and uses that same policy for all outer points;
-its method is `BumpOverFrozenNativeLsmcAAD`. Repeating ordinary Frozen pricing
-at bumped points fits different policies and estimates a different quantity.
-`RetrainedBump` fits a policy at every outer point and differences the existing
-complete gradient estimator, including its inner policy-only price secant.
-It reports `BumpOverRetrainedNativeLsmcPolicySecant`. The retained
-`simulation.lsmc_policy_bump_relative` controls the inner step independently
-from `risk.steps`; training, validation and pricing streams remain common.
-
-Results own `plan`, `value`, `gradient`, `parameter_labels`, `point`,
-`directions`, `steps`, `hessian_products`, `base_policy`, `simulation` and
-`execution`. Passive `LsmcExercisePolicy_` elements retain coefficients, scalar
-and multivariate normalization, basis powers/degree, degeneracy, effective rank,
-solver/fallback and validation error in live EXERCISE order. Plan getters include
-valuation, simulation, original contract dates/events/settings, live event dates,
-time line and observation snapshots. Nested containers/settings are detached;
-copy/deepcopy may share immutable preparation.
-
-Execution records `1+2M` gradient requests, paths per replicate,
-training/validation/replicate counts, numeric payload, recording cap and maximum
-batch tape/cleanup reserve. Empty directions retain the full base gradient.
-Numeric payload excludes policy, preparation and temporary work. Recording caps
-apply to individual fuzzy replay batches and can fail after policy training;
-resource maxima exclude aggregate process memory. Explicit zero limits remain
-zero. These finite-path, finite-step estimators do not imply an analytic,
-symmetric Hessian or unbiased optimal-stopping Gamma. See
-[the estimator contract](../methodology/aad.md#native-lsmc-policy-curvature).
 
 ## Matrix and local-volatility surface input
 

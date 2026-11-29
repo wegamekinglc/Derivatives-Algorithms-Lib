@@ -40,6 +40,16 @@ namespace {
         return result.aggregated_ / PATHS;
     }
 
+    Script::SimResults_ PriceWithSecondOrder(const Script::ScriptProductData_& product, const Handle_<ModelData_>& model) {
+        Script::ScriptValuationSettings_ valuation;
+        valuation.evaluationDate_ = TODAY;
+        Script::MonteCarloSettings_ simulation;
+        simulation.compiled_ = true;
+        simulation.smooth_ = 0.0001;
+        simulation.secondOrderInputs_ = {"STRIKE"};
+        return Script::MCSimulation<AAD::Number_>(product, model, PATHS, valuation, simulation);
+    }
+
     void PrintScript(const char* name, const Script::ScriptProductData_& product) {
         auto parsed = product.Product();
         parsed.PartitionEvents(TODAY);
@@ -148,7 +158,8 @@ int main() {
     PrintScript("Cash-settled European payer swaption", swaption);
 
     const double swapPv = Price(swap, model);
-    const double swaptionPv = Price(swaption, model);
+    const auto swaptionRisk = PriceWithSecondOrder(swaption, model);
+    const double swaptionPv = swaptionRisk.aggregated_ / PATHS;
     REQUIRE(std::isfinite(swapPv) && swapPv < 0.0 && swaptionPv > 0.0, "Unexpected GSR swap or swaption price");
     const double staticSwapPv = StaticSwapPrice(discountCurve);
     const double curveIdentity = (*discountCurve)(TODAY, EXPIRY) - (*discountCurve)(TODAY, MATURITY) -
@@ -164,5 +175,6 @@ int main() {
               << std::setw(18) << swapPv - staticSwapPv << '\n'
               << std::left << std::setw(41) << "Cash-settled European payer swaption" << std::right << std::setw(23) << swaptionPv << std::setw(23)
               << "N/A" << std::setw(18) << "N/A" << '\n'
-              << std::string(105, '-') << '\n';
+              << std::string(105, '-') << '\n'
+              << "Swaption second-order risk: d2_STRIKE=" << swaptionRisk.SecondOrder("STRIKE") << '\n';
 }

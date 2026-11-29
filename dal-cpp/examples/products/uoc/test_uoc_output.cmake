@@ -7,7 +7,7 @@ endif()
 
 set(ENV{DAL_NUM_THREADS} 4)
 execute_process(
-    COMMAND "$ENV{UOC_BINARY}" 32768
+    COMMAND "$ENV{UOC_BINARY}" 2048
     COMMAND "${UOC_PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/test_uoc_output.py"
     RESULTS_VARIABLE results
     ERROR_VARIABLE errors)

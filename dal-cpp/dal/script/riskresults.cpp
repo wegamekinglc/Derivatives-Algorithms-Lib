@@ -195,6 +195,10 @@ namespace Dal::Script {
             REQUIRE2(values.emplace(key, jacobian_(0, static_cast<int>(column))).second,
                      "LegacyRiskCollision: duplicate display key; key=" + key + "; input=" + inputAxis_[column].id_, ScriptError_);
         }
+        for (size_t i = 0; i < secondOrderNames_.size(); ++i) {
+            const String_ key = "d2_" + secondOrderNames_[i];
+            REQUIRE2(values.emplace(key, secondOrderValues_[i]).second, "LegacyRiskCollision: duplicate display key; key=" + key, ScriptError_);
+        }
         return values;
     }
 
@@ -227,6 +231,14 @@ namespace Dal::Script {
         Matrix_<> jacobian(1, static_cast<int>(indices.size()));
         for (size_t column = 0; column < indices.size(); ++column)
             jacobian(0, static_cast<int>(column)) = source.risks_[indices[column]];
-        return RiskResult_(value, std::move(jacobian), std::move(selected), completeAxis, provenance);
+        auto result = RiskResult_(value, std::move(jacobian), std::move(selected), completeAxis, provenance);
+        result.secondOrderNames_ = source.SecondOrderNames();
+        result.secondOrderValues_.reserve(result.secondOrderNames_.size());
+        for (const auto& name : result.secondOrderNames_) {
+            const double risk = source.SecondOrder(name);
+            REQUIRE2(std::isfinite(risk), "InvalidRiskResult: non-finite second-order risk; input=" + name, ScriptError_);
+            result.secondOrderValues_.push_back(risk);
+        }
+        return result;
     }
 } // namespace Dal::Script

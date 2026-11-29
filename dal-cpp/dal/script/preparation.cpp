@@ -587,6 +587,15 @@ namespace Dal::Script {
             AdmitBeforeHistory(result, product, beforeHistory);
         }
 
+        static void ValidateExerciseSecondOrderSettings(const ScriptProduct_& product, const MonteCarloSettings_& simulation) {
+            if (simulation.secondOrderInputs_.empty() || !product.ContainsExercise())
+                return;
+            REQUIRE2(simulation.lsmcPolicyRiskMode_ == "Frozen", "UnsupportedSecondOrder: live EXERCISE requires lsmcPolicyRiskMode=Frozen",
+                     ScriptError_);
+            REQUIRE2(Detail::ValidExerciseWidth(simulation.smooth_), "UnsupportedSecondOrder: live EXERCISE requires a finite positive smooth width",
+                     ScriptError_);
+        }
+
         template <class P_, class F_>
         static auto Prepare(P_&& data,
                             const ScriptValuationSettings_& valuation,
@@ -618,6 +627,7 @@ namespace Dal::Script {
             collector.Collect(*product);
             REQUIRE2(product->HasPayoff(), "InvalidScriptStructure: dates/events has no PAYS payoff", ScriptError_);
             product->PartitionEvents(evaluationDate);
+            ValidateExerciseSecondOrderSettings(*product, simulation);
             ValidateSimulationSettings(simulation);
             if (simulation.usePassiveConstants_) {
                 Detail::ValidatePassiveConstantModel(model, product->ContainsExercise());

@@ -59,6 +59,8 @@ namespace Dal {
             std::optional<int> lsmcCheckpointBlockEvents_;
             std::optional<int> lsmcTrainingMemoryMb_;
             bool usePassiveConstants_ = false;
+            Vector_<String_> secondOrderInputs_;
+            std::optional<size_t> lsmcSecondOrderRecordingCapacityBudgetBytes_;
         };
 
         struct ScriptValuationSettings_ {

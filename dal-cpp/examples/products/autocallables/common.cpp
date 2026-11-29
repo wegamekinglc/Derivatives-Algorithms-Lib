@@ -95,18 +95,21 @@ namespace Dal::Examples::Autocallables {
         return Handle_<ModelData_>(new CorrelatedBSModelData_("two_equities", settings));
     }
 
+    size_t ParsePathCount(int argc, char* argv[]) {
+        REQUIRE(argc <= 2, "usage: autocallable_<type> [positive path count]");
+        if (argc == 1)
+            return 16384;
+        const std::string text(argv[1]);
+        REQUIRE(!text.empty() && text.find_first_not_of("0123456789") == std::string::npos, "path count must contain only decimal digits");
+        const auto parsed = std::stoull(text);
+        REQUIRE(parsed >= 1 && parsed <= static_cast<unsigned long long>(std::numeric_limits<int>::max()),
+                "path count must be in [1, 2147483647]");
+        return static_cast<size_t>(parsed);
+    }
+
     int Run(int argc, char* argv[], const Case_& terms) {
         try {
-            REQUIRE(argc <= 2, "usage: autocallable_<type> [positive path count]");
-            size_t paths = 16384;
-            if (argc == 2) {
-                const std::string text(argv[1]);
-                REQUIRE(!text.empty() && text.find_first_not_of("0123456789") == std::string::npos, "path count must contain only decimal digits");
-                const auto parsed = std::stoull(text);
-                REQUIRE(parsed >= 1 && parsed <= static_cast<unsigned long long>(std::numeric_limits<int>::max()),
-                        "path count must be in [1, 2147483647]");
-                paths = static_cast<size_t>(parsed);
-            }
+            const size_t paths = ParsePathCount(argc, argv);
             RegisterAll_::Init();
             Global::Dates_::SetEvaluationDate(Date_(2026, 1, 2));
             const auto product = Product(terms);
@@ -114,7 +117,11 @@ namespace Dal::Examples::Autocallables {
             Script::MonteCarloSettings_ simulation;
             simulation.compiled_ = true;
             simulation.smooth_ = 0.001;
-            const auto plain = Script::MCSimulation<double>(product, model, paths, {}, simulation);
+            simulation.secondOrderInputs_ = terms.worstOf_ ? Vector_<String_>{"spot:EQ[A]", "spot:EQ[B]", "vol:EQ[A]"}
+                                                            : Vector_<String_>{"spot", "vol"};
+            auto plainSettings = simulation;
+            plainSettings.secondOrderInputs_.clear();
+            const auto plain = Script::MCSimulation<double>(product, model, paths, {}, plainSettings);
             const auto aad = Script::MCSimulation<AAD::Number_>(product, model, paths, {}, simulation);
             const double pv = plain.aggregated_ / static_cast<double>(paths);
             const double aadPv = aad.aggregated_ / static_cast<double>(paths);
@@ -128,6 +135,11 @@ namespace Dal::Examples::Autocallables {
             for (size_t i = 0; i < aad.names_.size(); ++i) {
                 REQUIRE(std::isfinite(aad.risks_[i]), "autocallable derivatives must be finite");
                 std::cout << std::left << std::setw(42) << aad.names_[i] << std::right << std::setw(20) << ExampleFloat(aad.risks_[i], 6) << '\n';
+            }
+            for (const auto& name : aad.SecondOrderNames()) {
+                const double value = aad.SecondOrder(name);
+                REQUIRE(std::isfinite(value), "autocallable second-order derivatives must be finite");
+                std::cout << std::left << std::setw(42) << "d2_" + name << std::right << std::setw(20) << ExampleFloat(value, 6) << '\n';
             }
             std::cout << std::string(62, '-') << "\nDerivatives hold contract terms fixed; rate/vol/div inputs are decimal units.\n";
             return 0;

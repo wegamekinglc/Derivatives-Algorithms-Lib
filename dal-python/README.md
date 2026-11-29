@@ -12,9 +12,7 @@ Python bindings for the Derivatives Algorithms Library (DAL) — a high-performa
 - **Named FIX valuation** — explicit dates, immutable history snapshots, and contract/valuation diagnostics
 - **Curve calibration** — single-curve, multi-curve, staged XCCY, and joint domestic/foreign/basis calibration with resettable and MTM instruments plus AAD analytic Jacobians
 - **Rate cashflow pricing** — typed planning, batch PV, and AAD node sensitivities for deposit, FRA, future, OIS, IRS, basis-swap, and cross-currency trades
-- **Rate quote curvature** — immutable calibration snapshots and weighted native portfolios with recalibrated quote gradients and finite-step Hessian products; see [the interface](../docs/python/README.md#rate-quote-gamma-and-hessian-products)
-- **Segmented Black–Scholes risk** — owning script preparation, explicit path/checkpoint budgets and common-path mean gradients/Hessian products; see [the interface](../docs/python/README.md#segmented-blackscholes-monte-carlo-risk)
-- **LSMC policy curvature** — owning preparation and retained policy metadata distinguish frozen-policy HVPs from differences of the retrained gradient estimator; see [the interface](../docs/python/README.md#native-lsmc-policy-curvature)
+- **Selected second-order Monte Carlo risk** — named Gamma/Volga-style diagonal risks through ordinary value and structured-risk interfaces; see [the interface](../docs/python/README.md#selected-monte-carlo-second-order-risk)
 - **Type-safe wrappers** for `Date_`, `DoubleMatrix_`, `Cell_`, and vector types
 
 ## Prerequisites
@@ -488,7 +486,9 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
                    lsmc_rqmc_replicates=None, lsmc_training_seed=None,
                    lsmc_pricing_seed=None, lsmc_policy_risk_mode="Frozen",
                    lsmc_policy_bump_relative=0.001, normal_precision="Default",
-                   lsmc_checkpoint_block_events=None, lsmc_training_memory_mb=None)
+                   lsmc_checkpoint_block_events=None, lsmc_training_memory_mb=None,
+                   second_order_inputs=[],
+                   lsmc_second_order_recording_capacity_budget_bytes=None)
 ```
 
 | Field                                     | Accepted input / default                                                                                        | Property result                     |
@@ -509,12 +509,24 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
 | `lsmc_training_seed`, `lsmc_pricing_seed` | Nonnegative integer or valid `__index__` up to `2**31-1`; `None` uses effective seed 0 in RQMC mode             | `int` or `None`                     |
 | `lsmc_policy_risk_mode`                   | Exact `Frozen` (default) or `RetrainedBump`; the latter requires AAD                                            | `str`                               |
 | `lsmc_policy_bump_relative`               | Finite Python `int` / `float` in `(0, 0.1]`, excluding bool and enums; default `0.001`                          | `float`                             |
+| `second_order_inputs`                     | List/tuple of unique model/script parameter names; default `[]` computes no second-order risks                    | Detached `list[str]`                |
+
+`lsmc_second_order_recording_capacity_budget_bytes` takes a nonnegative integer
+or `None`. It caps the recording capacity and cleanup reserve of each
+frozen-policy second-order replay batch. See the
+[Bermudan examples](../docs/examples.md#frozen-policy-bermudan-risk).
 
 `lsmc_checkpoint_block_events` and `lsmc_training_memory_mb` accept the same
 positive integer inputs as `lsmc_training_paths` and default to `None`.
 The block setting requires a memory budget in MiB. See
 [training checkpoints](../docs/methodology/monte-carlo/lsm.md#opt-in-training-checkpoints)
 for single-worker admission, deterministic recomputation and full-storage fallback.
+
+Second-order requests use compiled AAD and return one `d2_<name>` diagonal Hessian
+entry per selected input. They do not require `enable_aad=True` explicitly.
+Passive-constant mode and live `EXERCISE` products reject this selection; use a
+non-exercise terminal claim for its Gamma/Volga. See
+[selected second-order risk](../docs/methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
 
 For `EXERCISE`, `regression_features` selects up to three distinct
 model-supported EQ/IR observations or scalar `VAR[name]` states. For example,
