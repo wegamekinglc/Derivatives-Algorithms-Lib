@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <map>
+
+#include <dal/platform/platform.hpp>
 #include <dal/math/vectors.hpp>
 
 

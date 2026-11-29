@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include <dal/math/aad/forwardoverreverse.hpp>
 #include <dal/math/operators.hpp>
 #include <dal/platform/host.hpp>
 

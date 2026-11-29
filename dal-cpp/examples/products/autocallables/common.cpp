@@ -95,18 +95,21 @@ namespace Dal::Examples::Autocallables {
         return Handle_<ModelData_>(new CorrelatedBSModelData_("two_equities", settings));
     }
 
+    size_t ParsePathCount(int argc, char* argv[]) {
+        REQUIRE(argc <= 2, "usage: autocallable_<type> [positive path count]");
+        if (argc == 1)
+            return 16384;
+        const std::string text(argv[1]);
+        REQUIRE(!text.empty() && text.find_first_not_of("0123456789") == std::string::npos, "path count must contain only decimal digits");
+        const auto parsed = std::stoull(text);
+        REQUIRE(parsed >= 1 && parsed <= static_cast<unsigned long long>(std::numeric_limits<int>::max()),
+                "path count must be in [1, 2147483647]");
+        return static_cast<size_t>(parsed);
+    }
+
     int Run(int argc, char* argv[], const Case_& terms) {
         try {
-            REQUIRE(argc <= 2, "usage: autocallable_<type> [positive path count]");
-            size_t paths = 16384;
-            if (argc == 2) {
-                const std::string text(argv[1]);
-                REQUIRE(!text.empty() && text.find_first_not_of("0123456789") == std::string::npos, "path count must contain only decimal digits");
-                const auto parsed = std::stoull(text);
-                REQUIRE(parsed >= 1 && parsed <= static_cast<unsigned long long>(std::numeric_limits<int>::max()),
-                        "path count must be in [1, 2147483647]");
-                paths = static_cast<size_t>(parsed);
-            }
+            const size_t paths = ParsePathCount(argc, argv);
             RegisterAll_::Init();
             Global::Dates_::SetEvaluationDate(Date_(2026, 1, 2));
             const auto product = Product(terms);

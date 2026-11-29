@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <dal/math/aad/forwardoverreverse.hpp>
 #include <dal/model/blackscholes.hpp>
 #include <dal/model/correlatedblackscholes.hpp>
 #include <dal/model/gsr.hpp>

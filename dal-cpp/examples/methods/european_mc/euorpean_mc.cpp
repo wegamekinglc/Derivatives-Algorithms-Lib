@@ -21,6 +21,14 @@ using Dal::AAD::Model_;
 using Dal::AAD::BlackScholes_;
 
 
+namespace {
+    Vector_<String_> SecondOrderInputs(bool compiled) {
+        if (!compiled)
+            return {};
+        return {"spot", "vol"};
+    }
+} // namespace
+
 int main() {
     RegisterAll_::Init();
 
@@ -83,8 +91,7 @@ int main() {
             settings.rsg_ = rsg;
             settings.compiled_ = compiled;
             settings.smooth_ = 0.25;
-            if (compiled)
-                settings.secondOrderInputs_ = {"spot", "vol"};
+            settings.secondOrderInputs_ = SecondOrderInputs(compiled);
             SimResults_ results = MCSimulation<Real_>(product, modelData, numPaths, settings);
 
             auto calculated = results.aggregated_ / static_cast<double>(numPaths);

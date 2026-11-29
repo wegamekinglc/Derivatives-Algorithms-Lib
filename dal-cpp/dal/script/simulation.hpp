@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -1465,6 +1466,16 @@ namespace Dal::Script {
             request.directions_ = directions;
             return AAD::EvaluateForwardOverReverse(function, point, request);
         }
+
+        template <class P_>
+        void ValidateSecondOrderSimulation(const P_& product, size_t nPaths, const MonteCarloSettings_& settings) {
+            product.RequireExecutable();
+            ValidateAADHistory(product);
+            REQUIRE2(nPaths > 0, "InvalidPathCount: number of paths must be positive", ScriptError_);
+            REQUIRE2(settings.compiled_.value_or(DEFAULT_COMPILED), "UnsupportedSecondOrder: compiled evaluation is required", ScriptError_);
+            REQUIRE2(!RequiresLsmc(product), "UnsupportedSecondOrder: live EXERCISE products are not supported", ScriptError_);
+            REQUIRE2(!settings.usePassiveConstants_, "UnsupportedSecondOrder: passive constants are not available", ScriptError_);
+        }
     } // namespace Detail
 
     template <class P_>
@@ -1472,12 +1483,7 @@ namespace Dal::Script {
                                         const Handle_<ModelData_>& modelData,
                                         size_t nPaths,
                                         const MonteCarloSettings_& settings) {
-        product.RequireExecutable();
-        Detail::ValidateAADHistory(product);
-        REQUIRE2(nPaths > 0, "InvalidPathCount: number of paths must be positive", ScriptError_);
-        REQUIRE2(settings.compiled_.value_or(DEFAULT_COMPILED), "UnsupportedSecondOrder: compiled evaluation is required", ScriptError_);
-        REQUIRE2(!Detail::RequiresLsmc(product), "UnsupportedSecondOrder: live EXERCISE products are not supported", ScriptError_);
-        REQUIRE2(!settings.usePassiveConstants_, "UnsupportedSecondOrder: passive constants are not available", ScriptError_);
+        Detail::ValidateSecondOrderSimulation(product, nPaths, settings);
         const auto metadata = CreateModel<double>(modelData);
         const auto names = Vector::Join(metadata->ParameterLabels(), product.ConstVarNames());
         const auto directions = Detail::SecondOrderDirections(names, settings.secondOrderInputs_);
@@ -1511,16 +1517,13 @@ namespace Dal::Script {
                                      });
         for (const auto& batch : batches) {
             values.aggregated_ += batch.aggregated_;
-            for (size_t i = 0; i < values.risks_.size(); ++i)
-                values.risks_[i] += batch.risks_[i];
-            for (size_t i = 0; i < values.secondOrderRisks_.size(); ++i)
-                values.secondOrderRisks_[i] += batch.secondOrderRisks_[i];
+            values.risks_ += batch.risks_;
+            values.secondOrderRisks_ += batch.secondOrderRisks_;
         }
         const double divisor = static_cast<double>(nPaths);
-        for (double& value : values.risks_)
-            value /= divisor;
-        for (double& value : values.secondOrderRisks_)
-            value /= divisor;
+        const auto normalize = [divisor](double value) { return value / divisor; };
+        std::transform(values.risks_.begin(), values.risks_.end(), values.risks_.begin(), normalize);
+        std::transform(values.secondOrderRisks_.begin(), values.secondOrderRisks_.end(), values.secondOrderRisks_.begin(), normalize);
         return values;
     }
 

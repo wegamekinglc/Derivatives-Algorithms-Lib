@@ -637,6 +637,17 @@ namespace Dal::Script {
             }
         }
 
+        template <class T_, class C_>
+        FORCE_INLINE void UpdateCompiledBinaryExtremum(T_* value, const T_& other, double smoothing, C_ compare) {
+            if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
+                if (smoothing > 0.0)
+                    SmoothCompiledExtremum(value, other, compare, smoothing);
+                else
+                    UpdateCompiledExtremum(value, other, compare);
+            } else
+                UpdateCompiledExtremum(value, other, compare);
+        }
+
         template <class T_, class P_>
         FORCE_INLINE size_t EvalCompiledSum(const CompiledEventView_<T_, P_>& event, size_t i, EvalState_<T_>* statePtr) {
             auto& state = *statePtr;
@@ -787,13 +798,7 @@ namespace Dal::Script {
             case Max2: {
                 const T_ y = dStack.TopAndPop();
                 TraceCompiledExtremum(event, i, dStack.Top(), y, std::greater<>());
-                if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
-                    if (state.defEps_ > 0.0)
-                        SmoothCompiledExtremum(&dStack.Top(), y, std::greater<>(), state.defEps_);
-                    else
-                        UpdateCompiledExtremum(&dStack.Top(), y, std::greater<>());
-                } else
-                    UpdateCompiledExtremum(&dStack.Top(), y, std::greater<>());
+                UpdateCompiledBinaryExtremum(&dStack.Top(), y, state.defEps_, std::greater<>());
                 ++i;
                 return i;
             }
@@ -804,13 +809,7 @@ namespace Dal::Script {
             case Min2: {
                 const T_ y = dStack.TopAndPop();
                 TraceCompiledExtremum(event, i, dStack.Top(), y, std::less<>());
-                if constexpr (std::is_same_v<T_, AAD::ForwardOverReverseNumber_>) {
-                    if (state.defEps_ > 0.0)
-                        SmoothCompiledExtremum(&dStack.Top(), y, std::less<>(), state.defEps_);
-                    else
-                        UpdateCompiledExtremum(&dStack.Top(), y, std::less<>());
-                } else
-                    UpdateCompiledExtremum(&dStack.Top(), y, std::less<>());
+                UpdateCompiledBinaryExtremum(&dStack.Top(), y, state.defEps_, std::less<>());
                 ++i;
                 return i;
             }

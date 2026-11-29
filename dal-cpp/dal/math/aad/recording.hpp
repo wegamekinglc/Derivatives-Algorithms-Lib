@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
-#include <dal/math/aad/aad.hpp>
 #include <exception>
 #include <functional>
 #include <thread>
+
+#include <dal/math/aad/aad.hpp>
+#include <dal/math/matrix/matrixs.hpp>
 
 /*IF--------------------------------------------------------------------------
 enumeration AADRecordingState
