@@ -225,12 +225,8 @@ namespace Dal::AAD {
             Vector_<> product_;
         };
 
-        DirectionResult_ RecordDirection(const NativeDirectionalFunction_& function, const Vector_<>& point, const Matrix_<>& directions, int row) {
-            using Phase = AADProfilingPhase_::Value_;
-            ProfilingSpan_ setup(Phase::PREPARE);
-            RecordingScope_ recording;
-            Number_ zero;
-            recording.RegisterInput(zero, 0.0);
+        Vector_<Dual>
+        RegisterDirectionInputs(RecordingScope_& recording, const Number_& zero, const Vector_<>& point, const Matrix_<>& directions, int row) {
             Vector_<Dual> inputs;
             inputs.reserve(point.size());
             for (size_t column = 0; column < point.size(); ++column) {
@@ -242,6 +238,16 @@ namespace Dal::AAD {
                     recording.RegisterInput(tangent, seed);
                 inputs.push_back(Access::Make(primal, tangent));
             }
+            return inputs;
+        }
+
+        DirectionResult_ RecordDirection(const NativeDirectionalFunction_& function, const Vector_<>& point, const Matrix_<>& directions, int row) {
+            using Phase = AADProfilingPhase_::Value_;
+            ProfilingSpan_ setup(Phase::PREPARE);
+            RecordingScope_ recording;
+            Number_ zero;
+            recording.RegisterInput(zero, 0.0);
+            auto inputs = RegisterDirectionInputs(recording, zero, point, directions, row);
             recording.StartRecording();
             setup.Finish();
             ProfilingSpan_ price(Phase::PATH_FORWARD);
