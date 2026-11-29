@@ -523,9 +523,11 @@ The block setting requires a memory budget in MiB. See
 for single-worker admission, deterministic recomputation and full-storage fallback.
 
 Second-order requests use compiled AAD and return one `d2_<name>` diagonal Hessian
-entry per selected input. They do not require `enable_aad=True` explicitly.
-Passive-constant mode and live `EXERCISE` products reject this selection; use a
-non-exercise terminal claim for its Gamma/Volga. See
+entry per selected input. Selecting the inputs enables the second-order path.
+The [smooth Monte Carlo Volga example](examples/025.mc_volga.py) selects
+`["vol"]` and reads `d2_vol`. Qualified compiled Frozen-policy exercise uses the
+[Bermudan replay path](../docs/examples.md#frozen-policy-bermudan-risk).
+Passive-constant mode rejects second-order selections. See
 [selected second-order risk](../docs/methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
 
 For `EXERCISE`, `regression_features` selects up to three distinct

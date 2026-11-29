@@ -402,5 +402,8 @@ if(DAL_CPP_BUILD_EXAMPLES)
 endif()
 
 if(DAL_CPP_BUILD_BENCHMARKS)
+    if(PROJECT_IS_TOP_LEVEL)
+        enable_testing()
+    endif()
     add_subdirectory(${PROJECT_SOURCE_DIR}/benchmarks)
 endif()

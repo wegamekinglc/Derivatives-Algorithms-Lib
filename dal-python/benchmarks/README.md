@@ -1,6 +1,6 @@
 # DAL Python interface benchmarks
 
-This suite runs 114 workloads through `import dal`, with a coverage entry for every
+This suite runs 116 workloads through `import dal`, with a coverage entry for every
 target in [the C++ benchmark inventory](../../dal-cpp/benchmarks/CMakeLists.txt).
 It requires a current DAL Python build and Python 3.9–3.13. The runner uses the
 standard library and NumPy for the independent option integration and tree oracles;
@@ -50,8 +50,9 @@ python benchmarks/run_benchmarks.py --smoke
 
 Run pytest from `dal-python/` to avoid an old installed `dal/` directory at the
 repository root shadowing the selected build. Verify `environment.native_module`
-in the JSON report. An older published wheel may lack required APIs; missing APIs
-are errors, never silently skipped workloads.
+in the JSON report. Build-tree benchmarks can also run with
+`-DDAL_PYTHON_BUILD_TESTS=OFF`. An older published wheel may lack required APIs.
+The runner reports missing APIs as errors.
 
 ## Workload alignment
 
@@ -59,7 +60,7 @@ are errors, never silently skipped workloads.
 |--------------------------|--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `rng_perf`               | 4            | 100,000 paths × 10 dimensions; Sobol normal fast, normal precise with polish, uniform, and MRG32 normal; fresh generator and output matrix each invocation                      |
 | `script_perf`            | 1            | Same three-year weekly barrier event table; `Product_New` + `Product_DebugJson`, including frontend construction, indexing and JSON serialization                               |
-| `script_mc_perf`         | 34           | Twelve native-aligned default/tree/compiled double/AAD cases plus sixteen comparable European/barrier/Bermudan/American MC price and Greek cases at 16,384/65,536 pricing paths |
+| `script_mc_perf`         | 36           | Twelve native-aligned double/AAD cases, sixteen MC comparisons, six market-grid cases and two Frozen LSMC second-order cases |
 | `curve_calibration_perf` | 33           | 21 native-aligned representation/Jacobian/diagnostic cases, existing multi-curve comparisons/audits, plus actual generic joint calibration at N5/N16                           |
 | `xccy_perf`              | 12           | Eight native-aligned joint/staged/Jacobian/diagnostic cases plus staged and joint XCCY comparisons at 5/15 quotes per block                                                     |
 | `rate_risk_perf`         | 21           | 120-IRS batch and 240 single-component calls; five-year OIS; 24-XCCY batch; nine quote portfolios; six generic-joint portfolios; 32/256-IRS AAD node DV01                       |
@@ -68,6 +69,28 @@ are errors, never silently skipped workloads.
 All these target mappings are marked `partial`: the timed boundary is the Python
 interface, and some native-only subcases remain inaccessible. This is not a claim
 of full native case parity.
+
+## Second-order Greeks
+
+Run the compiled Frozen LSMC Bermudan put and one-factor GSR swaption through
+the Python runner:
+
+```bash
+DAL_NUM_THREADS=4 python benchmarks/run_benchmarks.py \
+  --filter mc.frozen_lsmc.second_order. --samples 20 --warmups 2 \
+  --output-dir ../benchmark-results/frozen-lsmc
+```
+
+Both cases use 4,096 training and 4,096 pricing paths in either profile to
+preserve the replay references. The runner checks PV, the complete gradient,
+the selected second derivatives and their axis order. Each timed public call
+prepares the script, trains the policy, replays the common Sobol paths with
+that policy frozen, and constructs the structured result. Product, model and
+settings construction precede the timer. The harness excludes validation and
+result destruction. These cases time DAL only.
+
+The [native paired comparison](../../dal-cpp/benchmarks/tape_perf/README.md)
+uses Black–Scholes and a fixed conditional basket with DAL and optional XAD.
 
 `calibration.generic.n5` and `calibration.generic.n16` reuse the existing
 three-curve layered generic fixture (2/2/1 and 6/5/5 quotes). Typed spec/options

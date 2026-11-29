@@ -16,7 +16,7 @@ CPP_COVERAGE = {
     },
     "script_mc_perf": {
         "status": "partial",
-        "detail": "Twelve native-aligned MC cases, sixteen comparison workloads at 16K/64K paths (LSM trains on 16K separate paths), and six market-grid inspection/fixing/carry conversion cases. Includes public result conversion.",
+        "detail": "Twelve native-aligned MC cases, sixteen comparison workloads at 16K/64K paths (LSM trains on 16K separate paths), six market-grid cases, and two Frozen LSMC second-order cases. Includes public result conversion.",
     },
     "curve_calibration_perf": {
         "status": "partial",
@@ -99,7 +99,7 @@ CPP_COVERAGE = {
 
 def build_cases(smoke=False):
     # --coverage reads the mapping without importing the native extension.
-    from . import calibration, compoundedois, marketivlocalvol, risk, simulation, xccy
+    from . import calibration, compoundedois, frozen_lsmc, marketivlocalvol, risk, simulation, xccy
 
     cases = []
 
@@ -163,6 +163,20 @@ def build_cases(smoke=False):
                 },
                 partial(compoundedois.prepare_audit, mode, count, columns),
             )
+    for kind, axes in frozen_lsmc.AXES.items():
+        add(
+            f"mc.frozen_lsmc.second_order.{kind}",
+            "script_mc_perf",
+            {
+                "paths": frozen_lsmc.PATHS,
+                "training_paths": frozen_lsmc.PATHS,
+                "second_order_inputs": list(axes),
+                "policy_risk_mode": "Frozen",
+                "compiled": True,
+                "boundary": "owning structured valuation including script preparation, training, replay and result conversion",
+            },
+            partial(frozen_lsmc.prepare, kind),
+        )
     return cases
 
 

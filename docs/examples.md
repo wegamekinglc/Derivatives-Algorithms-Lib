@@ -65,24 +65,28 @@ preparation and batch APIs to demonstrate:
 
 The vanilla, digital, basket, average, autocallable, fixing, Hybrid, GSR and LSMC
 catalog examples use the same `secondOrderInputs_` setting. They display Gamma
-by default and selected Volga or contract curvature where applicable. LSMC
-second-order selection is confined to a non-exercise terminal claim. The
+by default and selected Volga or contract curvature where applicable.
+The [Bermudan examples](#frozen-policy-bermudan-risk) cover qualified compiled
+Frozen-policy exercise. The
 specialized market-IV local-volatility model remains price-only. See
 [selected second-order risk](methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
 
 ### Pointwise second-order AAD and Dupire quote Greeks
 
 [`aad_second_order.cpp`](../dal-cpp/examples/methods/aad_second_order/aad_second_order.cpp)
-uses `AAD::EvaluateSecondOrder` on a European Black–Scholes call with spot 103
-and decimal volatility 0.24. The direction matrix has columns for spot and
-volatility. Its two basis rows give Gamma, Vanna and Volga, and the signed row
-`(-2, 0.5)` gives $g^T v$ and $Hv$. The program compares the price, gradient and
-Hessian products with analytic Greeks.
+uses the same European Black–Scholes pricing callback with both interfaces.
+The input columns are spot and decimal volatility, at `(103, 0.24)`. A
+single row `v=(0,1)` passed to `AAD::EvaluateSecondOrder` gives
+`HessianProducts()(0,1)` as Volga, the derivative of Vega with respect to
+volatility. A separate `AAD::EvaluateSharedSecondOrder` request uses the two
+basis rows and the signed row `(-2, 0.5)`. The program verifies Gamma,
+Vanna, Volga and both coordinates of the mixed HVP against analytic Greeks.
 
 [`dupire_quote_second_order.cpp`](../dal-cpp/examples/models/dupire_quote_second_order/dupire_quote_second_order.cpp)
 builds the six-quote snapshot and prepares the registered one-year call struck
 at 105. It passes the plan's exact quote axis to `EvaluateDupireQuoteSecondOrder`.
-A single `quote:3` basis direction uses pointwise AAD. A three-row request adds
+A single `quote:3` basis direction uses pointwise AAD with the fixed Thomas
+rollback. A three-row request adds
 the `quote:2` basis direction and a mixed row and uses shared AAD. The table
 prints PV, six quote Vegas and the three HVP columns in plan order. In the
 `quote:3` basis HVP, entries `quote:3`, `quote:2` and `quote:1` give Volga,
@@ -156,6 +160,7 @@ After installing or building `dal`, run from the repository root:
 python dal-python/examples/001.european.py
 python dal-python/examples/017.native_aad_risk.py
 python dal-python/examples/023.dupire_quote_second_order.py
+python dal-python/examples/025.mc_volga.py
 python dal-python/examples/020.compounded_ois_quote_risk.py
 ```
 
@@ -167,6 +172,12 @@ rate/volatility/strike Jacobian. It prints the actual spot and raw derivative un
 runs the fixed six-quote Dupire plan through the installed public facade. It
 shows pointwise/shared execution, quote Vega and Hessian products; numerical
 limits and input conventions are in the [fixed-plan contract](models/dupire.md#fixed-plan-european-call-quote-greeks).
+
+[`025.mc_volga.py`](../dal-python/examples/025.mc_volga.py) values the smooth
+terminal payoff `spot() ^ 2 / K` through ordinary script Monte Carlo. It
+requests `second_order_inputs=["vol"]` and reads `d2_vol` from the returned
+dictionary. An independent lognormal payoff formula, differentiated on the
+same Sobol paths, verifies PV, Vega and Volga.
 
 [`020.compounded_ois_quote_risk.py`](../dal-python/examples/020.compounded_ois_quote_risk.py)
 shows the four OIS modes, owning audit, EXACT calibration and fixed-contract
