@@ -490,6 +490,10 @@ def test_frozen_live_exercise_second_order_projection_and_replay_budget():
     settings.lsmc_second_order_recording_capacity_budget_bytes = 0
     with pytest.raises(RuntimeError, match="Tape capacity budget exceeded"):
         dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)
+    with pytest.raises(RuntimeError, match="Tape capacity budget exceeded"):
+        dal.MonteCarlo_ValueWithRisk(
+            product, model, 129, request=dal.RiskRequest_(inputs=["model:0"]), valuation=valuation, simulation=settings,
+        )
     settings.second_order_inputs = None
     settings.enable_aad = True
     old = dal.MonteCarlo_ValueWithSettings(product, model, 129, valuation=valuation, simulation=settings)

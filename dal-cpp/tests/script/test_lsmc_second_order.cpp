@@ -86,6 +86,11 @@ namespace {
         return MCSimulation<AAD::Number_>(*fixture.product_, fixture.model_, paths, fixture.valuation_, fixture.settings_);
     }
 
+    PreparedScript_ PrepareAad(const Fixture_& fixture) {
+        auto model = CreateModel<double>(fixture.model_);
+        return PrepareScript(*fixture.product_, model.get(), fixture.valuation_, fixture.settings_);
+    }
+
     struct ReplayThreads_ {
         ThreadPool_* pool_ = ThreadPool_::GetInstance();
         size_t previous_ = pool_->NumThreads();
@@ -93,10 +98,9 @@ namespace {
         ~ReplayThreads_() { pool_->Start(previous_, true); }
     };
 
-    size_t RequiredBudget(Fixture_ fixture, size_t paths, size_t cap) {
-        fixture.settings_.lsmcSecondOrderRecordingCapacityBudgetBytes_ = cap;
+    template <class F_> size_t RequiredBudget(const F_& evaluate, size_t cap) {
         try {
-            (void)Evaluate(fixture, paths);
+            (void)evaluate();
             return cap;
         } catch (const Exception_& error) {
             const std::string message(error.what());
@@ -492,10 +496,15 @@ TEST(LsmcSecondOrderTest, TestReplicatesAndTailBatchesReduceInFixedOrder) {
 
 TEST(LsmcSecondOrderTest, TestReplayBudgetIsExactAndFailureDrainsBeforeRecovery) {
     auto fixture = Put();
+    fixture.settings_.enableAad_ = true;
     fixture.settings_.lsmcTrainingPaths_ = 32;
     constexpr size_t PATHS = 129;
     const ReplayThreads_ threads(1);
-    const auto fresh = [&](size_t cap) { return AAD::SecondOrderTestSupport::RunOnFreshThread([&] { return RequiredBudget(fixture, PATHS, cap); }); };
+    const auto fresh = [&](size_t cap) {
+        auto bounded = fixture;
+        bounded.settings_.lsmcSecondOrderRecordingCapacityBudgetBytes_ = cap;
+        return AAD::SecondOrderTestSupport::RunOnFreshThread([&] { return RequiredBudget([&] { return Evaluate(bounded, PATHS); }, cap); });
+    };
     size_t peak = 0;
     for (int retry = 0; retry < 64; ++retry) {
         const size_t required = fresh(peak);
@@ -509,8 +518,21 @@ TEST(LsmcSecondOrderTest, TestReplayBudgetIsExactAndFailureDrainsBeforeRecovery)
     ASSERT_GE(fresh(peak - 1), peak);
     testing::Test::RecordProperty("exact_cold_capacity", std::to_string(peak));
 
+    const auto preparedRequest = [&](size_t cap) {
+        auto bounded = fixture;
+        bounded.settings_.lsmcSecondOrderRecordingCapacityBudgetBytes_ = cap;
+        const auto prepared = PrepareAad(bounded);
+        return MCSecondOrderSimulation(prepared, bounded.model_, PATHS, bounded.settings_);
+    };
+    const auto exact = AAD::SecondOrderTestSupport::RunOnFreshThread([&] { return preparedRequest(peak); });
+    const auto shortCap =
+        AAD::SecondOrderTestSupport::RunOnFreshThread([&] { return RequiredBudget([&] { return preparedRequest(peak - 1); }, peak - 1); });
+    ASSERT_EQ(shortCap, peak);
     ThreadPool_::GetInstance()->Start(2, true);
     const auto reference = Evaluate(fixture, PATHS);
+    ASSERT_EQ(exact.aggregated_, reference.aggregated_);
+    ASSERT_EQ(exact.risks_, reference.risks_);
+    ASSERT_EQ(exact.secondOrderRisks_, reference.secondOrderRisks_);
     fixture.settings_.lsmcSecondOrderRecordingCapacityBudgetBytes_ = 0;
     ASSERT_THROW((void)Evaluate(fixture, PATHS), Exception_);
     fixture.settings_.lsmcSecondOrderRecordingCapacityBudgetBytes_.reset();
@@ -518,6 +540,50 @@ TEST(LsmcSecondOrderTest, TestReplayBudgetIsExactAndFailureDrainsBeforeRecovery)
     ASSERT_EQ(recovery.aggregated_, reference.aggregated_);
     ASSERT_EQ(recovery.risks_, reference.risks_);
     ASSERT_EQ(recovery.secondOrderRisks_, reference.secondOrderRisks_);
+}
+
+TEST(LsmcSecondOrderTest, TestPreparedReplayRejectsSettingsConflictsBeforeTraining) {
+    auto fixture = Put();
+    fixture.settings_.enableAad_ = true;
+    fixture.settings_.lsmcTrainingPaths_ = 32;
+    fixture.settings_.secondOrderInputs_ = {"spot"};
+    const auto prepared = PrepareAad(fixture);
+    const auto evaluate = [&](const MonteCarloSettings_& request) { return MCSecondOrderSimulation(prepared, fixture.model_, 65, request); };
+    const auto reject = [&](const MonteCarloSettings_& request, const char* fragment) {
+        AAD::ProfilingData_ profile;
+        {
+            const AAD::ProfilingScope_ measure(&profile);
+            try {
+                (void)evaluate(request);
+                ADD_FAILURE() << "expected a conflict with " << fragment;
+            } catch (const ScriptError_& error) {
+                EXPECT_NE(std::string(error.what()).find(fragment), std::string::npos);
+            }
+        }
+        EXPECT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 0U);
+    };
+    for (const char* input : {"unknown", "vol"}) {
+        SCOPED_TRACE(input);
+        auto requested = fixture.settings_;
+        requested.secondOrderInputs_ = {input};
+        reject(requested, "InvalidSecondOrderInput");
+    }
+    auto requested = fixture.settings_;
+    requested.lsmcSecondOrderRecordingCapacityBudgetBytes_ = 0;
+    reject(requested, "lsmcSecondOrderRecordingCapacityBudgetBytes_");
+    requested = fixture.settings_;
+    requested.smooth_ *= 2;
+    reject(requested, "preparation snapshot");
+
+    const auto result = evaluate(fixture.settings_);
+    const auto ordinary = Evaluate(fixture, 65);
+    EXPECT_EQ(result.SecondOrderNames(), fixture.settings_.secondOrderInputs_);
+    EXPECT_EQ(result.aggregated_, ordinary.aggregated_);
+    EXPECT_EQ(result.risks_, ordinary.risks_);
+    EXPECT_EQ(result.secondOrderRisks_, ordinary.secondOrderRisks_);
+    requested = fixture.settings_;
+    requested.compiled_.reset();
+    EXPECT_EQ(evaluate(requested).secondOrderRisks_, result.secondOrderRisks_);
 }
 
 TEST(LsmcSecondOrderTest, TestUnsupportedSettingsAndPayoffsFailBeforeTraining) {

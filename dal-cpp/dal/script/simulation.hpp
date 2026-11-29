@@ -1527,15 +1527,8 @@ namespace Dal::Script {
         return values;
     }
 
-    inline SimResults_ MCSecondOrderSimulation(const PreparedScript_& product,
-                                               const Handle_<ModelData_>& modelData,
-                                               size_t nPaths,
-                                               const MonteCarloSettings_& settings) {
-        if (!Detail::RequiresLsmc(product))
-            return MCSecondOrderSimulation<PreparedScript_>(product, modelData, nPaths, settings);
-        Detail::ValidateSecondOrderSimulation(product, nPaths, settings);
-        return MCLsmcSecondOrderSimulation(product, modelData, nPaths);
-    }
+    SimResults_
+    MCSecondOrderSimulation(const PreparedScript_& product, const Handle_<ModelData_>& modelData, size_t nPaths, const MonteCarloSettings_& settings);
 
     template <class T_>
     SimResults_ MCSimulation(const ScriptProduct_& product,

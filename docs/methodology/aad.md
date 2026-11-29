@@ -2297,6 +2297,10 @@ Each batch contains at most 64 paths, independent of thread count and direction.
 An absent cap leaves that batch bound in effect. A cap of zero
 is enforced. The training memory budget is separate.
 
+The prepared C++ live-exercise entry uses the preparation's execution snapshot
+for admission, risk axis order and replay budget. Supply matching execution
+settings when calling it. A conflict is reported before strategy training.
+
 ## Examples
 
 The runnable [AAD Black example](../../dal-cpp/examples/methods/aad) compares passive

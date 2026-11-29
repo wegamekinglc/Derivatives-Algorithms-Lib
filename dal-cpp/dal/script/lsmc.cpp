@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -2081,6 +2082,23 @@ namespace Dal::Script {
                     ValidateSecondOrderReplayNode(*statement, live);
         }
 
+        auto ReplayControls(const MonteCarloSettings_& settings) {
+            return std::tie(settings.rsg_, settings.useBb_, settings.enableAad_, settings.smooth_, settings.lsmcBasisDegree_,
+                            settings.lsmcTrainingPaths_, settings.lsmcValidationPaths_, settings.lsmcRqmcReplicates_, settings.lsmcTrainingSeed_,
+                            settings.lsmcPricingSeed_, settings.lsmcPolicyRiskMode_, settings.lsmcPolicyBumpRelative_, settings.normalPrecision_,
+                            settings.lsmcCheckpointBlockEvents_, settings.lsmcTrainingMemoryMb_, settings.usePassiveConstants_);
+        }
+
+        void ValidatePreparedReplaySettings(const MonteCarloSettings_& prepared, const MonteCarloSettings_& requested) {
+            REQUIRE2(prepared.secondOrderInputs_ == requested.secondOrderInputs_,
+                     "InvalidSecondOrderInput: second_order_inputs differ from the preparation snapshot", ScriptError_);
+            REQUIRE2(prepared.lsmcSecondOrderRecordingCapacityBudgetBytes_ == requested.lsmcSecondOrderRecordingCapacityBudgetBytes_,
+                     "UnsupportedSecondOrder: lsmcSecondOrderRecordingCapacityBudgetBytes_ differs from the preparation snapshot", ScriptError_);
+            REQUIRE2(prepared.compiled_.value_or(DEFAULT_COMPILED) == requested.compiled_.value_or(DEFAULT_COMPILED) &&
+                         ReplayControls(prepared) == ReplayControls(requested),
+                     "UnsupportedSecondOrder: live EXERCISE execution settings differ from the preparation snapshot", ScriptError_);
+        }
+
         void ValidateSecondOrderReplay(const PreparedScript_& prepared, const AAD::Model_<double>& model, const LsmcPlan_& scan) {
             const auto* gsr = dynamic_cast<const AAD::GSR_<double>*>(&model);
             REQUIRE2(typeid(model) == typeid(AAD::BlackScholes_<double>) || (gsr && gsr->NumFactors() == 1 && gsr->HasPositiveGaussianPivots()),
@@ -2351,5 +2369,17 @@ namespace Dal::Script {
         for (double& diagonal : result.secondOrderRisks_)
             diagonal /= divisor;
         return result;
+    }
+
+    SimResults_ MCSecondOrderSimulation(const PreparedScript_& product,
+                                        const Handle_<ModelData_>& modelData,
+                                        size_t nPaths,
+                                        const MonteCarloSettings_& settings) {
+        if (!Detail::RequiresLsmc(product))
+            return MCSecondOrderSimulation<PreparedScript_>(product, modelData, nPaths, settings);
+        const auto& execution = product.Simulation();
+        ValidatePreparedReplaySettings(execution, settings);
+        Detail::ValidateSecondOrderSimulation(product, nPaths, execution);
+        return MCLsmcSecondOrderSimulation(product, modelData, nPaths);
     }
 } // namespace Dal::Script
