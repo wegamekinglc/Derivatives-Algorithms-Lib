@@ -1,10 +1,16 @@
 # Native second-order Greeks benchmarks
 
-`tape_perf --second-order-greeks` measures owning requests for the native
-`EvaluateSecondOrder` API. The cases are a spot/volatility Black–Scholes call
-and a two-asset arithmetic basket with 48 fixed conditional Black quadrature
-nodes. The basket coordinates are the two spots, two volatilities and
-correlation. Both request all basis directions and a signed mixed direction.
+`tape_perf --second-order-greeks` measures the optimized DAL route and the
+generic pointwise baseline on two fixed pricing cases. Both request all
+basis directions and a signed mixed direction.
+
+| Case | Inputs | Default DAL method |
+| --- | --- | --- |
+| Black–Scholes call | Spot and volatility | `NativeSpotCallDoubleWeights` |
+| Arithmetic basket call, 48 conditional Black quadrature nodes | Two spots, two volatilities and correlation | `NativeSharedPrimalSecondOrderAAD` |
+
+The generic DAL baseline calls `EvaluateSecondOrder` and reports
+`NativePointwiseSecondOrderAAD`.
 
 ## Build and run
 
@@ -38,8 +44,12 @@ DAL_NUM_THREADS=1 build/greeks-xad/benchmarks/tape_perf/tape_perf \
 
 ## Preflight and measurement
 
-Both arms use the same pricing template and validate PV, the complete
-gradient, every directional derivative and every HVP coordinate. The
+All methods use the same pricing inputs, directions and reference outputs.
+The generic DAL and XAD arms use the same pricing template. The shared DAL
+basket uses that basket template, and the optimized call uses the Spot
+double-weight implementation of the same Black–Scholes formula.
+Preflight validates PV, the complete gradient, every directional derivative
+and every HVP coordinate. The
 Black–Scholes reference uses analytic Gamma, vanna and volga. The basket
 independent reference evaluates the conditional lognormal distribution at
 55 decimal digits and differentiates the price. Regenerate it with
@@ -52,15 +62,22 @@ Each library applies its own retention policy. The timer includes input
 snapshots, tape recording, reverse sweeps, construction of an owning result,
 tape cleanup and result destruction.
 XAD uses `AReal<FReal<double>>` and one `computeAdjoints()` per direction,
-then clears and deactivates the tape within the request. The DAL arm calls
-the public pointwise API.
+then clears and deactivates the tape within the request.
 
-Each case preflights both arms and warms each arm ten times. Sample pairs
-alternate DAL-first and XAD-first on the same thread. Raw rows contain the
-order and per-request nanoseconds. Summaries report nearest-rank P50/p95 for
-each arm and for the paired DAL/XAD ratio. Use a quiet machine and fixed CPU
-affinity when comparing repeated runs. The CTest runner uses `--verify-only`
-and gates numerical correctness.
+Preflight checks the observed method and work counts. Spot, generic
+pointwise and XAD record and reverse once per direction. The shared basket
+records once and sweeps two blocks of three directions, with zero pointwise
+replay. The `work` rows count only separate tangent sweeps. XAD work counts
+come from its pricing callback count during preflight, outside timing.
+
+Each case warms each arm ten times. Without XAD the two arms alternate
+order. With XAD the requests cycle through all six orderings on the same
+thread. Each sample group has one request per method and both DAL/XAD ratios
+use the same XAD sample. Raw rows give the sample group, position, method
+and nanoseconds. Summary and ratio rows use nearest-rank P50/p95. Ratios
+are calculated within each group before reduction. Use a quiet machine
+and fixed CPU affinity when comparing repeated runs. CTest uses
+`--verify-only` for numerical and tape-work checks.
 
 The [Python runner](../../../dal-python/benchmarks/README.md#second-order-greeks)
 also measures the published Frozen LSMC put and swaption as standalone DAL

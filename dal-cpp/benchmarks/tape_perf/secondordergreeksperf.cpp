@@ -5,6 +5,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -14,6 +15,8 @@
 
 #include <dal/benchmarks/bench.hpp>
 #include <dal/math/aad/secondorder.hpp>
+#include <dal/math/aad/sharedsecondorder.hpp>
+#include <dal/math/analytics/detail/spotcallrisk.hpp>
 
 #include "secondorderbasketreference.hpp"
 
@@ -164,6 +167,53 @@ namespace {
                   << directionalError << ',' << hvpError << '\n';
     }
 
+    void PrintWork(const Case_& workload, const char* method, size_t calls, size_t recordings, size_t tangents, size_t reverses) {
+        std::cout << "work," << workload.name_ << ',' << method << ',' << calls << ',' << recordings << ',' << tangents << ',' << reverses << '\n';
+    }
+
+    void VerifyWork(const Case_& workload, const AAD::SecondOrderExecution_& work) {
+        const auto rows = static_cast<size_t>(workload.directions_.Rows());
+        REQUIRE(work.callbackEvaluations_ == rows && work.recordings_ == rows && work.reverseSweeps_ == rows, "unexpected pointwise tape work");
+        REQUIRE(work.safePathActivations_ == 0, "unexpected pointwise precision replay");
+        PrintWork(workload, work.method_.c_str(), work.callbackEvaluations_, work.recordings_, 0, work.reverseSweeps_);
+    }
+
+    void VerifyWork(const Case_& workload, const AAD::SharedSecondOrderExecution_& work) {
+        const auto rows = static_cast<size_t>(workload.directions_.Rows());
+        const auto blocks = rows / 3 + rows % 3;
+        REQUIRE(work.callbackEvaluations_ == 1 && work.sharedRecordings_ == 1, "expected one shared recording");
+        REQUIRE(work.sharedTangentSweeps_ == blocks && work.sharedReverseSweeps_ == blocks, "unexpected shared sweep count");
+        REQUIRE(work.replayDirections_ == 0 && work.pointwiseRecordings_ == 0 && work.pointwiseReverseSweeps_ == 0 &&
+                    work.pointwiseSafePathActivations_ == 0,
+                "unexpected shared precision replay");
+        PrintWork(workload, work.method_.c_str(), work.callbackEvaluations_, work.sharedRecordings_, work.sharedTangentSweeps_,
+                  work.sharedReverseSweeps_);
+    }
+
+    template <class R_> std::string VerifyDal(const R_& result, const Case_& workload, const Reference_& reference, const char* expectedMethod) {
+        const auto& work = result.Execution();
+        REQUIRE(work.method_ == expectedMethod, "unexpected second-order DAL method: " + work.method_);
+        Verify(result, workload, reference, work.method_.c_str());
+        VerifyWork(workload, work);
+        return work.method_.c_str();
+    }
+
+#if defined(DAL_TAPE_PERF_WITH_XAD)
+    constexpr char XAD_METHOD[] = "XADv1.8ForwardOverReverse";
+
+    template <class K_> void VerifyXad(const K_& kernel, XadWorkspace_& workspace, const Case_& workload, const Reference_& reference) {
+        size_t calls = 0;
+        const XadFunction_ counted = [&](const auto& x) {
+            ++calls;
+            return kernel(x);
+        };
+        Verify(workspace.Evaluate(counted, workload.point_, workload.directions_), workload, reference, XAD_METHOD);
+        // The adapter records and computes adjoints once per callback.
+        REQUIRE(calls == static_cast<size_t>(workload.directions_.Rows()), "unexpected XAD recording count");
+        PrintWork(workload, XAD_METHOD, calls, calls, 0, calls);
+    }
+#endif
+
     template <class F_> double Time(const F_& evaluate) {
         using Clock_ = std::chrono::steady_clock;
         const auto start = Clock_::now();
@@ -180,61 +230,102 @@ namespace {
         return sorted[static_cast<size_t>(std::ceil(fraction * sorted.size())) - 1];
     }
 
-    void Summary(const char* name, const char* arm, const Vector_<>& samples) {
-        std::cout << "summary," << name << ',' << arm << ',' << Percentile(samples, 0.50) << ',' << Percentile(samples, 0.95) << '\n';
+    struct Arm_ {
+        std::string method_;
+        std::function<double()> time_;
+    };
+
+    template <class F_> Arm_ Arm(std::string method, const F_& evaluate) {
+        return {std::move(method), [&evaluate] { return Time(evaluate); }};
     }
 
-#if defined(DAL_TAPE_PERF_WITH_XAD)
-    template <class D_, class X_> void Measure(const char* name, int samples, const D_& dal, const X_& xad) {
-        for (int warmup = 0; warmup < 10; ++warmup) {
-            Time(dal);
-            Time(xad);
+    template <size_t N_> const std::array<size_t, N_>& Order(size_t sample) {
+        if constexpr (N_ == 3) {
+            static constexpr std::array<std::array<size_t, 3>, 6> orders{{
+                {0, 1, 2},
+                {0, 2, 1},
+                {1, 0, 2},
+                {1, 2, 0},
+                {2, 0, 1},
+                {2, 1, 0},
+            }};
+            return orders[sample % orders.size()];
+        } else {
+            static_assert(N_ == 2);
+            static constexpr std::array<std::array<size_t, 2>, 2> orders{{{0, 1}, {1, 0}}};
+            return orders[sample % orders.size()];
         }
-        Vector_<> dalTimes(samples), xadTimes(samples), ratios(samples);
-        for (int i = 0; i < samples; ++i) {
-            if (i % 2 == 0) {
-                dalTimes[i] = Time(dal);
-                xadTimes[i] = Time(xad);
-            } else {
-                xadTimes[i] = Time(xad);
-                dalTimes[i] = Time(dal);
-            }
-            ratios[i] = dalTimes[i] / xadTimes[i];
-        }
-        for (int i = 0; i < samples; ++i)
-            std::cout << "sample," << name << ',' << i + 1 << ',' << (i % 2 == 0 ? "DAL" : "XAD") << ',' << dalTimes[i] << ',' << xadTimes[i] << '\n';
-        Summary(name, "DAL", dalTimes);
-        Summary(name, "XAD", xadTimes);
-        Summary(name, "DAL/XAD paired ratio", ratios);
     }
-#else
-    template <class D_> void Measure(const char* name, int samples, const D_& dal) {
+
+    void PrintRatio(const char* name, const Arm_& numerator, const Arm_& denominator, const Vector_<>& top, const Vector_<>& bottom) {
+        Vector_<> ratios(top.size());
+        for (size_t i = 0; i < ratios.size(); ++i)
+            ratios[i] = top[i] / bottom[i];
+        std::cout << "ratio," << name << ',' << numerator.method_ << ',' << denominator.method_ << ',' << Percentile(ratios, 0.50) << ','
+                  << Percentile(ratios, 0.95) << '\n';
+    }
+
+    template <size_t N_> void PrintTimings(const char* name, const std::array<Arm_, N_>& arms, const std::array<Vector_<>, N_>& times) {
+        for (size_t i = 0; i < times[0].size(); ++i) {
+            size_t position = 0;
+            for (size_t arm : Order<N_>(i))
+                std::cout << "sample," << name << ',' << i + 1 << ',' << ++position << ',' << arms[arm].method_ << ',' << times[arm][i] << '\n';
+        }
+        for (size_t arm = 0; arm < N_; ++arm)
+            std::cout << "summary," << name << ',' << arms[arm].method_ << ',' << Percentile(times[arm], 0.50) << ',' << Percentile(times[arm], 0.95)
+                      << '\n';
+        if constexpr (N_ == 3) {
+            PrintRatio(name, arms[0], arms[2], times[0], times[2]);
+            PrintRatio(name, arms[1], arms[2], times[1], times[2]);
+        }
+        PrintRatio(name, arms[1], arms[0], times[1], times[0]);
+    }
+
+    template <size_t N_> void Measure(const char* name, int samples, const std::array<Arm_, N_>& arms) {
         for (int warmup = 0; warmup < 10; ++warmup)
-            Time(dal);
-        Vector_<> dalTimes(samples);
-        for (auto& time : dalTimes)
-            time = Time(dal);
-        for (int i = 0; i < samples; ++i)
-            std::cout << "sample," << name << ',' << i + 1 << ",DAL," << dalTimes[i] << ",\n";
-        Summary(name, "DAL", dalTimes);
-    }
-#endif
+            for (const auto& arm : arms)
+                arm.time_();
 
-    template <class K_> void Run(const Case_& workload, const K_& kernel, const Reference_& reference, int samples) {
+        std::array<Vector_<>, N_> times;
+        for (auto& armTimes : times)
+            armTimes.Resize(samples);
+        for (int i = 0; i < samples; ++i)
+            for (size_t arm : Order<N_>(i))
+                times[arm][i] = arms[arm].time_();
+        PrintTimings(name, arms, times);
+    }
+
+    template <class K_, class O_>
+    void Run(const Case_& workload, const K_& kernel, const Reference_& reference, int samples, const O_& optimized, const char* expectedMethod) {
         const AAD::SecondOrderFunction_ dalFunction(kernel);
-        const auto dal = [&] { return AAD::EvaluateSecondOrder(dalFunction, workload.point_, workload.directions_); };
-        Verify(dal(), workload, reference, "DAL");
+        const auto pointwise = [&] { return AAD::EvaluateSecondOrder(dalFunction, workload.point_, workload.directions_); };
+        const auto optimizedMethod = VerifyDal(optimized(), workload, reference, expectedMethod);
+        const auto pointwiseMethod = VerifyDal(pointwise(), workload, reference, "NativePointwiseSecondOrderAAD");
 #if defined(DAL_TAPE_PERF_WITH_XAD)
         const XadFunction_ xadFunction(kernel);
         XadWorkspace_ workspace;
         const auto xad = [&] { return workspace.Evaluate(xadFunction, workload.point_, workload.directions_); };
-        Verify(xad(), workload, reference, "XAD");
+        VerifyXad(kernel, workspace, workload, reference);
         if (samples != 0)
-            Measure(workload.name_, samples, dal, xad);
+            Measure(workload.name_, samples, std::array{Arm(optimizedMethod, optimized), Arm(pointwiseMethod, pointwise), Arm(XAD_METHOD, xad)});
 #else
         if (samples != 0)
-            Measure(workload.name_, samples, dal);
+            Measure(workload.name_, samples, std::array{Arm(optimizedMethod, optimized), Arm(pointwiseMethod, pointwise)});
 #endif
+    }
+
+    void RunBlackScholes(int samples) {
+        const auto workload = Case("black_scholes", {103.0, 0.24}, {-2.0, 0.5});
+        const SpotCallDetail::FixedSpotCall_ call(BS_STRIKE, BS_TIME, BS_RATE, BS_DIVIDEND);
+        const auto optimized = [&] { return call.Evaluate(workload.point_, workload.directions_); };
+        Run(workload, BlackScholes_{}, BlackScholesReference(workload.point_), samples, optimized, "NativeSpotCallDoubleWeights");
+    }
+
+    void RunBasket(int samples) {
+        const auto workload = Case("conditional_basket", {100.0, 120.0, 0.20, 0.30, 0.40}, {-2.0, 0.75, 0.20, -0.15, 0.35});
+        const ConditionalBasket_ kernel(workload.point_);
+        const auto optimized = [&] { return AAD::EvaluateSharedSecondOrder(kernel, workload.point_, workload.directions_); };
+        Run(workload, kernel, BasketReference(), samples, optimized, "NativeSharedPrimalSecondOrderAAD");
     }
 
     int ParseSampleCount(std::string_view count) {
@@ -260,12 +351,12 @@ int RunSecondOrderGreeksBenchmarks(int argc, char** argv) {
     if (samples < 0)
         return 2;
 
-    std::cout << std::setprecision(17) << "# verify,case,arm,pv,pv_abs_error,gradient_max_abs_error,directional_max_abs_error,hvp_max_abs_error\n"
-              << "# sample,case,pair,first,dal_ns,xad_ns\n"
-              << "# summary,case,arm,p50,p95 (nearest rank)\n";
-    const auto bs = Case("black_scholes", {103.0, 0.24}, {-2.0, 0.5});
-    Run(bs, BlackScholes_{}, BlackScholesReference(bs.point_), samples);
-    const auto basket = Case("conditional_basket", {100.0, 120.0, 0.20, 0.30, 0.40}, {-2.0, 0.75, 0.20, -0.15, 0.35});
-    Run(basket, ConditionalBasket_(basket.point_), BasketReference(), samples);
+    std::cout << std::setprecision(17) << "# verify,case,method,pv,pv_abs_error,gradient_max_abs_error,directional_max_abs_error,hvp_max_abs_error\n"
+              << "# work,case,method,callbacks,recordings,tangent_sweeps,reverse_sweeps\n"
+              << "# sample,case,pair,position,method,ns\n"
+              << "# summary,case,method,p50_ns,p95_ns\n"
+              << "# ratio,case,numerator,denominator,p50,p95\n";
+    RunBlackScholes(samples);
+    RunBasket(samples);
     return 0;
 }
