@@ -77,9 +77,10 @@ FIX/nonempty defaults with a Describe /2 migration hint. See
 `dal-public/src/curvespec.hpp` exposes generic joint multi-curve calibration
 through `CalibrateJointMultiCurveBundle`.
 
-Quote-space risk freezes single-curve, generic joint multi-curve, joint-XCCY, or staged-XCCY-basis
-calibration provenance, verifies bound component fingerprints, and aggregates
-portfolio price-per-decimal quote sensitivities plus DV01 without recalibration.
+Quote-space risk freezes calibration provenance for single-curve, generic joint
+multi-curve, sequential same-currency multi-curve, joint XCCY or staged XCCY
+basis fits. It verifies bound component fingerprints and aggregates portfolio
+price-per-decimal quote sensitivities and DV01.
 See the [quote-space DV01 contract](../docs/public-api.md#c-quote-space-dv01).
 
 `dal-public/src/europeanpderisk.hpp` exposes the closed owning European PDE

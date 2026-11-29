@@ -73,10 +73,13 @@ blank, and table getters perform no valuation.
 Register all fit/PV preparations before calibration, then check snapshot and
 per-PV status in the [same-source quote-risk workflow](../docs/excel/README.md#same-source-script-curve-quote-risk).
 Square full-rank EXACT native fits retain fixed K/N, raw currency per decimal
-quote rate and signed `DV01=raw*1e-4`. Stale/unregistered/live-quote and
-non-Price requests return owning Unavailable diagnostics; numeric getters reject
-them. Session handles do not archive fit/snapshot state. Build the XLL against
-the same core/public version and configuration after shared layouts change.
+quote rate and signed `DV01=raw*1e-4`. The Price entry returns owning diagnostics
+for stale contexts, unregistered PVs, live-quote payoffs and non-Price measures.
+`COMPOUNDEDOISPARRATE.VALUEWITHQUOTERISK` returns an owning handle for the
+decimal par rate and signed bp/bp sensitivities. See the
+[registered risk contract](../docs/ccy-curves/compounded-ois.md#registered-price-and-parrate-quote-risk).
+Session handles do not archive fit/snapshot state. Build the XLL against the
+same core/public version and configuration after shared layouts change.
 
 The [worksheet contract](../docs/excel/README.md#explicit-compounded-ois) and
 [calling recipe](../docs/ccy-curves/compounded-ois.md#excel-calling-recipe)
@@ -241,6 +244,9 @@ portfolio against that frozen axis and bound market state:
 `STAGEDXCCYBASISQUOTERISKPROVENANCE.NEW` cover simultaneous XCCY and staged
 XCCY basis results. `JOINTMULTICURVEQUOTERISKPROVENANCE.NEW` supports generic
 joint results produced by the [joint construction recipe](examples/009.generic_joint_quote_risk.md).
+`STAGEDMULTICURVEQUOTERISKPROVENANCE.NEW` supports sequential same-currency
+discount and forward fits recorded with `CALIBRATE.MULTICURVE(stages, TRUE)`.
+See the [staged worksheet setup](../docs/excel/README.md#rate-risk).
 `RATEQUOTERISKPROVENANCE.NEW` retains its v1 dispatcher contract. Ordinary
 staged multi-curve chains and generic joint multi-curve results sent to that dispatcher
 emit explicit unavailable rows with
@@ -253,9 +259,9 @@ The spill has ten columns: `calibration`, `axis_fingerprint`, `quote_key`,
 DV01 is price per `+1 bp`. Rows remain separated by actual PV currency under
 `UnconvertedByActualPvCcy`; no FX conversion is applied. Single-curve and XCCY
 provenance fingerprints use `dal.quote-risk-axis/1+jcs+sha256` and
-`dal.quote-risk-state/3+jcs+sha256`. Generic joint multi-curve provenance uses
-axis `/2` and state `/4`. All use `sha256:` values. Historical state `/1` and `/2`
-is metadata only; see the
+`dal.quote-risk-state/3+jcs+sha256`. Generic joint and sequential same-currency
+multi-curve provenance use axis `/2` and state `/4`. All use `sha256:` values.
+Historical state `/1` and `/2` is metadata only. See the
 [migration contract](../docs/public-api.md#exact-quote-risk-state-and-historical-migration).
 See the
 [paste-ready worksheet recipe](examples/008.quote_risk.md).
