@@ -16,8 +16,12 @@
 #include <dal/benchmarks/bench.hpp>
 #include <dal/math/aad/secondorder.hpp>
 #include <dal/math/aad/sharedsecondorder.hpp>
+#include <dal/math/analytics/detail/conditionalbasketcallrisk.hpp>
 #include <dal/math/analytics/detail/spotcallrisk.hpp>
+#include <dal/model/detail/dupirequoteplan.hpp>
+#include <dal/model/ivs.hpp>
 
+#include "dupirequotesecondorderreference.hpp"
 #include "secondorderbasketreference.hpp"
 
 #if defined(DAL_TAPE_PERF_WITH_XAD)
@@ -52,11 +56,31 @@ namespace {
         return {name, std::move(point), std::move(directions)};
     }
 
+    Case_ FirstDirection(const Case_& full, const char* name) {
+        Matrix_<> directions(1, full.directions_.Cols());
+        std::copy(full.directions_.Row(0).begin(), full.directions_.Row(0).end(), directions.Row(0).begin());
+        return {name, full.point_, std::move(directions)};
+    }
+
+    struct Tolerance_ {
+        double pv_ = 5e-10, gradient_ = 5e-10, directional_ = 5e-10, products_ = 5e-10, relative_ = 5e-10;
+    };
+
     struct Reference_ {
         double value_;
         Vector_<> gradient_;
-        Matrix_<> hessian_;
+        Matrix_<> products_;
+        Tolerance_ tolerance_{};
     };
+
+    Matrix_<> ProjectHessian(const Matrix_<>& hessian, const Matrix_<>& directions) {
+        Matrix_<> products(directions.Rows(), directions.Cols(), 0.0);
+        for (int row = 0; row < directions.Rows(); ++row)
+            for (int col = 0; col < directions.Cols(); ++col)
+                for (int j = 0; j < directions.Cols(); ++j)
+                    products(row, col) += directions(row, j) * hessian(col, j);
+        return products;
+    }
 
     template <class T_> T_ Cdf(const T_& argument) {
         using std::erfc;
@@ -73,7 +97,8 @@ namespace {
         }
     };
 
-    Reference_ BlackScholesReference(const Vector_<>& point) {
+    Reference_ BlackScholesReference(const Case_& workload) {
+        const auto& point = workload.point_;
         const double spot = point[0], vol = point[1], discount = std::exp(-BS_DIVIDEND * BS_TIME), rootTime = std::sqrt(BS_TIME);
         const double deviation = vol * rootTime;
         const double logMoneyness = std::log(spot / BS_STRIKE) + (BS_RATE - BS_DIVIDEND) * BS_TIME;
@@ -86,7 +111,7 @@ namespace {
         hessian(1, 1) = vega * d1 * d2 / vol;
         return {discount * (spot * Cdf(d1) - BS_STRIKE * std::exp((BS_DIVIDEND - BS_RATE) * BS_TIME) * Cdf(d2)),
                 {discount * Cdf(d1), vega},
-                std::move(hessian)};
+                ProjectHessian(hessian, workload.directions_)};
     }
 
     class ConditionalBasket_ {
@@ -100,6 +125,13 @@ namespace {
                 REQUIRE(std::abs(strike) > 1.0, "conditional strike too close to a branch boundary");
                 linear_[i] = strike < 0.0;
             }
+        }
+
+        ConditionalBasketDetail::FixedConditionalBasketCall_::Nodes_ Nodes() const {
+            ConditionalBasketDetail::FixedConditionalBasketCall_::Nodes_ nodes;
+            for (size_t i = 0; i < nodes.size(); ++i)
+                nodes[i] = {BASKET_NODES[i][0], BASKET_NODES[i][1], linear_[i]};
+            return nodes;
         }
 
         template <class T_> T_ operator()(const Vector_<T_>& x) const {
@@ -125,19 +157,18 @@ namespace {
         }
     };
 
-    Reference_ BasketReference() {
+    Reference_ BasketReference(const Case_& workload) {
         constexpr int width = static_cast<int>(BASKET_GRADIENT.size());
         Matrix_<> hessian(width, width);
         for (int row = 0; row < width; ++row)
             for (int column = 0; column < width; ++column)
                 hessian(row, column) = BASKET_HESSIAN[row][column];
-        return {BASKET_PRICE, Vector_<>(BASKET_GRADIENT.begin(), BASKET_GRADIENT.end()), std::move(hessian)};
+        return {BASKET_PRICE, Vector_<>(BASKET_GRADIENT.begin(), BASKET_GRADIENT.end()), ProjectHessian(hessian, workload.directions_)};
     }
 
-    void Check(double actual, double expected, double* maxError) {
-        constexpr double tolerance = 5e-10;
+    void Check(double actual, double expected, double absolute, double relative, double* maxError) {
         const double error = std::abs(actual - expected);
-        REQUIRE(error <= tolerance * (1.0 + std::abs(expected)),
+        REQUIRE(error <= absolute + relative * std::abs(expected),
                 "second-order reference mismatch: " + std::to_string(actual) + " vs " + std::to_string(expected));
         *maxError = std::max(*maxError, error);
     }
@@ -149,19 +180,17 @@ namespace {
                     std::equal(owned.begin(), owned.end(), directions.begin()),
                 "second-order owned axes changed");
         double pvError = 0.0, gradientError = 0.0, directionalError = 0.0, hvpError = 0.0;
-        Check(result.Value(), reference.value_, &pvError);
+        const auto& tolerance = reference.tolerance_;
+        Check(result.Value(), reference.value_, tolerance.pv_, tolerance.relative_, &pvError);
         for (int col = 0; col < directions.Cols(); ++col)
-            Check(result.Gradient()[col], reference.gradient_[col], &gradientError);
+            Check(result.Gradient()[col], reference.gradient_[col], tolerance.gradient_, tolerance.relative_, &gradientError);
         for (int row = 0; row < directions.Rows(); ++row) {
             double directional = 0.0;
             for (int col = 0; col < directions.Cols(); ++col) {
                 directional += directions(row, col) * reference.gradient_[col];
-                double product = 0.0;
-                for (int j = 0; j < directions.Cols(); ++j)
-                    product += directions(row, j) * reference.hessian_(col, j);
-                Check(result.HessianProducts()(row, col), product, &hvpError);
+                Check(result.HessianProducts()(row, col), reference.products_(row, col), tolerance.products_, tolerance.relative_, &hvpError);
             }
-            Check(result.DirectionalDerivatives()[row], directional, &directionalError);
+            Check(result.DirectionalDerivatives()[row], directional, tolerance.directional_, tolerance.relative_, &directionalError);
         }
         std::cout << "verify," << workload.name_ << ',' << arm << ',' << result.Value() << ',' << pvError << ',' << gradientError << ','
                   << directionalError << ',' << hvpError << '\n';
@@ -198,9 +227,9 @@ namespace {
         return work.method_.c_str();
     }
 
-#if defined(DAL_TAPE_PERF_WITH_XAD)
     constexpr char XAD_METHOD[] = "XADv1.8ForwardOverReverse";
 
+#if defined(DAL_TAPE_PERF_WITH_XAD)
     template <class K_> void VerifyXad(const K_& kernel, XadWorkspace_& workspace, const Case_& workload, const Reference_& reference) {
         size_t calls = 0;
         const XadFunction_ counted = [&](const auto& x) {
@@ -250,10 +279,13 @@ namespace {
                 {2, 1, 0},
             }};
             return orders[sample % orders.size()];
-        } else {
-            static_assert(N_ == 2);
+        } else if constexpr (N_ == 2) {
             static constexpr std::array<std::array<size_t, 2>, 2> orders{{{0, 1}, {1, 0}}};
             return orders[sample % orders.size()];
+        } else {
+            static_assert(N_ == 1);
+            static constexpr std::array<size_t, 1> order{0};
+            return order;
         }
     }
 
@@ -277,8 +309,13 @@ namespace {
         if constexpr (N_ == 3) {
             PrintRatio(name, arms[0], arms[2], times[0], times[2]);
             PrintRatio(name, arms[1], arms[2], times[1], times[2]);
+            PrintRatio(name, arms[1], arms[0], times[1], times[0]);
+        } else if constexpr (N_ == 2) {
+            if (arms[1].method_ == XAD_METHOD)
+                PrintRatio(name, arms[0], arms[1], times[0], times[1]);
+            else
+                PrintRatio(name, arms[1], arms[0], times[1], times[0]);
         }
-        PrintRatio(name, arms[1], arms[0], times[1], times[0]);
     }
 
     template <size_t N_> void Measure(const char* name, int samples, const std::array<Arm_, N_>& arms) {
@@ -295,38 +332,124 @@ namespace {
         PrintTimings(name, arms, times);
     }
 
+    template <class K_, size_t N_>
+    void Compare(const Case_& workload,
+                 [[maybe_unused]] const K_& kernel,
+                 [[maybe_unused]] const Reference_& reference,
+                 int samples,
+                 std::array<Arm_, N_> dal) {
+#if defined(DAL_TAPE_PERF_WITH_XAD)
+        const XadFunction_ xadFunction(kernel);
+        XadWorkspace_ workspace;
+        const auto xad = [&] { return workspace.Evaluate(xadFunction, workload.point_, workload.directions_); };
+        VerifyXad(kernel, workspace, workload, reference);
+        if (samples == 0)
+            return;
+        std::array<Arm_, N_ + 1> arms;
+        std::move(dal.begin(), dal.end(), arms.begin());
+        arms.back() = Arm(XAD_METHOD, xad);
+        Measure(workload.name_, samples, arms);
+#else
+        if (samples != 0)
+            Measure(workload.name_, samples, dal);
+#endif
+    }
+
     template <class K_, class O_>
     void Run(const Case_& workload, const K_& kernel, const Reference_& reference, int samples, const O_& optimized, const char* expectedMethod) {
         const AAD::SecondOrderFunction_ dalFunction(kernel);
         const auto pointwise = [&] { return AAD::EvaluateSecondOrder(dalFunction, workload.point_, workload.directions_); };
         const auto optimizedMethod = VerifyDal(optimized(), workload, reference, expectedMethod);
         const auto pointwiseMethod = VerifyDal(pointwise(), workload, reference, "NativePointwiseSecondOrderAAD");
-#if defined(DAL_TAPE_PERF_WITH_XAD)
-        const XadFunction_ xadFunction(kernel);
-        XadWorkspace_ workspace;
-        const auto xad = [&] { return workspace.Evaluate(xadFunction, workload.point_, workload.directions_); };
-        VerifyXad(kernel, workspace, workload, reference);
-        if (samples != 0)
-            Measure(workload.name_, samples, std::array{Arm(optimizedMethod, optimized), Arm(pointwiseMethod, pointwise), Arm(XAD_METHOD, xad)});
-#else
-        if (samples != 0)
-            Measure(workload.name_, samples, std::array{Arm(optimizedMethod, optimized), Arm(pointwiseMethod, pointwise)});
-#endif
+        Compare(workload, kernel, reference, samples, std::array{Arm(optimizedMethod, optimized), Arm(pointwiseMethod, pointwise)});
     }
 
     void RunBlackScholes(int samples) {
-        const auto workload = Case("black_scholes", {103.0, 0.24}, {-2.0, 0.5});
+        const auto multiple = Case("black_scholes", {103.0, 0.24}, {-2.0, 0.5});
         const SpotCallDetail::FixedSpotCall_ call(BS_STRIKE, BS_TIME, BS_RATE, BS_DIVIDEND);
-        const auto optimized = [&] { return call.Evaluate(workload.point_, workload.directions_); };
-        Run(workload, BlackScholes_{}, BlackScholesReference(workload.point_), samples, optimized, "NativeSpotCallDoubleWeights");
+        for (const auto& workload : {FirstDirection(multiple, "black_scholes_1d"), multiple}) {
+            const auto optimized = [&] { return call.Evaluate(workload.point_, workload.directions_); };
+            Run(workload, BlackScholes_{}, BlackScholesReference(workload), samples, optimized, "NativeSpotCallDoubleWeights");
+        }
     }
 
     void RunBasket(int samples) {
-        const auto workload = Case("conditional_basket", {100.0, 120.0, 0.20, 0.30, 0.40}, {-2.0, 0.75, 0.20, -0.15, 0.35});
-        const ConditionalBasket_ kernel(workload.point_);
-        const auto optimized = [&] { return AAD::EvaluateSharedSecondOrder(kernel, workload.point_, workload.directions_); };
-        Run(workload, kernel, BasketReference(), samples, optimized, "NativeSharedPrimalSecondOrderAAD");
+        const auto multiple = Case("conditional_basket", {100.0, 120.0, 0.20, 0.30, 0.40}, {-2.0, 0.75, 0.20, -0.15, 0.35});
+        const auto single = FirstDirection(multiple, "conditional_basket_1d");
+        const ConditionalBasket_ kernel(multiple.point_);
+        const ConditionalBasketDetail::FixedConditionalBasketCall_ plan(BASKET_STRIKE, BASKET_RATE, kernel.Nodes(), single.point_);
+        const auto composed = [&] { return plan.Evaluate(single.point_, single.directions_); };
+        Run(single, kernel, BasketReference(single), samples, composed, "NativeBasketComposedAAD");
+        const auto shared = [&] { return AAD::EvaluateSharedSecondOrder(kernel, multiple.point_, multiple.directions_); };
+        Run(multiple, kernel, BasketReference(multiple), samples, shared, "NativeSharedPrimalSecondOrderAAD");
     }
+
+    namespace FixedDupire {
+        using namespace DupireSecondOrderDetail;
+        namespace Reference = DupireQuoteSecondOrderReference;
+
+        class FlatBase_ final : public AAD::IVS_ {
+        public:
+            FlatBase_() : IVS_(SPOT, RATE, DIVIDEND) {}
+            double ImpliedVol(double, double) const override { return BASE_VOL; }
+        };
+
+        DupireQuoteSecondOrderPlan_ MakePlan() {
+            Matrix_<> spreads(3, 2);
+            std::copy(QUOTE_SPREADS.begin(), QUOTE_SPREADS.end(), spreads.Data());
+            const DupireRiskInputs_ inputs{
+                {QUOTE_STRIKES.begin(), QUOTE_STRIKES.end()},
+                {QUOTE_TIMES.begin(), QUOTE_TIMES.end()},
+                std::move(spreads),
+                {LOCAL_STRIKES.begin(), LOCAL_STRIKES.end()},
+                10.0,
+                {LOCAL_TIMES.begin(), LOCAL_TIMES.end()},
+                0.5,
+            };
+            const auto snapshot = CalibrateDupireWithRisk(FlatBase_(), inputs, "second-order benchmark");
+            return PrepareDupireEuropeanCallQuoteRisk(snapshot, {STRIKE, 1.0, "EQ", Ccy_("USD")}, {HALF_WIDTH, SPACE_NODES, TIME_STEPS});
+        }
+
+        Case_ Workload(const DupireQuoteSecondOrderPlan_& plan) {
+            Matrix_<> directions(3, 6, 0.0);
+            directions(0, 3) = directions(1, 2) = 1.0;
+            constexpr std::array<double, 6> mixed{0.5, -0.25, -0.5, 1.0, 0.25, -0.5};
+            std::copy(mixed.begin(), mixed.end(), directions.Row(2).begin());
+            return {"dupire_quotes_3d", PlanAccess_::Point(plan), std::move(directions)};
+        }
+
+        Reference_ Expected(const Case_& workload) {
+            Matrix_<> products(workload.directions_.Rows(), workload.directions_.Cols());
+            for (int row = 0; row < products.Rows(); ++row)
+                std::copy(Reference::PRODUCTS[row].begin(), Reference::PRODUCTS[row].end(), products.Row(row).begin());
+            return {Reference::PRICE, {Reference::VEGA.begin(), Reference::VEGA.end()}, std::move(products), {2e-7, 2e-6, 2e-6, 1e-5, 0.0}};
+        }
+
+        std::string VerifyResult(const DupireQuoteSecondOrderResult_& result, const Case_& workload, const Reference_& reference) {
+            const auto& risk = result.Risk();
+            if (workload.directions_.Rows() == 1) {
+                const auto* pointwise = risk.Pointwise();
+                REQUIRE(pointwise, "expected the pointwise Dupire result");
+                return VerifyDal(*pointwise, workload, reference, "NativePointwiseSecondOrderAAD");
+            }
+            const auto* shared = risk.Shared();
+            REQUIRE(shared, "expected the shared Dupire result");
+            return VerifyDal(*shared, workload, reference, "NativeSharedPrimalSecondOrderAAD");
+        }
+
+        void Run(int samples) {
+            const auto plan = MakePlan();
+            const auto& axis = plan.InputAxis();
+            const auto scalar = [kernel = &PlanAccess_::Kernel(plan)](const auto& quotes) { return (*kernel)(nullptr, quotes); };
+            const auto multiple = Workload(plan);
+            for (const auto& workload : {FirstDirection(multiple, "dupire_quotes_1d"), multiple}) {
+                const auto evaluate = [&] { return EvaluateDupireQuoteSecondOrder(plan, axis, workload.directions_); };
+                const auto reference = Expected(workload);
+                const auto method = VerifyResult(evaluate(), workload, reference);
+                Compare(workload, scalar, reference, samples, std::array{Arm(method, evaluate)});
+            }
+        }
+    } // namespace FixedDupire
 
     int ParseSampleCount(std::string_view count) {
         int samples = 0;
@@ -358,5 +481,6 @@ int RunSecondOrderGreeksBenchmarks(int argc, char** argv) {
               << "# ratio,case,numerator,denominator,p50,p95\n";
     RunBlackScholes(samples);
     RunBasket(samples);
+    FixedDupire::Run(samples);
     return 0;
 }

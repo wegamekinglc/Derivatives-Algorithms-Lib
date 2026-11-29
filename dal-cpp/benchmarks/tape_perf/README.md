@@ -1,16 +1,25 @@
 # Native second-order Greeks benchmarks
 
-`tape_perf --second-order-greeks` measures the optimized DAL route and the
-generic pointwise baseline on two fixed pricing cases. Both request all
-basis directions and a signed mixed direction.
+`tape_perf --second-order-greeks` measures owning requests with one
+direction and multiple directions on each fixed pricing kernel.
 
-| Case | Inputs | Default DAL method |
+| Case | Directions | Default DAL method |
 | --- | --- | --- |
-| Black–Scholes call | Spot and volatility | `NativeSpotCallDoubleWeights` |
-| Arithmetic basket call, 48 conditional Black quadrature nodes | Two spots, two volatilities and correlation | `NativeSharedPrimalSecondOrderAAD` |
+| `black_scholes_1d` | Spot basis | `NativeSpotCallDoubleWeights` |
+| `black_scholes` | Spot and volatility bases, plus a signed mixed row | `NativeSpotCallDoubleWeights` |
+| `conditional_basket_1d` | First spot basis | `NativeBasketComposedAAD` |
+| `conditional_basket` | Five bases and a signed mixed row | `NativeSharedPrimalSecondOrderAAD` |
+| `dupire_quotes_1d` | `quote:3` basis | `NativePointwiseSecondOrderAAD` with the fixed Thomas rollback |
+| `dupire_quotes_3d` | `quote:3`, `quote:2` and a signed mixed row | `NativeSharedPrimalSecondOrderAAD` |
 
-The generic DAL baseline calls `EvaluateSecondOrder` and reports
-`NativePointwiseSecondOrderAAD`.
+The arithmetic basket uses 48 fixed conditional Black quadrature nodes
+and five inputs in order, spot A, spot B, vol A, vol B and correlation.
+Both equity kernels also retain a generic `EvaluateSecondOrder`
+baseline. The fixed Dupire rows use `EvaluateDupireQuoteSecondOrder`
+with the registered six-quote, strike-105, one-year call and its 81×64
+grid. XAD records the same scalar calibration and PDE pricing kernel
+with the same six quote coordinates and ordered directions. Plan
+construction and qualification precede timing.
 
 ## Build and run
 
@@ -45,17 +54,18 @@ DAL_NUM_THREADS=1 build/greeks-xad/benchmarks/tape_perf/tape_perf \
 ## Preflight and measurement
 
 All methods use the same pricing inputs, directions and reference outputs.
-The generic DAL and XAD arms use the same pricing template. The shared DAL
-basket uses that basket template, and the optimized call uses the Spot
-double-weight implementation of the same Black–Scholes formula.
+The generic DAL and XAD equity arms use the same pricing templates.
+The shared DAL basket also uses the basket template. The specialized
+Spot and single-direction basket arms use analytic local weights.
 Preflight validates PV, the complete gradient, every directional derivative
-and every HVP coordinate. The
-Black–Scholes reference uses analytic Gamma, vanna and volga. The basket
-independent reference evaluates the conditional lognormal distribution at
+and every HVP coordinate. The Black–Scholes reference uses analytic Gamma,
+vanna and volga. The independent basket reference evaluates the conditional lognormal distribution at
 55 decimal digits and differentiates the price. Regenerate it with
 `python reference/secondorderbasketreference.py` from this directory with
 `mpmath` installed. Basket branches are fixed at the declared point, with
-a conditional strike margin checked at each node.
+a conditional strike margin checked at each node. The Dupire checks reuse
+the qualified 48-digit fixed-grid PV, six Vegas and three HVP rows,
+including the `quote:3` Volga, cross-tenor and cross-strike terms.
 
 Each warm request starts with inactive tape storage and a prebuilt fixture.
 Each library applies its own retention policy. The timer includes input
@@ -64,17 +74,22 @@ tape cleanup and result destruction.
 XAD uses `AReal<FReal<double>>` and one `computeAdjoints()` per direction,
 then clears and deactivates the tape within the request.
 
-Preflight checks the observed method and work counts. Spot, generic
-pointwise and XAD record and reverse once per direction. The shared basket
-records once and sweeps two blocks of three directions, with zero pointwise
-replay. The `work` rows count only separate tangent sweeps. XAD work counts
-come from its pricing callback count during preflight, outside timing.
+Preflight checks the observed method and work counts. Spot, composed
+basket, generic pointwise, fixed Thomas and XAD record and reverse one
+time per direction. The six-direction shared basket records once and
+sweeps two three-direction blocks. The three-direction shared Dupire
+request records once and sweeps one block. Both shared calls check for
+zero pointwise replay. The `work` rows count separate tangent sweeps.
+XAD work counts come from its pricing callback count during preflight,
+outside timing.
 
-Each case warms each arm ten times. Without XAD the two arms alternate
-order. With XAD the requests cycle through all six orderings on the same
-thread. Each sample group has one request per method and both DAL/XAD ratios
-use the same XAD sample. Raw rows give the sample group, position, method
-and nanoseconds. Summary and ratio rows use nearest-rank P50/p95. Ratios
+Each case warms each arm ten times. Equity cycles through all six
+orderings with XAD and alternates the two DAL routes without it.
+Dupire alternates the public DAL call and XAD when enabled. The default
+build times the public Dupire route on its own. Every sample group
+has one request per applicable method on the same thread. The two
+DAL/XAD equity ratios use the same XAD sample. Raw rows give the sample
+group, position, method and nanoseconds. Summary and ratio rows use nearest-rank P50/p95. Ratios
 are calculated within each group before reduction. Use a quiet machine
 and fixed CPU affinity when comparing repeated runs. CTest uses
 `--verify-only` for numerical and tape-work checks.

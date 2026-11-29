@@ -2,6 +2,7 @@ file(GLOB_RECURSE TAPE_PERF_FILES CONFIGURE_DEPENDS "*.hpp" "*.cpp")
 
 add_executable(tape_perf ${TAPE_PERF_FILES})
 target_link_libraries(tape_perf dal_library)
+target_include_directories(tape_perf PRIVATE "${PROJECT_SOURCE_DIR}/test-support")
 
 set(DAL_CPP_XAD_BENCHMARK_SOURCE "" CACHE PATH "Optional clean XAD v1.8.0 checkout for tape_perf")
 if(DAL_CPP_XAD_BENCHMARK_SOURCE)
