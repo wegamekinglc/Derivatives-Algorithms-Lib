@@ -199,8 +199,7 @@ Documentation guidance:
 
 ## Specialist agents
 
-Specialist agents for the spec -> design -> critique -> implement -> review -> document
-pipeline are defined in [.claude/agents/](.claude/agents/README.md). In particular,
-`dal-doc-writer` owns the freshness of everything under `docs/` and curates
-[CHANGELOG.md](CHANGELOG.md); invoke it when docs need reconciling against current code or a
-change may warrant a changelog entry.
+`dal-orchestrator` selects the route for each task using the
+[DAL agent contracts](.claude/agents/README.md#roles-and-routing).
+`dal-doc-writer` reconciles documentation against the current implementation and
+determines whether a change belongs in [CHANGELOG.md](CHANGELOG.md).

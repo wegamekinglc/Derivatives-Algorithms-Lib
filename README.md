@@ -123,14 +123,17 @@ Quote-space DV01 examples:
 - [Excel worksheet recipe](dal-excel/examples/008.quote_risk.md)
 - [Generic joint multi-curve worksheet recipe](dal-excel/examples/009.generic_joint_quote_risk.md)
 
-The quote-risk workflow freezes exact single-curve, generic joint multi-curve,
-joint-XCCY, or staged-XCCY-basis calibration provenance and aggregates portfolio price-per-decimal
-quote sensitivity plus DV01. Fingerprints reject stale curve state, and results
-remain separated by actual PV currency without FX conversion.
+The quote-risk workflow freezes calibration provenance for exact single-curve,
+generic joint multi-curve, sequential same-currency multi-curve, joint XCCY or
+staged XCCY basis fits. It aggregates portfolio price-per-decimal quote
+sensitivity and DV01 by actual PV currency. Fingerprints reject stale curve
+state. For discount and forward quote risk, see the
+[sequential multi-curve workflow](docs/yield-curves/construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting).
 
 The [compounded OIS workflow](docs/ccy-curves/compounded-ois.md) uses one frozen
 None/Lookback/ObservationShift/Lockout schedule through direct native pricing,
-same-source EXACT calibration and fixed-contract signed quote DV01. Separate
+same-source EXACT calibration, fixed-contract signed quote DV01 and signed
+par-rate quote sensitivities in bp/bp. Separate
 core/public/Python examples and owning 22/26-column audits expose the same
 financial contract while retaining legacy `/1` inputs and defaults.
 

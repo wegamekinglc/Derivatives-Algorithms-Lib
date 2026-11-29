@@ -32,7 +32,8 @@ and current numerical acceptance limits.
 
 The [compounded OIS guide](ccy-curves/compounded-ois.md) covers explicit
 `/1` and four `/2` observation modes, owning cross-language schedule audits,
-same-source EXACT calibration and fixed-contract signed quote DV01. It links
+same-source EXACT calibration, signed fixed-contract quote DV01 and
+par-rate quote sensitivities. It links
 the separate core/facade/Python examples, installed consumers and scoped
 kernel/evaluation/audit measurement contracts.
 
@@ -55,7 +56,9 @@ show per-row availability and PARTIAL results.
 The [market implied-volatility surface guide](models/market-iv-surface.md)
 covers constrained SSVI quote fitting, global static certificates, analytic
 Dupire, complete refit bumps and C++/Python/Excel use, with explicit legacy
-IVS and nonflat-carry model boundaries.
+IVS and nonflat-carry model boundaries. For paired valuations after rebuilding
+the calibrated surface and local-volatility model, see
+[script PV quote risk](models/market-iv-surface.md#script-pv-quote-risk-in-the-sdk-python-and-excel).
 
 The [owning market-grid local-volatility model](models/local-volatility.md#owning-market-model-in-core-c)
 covers passive MC, frozen Init requests, identity domains and resource admission.

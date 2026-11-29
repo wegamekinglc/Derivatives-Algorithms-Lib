@@ -176,8 +176,8 @@ std::cout << "PV = " << pv << "\n";
 
 ## Canonical example-program to doc mapping
 
-Documentation-page paths are relative to `docs/`. Use exactly these example paths;
-every directory was verified against `dal-cpp/examples/` on this branch.
+Documentation-page paths are relative to `docs/`. Use the example paths below
+for links and snippet pointers.
 
 | Documentation page                      | Example program(s)                                                                                                                                                                                                                   |
 |-----------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
