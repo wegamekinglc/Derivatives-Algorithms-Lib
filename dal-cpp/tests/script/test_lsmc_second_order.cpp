@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <sstream>
 
 #include <dal/indice/index.hpp>
 #include <dal/indice/index/ir.hpp>
+#include <dal/math/aad/profiling.hpp>
 #include <dal/math/aad/tapecapacity.hpp>
 #include <dal/model/gsrdata.hpp>
 #include <dal/platform/initall.hpp>
@@ -120,7 +122,9 @@ namespace {
 
     void ExpectUnsupportedBeforeTraining(const Fixture_& fixture, const char* fragment) {
         AAD::ProfilingData_ profile;
-        const AAD::ProfilingScope_ measure(&profile);
+        std::optional<AAD::ProfilingScope_> measure;
+        if (AAD::ProfilingAvailable())
+            measure.emplace(&profile);
         try {
             (void)Evaluate(fixture, 65);
             FAIL() << "expected an unsupported request";
@@ -129,7 +133,9 @@ namespace {
             ASSERT_NE(message.find("UnsupportedSecondOrder"), std::string::npos);
             ASSERT_NE(message.find(fragment), std::string::npos);
         }
-        ASSERT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 0U);
+        measure.reset();
+        if (AAD::ProfilingAvailable())
+            ASSERT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 0U);
     }
 
     long double ReferencePositivePart(long double x, long double width) {
@@ -475,13 +481,15 @@ TEST(LsmcSecondOrderTest, TestReplicatesAndTailBatchesReduceInFixedOrder) {
     const ReplayThreads_ threads(1);
     AAD::ProfilingData_ profile;
     const auto single = [&] {
-        const AAD::ProfilingScope_ measure(&profile);
+        std::optional<AAD::ProfilingScope_> measure;
+        if (AAD::ProfilingAvailable())
+            measure.emplace(&profile);
         return Evaluate(fixture, PATHS);
     }();
-#if defined(DAL_ENABLE_AAD_PROFILING)
-    ASSERT_TRUE(profile.complete_);
-    ASSERT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 1U);
-#endif
+    if (AAD::ProfilingAvailable()) {
+        ASSERT_TRUE(profile.complete_);
+        ASSERT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 1U);
+    }
     ThreadPool_::GetInstance()->Start(2, true);
     const auto multiple = Evaluate(fixture, PATHS);
     ASSERT_EQ(single.aggregated_, multiple.aggregated_);
@@ -552,7 +560,9 @@ TEST(LsmcSecondOrderTest, TestPreparedReplayRejectsSettingsConflictsBeforeTraini
     const auto reject = [&](const MonteCarloSettings_& request, const char* fragment) {
         AAD::ProfilingData_ profile;
         {
-            const AAD::ProfilingScope_ measure(&profile);
+            std::optional<AAD::ProfilingScope_> measure;
+            if (AAD::ProfilingAvailable())
+                measure.emplace(&profile);
             try {
                 (void)evaluate(request);
                 ADD_FAILURE() << "expected a conflict with " << fragment;
@@ -560,7 +570,8 @@ TEST(LsmcSecondOrderTest, TestPreparedReplayRejectsSettingsConflictsBeforeTraini
                 EXPECT_NE(std::string(error.what()).find(fragment), std::string::npos);
             }
         }
-        EXPECT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 0U);
+        if (AAD::ProfilingAvailable())
+            EXPECT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 0U);
     };
     for (const char* input : {"unknown", "vol"}) {
         SCOPED_TRACE(input);
