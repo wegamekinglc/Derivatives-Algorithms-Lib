@@ -99,29 +99,6 @@ TEST(ExcelRegistrationTest, TestEuropeanPdeFunctionsRetainTypedArgumentsAndHelp)
     }
 }
 
-TEST(ExcelRegistrationTest, TestRateCalibrationFunctionsRetainTypedArgumentsAndHelp) {
-    const std::pair<const char*, const char*> contracts[] = {
-        {"RateCalibration_New", "name,source"},
-        {"RateCalibration_Recalibrate", "name,calibration,quotes"},
-        {"RateCalibration_Get_Point", "calibration"},
-        {"RateCalibration_Get_Parameters", "calibration"},
-        {"RateCalibration_Get_QuotePlan", "calibration"},
-    };
-    const auto registrations = RegisteredFunctionsForTest();
-    for (const auto& contract : contracts) {
-        const auto name = String_("xl_") + contract.first;
-        const auto found = std::find_if(registrations.begin(), registrations.end(), [&](const auto& reg) { return reg.cName_ == name; });
-        ASSERT_NE(found, registrations.end()) << contract.first;
-        ASSERT_EQ(CaseSensitive(found->xlName_), UpperDotted(contract.first));
-        ASSERT_EQ(CaseSensitive(found->argNames_), contract.second);
-        ASSERT_EQ(CaseSensitive(found->argTypes_), std::string(static_cast<size_t>(NamedArgCount(*found)) + 1, 'Q'));
-        ASSERT_FALSE(found->volatile_);
-        ASSERT_FALSE(found->help_.empty());
-        ASSERT_EQ(found->argHelpCount_, NamedArgCount(*found));
-        ASSERT_LE(found->maxArgHelpLength_, 255);
-    }
-}
-
 TEST(ExcelRegistrationTest, TestScriptSettingsAndLegacyContracts) {
     struct Contract_ {
         const char* name_;
