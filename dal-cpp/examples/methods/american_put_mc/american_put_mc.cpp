@@ -160,8 +160,10 @@ int main(int argc, char* argv[]) {
     const int64_t europeanMcMs = timer.Elapsed<milliseconds>();
     const double europeanMc = europeanMcRes.aggregated_ / static_cast<double>(nPaths);
 
+    auto europeanSecondOrder = simulation;
+    europeanSecondOrder.secondOrderInputs_ = {"spot", "vol"};
     timer.Reset();
-    const SimResults_ europeanAadRes = Simulate<AAD::Number_>(europeanProduct, nPaths, simulation);
+    const SimResults_ europeanAadRes = Simulate<AAD::Number_>(europeanProduct, nPaths, europeanSecondOrder);
     const int64_t europeanAadMs = timer.Elapsed<milliseconds>();
     const double europeanAad = europeanAadRes.aggregated_ / static_cast<double>(nPaths);
 
@@ -208,6 +210,8 @@ int main(int argc, char* argv[]) {
     REQUIRE(std::fabs(europeanAad - european) < MC_TOL, "European AAD and closed-form values disagree");
     REQUIRE(europeanAadRes["spot"] < 0.0, "European put delta must be negative");
     REQUIRE(europeanAadRes["vol"] > 0.0, "European put vega must be positive");
+    REQUIRE(europeanAadRes.SecondOrder("spot") > 0.0 && std::isfinite(europeanAadRes.SecondOrder("vol")),
+            "European put second-order risks must be finite and Gamma positive");
     REQUIRE(bermudan >= european - 1e-3, "Bermudan put below the European closed form");
     REQUIRE(std::fabs(bermudanAad - bermudan) < MC_TOL, "Bermudan AAD and non-AAD values disagree");
     REQUIRE(bermudanAadRes["spot"] < 0.0, "Bermudan put delta must be negative");
@@ -269,6 +273,7 @@ int main(int argc, char* argv[]) {
          << right << "-" << setw(widths[6]) << right << "-" << setw(widths[7]) << right << "-" << setw(widths[8]) << right << "-" << setw(widths[9])
          << right << pdeMs << endl;
     cout << string(154, '-') << "\n\n";
+    cout << "European MC second order: Gamma=" << europeanAadRes.SecondOrder("spot") << ", Volga=" << europeanAadRes.SecondOrder("vol") << "\n";
     cout << "\nSimulation diagnostic (" << nPaths << " pricing paths, " << trainingPaths << " training paths, two-date Bermudan):\n"
          << string(diagnostic.data(), diagnostic.size()) << endl;
 

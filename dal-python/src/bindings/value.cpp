@@ -6,7 +6,7 @@
 #include <dal-public/src/types.hpp>
 #include <dal-public/src/value.hpp>
 
-#include "scriptsettings.hpp"
+#include "riskrequest.hpp"
 
 using namespace Dal;
 using namespace Dal::Python;
@@ -99,6 +99,11 @@ namespace {
             THROW2(String_(context), ScriptError_);
         }
         return result;
+    }
+
+    Vector_<String_> SecondOrderInputs(const py::handle& value) {
+        auto result = RequestIds(value, {"MonteCarloSettings_; second_order_inputs / simulation.secondOrderInputs_", "InvalidSecondOrderInput"});
+        return result.value_or(Vector_<String_>{});
     }
 
     bool Boolean(const py::handle& value, const char* field) {
@@ -261,8 +266,9 @@ void init_bindings_value(py::module_& m) {
                          const py::object& compiled, const py::object& lsmcBasisDegree, const py::object& lsmcTrainingPaths,
                          const py::object& lsmcValidationPaths, const py::object& lsmcRqmcReplicates, const py::object& lsmcTrainingSeed,
                          const py::object& lsmcPricingSeed, const py::object& lsmcPolicyRiskMode, const py::object& lsmcPolicyBumpRelative,
-                         const py::object& normalPrecision, const py::object& checkpointBlock, const py::object& trainingMemory) {
-                 return MonteCarloSettings_{Method(method),
+                         const py::object& normalPrecision, const py::object& checkpointBlock, const py::object& trainingMemory,
+                         const py::object& secondOrderInputs) {
+                 MonteCarloSettings_ settings{Method(method),
                                             Boolean(useBb, "use_bb / simulation.useBb_"),
                                             Boolean(enableAad, "enable_aad / simulation.enableAad_"),
                                             Smoothing(smooth),
@@ -278,6 +284,8 @@ void init_bindings_value(py::module_& m) {
                                             NormalPrecision(normalPrecision),
                                             CheckpointCount(checkpointBlock, "lsmc_checkpoint_block_events", "lsmcCheckpointBlockEvents_"),
                                             CheckpointCount(trainingMemory, "lsmc_training_memory_mb", "lsmcTrainingMemoryMb_")};
+                 settings.secondOrderInputs_ = SecondOrderInputs(secondOrderInputs);
+                 return settings;
              }),
              py::kw_only(), py::arg("method") = "sobol", py::arg("use_bb") = false, py::arg("enable_aad") = false,
              py::arg("smooth") = Script::DEFAULT_SMOOTH, py::arg("compiled") = Script::DEFAULT_COMPILED,
@@ -285,7 +293,8 @@ void init_bindings_value(py::module_& m) {
              py::arg("lsmc_validation_paths") = py::none(), py::arg("lsmc_rqmc_replicates") = py::none(), py::arg("lsmc_training_seed") = py::none(),
              py::arg("lsmc_pricing_seed") = py::none(), py::arg("lsmc_policy_risk_mode") = "Frozen",
              py::arg("lsmc_policy_bump_relative") = Script::DEFAULT_LSMC_POLICY_BUMP_RELATIVE, py::arg("normal_precision") = "Default",
-             py::arg("lsmc_checkpoint_block_events") = py::none(), py::arg("lsmc_training_memory_mb") = py::none())
+             py::arg("lsmc_checkpoint_block_events") = py::none(), py::arg("lsmc_training_memory_mb") = py::none(),
+             py::arg("second_order_inputs") = py::list())
         .def_property(
             "lsmc_checkpoint_block_events", [](const MonteCarloSettings_& settings) { return settings.lsmcCheckpointBlockEvents_; },
             [](MonteCarloSettings_* settings, const py::object& value) {
@@ -343,7 +352,10 @@ void init_bindings_value(py::module_& m) {
             [](MonteCarloSettings_* settings, const py::object& value) { settings->lsmcPolicyRiskMode_ = LsmcPolicyRiskMode(value); })
         .def_property(
             "lsmc_policy_bump_relative", [](const MonteCarloSettings_& settings) { return settings.lsmcPolicyBumpRelative_; },
-            [](MonteCarloSettings_* settings, const py::object& value) { settings->lsmcPolicyBumpRelative_ = LsmcPolicyBumpRelative(value); });
+            [](MonteCarloSettings_* settings, const py::object& value) { settings->lsmcPolicyBumpRelative_ = LsmcPolicyBumpRelative(value); })
+        .def_property(
+            "second_order_inputs", [](const MonteCarloSettings_& settings) { return RiskTextVector(settings.secondOrderInputs_); },
+            [](MonteCarloSettings_* settings, const py::object& value) { settings->secondOrderInputs_ = SecondOrderInputs(value); });
 
     m.def(
         "MonteCarlo_ValueWithSettings",

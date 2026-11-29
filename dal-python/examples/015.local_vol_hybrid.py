@@ -48,13 +48,24 @@ equity_claim = dal.Product_New(
     ["pay PAYS MAX(FIX(EQ[A]) - 100, 0)"],
 )
 bond_claim = dal.Product_New([expiry], ["pay PAYS FIX(IR[USD,DF,2028-09-28])"])
+
+
+def value(product, model):
+    return dal.MonteCarlo_ValueWithSettings(
+        product,
+        model,
+        4096,
+        simulation=dal.MonteCarloSettings_(second_order_inputs=["spot:EQ[A]"]),
+    )
+
+
 print("| Model | Product | PV |")
 print("|---|---|---:|")
 for name, model in [
     ("BS + Local vol", bs_local_vol),
     ("GSR + Local vol", gsr_local_vol),
 ]:
-    pv = dal.MonteCarlo_ValueWithSettings(equity_claim, model, 4096)["PV"]
-    print(f"| {name} | Equity call | {pv:.6f} |")
-pv = dal.MonteCarlo_ValueWithSettings(bond_claim, gsr_local_vol, 4096)["PV"]
-print(f"| GSR + Local vol | Bond | {pv:.6f} |")
+    result = value(equity_claim, model)
+    print(f"| {name} | Equity call | {result['PV']:.6f} | Gamma={result['d2_spot:EQ[A]']:.8f}")
+result = value(bond_claim, gsr_local_vol)
+print(f"| GSR + Local vol | Bond | {result['PV']:.6f} | Gamma={result['d2_spot:EQ[A]']:.8f}")

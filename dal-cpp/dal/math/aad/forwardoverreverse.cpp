@@ -185,6 +185,7 @@ namespace Dal::AAD {
         const Number_ primal = AAD::NPDF(Access::Primal(value));
         return Access::Make(primal, -Access::Primal(value) * primal * Access::Tangent(value));
     }
+    Dual abs(const Dual& value) { return value.Value() < 0.0 ? -value : value; }
 
     size_t ForwardOverReversePayloadBytes(size_t inputs, size_t directions) {
         const size_t coordinates = Sum(Product(2, inputs), Product(2, Product(inputs, directions)));

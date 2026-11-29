@@ -18,7 +18,6 @@
 
 #include "../../tests/curve/jointquoteriskfixtures.hpp"
 #include "../rate_risk_perf/quoteriskbenchfixtures.hpp"
-#include "dupirecurvatureperf.hpp"
 #include "marketivperf.hpp"
 #include "scriptcurveperf.hpp"
 
@@ -159,7 +158,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--market-iv")
         return RunMarketIvBenchmarks();
     if (argc > 1)
-        return RunDupireQuoteCurvatureBenchmarks(argc, argv);
+        return 2;
     const auto analytic = CurveJacobianMode_(CurveJacobianMode_::Value_::ANALYTIC);
     const auto single8 = RateRiskPerf::MakeSingleCurveProvenanceMaterials(8, analytic);
     const auto single16 = RateRiskPerf::MakeSingleCurveProvenanceMaterials(16, analytic);
@@ -188,5 +187,5 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 5; ++i)
         jointComponents.push_back("joint-quote-bench-" + String::FromInt(i));
     RunProbeCase("Quote risk state probe joint (5 components x 16 quotes)", joint16, jointComponents);
-    return RunDupireQuoteCurvatureBenchmarks(argc, argv);
+    return 0;
 }

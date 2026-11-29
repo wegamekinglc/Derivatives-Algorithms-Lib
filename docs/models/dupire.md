@@ -184,7 +184,7 @@ auto equity = Dal::Handle_<Dal::HybridComponentData_>(
 // Add equity, one domestic rate component, and factor correlation to HybridSettings_.
 ```
 
-The example also runs finite-difference and pathwise AAD valuations. Each
+The example also runs ordinary and selected second-order AAD valuations. Each
 surface grid value has its own Hybrid risk label.
 
 Related flat-volatility baselines:
@@ -282,21 +282,6 @@ propagation scratch. The same cap applies to a protected rerun. A cap
 violation raises `BUDGET_EXCEEDED` at the applicable stage. The limits cover
 these requests' numeric payload and tape workspace, respectively. Process
 memory also includes the plan, metadata and other retained arenas.
-
-### Measured performance
-
-In the single-threaded GCC Release benchmark on an i9-13900HX under WSL2, the
-registered routine one- and three-direction requests both meet the frozen
-DAL-to-XAD 1.8.0 latency limits of 1.10 at P50 and 1.15 at P95 in two qualified
-rounds. The one-direction P50/P95 ratios are 1.069/1.140 and 1.066/1.041.
-The three-direction ratios are 1.097/1.120 and 1.080/1.136. Protection cases
-have separate numerical, execution-count and capacity checks.
-
-All six benchmark groups meet both latency limits in those same two rounds.
-The other four groups are the independently priced Black–Scholes one- and
-three-direction requests and the fixed-plan conditional basket one- and
-six-direction requests. The basket uses the private core evaluator with
-compensated quadrature tangents for one direction and shared AAD for six.
 
 ## See Also
 

@@ -444,9 +444,8 @@ optional allocation uses the existing uncached path without reducing training.
 Storage is released after the call, including failed fits after their tasks
 have drained. The cache adds no tasks, tapes, or simultaneous policies.
 Its numeric capacity is included in regression-array profiling. Other model
-compositions, requests with an explicit LSMC training memory budget (including
-checkpoint training), and the budgeted LSMC curvature caller retain uncached training;
-the curvature request's existing numeric-payload accounting is unchanged.
+compositions and requests with an explicit LSMC training memory budget
+(including checkpoint training) retain uncached training.
 
 ## LSMC Policy Sensitivity Validation
 

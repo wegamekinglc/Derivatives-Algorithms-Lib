@@ -1,9 +1,12 @@
 #pragma once
 
 #include <cstdint>
-#include <dal/math/aad/aad.hpp>
 #include <exception>
+#include <functional>
 #include <thread>
+
+#include <dal/math/aad/aad.hpp>
+#include <dal/math/matrix/matrixs.hpp>
 
 /*IF--------------------------------------------------------------------------
 enumeration AADRecordingState
@@ -19,6 +22,9 @@ alternative CLOSED
 
 namespace Dal::AAD {
 #include <dal/auto/MG_AADRecordingState_enum.hpp>
+
+    class RecordingScope_;
+    using NativeScalarFunction_ = std::function<Number_(RecordingScope_*, const Vector_<Number_>&)>;
 
     class Checkpoint_ {
         std::uint64_t recording_ = 0;

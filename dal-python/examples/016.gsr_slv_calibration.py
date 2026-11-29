@@ -228,6 +228,8 @@ def value_script(name, product, model, price, paths):
     values = []
     for aad in [False, True]:
         execution = dal.MonteCarloSettings_(method="sobol", compiled=True, enable_aad=aad, use_bb=True, smooth=1e-8)
+        if aad:
+            execution.second_order_inputs = ["STRIKE", "volOfVol"]
         values.append(dal.MonteCarlo_ValueWithSettings(
             product, model, paths,
             valuation=dal.ScriptValuationSettings_(evaluation_date=TODAY), simulation=execution))

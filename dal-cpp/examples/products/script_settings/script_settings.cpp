@@ -27,13 +27,16 @@ int main() {
     Script::MonteCarloSettings_ simulation;
     simulation.enableAad_ = true;
     simulation.compiled_ = true;
+    simulation.secondOrderInputs_ = {"spot", "SCALE"};
     constexpr size_t PATHS = 4096;
     const auto result = Script::MCSimulation<AAD::Number_>(product, model, PATHS, valuation, simulation);
     const double pv = result.aggregated_ / PATHS;
-    REQUIRE(pv == 160.0 && result["SCALE"] == 80.0, "historical price/risk example failed");
+    REQUIRE(pv == 160.0 && result["SCALE"] == 80.0 && result.SecondOrder("spot") == 0.0 && result.SecondOrder("SCALE") == 0.0,
+            "historical price/risk example failed");
     auto diagnosticModel = CreateModel<double>(model);
     const auto prepared = Script::PrepareScript(product, diagnosticModel.get(), valuation, {});
-    std::cout << std::fixed << std::setprecision(4) << "PV=" << pv << ", d_SCALE=" << result["SCALE"] << '\n'
+    std::cout << std::fixed << std::setprecision(4) << "PV=" << pv << ", d_SCALE=" << result["SCALE"]
+              << ", d2_spot=" << result.SecondOrder("spot") << ", d2_SCALE=" << result.SecondOrder("SCALE") << '\n'
               << Script::DescribeScriptProductData(product) << '\n'
               << Script::ExplainPreparedScript(prepared) << '\n';
 }

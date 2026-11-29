@@ -8,7 +8,6 @@
 #include <dal/math/aad/profiling.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/detail/traininggaussians.hpp>
-#include <dal/script/lsmccurvature.hpp>
 #include <dal/script/simulation.hpp>
 
 using Dal::Cell_;
@@ -79,15 +78,6 @@ namespace {
         return CountReplaySubmissions([&] { return Script::MCSimulation<double>(ReplayProduct(), ReplayModel(), 1, ReplayValuation(), settings); });
     }
 
-    AAD::BumpOverAADRequest_ ReplaySpotDirection(bool empty = false) {
-        AAD::BumpOverAADRequest_ request;
-        request.directions_ = Dal::Matrix_<>(empty ? 0 : 1, 5, 0.0);
-        if (!empty) {
-            request.directions_(0, 0) = 1.0;
-            request.steps_ = {0.1};
-        }
-        return request;
-    }
 } // namespace
 
 TEST(ScriptExerciseLSMCTest, TestLsmcReplaySubmitsPersistentWorkersWithoutChangingTraining) {
@@ -108,21 +98,6 @@ TEST(ScriptExerciseLSMCTest, TestLsmcReplaySubmitsPersistentWorkersWithoutChangi
     }
 }
 
-TEST(ScriptExerciseLSMCTest, TestLsmcCurvatureSubmitsPersistentWorkersPerGradient) {
-    const ReplayThreads_ pool(1);
-    constexpr size_t PATHS = 3 * 8192 + 1;
-    for (bool compiled : {false, true}) {
-        SCOPED_TRACE(compiled);
-        const size_t control = HardReplayControlSubmissions(compiled);
-        ASSERT_GT(control, 0u);
-        const auto prepared = ReplayPreparation(compiled);
-        const auto request = ReplaySpotDirection();
-        const size_t actual = CountReplaySubmissions(
-            [&] { return Script::EvaluateBlackScholesLsmcCurvature(prepared, {100.0, 0.2, 0.05, 0.0, 55.0}, PATHS, request); });
-        ASSERT_EQ(actual, control - 1 + 3);
-    }
-}
-
 TEST(ScriptExerciseLSMCTest, TestLsmcPrefixMatchesIndependentFreshSegments) {
     const ReplayThreads_ pool(1);
     constexpr size_t PATHS = 2 * 8192 + 1;
@@ -131,22 +106,9 @@ TEST(ScriptExerciseLSMCTest, TestLsmcPrefixMatchesIndependentFreshSegments) {
         const auto total = Script::MCSimulation<AAD::Number_>(ReplayProduct(), ReplayModel(), PATHS, ReplayValuation(), ReplaySettings(compiled));
         double sum = 0.0;
         Vector_<> risks(total.risks_.size(), 0.0);
-        Vector_<Script::ExerciseRegression_> referencePolicy;
         for (size_t segment = 0; segment < 3; ++segment) {
             const size_t count = segment == 2 ? 1 : 8192;
             const auto prepared = ReplayPreparation(compiled, segment * 8192);
-            const auto policy = Script::EvaluateBlackScholesLsmcCurvature(prepared, {100.0, 0.2, 0.05, 0.0, 55.0}, 1, ReplaySpotDirection(true));
-            if (segment == 0)
-                referencePolicy = policy.BasePolicy();
-            ASSERT_EQ(policy.BasePolicy().size(), referencePolicy.size());
-            for (size_t date = 0; date < referencePolicy.size(); ++date) {
-                ASSERT_EQ(policy.BasePolicy()[date].coefficients_, referencePolicy[date].coefficients_);
-                ASSERT_EQ(policy.BasePolicy()[date].means_, referencePolicy[date].means_);
-                ASSERT_EQ(policy.BasePolicy()[date].sigmas_, referencePolicy[date].sigmas_);
-                ASSERT_EQ(policy.BasePolicy()[date].mean_, referencePolicy[date].mean_);
-                ASSERT_EQ(policy.BasePolicy()[date].sigma_, referencePolicy[date].sigma_);
-                ASSERT_EQ(policy.BasePolicy()[date].basisDegree_, referencePolicy[date].basisDegree_);
-            }
             const auto fresh = Script::MCLsmcAadSimulation(*prepared, ReplayModel(), count);
             ASSERT_EQ(fresh.names_, total.names_);
             sum += fresh.aggregated_;
@@ -276,33 +238,6 @@ TEST(ScriptExerciseLSMCTest, TestLsmcRetrainedValueWorkersAreExactAcrossMultiple
             if (threads == 1)
                 reference = result;
             AssertReplayEqual(result, reference);
-        }
-    }
-}
-
-TEST(ScriptExerciseLSMCTest, TestRetrainedTrainingGaussiansMatchUncachedCurvatureCaller) {
-    const ReplayThreads_ pool(3);
-    for (bool compiled : {false, true}) {
-        for (const Dal::String_ precision : {"Fast", "Precise"}) {
-            for (bool bridge : {false, true}) {
-                SCOPED_TRACE(::testing::Message() << compiled << "; " << precision << "; bridge=" << bridge);
-                auto settings = ReplaySettings(compiled, 33);
-                settings.useBb_ = bridge;
-                settings.normalPrecision_ = precision;
-                settings.lsmcTrainingPaths_ = 8193;
-                settings.lsmcPolicyRiskMode_ = "RetrainedBump";
-                settings.lsmcRqmcReplicates_ = 2;
-                settings.lsmcTrainingSeed_ = 17;
-                settings.lsmcPricingSeed_ = 29;
-                auto model = Dal::CreateModel<double>(ReplayModel());
-                const auto prepared =
-                    std::make_shared<const Script::PreparedScript_>(Script::PrepareScript(ReplayProduct(), model.get(), ReplayValuation(), settings));
-                const auto cached = Script::MCLsmcAadSimulation(*prepared, ReplayModel(), 129);
-                const auto uncached =
-                    Script::EvaluateBlackScholesLsmcCurvature(prepared, {100.0, 0.2, 0.05, 0.0, 55.0}, 129, ReplaySpotDirection(true));
-                ASSERT_EQ(cached.aggregated_ / 129.0, uncached.Value());
-                ASSERT_EQ(cached.risks_, uncached.Gradient());
-            }
         }
     }
 }
@@ -523,35 +458,5 @@ TEST(ScriptExerciseLSMCTest, TestLsmcConcurrentPoolRequestsSharePersistentReplay
         tasks.Complete();
         for (const auto& result : results)
             AssertReplayEqual(result, expected);
-    }
-}
-
-TEST(ScriptExerciseLSMCTest, TestLsmcCurvaturePersistentWorkersPreserveCapacityAndProducts) {
-    const auto prepared = ReplayPreparation(true);
-    const Vector_<> point{100.0, 0.2, 0.05, 0.0, 55.0};
-    auto request = ReplaySpotDirection();
-    constexpr size_t PATHS = 3 * 8192 + 1;
-    const ReplayThreads_ serialPool(1);
-    const auto expected = Script::EvaluateBlackScholesLsmcCurvature(prepared, point, PATHS, request);
-    const size_t capacity = expected.Execution().maxBatchTapeBytes_ + expected.Execution().maxBatchCleanupReserveBytes_;
-    ASSERT_GT(capacity, 0u);
-    request.recordingCapacityBudgetBytes_ = capacity;
-    for (size_t threads : {3, 8}) {
-        serialPool.pool_->Start(threads, true);
-        SCOPED_TRACE(threads);
-        const auto actual = Script::EvaluateBlackScholesLsmcCurvature(prepared, point, PATHS, request);
-        ASSERT_EQ(actual.Value(), expected.Value());
-        ASSERT_EQ(actual.Gradient(), expected.Gradient());
-        ASSERT_EQ(actual.Point(), expected.Point());
-        ASSERT_EQ(actual.Execution().gradientEvaluations_, 3u);
-        ASSERT_LE(actual.Execution().maxBatchTapeBytes_ + actual.Execution().maxBatchCleanupReserveBytes_, capacity);
-        for (size_t input = 0; input < point.size(); ++input)
-            ASSERT_EQ(actual.HessianProducts()(0, input), expected.HessianProducts()(0, input));
-        auto invalid = request;
-        invalid.recordingCapacityBudgetBytes_ = 0;
-        ASSERT_THROW(static_cast<void>(Script::EvaluateBlackScholesLsmcCurvature(prepared, point, PATHS, invalid)), Dal::Exception_);
-        const auto recovered = Script::EvaluateBlackScholesLsmcCurvature(prepared, point, PATHS, request);
-        ASSERT_EQ(recovered.Value(), expected.Value());
-        ASSERT_EQ(recovered.Gradient(), expected.Gradient());
     }
 }

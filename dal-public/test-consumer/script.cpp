@@ -3,9 +3,7 @@
 #include <type_traits>
 
 #include <dal-public/src/global.hpp>
-#include <dal-public/src/lsmccurvature.hpp>
 #include <dal-public/src/models.hpp>
-#include <dal-public/src/montecarlocurvature.hpp>
 #include <dal-public/src/script.hpp>
 #include <dal-public/src/value.hpp>
 #include <dal/storage/globals.hpp>
@@ -95,26 +93,12 @@ int main() {
     } catch (const ScriptError_&) {
     }
     REQUIRE(dates->reads_ == 0 && dates->writes_ == 0, "invalid risk request accessed the date store");
-    const auto segmented = PlanBlackScholesMonteCarlo(product, valuation);
-    const Vector_<> point{100, 0.2, 0.03, 0.01};
-    const auto mean = ValueByBlackScholesSegmentedMonteCarlo(segmented, point, 1);
-    REQUIRE(mean.Mean().MeanValue() == 100 && mean.Mean().MeanGradient()[0] == 1, "installed segmented mean failed");
-    AAD::BumpOverAADRequest_ bumps;
-    bumps.directions_ = Matrix_<>(1, 4, 0.0);
-    bumps.directions_(0, 0) = 1.0;
-    bumps.steps_ = {0.25};
-    const auto curvature = ValueByBlackScholesMonteCarloWithCurvature(segmented, point, 1, bumps);
-    REQUIRE(curvature.Curvature().HessianProducts()(0, 0) == 0, "installed segmented curvature failed");
-    REQUIRE(curvature.Plan().Valuation().evaluationDate_ == valuation.evaluationDate_, "installed preparation ownership failed");
-    REQUIRE(dates->reads_ == 0 && dates->writes_ == 0, "segmented explicit valuation accessed the global date");
-    auto lsmcSettings = DefaultRiskMonteCarloSettings();
-    lsmcSettings.lsmcTrainingPaths_ = 32;
-    const auto exercise = NewScriptProduct("lsmc", {Cell_(Date_(2027, 4, 10))}, {"EXERCISE 100"});
-    const auto lsmc = ValueByBlackScholesLsmcWithCurvature(PlanBlackScholesLsmc(exercise, lsmcSettings, valuation), {100, 0.2, 0, 0}, 3, bumps);
-    REQUIRE(std::abs(lsmc.Curvature().Value() - 100) < 1e-10, "installed LSMC price failed");
-    REQUIRE(lsmc.Curvature().Gradient()[0] == 0 && lsmc.Curvature().HessianProducts()(0, 0) == 0,
-            "installed LSMC constant payoff derivatives failed");
-    REQUIRE(lsmc.Plan().Contract().Name() == "lsmc", "installed LSMC preparation ownership failed");
-    REQUIRE(dates->reads_ == 0 && dates->writes_ == 0, "LSMC explicit valuation accessed the global date");
-    std::cout << "Old and typed calls, segmented and LSMC curvature and immutable preparation pass; date-read contracts retained\n";
+    const auto quadratic = NewScriptProduct("second-order", {Cell_(Date_(2026, 9, 12))}, {"pay PAYS SPOT() * SPOT()"});
+    MonteCarloSettings_ secondOrder;
+    secondOrder.secondOrderInputs_ = {"spot"};
+    const auto curved = ValueByMonteCarlo(quadratic, model, 1, valuation, secondOrder);
+    REQUIRE(curved.at("PV") == 10000.0 && curved.at("d_spot") == 200.0 && curved.at("d2_spot") == 2.0,
+            "installed Monte Carlo second-order risk failed");
+    REQUIRE(dates->reads_ == 0 && dates->writes_ == 0, "second-order explicit valuation accessed the global date");
+    std::cout << "Old and typed calls, Monte Carlo second-order risk and immutable preparation pass; date-read contracts retained\n";
 }

@@ -26,6 +26,16 @@ def price(product, model):
     )["PV"]
 
 
+def price_second_order(product, model):
+    return dal.MonteCarlo_ValueWithSettings(
+        product,
+        model,
+        PATHS,
+        valuation=dal.ScriptValuationSettings_(evaluation_date=TODAY),
+        simulation=dal.MonteCarloSettings_(compiled=True, smooth=0.0001, second_order_inputs=["STRIKE"]),
+    )
+
+
 def print_script(name, product):
     print(f"### {name}\n\n```text")
     print(dal.Product_DebugTree(product, ascii=True, width=100).rstrip())
@@ -127,7 +137,8 @@ def report_products(discount_curve, model):
     print_script("Cash-settled European payer swaption", swaption)
 
     swap_pv = price(swap, model)
-    swaption_pv = price(swaption, model)
+    swaption_risk = price_second_order(swaption, model)
+    swaption_pv = swaption_risk["PV"]
     if not math.isfinite(swap_pv) or swap_pv >= 0.0 or swaption_pv <= 0.0:
         raise RuntimeError("Unexpected GSR swap or swaption price")
     static_swap_pv = static_swap_price(discount_curve)
@@ -160,6 +171,7 @@ def report_products(discount_curve, model):
         f"{'N/A':>23}{'N/A':>18}"
     )
     print("-" * 105)
+    print(f"Swaption second-order risk: d2_STRIKE={swaption_risk['d2_STRIKE']:.9f}")
 
 
 def main():

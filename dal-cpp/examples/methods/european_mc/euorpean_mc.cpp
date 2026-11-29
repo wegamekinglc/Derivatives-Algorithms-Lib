@@ -21,6 +21,14 @@ using Dal::AAD::Model_;
 using Dal::AAD::BlackScholes_;
 
 
+namespace {
+    Vector_<String_> SecondOrderInputs(bool compiled) {
+        if (!compiled)
+            return {};
+        return {"spot", "vol"};
+    }
+} // namespace
+
 int main() {
     RegisterAll_::Init();
 
@@ -45,7 +53,7 @@ int main() {
     eventDates.push_back(Cell_(maturity));
     events.push_back("call pays MAX(spot() - STRIKE, 0.0)");
 
-    Vector_<int> widths = {14, 20, 14, 14, 14, 14, 14, 14};
+    Vector_<int> widths = {14, 20, 14, 14, 14, 14, 14, 14, 14, 14};
     double discounts = std::exp(-rate * t);
     double fwd = std::exp((rate - div) * t) * spot;
     double volStd = std::sqrt(t) * vol;
@@ -53,8 +61,8 @@ int main() {
 
     Handle_<ModelData_> modelData(new BSModelData_("bsmodel", spot, vol, rate, div));
     ScriptProduct_ product(eventDates, events, "call");
-    int maxNested = product.PreProcess(true, true);
-    const int tableWidth = 104 + 14 * static_cast<int>(modelData->parameterLabels_.size() + product.ConstVarNames().size());
+    product.PreProcess(true, true);
+    const int tableWidth = 132 + 14 * static_cast<int>(modelData->parameterLabels_.size() + product.ConstVarNames().size());
     std::cout << '\n' << std::string(70, '=') << "\n  European call Monte Carlo comparison\n"
               << std::string(70, '=') << "\n\n";
     std::cout << std::setw(widths[0]) << std::left << "Method"
@@ -68,17 +76,23 @@ int main() {
 
     for (const auto& s: product.ConstVarNames())
         std::cout << std::setw(widths[5]) << std::right << s;
+    std::cout << std::setw(widths[5]) << std::right << "gamma" << std::setw(widths[5]) << std::right << "volga";
     std::cout << std::setw(widths[6]) << std::right << "Diff (bps)"
               << std::setw(widths[7]) << std::right << "Elapsed (ms)"
               << std::endl;
     std::cout << std::string(tableWidth, '-') << '\n';
 
-    for (int i = 12; i <= 30; ++i) {
+    for (int i = 12; i <= 20; ++i) {
         int numPaths = std::pow(2, i);
         for (int compiledFlag = 0; compiledFlag < 2; ++compiledFlag) {
             const bool compiled = compiledFlag != 0;
             timer.Reset();
-            SimResults_ results = MCSimulation<Real_>(product, modelData, numPaths, rsg, false, compiled, maxNested);
+            MonteCarloSettings_ settings;
+            settings.rsg_ = rsg;
+            settings.compiled_ = compiled;
+            settings.smooth_ = 0.25;
+            settings.secondOrderInputs_ = SecondOrderInputs(compiled);
+            SimResults_ results = MCSimulation<Real_>(product, modelData, numPaths, settings);
 
             auto calculated = results.aggregated_ / static_cast<double>(numPaths);
             std::cout << std::setw(widths[0]) << std::left << (compiled ? "AAD Comp" : "AAD")
@@ -90,6 +104,11 @@ int main() {
                       << std::setw(widths[4]) << std::right << benchmark;
             for (const auto& s: results.names_)
                 std::cout << std::setw(widths[5]) << std::right << results[s];
+            if (compiled)
+                std::cout << std::setw(widths[5]) << std::right << results.SecondOrder("spot") << std::setw(widths[5]) << std::right
+                          << results.SecondOrder("vol");
+            else
+                std::cout << std::setw(widths[5]) << std::right << "-" << std::setw(widths[5]) << std::right << "-";
             std::cout << std::setw(widths[6]) << std::right << (calculated - benchmark) / benchmark * 10000
                       << std::setw(widths[7]) << std::right << int(timer.Elapsed<milliseconds>())
                       << std::endl;

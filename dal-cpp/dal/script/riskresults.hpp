@@ -67,6 +67,8 @@ namespace Dal::Script {
         Matrix_<> jacobian_;
         Vector_<RiskCoordinate_> inputAxis_;
         Vector_<RiskCoordinate_> completeInputAxis_;
+        Vector_<String_> secondOrderNames_;
+        Vector_<> secondOrderValues_;
         RiskResultProvenance_ provenance_;
 
         RiskResult_(double value,
@@ -86,6 +88,8 @@ namespace Dal::Script {
         [[nodiscard]] const Vector_<RiskCoordinate_>& InputAxis() const { return inputAxis_; }
         [[nodiscard]] const Vector_<RiskCoordinate_>& CompleteInputAxis() const { return completeInputAxis_; }
         [[nodiscard]] const RiskResultProvenance_& Provenance() const { return provenance_; }
+        [[nodiscard]] const Vector_<String_>& SecondOrderNames() const { return secondOrderNames_; }
+        [[nodiscard]] const Vector_<>& SecondOrderValues() const { return secondOrderValues_; }
         [[nodiscard]] Matrix_<> ReportedJacobian() const;
         [[nodiscard]] std::map<String_, double> LegacyValues() const;
     };

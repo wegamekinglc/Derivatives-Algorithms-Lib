@@ -42,17 +42,15 @@ input files, and are registered as CTest `examples` smoke tests.
   residual policy. The operator differentiates the equation at that candidate.
 - A 3-by-4 structural Jacobian recovered from two compressed directions using
   declared conservative supports.
-- A signed quadratic HVP computed by both finite-step bump-over-AAD and the
-  opt-in smooth forward-over-reverse prototype.
+- A signed quadratic HVP computed by smooth forward-over-reverse AAD.
 
 Every displayed derivative is checked against an independent analytic reference.
 See [recorded solves and roots](methodology/aad.md#recorded-dense-linear-solves),
 [structural supports](methodology/aad-sparsity.md),
-[finite-step products](methodology/aad.md#directional-curvature-with-bump-over-aad)
-and [the smooth prototype](methodology/aad.md#smooth-native-forward-over-reverse-prototype).
-The prototype uses its own active type; general native `higherOrder_` remains false.
+[forward-over-reverse AAD](methodology/aad.md#smooth-native-forward-over-reverse).
+The driver uses its own active type; general native `higherOrder_` remains false.
 
-### Financial risk and common paths
+### Financial risk and selected second-order Monte Carlo risk
 
 [`aad_financial.cpp`](../dal-cpp/examples/methods/aad_financial/aad_financial.cpp) uses native
 preparation and batch APIs to demonstrate:
@@ -61,26 +59,16 @@ preparation and batch APIs to demonstrate:
   checked against both a polynomial reference and the weighted Jacobian rows.
 - A two-trade portfolio sharing one original model handle; preparation groups
   the trades and generates one shared scenario per path.
-- A segmented Black–Scholes request with absolute path offset 7 and a spot
-  curvature direction and two payment dates. Quadratic payoffs check Delta and Gamma against exact
-  identities on those same realized paths, independently of sampling error.
-- A two-date Bermudan put under both Frozen and RetrainedBump, displaying PV,
-  spot Delta and directional curvature with separate inner and outer steps.
+- Ordinary quadratic-payoff Monte Carlo pricing with named `spot` and `SCALE`
+  selections. The same call returns Delta and diagonal Gamma/contract curvature,
+  checked against exact pathwise identities.
 
-The 33 MC paths and 129 pricing / 256 training LSMC paths keep the example small.
-They illustrate the interfaces, not converged prices or an unbiased stopping
-Gamma. Assess sampling dispersion, outer-step bias and inner-policy error
-separately; see [weighted risk](methodology/aad.md#weighted-script-risk-results),
-[portfolio ownership](methodology/aad.md#sealed-script-portfolio-coordinates),
-[segmented MC curvature](methodology/aad.md#common-path-segmented-monte-carlo-curvature)
-and [LSMC estimator semantics](methodology/aad.md#native-lsmc-policy-curvature).
-
-Existing examples cover [Black analytic Greeks](../dal-cpp/examples/methods/aad/aad.cpp),
-[complete fixed-grid European PDE risk](../dal-cpp/examples/methods/european_aad_fd/european_aad_fd.cpp),
-[curve Jacobians](../dal-cpp/examples/curves/yield_curve_jacobian/yield_curve_jacobian.cpp)
-and [first-order quote risk](../dal-cpp/examples/curves/quote_risk/quote_risk.cpp).
-PDE derivative accuracy and grid convergence are separate checks; see
-[the PDE guide](methodology/pde/aad.md).
+The vanilla, digital, basket, average, autocallable, fixing, Hybrid, GSR and LSMC
+catalog examples use the same `secondOrderInputs_` setting. They display Gamma
+by default and selected Volga or contract curvature where applicable. LSMC
+second-order selection is confined to a non-exercise terminal claim. The
+specialized market-IV local-volatility model remains price-only. See
+[selected second-order risk](methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
 
 ### Pointwise second-order AAD and Dupire quote Greeks
 
@@ -120,7 +108,8 @@ ctest --test-dir build/core-second-order -C Release --output-on-failure \
 ### Public facade and owning results
 
 The independent [`aad_public_risk.cpp`](../dal-public/examples/aad_public_risk/aad_public_risk.cpp)
-uses facade builders and `ValueByMonteCarloWithWeightedRisk`. It requests the
+uses facade builders and `ValueByMonteCarloWithWeightedRisk`, then checks a
+second-order quadratic Monte Carlo request through ordinary `ValueByMonteCarlo`. It requests the
 input order Y, X, attaches different reporting factors, releases the caller's
 product/model handles and then reads the owning value, raw/report Jacobians,
 axes and execution snapshot. Analytic checks distinguish coordinate order from
@@ -150,8 +139,9 @@ See the [OIS calling guide](ccy-curves/compounded-ois.md) and
 After installing or building `dal`, run from the repository root:
 
 ```bash
+python dal-python/examples/001.european.py
 python dal-python/examples/017.native_aad_risk.py
-python dal-python/examples/018.quote_curvature.py
+python dal-python/examples/023.dupire_quote_second_order.py
 python dal-python/examples/020.compounded_ois_quote_risk.py
 ```
 
@@ -159,24 +149,10 @@ python dal-python/examples/020.compounded_ois_quote_risk.py
 financial C++ workflows and adds a call/put fixed-grid PDE result with the complete
 rate/volatility/strike Jacobian. It prints the actual spot and raw derivative units.
 
-[`018.quote_curvature.py`](../dal-python/examples/018.quote_curvature.py) builds an
-exact two-deposit calibration, prices an off-knot deposit and checks recalibrated
-quote gradients/products against an independent log-discount formula. It also
-builds a native Dupire/Hybrid plan with a direct quote binding and checks its
-quote Gamma against a closed-form payoff with zero calibrated-surface partial.
-A second payoff includes `FIX(EQ[LOCAL])`, so its common-path estimate includes
-both the calibrated surface and direct quote response. That 17-path example
-prints the estimate without claiming a converged Gamma or an analytic oracle.
-
-Quote directions use complete raw decimal quote axes. HVPs are finite-step
-products; reported Gamma/cross-Gamma requires both coordinate scaling factors.
-The [rate](methodology/aad.md#native-rate-trade-quote-curvature) and
-[Dupire](methodology/aad.md#common-path-c-monte-carlo-quote-curvature) methodology
-defines the recalibration boundary and estimator limits.
-
-The two AAD/curvature programs run under the existing Python example smoke-test harness.
-They use no test fixtures or Python objective callbacks. C++ recording scopes,
-generic equation callbacks and the smooth prototype remain C++ interfaces.
+[`023.dupire_quote_second_order.py`](../dal-python/examples/023.dupire_quote_second_order.py)
+runs the fixed six-quote Dupire plan through the installed public facade. It
+shows pointwise/shared execution, quote Vega and Hessian products; numerical
+limits and input conventions are in the [fixed-plan contract](models/dupire.md#fixed-plan-european-call-quote-greeks).
 
 [`020.compounded_ois_quote_risk.py`](../dal-python/examples/020.compounded_ois_quote_risk.py)
 shows the four OIS modes, owning audit, EXACT calibration and fixed-contract
@@ -191,9 +167,3 @@ The [OIS worksheet contract](excel/README.md#explicit-compounded-ois) and
 convention/preparation handles and the prepared/evaluated 22/26-column audits.
 Portable binding checks do not execute native XLL/OPER registration or Office
 COM/spill; those require separate Windows/Excel evidence.
-
-Follow the [segmented MC and LSMC worksheet recipe](../dal-excel/examples/011.native_aad_risk.md).
-It gives exact cell locations, input matrices, handle dependencies and result
-queries. The [Excel interface](excel/README.md) documents all function signatures,
-logical empty shapes and cell admission. Worksheet recipes require a loaded XLL;
-they are not Linux execution evidence.

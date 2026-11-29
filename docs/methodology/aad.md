@@ -951,10 +951,6 @@ Python or Excel active graph API. The current financial surfaces are:
 | Sampled theta-step recording                        | Installed native API                                            | Sampled-step API unavailable                  | Sampled-step handles unavailable                                                                  |
 | Fixed-grid European PDE prices/rho/vega/strike risk | [Owning financial request](pde/aad.md#owning-financial-request) | Closed owning request and passive diagnostics | [Typed handles and labeled spills](../excel/README.md#european-pde-risk)                          |
 | Calibration quote pullback                          | Owning typed financial API                                      | Typed passive snapshots/seeds/results         | Immutable handles and passive getters                                                             |
-| Dupire finite-step quote curvature                  | Owning typed financial API                                      | Closed typed requests/results                 | [Typed requests, plans and results](../excel/README.md#dupire-quote-gamma-and-hessian-products)   |
-| Rate finite-step quote curvature                    | Owning typed financial API                                      | Closed typed requests/results                 | [Typed snapshots, settings and results](../excel/README.md#rate-quote-gamma-and-hessian-products) |
-| Segmented MC finite-step curvature                  | Owning typed financial API                                      | Closed plans and passive results              | Owning segmented settings, plans, mean and curvature handles                                      |
-| LSMC finite-step policy curvature                   | Owning typed financial API                                      | Closed plans and passive results              | [Owning plans, results and detached policies](../excel/README.md#native-lsmc-policy-curvature)    |
 
 The PDE example holds its mesh, evaluation spot, expiry and dividend passive;
 its r/volatility/strike adjoints describe that discrete program. Calibration
@@ -962,7 +958,7 @@ pullbacks retain their declared native-Dupire or retained-effective-inverse
 method and boundary; they do not certify generic exact stationary-fit risk.
 Existing passive Python IVS calibration overrides are a separate supported
 surface. General native `higherOrder_` remains false; the opt-in C++ smooth
-mixed-mode prototype does not grant general Python/Excel higher-order support.
+mixed-mode driver does not grant a general Python/Excel active-graph API.
 
 ### Native Production Profiling
 
@@ -2179,7 +2175,7 @@ adapter, request storage, tapes and consumed results; they exclude allocator
 metadata, direct C allocations, stacks, common runtime infrastructure and RSS.
 Shared-host paired sampling and per-worker retained capacity limit generalization.
 
-## Smooth native forward-over-reverse prototype
+## Smooth native forward-over-reverse
 
 `AAD::EvaluateForwardOverReverse` in `dal/math/aad/forwardoverreverse.hpp`
 computes a smooth scalar function's gradient, directional derivatives and
@@ -2203,7 +2199,7 @@ Direction rows preserve their order and signs; product columns follow input
 coordinates. Zero and tiny directions are valid. With M positive directions,
 the driver records M graphs and performs M+1 scalar reverse sweeps; an empty
 direction matrix performs one evaluation and one gradient sweep. Execution
-metadata reports these counts, the `NativeForwardOverReversePrototype` method,
+metadata reports these counts, the `NativeForwardOverReverse` method,
 actual peak tape capacity and cleanup reserve. The optional numeric-output
 budget covers `(1 + 2N + 2MN + M) * sizeof(double)`; metadata, callback captures
 and temporary recording storage are excluded. A separate recording-capacity
@@ -2220,434 +2216,59 @@ reverse outputs must be finite within floating-point range.
 Callbacks must represent the same deterministic C2 function for every direction.
 The driver checks repeated scalar values; this does not certify purity. Extracting
 `Value()` or `DirectionalDerivative()` to bypass active arithmetic, or branching
-on a direction, violates this contract. Comparisons, abs/min/max, regression,
-opaque reverse events, checkpoints and independent nesting are unsupported.
+on a direction, violates this contract. Regression, opaque reverse events, checkpoints and independent nesting are
+unsupported. Monte Carlo pricing supplies its own local extremum smoothing.
 The caller's scalar/vector mode is restored after success or failure.
 
-`ForwardOverReverseCapabilities()` describes only this opt-in prototype.
-Ordinary native `higherOrder_` and independent nesting remain false. This core
-C++ surface does not differentiate arbitrary existing financial adapters or
-provide Python/Excel projection. Existing finite-step curvature entries retain
-their own estimator semantics.
+`ForwardOverReverseCapabilities()` describes the generic smooth driver. Ordinary
+native `higherOrder_` and independent nesting remain false. The Monte Carlo
+pricing integration below keeps this scalar type behind the pricing interface.
 
-## Directional curvature with bump-over-AAD
+## Selected second-order risk in Monte Carlo pricing
 
-`AAD::EvaluateBumpOverAAD` in `dal/math/aad/bumpoveraad.hpp` takes a scalar native
-callback, a numeric point and a `BumpOverAADRequest_`. Direction rows and positive
-steps are explicit. The result owns the base value and gradient, the point,
-directions, steps and an M-by-N matrix whose row k estimates
-
-$$
-H(x)v_k \approx \frac{g(x+h_kv_k)-g(x-h_kv_k)}{2h_k}.
-$$
-
-A unit direction selects one Hessian column: its diagonal entry is Gamma and
-the other entries are cross-Gammas. Arbitrary signed, unnormalized directions
-produce HVPs without allocating a dense Hessian. The driver performs exactly
-1+2M fresh recordings and reverse sweeps, including the base gradient. Empty
-directions request only that base value and gradient.
+`MonteCarloSettings_::secondOrderInputs_` selects diagonal second-order risks by
+model or script-constant name. The empty default preserves the existing
+price-only or first-order execution path. Unknown and duplicate names are
+rejected before simulation. The generic forward-over-reverse scalar and its
+direction matrix are internal to the pricing engine.
 
 ```cpp
-#include <dal/math/aad/bumpoveraad.hpp>
-
-using namespace Dal;
-AAD::BumpOverAADRequest_ request;
-request.directions_ = Matrix_<>(1, 2, 0.0);
-request.directions_(0, 0) = 1.0;
-request.steps_ = {1e-3};
-const auto result = AAD::EvaluateBumpOverAAD(
-    [](AAD::RecordingScope_*, const Vector_<AAD::Number_>& x) -> AAD::Number_ {
-        return 3.0 * x[0] * x[0] + 2.0 * x[0] * x[1] + 5.0 * x[1] * x[1];
-    },
-    {2.0, -1.0}, request);
-// HessianProducts()(0, 0) is 6; HessianProducts()(0, 1) is 2.
+Dal::Script::MonteCarloSettings_ settings;
+settings.secondOrderInputs_ = {"spot", "vol"};
+const auto result = Dal::Script::MCSimulation<Dal::AAD::Number_>(
+    product, model, paths, valuation, settings);
+const double gamma = result.SecondOrder("spot");
+const double volga = result.SecondOrder("vol");
 ```
 
-The callback receives the owned recording scope for composing existing recorded
-operators. It must rebuild its graph from the supplied inputs, keep captured
-external state fixed and leave recording lifecycle, checkpoints and adjoint mode
-to the driver. The driver rejects callback checkpoint creation before reading
-the returned node, including callbacks that restore the checkpoint. Retaining
-active numbers across calls is invalid. The driver
-snapshots the callback and numeric request, uses scalar adjoints and restores the
-caller's mode on success or failure. Nested independent recordings are rejected.
+`SimResults_::SecondOrderNames()` reports the selected order and
+`SecondOrder(name)` reads one diagonal Hessian entry. The public
+`ValueByMonteCarlo` facade accepts the same settings and returns `d2_<name>` in
+its ordinary string-keyed result. Selecting a second-order input implicitly
+selects AAD at that facade boundary. Python exposes the field as
+`second_order_inputs` and returns the same `d2_` keys.
 
-All directions are checked before any callback: finite nonzero rows, finite
-positive steps and finite plus/minus bumps that change every nonzero coordinate.
-Nonfinite values, gradients and products are rejected. Scaled central division
-avoids overflow caused solely by the numerator or `2h`, and rejects nonzero
-quotients outside the representable nonzero finite range.
+Each selected input contributes one unit direction per batch. The engine uses
+the same paths for the price, full gradient and selected curvature, aggregates
+batch sums in path order and divides risks by the total path count. It does not
+reprice at perturbed market points. No step size, direction matrix, tape budget
+or execution-statistics object is exposed by the pricing interface. Current
+second-order requests require compiled evaluation and reject passive-constant
+mode and live `EXERCISE` products. The specialized market-IV local-volatility
+model remains price-only; Hybrid local-volatility components do not share that
+restriction.
 
-`numericPayloadBudgetBytes_` admits exactly `sizeof(double) * (1+2N+2MN+M)`
-owning numeric bytes. Headers, metadata and temporaries are excluded. The separate
-`recordingCapacityBudgetBytes_` covers retained tape capacity plus cleanup reserve;
-execution reports peak tape bytes and the reserve separately, excluding RSS.
-
-This is a central finite-difference estimator of native first derivatives. On
-smooth kernels its truncation error is O(h²); rounding and callback errors grow
-as steps shrink. There is no automatic step, h/2 refinement, normalization or
-symmetry correction. `higherOrder_` remains false. Stochastic common paths,
-nonsmooth payoffs, calibration curvature and policy responses require explicit
-caller methodology; the generic driver does not certify those estimators.
-
-### Common-path segmented Monte Carlo curvature
-
-The owning C++ financial boundary is in `dal-public/src/montecarlocurvature.hpp`.
-`PlanBlackScholesMonteCarlo` seals a copied contract and valuation history;
-`ValueByBlackScholesSegmentedMonteCarlo` and
-`ValueByBlackScholesMonteCarloWithCurvature` evaluate explicit full parameter
-points and retain that plan in their results. Python exposes the same
-[segmented risk interface](../python/README.md#segmented-blackscholes-monte-carlo-risk)
-with immutable settings and detached passive results.
-
-The [Excel projection](../excel/README.md#segmented-blackscholes-monte-carlo-risk)
-provides owning segmented settings, sealed plans, mean/gradient and curvature
-handles. Its stored base getter returns the completed mean without another
-evaluation; full-width scramble keys spill as decimal text.
-
-`Script::EvaluateBlackScholesMonteCarloCurvature` in
-`dal/script/montecarlocurvature.hpp` composes complete segmented native AAD
-Monte Carlo gradients with the same explicit direction/step request. It takes
-a sealed `BlackScholesSegmentedPath_`, the full parameter point, positive path
-count, `BumpOverAADRequest_` and optional `SegmentedMonteCarloSettings_`.
-Columns follow `ParameterLabels()`: spot, volatility, continuously compounded
-rate, dividend yield, then prepared script constants. No coordinate scaling,
-direction normalization or Hessian symmetry correction is applied.
-
-```cpp
-#include <dal/script/montecarlocurvature.hpp>
-
-AAD::BumpOverAADRequest_ bumps;
-bumps.directions_ = Matrix_<>(1, static_cast<int>(parameters.size()), 0.0);
-bumps.directions_(0, 0) = 1.0;
-bumps.steps_ = {0.25};
-const auto risk = Script::EvaluateBlackScholesMonteCarloCurvature(
-    kernel, parameters, 8192, bumps, settings);
-const double spotGamma = risk.HessianProducts()(0, 0);
-```
-
-Each row differences the mean first-order gradient over exactly the same
-absolute path interval, generator, scramble key, bridge and normal precision.
-The kernel, point, bumps and MC settings are snapshotted before submission;
-all plus/minus model domains are checked before any MC task. Each first-order
-request retains the segmented path's bounded recording and fixed-batch ordered
-reduction. The execution count `1+2M` is a count of gradient requests, not
-reverse sweeps: every path can run multiple segment reverses.
-
-The result owns `Base()` (mean value, gradient, labels and MC execution),
-`Point()`, `Directions()`, `Steps()`, requested `Settings()` and the curvature
-matrix. `Prepared()` retains immutable contract, valuation date, historical
-seed, timeline, compiled program and smoothing after the original inputs and
-kernel are destroyed. These fields identify the exact declared estimator.
-
-`numericPayloadBudgetBytes_` has the same owning-double formula as the generic
-driver. It excludes retained preparation, labels, metadata, temporary gradients,
-tasks and random buffers. The minimum of the bump request and MC path recording
-caps applies to every executing path; the checkpoint cap remains per path.
-`Execution()` records the effective recording cap and maximum per-path tape,
-checkpoint and cleanup reserve across all gradient requests. These maxima do
-not measure concurrent aggregate capacity or RSS. Nested independent recording
-entry is rejected; the caller's adjoint mode is restored after success/failure.
-
-These outputs are finite-step secants of the compiled first-order estimator.
-Fuzzy condition kernels are piecewise linear/triangular, while extrema can
-remain hard; a positive smoothing width does not imply a globally C2 payoff.
-For a hard vanilla call, the common-path spot secant estimates the change in
-pathwise delta across the strike interval. Step bias and finite-path error
-remain distinct. Smooth polynomial convergence does not establish convergence
-order for nonsmooth products, unbiased Gamma, calibration curvature or exercise
-policy responses. Native `higherOrder_` remains false.
-
-### Native LSMC policy curvature
-
-`Script::EvaluateBlackScholesLsmcCurvature` in `dal/script/lsmccurvature.hpp`
-takes an owning `shared_ptr<const PreparedScript_>`, a complete numeric point,
-positive pricing path count and explicit `AAD::BumpOverAADRequest_`. The point
-contains spot, volatility, rate and dividend yield, then the prepared script
-constants. The preparation must originate from the concrete native
-`AAD::BlackScholes_<double>` model, contain live EXERCISE events and enable native
-AAD. Preparation retains the original model's dynamic type without retaining its
-state. Hybrid models and custom subclasses are rejected before training even
-when their observations are compatible; the supplied point replaces only the
-four Black–Scholes parameter values. Tree and compiled programs use the
-preparation's smoothing and sampling.
-
-`Frozen` trains one baseline policy and retains its coefficients, basis,
-normalization and selected degrees for all outer points. Path states and script
-constants remain active, including continuation predictions and historical
-initialization. This is curvature conditional on that fitted policy. Repeating
-ordinary Frozen valuations at bumped points instead trains new policies and
-therefore estimates a different quantity.
-
-`RetrainedBump` trains at each outer point. Its first-order estimator combines
-the native partial derivative with the existing policy-only price secant. The
-inner step is `lsmcPolicyBumpRelative_ * max(1, abs(coordinate))` at that point;
-model lower-domain boundaries use the existing one-sided fallback and script
-constants use central inner bumps. The outer product differences that complete
-gradient estimator. Its method is `BumpOverRetrainedNativeLsmcPolicySecant`;
-Frozen uses `BumpOverFrozenNativeLsmcAAD`.
-
-All evaluations share absolute training, validation and pricing blocks, RNG,
-bridge, normal precision and RQMC seeds/replicate keys. Constants replay the
-sealed historical program before training and pricing. The result owns the
-base mean `Value()`, full `Gradient()`, `Point()`, `Directions()`, `Steps()`,
-`HessianProducts()`, immutable `Prepared()` and `BasePolicy()`. Execution records
-`1+2M` gradient requests and the training/validation/pricing/replicate counts.
-
-Numeric output budgets follow the generic owning-double formula and exclude
-retained preparation, policy, metadata and temporary work. Recording caps apply
-independently to each replay batch. Maximum batch tape and cleanup reserve are
-capacity measures, not aggregate concurrent memory or RSS. Nested recording is
-rejected; caller and worker adjoint modes are restored on every exit. Every
-outer model domain and inner policy-bump representation is checked before
-training. Failures identify the base or direction/sign.
-
-These are finite-step products of a finite-path estimator. Piecewise smoothing
-and hard policy fitting do not guarantee a globally C2 function, symmetric
-Hessian, unbiased Gamma or quadratic step convergence. Outer-step bias, inner
-policy-secant error and sampling dispersion must be assessed separately.
-Native `higherOrder_` remains false. Public C++ consumers use
-`PlanBlackScholesLsmc` / `ValueByBlackScholesLsmcWithCurvature` from
-`dal-public/src/lsmccurvature.hpp` for a closed owning financial preparation and
-result. The [Python projection](../python/README.md#native-lsmc-policy-curvature)
-retains the same policy, simulation, steps and resource metadata; it exposes
-passive values and no active scalar/model callback. The
-[Excel projection](../excel/README.md#native-lsmc-policy-curvature) provides owning
-plans/results, full simulation metadata and detached baseline-policy arrays and
-configuration, including logical empty shapes. Other model families are outside
-this entry.
-
-### Recalibrated Dupire quote curvature
-
-`EvaluateDupireQuoteCurvature` in `dal/model/dupirecurvature.hpp` estimates
-Gamma, cross-Gamma and HVPs in the complete decimal-vol spread coordinates of
-a `DupireCalibrationSnapshot_`. It accepts a native scalar objective, the
-snapshot and an explicit `AAD::BumpOverAADRequest_`. Objective inputs contain
-local-volatility nodes in strike-major order, followed by all quote spreads in
-strike-major order. An objective can therefore depend on both the calibrated
-surface and the quotes directly.
-
-At every base and perturbed quote point, the driver rebuilds the numerical
-calibration, differentiates the objective and runs a fresh calibration pullback:
-
-$$
-g(q)=Dc(q)^T\partial_c\phi(c(q),q)+\partial_q\phi(c(q),q).
-$$
-
-Product rows difference these complete quote gradients using the submitted
-directions and steps. Rebuilding the calibration and its pullback includes
-calibration curvature; holding the original Jacobian fixed would omit it.
-`RecalibrateDupireWithRisk(snapshot, spreads)` also exposes the passive rebuild.
-It retains sealed base-IVS samples, carry, quote axes, grids and fixed bands,
-preserves the surface name and leaves the original snapshot valid. Neither
-recalibration nor `ValidateDupireQuoteRecalibration` resamples an external IVS.
-
-The result owns the base `Value()`, complete quote `Gradient()`, `Point()`,
-`Directions()`, `Steps()`, `HessianProducts()` and recalibrated `Calibration()`.
-`Execution()` counts one calibration, objective reverse and calibration reverse
-per quote-gradient evaluation: exactly 1+2M, including the base. Empty direction
-sets request the base only. Output columns use raw quote units; report-scale
-Hessians require both coordinate conversion factors.
-
-All plus/minus numeric and stencil domains are admitted before the first
-objective. The numeric budget uses the same owning-double formula as the generic
-driver with N equal to the quote count; retained snapshots and temporary arrays
-are separate. The recording cap applies independently to each sequential
-objective recording and calibration pullback. Reported peak tape capacity and
-cleanup reserve exclude RSS. Nested driver entry is rejected and caller adjoint
-mode is restored after success or failure.
-
-The callback follows the sequential native scalar contract and keeps captured
-data fixed. It cannot contain parallel simulation or another independent
-recording. These are finite-step estimates of the implemented fixed-band Dupire
-method, whose numerical call stencils introduce rounding error. Quote
-interpolation folds can invalidate a bumped stencil when they coincide with a
-calibration node; such requests reject. Smaller steps do not guarantee better
-accuracy. This entry does not provide Monte Carlo quote curvature, exercise
-policy responses or native mixed-mode differentiation; `higherOrder_` is false.
-
-### Recalibrated rate quote curvature
-
-`dal-public/src/ratecurvature.hpp` provides `NewRateCalibration(spec)` for
-single-curve, same-currency joint, staged cross-currency basis and joint
-cross-currency calibration definitions. The owning
-`RateCalibrationSnapshot_` retains copied native instruments, deep-copied fixed
-native curve bases, raw quotes, solved free parameters and calibration
-provenance. YC instrument order is normalized and frozen inside each declaration;
-duplicate curve names retain distinct joint declaration keys. Recalibration
-uses these sealed inputs rather than later changes to caller handles.
-
-Staged cross-currency snapshots expose basis quotes and basis parameters only;
-the domestic/foreign curve blocks remain fixed dependencies. Joint cross-currency
-snapshots expose domestic curve, foreign curve and basis blocks in the native
-residual/parameter order. Projection routes follow each declaration's actual
-tenor and collateral. YC instrument groups are normalized into solver order;
-XCCY instruments retain declaration order. Joint currency keys are
-`domestic:<ordinal>:<name>` and `foreign:<ordinal>:<name>`, with zero-based
-declaration ordinals preventing collisions from repeated names. Prefixes apply
-only to the sealed copy; basis keys remain `basis:<name>`.
-FX spot remains fixed outside the
-quote axis. Fixed native curve graphs and legacy single-curve block fallback
-are preserved by deep copies. Missing fixing snapshots are resolved once from
-required historical dependencies and retained for every replay, including
-historical floating-rate and FX-reset fixings.
-
-`EvaluateRateQuoteCurvature(objective, snapshot, request)` accepts a deterministic
-native scalar objective over the concatenation of free curve parameters and
-complete raw decimal quotes, in `snapshot.Provenance().Axis()` order. At every
-base and perturbed point, it solves the calibration again, recomputes the native
-analytic residual Jacobian and effective inverse, differentiates the objective
-and applies the common calibration pullback. Direct quote derivatives enter once.
-The returned gradient therefore differentiates the whole scalar function; its
-central gradient secants include the changing calibration map. The ordinary
-first-order `FrozenCalibrationEffectiveInverse` boundary alone does not provide
-that curvature.
-
-Only EXACT square calibration systems are accepted. Every solve must return an
-available analytic Jacobian/inverse whose solver-scaled product satisfies the
-identity check. Cross-currency snapshots apply one residual refinement to the
-fresh native effective inverse before checking it and retaining it in provenance:
-$E \leftarrow E + E(I-JE/\mathrm{tolerance})$.
-The strict identity bound is unchanged; unavailable or inaccurate inverses reject.
-Rectangular systems can depend on a moving solver chart, and
-approximate systems require their own optimality-condition derivatives; neither
-is admitted by this entry. Unsupported custom instrument or fixed-curve
-subclasses reject before their virtual behavior runs. Unsupported fixed curve
-block subclasses also reject before their virtual behavior runs.
-
-`RecalibrateRateWithRisk(snapshot, completeQuotes)` exposes the same passive
-rebuild and preserves the complete parameter/quote axis. Curvature results own
-`Value()`, `Point()`, `Gradient()`, `Directions()`, `Steps()`,
-`HessianProducts()`, `BaseCalibration()` and `Execution()`. With M directions,
-there are exactly 1+2M fresh calibrations and objective reverse sweeps; zero
-directions request the base only. A basis direction gives Gamma and cross-Gamma
-coordinates without constructing a dense Hessian.
-
-The numeric budget uses `AAD::BumpOverAADPayloadBytes(Q, M)` for the owning
-quote bump/result payload. It excludes calibration definitions, solver matrices,
-objective temporaries, allocator overhead and RSS. The recording limit applies
-separately to caller-thread analytic recalibration and objective recording,
-including retained tape capacity and cleanup reserve. All numeric bumps are
-admitted before the objective. Solver feasibility is checked point by point;
-errors name base/direction/sign and the failing stage. Active outer recordings
-reject, and caller adjoint mode is restored after success or failure.
-
-These are finite-step smooth-function estimates. Choose steps using independent
-price differences and a convergence sweep, rather than assuming smaller is
-better. Captured objective data must remain fixed, and the callback cannot run
-parallel simulations or open another independent recording. Native
-`higherOrder_` remains false.
-
-### Native rate-trade quote curvature
-
-`EvaluateRateTradeQuoteCurvature(trades, snapshot, request, settings)` in
-`dal-public/src/ratecurvature.hpp` prices a native portfolio and applies the
-recalibrated quote-curvature chain above. It supports deposits, FRAs, futures,
-IRS, basis swaps, OIS and XCCY swaps with all four exact square calibration
-families. It returns `Currency()` and a nested `Curvature()` result with the
-value, quote gradient, directional Hessian products, base calibration and
-execution evidence.
-
-The scalar objective is the weighted sum of native trade PVs. Empty
-`settings.weights_` means unit weights; supplied weights must be finite and match
-the trade count. Negative and zero weights are allowed. Every row is validated,
-including zero-weight and expired XCCY rows, and repeated instrument IDs remain
-separate rows. Expired XCCY rows retain term/market admission, including finite
-spread and positive notionals, before zero PV. Configuration admission uses
-the same native swap constructor as calibration instruments.
-All trades must have the same actual PV currency. XCCY uses its configured
-domestic currency; this entry performs no portfolio currency conversion.
-Non-XCCY consumed curves and their bases must match the PV currency.
-
-The snapshot privately owns the solved native market. The adapter copies the
-trades and captures immutable cashflow geometry, curve constants and fixing
-observations before differentiating. Free coordinates follow the sealed
-calibration provenance, including distinct joint declaration keys. Staged XCCY
-fixed roots are available for pricing but remain outside the free risk axis.
-Each objective recording reconstructs the complete active curve graph and sums
-the PVs before one reverse sweep; it does not construct a trade Jacobian.
-
-`settings.fixings_` supplements the snapshot's saved calibration fixings.
-Conflicting observations reject, including inconsistent reciprocal FX values.
-An explicit snapshot provides all additional trade history without global
-fallback. If absent, only missing required historical observations are captured
-from global fixings once. Later caller or global-fixing changes cannot alter
-the captured objective. Native same-time fixing rules still apply.
-
-The generic numeric and recording admission rules apply. Invalid numeric
-requests and active outer recordings reject before objective preparation or
-global fixing reads. With M directions, the adapter performs exactly 1+2M
-calibrations and objective reverse sweeps. Raw quote units and the owning bump
-payload budget retain their existing meanings; the payload budget excludes
-portfolio preparation and solver storage. These are finite-step estimates
-through full recalibration, and native `higherOrder_` remains false. Python
-projects this financial entry through `RateCalibration_New` and
-`RateTradeQuoteCurvature`; see the
-[Python interface](../python/README.md#rate-quote-gamma-and-hessian-products).
-Excel projects the same closed financial entry through typed snapshots,
-portfolio settings and passive result queries; see the
-[worksheet interface](../excel/README.md#rate-quote-gamma-and-hessian-products).
-The worksheet snapshot factory consumes retained calibration result
-specifications and performs a new native solve with default options.
-
-### Common-path C++ Monte Carlo quote curvature
-
-`dal-public/src/dupirecurvature.hpp` provides a financial plan that evaluates
-the complete native MC-to-Dupire quote gradient at every perturbed quote point.
-It composes the existing first-order financial chain outside native scalar
-callbacks, allowing parallel valuation with fresh calibration pullbacks.
-
-```cpp
-#include <dal-public/src/dupirecurvature.hpp>
-
-DupireScriptCurvatureRequest_ request;
-request.risk_.numPaths_ = 257;
-request.risk_.valuation_.evaluationDate_ = Date_(2026, 9, 12);
-request.bumps_.directions_ = Matrix_<>(1, 6, 0.0);
-request.bumps_.directions_(0, 3) = 1.0;
-request.bumps_.steps_ = {2e-4};
-const auto plan = PlanDupireScriptCurvature(product, model, calibration,
-                                           "equity", request);
-const auto result = ValueByMonteCarloWithDupireCurvature(plan);
-const double quoteGamma = result.HessianProducts()(0, 3);
-```
-
-Directions use the full raw strike-major decimal-vol spread axis. Unit rows
-select Gamma and cross-Gamma columns; signed rows select HVPs. First-order quote
-selection and report factors affect `Base().QuoteRisk()` projections, while
-`Gradient()` and `HessianProducts()` retain all raw quote coordinates. The result
-owns its base financial result, input axis, point, directions, steps and products.
-`Execution()` reports the method, `1+2M` quote-gradient evaluations, paths per
-evaluation and admitted numeric payload. Empty directions evaluate the base only.
-
-`RecalibrateDupireScriptRisk(plan, spreads)` also exposes the owning first-order
-rebuild. It retains the sealed IVS samples, grids, carry, other Hybrid components
-and correlation, replacing the named component's local-vol surface. Explicit
-direct quote bindings update their original scalar definition rows with
-round-trip double values; each new valuation differentiates those constants.
-The calibration VJP and direct partial are recomputed and combined once.
-
-Curvature planning checks every perturbation before simulation and freezes the
-evaluation date and historical fixing snapshot. Repeated evaluation and all
-base/plus/minus gradients use the same path count, RNG, bridge, normal precision,
-compilation and smoothing settings. Fully expired European contracts return
-zero without historical reads or worker submission. Caller adjoint mode is
-restored after success or failure; active outer recordings reject entry.
-
-The bump numeric budget admits the generic owning-double payload plus the base
-financial result's declared payload. With Q quotes, M directions, S mandatory
-surface derivatives and B bound constants, this conservative accounting rule
-is `sizeof(double) * (2 + S + B + 5Q + 2MQ + M)`. Snapshots, metadata, temporary
-plans, worker tapes and allocator overhead are excluded. The independent
-first-order quote budget remains in `request.risk_.quotes_`.
-
-This adapter accepts European native Hybrid requests and rebuildable scalar
-direct bindings. External first-order direct seeds, EXERCISE policies and bump
-recording-cap requests reject explicitly. A caller-thread tape cap cannot bound
-parallel worker tapes. The estimator retains the first-order smoothing semantics
-and fixed-band calibration stencils; smaller steps can amplify rounding or
-sampling error. It provides finite-step curvature estimates, with native
-`higherOrder_` still false.
+For `MAX(a,b)` and `MIN(a,b)`, second-order evaluation uses a local quadratic
+extension within `smooth_` of the kink and the ordinary extremum outside it.
+The approximation is continuously differentiable, so forward-over-reverse can
+estimate the curvature of the smoothed expectation. Inequality-driven fuzzy
+conditions use a cubic smoothstep within their declared band for the same reason.
+This is not an unbiased
+Gamma estimator for the original discontinuous payoff: smoothing bias and Monte
+Carlo sampling error remain separate. Analytic Black–Scholes checks in the core
+suite cover both a smooth polynomial and a smoothed vanilla call. Other
+non-smooth program semantics and frozen/retrained exercise-policy responses are
+not implied by these checks.
 
 ## Examples
 

@@ -65,15 +65,21 @@ print("\n" + "=" * 70)
 print("  Product Evaluation")
 print("=" * 70 + "\n")
 now = dt.datetime.now()
-res = MonteCarlo_Value(product, model, n_paths, rsg, use_bb, False)
-all_res = {"Non-AAD": [res["PV"], float("nan"), float("nan"), float("nan"), float("nan"),
+res = MonteCarlo_ValueWithSettings(product, model, n_paths)
+all_res = {"Non-AAD": [res["PV"], float("nan"), float("nan"), float("nan"), float("nan"), float("nan"), float("nan"),
                        (dt.datetime.now() - now).total_seconds() * 1000]}
 
 now = dt.datetime.now()
-res = MonteCarlo_Value(product, model, n_paths, rsg, use_bb, True)
-all_res["AAD"] = [res["PV"], res["d_spot"], res["d_vol"], res["d_rate"], res["d_div"], (dt.datetime.now() - now).total_seconds() * 1000]
+res = MonteCarlo_ValueWithSettings(
+    product,
+    model,
+    n_paths,
+    simulation=MonteCarloSettings_(smooth=0.001, second_order_inputs=["spot", "vol"]),
+)
+all_res["AAD + d2"] = [res["PV"], res["d_spot"], res["d_vol"], res["d2_spot"], res["d2_vol"], res["d_rate"],
+                        res["d_div"], (dt.datetime.now() - now).total_seconds() * 1000]
 
-labels = ["NPV", "delta", "vega", "dP/dR", "dP/dDiv", "Elapsed (ms)"]
+labels = ["NPV", "delta", "vega", "gamma", "volga", "dP/dR", "dP/dDiv", "Elapsed (ms)"]
 print(f"{'Method':<14}" + "".join(f"{label:>16}" for label in labels))
 print("-" * 110)
 for method, values in all_res.items():

@@ -19,7 +19,7 @@
 #include <dal/model/dupirequotesecondorder.hpp>
 #include <dal/model/ivs.hpp>
 
-#include "../../benchmarks/tape_perf/dupirereference.hpp"
+#include <dupirequotesecondorderreference.hpp>
 
 using namespace Dal;
 using namespace Dal::AAD;
@@ -27,7 +27,7 @@ using namespace Dal::AAD;
 namespace {
     using Reason = SecondOrderErrorReason_::Value_;
     using Stage = SecondOrderStage_::Value_;
-    namespace Reference = TapePerfDupire::Reference;
+    namespace Reference = DupireQuoteSecondOrderReference;
 
     class FlatBase_ final : public IVS_ {
         bool changed_;
