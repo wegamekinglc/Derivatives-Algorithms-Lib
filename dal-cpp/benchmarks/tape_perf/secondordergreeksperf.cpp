@@ -237,6 +237,13 @@ namespace {
 #endif
     }
 
+    int ParseSampleCount(std::string_view count) {
+        int samples = 0;
+        const auto end = count.data() + count.size();
+        const auto converted = std::from_chars(count.data(), end, samples);
+        return converted.ec == std::errc{} && converted.ptr == end && samples > 0 ? samples : -1;
+    }
+
     int ParseSamples(int argc, char** argv) {
         if (argc == 1)
             return 200;
@@ -244,11 +251,7 @@ namespace {
             return 0;
         if (argc != 3 || std::string_view(argv[1]) != "--samples")
             return -1;
-        int samples = 0;
-        const std::string_view count(argv[2]);
-        const auto end = count.data() + count.size();
-        const auto converted = std::from_chars(count.data(), end, samples);
-        return converted.ec == std::errc{} && converted.ptr == end && samples > 0 ? samples : -1;
+        return ParseSampleCount(argv[2]);
     }
 } // namespace
 
