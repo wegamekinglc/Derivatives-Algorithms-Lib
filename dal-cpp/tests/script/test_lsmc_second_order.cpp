@@ -477,7 +477,6 @@ TEST(LsmcSecondOrderTest, TestReplicatesAndTailBatchesReduceInFixedOrder) {
 #if defined(DAL_ENABLE_AAD_PROFILING)
     ASSERT_TRUE(profile.complete_);
     ASSERT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 1U);
-    testing::Test::RecordProperty("single_worker_tape_capacity", std::to_string(profile.highWater_.capacityBytes_));
 #endif
     ThreadPool_::GetInstance()->Start(2, true);
     const auto multiple = Evaluate(fixture, PATHS);
