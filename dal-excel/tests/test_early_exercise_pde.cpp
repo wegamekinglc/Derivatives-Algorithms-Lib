@@ -187,7 +187,7 @@ TEST(ExcelEarlyExercisePdeTest, TestOwningMarketIvGridAndDetachedDiagnostics) {
     Handle_<StorableMarketIvEarlyExercisePdeRequest_> request;
     MarketIvEarlyExercisePdeRequest_New("request", contract, source, {}, settings, {}, &request);
     const auto valid = request;
-    ASSERT_THROW(MarketIvEarlyExercisePdeRequest_New("bad", contract, source, {}, settings, true, &request), Exception_);
+    ASSERT_THROW(MarketIvEarlyExercisePdeRequest_New("bad", contract, source, {}, settings, Cell_(true), &request), Exception_);
     ASSERT_EQ(request, valid);
     Handle_<StorableMarketIvEarlyExercisePdeResult_> priced;
     MarketIvEarlyExercisePdeResult_New("result", request, &priced);

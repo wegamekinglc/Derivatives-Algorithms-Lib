@@ -737,12 +737,15 @@ namespace Dal::PDE {
             Check(std::isfinite(maxDiagonal), "operator", "local-volatility coefficient bound must be finite");
             return maxDiagonal;
         }
+        bool MarketExerciseAt(const EarlyExercisePdeContract_& contract, const MarketAnchor_& anchor) {
+            return anchor.date_ && std::binary_search(contract.exerciseDates_.begin(), contract.exerciseDates_.end(), *anchor.date_);
+        }
         template <class F_> PlanCounts_ PlanMarket(const EarlyExercisePdeRequest_& r, const MarketOperator_& market, F_ emit) {
             PlanCounts_ counts;
-            const auto& c = r.contract_;
             const auto& s = r.settings_;
             int carry = static_cast<int>(r.market_.carry_.size()) - 1;
-            int damping = s.theta_ == 0.5 ? s.rannacherIntervals_ : 0;
+            const int dampingIntervals = s.theta_ == 0.5 ? s.rannacherIntervals_ : 0;
+            int damping = dampingIntervals;
             for (size_t i = market.anchors_.size() - 1; i > 0; --i) {
                 const auto& high = market.anchors_[i];
                 const auto& low = market.anchors_[i - 1];
@@ -755,8 +758,8 @@ namespace Dal::PDE {
                     const auto step = BaseStep(low.time_, high.time_, b, base, carry, &damping, &counts, s.theta_);
                     EmitParts(r, step, segment.rate_, bound, b + 1 == base ? low.date_ : std::nullopt, &counts, emit);
                 }
-                if (s.theta_ == 0.5 && low.date_ && std::binary_search(c.exerciseDates_.begin(), c.exerciseDates_.end(), *low.date_))
-                    damping = s.rannacherIntervals_;
+                if (MarketExerciseAt(r.contract_, low))
+                    damping = dampingIntervals;
             }
             return counts;
         }
@@ -791,7 +794,7 @@ namespace Dal::PDE {
             explicit MarketState_(MarketOperator_*) {}
         };
         template <> struct MarketState_<true> {
-            MarketOperator_* market_;
+            MarketOperator_* market_ = nullptr;
             explicit MarketState_(MarketOperator_* market) : market_(market) {}
         };
         template <bool AMERICAN, bool TEST_SEAM = false, bool MARKET = false> struct Rollback_ : ControlState_<TEST_SEAM>, MarketState_<MARKET> {
@@ -1378,6 +1381,45 @@ namespace Dal::PDE {
                 }
                 return plan;
             }
+            template <bool MARKET>
+            PlanCounts_ CountRollbackSteps(const EarlyExercisePdeRequest_& r, const Plan_* fixed, MarketOperator_* market, size_t maxCoefficients) {
+                if constexpr (MARKET) {
+                    const size_t interior = r.settings_.gridPoints_ - 2;
+                    return PlanMarket(r, *market, [&](const PlanStep_& step) {
+                        market->planned_ = Add(market->planned_, Multiply(interior, step.theta_ < 1.0 ? 2 : 1));
+                        Budget(market->planned_, maxCoefficients, "max_coefficient_evaluations");
+                    });
+                } else
+                    return ScenarioCounts(r, fixed);
+            }
+            template <bool MARKET>
+            Vector_<PlanStep_> RollbackPlan(const EarlyExercisePdeRequest_& r, int steps, bool fixed, MarketOperator_* market) {
+                if constexpr (MARKET) {
+                    Vector_<PlanStep_> plan;
+                    plan.reserve(steps);
+                    PlanMarket(r, *market, [&](const PlanStep_& step) { plan.push_back(step); });
+                    market->PrepareSpots(r.settings_.gridPoints_, *r.settings_.upper_);
+                    return plan;
+                } else
+                    return SinglePlan(r, steps, fixed);
+            }
+            template <bool MARKET>
+            StorageLayout_ RollbackStorage(const EarlyExercisePdeRequest_& r,
+                                           const PlanCounts_& counts,
+                                           const MarketOperator_* market,
+                                           size_t preparationBytes,
+                                           size_t resolvedBytes,
+                                           size_t resultExtra) {
+                auto layout = AdmitStorage(r, counts);
+                if constexpr (MARKET) {
+                    layout.payload_ = Add(layout.payload_, resultExtra);
+                    layout.workspace_ =
+                        std::max(preparationBytes, Add(layout.workspace_, Add(market->WorkspaceBytes(r.settings_.gridPoints_), resolvedBytes)));
+                    Budget(layout.payload_, r.settings_.numericPayloadBudgetBytes_, "numeric_payload_budget_bytes");
+                    Budget(layout.workspace_, r.settings_.workspaceBudgetBytes_, "workspace_budget_bytes");
+                }
+                return layout;
+            }
         } // namespace
 
         PlanLayout_ PreviewPlan(const EarlyExercisePdeRequest_& r, const Vector_<EarlyExercisePdeMarket_>& extraMarkets) {
@@ -1461,26 +1503,12 @@ namespace Dal::PDE {
                                                                          size_t maxCoefficients,
                                                                          size_t preparationBytes) {
         const size_t n = input.settings_.gridPoints_;
-        const auto counts = [&] {
-            if constexpr (MARKET)
-                return PlanMarket(input, *market, [&](const PlanStep_& step) {
-                    market->planned_ = Add(market->planned_, Multiply(n - 2, step.theta_ < 1.0 ? 2 : 1));
-                    Budget(market->planned_, maxCoefficients, "max_coefficient_evaluations");
-                });
-            else
-                return ScenarioCounts(input, fixed);
-        }();
+        const auto counts = CountRollbackSteps<MARKET>(input, fixed, market, maxCoefficients);
         Budget(counts.steps_, input.settings_.maxActualSteps_, "max_actual_steps");
         const size_t m = counts.steps_;
-        auto layout = AdmitStorage(input, counts);
         const size_t resolvedBytes = MARKET ? ResolvedWorkspaceBytes(input) : 0;
         constexpr size_t resultExtra = MARKET ? sizeof(MarketIvEarlyExercisePdeResult_) - sizeof(EarlyExercisePdeResult_) : 0;
-        if constexpr (MARKET) {
-            layout.payload_ = Add(layout.payload_, resultExtra);
-            layout.workspace_ = std::max(preparationBytes, Add(layout.workspace_, Add(market->WorkspaceBytes(n), resolvedBytes)));
-            Budget(layout.payload_, input.settings_.numericPayloadBudgetBytes_, "numeric_payload_budget_bytes");
-            Budget(layout.workspace_, input.settings_.workspaceBudgetBytes_, "workspace_budget_bytes");
-        }
+        const auto layout = RollbackStorage<MARKET>(input, counts, market, preparationBytes, resolvedBytes, resultExtra);
         const size_t levels = layout.levels_, regions = layout.regions_, payload = layout.payload_;
         EarlyExercisePdeResult_ result;
         result.request_ = ResultRequest(input, fixed);
@@ -1489,16 +1517,7 @@ namespace Dal::PDE {
         auto& e = result.execution_;
         const double scale = std::max(r.market_.spot_, r.contract_.strike_);
         e = Execution(r, counts, layout, fixed ? fixed->Epsilon() : s.absoluteTolerance_ + s.relativeTolerance_ * scale);
-        const auto singlePlan = [&] {
-            if constexpr (MARKET) {
-                Vector_<PlanStep_> plan;
-                plan.reserve(m);
-                PlanMarket(r, *market, [&](const PlanStep_& step) { plan.push_back(step); });
-                market->PrepareSpots(r.settings_.gridPoints_, *s.upper_);
-                return plan;
-            } else
-                return SinglePlan(r, counts.steps_, fixed != nullptr);
-        }();
+        const auto singlePlan = RollbackPlan<MARKET>(r, counts.steps_, fixed != nullptr, market);
         const auto& plan = fixed ? fixed->steps_ : singlePlan;
         const auto carry = CarryIntegrals(r);
         result.grid_.Resize(n);

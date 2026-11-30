@@ -55,6 +55,32 @@ namespace {
         double price_;
         double lastExerciseSpot_;
     };
+    void SolveLogPut(const Vector_<>& lower,
+                     const Vector_<>& diag,
+                     const Vector_<>& upper,
+                     const Vector_<>& rhs,
+                     const Vector_<>& payoff,
+                     bool american,
+                     Vector_<>* value) {
+        for (int iter = 0; iter < 200; ++iter) {
+            double change = 0.0;
+            for (size_t i = 1; i + 1 < value->size(); ++i) {
+                const double target = (rhs[i] + lower[i] * (*value)[i - 1] + upper[i] * (*value)[i + 1]) / diag[i];
+                const double next = american ? std::max(payoff[i], target) : target;
+                change = std::max(change, std::abs(next - (*value)[i]));
+                (*value)[i] = next;
+            }
+            if (change <= 1e-12)
+                return;
+        }
+        THROW("Independent log-spot projected iteration did not converge");
+    }
+    double LogPutExerciseBoundary(const Vector_<>& x, const Vector_<>& payoff, const Vector_<>& value) {
+        double last = 0.0;
+        for (size_t i = 0; i < payoff.size() && payoff[i] > 0.0 && value[i] == payoff[i]; ++i)
+            last = std::exp(x[i]);
+        return last;
+    }
     LogPutReference_ IndependentLogPut(const LocalVolSurfaceData_& surface, bool american, int halfNodes, int steps) {
         constexpr double rate = 0.05, yield = 0.01, strike = 100.0;
         const double dx = 2.0 / halfNodes, dt = 1.0 / steps;
@@ -76,27 +102,9 @@ namespace {
                 upper[i] = dt * (diffusion + drift);
                 diag[i] = 1.0 + dt * (2.0 * diffusion + rate);
             }
-            bool converged = false;
-            for (int iter = 0; iter < 200; ++iter) {
-                double change = 0.0;
-                for (int i = 1; i < nodes - 1; ++i) {
-                    const double target = (previous[i] + lower[i] * value[i - 1] + upper[i] * value[i + 1]) / diag[i];
-                    const double newValue = american ? std::max(payoff[i], target) : target;
-                    change = std::max(change, std::abs(newValue - value[i]));
-                    value[i] = newValue;
-                }
-                if (change <= 1e-12) {
-                    converged = true;
-                    break;
-                }
-            }
-            REQUIRE(converged, "Independent log-spot projected iteration did not converge");
+            SolveLogPut(lower, diag, upper, previous, payoff, american, &value);
         }
-        double lastExerciseSpot = 0.0;
-        if (american)
-            for (int i = 0; i < halfNodes && payoff[i] > 0.0 && value[i] == payoff[i]; ++i)
-                lastExerciseSpot = std::exp(x[i]);
-        return {value[halfNodes], lastExerciseSpot};
+        return {value[halfNodes], american ? LogPutExerciseBoundary(x, payoff, value) : 0.0};
     }
 } // namespace
 
@@ -217,6 +225,98 @@ TEST(MarketIvEarlyExercisePdeTest, TestSourceDatesAndCoverage) {
     request.contract_.evaluationDate_ = TODAY;
     request.contract_.maturityDate_ = MATURITY.AddDays(1);
     ASSERT_THROW(ValidateMarketIvEarlyExercisePdeRequest(request), Exception_);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestSmallAmericanStepAgainstIndependentActiveSet) {
+    const auto full = MarketIvPdeFixture::Grid(TODAY, MATURITY, true);
+    ASSERT_TRUE(full.IsSuccess()) << full.Failure();
+    const auto single = CalibrateMarketIvDupire(full.Snapshot(), {{50., 100., 150.}, {1.}, {}});
+    ASSERT_TRUE(single.IsSuccess()) << single.Failure();
+    auto settings = EarlyExercisePdeSettings_{};
+    settings.gridPoints_ = 5;
+    settings.upper_ = 200.;
+    settings.ordinarySteps_ = 1;
+    settings.rannacherIntervals_ = 0;
+    settings.penaltyFactor_ = 1e9;
+    const auto value = EvaluateMarketIvEarlyExercisePde({AmericanPut(), single, settings});
+    ASSERT_TRUE(value.IsSuccess()) << value.Failure()->reason_;
+    ASSERT_EQ(value.Execution().actualSteps_, 1);
+
+    // The S=50 row exercises. Solve the other two interior rows jointly.
+    const auto& vols = single.SurfaceData().vols_;
+    const auto rates = [&](int row) {
+        const double index = row + 1.0;
+        const double diffusion = std::pow(vols(row, 0) * index, 2) / 2.0;
+        return std::pair{diffusion - 0.02 * index, diffusion + 0.02 * index};
+    };
+    const auto [left1, right1] = rates(0);
+    const auto [left2, right2] = rates(1);
+    const auto [left3, right3] = rates(2);
+    ASSERT_GT(left1, 0.0);
+    ASSERT_GT(left2, 0.0);
+    ASSERT_GT(left3, 0.0);
+    const double lastDiagonal = 1.05 + left3 + right3;
+    const double atStrike = left2 * 50.0 / (1.05 + left2 + right2 - right2 * left3 / lastDiagonal);
+    ASSERT_GT(atStrike, 0.0);
+    ASSERT_GT((1.05 + left1 + right1) * 50.0 - left1 * 100.0 - right1 * atStrike - 50.0, 0.0);
+    const auto tolerance = value.Execution().epsilon_;
+    ASSERT_NEAR(value.Values()[1], 50.0, tolerance);
+    ASSERT_NEAR(value.Price(), atStrike, tolerance);
+    ASSERT_NEAR(value.Values()[3], left3 * atStrike / lastDiagonal, tolerance);
+    ASSERT_LE(*value.Execution().maxComplementarityResidual_, tolerance);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestCrankNicolsonUsesTargetAndSourceVolatility) {
+    const auto full = MarketIvPdeFixture::Grid(TODAY, MATURITY, true);
+    ASSERT_TRUE(full.IsSuccess()) << full.Failure();
+    const auto grid = CalibrateMarketIvDupire(full.Snapshot(), {{50., 100., 150.}, {0.5, 1.}, {}});
+    ASSERT_TRUE(grid.IsSuccess()) << grid.Failure();
+    const auto& vols = grid.SurfaceData().vols_;
+    ASSERT_GT(std::abs(vols(0, 1) - vols(0, 0)), 1e-3);
+    auto contract = AmericanPut();
+    contract.exerciseStyle_ = EarlyExerciseStyle_("BERMUDAN");
+    contract.exerciseDates_ = {MATURITY};
+    auto settings = EarlyExercisePdeSettings_{};
+    settings.gridPoints_ = 5;
+    settings.upper_ = 200.;
+    settings.ordinarySteps_ = 1;
+    settings.rannacherIntervals_ = 0;
+    settings.theta_ = 0.5;
+    const auto result = EvaluateMarketIvEarlyExercisePde({contract, grid, settings});
+    ASSERT_TRUE(result.IsSuccess()) << result.Failure()->reason_;
+    ASSERT_EQ(result.Execution().actualSteps_, 2);
+    ASSERT_EQ(result.CoefficientEvaluations(), 12U);
+
+    constexpr double r = 0.05, weight = 0.25;
+    Vector_<> old{100., 50., 0., 0., 0.};
+    for (int step : {1, 2}) {
+        Vector_<> lower(3), diag(3), upper(3), rhs(3);
+        const auto coeff = [&](int i, int col) {
+            const double diffusion = 0.5 * std::pow(vols(i, col) * (i + 1), 2);
+            return std::pair{diffusion - 0.02 * (i + 1), diffusion + 0.02 * (i + 1)};
+        };
+        for (int i = 0; i < 3; ++i) {
+            const auto [l, u] = coeff(i, 0);
+            const auto [sourceL, sourceU] = coeff(i, step == 1 ? 1 : 0);
+            ASSERT_GT(l, 0.0);
+            ASSERT_GT(sourceL, 0.0);
+            lower[i] = -weight * l;
+            upper[i] = -weight * u;
+            diag[i] = 1.0 + weight * (l + u + r);
+            rhs[i] = old[i + 1] + weight * (sourceL * (old[i] - old[i + 1]) + sourceU * (old[i + 2] - old[i + 1]) - r * old[i + 1]);
+        }
+        const double boundary = 100.0 * std::exp(-r * step * 0.5);
+        rhs[0] -= lower[0] * boundary;
+        for (int i = 1; i < 3; ++i) {
+            rhs[i] -= lower[i] * rhs[i - 1] / diag[i - 1];
+            diag[i] -= lower[i] * upper[i - 1] / diag[i - 1];
+        }
+        old[0] = boundary;
+        for (int i = 2; i >= 0; --i)
+            old[i + 1] = (rhs[i] - upper[i] * old[i + 2]) / diag[i];
+    }
+    for (int i = 0; i < 5; ++i)
+        ASSERT_NEAR(result.Values()[i], old[i], 1e-11);
 }
 
 TEST(MarketIvEarlyExercisePdeTest, TestForwardDiscountKnotsAndNegativeRates) {
