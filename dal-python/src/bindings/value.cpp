@@ -280,7 +280,7 @@ void init_bindings_value(py::module_& m) {
                 settings->amcExerciseHistoryThrough_ = EvaluationDate(value, "amc_exercise_history_through / valuation.amcExerciseHistoryThrough_");
             })
         .def_property(
-            "amc_exercised_stream", [](const ScriptValuationSettings_& settings) { return settings.amcExercisedStream_; },
+            "amc_exercised_stream", [](const ScriptValuationSettings_& settings) { return Text(settings.amcExercisedStream_); },
             [](ScriptValuationSettings_* settings, const py::object& value) { settings->amcExercisedStream_ = AmcExercisedStream(value); });
 
     WithCopies(py::class_<MonteCarloSettings_>(m, "MonteCarloSettings_"))

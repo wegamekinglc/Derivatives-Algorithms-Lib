@@ -183,6 +183,43 @@ namespace Dal::Script {
             AppendRow(result, Cell_(payment), receiver + " PAYS " + variable, couponIndex);
         }
 
+        void AddSwapCoupons(AmcSource_* result, Parser_* parser, const AmcDefinitions_& definitions) {
+            for (size_t i = 0; i < result->streams_.size(); ++i)
+                if (const auto& swap = definitions.swapTemplates_[i])
+                    for (const auto& [date, text] : AmcSwapCouponRows(result->streams_[i].name_, *swap))
+                        AddCoupon(result, parser, definitions, date, text, Lex(text, {{0, swap->sourceRow_, date}}), swap->sourceRow_, true);
+        }
+
+        void AddExercise(AmcSource_* result, const AmcDefinitions_& definitions, const Date_& date, const Vector_<Token_>& tokens, size_t row) {
+            REQUIRE2(tokens.size() == 3 && tokens[1].Text() == "INTO", "InvalidAmcExercise: expected EXERCISE INTO stream" + Row(row), ScriptError_);
+            result->exercises_.push_back({date, StreamId(definitions, tokens[2].Text(), row), row});
+            AppendRow(result, Cell_(date), INTERNAL_PREFIX + "EVENT = 0");
+        }
+
+        void AddPvQuery(AmcSource_* result, const AmcDefinitions_& definitions, const Date_& date, const Vector_<Token_>& tokens, size_t row) {
+            REQUIRE2(tokens.size() == 4 && tokens[3].Text() == ")", "InvalidAmcPv: expected PV(stream)" + Row(row), ScriptError_);
+            result->pvs_.push_back({date, StreamId(definitions, tokens[2].Text(), row), row, result->dates_.size()});
+            AppendRow(result, Cell_(date), INTERNAL_PREFIX + "EVENT = 0");
+        }
+
+        void
+        AddDatedRow(AmcSource_* result, Parser_* parser, const AmcDefinitions_& definitions, const Date_& date, const String_& text, size_t row) {
+            const auto tokens = Lex(text, {{0, row, date}});
+            const auto keyword = tokens.empty() ? String_() : tokens.front().Text();
+            if (keyword == "EXERCISE")
+                AddExercise(result, definitions, date, tokens, row);
+            else if (keyword == "PV" && tokens.size() > 1 && tokens[1].Text() == "(")
+                AddPvQuery(result, definitions, date, tokens, row);
+            else
+                AddCoupon(result, parser, definitions, date, text, tokens, row);
+        }
+
+        void ReadDatedRows(const ScriptProductData_& data, AmcSource_* result, Parser_* parser, const AmcDefinitions_& definitions) {
+            for (size_t i = 0; i < data.Dates().size(); ++i)
+                if (Cell::IsDate(data.Dates()[i]))
+                    AddDatedRow(result, parser, definitions, Cell::ToDate(data.Dates()[i]), data.EventTexts()[i], i + 1);
+        }
+
         void ValidateBranches(AmcSource_* result) {
             REQUIRE2(!result->exercises_.empty(), "MissingAmcExercise: expected at least one dated EXERCISE INTO row", ScriptError_);
             std::sort(result->exercises_.begin(), result->exercises_.end(), [](const auto& left, const auto& right) {
@@ -216,6 +253,56 @@ namespace Dal::Script {
                              Row(result->streams_[stream].sourceRow_),
                          ScriptError_);
         }
+
+        template <class R_, class W_> void WriteArray(std::ostream& out, const char* name, const R_& rows, const W_& write) {
+            out << ",\"" << name << "\":[";
+            bool first = true;
+            for (const auto& row : rows) {
+                if (!first)
+                    out << ',';
+                write(row);
+                first = false;
+            }
+            out << ']';
+        }
+
+        void WriteStream(std::ostream& out, const AmcStream_& stream) {
+            out << "{\"name\":";
+            JsonWriteString(stream.name_, out);
+            out << ",\"currency\":";
+            JsonWriteString(String_(stream.currency_.String()), out);
+            out << ",\"source_row\":" << stream.sourceRow_ << '}';
+        }
+
+        void WriteFixing(std::ostream& out, const AmcFixing_& fixing) {
+            out << "{\"index\":";
+            JsonWriteString(fixing.index_, out);
+            out << ",\"date\":";
+            JsonWriteString(Date::ToString(fixing.date_), out);
+            out << '}';
+        }
+
+        void WriteCoupon(std::ostream& out, const AmcSource_& source, const AmcCoupon_& coupon) {
+            out << "{\"stream\":";
+            JsonWriteString(source.streams_[coupon.stream_].name_, out);
+            out << ",\"amount_date\":";
+            JsonWriteString(Date::ToString(coupon.amountDate_), out);
+            out << ",\"payment_date\":";
+            JsonWriteString(Date::ToString(coupon.paymentDate_), out);
+            out << ",\"amount_expression\":";
+            JsonWriteString(coupon.amountExpression_, out);
+            out << ",\"source_row\":" << coupon.sourceRow_;
+            WriteArray(out, "fixings", coupon.fixings_, [&](const auto& fixing) { WriteFixing(out, fixing); });
+            out << '}';
+        }
+
+        template <class R_> void WriteStreamDate(std::ostream& out, const AmcSource_& source, const R_& row) {
+            out << "{\"stream\":";
+            JsonWriteString(source.streams_[row.stream_].name_, out);
+            out << ",\"date\":";
+            JsonWriteString(Date::ToString(row.date_), out);
+            out << ",\"source_row\":" << row.sourceRow_ << '}';
+        }
     } // namespace
 
     bool HasAmcSource(const Vector_<Cell_>& dates) {
@@ -231,30 +318,8 @@ namespace Dal::Script {
         AmcSource_ result;
         const auto definitions = ReadDefinitions(data, &result);
         Parser_ parser(definitions.constants_, definitions.vectors_);
-        for (size_t i = 0; i < result.streams_.size(); ++i)
-            if (const auto& swap = definitions.swapTemplates_[i])
-                for (const auto& [date, text] : AmcSwapCouponRows(result.streams_[i].name_, *swap))
-                    AddCoupon(&result, &parser, definitions, date, text, Lex(text, {{0, swap->sourceRow_, date}}), swap->sourceRow_, true);
-        for (size_t index = 0; index < data.Dates().size(); ++index) {
-            const auto& event = data.Dates()[index];
-            if (!Cell::IsDate(event))
-                continue;
-            const auto date = Cell::ToDate(event);
-            const auto& text = data.EventTexts()[index];
-            const auto row = index + 1;
-            const auto tokens = Lex(text, {{0, row, date}});
-            if (!tokens.empty() && tokens.front().Text() == "EXERCISE") {
-                REQUIRE2(tokens.size() == 3 && tokens[1].Text() == "INTO", "InvalidAmcExercise: expected EXERCISE INTO stream" + Row(row),
-                         ScriptError_);
-                result.exercises_.push_back({date, StreamId(definitions, tokens[2].Text(), row), row});
-                AppendRow(&result, event, INTERNAL_PREFIX + "EVENT = 0");
-            } else if (tokens.size() > 1 && tokens.front().Text() == "PV" && tokens[1].Text() == "(") {
-                REQUIRE2(tokens.size() == 4 && tokens[3].Text() == ")", "InvalidAmcPv: expected PV(stream)" + Row(row), ScriptError_);
-                result.pvs_.push_back({date, StreamId(definitions, tokens[2].Text(), row), row, result.dates_.size()});
-                AppendRow(&result, event, INTERNAL_PREFIX + "EVENT = 0");
-            } else
-                AddCoupon(&result, &parser, definitions, date, text, tokens, row);
-        }
+        AddSwapCoupons(&result, &parser, definitions);
+        ReadDatedRows(data, &result, &parser, definitions);
         ValidateBranches(&result);
         return result;
     }
@@ -263,65 +328,12 @@ namespace Dal::Script {
         std::ostringstream out;
         out << "{\"schema\":\"dal.script-amc-product/1\",\"name\":";
         JsonWriteString(name, out);
-        out << ",\"streams\":[";
-        for (size_t i = 0; i < source.streams_.size(); ++i) {
-            if (i)
-                out << ',';
-            const auto& stream = source.streams_[i];
-            out << "{\"name\":";
-            JsonWriteString(stream.name_, out);
-            out << ",\"currency\":";
-            JsonWriteString(String_(stream.currency_.String()), out);
-            out << ",\"source_row\":" << stream.sourceRow_ << '}';
-        }
-        out << "],\"coupons\":[";
-        for (size_t i = 0; i < source.coupons_.size(); ++i) {
-            if (i)
-                out << ',';
-            const auto& coupon = source.coupons_[i];
-            out << "{\"stream\":";
-            JsonWriteString(source.streams_[coupon.stream_].name_, out);
-            out << ",\"amount_date\":";
-            JsonWriteString(Date::ToString(coupon.amountDate_), out);
-            out << ",\"payment_date\":";
-            JsonWriteString(Date::ToString(coupon.paymentDate_), out);
-            out << ",\"amount_expression\":";
-            JsonWriteString(coupon.amountExpression_, out);
-            out << ",\"source_row\":" << coupon.sourceRow_ << ",\"fixings\":[";
-            for (size_t j = 0; j < coupon.fixings_.size(); ++j) {
-                if (j)
-                    out << ',';
-                out << "{\"index\":";
-                JsonWriteString(coupon.fixings_[j].index_, out);
-                out << ",\"date\":";
-                JsonWriteString(Date::ToString(coupon.fixings_[j].date_), out);
-                out << '}';
-            }
-            out << "]}";
-        }
-        out << "],\"exercises\":[";
-        for (size_t i = 0; i < source.exercises_.size(); ++i) {
-            if (i)
-                out << ',';
-            const auto& exercise = source.exercises_[i];
-            out << "{\"stream\":";
-            JsonWriteString(source.streams_[exercise.stream_].name_, out);
-            out << ",\"date\":";
-            JsonWriteString(Date::ToString(exercise.date_), out);
-            out << ",\"source_row\":" << exercise.sourceRow_ << '}';
-        }
-        out << "],\"pv_queries\":[";
-        for (size_t i = 0; i < source.pvs_.size(); ++i) {
-            if (i)
-                out << ',';
-            const auto& query = source.pvs_[i];
-            out << "{\"stream\":";
-            JsonWriteString(source.streams_[query.stream_].name_, out);
-            out << ",\"date\":";
-            JsonWriteString(Date::ToString(query.date_), out);
-            out << ",\"source_row\":" << query.sourceRow_ << '}';
-        }
-        out << "]}";
+        WriteArray(out, "streams", source.streams_, [&](const auto& stream) { WriteStream(out, stream); });
+        WriteArray(out, "coupons", source.coupons_, [&](const auto& coupon) { WriteCoupon(out, source, coupon); });
+        const auto writeStreamDate = [&](const auto& row) { WriteStreamDate(out, source, row); };
+        WriteArray(out, "exercises", source.exercises_, writeStreamDate);
+        WriteArray(out, "pv_queries", source.pvs_, writeStreamDate);
+        out << '}';
         return String_(out.str());
     }
 } // namespace Dal::Script

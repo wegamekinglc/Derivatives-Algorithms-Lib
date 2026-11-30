@@ -79,6 +79,8 @@ def test_historical_election_preserves_selected_cashflow_risk_projection():
         amc_exercise_history_through=FIRST_EXERCISE,
         amc_exercised_stream="swap",
     )
+    assert valuation.amc_exercised_stream == "swap"
+    assert valuation.amc_exercise_history_through == FIRST_EXERCISE
     result = dal.MonteCarlo_ValueWithRisk(
         product, model, 64, valuation=valuation,
         simulation=dal.MonteCarloSettings_(enable_aad=True),

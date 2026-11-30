@@ -14,6 +14,12 @@ namespace Dal::Script {
     namespace {
         String_ TemplateSource(size_t row) { return "; row=" + String_(std::to_string(row)); }
 
+        Date_ SwapDate(const String_& text) {
+            const auto date = Date::FromString(text);
+            REQUIRE2(date.IsValid() && Date::ToString(date) == text, "expected an ISO YYYY-MM-DD date", ScriptError_);
+            return date;
+        }
+
         String_ AccrualText(const SchedulePeriod_& period, const DayBasis_& basis) {
             std::ostringstream out;
             out.imbue(std::locale::classic());
@@ -33,7 +39,8 @@ namespace Dal::Script {
     std::optional<AmcSwapTemplate_> ParseAmcSwapTemplate(const String_& text, size_t sourceRow) {
         std::istringstream input(std::string(text.data(), text.size()));
         std::string keyword, currency, start, maturity, direction, notional, strike, extra;
-        if (!(input >> keyword) || String_(keyword) != "SWAP")
+        input >> keyword;
+        if (String_(keyword) != "SWAP")
             return std::nullopt;
         const auto context = TemplateSource(sourceRow);
         REQUIRE2((input >> currency >> start >> maturity >> direction >> notional >> strike) && !(input >> extra),
@@ -41,9 +48,8 @@ namespace Dal::Script {
         REQUIRE2(String_(direction) == "PAYER" || String_(direction) == "RECEIVER", "InvalidAmcSwap: expected PAYER or RECEIVER" + context,
                  ScriptError_);
         try {
-            const auto begin = Date::FromString(String_(start)), end = Date::FromString(String_(maturity));
-            REQUIRE2(begin.IsValid() && end.IsValid() && begin < end && Date::ToString(begin) == String_(start) && Date::ToString(end) == String_(maturity),
-                     "expected increasing ISO YYYY-MM-DD dates", ScriptError_);
+            const auto begin = SwapDate(String_(start)), end = SwapDate(String_(maturity));
+            REQUIRE2(begin < end, "expected increasing swap dates", ScriptError_);
             return AmcSwapTemplate_{Ccy_(String_(currency)), begin, end, String_(direction) == "PAYER", String_(notional), String_(strike), sourceRow};
         } catch (const Exception_& error) {
             THROW2("InvalidAmcSwap: " + String_(error.what()) + context, ScriptError_);
