@@ -22,6 +22,7 @@ namespace Dal {
     };
 
     [[nodiscard]] StagedQuoteRiskResponse_ MapStagedQuoteRisk(const StagedMultiCurveCalibrationRecord_& record, const Vector_<>& gradient);
+    [[nodiscard]] size_t StagedQuoteRiskFactorizationCount();
 } // namespace Dal
 
 namespace Dal::RateQuoteRiskInternal {

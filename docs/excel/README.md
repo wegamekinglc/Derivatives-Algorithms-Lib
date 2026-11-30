@@ -830,7 +830,10 @@ K1: =RATEPORTFOLIOQUOTERISK.SPILL(E1, G1, J1)
 `STAGEDXCCYBASISQUOTERISKPROVENANCE.NEW` cover the XCCY calibration domains.
 For sequential same-currency calibration, create each
 `CURVECALIBRATIONSTAGE.NEW(today, currency, instruments, [knotDates], [settings])`
-and pass the ordered stage handles to `CALIBRATE.MULTICURVE(stages, TRUE)`.
+and pass the ordered stage handles to `CALIBRATE.MULTICURVE(stages, TRUE)` for
+a discount and forecast pair. For one OIS discount curve and distinct forecast
+tenors, use `CALIBRATE.MULTICURVEWITHSHAREDDISCOUNTRISK(stages)`, starting
+with the OIS discount stage.
 All stages must use the same `liborBasis`. A conflict names the stages and their
 bases at the calibration cell. Omitting knot dates selects the distinct
 instrument start and maturity dates strictly after the valuation date. For
@@ -840,8 +843,9 @@ Build the market with
 `MULTICURVECALIBRATIONRESULT.GET.CURVE(result, "Discount", "OIS")` and the
 corresponding `"Forward"` tenor. Pass the result, calibration ID, stage keys,
 component keys and market to `STAGEDMULTICURVEQUOTERISKPROVENANCE.NEW`.
-The existing portfolio spill returns the discount then forward quote rows.
-If a recorded stage fails, keep both component keys and curve references in
+The portfolio spill returns the discount then forecast quote rows in calibration
+order. For several forecast tenors, bind every `stage:s` key to its fitted
+component. If a recorded stage fails, keep the declared component keys and curve references in
 `RATEPRICINGMARKET.NEW`. The getter returns the fitted curves and an
 `UnfittedCurve` handle for each declared route left unfinished. The market
 includes only fitted curves. The dedicated source gives the portfolio spill

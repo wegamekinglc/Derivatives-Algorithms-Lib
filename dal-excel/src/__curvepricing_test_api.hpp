@@ -15,6 +15,8 @@ namespace Dal {
 
     DAL_EXCEL_TEST_API void
     Calibrate_MultiCurve(const Vector_<Handle_<Storable_>>& stages, bool recordQuoteRisk, Handle_<StorableMultiCurveCalibrationResult_>* result);
+    DAL_EXCEL_TEST_API void Calibrate_MultiCurveWithSharedDiscountRisk(const Vector_<Handle_<Storable_>>& stages,
+                                                                       Handle_<StorableMultiCurveCalibrationResult_>* result);
     DAL_EXCEL_TEST_API void MultiCurveCalibrationResult_Get_Curve(const Handle_<StorableMultiCurveCalibrationResult_>& result,
                                                                   const String_& role,
                                                                   const String_& route,

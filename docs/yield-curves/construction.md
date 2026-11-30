@@ -709,19 +709,22 @@ const auto fraRate = fra3x6->Precompute(Handle_<YieldCurve_>());
 const double modelFra = (*fraRate)(bundle);
 ```
 
-For same-currency staged quote risk, use a separate specification with two
-square, full-rank EXACT stages. The overdetermined APPROXIMATE example above
-returns fitted curves but cannot supply this risk mapping. Pass a
-`StagedMultiCurveCalibrationRecord_` to the core overload to capture the fit.
+Same-currency staged quote risk requires square, full-rank EXACT stages.
+The core overload taking only a `StagedMultiCurveCalibrationRecord_` after
+the specification captures one discount stage and one forecast stage.
+Use `StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT` to capture one OIS
+discount stage followed by one or more distinct forecast tenors on the same
+valuation date. Each forecast stage uses that fitted OIS curve for discounting
+and as its base. Each instrument selects the forecast tenor declared by its
+own stage.
 
 ```cpp
 StagedMultiCurveCalibrationRecord_ record;
-const auto fitted = CalibrateMultiCurve(exactTwoStageSpec, &record);
+const auto fitted = CalibrateMultiCurve(sharedDiscountSpec, StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT, &record);
 ```
 
-An empty `record.unavailableReason_` after the call identifies two square,
-full-rank EXACT stages. The forward stage uses the fitted discount curve for
-discounting and as its base. Each stage owns its fitted curve, effective spec
+An empty `record.unavailableReason_` after the call identifies a usable
+record. Each stage owns its fitted curve, effective spec
 with resolved knots, free-parameter descriptors and solution. For input quote
 `i` in stage `s`, `record.stages_[s].residualRowByInput_[i]` indexes
 `fitted.diagnostics_[s].residuals_`. Both indices are zero-based and local
@@ -730,17 +733,20 @@ to that stage.
 For a trade with native PV gradients on the discount and forward parameters,
 concatenate the gradients in stage order and call `MapStagedQuoteRisk` from
 `dal/curve/quoteriskmapping.hpp`. For the unscaled model-rate residuals,
-let $A$ and $C$ be the two own-stage Jacobians and $B$ the forward residual
-Jacobian with respect to discount parameters. The capture of $B$ holds the
+let $A$ be the discount stage Jacobian, $C_s$ the forecast stage Jacobian and
+$B_s$ the forecast residual Jacobian with respect to discount parameters.
+The capture of $B_s$ holds the
 native forward parameters fixed and varies the discount curve on both its
 discounting and forward-base routes.
 
-The mapping solves $C^T v=g_y$ followed by $A^T u=g_x-B^T v$ using the
-recorded factors. On success, `sensitivities_` lists the discount then
-forward quote derivatives in each stage's original input order, in PV
+The mapping solves $C_s^T v_s=g_s$ for each forecast stage, then
+$A^T u=g_0-\sum_s B_s^T v_s$ using the recorded factors. Each forecast
+contribution enters the same discount quote axis. On success, `sensitivities_`
+lists the discount then forecast quote derivatives in each stage's original input order, in PV
 currency per unit decimal quote. Each stage retains its calibration tolerance
 in `spec_.tolerance_`. The factor diagnostics expose the reciprocal infinity-norm
-condition number. `transposeBackwardErrors_` reports the componentwise backward
+condition number. The shared OIS mode requires a finite reciprocal condition
+above 64 times binary64 machine epsilon. `transposeBackwardErrors_` reports the componentwise backward
 error of each solve in stage order, with a limit of $10^{-12}$. A failed
 mapping returns `unavailableReason_` and empty numeric vectors.
 
@@ -748,12 +754,12 @@ For portfolio risk, bind the record to the pricing market with the fitted
 discount and forward handles. The market component names are caller-defined.
 
 ```cpp
-RateQuoteRiskProvenanceConfig_ config{"EUR", {{"stage:0", "ESTR"}, {"stage:1", "Euribor6M"}}};
+RateQuoteRiskProvenanceConfig_ config{"EUR", {{"stage:0", "ESTR"}, {"stage:1", "Euribor6M"}, {"stage:2", "Euribor3M"}}};
 auto source = BuildStagedMultiCurveQuoteRiskProvenance(record, market, config);
 auto risk = AggregateRatePortfolioQuoteRisk(trades, market, {source});
 ```
 
-The factory checks that both stage factors, fitted handles, solutions and
+The factory checks that all stage factors, fitted handles, solutions and
 input quote sequences belong to the same calibration. A mixed record raises
 `QUOTE_RISK_STAGED_CAPTURE_MISMATCH` before portfolio pricing.
 The factory captures the valuation time and fixing snapshot. Aggregation
@@ -763,7 +769,9 @@ dependency. Each eligible trade contributes its complete gradient to its PV
 currency total. Bucket keys have the form `stage:s:i`, where `i` is the
 zero-based input quote ordinal within stage `s`. Buckets carry the signed
 PV derivative per unit decimal quote and its product with $10^{-4}$ as DV01.
-`StagedMapping()` exposes the two stages and their individual tolerances.
+`StagedMapping()` exposes the captured stages and their individual tolerances.
+The shared OIS mode records its mapping version in the quote axis and state.
+The two-stage mode keeps its original axis and state identities.
 For an XCCY trade, this same-currency source produces a trade metadata row
 with `STAGED_MULTI_CURVE_XCCY_TRADE_UNSUPPORTED` in `originalNodeRiskReason_`.
 Eligible same-currency trades in the portfolio still contribute their full buckets.
@@ -775,7 +783,8 @@ Staged risk accepts the built-in deposit, FRA, STIR, future, swap and OIS swap
 pricing implementations. A custom subclass can override ordinary pricing, so
 its fitted curve is retained with a risk rejection.
 
-An empty instrument handle identifies its original input index. If a stage
+An empty instrument handle identifies its original input index. A duplicate
+forecast tenor identifies the stage and tenor. If a stage
 raises a calibration or pricing exception, the recording overload returns the
 completed stages and the error text. The one-argument call propagates the
 exception.
@@ -784,14 +793,15 @@ The installed C++ facade accepts an explicit capture request and carries the
 record alongside the ordinary curve maps and diagnostics.
 
 ```cpp
-const auto bundle = CalibrateMultiCurveBundle(exactTwoStageSpec, true);
+const auto bundle = CalibrateMultiCurveBundle(sharedDiscountSpec, StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT);
 market.curveComponents_["ESTR"] = bundle.discountCurves_.at(CollateralType_("OIS"));
 market.curveComponents_["Euribor6M"] = bundle.forwardCurves_.at(PeriodLength_("6M"));
+market.curveComponents_["Euribor3M"] = bundle.forwardCurves_.at(PeriodLength_("3M"));
 auto source = BuildStagedMultiCurveQuoteRiskProvenance(bundle, market, config);
 auto risk = AggregateRatePortfolioQuoteRisk(trades, market, {source});
 ```
 
-The two-argument facade returns a null
+The boolean overload selects two-stage capture for `true` and returns a null
 `riskRecord_` for `false`. The dedicated factory reports
 `bundle QUOTE_RISK_STAGED_RECORD_NOT_REQUESTED` for this result.
 

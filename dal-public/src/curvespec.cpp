@@ -55,8 +55,14 @@ namespace Dal {
     MultiCurveCalibrationResult_ CalibrateMultiCurveBundle(const MultiCurveCalibrationSpec_& spec) { return CalibrateMultiCurve(spec); }
 
     MultiCurveBundleResult_ CalibrateMultiCurveBundle(const MultiCurveCalibrationSpec_& spec, bool recordQuoteRisk) {
-        auto record = recordQuoteRisk ? std::make_shared<StagedMultiCurveCalibrationRecord_>() : nullptr;
-        return {CalibrateMultiCurve(spec, record.get()), std::move(record)};
+        if (recordQuoteRisk)
+            return CalibrateMultiCurveBundle(spec, StagedQuoteRiskMode_::Value_::TWO_STAGE);
+        return {CalibrateMultiCurve(spec), nullptr};
+    }
+
+    MultiCurveBundleResult_ CalibrateMultiCurveBundle(const MultiCurveCalibrationSpec_& spec, StagedQuoteRiskMode_ quoteRiskMode) {
+        auto record = std::make_shared<StagedMultiCurveCalibrationRecord_>();
+        return {CalibrateMultiCurve(spec, quoteRiskMode, record.get()), std::move(record)};
     }
 
     JointMultiCurveCalibrationResult_ CalibrateJointMultiCurveBundle(const JointMultiCurveCalibrationSpec_& spec) {

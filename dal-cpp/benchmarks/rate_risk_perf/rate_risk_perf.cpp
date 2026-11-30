@@ -24,6 +24,7 @@
 
 #include "genericjointbenchmarks.hpp"
 #include "quoteriskbenchfixtures.hpp"
+#include "stagedmulticurvebenchmarks.hpp"
 
 using namespace Dal;
 
@@ -261,7 +262,11 @@ namespace {
     }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--staged-multicurve") {
+        RateRiskPerf::RunStagedMultiCurveBenchmarks();
+        return 0;
+    }
     const Date_ today(2026, 1, 15);
     const Date_ start(2026, 4, 15);
     const Date_ batchMaturity(2036, 4, 15);

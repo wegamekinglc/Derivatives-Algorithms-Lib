@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-01
+
+- Curve risk for same-currency portfolios supports multiple forecast tenors
+  sharing one OIS discount curve in C++, Python and Excel.
+  [Sequential multi-curve calibration](docs/yield-curves/construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting)
+
 ## 2026-11-29
 
 - Compiled Bermudan scripts with a frozen LSMC policy expose native second-order

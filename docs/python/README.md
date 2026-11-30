@@ -921,6 +921,9 @@ same-currency discount and forward stages, call
 with the fitted curves, bind `stage:0` and `stage:1` to their market component
 keys, then call
 `BuildStagedMultiCurveQuoteRiskProvenance(result=fit, bound_market=market, config=config)`.
+For one OIS discount curve and several forecast tenors, use
+`CalibrateMultiCurveBundle(spec, quote_risk_mode=StagedQuoteRiskMode.SHARED_OIS_DISCOUNT)`.
+Bind every `stage:s` key to its fitted market component in calibration order.
 See the [sequential calibration contract](../yield-curves/construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting).
 
 `Storable_` exposes read-only `name` and `type` properties, and the native

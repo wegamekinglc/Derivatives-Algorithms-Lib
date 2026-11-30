@@ -190,6 +190,11 @@ namespace Dal::AAD {
 
     std::exception_ptr LastRecordingCleanupFailure() { return RecordingScope_::Context().failure_; }
 
+    bool HasCallerRecording() {
+        const auto* tape = Tape();
+        return RecordingScope_::Context().active_ || tape->nodes_.OccupiedSlots() != 0 || tape->HasReverseEventState();
+    }
+
     void RequireRecordingModeChangeAllowed() {
         REQUIRE(!RecordingScope_::Context().active_, "SetNumResultsForAAD: mode must be selected before independent scope entry");
     }

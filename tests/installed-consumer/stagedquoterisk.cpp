@@ -1,3 +1,4 @@
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -10,16 +11,16 @@ using namespace Dal;
 using namespace Dal::StagedQuoteRiskTest;
 
 namespace {
-    void CheckPortfolio(const RatePortfolioQuoteRisk_& risk) {
+    template <size_t N_> void CheckPortfolio(const RatePortfolioQuoteRisk_& risk, const std::array<double, N_>& expected) {
         REQUIRE(risk.provenanceFailures_.empty(), "Unexpected source failure");
         REQUIRE(risk.meta_.size() == 2 && risk.meta_[0].eligible_ && risk.meta_[1].eligible_, "Trade risk failed");
-        REQUIRE(risk.buckets_.size() == PORTFOLIO_DV01.size(), "Expected four EUR quote buckets");
+        REQUIRE(risk.buckets_.size() == expected.size(), "Unexpected EUR quote bucket count");
         std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < static_cast<int>(expected.size()); ++i) {
             const auto& bucket = risk.buckets_[i];
             const auto key = "stage:" + String::FromInt(i / 2) + ":" + String::FromInt(i % 2);
             REQUIRE(bucket.quoteKey_ == key && bucket.actualPvCcy_ == Ccy_("EUR"), "Unexpected quote key or PV currency");
-            REQUIRE(std::abs(bucket.dPvDDecimalQuote_ - PORTFOLIO_DV01[i] * 1.e4) < 1.e-4, "Quote sensitivity differs from full-refit fixture");
+            REQUIRE(std::abs(bucket.dPvDDecimalQuote_ - expected[i] * 1.e4) < 1.e-4, "Quote sensitivity differs from full-refit fixture");
             REQUIRE(bucket.dv01_ == bucket.dPvDDecimalQuote_ * 1.e-4, "Incorrect DV01 units");
             std::cout << key << " EUR " << bucket.dPvDDecimalQuote_ << " " << bucket.dv01_ << '\n';
         }
@@ -32,7 +33,7 @@ int main() {
     const auto market = Market(fit);
     const auto source = BuildStagedMultiCurveQuoteRiskProvenance(fit, market, CONFIG);
     const Vector_<RateTradeDefinition_> trades{SwapTrade(true), SwapTrade(false)};
-    CheckPortfolio(AggregateRatePortfolioQuoteRisk(trades, market, {source}));
+    CheckPortfolio(AggregateRatePortfolioQuoteRisk(trades, market, {source}), PORTFOLIO_DV01);
     auto stale = market;
     stale.valuationTime_ = DateTime_(TODAY, 10, 1);
     const auto rejected = AggregateRatePortfolioQuoteRisk(trades, stale, {source});
@@ -43,5 +44,10 @@ int main() {
     const auto unavailable = BuildStagedMultiCurveQuoteRiskProvenance(plain, Market(plain), CONFIG);
     REQUIRE(!plain.riskRecord_ && !unavailable.Available() && unavailable.Reason() == "bundle QUOTE_RISK_STAGED_RECORD_NOT_REQUESTED",
             "Unrecorded calibration must explain risk unavailability");
+    const auto sharedFit = CalibrateMultiCurveBundle(Spec(true), StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT);
+    const auto sharedMarket = Market(sharedFit);
+    const auto sharedSource = BuildStagedMultiCurveQuoteRiskProvenance(sharedFit, sharedMarket, SHARED_CONFIG);
+    const auto sharedRisk = AggregateRatePortfolioQuoteRisk({trades.front(), SwapTrade(false, true)}, sharedMarket, {sharedSource});
+    CheckPortfolio(sharedRisk, SHARED_PORTFOLIO_DV01);
     return 0;
 }
