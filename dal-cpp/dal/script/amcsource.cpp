@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <map>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 
 #include <dal/platform/platform.hpp>
@@ -26,8 +27,11 @@ namespace Dal::Script {
 
         size_t StreamNameOffset(const String_& label) {
             const auto start = label.find_first_not_of(WHITESPACE);
-            const auto end = label.find_first_of(WHITESPACE, start);
-            if (end == String_::npos || end - start != sizeof(STREAM_KEYWORD) - 1 || label.compare(start, end - start, STREAM_KEYWORD) != 0)
+            constexpr size_t keywordSize = sizeof(STREAM_KEYWORD) - 1;
+            if (start == String_::npos || label.size() - start <= keywordSize || label.compare(start, keywordSize, STREAM_KEYWORD) != 0)
+                return String_::npos;
+            const auto end = start + keywordSize;
+            if (std::string_view(WHITESPACE).find(label[end]) == std::string_view::npos)
                 return String_::npos;
             return label.find_first_not_of(WHITESPACE, end);
         }

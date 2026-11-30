@@ -252,6 +252,8 @@ namespace Dal::Script {
         }
 
         template <class F_> std::pair<const NodeExercise_*, Date_> FindExercise(const ScriptProduct_& product, const F_& accept) {
+            if (!product.ContainsExercise())
+                return {nullptr, Date_()};
             const auto past = FindExerciseIn(product.PastEvents(), product.PastEventDates(), accept);
             return past.first ? past : FindExerciseIn(product.Events(), product.EventDates(), accept);
         }
