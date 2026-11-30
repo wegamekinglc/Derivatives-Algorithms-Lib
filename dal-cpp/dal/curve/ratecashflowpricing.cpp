@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <future>
 #include <limits>
 #include <optional>
 #include <set>
@@ -2613,6 +2614,13 @@ namespace Dal {
     RatePortfolioQuoteRisk_ AggregateRatePortfolioQuoteRisk(const Vector_<RateTradeDefinition_>& trades,
                                                             const RatePricingMarket_& market,
                                                             const Vector_<RateQuoteRiskProvenance_>& provenances) {
+        const bool sharedDiscount = std::any_of(provenances.begin(), provenances.end(), [](const auto& provenance) {
+            const auto* record = provenance.StagedMapping();
+            return record && record->mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT;
+        });
+        // Quote-risk sweeps seed scalar adjoints even when the caller has an empty vector tape.
+        if (sharedDiscount && (AAD::Tape()->multi_ || AAD::HasCallerRecording()))
+            return std::async(std::launch::async, [&] { return AggregateRatePortfolioQuoteRisk(trades, market, provenances); }).get();
         RatePortfolioQuoteRisk_ result;
         const auto prepared = PrepareQuoteRiskProvenances(provenances, market, &result);
         std::set<String_> invalidKeys;

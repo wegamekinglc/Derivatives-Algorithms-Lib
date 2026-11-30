@@ -199,7 +199,7 @@ def test_quote_risk_factories_and_aggregate_are_keyword_only():
         dal.RateQuoteRiskProvenanceConfig_("calibration", {"curve": "discount"})
 
 
-def _staged_portfolio():
+def _staged_portfolio(*, shared_discount=False):
     today = dal.Date_(2024, 1, 15)
     tenor = dal.PeriodLength_New("6M")
     basis = dal.DayBasis_New("ACT_365F")
@@ -219,19 +219,32 @@ def _staged_portfolio():
     builder.curveName_, builder.initialGuess_, builder.tolerance_ = dal.String_("Euribor6M"), .01, 5e-13
     builder.instruments_ = [dal.Swap_New(today, today, date, rate, leg, index, leg)
                             for date, rate in zip(maturities, (.042, .028))]
+    stages = [discount, builder.Build()]
+    quarterly = dal.PeriodLength_New("3M")
+    quarterly_leg = dal.RateLegConvention_New(quarterly, basis)
+    quarterly_index = dal.RateIndexConvention_New(quarterly, basis, dal.CollateralType_OIS(), True)
+    if shared_discount:
+        builder.targetTenor_ = quarterly
+        builder.curveName_ = dal.String_("Euribor3M")
+        builder.instruments_ = [dal.Swap_New(today, today, date, rate, quarterly_leg, quarterly_index, quarterly_leg)
+                                for date, rate in zip(maturities, (.049, .035))]
+        stages.append(builder.Build())
     spec = dal.MultiCurveCalibrationSpec_()
-    spec.ccy_, spec.stages_ = builder.ccy_, [discount, builder.Build()]
+    spec.ccy_, spec.stages_ = builder.ccy_, stages
 
-    identity = dal.FixingIdentity_()
-    identity.index_name, identity.fixing_hour, identity.fixing_minute = "Euribor6M", 11, 0
     trades = []
     for name, notional, rate, maturity in (
         ("payer", 1_000_000., .031, dal.Date_(2025, 8, 15)),
         ("receiver", 400_000., .048, dal.Date_(2025, 2, 15)),
     ):
+        three_months = shared_discount and name == "receiver"
+        forecast = "Euribor3M" if three_months else "Euribor6M"
+        identity = dal.FixingIdentity_()
+        identity.index_name, identity.fixing_hour, identity.fixing_minute = forecast, 11, 0
         terms = dal.FixedFloatTradeTerms_(notional=notional, contract_rate=rate, pay_fixed=name == "payer",
-                                         fixed_leg=leg, float_leg=leg, float_index=index, fixing_identity=identity,
-                                         forecast_component_key="Euribor6M", discount_component_key="ESTR")
+                                         fixed_leg=leg, float_leg=quarterly_leg if three_months else leg,
+                                         float_index=quarterly_index if three_months else index, fixing_identity=identity,
+                                         forecast_component_key=forecast, discount_component_key="ESTR")
         trades.append(dal.RateTradeDefinition_(instrument_id=name, instrument_type=dal.RateInstrumentType.IRS,
                                               trade_date=today, start_date=dal.Date_(2024, 2, 15), maturity_date=maturity,
                                               currency="EUR", terms=dal.IrsTradeTerms_(value=terms)))
@@ -291,6 +304,36 @@ def test_staged_unavailable_record_keeps_fit_and_reports_stage():
         assert source.available is False
         assert risk.buckets == ()
         assert risk.provenance_failures[0].reason == reason
+
+
+def test_shared_discount_portfolio_quote_risk_is_explicit_and_matches_six_buckets():
+    spec, trades = _staged_portfolio(shared_discount=True)
+    mode = dal.StagedQuoteRiskMode.SHARED_OIS_DISCOUNT
+    with pytest.raises(TypeError):
+        dal.CalibrateMultiCurveBundle(spec, mode)
+    with pytest.raises(TypeError):
+        dal.CalibrateMultiCurveBundle(spec, record_quote_risk=True, quote_risk_mode=mode)
+    legacy = dal.CalibrateMultiCurveBundle(spec, record_quote_risk=True)
+    assert "exactly two stages" in legacy.risk_record.unavailable_reason
+    fit = dal.CalibrateMultiCurveBundle(spec, quote_risk_mode=mode)
+    assert not fit.risk_record.unavailable_reason
+    components = {"ESTR": next(iter(fit.discountCurves_.values()))}
+    forecast_names = {"SEMIANNUAL": "Euribor6M", "QUARTERLY": "Euribor3M"}
+    components.update({forecast_names[str(tenor)]: curve for tenor, curve in fit.forwardCurves_.items()})
+    market = dal.RatePricingMarket_(valuation_time=dal.DateTime_(dal.Date_(2024, 1, 15), 10, 0),
+                                    result_currency="USD", curve_components=components)
+    config = dal.RateQuoteRiskProvenanceConfig_(calibration_id="EUR-calibration", component_key_by_parameter_block={
+        "stage:0": "ESTR", "stage:1": "Euribor6M", "stage:2": "Euribor3M",
+    })
+    source = dal.BuildStagedMultiCurveQuoteRiskProvenance(result=fit, bound_market=market, config=config)
+    del fit, spec
+    risk = dal.AggregateRatePortfolioQuoteRisk(trades=trades, market=market, provenances=[source])
+    assert not risk.provenance_failures
+    assert all(row.eligible for row in risk.meta)
+    assert tuple(b.quote_key for b in risk.buckets) == tuple(f"stage:{stage}:{quote}" for stage in range(3) for quote in range(2))
+    assert all(b.actual_pv_ccy == "EUR" for b in risk.buckets)
+    expected = (-1.207708627986019, -.5400027385358659, 140.0525017071242, 4.99621740507568, -31.12121928897058, -8.440072407413636)
+    assert tuple(b.dv01 for b in risk.buckets) == pytest.approx(expected, abs=1e-8, rel=0)
 
 
 def test_single_curve_quote_risk_exposes_immutable_provenance_and_unit_bearing_results():

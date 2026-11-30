@@ -17,6 +17,7 @@
 #include <dal/curve/ycimp.hpp>
 #include <dal/curve/yclogdf.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/recording.hpp>
 #include <dal/math/matrix/banded.hpp>
 #include <dal/math/matrix/matrixarithmetic.hpp>
 #include <dal/math/matrix/squarematrix.hpp>
@@ -29,6 +30,8 @@
 #include <dal/utilities/functionals.hpp>
 #include <dal/utilities/numerics.hpp>
 #include <exception>
+#include <future>
+#include <limits>
 #include <memory>
 #include <new>
 #include <typeinfo>
@@ -45,6 +48,7 @@ namespace Dal {
 #include <dal/auto/MG_CurveParameterization_enum.inc>
 #include <dal/auto/MG_CurveSolveMode_enum.inc>
 #include <dal/auto/MG_LogDfScheme_enum.inc>
+#include <dal/auto/MG_StagedQuoteRiskMode_enum.inc>
 
     namespace {
         constexpr int MAX_RELEVANT_DATES_PER_INSTRUMENT = 2;
@@ -700,6 +704,28 @@ namespace Dal {
             return StageComponentRejection(stage, record);
         }
 
+        String_ SharedDiscountRejection(const CurveCalibrationSpec_& stage,
+                                        const MultiCurveCalibrationResult_& fitted,
+                                        const StagedMultiCurveCalibrationRecord_& record) {
+            if (stage.targetCollateral_ != CollateralType_::Value_::OIS)
+                return "Shared discount quote risk requires OIS collateral at every stage";
+            if (stage.calibrateDiscountCurve_)
+                return {};
+            if (stage.today_ != record.stages_.front().spec_.today_)
+                return "Shared discount quote risk requires one valuation date";
+            if (fitted.forwardCurves_.count(stage.targetTenor_))
+                return "Duplicate forecast tenor in shared discount quote risk: " + String_(stage.targetTenor_.String());
+            return {};
+        }
+
+        void ValidateSharedDiscountCondition(const StagedQuoteRiskBlock_& block, StagedQuoteRiskMode_ mode) {
+            if (mode == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT) {
+                const double reciprocalCondition = block.factor_.Diagnostics().reciprocalConditionInfinity_;
+                REQUIRE(std::isfinite(reciprocalCondition) && reciprocalCondition > 64. * std::numeric_limits<double>::epsilon(),
+                        "Ill-conditioned staged residual Jacobian: reciprocal condition " + String::FromDouble(reciprocalCondition));
+            }
+        }
+
         void CaptureStageBlock(const CurveDefinition_& definition,
                                const Vector_<Handle_<YCInstrument_>>& ordered,
                                const CurveCalibrationDiagnostics_& diagnostics,
@@ -727,7 +753,9 @@ namespace Dal {
                         std::copy_n(entries.begin(), nx, cross.Row(row).begin());
                     std::copy_n(entries.begin() + nx, size, diagonal.Row(row).begin());
                 }
-                stage.quoteRiskBlock_ = std::make_shared<StagedQuoteRiskBlock_>(diagonal, std::move(cross), stage.residualRowByInput_);
+                auto block = std::make_shared<StagedQuoteRiskBlock_>(diagonal, std::move(cross), stage.residualRowByInput_);
+                ValidateSharedDiscountCondition(*block, record->mode_);
+                stage.quoteRiskBlock_ = std::move(block);
             } catch (const std::bad_alloc&) {
                 throw;
             } catch (const std::exception& e) {
@@ -791,6 +819,8 @@ namespace Dal {
                 SetUnavailable(record, stage->curveName_.empty() ? bundle.name_ : stage->curveName_,
                                "Staged quote risk requires a discount stage followed by a forward stage");
             ApplyStageDefaults(bundle, fitted, stage);
+            if (record->mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT && record->unavailableReason_.empty())
+                SetUnavailable(record, stage->curveName_, SharedDiscountRejection(*stage, fitted, *record));
             if (record->unavailableReason_.empty())
                 SetUnavailable(record, stage->curveName_, StageRiskRejection(bundle, *stage, *record));
         }
@@ -831,48 +861,73 @@ namespace Dal {
             Vector_<> solution_;
             Vector_<Handle_<YCInstrument_>> inputQuotes_;
         };
+        StagedQuoteRiskMode_ mode_;
         Vector_<Stage_> stages_;
 
-        explicit Capture_(const Vector_<CurveCalibrationStageRecord_>& fitted) {
+        Capture_(StagedQuoteRiskMode_ mode, const Vector_<CurveCalibrationStageRecord_>& fitted) : mode_(mode) {
             for (const auto& stage : fitted)
                 stages_.push_back({stage.curve_, stage.quoteRiskBlock_, stage.solution_, stage.spec_.instruments_});
         }
     };
 
     void StagedMultiCurveCalibrationRecord_::RequireMatchingCapture() const {
-        REQUIRE(capture_ && capture_->stages_.size() == stages_.size(), "QUOTE_RISK_STAGED_CAPTURE_MISMATCH");
+        REQUIRE(capture_ && capture_->mode_ == mode_ && capture_->stages_.size() == stages_.size(), "QUOTE_RISK_STAGED_CAPTURE_MISMATCH");
         for (size_t i = 0; i < stages_.size(); ++i) {
             const auto& fitted = capture_->stages_[i];
             const auto& stage = stages_[i];
-            REQUIRE(stage.quoteRiskBlock_ == fitted.block_ && stage.curve_ == fitted.curve_ && stage.solution_ == fitted.solution_ &&
+            REQUIRE(fitted.block_ && stage.quoteRiskBlock_ == fitted.block_ && stage.curve_ == fitted.curve_ && stage.solution_ == fitted.solution_ &&
                         stage.spec_.instruments_ == fitted.inputQuotes_ && stage.residualRowByInput_ == fitted.block_->residualRowByInput_,
                     "QUOTE_RISK_STAGED_CAPTURE_MISMATCH: " + stage.spec_.curveName_);
         }
     }
 
+    namespace {
+        void CheckRecordedStageCount(const MultiCurveCalibrationSpec_& spec, StagedMultiCurveCalibrationRecord_* riskRecord) {
+            if (riskRecord->mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT) {
+                if (spec.stages_.size() < 2)
+                    SetUnavailable(riskRecord, spec.name_, "Shared discount quote risk requires a discount stage and at least one forecast stage");
+            } else if (spec.stages_.size() != 2)
+                SetUnavailable(riskRecord, spec.name_, "Staged quote risk requires exactly two stages");
+        }
+
+        MultiCurveCalibrationResult_
+        CalibrateRecordedStages(const MultiCurveCalibrationSpec_& spec, StagedQuoteRiskMode_ mode, StagedMultiCurveCalibrationRecord_* riskRecord) {
+            MultiCurveCalibrationResult_ retval;
+            *riskRecord = {};
+            riskRecord->mode_ = mode;
+            CheckRecordedStageCount(spec, riskRecord);
+            for (auto stageSpec : spec.stages_) {
+                const bool previouslyUnavailable = !riskRecord->unavailableReason_.empty();
+                try {
+                    PrepareRecordedStage(spec, retval, &stageSpec, riskRecord);
+                    auto stageResult = CalibrateStage(stageSpec, CurveCalibrationOptions_(), riskRecord);
+                    riskRecord->stages_.back().curve_ = StoreStageResult(stageSpec, &stageResult, &retval);
+                } catch (const std::bad_alloc&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    StoreStageFailure(riskRecord, stageSpec.curveName_, e, previouslyUnavailable);
+                    break;
+                }
+            }
+            if (riskRecord->unavailableReason_.empty())
+                riskRecord->capture_ = std::make_shared<const StagedMultiCurveCalibrationRecord_::Capture_>(mode, riskRecord->stages_);
+            return retval;
+        }
+    } // namespace
+
     MultiCurveCalibrationResult_ CalibrateMultiCurve(const MultiCurveCalibrationSpec_& spec, StagedMultiCurveCalibrationRecord_* riskRecord) {
+        return CalibrateMultiCurve(spec, StagedQuoteRiskMode_::Value_::TWO_STAGE, riskRecord);
+    }
+
+    MultiCurveCalibrationResult_
+    CalibrateMultiCurve(const MultiCurveCalibrationSpec_& spec, StagedQuoteRiskMode_ mode, StagedMultiCurveCalibrationRecord_* riskRecord) {
         if (!riskRecord)
             return CalibrateMultiCurve(spec);
-        MultiCurveCalibrationResult_ retval;
-        *riskRecord = {};
-        if (spec.stages_.size() != 2)
-            SetUnavailable(riskRecord, spec.name_, "Staged quote risk requires exactly two stages");
-        for (auto stageSpec : spec.stages_) {
-            const bool previouslyUnavailable = !riskRecord->unavailableReason_.empty();
-            try {
-                PrepareRecordedStage(spec, retval, &stageSpec, riskRecord);
-                auto stageResult = CalibrateStage(stageSpec, CurveCalibrationOptions_(), riskRecord);
-                riskRecord->stages_.back().curve_ = StoreStageResult(stageSpec, &stageResult, &retval);
-            } catch (const std::bad_alloc&) {
-                throw;
-            } catch (const std::exception& e) {
-                StoreStageFailure(riskRecord, stageSpec.curveName_, e, previouslyUnavailable);
-                break;
-            }
-        }
-        if (riskRecord->unavailableReason_.empty())
-            riskRecord->capture_ = std::make_shared<const StagedMultiCurveCalibrationRecord_::Capture_>(riskRecord->stages_);
-        return retval;
+        const bool sharedDiscount = mode == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT;
+        REQUIRE(sharedDiscount || mode == StagedQuoteRiskMode_::Value_::TWO_STAGE, "Invalid staged quote risk mode");
+        if (sharedDiscount && AAD::HasCallerRecording())
+            return std::async(std::launch::async, [&] { return CalibrateRecordedStages(spec, mode, riskRecord); }).get();
+        return CalibrateRecordedStages(spec, mode, riskRecord);
     }
 
 } // namespace Dal

@@ -795,6 +795,10 @@ namespace {
             .value("EXACT", CurveSolveMode_::Value_::EXACT)
             .value("APPROXIMATE", CurveSolveMode_::Value_::APPROXIMATE);
 
+        py::enum_<StagedQuoteRiskMode_::Value_>(m, "StagedQuoteRiskMode")
+            .value("TWO_STAGE", StagedQuoteRiskMode_::Value_::TWO_STAGE)
+            .value("SHARED_OIS_DISCOUNT", StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT);
+
         py::enum_<CurveParameterization_::Value_>(m, "CurveParameterization")
             .value("PIECEWISE_LINEAR_FWD", CurveParameterization_::Value_::PIECEWISE_LINEAR_FWD)
             .value("PIECEWISE_CONSTANT_FWD", CurveParameterization_::Value_::PIECEWISE_CONSTANT_FWD)
@@ -1588,6 +1592,15 @@ namespace {
                 return CalibrateMultiCurveBundle(spec, recordQuoteRisk);
             },
             py::arg("spec"), py::kw_only(), py::arg("record_quote_risk") = false);
+
+        m.def(
+            "CalibrateMultiCurveBundle",
+            [](MultiCurveCalibrationSpec_ spec, StagedQuoteRiskMode_::Value_ quoteRiskMode) {
+                py::gil_scoped_release release;
+                RunCurveCalibrationGilBarrierForTesting();
+                return CalibrateMultiCurveBundle(spec, StagedQuoteRiskMode_(quoteRiskMode));
+            },
+            py::arg("spec"), py::kw_only(), py::arg("quote_risk_mode"));
     }
 
     void init_bindings_curve_xccy(py::module_& m) {

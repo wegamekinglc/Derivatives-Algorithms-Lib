@@ -16,4 +16,5 @@ install(TARGETS rate_risk_perf
         )
 
 add_test(NAME rate_risk_perf COMMAND rate_risk_perf)
-set_tests_properties(rate_risk_perf PROPERTIES LABELS "benchmark")
+add_test(NAME rate_risk_staged_multicurve COMMAND rate_risk_perf --staged-multicurve)
+set_tests_properties(rate_risk_perf rate_risk_staged_multicurve PROPERTIES LABELS "benchmark")

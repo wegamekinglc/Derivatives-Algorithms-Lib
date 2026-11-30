@@ -97,6 +97,17 @@ result is handle StorableMultiCurveCalibrationResult
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
+public Calibrate_MultiCurveWithSharedDiscountRisk
+    Fit an OIS discount curve and distinct forecast tenors with staged quote risk
+&inputs
+stages is handle[]
+    CURVECALIBRATIONSTAGE.NEW handles in calibration order, beginning with the OIS discount stage
+&outputs
+result is handle StorableMultiCurveCalibrationResult
+    Fitted bundle and shared discount quote risk record
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
 public MultiCurveCalibrationResult_Get_Curve
     Extract a fitted curve for use in RATEPRICINGMARKET.NEW
 &inputs
@@ -302,28 +313,40 @@ namespace Dal {
             REQUIRE(result.unfittedRoutes_.count(key), "Requested route is absent from the calibrated bundle");
             return Handle_<Storable_>(new StorableUnfittedCurve_(result.val_.riskRecord_->unavailableStage_));
         }
+        MultiCurveCalibrationSpec_ ReadMultiCurveStages(const Vector_<Handle_<Storable_>>& stages) {
+            REQUIRE(!stages.empty(), "At least one calibration stage is required");
+            MultiCurveCalibrationSpec_ spec;
+            spec.stages_.reserve(stages.size());
+            for (const auto& input : stages) {
+                const auto stage = handle_cast<StorableCurveCalibrationSpec_>(input);
+                REQUIRE(stage, "Expected a CURVECALIBRATIONSTAGE.NEW handle");
+                spec.stages_.push_back(stage->val_);
+            }
+            const auto& first = spec.stages_.front();
+            spec.ccy_ = first.ccy_;
+            spec.liborBasis_ = first.liborBasis_;
+            const String_ bundleBasis(first.liborBasis_.String());
+            for (int i = 1; i < static_cast<int>(spec.stages_.size()); ++i) {
+                const auto& stage = spec.stages_[i];
+                REQUIRE(bundleBasis == stage.liborBasis_.String(), "CALIBRATE.MULTICURVE requires one liborBasis. stage:" + String::FromInt(i) +
+                                                                       " (" + stage.curveName_ + ") uses " + stage.liborBasis_.String() +
+                                                                       " and stage:0 (" + first.curveName_ + ") uses " + bundleBasis);
+            }
+            return spec;
+        }
     } // namespace
 
     void
     Calibrate_MultiCurve(const Vector_<Handle_<Storable_>>& stages, bool recordQuoteRisk, Handle_<StorableMultiCurveCalibrationResult_>* result) {
-        REQUIRE(!stages.empty(), "At least one calibration stage is required");
-        MultiCurveCalibrationSpec_ spec;
-        for (const auto& input : stages) {
-            const auto stage = handle_cast<StorableCurveCalibrationSpec_>(input);
-            REQUIRE(stage, "Expected a CURVECALIBRATIONSTAGE.NEW handle");
-            spec.stages_.push_back(stage->val_);
-        }
-        const auto& first = spec.stages_.front();
-        spec.ccy_ = first.ccy_;
-        spec.liborBasis_ = first.liborBasis_;
-        const String_ bundleBasis(first.liborBasis_.String());
-        for (int i = 1; i < static_cast<int>(spec.stages_.size()); ++i) {
-            const auto& stage = spec.stages_[i];
-            REQUIRE(bundleBasis == stage.liborBasis_.String(),
-                    "CALIBRATE.MULTICURVE requires one liborBasis. stage:" + String::FromInt(i) + " (" + stage.curveName_ + ") uses " +
-                        stage.liborBasis_.String() + " and stage:0 (" + first.curveName_ + ") uses " + bundleBasis);
-        }
+        const auto spec = ReadMultiCurveStages(stages);
         result->reset(new StorableMultiCurveCalibrationResult_(CalibrateMultiCurveBundle(spec, recordQuoteRisk), spec.stages_));
+    }
+
+    void Calibrate_MultiCurveWithSharedDiscountRisk(const Vector_<Handle_<Storable_>>& stages,
+                                                    Handle_<StorableMultiCurveCalibrationResult_>* result) {
+        const auto spec = ReadMultiCurveStages(stages);
+        auto fitted = CalibrateMultiCurveBundle(spec, StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT);
+        result->reset(new StorableMultiCurveCalibrationResult_(std::move(fitted), spec.stages_));
     }
 
     void MultiCurveCalibrationResult_Get_Curve(const Handle_<StorableMultiCurveCalibrationResult_>& result,
@@ -336,6 +359,7 @@ namespace Dal {
                                     : StagedCurveHandle(*result, result->val_.forwardCurves_, PeriodLength_(route));
     }
 #ifdef _WIN32
+#include <dal-excel/auto/MG_Calibrate_MultiCurveWithSharedDiscountRisk_public.inc>
 #include <dal-excel/auto/MG_Calibrate_MultiCurve_public.inc>
 #include <dal-excel/auto/MG_Calibrate_SingleCurve_public.inc>
 #include <dal-excel/auto/MG_CalibrationResult_Get_Curve_public.inc>

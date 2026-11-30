@@ -18,6 +18,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-01
 
+- Curve risk for same-currency portfolios supports multiple forecast tenors
+  sharing one OIS discount curve in C++, Python and Excel.
+  [Sequential multi-curve calibration](docs/yield-curves/construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting)
 - Price Bermudan and American vanilla options from a certified market
   local-volatility grid in C++, Python and Excel, with exercise regions and
   numerical diagnostics. [Market local volatility PDE](docs/methodology/pde/early-exercise.md#market-local-volatility)

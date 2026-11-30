@@ -1158,6 +1158,9 @@ For a sequential discount and forward fit, call
 with the fitted curves. Pass the result to
 `BuildStagedMultiCurveQuoteRiskProvenance(result=fit, bound_market=market, config=config)`.
 Bind `stage:0` and `stage:1` to the corresponding market component keys.
+For distinct forecast tenors sharing one OIS discount curve, call
+`CalibrateMultiCurveBundle(spec, quote_risk_mode=StagedQuoteRiskMode.SHARED_OIS_DISCOUNT)`
+and bind every `stage:s` key in calibration order.
 The read-only `fit.risk_record` exposes `unavailable_stage` and
 `unavailable_reason` and is `None` when capture is omitted.
 
