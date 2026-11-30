@@ -488,15 +488,28 @@ namespace Dal::AAD {
             return true;
         }
 
-        void GeneratePathWithState(const Vector_<>& gaussian, Scenario_<T_>* path, T_* state, size_t statePrefix) const {
+        template <bool AMC_ = false>
+        void GeneratePathWithState(const Vector_<>& gaussian,
+                                   Scenario_<T_>* path,
+                                   T_* state,
+                                   size_t statePrefix,
+                                   const Vector_<size_t>* stateSamples = nullptr,
+                                   Vector_<T_>* states = nullptr) const {
             T_ logNumeraire(0.0);
             const T_ zeroSpot(0.0);
             size_t gaussianSlot = 0;
+            size_t stateSlot = 0;
             for (size_t i = 0; i < productTimeLine_.size(); ++i) {
                 const auto& step = steps_[i];
                 if (step.advances_) {
                     AdvancePath(step, &gaussian[gaussianSlot], state, &logNumeraire);
                     gaussianSlot += NumFactors();
+                }
+                if constexpr (AMC_) {
+                    if (stateSlot < stateSamples->size() && (*stateSamples)[stateSlot] == i) {
+                        (*states)[stateSlot] = *state;
+                        ++stateSlot;
+                    }
                 }
                 auto& sample = (*path)[i];
                 sample.spot_ = zeroSpot;
@@ -728,6 +741,7 @@ namespace Dal::AAD {
 
         [[nodiscard]] size_t NumAssets() const override { return 0; }
         [[nodiscard]] size_t NumFactors() const override { return factorNames_.size(); }
+        [[nodiscard]] const String_& Currency() const { return currency_; }
         [[nodiscard]] bool SupportsBrownianBridge() const override { return true; }
         [[nodiscard]] std::optional<Date_> EvaluationDate() const override { return evaluationDate_; }
         [[nodiscard]] bool SupportsDiscountFactors() const override { return true; }
@@ -854,6 +868,15 @@ namespace Dal::AAD {
                 std::fill(state.begin(), state.end(), T_(0.0));
                 GeneratePathWithState(gaussian, path, &state[0], NumFactors());
             }
+        }
+
+        void GenerateAmcPath(const Vector_<>& gaussian, Scenario_<T_>* path, const Vector_<size_t>& stateSamples, Vector_<T_>* states) const {
+            REQUIRE(NumFactors() == 1 && gaussian.size() == SimDim() && path && path->size() == productTimeLine_.size() && states,
+                    "InvalidGSRPath: AMC requires a single factor and a matching scenario");
+            REQUIRE(stateSamples.empty() || stateSamples.back() < path->size(), "InvalidGSRPath: AMC state sample outside the timeline");
+            states->Resize(stateSamples.size());
+            T_ state(0.0);
+            GeneratePathWithState<true>(gaussian, path, &state, 0, &stateSamples, states);
         }
     };
 } // namespace Dal::AAD

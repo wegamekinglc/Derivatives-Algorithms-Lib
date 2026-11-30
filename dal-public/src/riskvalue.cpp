@@ -2,6 +2,7 @@
 #include <type_traits>
 
 #include <dal/platform/platform.hpp>
+#include <dal/script/amc.hpp>
 #include <dal/script/blockedreplay.hpp>
 #include <dal/script/replayadmission.hpp>
 #include <dal/storage/globals.hpp>
@@ -48,12 +49,12 @@ namespace Dal {
                          "InvalidRiskResult: prepared input coordinate changed; input=" + before[index].id_, ScriptError_);
         }
 
-        String_ RiskMethod(const Script::PreparedScript_& prepared) {
+        String_ RiskMethod(const Script::PreparedScript_& prepared, bool exercise) {
             if (prepared.AllExpired())
                 return "Expired";
             if (!prepared.Simulation().enableAad_)
                 return "PriceOnly";
-            if (prepared.Product().ContainsExercise() && prepared.Simulation().lsmcPolicyRiskMode_ == "RetrainedBump")
+            if (exercise && prepared.Simulation().lsmcPolicyRiskMode_ == "RetrainedBump")
                 return "NativeAADWithRetrainedPolicySecant";
             return "NativeAAD";
         }
@@ -61,9 +62,9 @@ namespace Dal {
         Script::RiskResultProvenance_
         Provenance(const Script::PreparedScript_& prepared, const ScriptProductData_& product, const ModelData_& model, int paths) {
             const auto& simulation = prepared.Simulation();
-            const bool exercise = prepared.Product().ContainsExercise();
+            const bool exercise = product.HasAmcSource() || prepared.Product().ContainsExercise();
             Script::RiskResultProvenance_ provenance;
-            provenance.method_ = RiskMethod(prepared);
+            provenance.method_ = RiskMethod(prepared, exercise);
             provenance.modelType_ = model.Type();
             provenance.evaluationDate_ = prepared.EvaluationDate();
             Script::RiskExecutionSnapshot_ execution;
@@ -78,6 +79,8 @@ namespace Dal {
             execution.fixingSource_ = Script::FixingSourceKind(prepared.Settings());
             execution.modelSnapshotJson_ = JSON::WriteString(model);
             execution.observations_ = Detail::CaptureScriptRiskObservations(prepared);
+            execution.amcExerciseHistoryThrough_ = prepared.Settings().amcExerciseHistoryThrough_;
+            execution.amcExercisedStream_ = prepared.Settings().amcExercisedStream_;
             provenance.execution_ = std::move(execution);
             return provenance;
         }
@@ -282,6 +285,31 @@ namespace Dal {
                                                   const Script::RiskRequest_& request,
                                                   const ScriptValuationSettings_& valuation,
                                                   const MonteCarloSettings_& simulation) {
+        if (product && product->HasAmcSource()) {
+            XGLOBAL::ValuationMutationGuard_ valuationGuard;
+            REQUIRE2(numPath > 0, "InvalidPathCount: number of Monte Carlo paths must be positive", ScriptError_);
+            const auto source = Script::ParseAmcSource(*product);
+            Detail::CheckScriptValuationInputs(product, modelData);
+            auto execution = simulation;
+            if (!execution.secondOrderInputs_.empty())
+                execution.enableAad_ = true;
+            const auto settings = Script::ResolveValuationSettings(valuation);
+            Script::ScriptProduct_ parsed(source->dates_, source->events_);
+            parsed.IndexVariables();
+            const auto model = CreateModel<double>(modelData);
+            const auto axis = InputAxis(*model, parsed);
+            const auto planned = Script::PlanScalarRiskRequest(axis, request, execution.enableAad_);
+            Script::RiskResultProvenance_ provenance;
+            provenance.method_ = "Expired";
+            provenance.modelType_ = modelData->Type();
+            provenance.evaluationDate_ = settings.evaluationDate_;
+            const auto result = Script::MCAmericanCashflowSimulation(*product, *source, modelData, static_cast<size_t>(numPath), settings, execution,
+                                                                     {}, nullptr, nullptr, [&](const auto& prepared) {
+                                                                         CheckPreparedAxis(axis, InputAxis(*model, prepared.Product()));
+                                                                         provenance = Provenance(prepared, *product, *modelData, numPath);
+                                                                     });
+            return Script::ProjectMonteCarloRiskResult(result, numPath, axis, planned, provenance);
+        }
         return EvaluateScriptRisk(product, modelData, numPath, request, valuation, simulation,
                                   [&](const auto& prepared, auto* model, const auto& modelCopy, const auto& execution, const auto& axis,
                                       const auto& planned, const auto& provenance, size_t) {

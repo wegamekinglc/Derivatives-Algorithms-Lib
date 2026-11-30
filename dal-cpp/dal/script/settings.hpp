@@ -67,6 +67,8 @@ namespace Dal {
             TodayFixingPolicy_ todayFixingPolicy_ = TodayFixingPolicy_::Value_::MODEL;
             std::optional<Date_> evaluationDate_;
             Handle_<MarketFixingSnapshot_> fixings_;
+            std::optional<Date_> amcExerciseHistoryThrough_;
+            String_ amcExercisedStream_;
         };
 
         Date_ CaptureScriptEvaluationDate();

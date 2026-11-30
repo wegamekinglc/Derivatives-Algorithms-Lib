@@ -68,7 +68,9 @@ void init_bindings_risk(py::module_& m) {
         .def_property_readonly("today_fixing_policy", [](const RiskExecutionSnapshot_& value) { return Text(value.todayFixingPolicy_); })
         .def_property_readonly("fixing_source", [](const RiskExecutionSnapshot_& value) { return Text(value.fixingSource_); })
         .def_property_readonly("model_snapshot_json", [](const RiskExecutionSnapshot_& value) { return Text(value.modelSnapshotJson_); })
-        .def_property_readonly("observations", [](const RiskExecutionSnapshot_& value) { return CopyRiskVector(value.observations_); });
+        .def_property_readonly("observations", [](const RiskExecutionSnapshot_& value) { return CopyRiskVector(value.observations_); })
+        .def_property_readonly("amc_exercise_history_through", [](const RiskExecutionSnapshot_& value) { return value.amcExerciseHistoryThrough_; })
+        .def_property_readonly("amc_exercised_stream", [](const RiskExecutionSnapshot_& value) { return Text(value.amcExercisedStream_); });
 
     py::class_<RiskResultProvenance_>(m, "RiskResultProvenance_")
         .def_property_readonly("method", [](const RiskResultProvenance_& value) { return Text(value.method_); })

@@ -173,6 +173,8 @@ a supported equity or rate model output.
 | Product         | `regression_features`       | No explicit states                              | Up to three semicolon-separated model-supported EQ/IR indices or `VAR[name]` |
 | Valuation       | `evaluation_date`           | Capture global date at each Value/Explain entry | Valid integral Excel date serial                                             |
 | Valuation       | `today_fixing`              | `Model`                                         | Exact text `Model` or `RequireHistorical`                                    |
+| Valuation       | `amc_exercise_history_through` | Omitted                                       | Integral Excel date serial covering processed physical exercise dates         |
+| Valuation       | `amc_exercised_stream`       | Omitted                                         | Name of the physically exercised stream                                     |
 | Simulation      | `method`                    | `sobol`                                         | Text `sobol`, `mrg32`, or `irn`                                              |
 | Simulation      | `normal_precision`          | `Default`                                       | Exact text `Default`, `Fast`, or `Precise`                                   |
 | Simulation      | `use_bb`                    | `FALSE`                                         | Excel boolean or numeric 0/1                                                 |
@@ -355,6 +357,11 @@ constructs no model, and starts no workers. It has no valuation phase and does
 not establish pricing readiness; even empty or definitions-only products can
 be described.
 
+Physical `STREAM` products return `dal.script-amc-product/1` with their
+candidate streams, coupons, exercise dates, and PV query rows. The
+[physical exercise example](../models/gaussian-short-rate.md#physical-exercise-into-cash-flows)
+shows how to enter the product table and record actual exercise history.
+
 `SCRIPTVALUATION.EXPLAIN` returns `dal.script-valuation/1` from one fresh
 default price preparation: Sobol, no bridge/AAD, smoothing 0.01, compiled execution.
 It accepts no path count or simulation settings. It can initialize a model,
@@ -379,8 +386,10 @@ an `uncertainty` object with budgets, seeds, replicate means and error, and
 one `exercise_events` entry per exercise date with the selected degree, basis,
 solver, effective rank, fallback reason, validation MSE, regressor index,
 in-the-money condition-true path count, frozen coefficients,
-degenerate flag and reason, and the exercise rate. Products without `EXERCISE`
-skip the simulation run and return an empty `exercise_events` array. `enable_aad` settings are rejected with
+degenerate flag and reason, and the exercise rate. Physical streams also report
+their dated `PV(stream)` observations in `cashflow_pv_queries`. Products with
+no exercise events skip the simulation run and return an empty
+`exercise_events` array. `enable_aad` settings are rejected with
 `UnsupportedExecutionMode`; `compiled` selects the engine for the run.
 
 Both functions return one column of text, with no header or row-number column.

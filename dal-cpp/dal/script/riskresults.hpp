@@ -49,6 +49,8 @@ namespace Dal::Script {
         String_ fixingSource_;
         String_ modelSnapshotJson_;
         Vector_<RiskObservationSnapshot_> observations_;
+        std::optional<Date_> amcExerciseHistoryThrough_;
+        String_ amcExercisedStream_;
     };
 
     struct RiskResultProvenance_ {

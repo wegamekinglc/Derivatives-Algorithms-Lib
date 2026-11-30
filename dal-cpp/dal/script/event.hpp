@@ -285,22 +285,22 @@ namespace Dal::Script {
         Vector_<Cell_> eventDates_;
         Vector_<String_> eventDesc_;
         ScriptProductSettings_ settings_;
+        bool hasAmcSource_;
 
     public:
         ScriptProductData_(const String_& name, const Vector_<Cell_>& dates, const Vector_<String_>& events)
             : ScriptProductData_(name, dates, events, {}) {}
-        ScriptProductData_(const String_& name, const Vector_<Cell_>& dates, const Vector_<String_>& events, const ScriptProductSettings_& settings)
-            : Storable_("ScriptProduct", name), eventDates_(dates), eventDesc_(events), settings_(settings) {
-            REQUIRE2(dates.size() == events.size(),
-                     "InvalidSetting: dates.size=" + String_(std::to_string(dates.size())) +
-                         "; events.size=" + String_(std::to_string(events.size())) + "; expected equal lengths",
-                     ScriptError_);
-        }
+        ScriptProductData_(const String_& name, const Vector_<Cell_>& dates, const Vector_<String_>& events, const ScriptProductSettings_& settings);
         void Write(Archive::Store_& dst) const override;
+        [[nodiscard]] bool HasAmcSource() const { return hasAmcSource_; }
         [[nodiscard]] const ScriptProductSettings_& Settings() const { return settings_; }
         [[nodiscard]] const Vector_<Cell_>& Dates() const { return eventDates_; }
         [[nodiscard]] const Vector_<String_>& EventTexts() const { return eventDesc_; }
-        [[nodiscard]] ScriptProduct_ Product() const { return {eventDates_, eventDesc_, ""}; }
+        [[nodiscard]] ScriptProduct_ Product() const {
+            REQUIRE2(!hasAmcSource_, "UnsupportedAmcExecution: STREAM products require the cash-flow simulation or product description entry point",
+                     ScriptError_);
+            return {eventDates_, eventDesc_, ""};
+        }
     };
 
     // Keep tree AAD execution in core to avoid expanding recording loops in public callers.

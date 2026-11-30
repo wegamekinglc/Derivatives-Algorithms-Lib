@@ -1,0 +1,942 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+
+#include <dal/model/factory.hpp>
+#include <dal/platform/platform.hpp>
+#include <dal/script/amc.hpp>
+#include <dal/script/detail/lsmcsecondorder.hpp>
+#include <dal/script/lsmc.hpp>
+#include <dal/script/simulation.hpp>
+
+namespace Dal::Script {
+    namespace {
+        constexpr size_t BASIS_FEATURES = 3;
+
+        struct Position_ {
+            std::optional<size_t> selected_;
+            Vector_<AmcExercise_> remaining_;
+        };
+
+        Position_ Position(const AmcSource_& source, const ScriptValuationSettings_& valuation) {
+            const Date_ today = *valuation.evaluationDate_;
+            const auto firstLive = std::upper_bound(source.exercises_.begin(), source.exercises_.end(), today,
+                                                    [](const Date_& date, const AmcExercise_& exercise) { return date < exercise.date_; });
+            const auto historyThrough = valuation.amcExerciseHistoryThrough_;
+            REQUIRE2(!historyThrough || (historyThrough->IsValid() && *historyThrough <= today),
+                     "InvalidAmcExerciseHistory: exercise history must end on a valid date no later than valuation", ScriptError_);
+            if (!valuation.amcExercisedStream_.empty()) {
+                REQUIRE2(historyThrough, "MissingAmcExerciseHistory: an exercised stream requires an exercise history cutoff", ScriptError_);
+                const auto selected = std::find_if(source.exercises_.begin(), firstLive, [&](const AmcExercise_& exercise) {
+                    return exercise.date_ <= *historyThrough && source.streams_[exercise.stream_].name_ == valuation.amcExercisedStream_;
+                });
+                REQUIRE2(selected != firstLive,
+                         "InvalidAmcExerciseHistory: the exercised stream was not eligible by the history cutoff: " + valuation.amcExercisedStream_,
+                         ScriptError_);
+                return {selected->stream_, {}};
+            }
+            REQUIRE2(firstLive == source.exercises_.begin() || (historyThrough && *historyThrough >= (firstLive - 1)->date_),
+                     "MissingAmcExerciseHistory: record elections through the last exercise on or before the valuation date", ScriptError_);
+            return {std::nullopt, Vector_<AmcExercise_>(firstLive, source.exercises_.end())};
+        }
+
+        Vector_<char> ActiveStreams(const AmcSource_& source, const Position_& position) {
+            Vector_<char> active(source.streams_.size(), 0);
+            if (position.selected_)
+                active[*position.selected_] = 1;
+            for (const auto& exercise : position.remaining_)
+                active[exercise.stream_] = 1;
+            return active;
+        }
+
+        ScriptProductData_ Lower(const ScriptProductData_& data,
+                                 const AmcSource_& source,
+                                 const Vector_<char>& coupons,
+                                 std::optional<size_t> queryRow = std::nullopt,
+                                 bool preserveRiskAxes = false) {
+            Vector_<Cell_> dates;
+            Vector_<String_> events;
+            Vector_<char> ignoredQueries;
+            if (!source.pvs_.empty()) {
+                ignoredQueries.Resize(source.dates_.size());
+                for (const auto& query : source.pvs_)
+                    ignoredQueries[query.loweredRow_] = query.loweredRow_ != queryRow;
+            }
+            for (size_t row = 0; row < source.dates_.size(); ++row) {
+                if ((!ignoredQueries.empty() && ignoredQueries[row]) || (source.rowCoupons_[row] && !coupons[*source.rowCoupons_[row]]))
+                    continue;
+                dates.push_back(source.dates_[row]);
+                events.push_back(source.events_[row]);
+            }
+            if (preserveRiskAxes && std::any_of(coupons.begin(), coupons.end(), [](char keep) { return !keep; })) {
+                ScriptProduct_ full(source.dates_, source.events_);
+                full.IndexVariables();
+                std::optional<size_t> first;
+                for (size_t row = 0; row < dates.size(); ++row)
+                    if (Cell::IsDate(dates[row]) && (!first || Cell::ToDate(dates[row]) < Cell::ToDate(dates[*first])))
+                        first = row;
+                if (first) {
+                    String_ names;
+                    for (const auto& name : full.ConstVarNames())
+                        names += "AMC_INTERNAL_RISK = " + name + " ";
+                    events[*first] = names + events[*first];
+                }
+            }
+            return ScriptProductData_(data.Name(), dates, events, data.Settings());
+        }
+
+        template <class T_> std::unique_ptr<AAD::GSR_<T_>> MakeGsr(const Handle_<ModelData_>& data) {
+            auto model = CreateModel<T_>(data);
+            auto* gsr = dynamic_cast<AAD::GSR_<T_>*>(model.get());
+            REQUIRE2(gsr && gsr->NumFactors() == 1, "UnsupportedAmcModel: EXERCISE INTO requires one-factor GSR", ScriptError_);
+            model.release();
+            return std::unique_ptr<AAD::GSR_<T_>>(gsr);
+        }
+
+        size_t VariableSlot(const ScriptProduct_& product, const String_& variable) {
+            const auto& names = product.VarNames();
+            const auto found = std::find(names.begin(), names.end(), variable);
+            REQUIRE2(found != names.end(), "InvalidAmcCashflow: unbound cash-flow variable " + variable, ScriptError_);
+            return static_cast<size_t>(found - names.begin());
+        }
+
+        struct ExercisePlan_ {
+            Date_ date_;
+            size_t sourceRow_;
+            size_t streamSlot_;
+            Vector_<size_t> knownSlots_;
+        };
+
+        struct CashflowPlan_ {
+            Vector_<size_t> stateSamples_;
+            Vector_<ExercisePlan_> exercises_;
+            std::optional<size_t> selectedSlot_;
+        };
+
+        bool StochasticKnown(const AmcCoupon_& coupon, const Date_& valuation, const Date_& observation) {
+            if (!coupon.containsFixing_ || coupon.paymentDate_ <= observation)
+                return false;
+            const bool knownMarketState = std::any_of(coupon.fixings_.begin(), coupon.fixings_.end(), [&](const AmcFixing_& fixing) {
+                return fixing.date_ >= valuation && fixing.date_ <= observation;
+            });
+            REQUIRE2(!knownMarketState || std::all_of(coupon.fixings_.begin(), coupon.fixings_.end(),
+                                                      [&](const AmcFixing_& fixing) { return fixing.date_ <= observation; }),
+                     "UnsupportedAmcCouponState: a coupon uses both retained and future fixings at a decision; source row " +
+                         String_(std::to_string(coupon.sourceRow_)),
+                     ScriptError_);
+            return knownMarketState;
+        }
+
+        CashflowPlan_ Plan(const PreparedScript_& prepared, const AmcSource_& source, const Position_& position) {
+            CashflowPlan_ ret;
+            if (position.selected_)
+                ret.selectedSlot_ = VariableSlot(prepared.Product(), source.streams_[*position.selected_].name_);
+            const auto& samples = prepared.Plan().SampleDates();
+            for (auto it = position.remaining_.begin(); it != position.remaining_.end(); ++it) {
+                const auto& exercise = *it;
+                const auto sample = std::lower_bound(samples.begin(), samples.end(), exercise.date_);
+                REQUIRE2(sample != samples.end() && *sample == exercise.date_, "InvalidAmcCashflow: exercise event missing from the model grid",
+                         ScriptError_);
+                ret.stateSamples_.push_back(static_cast<size_t>(sample - samples.begin()));
+                ExercisePlan_ day{exercise.date_, exercise.sourceRow_, VariableSlot(prepared.Product(), source.streams_[exercise.stream_].name_), {}};
+                for (const auto& coupon : source.coupons_) {
+                    if (std::any_of(it, position.remaining_.end(), [&](const AmcExercise_& future) { return future.stream_ == coupon.stream_; }) &&
+                        StochasticKnown(coupon, prepared.EvaluationDate(), exercise.date_))
+                        day.knownSlots_.push_back(VariableSlot(prepared.Product(), coupon.variable_));
+                }
+                ret.exercises_.push_back(std::move(day));
+            }
+            return ret;
+        }
+
+        struct PathCounts_ {
+            size_t training_;
+            size_t validation_;
+            size_t replicates_;
+
+            size_t PricingOffset() const { return training_ + validation_; }
+        };
+
+        PathCounts_ PathCounts(const MonteCarloSettings_& settings, size_t pricing, bool live) {
+            const size_t training = live ? (settings.lsmcTrainingPaths_ ? static_cast<size_t>(*settings.lsmcTrainingPaths_) : pricing) : 0;
+            const size_t validation = live ? static_cast<size_t>(settings.lsmcValidationPaths_.value_or(0)) : 0;
+            const size_t replicates = static_cast<size_t>(settings.lsmcRqmcReplicates_.value_or(1));
+            const size_t limit = std::numeric_limits<uint32_t>::max();
+            REQUIRE2(pricing > 0 && training <= limit && validation <= limit - training && pricing <= (limit - training - validation) / replicates,
+                     "InvalidPathCount: EXERCISE INTO training, validation and pricing exceed the Sobol sequence", ScriptError_);
+            return {training, validation, replicates};
+        }
+
+        std::optional<uint64_t> ScrambleKey(const MonteCarloSettings_& settings, bool pricing, size_t replicate = 0) {
+            if (!settings.lsmcRqmcReplicates_)
+                return std::nullopt;
+            const int seed = pricing ? settings.lsmcPricingSeed_.value_or(0) : settings.lsmcTrainingSeed_.value_or(0);
+            return (static_cast<uint64_t>(pricing) << 63) | (static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(replicate);
+        }
+
+        template <class T_> class Paths_ {
+            const CashflowPlan_& plan_;
+            const AAD::GSR_<T_>& model_;
+            std::unique_ptr<Random_> random_;
+            Vector_<> gaussians_;
+
+        public:
+            Scenario_<T_> path_;
+            Vector_<T_> states_;
+
+            Paths_(const PreparedScript_& prepared,
+                   const CashflowPlan_& plan,
+                   const AAD::GSR_<T_>& model,
+                   std::optional<uint64_t> scrambleKey,
+                   size_t offset)
+                : plan_(plan), model_(model),
+                  random_(CreateRNG(
+                      prepared.Simulation().rsg_, model, prepared.Simulation().useBb_, scrambleKey, prepared.Simulation().normalPrecision_)),
+                  gaussians_(model.SimDim()), states_(plan.stateSamples_.size()) {
+                AllocatePath(prepared.DefLine(), path_);
+                if (random_)
+                    random_->SkipTo(offset);
+            }
+
+            void Generate() {
+                if (random_)
+                    random_->FillNormal(&gaussians_);
+                if (plan_.stateSamples_.empty())
+                    model_.GeneratePath(gaussians_, &path_);
+                else
+                    model_.GenerateAmcPath(gaussians_, &path_, plan_.stateSamples_, &states_);
+                ValidateSimulationPath(path_);
+            }
+        };
+
+        template <class T_, class E_> void Evaluate(const PreparedScript_& prepared, const Scenario_<T_>& path, E_* evaluator, bool fuzzy) {
+            if constexpr (std::is_same_v<E_, EvalState_<T_>>)
+                prepared.CompiledProgram(fuzzy).Evaluate(path, *evaluator);
+            else
+                prepared.Evaluate(path, *evaluator);
+        }
+
+        template <class T_, class F_> void WithEvaluator(const PreparedScript_& prepared, const F_& work) {
+            if (prepared.Simulation().compiled_.value_or(DEFAULT_COMPILED)) {
+                auto evaluator = prepared.BuildEvalState<T_>();
+                work(&evaluator);
+            } else if constexpr (std::is_same_v<T_, double>) {
+                auto evaluator = prepared.BuildEvaluator<T_>();
+                work(&evaluator);
+            } else {
+                auto evaluator = prepared.BuildFuzzyEvaluator<T_>(0, prepared.Simulation().smooth_);
+                work(&evaluator);
+            }
+        }
+
+        template <class E_> void SetConstants(const PreparedScript_& prepared, const Vector_<>* constants, E_* evaluator) {
+            if (!constants)
+                return;
+            evaluator->ConstVarVals() = *constants;
+            const auto& product = prepared.Product();
+            PastEvaluator_<double> past(Vector_<>(product.VarNames().size(), 0.0), *constants, product.VectorCapacities());
+            past.SetObservations(&prepared.Plan());
+            product.Visit(past, true, false);
+            evaluator->SetHistoricalSeed(past.VarVals());
+            evaluator->SetHistoricalVectorSeed(past.VectorVals());
+        }
+
+        struct TrainingDay_ {
+            Vector_<Vector_<>> features_;
+            Vector_<> take_;
+            Vector_<> numeraire_;
+
+            TrainingDay_(size_t features, size_t paths) : features_(features, Vector_<>(paths)), take_(paths), numeraire_(paths) {}
+        };
+
+        using Training_ = Vector_<TrainingDay_>;
+
+        Training_ Record(const PreparedScript_& prepared,
+                         const CashflowPlan_& plan,
+                         const AAD::GSR_<double>& model,
+                         size_t nPaths,
+                         size_t offset,
+                         std::optional<uint64_t> key,
+                         const Vector_<>* constants) {
+            Training_ rows;
+            if (nPaths == 0)
+                return rows;
+            for (const auto& day : plan.exercises_)
+                rows.emplace_back(1 + day.knownSlots_.size(), nPaths);
+            Detail::RunSimulationBatches(ThreadPool_::GetInstance(), BatchPlan_(nPaths, 1), nullptr,
+                                         [&](size_t, const PathBatch_& batch, std::unique_ptr<Random_>) {
+                                             Paths_<double> paths(prepared, plan, model, key, offset + batch.firstPath_);
+                                             WithEvaluator<double>(prepared, [&](auto* evaluator) {
+                                                 SetConstants(prepared, constants, evaluator);
+                                                 for (size_t i = batch.firstPath_; i < batch.firstPath_ + batch.pathCount_; ++i) {
+                                                     paths.Generate();
+                                                     Evaluate(prepared, paths.path_, evaluator, false);
+                                                     const auto& values = evaluator->VarVals();
+                                                     for (size_t k = 0; k < rows.size(); ++k) {
+                                                         auto& row = rows[k];
+                                                         const auto& day = plan.exercises_[k];
+                                                         row.features_[0][i] = paths.states_[k];
+                                                         for (size_t j = 0; j < day.knownSlots_.size(); ++j)
+                                                             row.features_[j + 1][i] = values[day.knownSlots_[j]];
+                                                         row.take_[i] = values[day.streamSlot_];
+                                                         row.numeraire_[i] = paths.path_[plan.stateSamples_[k]].numeraire_;
+                                                     }
+                                                 }
+                                             });
+                                         });
+            return rows;
+        }
+
+        // Remove deterministic or identical state columns before applying the shared regression budget.
+        Vector_<size_t> PathFeatures(const TrainingDay_& row, size_t sourceRow) {
+            Vector_<size_t> ret;
+            for (size_t j = 0; j < row.features_.size(); ++j) {
+                const auto& values = row.features_[j];
+                const double first = values.front();
+                REQUIRE2(std::all_of(values.begin(), values.end(), [](double x) { return std::isfinite(x); }),
+                         "InvalidAmcFeature: non-finite exercise state", ScriptError_);
+                if (std::all_of(values.begin(), values.end(), [&](double x) { return x == first; }) ||
+                    std::any_of(ret.begin(), ret.end(), [&](size_t prior) { return row.features_[prior] == values; }))
+                    continue;
+                ret.push_back(j);
+            }
+            REQUIRE2(ret.size() <= BASIS_FEATURES,
+                     "InvalidAmcFeatureBudget: exercise row " + String_(std::to_string(sourceRow)) +
+                         " needs more than three independent state coordinates",
+                     ScriptError_);
+            return ret;
+        }
+
+        struct Policy_ {
+            Vector_<size_t> columns_;
+            ExerciseRegression_ take_;
+            ExerciseRegression_ wait_;
+        };
+
+        ExerciseRegression_
+        Fit(const TrainingDay_& row, const Vector_<size_t>& columns, const Vector_<>& targets, const Vector_<char>& included, int degree) {
+            if (columns.size() <= 1)
+                return SolveExerciseRegression(row.features_[columns.empty() ? 0 : columns.front()], targets, included, degree);
+            MultivariateRegressionRows_ input;
+            input.targets_ = &targets[0];
+            input.included_ = &included[0];
+            input.n_ = targets.size();
+            input.nFeatures_ = columns.size();
+            for (size_t i = 0; i < columns.size(); ++i)
+                input.features_[i] = &row.features_[columns[i]][0];
+            return SolveMultivariateExerciseRegression(input, degree);
+        }
+
+        template <class T_, class F_> std::array<T_, BASIS_FEATURES> Features(const Policy_& policy, const F_& get) {
+            std::array<T_, BASIS_FEATURES> features{};
+            for (size_t j = 0; j < policy.columns_.size(); ++j)
+                features[j] = get(policy.columns_[j]);
+            return features;
+        }
+
+        template <class T_> std::pair<T_, T_> BranchValues(const Policy_& policy, const std::array<T_, BASIS_FEATURES>& features) {
+            const T_ take = RegressionPredict(policy.take_, features);
+            const T_ wait = RegressionPredict(policy.wait_, features);
+            REQUIRE2(std::isfinite(AAD::Value(take)) && std::isfinite(AAD::Value(wait)), "InvalidAmcPayoff: non-finite exercise or continuation PV",
+                     ScriptError_);
+            return {take, wait};
+        }
+
+        bool Exercise(const Policy_& policy, const std::array<double, BASIS_FEATURES>& features) {
+            const auto [take, wait] = BranchValues(policy, features);
+            return take > 0.0 && take > wait;
+        }
+
+        Vector_<> AtExercise(const Vector_<>& normalized, const Vector_<>& numeraire) {
+            Vector_<> values(normalized.size());
+            std::transform(normalized.begin(), normalized.end(), numeraire.begin(), values.begin(), [](double cash, double unit) {
+                const double value = cash * unit;
+                REQUIRE2(std::isfinite(value), "InvalidAmcPayoff: non-finite discounted branch value", ScriptError_);
+                return value;
+            });
+            return values;
+        }
+
+        std::array<double, BASIS_FEATURES> Features(const Policy_& policy, const TrainingDay_& row, size_t path) {
+            return Features<double>(policy, [&](size_t column) { return row.features_[column][path]; });
+        }
+
+        Policy_ FitDay(const TrainingDay_& train,
+                       const TrainingDay_* validation,
+                       const Vector_<>& wait,
+                       const Vector_<>& validationWait,
+                       const Vector_<char>& included,
+                       const Vector_<size_t>& columns,
+                       bool last,
+                       int maxDegree) {
+            const auto take = AtExercise(train.take_, train.numeraire_);
+            const auto remain = AtExercise(wait, train.numeraire_);
+            const auto candidate = [&](int degree) {
+                return Policy_{columns, Fit(train, columns, take, included, degree),
+                               last ? ExerciseRegression_() : Fit(train, columns, remain, included, degree)};
+            };
+            if (!validation)
+                return candidate(maxDegree);
+            const auto validTake = AtExercise(validation->take_, validation->numeraire_);
+            const auto validRemain = AtExercise(validationWait, validation->numeraire_);
+            Policy_ best;
+            double leastLoss = std::numeric_limits<double>::infinity();
+            for (int degree = 1; degree <= maxDegree; ++degree) {
+                auto policy = candidate(degree);
+                double loss = 0.0;
+                for (size_t i = 0; i < validTake.size(); ++i) {
+                    const auto features = Features(policy, *validation, i);
+                    const double a = validTake[i] - RegressionPredict(policy.take_, features);
+                    const double b = validRemain[i] - RegressionPredict(policy.wait_, features);
+                    loss += a * a + b * b;
+                }
+                REQUIRE2(std::isfinite(loss), "InvalidAmcPayoff: non-finite loss in exercise validation", ScriptError_);
+                if (loss < leastLoss) {
+                    policy.take_.validationMse_ = loss / static_cast<double>(validTake.size());
+                    best = std::move(policy);
+                    leastLoss = loss;
+                }
+            }
+            return best;
+        }
+
+        void RollBack(const TrainingDay_& row, const Policy_& policy, Vector_<>* next) {
+            for (size_t i = 0; i < next->size(); ++i)
+                if (Exercise(policy, Features(policy, row, i)))
+                    (*next)[i] = row.take_[i];
+        }
+
+        Vector_<Policy_> Train(const PreparedScript_& prepared,
+                               const CashflowPlan_& plan,
+                               const AAD::GSR_<double>& model,
+                               const PathCounts_& counts,
+                               const Vector_<>* constants = nullptr) {
+            if (plan.exercises_.empty())
+                return {};
+            const auto& settings = prepared.Simulation();
+            const auto key = ScrambleKey(settings, false);
+            const auto training = Record(prepared, plan, model, counts.training_, 0, key, constants);
+            const auto validation = Record(prepared, plan, model, counts.validation_, counts.training_, key, constants);
+            const Vector_<char> included(counts.training_, 1);
+            Vector_<> next(counts.training_, 0.0);
+            Vector_<> validationNext(counts.validation_, 0.0);
+            Vector_<Policy_> policy(plan.exercises_.size());
+            for (size_t k = policy.size(); k-- > 0;) {
+                const auto cols = PathFeatures(training[k], plan.exercises_[k].sourceRow_);
+                REQUIRE2(cols.size() <= 1 || settings.lsmcBasisDegree_ <= 3,
+                         "InvalidLsmcFeatureBudget: multivariate EXERCISE INTO basis degree must be in 1..3", ScriptError_);
+                const bool last = k + 1 == policy.size();
+                const auto* heldOut = validation.empty() ? nullptr : &validation[k];
+                policy[k] = FitDay(training[k], heldOut, next, validationNext, included, cols, last, settings.lsmcBasisDegree_);
+                if (k > 0) {
+                    RollBack(training[k], policy[k], &next);
+                    if (heldOut)
+                        RollBack(*heldOut, policy[k], &validationNext);
+                }
+            }
+            return policy;
+        }
+
+        template <class T_>
+        std::array<T_, BASIS_FEATURES> Features(const Policy_& policy, const ExercisePlan_& day, const T_& state, const Vector_<T_>& values) {
+            return Features<T_>(policy, [&](size_t column) -> const T_& { return column == 0 ? state : values[day.knownSlots_[column - 1]]; });
+        }
+
+        double HardValue(
+            const CashflowPlan_& plan, const Vector_<Policy_>& policy, const Vector_<>& states, const Vector_<>& values, Vector_<size_t>* exercises) {
+            if (plan.selectedSlot_)
+                return values[*plan.selectedSlot_];
+            for (size_t k = 0; k < policy.size(); ++k) {
+                const auto& day = plan.exercises_[k];
+                if (Exercise(policy[k], Features(policy[k], day, states[k], values))) {
+                    ++(*exercises)[k];
+                    return values[day.streamSlot_];
+                }
+            }
+            return 0.0;
+        }
+
+        template <class T_>
+        T_ SmoothValue(
+            const CashflowPlan_& plan, const Vector_<Policy_>& policy, const Vector_<T_>& states, const Vector_<T_>& values, double smoothing) {
+            if (plan.selectedSlot_)
+                return values[*plan.selectedSlot_];
+            T_ value(0.0);
+            const double half = 0.5 * smoothing;
+            for (size_t k = policy.size(); k-- > 0;) {
+                const auto& day = plan.exercises_[k];
+                const auto [take, wait] = BranchValues(policy[k], Features(policy[k], day, states[k], values));
+                const double entry = AAD::Value(take);
+                const double gap = entry - AAD::Value(wait);
+                if (entry <= 0.0 || gap <= -half)
+                    continue;
+                if (entry >= smoothing && gap >= half)
+                    value = values[day.streamSlot_];
+                else {
+                    const T_ positive = Detail::C2ExerciseRamp(take, 0.0, smoothing, smoothing);
+                    const T_ weight = gap >= half ? positive : positive * Detail::C2ExerciseRamp(T_(take - wait), -half, half, smoothing);
+                    value += weight * (values[day.streamSlot_] - value);
+                }
+            }
+            return value;
+        }
+
+        struct PricingBatch_ {
+            double sum_ = 0.0;
+            double sumSq_ = 0.0;
+            Vector_<size_t> exerciseCounts_;
+            Vector_<> risks_;
+            Vector_<> curvatures_;
+
+            PricingBatch_(size_t exercises, size_t risks, size_t curvatures = 0)
+                : exerciseCounts_(exercises, 0), risks_(risks, 0.0), curvatures_(curvatures, 0.0) {}
+        };
+
+        void PriceBatch(const PreparedScript_& prepared,
+                        const CashflowPlan_& plan,
+                        const Vector_<Policy_>& policy,
+                        const AAD::GSR_<double>& model,
+                        std::optional<uint64_t> key,
+                        size_t offset,
+                        size_t count,
+                        PricingBatch_* result) {
+            Paths_<double> paths(prepared, plan, model, key, offset);
+            WithEvaluator<double>(prepared, [&](auto* evaluator) {
+                for (size_t i = 0; i < count; ++i) {
+                    paths.Generate();
+                    Evaluate(prepared, paths.path_, evaluator, false);
+                    const double pv = HardValue(plan, policy, paths.states_, evaluator->VarVals(), &result->exerciseCounts_);
+                    REQUIRE2(std::isfinite(pv), "InvalidAmcPayoff: non-finite realized branch PV", ScriptError_);
+                    result->sum_ += pv;
+                    result->sumSq_ += pv * pv;
+                }
+            });
+        }
+
+        void PriceBatchAad(const PreparedScript_& prepared,
+                           const CashflowPlan_& plan,
+                           const Vector_<Policy_>& policy,
+                           const Handle_<ModelData_>& modelData,
+                           std::optional<uint64_t> key,
+                           size_t offset,
+                           size_t count,
+                           PricingBatch_* result) {
+            using T_ = AAD::Number_;
+            AAD::RecordingScope_ recording;
+            auto model = MakeGsr<T_>(modelData);
+            model->Allocate(prepared.TimeLine(), prepared.DefLine());
+            Paths_<T_> paths(prepared, plan, *model, key, offset);
+            WithEvaluator<T_>(prepared, [&](auto* evaluator) {
+                const auto checkpoint = InitModel4ParallelAAD(prepared, *model, paths.path_, *evaluator, recording);
+                recording.FinishRecording();
+                for (size_t i = 0; i < count; ++i) {
+                    recording.Restore(checkpoint);
+                    paths.Generate();
+                    Evaluate(prepared, paths.path_, evaluator, true);
+                    T_ pv = SmoothValue(plan, policy, paths.states_, evaluator->VarVals(), prepared.Simulation().smooth_);
+                    const double value = AAD::Value(pv);
+                    REQUIRE2(std::isfinite(value), "InvalidAmcPayoff: non-finite realized branch PV", ScriptError_);
+                    recording.FinishRecording();
+                    Adjoint(pv) = 1.0;
+                    recording.ReverseSuffix(checkpoint);
+                    result->sum_ += value;
+                }
+                recording.ReversePrefix(checkpoint);
+                size_t label = 0;
+                for (const auto* parameter : model->Parameters())
+                    result->risks_[label++] = Adjoint(*parameter);
+                for (const auto& parameter : evaluator->ConstVarVals())
+                    result->risks_[label++] = Adjoint(parameter);
+            });
+        }
+
+        struct CurvaturePlan_ {
+            Vector_<> point_;
+            AAD::ForwardOverReverseRequest_ request_;
+            Vector_<size_t> axes_;
+            size_t modelParameters_;
+        };
+
+        CurvaturePlan_ CurvaturePlan(const PreparedScript_& prepared, const AAD::GSR_<double>& model, const Vector_<String_>& names) {
+            CurvaturePlan_ plan{{}, {}, {}, model.Parameters().size()};
+            const auto& settings = prepared.Simulation();
+            plan.request_.directions_ = Detail::SecondOrderDirections(names, settings.secondOrderInputs_);
+            plan.request_.recordingCapacityBudgetBytes_ = settings.lsmcSecondOrderRecordingCapacityBudgetBytes_;
+            for (const auto* parameter : model.Parameters())
+                plan.point_.push_back(*parameter);
+            plan.point_.Append(prepared.Product().ConstVarValues());
+            for (const auto& name : settings.secondOrderInputs_)
+                plan.axes_.push_back(static_cast<size_t>(std::find(names.begin(), names.end(), name) - names.begin()));
+            return plan;
+        }
+
+        void PriceBatchSecondOrder(const PreparedScript_& prepared,
+                                   const CashflowPlan_& plan,
+                                   const Vector_<Policy_>& policy,
+                                   const Handle_<ModelData_>& modelData,
+                                   const CurvaturePlan_& curvature,
+                                   std::optional<uint64_t> key,
+                                   size_t offset,
+                                   size_t count,
+                                   PricingBatch_* result) {
+            using T_ = AAD::ForwardOverReverseNumber_;
+            const auto value = [&](AAD::RecordingScope_*, const Vector_<T_>& inputs) {
+                auto model = MakeGsr<T_>(modelData);
+                for (size_t i = 0; i < curvature.modelParameters_; ++i)
+                    *model->Parameters()[i] = inputs[i];
+                model->Allocate(prepared.TimeLine(), prepared.DefLine());
+                model->Init(prepared.TimeLine(), prepared.DefLine());
+                Paths_<T_> paths(prepared, plan, *model, key, offset);
+                auto state = prepared.BuildEvalState<T_>();
+                for (size_t i = curvature.modelParameters_; i < inputs.size(); ++i)
+                    state.ConstVarVals()[i - curvature.modelParameters_] = inputs[i];
+                prepared.InitializeHistoricalState(&state);
+                state.InitRecordingConstants();
+                T_ sum(0.0);
+                for (size_t i = 0; i < count; ++i) {
+                    paths.Generate();
+                    Evaluate(prepared, paths.path_, &state, true);
+                    const T_ pv = SmoothValue(plan, policy, paths.states_, state.VarVals(), prepared.Simulation().smooth_);
+                    REQUIRE2(std::isfinite(AAD::Value(pv)), "InvalidAmcPayoff: non-finite realized branch PV", ScriptError_);
+                    sum += pv;
+                }
+                return sum;
+            };
+            const auto evaluated = AAD::EvaluateForwardOverReverse(value, curvature.point_, curvature.request_);
+            result->sum_ = evaluated.Value();
+            result->risks_ = evaluated.Gradient();
+            for (size_t row = 0; row < curvature.axes_.size(); ++row)
+                result->curvatures_[row] = evaluated.HessianProducts()(static_cast<int>(row), static_cast<int>(curvature.axes_[row]));
+        }
+
+        double PolicyValueDifference(const PreparedScript_& prepared,
+                                     const CashflowPlan_& plan,
+                                     const AAD::GSR_<double>& model,
+                                     const Vector_<Policy_>& retrained,
+                                     const Vector_<Policy_>& frozen,
+                                     const PathCounts_& counts,
+                                     size_t nPaths,
+                                     const Vector_<>* constants) {
+            const double smoothing = prepared.Simulation().smooth_;
+            const BatchPlan_ batches(nPaths, 1);
+            double sum = 0.0;
+            for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
+                const size_t offset = counts.PricingOffset() + nPaths * replicate;
+                const auto key = ScrambleKey(prepared.Simulation(), true, replicate);
+                Vector_<> partials(batches.BatchCount(), 0.0);
+                Detail::RunSimulationBatches(
+                    ThreadPool_::GetInstance(), batches, nullptr, [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_>) {
+                        Paths_<double> paths(prepared, plan, model, key, offset + batch.firstPath_);
+                        WithEvaluator<double>(prepared, [&](auto* evaluator) {
+                            SetConstants(prepared, constants, evaluator);
+                            for (size_t i = 0; i < batch.pathCount_; ++i) {
+                                paths.Generate();
+                                Evaluate(prepared, paths.path_, evaluator, false);
+                                const auto& values = evaluator->VarVals();
+                                const double change = SmoothValue(plan, retrained, paths.states_, values, smoothing) -
+                                                      SmoothValue(plan, frozen, paths.states_, values, smoothing);
+                                REQUIRE2(std::isfinite(change), "InvalidAmcPayoff: non-finite policy bump PV difference", ScriptError_);
+                                partials[index] += change;
+                            }
+                        });
+                    });
+                for (double partial : partials)
+                    sum += partial;
+            }
+            return sum / static_cast<double>(counts.replicates_ * nPaths);
+        }
+
+        void AddPolicyRisk(const PreparedScript_& prepared,
+                           const CashflowPlan_& plan,
+                           const AAD::GSR_<double>& baseModel,
+                           const Vector_<Policy_>& frozen,
+                           const PathCounts_& counts,
+                           size_t nPaths,
+                           double relativeBump,
+                           Vector_<>* risks) {
+            const auto& constants = prepared.Product().ConstVarValues();
+            const size_t modelParameters = baseModel.Parameters().size();
+            for (size_t axis = 0; axis < risks->size(); ++axis) {
+                const bool isModel = axis < modelParameters;
+                const double initial = isModel ? *baseModel.Parameters()[axis] : constants[axis - modelParameters];
+                const double step = relativeBump * std::max(1.0, std::abs(initial));
+                const double upper = initial + step, lower = initial - step;
+                REQUIRE2(std::isfinite(upper) && std::isfinite(lower) && upper != initial && lower != initial,
+                         "InvalidLsmcPolicyBump: cannot bump EXERCISE INTO input", ScriptError_);
+                const bool hasUpper = !isModel || baseModel.ValidParameterValue(axis, upper);
+                const bool hasLower = !isModel || baseModel.ValidParameterValue(axis, lower);
+                REQUIRE2(hasUpper || hasLower, "InvalidLsmcPolicyBump: model input is outside its domain on both sides", ScriptError_);
+                const auto correction = [&](double bumpedValue) {
+                    if (isModel) {
+                        auto model = baseModel.CloneRateKernel();
+                        *model->Parameters()[axis] = bumpedValue;
+                        model->Init(prepared.TimeLine(), prepared.DefLine());
+                        const auto policy = Train(prepared, plan, *model, counts);
+                        return PolicyValueDifference(prepared, plan, *model, policy, frozen, counts, nPaths, nullptr);
+                    }
+                    auto values = constants;
+                    values[axis - modelParameters] = bumpedValue;
+                    const auto policy = Train(prepared, plan, baseModel, counts, &values);
+                    return PolicyValueDifference(prepared, plan, baseModel, policy, frozen, counts, nPaths, &values);
+                };
+                const double up = hasUpper ? correction(upper) : 0.0;
+                const double down = hasLower ? correction(lower) : 0.0;
+                (*risks)[axis] += (up - down) / ((hasUpper ? upper : initial) - (hasLower ? lower : initial));
+            }
+        }
+
+        String_ FeatureName(const PreparedScript_& prepared, const ExercisePlan_& day, size_t column) {
+            return column == 0 ? String_("GSR state") : prepared.Product().VarNames()[day.knownSlots_[column - 1]];
+        }
+
+        void SetDiagnostics(const PreparedScript_& prepared,
+                            const CashflowPlan_& plan,
+                            const Vector_<Policy_>& policy,
+                            const PathCounts_& counts,
+                            size_t nPaths,
+                            const PricingBatch_& pricing,
+                            const Vector_<>& replicateMeans,
+                            LsmcDiagnostics_* out) {
+            if (!out)
+                return;
+            out->trainingPaths_ = counts.training_;
+            out->validationPaths_ = counts.validation_;
+            out->pricingPathsPerReplicate_ = nPaths;
+            out->replicateCount_ = counts.replicates_;
+            out->nPaths_ = nPaths * counts.replicates_;
+            out->payoffSum_ = pricing.sum_;
+            out->payoffSumSq_ = pricing.sumSq_;
+            out->replicateMeans_ = replicateMeans;
+            if (prepared.Simulation().lsmcRqmcReplicates_) {
+                out->trainingSeed_ = prepared.Simulation().lsmcTrainingSeed_.value_or(0);
+                out->pricingSeed_ = prepared.Simulation().lsmcPricingSeed_.value_or(0);
+                out->scrambleIdentity_ = "sobol-xor-shift-v1";
+            }
+            for (size_t k = 0; k < policy.size(); ++k) {
+                const auto& fit = policy[k].take_;
+                ExerciseEventStats_ event;
+                event.eventId_ = k;
+                event.date_ = plan.exercises_[k].date_;
+                event.requestedDegree_ = prepared.Simulation().lsmcBasisDegree_;
+                event.basisDegree_ = fit.basisDegree_;
+                event.numCondTruePaths_ = fit.numCondTrue_;
+                event.coefficients_ = fit.coefficients_;
+                event.degenerate_ = fit.degenerate_;
+                event.degenerateReason_ = fit.degenerateReason_;
+                event.effectiveRank_ = fit.effectiveRank_;
+                event.solver_ = fit.solver_;
+                event.fallbackReason_ = fit.fallbackReason_;
+                event.validationMse_ = fit.validationMse_;
+                event.exerciseRate_ = static_cast<double>(pricing.exerciseCounts_[k]) / static_cast<double>(out->nPaths_);
+                for (size_t column : policy[k].columns_)
+                    event.regressionFeatures_.push_back(FeatureName(prepared, plan.exercises_[k], column));
+                event.normalizationMeans_ = fit.means_.empty() && !policy[k].columns_.empty() ? Vector_<>{fit.mean_} : fit.means_;
+                event.normalizationSigmas_ = fit.sigmas_.empty() && !policy[k].columns_.empty() ? Vector_<>{fit.sigma_} : fit.sigmas_;
+                event.basisPowers_ = fit.powers_;
+                out->events_.push_back(std::move(event));
+            }
+        }
+
+        void PriceQuery(const ScriptProductData_& data,
+                        const AmcSource_& source,
+                        const AmcPv_& query,
+                        AAD::GSR_<double>* model,
+                        size_t nPaths,
+                        const ScriptValuationSettings_& settings,
+                        const MonteCarloSettings_& simulation,
+                        const ScriptProductSettings_& contract,
+                        AmcPvStats_* report) {
+            REQUIRE2(query.date_ >= *settings.evaluationDate_,
+                     "InvalidAmcPvDate: PV query date is before valuation at source row " + String_(std::to_string(query.sourceRow_)), ScriptError_);
+            const auto counts = PathCounts(simulation, nPaths, true);
+            report->nPricingPaths_ = nPaths * counts.replicates_;
+            Vector_<char> payable;
+            payable.reserve(source.coupons_.size());
+            for (const auto& coupon : source.coupons_)
+                payable.push_back(coupon.stream_ == query.stream_ && coupon.paymentDate_ > query.date_);
+            if (std::none_of(payable.begin(), payable.end(), [](char item) { return item != 0; })) {
+                report->fit_.coefficients_.push_back(0.0);
+                return;
+            }
+            const auto prepared = PrepareScript(Lower(data, source, payable, query.loweredRow_), model, settings, simulation, {}, contract);
+            const AmcExercise_ observation{query.date_, query.stream_, query.sourceRow_};
+            const auto plan = Plan(prepared, source, Position_{std::nullopt, {observation}});
+            const auto fit = Train(prepared, plan, *model, counts).front();
+            report->fit_ = fit.take_;
+            for (size_t column : fit.columns_)
+                report->features_.push_back(FeatureName(prepared, plan.exercises_.front(), column));
+            struct QueryBatch_ {
+                double estimate_ = 0.0;
+                double realized_ = 0.0;
+                double squaredError_ = 0.0;
+            };
+            QueryBatch_ total;
+            const BatchPlan_ batches(nPaths, 1);
+            const auto& day = plan.exercises_.front();
+            for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
+                const auto key = ScrambleKey(simulation, true, replicate);
+                const size_t offset = counts.PricingOffset() + replicate * nPaths;
+                Vector_<QueryBatch_> partials(batches.BatchCount());
+                Detail::RunSimulationBatches(
+                    ThreadPool_::GetInstance(), batches, nullptr, [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_>) {
+                        Paths_<double> paths(prepared, plan, *model, key, offset + batch.firstPath_);
+                        auto& partial = partials[index];
+                        WithEvaluator<double>(prepared, [&](auto* evaluator) {
+                            for (size_t i = 0; i < batch.pathCount_; ++i) {
+                                paths.Generate();
+                                Evaluate(prepared, paths.path_, evaluator, false);
+                                const auto& values = evaluator->VarVals();
+                                const double estimate = RegressionPredict(fit.take_, Features(fit, day, paths.states_.front(), values));
+                                const double actual = values[day.streamSlot_] * paths.path_[plan.stateSamples_.front()].numeraire_;
+                                const double error = estimate - actual;
+                                REQUIRE2(std::isfinite(estimate) && std::isfinite(actual) && std::isfinite(error * error),
+                                         "InvalidAmcPayoff: non-finite stream PV query value", ScriptError_);
+                                partial.estimate_ += estimate;
+                                partial.realized_ += actual;
+                                partial.squaredError_ += error * error;
+                            }
+                        });
+                    });
+                for (const auto& partial : partials) {
+                    total.estimate_ += partial.estimate_;
+                    total.realized_ += partial.realized_;
+                    total.squaredError_ += partial.squaredError_;
+                }
+            }
+            const double paths = static_cast<double>(report->nPricingPaths_);
+            report->estimateMean_ = total.estimate_ / paths;
+            report->realizedMean_ = total.realized_ / paths;
+            report->rootMeanSquareError_ = std::sqrt(total.squaredError_ / paths);
+        }
+    } // namespace
+
+    SimResults_ MCAmericanCashflowSimulation(const ScriptProductData_& data,
+                                             const AmcSource_& source,
+                                             const Handle_<ModelData_>& modelData,
+                                             size_t nPaths,
+                                             const ScriptValuationSettings_& valuation,
+                                             const MonteCarloSettings_& simulation,
+                                             const ScriptProductSettings_& contract,
+                                             LsmcDiagnostics_* diagnostics,
+                                             Vector_<AmcPvStats_>* pvDiagnostics,
+                                             const std::function<void(const PreparedScript_&)>& onPrepared) {
+        const auto settings = ResolveValuationSettings(valuation);
+        ValidateSimulationSettings(simulation);
+        REQUIRE2(simulation.rsg_ == "sobol", "UnsupportedRsgForExercise: EXERCISE INTO requires Sobol", ScriptError_);
+        const bool secondOrder = !simulation.secondOrderInputs_.empty();
+        REQUIRE2(
+            !simulation.usePassiveConstants_ && !simulation.lsmcTrainingMemoryMb_ && ((!diagnostics && !pvDiagnostics) || !simulation.enableAad_),
+            "UnsupportedAmcExecution: EXERCISE INTO does not support passive constants, training memory budgets or AAD diagnostics", ScriptError_);
+        REQUIRE2(!secondOrder ||
+                     (simulation.lsmcPolicyRiskMode_ == "Frozen" && simulation.enableAad_ && simulation.compiled_.value_or(DEFAULT_COMPILED)),
+                 "UnsupportedSecondOrder: EXERCISE INTO curvature requires compiled AAD with a frozen policy", ScriptError_);
+        REQUIRE2(!simulation.enableAad_ || Detail::ValidExerciseWidth(simulation.smooth_),
+                 "InvalidAmcSmoothing: EXERCISE INTO AAD requires a finite positive smoothing width", ScriptError_);
+        REQUIRE2(data.Settings().regressionFeatures_.empty() && contract.regressionFeatures_.empty(),
+                 "UnsupportedAmcFeatures: EXERCISE INTO obtains features from GSR and the cash-flow schedule", ScriptError_);
+        REQUIRE2(nPaths || (onPrepared && !diagnostics && !pvDiagnostics), "InvalidPathCount: EXERCISE INTO requires positive paths", ScriptError_);
+        const auto position = Position(source, settings);
+        auto model = MakeGsr<double>(modelData);
+        REQUIRE2(model->EvaluationDate() == settings.evaluationDate_, "InvalidModelEvaluationDate: model curve date must match script valuation date",
+                 ScriptError_);
+        for (const auto& stream : source.streams_)
+            REQUIRE2(stream.currency_.String() == model->Currency(),
+                     "InvalidAmcCurrency: stream " + stream.name_ + " must use the GSR model currency", ScriptError_);
+
+        const auto reportQueries = [&] {
+            if (pvDiagnostics)
+                for (const auto& query : source.pvs_) {
+                    AmcPvStats_ report{query.date_, source.streams_[query.stream_].name_, query.sourceRow_, {}, {}};
+                    PriceQuery(data, source, query, model.get(), nPaths, settings, simulation, contract, &report);
+                    pvDiagnostics->push_back(std::move(report));
+                }
+        };
+        const auto active = ActiveStreams(source, position);
+        Vector_<char> payable;
+        payable.reserve(source.coupons_.size());
+        for (const auto& coupon : source.coupons_)
+            payable.push_back(active[coupon.stream_] && coupon.paymentDate_ >= *settings.evaluationDate_);
+        if (std::none_of(payable.begin(), payable.end(), [](char item) { return item != 0; })) {
+            ScriptProduct_ product(source.dates_, source.events_);
+            product.IndexVariables();
+            reportQueries();
+            const auto names = Vector::Join(model->ParameterLabels(), product.ConstVarNames());
+            if (secondOrder)
+                static_cast<void>(Detail::SecondOrderDirections(names, simulation.secondOrderInputs_));
+            return Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+        }
+
+        const auto lowered = Lower(data, source, payable, std::nullopt, simulation.enableAad_ || static_cast<bool>(onPrepared));
+        auto prepared = PrepareScript(lowered, model.get(), settings, simulation, {}, contract);
+        const auto names = Vector::Join(model->ParameterLabels(), prepared.ConstVarNames());
+        auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+        if (onPrepared)
+            onPrepared(prepared);
+        if (nPaths == 0)
+            return result;
+        const auto plan = Plan(prepared, source, position);
+        const auto counts = PathCounts(simulation, nPaths, !position.remaining_.empty());
+        std::optional<PreparedScript_> hard;
+        if (simulation.enableAad_ && !plan.exercises_.empty()) {
+            auto execution = simulation;
+            execution.enableAad_ = false;
+            execution.lsmcPolicyRiskMode_ = "Frozen";
+            execution.secondOrderInputs_.clear();
+            execution.lsmcSecondOrderRecordingCapacityBudgetBytes_.reset();
+            hard.emplace(PrepareScript(lowered, model.get(), settings, execution, {}, contract));
+        }
+        const auto policy = Train(hard ? *hard : prepared, plan, *model, counts);
+        std::optional<CurvaturePlan_> curvature;
+        if (secondOrder) {
+            REQUIRE2(model->HasPositiveGaussianPivots(), "UnsupportedSecondOrder: EXERCISE INTO curvature requires positive Gaussian variance",
+                     ScriptError_);
+            curvature.emplace(CurvaturePlan(prepared, *model, names));
+        }
+        const size_t nRisks = simulation.enableAad_ ? result.names_.size() : 0;
+        const size_t nCurvatures = result.secondOrderNames_.size();
+        PricingBatch_ total(plan.exercises_.size(), nRisks, nCurvatures);
+        const BatchPlan_ batches(nPaths, 1, curvature ? 64 : BATCH_SIZE);
+        Vector_<> replicateMeans;
+        for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
+            const auto key = ScrambleKey(simulation, true, replicate);
+            const size_t offset = counts.PricingOffset() + replicate * nPaths;
+            Vector_<PricingBatch_> partials(batches.BatchCount(), PricingBatch_(plan.exercises_.size(), nRisks, nCurvatures));
+            Detail::RunSimulationBatches(
+                ThreadPool_::GetInstance(), batches, nullptr, [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_>) {
+                    if (curvature)
+                        PriceBatchSecondOrder(prepared, plan, policy, modelData, *curvature, key, offset + batch.firstPath_, batch.pathCount_,
+                                              &partials[index]);
+                    else if (simulation.enableAad_)
+                        PriceBatchAad(prepared, plan, policy, modelData, key, offset + batch.firstPath_, batch.pathCount_, &partials[index]);
+                    else
+                        PriceBatch(prepared, plan, policy, *model, key, offset + batch.firstPath_, batch.pathCount_, &partials[index]);
+                });
+            double sum = 0.0;
+            for (const auto& batch : partials) {
+                sum += batch.sum_;
+                total.sumSq_ += batch.sumSq_;
+                for (size_t k = 0; k < total.exerciseCounts_.size(); ++k)
+                    total.exerciseCounts_[k] += batch.exerciseCounts_[k];
+                total.risks_ += batch.risks_;
+                total.curvatures_ += batch.curvatures_;
+            }
+            total.sum_ += sum;
+            if (counts.replicates_ > 1)
+                replicateMeans.push_back(sum / static_cast<double>(nPaths));
+        }
+        result.aggregated_ = total.sum_ / static_cast<double>(counts.replicates_);
+        const double denominator = static_cast<double>(nPaths * counts.replicates_);
+        for (size_t j = 0; j < nRisks; ++j)
+            result.risks_[j] = total.risks_[j] / denominator;
+        for (size_t j = 0; j < nCurvatures; ++j)
+            result.secondOrderRisks_[j] = total.curvatures_[j] / denominator;
+        if (simulation.lsmcPolicyRiskMode_ == "RetrainedBump" && hard)
+            AddPolicyRisk(*hard, plan, *model, policy, counts, nPaths, simulation.lsmcPolicyBumpRelative_, &result.risks_);
+        SetDiagnostics(prepared, plan, policy, counts, nPaths, total, replicateMeans, diagnostics);
+        reportQueries();
+        return result;
+    }
+} // namespace Dal::Script

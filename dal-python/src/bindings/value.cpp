@@ -12,11 +12,10 @@ using namespace Dal;
 using namespace Dal::Python;
 
 namespace {
-    std::optional<Date_> EvaluationDate(const py::handle& value) {
+    std::optional<Date_> EvaluationDate(const py::handle& value, const char* field = "evaluation_date / valuation.evaluationDate_") {
         if (value.is_none())
             return std::nullopt;
-        const auto context =
-            InputContext(value, "ScriptValuationSettings_; evaluation_date / valuation.evaluationDate_", "a valid date (DAL Date_) or None");
+        const auto context = InputContext(value, std::string("ScriptValuationSettings_; ") + field, "a valid date (DAL Date_) or None");
         if (!py::isinstance<Date_>(value))
             throw py::type_error(context);
         const auto result = py::cast<Date_>(value);
@@ -52,6 +51,12 @@ namespace {
         if (!py::isinstance<MarketFixingSnapshot_>(value))
             throw py::type_error(InputContext(value, "ScriptValuationSettings_; fixings / valuation.fixings_", "MarketFixingSnapshot_ or None"));
         return Handle_<MarketFixingSnapshot_>(py::cast<std::shared_ptr<MarketFixingSnapshot_>>(value));
+    }
+
+    String_ AmcExercisedStream(const py::handle& value) {
+        if (value.is_none())
+            return {};
+        return SettingStringInput(value, "ScriptValuationSettings_; amc_exercised_stream / valuation.amcExercisedStream_");
     }
 
     String_ Method(const py::handle& value) {
@@ -247,14 +252,19 @@ void init_bindings_value(py::module_& m) {
         .value("REQUIREHISTORICAL", TodayFixingPolicy_::Value_::REQUIREHISTORICAL);
 
     WithCopies(py::class_<ScriptValuationSettings_>(m, "ScriptValuationSettings_"))
-        .def(py::init([](const py::object& evaluationDate, const py::object& todayFixing, const py::object& fixings) {
+        .def(py::init([](const py::object& evaluationDate, const py::object& todayFixing, const py::object& fixings, const py::object& historyThrough,
+                         const py::object& exercisedStream) {
                  ScriptValuationSettings_ settings;
                  settings.evaluationDate_ = EvaluationDate(evaluationDate);
                  settings.todayFixingPolicy_ = TodayPolicy(todayFixing);
                  settings.fixings_ = Fixings(fixings);
+                 settings.amcExerciseHistoryThrough_ =
+                     EvaluationDate(historyThrough, "amc_exercise_history_through / valuation.amcExerciseHistoryThrough_");
+                 settings.amcExercisedStream_ = AmcExercisedStream(exercisedStream);
                  return settings;
              }),
-             py::kw_only(), py::arg("evaluation_date") = py::none(), py::arg("today_fixing") = "Model", py::arg("fixings") = py::none())
+             py::kw_only(), py::arg("evaluation_date") = py::none(), py::arg("today_fixing") = "Model", py::arg("fixings") = py::none(),
+             py::arg("amc_exercise_history_through") = py::none(), py::arg("amc_exercised_stream") = py::none())
         .def_property(
             "evaluation_date", [](const ScriptValuationSettings_& settings) { return settings.evaluationDate_; },
             [](ScriptValuationSettings_* settings, const py::object& value) { settings->evaluationDate_ = EvaluationDate(value); })
@@ -263,7 +273,15 @@ void init_bindings_value(py::module_& m) {
             [](ScriptValuationSettings_* settings, const py::object& value) { settings->todayFixingPolicy_ = TodayPolicy(value); })
         .def_property(
             "fixings", [](const ScriptValuationSettings_& settings) { return std::const_pointer_cast<MarketFixingSnapshot_>(settings.fixings_); },
-            [](ScriptValuationSettings_* settings, const py::object& value) { settings->fixings_ = Fixings(value); });
+            [](ScriptValuationSettings_* settings, const py::object& value) { settings->fixings_ = Fixings(value); })
+        .def_property(
+            "amc_exercise_history_through", [](const ScriptValuationSettings_& settings) { return settings.amcExerciseHistoryThrough_; },
+            [](ScriptValuationSettings_* settings, const py::object& value) {
+                settings->amcExerciseHistoryThrough_ = EvaluationDate(value, "amc_exercise_history_through / valuation.amcExerciseHistoryThrough_");
+            })
+        .def_property(
+            "amc_exercised_stream", [](const ScriptValuationSettings_& settings) { return settings.amcExercisedStream_; },
+            [](ScriptValuationSettings_* settings, const py::object& value) { settings->amcExercisedStream_ = AmcExercisedStream(value); });
 
     WithCopies(py::class_<MonteCarloSettings_>(m, "MonteCarloSettings_"))
         .def(py::init([](const py::object& method, const py::object& useBb, const py::object& enableAad, const py::object& smooth,

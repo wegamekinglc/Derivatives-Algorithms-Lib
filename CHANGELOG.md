@@ -16,6 +16,13 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-01
+
+- Single-factor GSR scripts can exercise into dated cash flows for physically
+  settled European and Bermudan swaptions. The engine builds the exercise
+  policy, settles the selected coupons, and provides conditional PV diagnostics
+  and AAD risk with frozen and retrained policy modes. [Physical exercise](docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows)
+
 ## 2026-11-29
 
 - Compiled Bermudan scripts with a frozen LSMC policy expose native second-order
