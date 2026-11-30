@@ -50,6 +50,22 @@ namespace {
         return request;
     }
 
+    MarketIvScriptPortfolioRefitRequest_ PortfolioRequest(const MarketIvScriptRefitRequest_& single) {
+        MarketIvScriptPortfolioRefitBudget_ budget;
+        static_cast<MarketIvScriptRefitBudget_&>(budget) = single.budget_;
+        return {single.snapshot_, single.grid_, single.model_, {{"long", single.product_, 1.}}, single.valuation_, single.simulation_,
+                single.blocks_, single.pathsPerBlock_, single.quoteIds_, single.steps_, budget};
+    }
+
+    MarketIvScriptRefitRequest_ FlatRefitRequest() {
+        auto request = TwoStepRequest();
+        auto fit = request.snapshot_.Request();
+        fit.quotes_ = {{"flat", fit.quotes_.front().expiry_, 105., OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .2}};
+        request.snapshot_ = FitMarketIvSurface(fit).Snapshot();
+        request.quoteIds_ = {"flat"};
+        return request;
+    }
+
     MarketIvCalibrationSnapshot_ BranchSnapshot(double vol) {
         const Date_ today(2026, 11, 16), expiry = today.AddDays(365);
         MarketIvFitRequest_ fit{MarketIvMarket_(today, 100., {{expiry, 105., 1.}}), {}, {}};
@@ -153,6 +169,190 @@ TEST(MarketIvScriptRefitTest, TestBuildsIndependentCertifiedModelsForOneQuote) {
         ASSERT_TRUE(side->failureStage_.empty());
         ASSERT_TRUE(side->failure_.empty());
     }
+}
+
+TEST(MarketIvScriptRefitTest, TestPortfolioSingletonMatchesAndOffsetsOnOneSetOfPaths) {
+    const auto single = FlatRefitRequest();
+    auto portfolio = PortfolioRequest(single);
+    const auto expected = EvaluateMarketIvScriptRefitRisk(single);
+    const auto actual = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+    ASSERT_TRUE(expected.rows_[0].slope_) << expected.rows_[0].plus_.failure_ << expected.rows_[0].minus_.failure_;
+    ASSERT_EQ(actual.baseBlockMeans_, expected.baseBlockMeans_);
+    ASSERT_EQ(actual.rows_.size(), 1U);
+    ASSERT_EQ(actual.rows_[0].risk_.slope_, expected.rows_[0].slope_);
+    ASSERT_EQ(actual.rows_[0].risk_.standardError_, expected.rows_[0].standardError_);
+    ASSERT_EQ(actual.execution_.totalPaths_, expected.execution_.totalPaths_);
+    ASSERT_EQ(actual.execution_.productEvaluations_, actual.execution_.totalPaths_);
+
+    portfolio.trades_.push_back({"short", single.product_, -1.});
+    const auto offset = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+    ASSERT_EQ(offset.baseBlockMeans_, Vector_<>(single.blocks_, 0.));
+    ASSERT_EQ(offset.rows_[0].risk_.slope_, 0.);
+    ASSERT_EQ(offset.rows_[0].risk_.standardError_, 0.);
+    ASSERT_EQ(offset.rows_[0].risk_.plus_.pv_, 0.);
+    ASSERT_EQ(offset.rows_[0].risk_.minus_.pv_, 0.);
+    ASSERT_EQ(offset.execution_.refits_, expected.execution_.refits_);
+    ASSERT_EQ(offset.execution_.grids_, expected.execution_.grids_);
+    ASSERT_EQ(offset.execution_.totalPaths_, expected.execution_.totalPaths_);
+    ASSERT_EQ(offset.execution_.productEvaluations_, 2 * offset.execution_.totalPaths_);
+}
+
+TEST(MarketIvScriptRefitTest, TestPortfolioStatisticsAgainstIndependentPathEnumeration) {
+    auto portfolio = PortfolioRequest(FlatRefitRequest());
+    const auto call = Handle_<ScriptProductData_>(
+        new ScriptProductData_("call", portfolio.trades_.front().product_->Dates(), {"pay PAYS MAX(spot() - 112, 0)"}));
+    portfolio.trades_.push_back({"call", call, -2.});
+    const auto block = [](const Vector_<>& paths, size_t b) {
+        const auto weighted = [](double stock) { return stock - 2. * std::max(stock - .96 * 112., 0.); };
+        return .5 * (weighted(paths[2 * b]) + weighted(paths[2 * b + 1]));
+    };
+    const auto implied = [&](double bump) {
+        auto shifted = portfolio.snapshot_.Request();
+        shifted.quotes_.front().mid_ += bump;
+        return std::sqrt(FitMarketIvSurface(shifted).Snapshot().Theta().back());
+    };
+
+    for (const bool bridge : {false, true}) {
+        portfolio.simulation_.useBb_ = bridge;
+        for (const bool compiled : {false, true}) {
+            portfolio.simulation_.compiled_ = compiled;
+            for (const double h : {.01, .005}) {
+                portfolio.steps_ = {h};
+                const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+                const auto base = EnumeratedPvs(implied(0.), bridge);
+                const auto plus = EnumeratedPvs(implied(h), bridge);
+                const auto minus = EnumeratedPvs(implied(-h), bridge);
+                Vector_<> slopes;
+                for (size_t b = 0; b < portfolio.blocks_; ++b) {
+                    ASSERT_NEAR(result.baseBlockMeans_[b], block(base, b), 1e-10);
+                    slopes.push_back((block(plus, b) - block(minus, b)) / (2. * h));
+                }
+                const double mean = (slopes[0] + slopes[1] + slopes[2]) / 3.;
+                const double variance = (std::pow(slopes[0] - mean, 2) + std::pow(slopes[1] - mean, 2) + std::pow(slopes[2] - mean, 2)) / 6.;
+                const auto& row = result.rows_.front().risk_;
+                ASSERT_TRUE(row.slope_) << row.plus_.failure_ << row.minus_.failure_;
+                ASSERT_TRUE(row.standardError_);
+                ASSERT_NEAR(*row.slope_, mean, 1e-9);
+                ASSERT_NEAR(*row.standardError_, std::sqrt(variance), 1e-9);
+            }
+        }
+    }
+}
+
+TEST(MarketIvScriptRefitTest, TestPortfolioSharesDatesAndProjectsDifferentDiscountSlots) {
+    auto portfolio = PortfolioRequest(FlatRefitRequest());
+    portfolio.model_.horizon_ = 2.;
+    const auto dates = portfolio.trades_.front().product_->Dates();
+    portfolio.trades_ = {{"first", Handle_<ScriptProductData_>(new ScriptProductData_("first", dates, {"pay PAYS 3 ON 2027-12-01"})), 2.},
+                         {"second", Handle_<ScriptProductData_>(new ScriptProductData_("second", dates, {"pay PAYS 5 ON 2028-01-01"})), -1.}};
+    portfolio.budget_.maxProductEvaluations_ = 3 * portfolio.blocks_ * portfolio.pathsPerBlock_ * portfolio.trades_.size();
+    for (const bool compiled : {false, true}) {
+        portfolio.simulation_.compiled_ = compiled;
+        const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+        const Date_ today = *portfolio.valuation_.evaluationDate_;
+        const double reference = 6. * std::pow(.96, (Date_(2027, 12, 1) - today) / 365.) -
+                                 5. * std::pow(.96, (Date_(2028, 1, 1) - today) / 365.);
+        ASSERT_NEAR(result.basePv_, reference, 1e-12);
+        ASSERT_EQ(result.execution_.productEvaluations_, portfolio.budget_.maxProductEvaluations_);
+        ASSERT_EQ(result.simulationTimes_.back(), (Date_(2028, 1, 1) - today) / 365.);
+        ASSERT_EQ(result.rows_.front().risk_.slope_, 0.);
+    }
+    --portfolio.budget_.maxProductEvaluations_;
+    ASSERT_THROW(static_cast<void>(EvaluateMarketIvScriptPortfolioRefitRisk(portfolio)), MarketIvLocalVolError_);
+    ++portfolio.budget_.maxProductEvaluations_;
+    portfolio.trades_.back().product_ =
+        Handle_<ScriptProductData_>(new ScriptProductData_("incompatible", {Cell_(Date_(2027, 11, 14))}, {"pay PAYS 5"}));
+    try {
+        static_cast<void>(EvaluateMarketIvScriptPortfolioRefitRisk(portfolio));
+        FAIL() << "Mismatched sample dates should fail";
+    } catch (const Exception_& error) {
+        const std::string message = error.what();
+        ASSERT_NE(message.find("trade=second"), std::string::npos);
+        ASSERT_NE(message.find("/simulation/sample_dates/0"), std::string::npos);
+    }
+}
+
+TEST(MarketIvScriptRefitTest, TestPortfolioAttachesTradeIdToFailedPayoff) {
+    auto portfolio = PortfolioRequest(FlatRefitRequest());
+    portfolio.grid_.times_ = {1.};
+    portfolio.blocks_ = 2;
+    portfolio.pathsPerBlock_ = 1;
+    portfolio.trades_.push_back({
+        "domain",
+        Handle_<ScriptProductData_>(new ScriptProductData_(
+            "domain", portfolio.trades_.front().product_->Dates(),
+            {"IF spot() < 94.6 THEN pay PAYS LOG(-spot()) ELSE pay PAYS spot() END"})),
+        1.});
+    const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+    const auto& row = result.rows_.front();
+    ASSERT_EQ(row.risk_.status_, "SIDE_FAILED");
+    ASSERT_EQ(row.risk_.plus_.failureStage_, "SAMPLE");
+    ASSERT_EQ(row.plusFailureTradeId_, "domain");
+    ASSERT_TRUE(row.risk_.minus_.pv_);
+    ASSERT_FALSE(row.risk_.slope_);
+    ASSERT_EQ(result.execution_.totalPaths_, 5U);
+    ASSERT_EQ(result.execution_.productEvaluations_, 10U);
+}
+
+TEST(MarketIvScriptRefitTest, TestPortfolioFreezesUnionOfHistoricalFixingsOnce) {
+    auto portfolio = PortfolioRequest(FlatRefitRequest());
+    const String_ firstIndex = "EQ[PORTFOLIO_REFIT_FIRST]";
+    const String_ secondIndex = "EQ[PORTFOLIO_REFIT_SECOND]";
+    const DateTime_ fixing(Date_(2026, 11, 15), 0.);
+    const auto restoreFirst = XGLOBAL::ScopedOverride_<FixHistory_>(
+        [](const FixHistory_& saved) { XGLOBAL::StoreFixings("EQ[PORTFOLIO_REFIT_FIRST]", saved, false); }, Global::Fixings_().History(firstIndex));
+    const auto restoreSecond = XGLOBAL::ScopedOverride_<FixHistory_>(
+        [](const FixHistory_& saved) { XGLOBAL::StoreFixings("EQ[PORTFOLIO_REFIT_SECOND]", saved, false); }, Global::Fixings_().History(secondIndex));
+    TestSupport::StoreScriptTestFixing(firstIndex, 80., fixing);
+    TestSupport::StoreScriptTestFixing(secondIndex, 20., fixing);
+    const auto dates = portfolio.trades_.front().product_->Dates();
+    const auto trade = [&](const String_& index) {
+        return Handle_<ScriptProductData_>(new ScriptProductData_(index, dates, {"pay PAYS FIX(" + index + ", 2026-11-15)"}));
+    };
+    portfolio.trades_ = {{"first", trade(firstIndex), 1.}, {"second", trade(secondIndex), -1.}};
+
+    struct Mutation_ final : TestSupport::NamedFixingReadCounter_ {
+        const String_& changedIndex_;
+        DateTime_ time_;
+
+        Mutation_(const String_& index, DateTime_ time) : changedIndex_(index), time_(time) {}
+
+        void BeforeFixing(const Index_& index, const Environment_* environment, const DateTime_& time) override {
+            if (fixings_ == 0)
+                TestSupport::StoreScriptTestFixing(changedIndex_, 35., time_);
+            NamedFixingReadCounter_::BeforeFixing(index, environment, time);
+        }
+    } observer(secondIndex, fixing);
+    const Dal::Detail::ScopedFixingReadObserver_ scoped(&observer);
+    const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+    ASSERT_NEAR(result.basePv_, .96 * (80. - 20.), 1e-12);
+    ASSERT_EQ(observer.histories_.at(firstIndex), 1U);
+    ASSERT_EQ(observer.histories_.at(secondIndex), 1U);
+    ASSERT_EQ(observer.fixings_, 2U);
+}
+
+TEST(MarketIvScriptRefitTest, TestPortfolioContinuesAfterOneBadQuoteSide) {
+    auto single = Request();
+    auto fit = single.snapshot_.Request();
+    fit.quotes_[0].bid_ = 0.;
+    fit.quotes_[0].ask_ = .201;
+    single.snapshot_ = FitMarketIvSurface(fit).Snapshot();
+    single.blocks_ = 2;
+    single.pathsPerBlock_ = 3;
+    auto portfolio = PortfolioRequest(single);
+    portfolio.trades_.push_back({"offset", single.product_, -.5});
+    const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+    ASSERT_EQ(result.rows_.size(), 2U);
+    const auto& failed = result.rows_[0].risk_;
+    ASSERT_EQ(failed.status_, "SIDE_FAILED");
+    ASSERT_EQ(failed.minus_.failureStage_, "BUMP");
+    ASSERT_FALSE(failed.minus_.pv_);
+    ASSERT_TRUE(failed.plus_.pv_);
+    ASSERT_FALSE(failed.slope_);
+    ASSERT_FALSE(failed.standardError_);
+    ASSERT_TRUE(result.rows_[1].risk_.slope_);
+    ASSERT_EQ(result.execution_.refits_ + 1, result.execution_.plannedRefits_);
+    ASSERT_EQ(result.execution_.totalPaths_ * 2, result.execution_.productEvaluations_);
 }
 
 TEST(MarketIvScriptRefitTest, TestMixedQuoteOrderAndSteps) {

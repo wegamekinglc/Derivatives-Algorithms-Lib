@@ -1,18 +1,20 @@
 #include <dal/platform/platform.hpp>
 
 #include <dal/concurrency/threadpool.hpp>
-#include <dal/math/compensatedsum.hpp>
 #include <dal/model/marketivlocalvolinternal.hpp>
 #include <dal/model/marketivlocalvolmodel.hpp>
 #include <dal/model/surface/marketivsurfaceinternal.hpp>
 #include <dal/script/batchstatistics_internal.hpp>
 #include <dal/script/diagnostics.hpp>
 #include <dal/script/marketivlocalvol.hpp>
+#include <dal/script/marketivscriptrefitinternal.hpp>
 #include <dal/script/plannedpreparation.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/canonicaljson_internal.hpp>
 
 namespace Dal::Script {
+    using namespace MarketIvScriptRefitInternal;
+
     namespace {
         void ValidateIdentityTextSize(const ScriptProductData_& product, const PreparedScript_& prepared) {
             using namespace MarketIvLocalVolDetail;
@@ -54,7 +56,9 @@ namespace Dal::Script {
             root.object_["fixings"] = std::move(fixings);
             return CanonicalJson::Fingerprint(root);
         }
+    } // namespace
 
+    namespace MarketIvScriptRefitInternal {
         Vector_<MarketIvScriptRefitRow_> RefitRows(const MarketIvScriptRefitRequest_& request) {
             MarketIvDetail::ValidateRefitQuotes(request.quoteIds_, request.steps_);
             Vector_<MarketIvScriptRefitRow_> rows;
@@ -72,7 +76,7 @@ namespace Dal::Script {
             return rows;
         }
 
-        size_t RefitWorkspaceReservation(const MarketIvScriptRefitRequest_& request, size_t scenarios) {
+        static size_t RefitWorkspaceReservation(const MarketIvScriptRefitRequest_& request, size_t scenarios) {
             constexpr MarketIvLocalVolDetail::BudgetField_ bytes{"Preflight", "/budget/workspace_bytes"};
             // Reserve the configured numeric envelopes for a base and one pair at a time.
             const auto& fit = request.snapshot_.Execution();
@@ -112,7 +116,7 @@ namespace Dal::Script {
             const size_t bytes = RefitWorkspaceReservation(request, scenarios);
             return {refits, scenarios, scenarios, paths, totalPaths, fitRows, bytes};
         }
-    } // namespace
+    } // namespace MarketIvScriptRefitInternal
 
     MarketIvScriptRefitPlan_ PlanMarketIvScriptRefit(const MarketIvScriptRefitRequest_& input) {
         // Even an rvalue can have outstanding references into its vector storage.
@@ -132,7 +136,7 @@ namespace Dal::Script {
         return {std::move(request), std::move(rows), work, std::move(base), std::move(prepared)};
     }
 
-    namespace {
+    namespace MarketIvScriptRefitInternal {
         void CheckSamplingTimes(const Vector_<>& expected, const Vector_<>& times, const String_& modelField) {
             if (times.size() != expected.size())
                 MarketIvLocalVolDetail::Fail("MarketIvCoordinateMismatch", "Sample", modelField + "/simulation/times",
@@ -143,31 +147,9 @@ namespace Dal::Script {
                                                  modelField + "/simulation/times/" + String_(std::to_string(i)), ToString(expected[i]),
                                                  ToString(times[i]));
         }
+    } // namespace MarketIvScriptRefitInternal
 
-        struct PayoffMean_ {
-            // A power of two leaves room for any size_t path count without rounding individual normal terms.
-            static constexpr double SCALE = .5 / (1. + static_cast<double>(std::numeric_limits<size_t>::max()));
-            Dal::Detail::CompensatedSum_ scaled_, tiny_;
-            size_t count_ = 0;
-
-            void operator+=(double value) {
-                ++count_;
-                if (std::abs(value) < std::numeric_limits<double>::min() / SCALE)
-                    tiny_.Add(value);
-                else
-                    scaled_.Add(value * SCALE);
-            }
-
-            [[nodiscard]] double Mean() const {
-                const double sum = scaled_.Value();
-                if (std::abs(sum) < 1.)
-                    return (sum / SCALE + tiny_.Value()) / count_;
-                // Here even size_t::max tiny terms are below one ulp. Bound final rounding at the largest finite payoff.
-                constexpr double LIMIT = std::numeric_limits<double>::max() * SCALE;
-                return std::clamp(sum / count_, -LIMIT, LIMIT) / SCALE;
-            }
-        };
-
+    namespace {
         MarketIvScriptBlockPvs_
         SampleBlocks(const PreparedScript_& product, const AAD::MarketIvLocalVolModel_& model, size_t blocks, size_t paths, size_t* totalPaths) {
             const auto& simulation = product.Simulation();
@@ -194,18 +176,20 @@ namespace Dal::Script {
             pvs.mean_ = scenario.Mean();
             return pvs;
         }
+    } // namespace
 
-        size_t AdditionalModelBytes(const MarketIvScriptModelPair_& pair, const Handle_<MarketIvLocalVolModelData_>& base) {
-            // An absent side adds zero bytes to the base reservation.
-            const auto& plusModel = pair.plus_ ? *pair.plus_ : *base;
-            const auto& minusModel = pair.minus_ ? *pair.minus_ : *base;
-            const auto plus = plusModel.ConstructionExecution().numericPayloadBytes_ - plusModel.SharedNumericPayloadBytes(*base);
-            // Each source owns its grid and retains one fit. Shared portions of a side are therefore nested.
-            const auto sharedMinus = std::max(minusModel.SharedNumericPayloadBytes(*base), minusModel.SharedNumericPayloadBytes(plusModel));
-            const auto minus = minusModel.ConstructionExecution().numericPayloadBytes_ - sharedMinus;
-            return MarketIvLocalVolDetail::CheckedAdd(plus, minus);
-        }
+    size_t MarketIvScriptRefitInternal::AdditionalModelBytes(const MarketIvScriptModelPair_& pair, const Handle_<MarketIvLocalVolModelData_>& base) {
+        // An absent side adds zero bytes to the base reservation.
+        const auto& plusModel = pair.plus_ ? *pair.plus_ : *base;
+        const auto& minusModel = pair.minus_ ? *pair.minus_ : *base;
+        const auto plus = plusModel.ConstructionExecution().numericPayloadBytes_ - plusModel.SharedNumericPayloadBytes(*base);
+        // Each source retains one fit, so the portions shared by a side are nested.
+        const auto sharedMinus = std::max(minusModel.SharedNumericPayloadBytes(*base), minusModel.SharedNumericPayloadBytes(plusModel));
+        const auto minus = minusModel.ConstructionExecution().numericPayloadBytes_ - sharedMinus;
+        return MarketIvLocalVolDetail::CheckedAdd(plus, minus);
+    }
 
+    namespace {
         MarketIvScriptBlockPvs_ SampleScenario(const MarketIvScriptRefitPlan_& plan,
                                                const MarketIvLocalVolModelData_& data,
                                                const String_& modelField,
@@ -308,25 +292,25 @@ namespace Dal::Script {
             result.peakWorkspaceBytes_ = std::max(result.peakWorkspaceBytes_, workspace.PeakCapacityBytes());
             return result;
         }
-
-        MarketIvScriptRiskSide_ RiskSide(const MarketIvScriptRefitSide_& side, MarketIvScriptRefitExecution_* work) {
-            MarketIvScriptRiskSide_ result;
-            result.fitStatus_ = side.fitStatus_;
-            result.failureStage_ = side.failureStage_;
-            result.failure_ = side.failure_;
-            if (side.selectedStart_ >= 0)
-                result.selectedStart_ = side.selectedStart_;
-            if (side.failureStage_ != "BUMP")
-                ++work->refits_;
-            if (side.model_ || side.failureStage_ == "GRID" || side.failureStage_ == "MODEL") {
-                ++work->grids_;
-                result.regimeChanged_ = side.regimeChanged_;
-            }
-            if (side.model_)
-                result.modelIdentity_ = side.model_->ModelIdentity();
-            return result;
-        }
     } // namespace
+
+    MarketIvScriptRiskSide_ MarketIvScriptRefitInternal::RiskSide(const MarketIvScriptRefitSide_& side, MarketIvScriptRefitExecution_* work) {
+        MarketIvScriptRiskSide_ result;
+        result.fitStatus_ = side.fitStatus_;
+        result.failureStage_ = side.failureStage_;
+        result.failure_ = side.failure_;
+        if (side.selectedStart_ >= 0)
+            result.selectedStart_ = side.selectedStart_;
+        if (side.failureStage_ != "BUMP")
+            ++work->refits_;
+        if (side.model_ || side.failureStage_ == "GRID" || side.failureStage_ == "MODEL") {
+            ++work->grids_;
+            result.regimeChanged_ = side.regimeChanged_;
+        }
+        if (side.model_)
+            result.modelIdentity_ = side.model_->ModelIdentity();
+        return result;
+    }
 
     MarketIvScriptSamplingResult_
     SampleMarketIvScriptModelPairs(const MarketIvScriptRefitPlan_& plan,

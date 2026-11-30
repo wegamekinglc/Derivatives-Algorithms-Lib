@@ -1,7 +1,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <dal/model/surface/marketivsurfaceinternal.hpp>
-#include <dal/script/marketivlocalvol.hpp>
+#include <dal/script/marketivscriptrefitinternal.hpp>
 
 namespace Dal::Script {
     namespace {
@@ -46,9 +46,12 @@ namespace Dal::Script {
         return plus_.regimeChanged_ || minus_.regimeChanged_ ? "REGIME_CHANGED" : "SUCCESS";
     }
 
+    MarketIvScriptRefitPair_ MarketIvScriptRefitInternal::BuildPair(const MarketIvScriptRefitRequest_& request, const MarketIvScriptRefitRow_& row) {
+        return {row, BuildSide(request, row.quoteIndex_, row.step_), BuildSide(request, row.quoteIndex_, -row.step_), std::nullopt};
+    }
+
     MarketIvScriptRefitPair_ BuildMarketIvScriptRefitPair(const MarketIvScriptRefitPlan_& plan, size_t rowIndex) {
         REQUIRE(rowIndex < plan.rows_.size(), "InvalidMarketIvRequest: /row_index outside selected quote rows");
-        const auto& row = plan.rows_[rowIndex];
-        return {row, BuildSide(plan.request_, row.quoteIndex_, row.step_), BuildSide(plan.request_, row.quoteIndex_, -row.step_), std::nullopt};
+        return MarketIvScriptRefitInternal::BuildPair(plan.request_, plan.rows_[rowIndex]);
     }
 } // namespace Dal::Script

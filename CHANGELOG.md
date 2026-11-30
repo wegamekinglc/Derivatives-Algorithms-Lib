@@ -21,6 +21,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - Price Bermudan and American vanilla options from a certified market
   local-volatility grid in C++, Python and Excel, with exercise regions and
   numerical diagnostics. [Market local volatility PDE](docs/methodology/pde/early-exercise.md#market-local-volatility)
+- Generate portfolio PV risk to market IV and premium quotes with one fit and
+  shared paths per direction in the C++ SDK, Python and Excel.
+  [Portfolio PV quote risk](docs/models/market-iv-surface.md#portfolio-pv-quote-risk)
 
 ## 2026-11-29
 

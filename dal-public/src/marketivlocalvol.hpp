@@ -5,7 +5,12 @@
 #include <dal-public/src/marketivsurface.hpp>
 
 namespace Dal {
+    using Script::EvaluateMarketIvScriptPortfolioRefitRisk;
     using Script::EvaluateMarketIvScriptRefitRisk;
+    using Script::MarketIvScriptPortfolioRefitBudget_;
+    using Script::MarketIvScriptPortfolioRefitRequest_;
+    using Script::MarketIvScriptPortfolioRefitRiskResult_;
+    using Script::MarketIvScriptPortfolioRefitTrade_;
     using Script::MarketIvScriptRefitBudget_;
     using Script::MarketIvScriptRefitRequest_;
     using Script::MarketIvScriptRefitRiskResult_;
@@ -26,6 +31,13 @@ namespace Dal::MarketIvLocalVolFields {
                                                                           {"max_total_paths", &B_::maxTotalPaths_},
                                                                           {"max_model_row_evaluations", &B_::maxModelRowEvaluations_},
                                                                           {"workspace_budget_bytes", &B_::workspaceBudgetBytes_}};
+        return fields;
+    }
+
+    inline const Vector_<MarketIvSettings::Field_<MarketIvScriptPortfolioRefitBudget_, size_t>>& PortfolioRefitBudgetFields() {
+        using B_ = MarketIvScriptPortfolioRefitBudget_;
+        static const Vector_<MarketIvSettings::Field_<B_, size_t>> fields{
+            {"max_trades", &B_::maxTrades_}, {"max_product_evaluations", &B_::maxProductEvaluations_}};
         return fields;
     }
 
@@ -63,6 +75,23 @@ namespace Dal::MarketIvLocalVolFields {
         f("scenarios", work.scenarios_);
         f("total_paths", work.totalPaths_);
         f("sampling_peak_workspace_bytes", work.samplingPeakWorkspaceBytes_);
+    }
+
+    template <class F_> void Visit(const Script::MarketIvScriptPortfolioRefitRiskRow_& row, F_ f) {
+        Visit(row.risk_, f);
+        f("plus_failure_trade_id", row.plusFailureTradeId_);
+        f("minus_failure_trade_id", row.minusFailureTradeId_);
+        f("paired_statistics_failure", row.pairedStatisticsFailure_);
+    }
+
+    template <class F_> void Visit(const Script::MarketIvScriptPortfolioRefitExecution_& work, F_ f) {
+        Visit(static_cast<const Script::MarketIvScriptRefitExecution_&>(work), f);
+        f("active_trades", work.activeTrades_);
+        f("product_evaluations", work.productEvaluations_);
+        f("planned_refits", work.plannedRefits_);
+        f("planned_scenarios", work.plannedScenarios_);
+        f("planned_paths", work.plannedPaths_);
+        f("planned_product_evaluations", work.plannedProductEvaluations_);
     }
 
     using Settings_ = MarketIvLocalVolModelSettings_;

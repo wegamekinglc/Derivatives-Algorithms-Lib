@@ -58,6 +58,63 @@ TEST(ExcelMarketIvLocalVolTest, TestTypedSettingsAtomicAndStrictRows) {
     ASSERT_EQ(Cell::ToString(config(0, 1)), "dal.market-iv-local-vol-settings/1");
 }
 
+TEST(ExcelMarketIvLocalVolTest, TestPortfolioRefitTradesAndDetachedResult) {
+    InitGlobalData(1);
+    const Date_ today(2026, 11, 16), expiry = today.AddDays(365);
+    const auto fit = FitMarketIvSurface({MarketIvMarket_(today, 100., {{expiry, 102., .98}}),
+                                         {{"atm", expiry, 102., OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .2}}, {}});
+    ASSERT_TRUE(fit.IsSuccess());
+    const Handle_<StorableMarketIvCalibrationSnapshot_> snapshot(new StorableMarketIvCalibrationSnapshot_("snapshot", fit.Snapshot()));
+    const Handle_<StorableMarketIvDupireRequest_> grid(new StorableMarketIvDupireRequest_("grid", {{80., 100., 120.}, {.1, 1.}, {}}));
+    Handle_<StorableMarketIvLocalVolModelSettings_> model;
+    MarketIvLocalVolModelSettings_New("model", SettingsRows(), &model);
+    const auto product = NewScriptProduct("portfolio-call", {Cell_(expiry)}, {"pay PAYS MAX(spot() - 100, 0)"});
+    const auto tag = Excel::ScriptTestStoreRepository(Handle_<Storable_>(product));
+    Matrix_<Cell_> trades(2, 3);
+    trades(0, 0) = "long";
+    trades(0, 1) = tag;
+    trades(0, 2) = 1.;
+    trades(1, 0) = "short";
+    trades(1, 1) = tag;
+    trades(1, 2) = -1.;
+    Matrix_<Cell_> ids(1, 1), settings(3, 2);
+    ids(0, 0) = "atm";
+    settings(0, 0) = "blocks";
+    settings(0, 1) = 2.;
+    settings(1, 0) = "paths_per_block";
+    settings(1, 1) = 3.;
+    settings(2, 0) = "max_product_evaluations";
+    settings(2, 1) = 36.;
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    const Handle_<StorableScriptValuationSettings_> valuationHandle(new StorableScriptValuationSettings_("portfolio-valuation", valuation));
+    Handle_<StorableMarketIvScriptPortfolioRefitRequest_> request;
+    MarketIvScriptPortfolioRefitRequest_New("portfolio", snapshot, grid, model, trades, ids, {}, valuationHandle, {}, settings, &request);
+    auto malformed = trades;
+    malformed(1, 2) = true;
+    const auto savedRequest = request;
+    ASSERT_THROW(MarketIvScriptPortfolioRefitRequest_New("bad", snapshot, grid, model, malformed, ids, {}, valuationHandle, {}, settings, &request),
+                 MarketIvLocalVolError_);
+    ASSERT_EQ(request, savedRequest);
+    Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_> result;
+    MarketIvScriptPortfolioRefitRiskResult_New("portfolio-result", request, &result);
+    request.reset();
+    Matrix_<Cell_> rows;
+    MarketIvScriptPortfolioRefitRiskResult_Get_Rows(result, &rows);
+    ASSERT_EQ(rows.Cols(), 26);
+    ASSERT_EQ(rows.Rows(), 2);
+    ASSERT_EQ(Cell::ToString(rows(0, 23)), "plus_failure_trade_id");
+    ASSERT_EQ(Cell::ToDouble(rows(1, 8)), 0.);
+    ASSERT_EQ(Cell::ToDouble(rows(1, 9)), 0.);
+    Vector_<> blocks;
+    MarketIvScriptPortfolioRefitRiskResult_Get_BaseBlocks(result, &blocks);
+    ASSERT_EQ(blocks, Vector_<>(2, 0.));
+    Matrix_<Cell_> execution;
+    MarketIvScriptPortfolioRefitRiskResult_Get_Execution(result, &execution);
+    ASSERT_EQ(Cell::ToString(execution(8, 0)), "product_evaluations");
+    ASSERT_EQ(Cell::ToDouble(execution(8, 1)), 36.);
+}
+
 TEST(ExcelMarketIvLocalVolTest, TestModelHandleReportsAndPassiveValuation) {
     InitGlobalData(1);
     const Date_ today(2026, 11, 16), expiry = today.AddDays(365);

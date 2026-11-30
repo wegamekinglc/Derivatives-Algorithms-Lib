@@ -288,6 +288,51 @@ updated result. `GET.ROWS` provides a live formula preview whose missing
 fields display as zero-length text. `GET.BASEBLOCKS` and `GET.EXECUTION`
 return the block means and work counts as dynamic arrays.
 
+### Portfolio PV quote risk
+
+Use `Dal::MarketIvScriptPortfolioRefitRequest_` and
+`Dal::EvaluateMarketIvScriptPortfolioRefitRisk` from
+`dal-public/src/marketivlocalvol.hpp`. Supply ordered trades with unique IDs,
+script products and finite signed weights. Zero-weight and fully expired trades
+contribute zero PV and consume no product evaluations. Active trades share one
+asset, currency, market snapshot, valuation state and set of live sample dates.
+They can request different equity or domestic discount observations on those
+dates. The common layout includes all required observations, including delayed
+payment discount maturities. Market local-volatility portfolio refits use passive
+MRG32 Precise simulation with the existing absolute path numbering.
+
+Each quote direction fits and builds a single model, then prices all trades on
+each generated path. The engine sums the weighted discounted payoffs before
+computing the paired block slopes and their standard error. This retains the
+covariance between trade slopes. Each row reports both side PVs, fit information
+and the ID of any trade whose evaluation failed. A failed side leaves its PV,
+the slope and the standard error empty. Rows for later quotes remain available.
+A base-scenario failure stops the request.
+
+For `A` selected quotes, `P` paths per scenario and `M` active trades, the work
+limits cover `2A` refits, `1+2A` model scenarios, at most `(1+2A)P` generated
+paths and at most `(1+2A)PM` product evaluations. The portfolio budget adds
+`max_trades` (256) and `max_product_evaluations` (268435456). The execution
+report separates planned work from actual refits, grid builds, scenarios,
+generated paths and product evaluations, including attempts that fail.
+
+In Python, construct the request before calling the owning result factory.
+
+```python
+request = dal.MarketIvScriptPortfolioRefitRequest_(
+    snapshot, grid, model, [("long", call, 1.0), ("short", put, -0.5)],
+    ["atm"], valuation=valuation, blocks=16, paths_per_block=257,
+)
+result = dal.MarketIvScriptPortfolioRefitRiskResult_New(request)
+```
+
+In Excel, `MARKETIVSCRIPTPORTFOLIOREFITREQUEST.NEW` uses a three-column trade
+range containing ID, product handle and weight. Its other inputs match the
+single-script factory. `MARKETIVSCRIPTPORTFOLIOREFITRISKRESULT.NEW` returns the
+result handle. Use `GET.ROWS`, `GET.EXECUTION` and `GET.BASEBLOCKS` to inspect
+it. Use `MARKETIVSCRIPTPORTFOLIOREFITRISKRESULT.WRITE.ROWS` to write the
+26-column quote report with empty cells for missing numerical statistics.
+
 ## Defaults and resource limits
 
 Canonical snake-case names below are Python keywords and Excel settings keys;
