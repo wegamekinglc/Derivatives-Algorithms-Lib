@@ -541,12 +541,13 @@ namespace Dal::Script {
         };
         struct DeferredHistory_ {
             std::unique_ptr<AAD::Model_<double>>* model_;
+            bool sharedPath_ = false;
         };
 
         template <class F_> static void ValidatePlanningCapability(const ScriptProduct_&, const F_&) {}
 
-        static void ValidatePlanningCapability(const ScriptProduct_& product, const DeferredHistory_&) {
-            REQUIRE2(!product.EventDates().empty() && !product.ContainsExercise(),
+        static void ValidatePlanningCapability(const ScriptProduct_& product, const DeferredHistory_& admission) {
+            REQUIRE2((admission.sharedPath_ || !product.EventDates().empty()) && !product.ContainsExercise(),
                      "UnsupportedPortfolioRisk: exercise and fully expired trades are unsupported", ScriptError_);
         }
 
@@ -581,8 +582,13 @@ namespace Dal::Script {
                 BindDelayedPayments(result->plan_.get(), delayed, result->EvaluationDate(), *model);
                 REQUIRE2(result->plan_->RegressionFeatureCount() == 1 || result->Simulation().lsmcBasisDegree_ <= 3,
                          "InvalidLsmcFeatureBudget: multivariate LSMC basis degree must be in 1..3", ScriptError_);
-                model->Allocate(result->TimeLine(), result->DefLine());
-                model->Init(result->TimeLine(), result->DefLine());
+                bool prepareModel = true;
+                if constexpr (std::is_same_v<F_, DeferredHistory_>)
+                    prepareModel = !beforeHistory.sharedPath_;
+                if (prepareModel) {
+                    model->Allocate(result->TimeLine(), result->DefLine());
+                    model->Init(result->TimeLine(), result->DefLine());
+                }
             }
             AdmitBeforeHistory(result, product, beforeHistory);
         }
@@ -672,9 +678,10 @@ namespace Dal::Script {
         static Detail::PlannedScript_ Plan(const ScriptProductData_& product,
                                            std::unique_ptr<AAD::Model_<double>> model,
                                            const ScriptValuationSettings_& valuation,
-                                           const MonteCarloSettings_& simulation) {
+                                           const MonteCarloSettings_& simulation,
+                                           bool sharedPath = false) {
             REQUIRE2(model, "InvalidPreparationPlan: planning model must not be null", ScriptError_);
-            return Prepare(product, valuation, {}, model.get(), simulation, {}, DeferredHistory_{&model});
+            return Prepare(product, valuation, {}, model.get(), simulation, {}, DeferredHistory_{&model, sharedPath});
         }
 
         static PreparedScript_ Complete(Detail::PlannedScript_ planned, const Handle_<MarketFixingSnapshot_>& snapshot) {
@@ -737,6 +744,15 @@ namespace Dal::Script {
                                   const ScriptValuationSettings_& valuation,
                                   const MonteCarloSettings_& simulation) {
             return PreparedScriptBuilder_::Plan(product, std::move(model), valuation, simulation);
+        }
+
+        PlannedScript_ PlanPassiveScriptForSharedPath(const ScriptProductData_& product,
+                                                     std::unique_ptr<AAD::Model_<double>> model,
+                                                     const ScriptValuationSettings_& valuation,
+                                                     const MonteCarloSettings_& simulation) {
+            REQUIRE2(!simulation.enableAad_ && simulation.secondOrderInputs_.empty(),
+                     "UnsupportedExecutionMode: shared-path preparation requires passive pricing", ScriptError_);
+            return PreparedScriptBuilder_::Plan(product, std::move(model), valuation, simulation, true);
         }
 
         PreparedScript_ CompleteScriptPreparation(PlannedScript_&& planned, const Handle_<MarketFixingSnapshot_>& snapshot) {

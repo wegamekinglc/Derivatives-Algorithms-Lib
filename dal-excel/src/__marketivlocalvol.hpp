@@ -12,11 +12,15 @@
 #endif
 
 namespace Dal::Script {
+    inline const char* RiskValueType(const MarketIvScriptPortfolioRefitRequest_&) { return "MarketIvScriptPortfolioRefitRequest"; }
+    inline const char* RiskValueType(const MarketIvScriptPortfolioRefitRiskResult_&) { return "MarketIvScriptPortfolioRefitRiskResult"; }
     inline const char* RiskValueType(const MarketIvScriptRefitRequest_&) { return "MarketIvScriptRefitRequest"; }
     inline const char* RiskValueType(const MarketIvScriptRefitRiskResult_&) { return "MarketIvScriptRefitRiskResult"; }
 } // namespace Dal::Script
 
 namespace Dal {
+    using StorableMarketIvScriptPortfolioRefitRequest_ = Excel::StorableRiskValue_<MarketIvScriptPortfolioRefitRequest_>;
+    using StorableMarketIvScriptPortfolioRefitRiskResult_ = Excel::StorableRiskValue_<MarketIvScriptPortfolioRefitRiskResult_>;
     using StorableMarketIvScriptRefitRequest_ = Excel::StorableRiskValue_<MarketIvScriptRefitRequest_>;
     using StorableMarketIvScriptRefitRiskResult_ = Excel::StorableRiskValue_<MarketIvScriptRefitRiskResult_>;
     inline const char* RiskValueType(const MarketIvLocalVolModelSettings_&) { return "MarketIvLocalVolModelSettings"; }
@@ -26,6 +30,26 @@ namespace Dal {
         }
     } // namespace Excel
     using StorableMarketIvLocalVolModelSettings_ = Excel::StorableRiskValue_<MarketIvLocalVolModelSettings_>;
+    DAL_MARKET_LV_API void MarketIvScriptPortfolioRefitRequest_New(const String_&,
+                                                                   const Handle_<StorableMarketIvCalibrationSnapshot_>&,
+                                                                   const Handle_<StorableMarketIvDupireRequest_>&,
+                                                                   const Handle_<StorableMarketIvLocalVolModelSettings_>&,
+                                                                   const Matrix_<Cell_>&,
+                                                                   const Matrix_<Cell_>&,
+                                                                   const Matrix_<Cell_>&,
+                                                                   const Handle_<StorableScriptValuationSettings_>&,
+                                                                   const Handle_<StorableMonteCarloSettings_>&,
+                                                                   const Matrix_<Cell_>&,
+                                                                   Handle_<StorableMarketIvScriptPortfolioRefitRequest_>*);
+    DAL_MARKET_LV_API void MarketIvScriptPortfolioRefitRiskResult_New(const String_&,
+                                                                      const Handle_<StorableMarketIvScriptPortfolioRefitRequest_>&,
+                                                                      Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>*);
+    DAL_MARKET_LV_API void MarketIvScriptPortfolioRefitRiskResult_Get_Rows(const Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>&,
+                                                                          Matrix_<Cell_>*);
+    DAL_MARKET_LV_API void MarketIvScriptPortfolioRefitRiskResult_Get_Execution(const Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>&,
+                                                                               Matrix_<Cell_>*);
+    DAL_MARKET_LV_API void MarketIvScriptPortfolioRefitRiskResult_Get_BaseBlocks(const Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>&,
+                                                                                Vector_<>*);
     DAL_MARKET_LV_API void MarketIvScriptRefitRequest_New(const String_&,
                                                           const Handle_<StorableMarketIvCalibrationSnapshot_>&,
                                                           const Handle_<StorableMarketIvDupireRequest_>&,

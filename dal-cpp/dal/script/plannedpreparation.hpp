@@ -29,6 +29,11 @@ namespace Dal::Script {
                                                 const ScriptValuationSettings_& valuation = {},
                                                 const MonteCarloSettings_& simulation = {});
 
+        [[nodiscard]] PlannedScript_ PlanPassiveScriptForSharedPath(const ScriptProductData_& product,
+                                                                    std::unique_ptr<AAD::Model_<double>> model,
+                                                                    const ScriptValuationSettings_& valuation,
+                                                                    const MonteCarloSettings_& simulation);
+
         [[nodiscard]] PreparedScript_ CompleteScriptPreparation(PlannedScript_&& planned, const Handle_<MarketFixingSnapshot_>& snapshot);
         [[nodiscard]] PreparedScript_ PrepareWithFrozenFixings(const ScriptProductData_& product,
                                                                AAD::Model_<double>* model,

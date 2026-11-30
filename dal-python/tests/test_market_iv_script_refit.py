@@ -11,7 +11,7 @@ import pytest
 FIXTURES = json.loads((Path(__file__).resolve().parents[2] / "tests/market-iv-local-vol/fixtures/script_refit.json").read_text())
 
 
-def request(case, iv_shift=0., currency="USD", **overrides):
+def request(case, iv_shift=0., currency="USD", portfolio_weights=None, **overrides):
     market_case, quote_ids, steps = FIXTURES["cases"][case]
     data = FIXTURES[market_case]
     today = dal.Date_(2026, 11, 16)
@@ -25,6 +25,9 @@ def request(case, iv_shift=0., currency="USD", **overrides):
     settings = dal.MarketIvLocalVolModelSettings_("EQ[A]", currency, "W_EQ", 1., max_step=data["max_step"])
     product = dal.Product_New([expiry], [f"pay PAYS MAX(spot() - {data['strike']}, 0)"])
     options = dict(steps=steps, blocks=16, paths_per_block=257, valuation=dal.ScriptValuationSettings_(evaluation_date=today))
+    if portfolio_weights is not None:
+        trades = [(f"trade_{i}", product, weight) for i, weight in enumerate(portfolio_weights)]
+        return dal.MarketIvScriptPortfolioRefitRequest_(fit.snapshot, grid, settings, trades, quote_ids, **(options | overrides))
     return dal.MarketIvScriptRefitRequest_(fit.snapshot, grid, settings, product, quote_ids, **(options | overrides))
 
 
@@ -96,6 +99,45 @@ def test_refit_budget_and_steps():
         request("full", steps=[True])
     with pytest.raises(TypeError, match="blocks"):
         request("full", blocks=2.5)
+
+
+def test_portfolio_refit_owns_its_result_and_shares_paths():
+    source = request("half", portfolio_weights=[1., -1.], blocks=2, paths_per_block=12)
+    result = dal.MarketIvScriptPortfolioRefitRiskResult_New(source)
+    del source
+    gc.collect()
+    row, = result.rows
+    assert result.pv_currency == "USD" and result.base_pv == 0.
+    assert result.base_block_means == [0., 0.]
+    assert row["slope"] == row["standard_error"] == row["plus_pv"] == row["minus_pv"] == 0.
+    assert result.execution["refits"] == 2
+    assert result.execution["total_paths"] == 72
+    assert result.execution["product_evaluations"] == 144
+    row["slope"] = 19.
+    assert result.rows[0]["slope"] == 0.
+
+
+def test_portfolio_refit_reports_missing_side_and_keeps_following_quote():
+    result = dal.MarketIvScriptPortfolioRefitRiskResult_New(
+        request("partial", portfolio_weights=[1., -.25], blocks=2, paths_per_block=12)
+    )
+    failed, valid = result.rows
+    assert (failed["id"], failed["plus_failure_stage"], failed["plus_fit_status"]) == ("atm", "FIT", "INCONSISTENT_QUOTES")
+    assert failed["plus_pv"] is failed["slope"] is failed["standard_error"] is None
+    assert math.isfinite(failed["minus_pv"])
+    assert math.isfinite(valid["slope"])
+    assert result.execution["product_evaluations"] == 2 * result.execution["total_paths"]
+
+
+def test_portfolio_refit_validates_budget_and_weights():
+    budget = dal.MarketIvScriptPortfolioRefitBudget_()
+    budget.max_product_evaluations = 143
+    with pytest.raises(RuntimeError, match="/budget/max_product_evaluations"):
+        dal.MarketIvScriptPortfolioRefitRiskResult_New(
+            request("half", portfolio_weights=[1., 1.], budget=budget, blocks=2, paths_per_block=12)
+        )
+    with pytest.raises(TypeError, match="trades.*weight"):
+        request("half", portfolio_weights=[True])
 
 
 def test_result_currency_uses_model_configuration():

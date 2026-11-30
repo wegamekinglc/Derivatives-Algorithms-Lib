@@ -34,6 +34,7 @@
 #include "gsrslvcalibrationperf.hpp"
 #include "lsmctrainingstudy.hpp"
 #include "marketivlocalvolperf.hpp"
+#include "marketivportfoliorefitperf.hpp"
 #include "productionprofile.hpp"
 #include "rngpolicyprofile.hpp"
 
@@ -341,6 +342,8 @@ int main(int argc, char** argv) {
     if (argc > 1) {
         if (std::string(argv[1]) == "--market-iv-local-vol")
             return RunMarketIvLocalVolProfile(argc, argv);
+        if (std::string(argv[1]) == "--market-iv-portfolio-refit")
+            return RunMarketIvPortfolioRefitProfile(argc, argv);
         if (std::string(argv[1]) == "--compiled-soa")
             return RunCompiledSoaProfile(argc - 1, argv + 1);
         if (std::string(argv[1]) == "--lsmc-training-sample")
