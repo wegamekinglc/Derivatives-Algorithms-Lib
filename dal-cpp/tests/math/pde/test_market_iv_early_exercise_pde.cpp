@@ -227,6 +227,29 @@ TEST(MarketIvEarlyExercisePdeTest, TestSourceDatesAndCoverage) {
     ASSERT_THROW(ValidateMarketIvEarlyExercisePdeRequest(request), Exception_);
 }
 
+TEST(MarketIvEarlyExercisePdeTest, TestDampingOnAdjacentMarketTimeKnots) {
+    const double beforeMaturity = std::nextafter(1., 0.);
+    const auto flat = FlatGrid();
+    const auto adjacent = CalibrateMarketIvDupire(flat.Snapshot(), {{80., 100., 120.}, {beforeMaturity, 1.}, {}});
+    ASSERT_TRUE(adjacent.IsSuccess()) << adjacent.Failure();
+    auto settings = EarlyExercisePdeSettings_{};
+    settings.gridPoints_ = 21;
+    settings.ordinarySteps_ = 2;
+    settings.theta_ = 0.5;
+    settings.rannacherIntervals_ = 1;
+    const auto value = EvaluateMarketIvEarlyExercisePde({AmericanPut(), adjacent, settings});
+    ASSERT_TRUE(value.IsSuccess()) << value.Failure()->reason_;
+    const auto& times = value.TimeGrid();
+    ASSERT_EQ(times[times.size() - 2].timeYears_, beforeMaturity);
+    ASSERT_EQ(times.back().timeYears_, 1.);
+    const auto& damped = value.StepDiagnostics().back();
+    ASSERT_TRUE(damped.damped_);
+    ASSERT_TRUE(damped.completed_);
+    ASSERT_DOUBLE_EQ(damped.theta_, 1.0);
+    ASSERT_DOUBLE_EQ(damped.dt_, 1.0 - beforeMaturity);
+    ASSERT_EQ(value.Execution().dampingAddedSteps_, 0);
+}
+
 TEST(MarketIvEarlyExercisePdeTest, TestSmallAmericanStepAgainstIndependentActiveSet) {
     const auto full = MarketIvPdeFixture::Grid(TODAY, MATURITY, true);
     ASSERT_TRUE(full.IsSuccess()) << full.Failure();

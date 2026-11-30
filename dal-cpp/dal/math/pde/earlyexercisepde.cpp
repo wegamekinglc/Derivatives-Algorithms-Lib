@@ -119,6 +119,7 @@ namespace Dal::PDE {
             counts->base_ += static_cast<int>(base);
             return static_cast<int>(base);
         }
+        double DampingMidpoint(const PlanStep_& step) { return step.target_ + (step.source_ - step.target_) * 0.5; }
         template <class F_>
         void EmitParts(const EarlyExercisePdeRequest_& r,
                        PlanStep_ step,
@@ -126,11 +127,11 @@ namespace Dal::PDE {
                        double maxDiagonal,
                        std::optional<Date_> date,
                        PlanCounts_* counts,
-                       F_ emit) {
-            const int parts = step.damped_ ? 2 : 1;
+                       F_ emit,
+                       int parts) {
             for (int part = 0; part < parts; ++part) {
-                const double high = part == 0 ? step.source_ : step.target_ + (step.source_ - step.target_) * 0.5;
-                const double low = part + 1 == parts ? step.target_ : step.target_ + (step.source_ - step.target_) * 0.5;
+                const double high = part == 0 ? step.source_ : DampingMidpoint(step);
+                const double low = part + 1 == parts ? step.target_ : DampingMidpoint(step);
                 const auto endpoint = part + 1 == parts ? date : std::nullopt;
                 const size_t subdivisions =
                     StableSubdivisions(low, high, step.theta_, rate, maxDiagonal, counts->steps_, r.settings_.maxActualSteps_);
@@ -140,6 +141,16 @@ namespace Dal::PDE {
                     ++counts->steps_;
                 }
             }
+        }
+        template <class F_>
+        void EmitParts(const EarlyExercisePdeRequest_& r,
+                       PlanStep_ step,
+                       double rate,
+                       double maxDiagonal,
+                       std::optional<Date_> date,
+                       PlanCounts_* counts,
+                       F_ emit) {
+            EmitParts(r, step, rate, maxDiagonal, date, counts, emit, step.damped_ ? 2 : 1);
         }
         PlanStep_ BaseStep(double lo, double hi, int b, int base, int carry, int* damping, PlanCounts_* counts, double theta) {
             const double source = b == 0 ? hi : hi - (hi - lo) * b / base;
@@ -740,6 +751,15 @@ namespace Dal::PDE {
         bool MarketExerciseAt(const EarlyExercisePdeContract_& contract, const MarketAnchor_& anchor) {
             return anchor.date_ && std::binary_search(contract.exerciseDates_.begin(), contract.exerciseDates_.end(), *anchor.date_);
         }
+        int MarketDampingParts(const PlanStep_& step, PlanCounts_* counts) {
+            if (!step.damped_)
+                return 1;
+            const double midpoint = DampingMidpoint(step);
+            if (step.target_ < midpoint && midpoint < step.source_)
+                return 2;
+            --counts->damping_;
+            return 1;
+        }
         template <class F_> PlanCounts_ PlanMarket(const EarlyExercisePdeRequest_& r, const MarketOperator_& market, F_ emit) {
             PlanCounts_ counts;
             const auto& s = r.settings_;
@@ -756,7 +776,8 @@ namespace Dal::PDE {
                 const int base = MarketIntervalSteps(r, low, high, &counts);
                 for (int b = 0; b < base; ++b) {
                     const auto step = BaseStep(low.time_, high.time_, b, base, carry, &damping, &counts, s.theta_);
-                    EmitParts(r, step, segment.rate_, bound, b + 1 == base ? low.date_ : std::nullopt, &counts, emit);
+                    const int parts = MarketDampingParts(step, &counts);
+                    EmitParts(r, step, segment.rate_, bound, b + 1 == base ? low.date_ : std::nullopt, &counts, emit, parts);
                 }
                 if (MarketExerciseAt(r.contract_, low))
                     damping = dampingIntervals;

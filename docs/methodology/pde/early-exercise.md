@@ -36,6 +36,10 @@ policy described [below](#scheme-and-defaults). Diagnostics indicate the
 short-end and spatial extensions, with the PDE spot grid giving the truncation
 point. The rollback time grid includes the surface, carry and exercise knots.
 Surface times supplied as fractions of a year need no calendar date.
+When a Rannacher damping interval has no representable interior midpoint,
+the rollback preserves both knots and takes one fully implicit damped step.
+The step carries the damping flag. The added-step count records only extra
+substeps.
 
 In Crank–Nicolson, the explicit operator uses local volatility at the source
 time and the implicit operator uses it at the target time. Both use the carry
