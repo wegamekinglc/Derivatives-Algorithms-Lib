@@ -589,6 +589,28 @@ TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountPreservesActiveVectorRecord
     ASSERT_DOUBLE_EQ(NativeOperations_::ReadAdjoint(input, 1), 1.5);
 }
 
+TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountAggregatesOnAnEmptyVectorTape) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    StagedMultiCurveCalibrationRecord_ record;
+    const auto market = Market(CalibrateMultiCurve(Spec(-1, -1, 0., {"6M", "3M"}), SHARED_DISCOUNT, &record));
+    const auto source = BuildStagedMultiCurveQuoteRiskProvenance(record, market, SHARED_CONFIG);
+    const Vector_<RateTradeDefinition_> trades{SwapTrade(true), SwapTrade(false, "3M")};
+    const auto expected = AggregateRatePortfolioQuoteRisk(trades, market, {source});
+    ASSERT_EQ(expected.buckets_.size(), 6u);
+    ASSERT_NE(expected.buckets_.front().dv01_, 0.);
+    ASSERT_EQ(AAD::MeasureTape(*tape).occupiedBytes_, 0u);
+
+    const auto mode = AAD::SetNumResultsForAAD(true, 2);
+    const auto result = AggregateRatePortfolioQuoteRisk(trades, market, {source});
+    ASSERT_TRUE(tape->multi_);
+    ASSERT_EQ(tape->numAdj_, 2u);
+    ASSERT_EQ(AAD::MeasureTape(*tape).occupiedBytes_, 0u);
+    ASSERT_EQ(result.buckets_.size(), expected.buckets_.size());
+    for (size_t i = 0; i < result.buckets_.size(); ++i)
+        ASSERT_DOUBLE_EQ(result.buckets_[i].dv01_, expected.buckets_[i].dv01_);
+}
+
 TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountBlockAdjointsWithUnequalWidths) {
     StagedMultiCurveCalibrationRecord_ record;
     record.mode_ = SHARED_DISCOUNT;

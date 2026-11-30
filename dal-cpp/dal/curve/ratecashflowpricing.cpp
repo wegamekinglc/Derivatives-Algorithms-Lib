@@ -2618,7 +2618,8 @@ namespace Dal {
             const auto* record = provenance.StagedMapping();
             return record && record->mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT;
         });
-        if (sharedDiscount && AAD::HasCallerRecording())
+        // Quote-risk sweeps seed scalar adjoints even when the caller has an empty vector tape.
+        if (sharedDiscount && (AAD::Tape()->multi_ || AAD::HasCallerRecording()))
             return std::async(std::launch::async, [&] { return AggregateRatePortfolioQuoteRisk(trades, market, provenances); }).get();
         RatePortfolioQuoteRisk_ result;
         const auto prepared = PrepareQuoteRiskProvenances(provenances, market, &result);

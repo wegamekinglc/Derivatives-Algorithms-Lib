@@ -772,6 +772,9 @@ PV derivative per unit decimal quote and its product with $10^{-4}$ as DV01.
 `StagedMapping()` exposes the captured stages and their individual tolerances.
 The shared OIS mode records its mapping version in the quote axis and state.
 The two-stage mode keeps its original axis and state identities.
+Shared OIS risk uses an isolated scalar pricing tape when the caller has
+an active AAD recording or vector adjoint mode. This preserves the caller's
+graph and recording mode.
 For an XCCY trade, this same-currency source produces a trade metadata row
 with `STAGED_MULTI_CURVE_XCCY_TRADE_UNSUPPORTED` in `originalNodeRiskReason_`.
 Eligible same-currency trades in the portfolio still contribute their full buckets.
