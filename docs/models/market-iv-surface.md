@@ -172,7 +172,8 @@ side. It does not substitute the fixed-K variance derivative in the numerator.
 results. A valid price does not establish usable local volatility. Optional
 unavailable values are empty/`None`; callers must inspect the relevant status.
 No negative-variance floor, hidden finite difference or tail fill hides failure.
-True zero w_t can produce zero local volatility.
+True zero w_t can produce zero local volatility. A certified Dupire grid can
+also supply the volatility and carry for [Bermudan and American PDE pricing](../methodology/pde/early-exercise.md#market-local-volatility).
 
 `CalibrateMarketIvDupire` evaluates exactly the requested positive, strictly
 increasing spot/time axes. It adds no fill points or ATM stability band. Nodes

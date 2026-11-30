@@ -225,8 +225,12 @@ for availability, units and cumulative budgets, and the
 for full and PARTIAL results. Python and Excel project the same records.
 Numerical qualification is limited to fixed
 fixtures, bump scales and refinement levels.
-Neither interface adds local volatility. See the
-[method and result contract](methodology/pde/early-exercise.md), and the
+For market local volatility, `<dal-public/src/marketivearlyexercisepde.hpp>`
+exposes `MarketIvEarlyExercisePdeRequest_` and `EvaluateMarketIvEarlyExercisePde`.
+Pass an existing certified Dupire result as the source of both volatility and
+carry. The owning price result reports the original LCP residuals, exercise
+regions, extrapolation and coefficient work. See the
+[method and result contract](methodology/pde/early-exercise.md#market-local-volatility), and the
 [Python](python/README.md#bermudan-and-american-pde-pricing) /
 [Excel](excel/README.md#bermudan-and-american-pde-pricing) examples.
 

@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-01
+
+- Price Bermudan and American vanilla options from a certified market
+  local-volatility grid in C++, Python and Excel, with exercise regions and
+  numerical diagnostics. [Market local volatility PDE](docs/methodology/pde/early-exercise.md#market-local-volatility)
+
 ## 2026-11-29
 
 - Compiled Bermudan scripts with a frozen LSMC policy expose native second-order

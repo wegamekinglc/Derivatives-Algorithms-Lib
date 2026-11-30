@@ -12,10 +12,54 @@ This price interface returns `double` prices and diagnostics. The separate
 [core risk request](#owning-core-risk-request) adds fixed-plan full-repricing
 Delta, finite-scale Gamma, Vega and carry partials. Early-exercise risk is
 available through core/public C++, Python and Excel projections described
-[below](#public-python-and-excel-risk-projections). Neither interface provides AAD,
-local volatility, stochastic carry, discrete cash dividends, barriers or arbitrary
-script payoffs. The separate [European risk interface](aad.md) and
-[LSMC exercise engine](../monte-carlo/lsm.md) retain their own contracts.
+[below](#public-python-and-excel-risk-projections). For market local volatility
+use the [market Dupire grid price request](#market-local-volatility). All these
+requests cover passive vanilla payoffs with deterministic continuous carry.
+
+## Market local volatility
+
+`EvaluateMarketIvEarlyExercisePde` prices a Bermudan or American call or put
+from a successful certified `MarketIvDupireResult_`. The request owns a
+contract, the immutable grid and its calibration snapshot, and solver
+settings. Evaluation date must equal the snapshot date. Maturity must be
+covered by the volatility grid and, for a term-structure market, by the last
+forward/discount knot. The snapshot supplies spot and continuously compounded
+carry from piecewise-linear log forward and log discount. All times use
+ACT/365F.
+
+The spot-grid diffusion coefficient is $S_i^2\sigma(t,S_i)^2/2$. Volatility
+is interpolated linearly in model time and log spot. Time before the first
+volatility column uses that column. Spots below and above the source grid
+use the nearest edge. The lower PDE endpoint uses the discounted intrinsic
+boundary directly. The upper endpoint uses the finite-domain boundary
+policy described [below](#scheme-and-defaults). Diagnostics indicate the
+short-end and spatial extensions, with the PDE spot grid giving the truncation
+point. The rollback time grid includes the surface, carry and exercise knots.
+Surface times supplied as fractions of a year need no calendar date.
+
+In Crank–Nicolson, the explicit operator uses local volatility at the source
+time and the implicit operator uses it at the target time. Both use the carry
+of their own step interval. The monotonicity, projection, complementarity and
+failure contracts below apply to this request. The pricing result has method
+`MarketIvAmericanThetaPenalty` or `MarketIvBermudanThetaProjection` and
+reports the planned and completed interior-node coefficient evaluations.
+Implicit steps count one evaluation per interior node. Crank–Nicolson steps
+count two. `maxCoefficientEvaluations_` defaults to 100 million and is
+checked before rollback. The solve work limit remains separate. Workspace
+and result budgets cover the rollback and its diagnostics. The immutable
+input grid and calibration are shared with the result.
+
+Core C++ uses `<dal/math/pde/marketivearlyexercisepde.hpp>` and
+`Dal::PDE`. The installed SDK re-exports the types and functions in
+`<dal-public/src/marketivearlyexercisepde.hpp>`. Supply a dated
+`EarlyExercisePdeContract_`, a `MarketIvDupireResult_`, and optional native
+settings to `MarketIvEarlyExercisePdeRequest_`. In Python the equivalent is
+`dal.MarketIvEarlyExercisePdeRequest_(contract, grid, settings=settings)`
+followed by `dal.MarketIvEarlyExercisePdeResult_New(request)`. Results expose
+the same grid, exercise, residual and failure accessors as the constant-volatility
+result, along with the immutable source and local volatility work diagnostics.
+See the [worksheet form](../../excel/README.md#market-local-volatility-early-exercise-pde)
+and [numerical tests](../../../dal-cpp/tests/math/pde/test_market_iv_early_exercise_pde.cpp).
 
 ## Dates, Carry and Units
 
