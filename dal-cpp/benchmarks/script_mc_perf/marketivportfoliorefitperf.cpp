@@ -69,26 +69,35 @@ namespace {
                     "Shared quote slope disagrees with individual refits");
         }
     }
+
+    bool ValidArguments(int argc, char** argv) {
+        if (argc != 4)
+            return false;
+        const std::string_view size = argv[2], mode = argv[3];
+        return (size == "singleton" || size == "multiple") && (mode == "shared" || mode == "independent");
+    }
+
+    void PrintWork(const MarketIvScriptPortfolioRefitExecution_& work, size_t trades, bool shared) {
+        const size_t factor = shared ? 1 : trades;
+        std::cout << "WORK refits=" << work.refits_ * factor << " grids=" << work.grids_ * factor << " paths=" << work.totalPaths_ * factor
+                  << " product_evaluations=" << work.productEvaluations_;
+        if (shared)
+            std::cout << " sampling_peak_workspace_bytes=" << work.samplingPeakWorkspaceBytes_;
+        std::cout << '\n';
+    }
 } // namespace
 
 int RunMarketIvPortfolioRefitProfile(int argc, char** argv) {
-    const std::string_view size = argc == 4 ? argv[2] : "";
-    const std::string_view mode = argc == 4 ? argv[3] : "";
-    if ((size != "singleton" && size != "multiple") || (mode != "shared" && mode != "independent")) {
+    if (!ValidArguments(argc, argv)) {
         std::cerr << "usage: script_mc_perf --market-iv-portfolio-refit singleton|multiple shared|independent\n";
         return 2;
     }
+    const std::string_view size = argv[2], mode = argv[3];
     const auto request = Request(size == "multiple");
     const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(request);
     Verify(request, result, Independent(request));
-    const auto& work = result.execution_;
     const bool shared = mode == "shared";
-    const size_t factor = shared ? 1 : request.trades_.size();
-    std::cout << "WORK refits=" << work.refits_ * factor << " grids=" << work.grids_ * factor << " paths=" << work.totalPaths_ * factor
-              << " product_evaluations=" << work.productEvaluations_;
-    if (shared)
-        std::cout << " sampling_peak_workspace_bytes=" << work.samplingPeakWorkspaceBytes_;
-    std::cout << '\n';
+    PrintWork(result.execution_, request.trades_.size(), shared);
     Bench::PrintHeader();
     Bench::Print(Bench::Run(std::string("market IV portfolio refit ") + std::string(size), [&] {
         if (shared) {

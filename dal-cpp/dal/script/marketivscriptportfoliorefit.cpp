@@ -124,13 +124,12 @@ namespace Dal::Script {
             return projection;
         }
 
-        SharedPath_ PrepareSharedPath(const MarketIvScriptPortfolioRefitRequest_& request,
-                                      const MarketIvScriptRefitRequest_& refit,
-                                      const MarketIvLocalVolModelData_& base) {
-            Vector_<std::pair<size_t, Detail::PlannedScript_>> plans;
-            Vector_<FixingRequest_> history;
-            SharedPath_ shared;
-            const Vector_<Date_>* sampleDates = nullptr;
+        using TradePlans_ = Vector_<std::pair<size_t, Detail::PlannedScript_>>;
+
+        TradePlans_ PlanActiveTrades(const MarketIvScriptPortfolioRefitRequest_& request,
+                                     const MarketIvScriptRefitRequest_& refit,
+                                     const MarketIvLocalVolModelData_& base) {
+            TradePlans_ plans;
             plans.reserve(request.trades_.size());
             for (size_t position = 0; position < request.trades_.size(); ++position) {
                 const auto& trade = request.trades_[position];
@@ -140,26 +139,42 @@ namespace Dal::Script {
                     return Detail::PlanPassiveScriptForSharedPath(*trade.product_, std::make_unique<AAD::MarketIvLocalVolModel_>(base),
                                                                   refit.valuation_, refit.simulation_);
                 });
-                if (plan.View().AllExpired())
-                    continue;
-                plans.emplace_back(position, std::move(plan));
-                const auto& script = plans.back().second.View();
-                if (!sampleDates) {
-                    sampleDates = &script.Plan().SampleDates();
-                    shared.times_ = script.TimeLine();
-                    shared.definitions_.Resize(shared.times_.size());
-                    for (auto& sample : shared.definitions_)
-                        sample.numeraire_ = false;
-                }
-                CheckSampleDates(*sampleDates, script.Plan().SampleDates(), trade.id_);
-                AddTradeLayout(script, &shared.definitions_, trade.id_);
-                if (!refit.valuation_.fixings_)
-                    for (const auto& observation : script.Plan().Requests())
-                        if (observation.historical_)
-                            history.push_back({observation.key_.canonicalIndex_, observation.key_.fixingTime_});
+                if (!plan.View().AllExpired())
+                    plans.emplace_back(position, std::move(plan));
             }
+            return plans;
+        }
 
-            const auto snapshot = refit.valuation_.fixings_ ? refit.valuation_.fixings_ : SnapshotGlobalFixings(history);
+        SharedPath_ BuildSharedPath(const TradePlans_& plans, const Vector_<MarketIvScriptPortfolioRefitTrade_>& trades) {
+            if (plans.empty())
+                return {};
+            const auto& first = plans.front().second.View();
+            SharedPath_ shared{first.TimeLine(), first.DefLine(), {}};
+            for (const auto& [position, plan] : plans) {
+                const auto& script = plan.View();
+                CheckSampleDates(first.Plan().SampleDates(), script.Plan().SampleDates(), trades[position].id_);
+                AddTradeLayout(script, &shared.definitions_, trades[position].id_);
+            }
+            return shared;
+        }
+
+        Handle_<MarketFixingSnapshot_> CapturePortfolioFixings(const TradePlans_& plans, const ScriptValuationSettings_& valuation) {
+            if (valuation.fixings_)
+                return valuation.fixings_;
+            Vector_<FixingRequest_> history;
+            for (const auto& trade : plans)
+                for (const auto& observation : trade.second.View().Plan().Requests())
+                    if (observation.historical_)
+                        history.push_back({observation.key_.canonicalIndex_, observation.key_.fixingTime_});
+            return SnapshotGlobalFixings(history);
+        }
+
+        SharedPath_ PrepareSharedPath(const MarketIvScriptPortfolioRefitRequest_& request,
+                                      const MarketIvScriptRefitRequest_& refit,
+                                      const MarketIvLocalVolModelData_& base) {
+            auto plans = PlanActiveTrades(request, refit, base);
+            auto shared = BuildSharedPath(plans, request.trades_);
+            const auto snapshot = CapturePortfolioFixings(plans, refit.valuation_);
             shared.trades_.reserve(plans.size());
             for (auto& [position, plan] : plans) {
                 auto script =

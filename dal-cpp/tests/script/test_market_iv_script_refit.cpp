@@ -294,6 +294,43 @@ TEST(MarketIvScriptRefitTest, TestPortfolioAttachesTradeIdToFailedPayoff) {
     ASSERT_EQ(result.execution_.productEvaluations_, 10U);
 }
 
+TEST(MarketIvScriptRefitTest, TestPortfolioFreezesUnionOfHistoricalFixingsOnce) {
+    auto portfolio = PortfolioRequest(FlatRefitRequest());
+    const String_ firstIndex = "EQ[PORTFOLIO_REFIT_FIRST]";
+    const String_ secondIndex = "EQ[PORTFOLIO_REFIT_SECOND]";
+    const DateTime_ fixing(Date_(2026, 11, 15), 0.);
+    const auto restoreFirst = XGLOBAL::ScopedOverride_<FixHistory_>(
+        [](const FixHistory_& saved) { XGLOBAL::StoreFixings("EQ[PORTFOLIO_REFIT_FIRST]", saved, false); }, Global::Fixings_().History(firstIndex));
+    const auto restoreSecond = XGLOBAL::ScopedOverride_<FixHistory_>(
+        [](const FixHistory_& saved) { XGLOBAL::StoreFixings("EQ[PORTFOLIO_REFIT_SECOND]", saved, false); }, Global::Fixings_().History(secondIndex));
+    TestSupport::StoreScriptTestFixing(firstIndex, 80., fixing);
+    TestSupport::StoreScriptTestFixing(secondIndex, 20., fixing);
+    const auto dates = portfolio.trades_.front().product_->Dates();
+    const auto trade = [&](const String_& index) {
+        return Handle_<ScriptProductData_>(new ScriptProductData_(index, dates, {"pay PAYS FIX(" + index + ", 2026-11-15)"}));
+    };
+    portfolio.trades_ = {{"first", trade(firstIndex), 1.}, {"second", trade(secondIndex), -1.}};
+
+    struct Mutation_ final : TestSupport::NamedFixingReadCounter_ {
+        const String_& changedIndex_;
+        DateTime_ time_;
+
+        Mutation_(const String_& index, DateTime_ time) : changedIndex_(index), time_(time) {}
+
+        void BeforeFixing(const Index_& index, const Environment_* environment, const DateTime_& time) override {
+            if (fixings_ == 0)
+                TestSupport::StoreScriptTestFixing(changedIndex_, 35., time_);
+            NamedFixingReadCounter_::BeforeFixing(index, environment, time);
+        }
+    } observer(secondIndex, fixing);
+    const Dal::Detail::ScopedFixingReadObserver_ scoped(&observer);
+    const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+    ASSERT_NEAR(result.basePv_, .96 * (80. - 20.), 1e-12);
+    ASSERT_EQ(observer.histories_.at(firstIndex), 1U);
+    ASSERT_EQ(observer.histories_.at(secondIndex), 1U);
+    ASSERT_EQ(observer.fixings_, 2U);
+}
+
 TEST(MarketIvScriptRefitTest, TestPortfolioContinuesAfterOneBadQuoteSide) {
     auto single = Request();
     auto fit = single.snapshot_.Request();
