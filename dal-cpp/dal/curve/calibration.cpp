@@ -881,6 +881,40 @@ namespace Dal {
         }
     }
 
+    namespace {
+        void CheckRecordedStageCount(const MultiCurveCalibrationSpec_& spec, StagedMultiCurveCalibrationRecord_* riskRecord) {
+            if (riskRecord->mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT) {
+                if (spec.stages_.size() < 2)
+                    SetUnavailable(riskRecord, spec.name_, "Shared discount quote risk requires a discount stage and at least one forecast stage");
+            } else if (spec.stages_.size() != 2)
+                SetUnavailable(riskRecord, spec.name_, "Staged quote risk requires exactly two stages");
+        }
+
+        MultiCurveCalibrationResult_
+        CalibrateRecordedStages(const MultiCurveCalibrationSpec_& spec, StagedQuoteRiskMode_ mode, StagedMultiCurveCalibrationRecord_* riskRecord) {
+            MultiCurveCalibrationResult_ retval;
+            *riskRecord = {};
+            riskRecord->mode_ = mode;
+            CheckRecordedStageCount(spec, riskRecord);
+            for (auto stageSpec : spec.stages_) {
+                const bool previouslyUnavailable = !riskRecord->unavailableReason_.empty();
+                try {
+                    PrepareRecordedStage(spec, retval, &stageSpec, riskRecord);
+                    auto stageResult = CalibrateStage(stageSpec, CurveCalibrationOptions_(), riskRecord);
+                    riskRecord->stages_.back().curve_ = StoreStageResult(stageSpec, &stageResult, &retval);
+                } catch (const std::bad_alloc&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    StoreStageFailure(riskRecord, stageSpec.curveName_, e, previouslyUnavailable);
+                    break;
+                }
+            }
+            if (riskRecord->unavailableReason_.empty())
+                riskRecord->capture_ = std::make_shared<const StagedMultiCurveCalibrationRecord_::Capture_>(mode, riskRecord->stages_);
+            return retval;
+        }
+    } // namespace
+
     MultiCurveCalibrationResult_ CalibrateMultiCurve(const MultiCurveCalibrationSpec_& spec, StagedMultiCurveCalibrationRecord_* riskRecord) {
         return CalibrateMultiCurve(spec, StagedQuoteRiskMode_::Value_::TWO_STAGE, riskRecord);
     }
@@ -892,30 +926,8 @@ namespace Dal {
         const bool sharedDiscount = mode == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT;
         REQUIRE(sharedDiscount || mode == StagedQuoteRiskMode_::Value_::TWO_STAGE, "Invalid staged quote risk mode");
         if (sharedDiscount && AAD::HasCallerRecording())
-            return std::async(std::launch::async, [&] { return CalibrateMultiCurve(spec, mode, riskRecord); }).get();
-        MultiCurveCalibrationResult_ retval;
-        *riskRecord = {};
-        riskRecord->mode_ = mode;
-        if (sharedDiscount && spec.stages_.size() < 2)
-            SetUnavailable(riskRecord, spec.name_, "Shared discount quote risk requires a discount stage and at least one forecast stage");
-        if (!sharedDiscount && spec.stages_.size() != 2)
-            SetUnavailable(riskRecord, spec.name_, "Staged quote risk requires exactly two stages");
-        for (auto stageSpec : spec.stages_) {
-            const bool previouslyUnavailable = !riskRecord->unavailableReason_.empty();
-            try {
-                PrepareRecordedStage(spec, retval, &stageSpec, riskRecord);
-                auto stageResult = CalibrateStage(stageSpec, CurveCalibrationOptions_(), riskRecord);
-                riskRecord->stages_.back().curve_ = StoreStageResult(stageSpec, &stageResult, &retval);
-            } catch (const std::bad_alloc&) {
-                throw;
-            } catch (const std::exception& e) {
-                StoreStageFailure(riskRecord, stageSpec.curveName_, e, previouslyUnavailable);
-                break;
-            }
-        }
-        if (riskRecord->unavailableReason_.empty())
-            riskRecord->capture_ = std::make_shared<const StagedMultiCurveCalibrationRecord_::Capture_>(mode, riskRecord->stages_);
-        return retval;
+            return std::async(std::launch::async, [&] { return CalibrateRecordedStages(spec, mode, riskRecord); }).get();
+        return CalibrateRecordedStages(spec, mode, riskRecord);
     }
 
 } // namespace Dal
