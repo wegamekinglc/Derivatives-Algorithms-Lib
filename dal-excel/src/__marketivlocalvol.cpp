@@ -2,6 +2,8 @@
 
 #include <set>
 
+#include <dal-public/src/repository.hpp>
+
 #include "__marketivinput.hpp"
 #include "__platform.hpp"
 #include "__riskrequestrows.hpp"
@@ -215,6 +217,86 @@ result is handle StorableMarketIvScriptRefitRiskResult
 means is number[]
     One base PV mean per independent block
 -IF-------------------------------------------------------------------------*/
+/*IF--------------------------------------------------------------------------
+public MarketIvScriptPortfolioRefitRequest_New
+    Ordered script trades sharing market quote refits and simulation paths
+&inputs
+name is string
+    Request name
++argName = "name"; Excel::ValidateRiskRequestText(xl_name, "InvalidMarketIvLocalVolRequest: /name");
++Excel::ValidateMarketIvRange(xl_trades, "trades");
++Excel::ValidateMarketIvRange(xl_quote_ids, "quote_ids");
++const Excel::ScriptSettingsInput_ normalized_ids(xl_quote_ids); xl_quote_ids = normalized_ids.Get();
++Excel::ValidateMarketIvRange(xl_steps, "steps");
++const Excel::ScriptSettingsInput_ normalized_steps(xl_steps); xl_steps = normalized_steps.Get();
++Excel::ValidateMarketIvRange(xl_settings, "settings", true);
++const Excel::ScriptSettingsInput_ normalized_settings(xl_settings); xl_settings = normalized_settings.Get();
+snapshot is handle StorableMarketIvCalibrationSnapshot
+    Certified base fit
+grid is handle StorableMarketIvDupireRequest
+    Dupire grid axes and settings
+model is handle StorableMarketIvLocalVolModelSettings
+    Local-volatility model settings
+trades is cell[][]
+    Three columns: trade ID, product handle, signed weight
+quote_ids is cell[][]+
+    Row or column of original quote IDs
+&optional
+steps is cell[][]+
+    Positive bump sizes in requested ID order
+valuation is handle StorableScriptValuationSettings
+    Valuation date and fixings
+simulation is handle StorableMonteCarloSettings
+    MRG32 Precise simulation settings
+settings is cell[][]+
+    Two columns of sampling counts and budget limits
+&outputs
+request is handle StorableMarketIvScriptPortfolioRefitRequest
+    Owning portfolio refit request
+-IF-------------------------------------------------------------------------*/
+/*IF--------------------------------------------------------------------------
+public MarketIvScriptPortfolioRefitRiskResult_New
+    Evaluate portfolio PV on the base and independently refitted sides
+&inputs
+name is string
+    Result name
++argName = "name"; Excel::ValidateRiskRequestText(xl_name, "InvalidMarketIvLocalVolRequest: /name");
+request is handle StorableMarketIvScriptPortfolioRefitRequest
+    Owning portfolio refit request
+&outputs
+result is handle StorableMarketIvScriptPortfolioRefitRiskResult
+    Owning portfolio risk result
+-IF-------------------------------------------------------------------------*/
+/*IF--------------------------------------------------------------------------
+public MarketIvScriptPortfolioRefitRiskResult_Get_Rows
+    Portfolio PVs, paired statistics, fit branches and failed trade IDs
+&inputs
+result is handle StorableMarketIvScriptPortfolioRefitRiskResult
+    Portfolio quote-refit result
+&outputs
+rows is cell[][]
+    One row per selected quote in snapshot order
+-IF-------------------------------------------------------------------------*/
+/*IF--------------------------------------------------------------------------
+public MarketIvScriptPortfolioRefitRiskResult_Get_Execution
+    Return planned and actual refit, path, trade and workspace work counts
+&inputs
+result is handle StorableMarketIvScriptPortfolioRefitRiskResult
+    Portfolio quote-refit result
+&outputs
+table is cell[][]
+    Execution fields and their values
+-IF-------------------------------------------------------------------------*/
+/*IF--------------------------------------------------------------------------
+public MarketIvScriptPortfolioRefitRiskResult_Get_BaseBlocks
+    Base portfolio mean PV of each sampling block in path order
+&inputs
+result is handle StorableMarketIvScriptPortfolioRefitRiskResult
+    Portfolio quote-refit result
+&outputs
+means is number[]
+    One base portfolio PV mean per independent block
+-IF-------------------------------------------------------------------------*/
 // clang-format on
 
 namespace Dal {
@@ -329,7 +411,101 @@ namespace Dal {
             }
             return table;
         }
+
+        bool SetRefitBudget(const String_& key, const Cell_& value, const String_& field, MarketIvScriptRefitBudget_* budget) {
+            return SetField(MarketIvLocalVolFields::RefitBudgetFields(), key, value, field, Count, budget);
+        }
+
+        bool SetRefitBudget(const String_& key, const Cell_& value, const String_& field, MarketIvScriptPortfolioRefitBudget_* budget) {
+            return SetField(MarketIvLocalVolFields::PortfolioRefitBudgetFields(), key, value, field, Count, budget) ||
+                   SetRefitBudget(key, value, field, static_cast<MarketIvScriptRefitBudget_*>(budget));
+        }
+
+        template <class R_>
+        void ConfigureRefit(R_* request,
+                            const char* type,
+                            const Matrix_<Cell_>& ids,
+                            const Matrix_<Cell_>& steps,
+                            const Handle_<StorableScriptValuationSettings_>& valuation,
+                            const Handle_<StorableMonteCarloSettings_>& simulation,
+                            const Matrix_<Cell_>& settings) {
+            request->quoteIds_ = Excel::MarketIvQuoteIds(ids);
+            request->steps_ = Excel::MarketIvQuoteSteps(steps);
+            if (valuation)
+                request->valuation_ = valuation->val_;
+            if (simulation)
+                request->simulation_ = simulation->val_;
+            Excel::ReadRows(settings, type, "settings",
+                            [&](const String_& key, const Cell_& value, const auto&, const String_& field) {
+                                if (key == "blocks")
+                                    request->blocks_ = Count(value, field);
+                                else if (key == "paths_per_block")
+                                    request->pathsPerBlock_ = Count(value, field);
+                                else if (!SetRefitBudget(key, value, field, &request->budget_))
+                                    Invalid(field, "known sampling or budget field", key);
+                            });
+        }
+
+        Vector_<MarketIvScriptPortfolioRefitTrade_> PortfolioTrades(const Matrix_<Cell_>& table, size_t limit) {
+            if (table.Rows() == 0 || table.Cols() != 3 || static_cast<size_t>(table.Rows()) > limit)
+                Invalid("/trades", "nonempty three-column table within max_trades", "invalid dimensions");
+            ENV_SEED_TYPE(ObjectAccess_);
+            Vector_<MarketIvScriptPortfolioRefitTrade_> trades;
+            trades.reserve(table.Rows());
+            for (int row = 0; row < table.Rows(); ++row) {
+                const String_ field = "/trades/" + String_(std::to_string(row + 1));
+                const auto id = Text(table(row, 0), field + "/trade_id");
+                const auto tag = Text(table(row, 1), field + "/product");
+                const auto product = handle_cast<ScriptProductData_>(FetchRepository(_env, tag));
+                if (!product)
+                    Invalid(field + "/product", "ScriptProductData handle", tag);
+                trades.push_back({id, product, Number(table(row, 2), field + "/weight")});
+            }
+            return trades;
+        }
+
+        template <class R_> void RefitBaseBlocks(const Handle_<R_>& result, Vector_<>* out) {
+            const auto& means = Required(result, "/result").val_.baseBlockMeans_;
+            REQUIRE(means.size() <= 1048576, "MarketIvBudgetExceeded: base blocks exceed worksheet rows");
+            *out = means;
+        }
     } // namespace
+
+    void MarketIvScriptPortfolioRefitRequest_New(const String_& name,
+                                                  const Handle_<StorableMarketIvCalibrationSnapshot_>& snapshot,
+                                                  const Handle_<StorableMarketIvDupireRequest_>& grid,
+                                                  const Handle_<StorableMarketIvLocalVolModelSettings_>& model,
+                                                  const Matrix_<Cell_>& trades,
+                                                  const Matrix_<Cell_>& ids,
+                                                  const Matrix_<Cell_>& steps,
+                                                  const Handle_<StorableScriptValuationSettings_>& valuation,
+                                                  const Handle_<StorableMonteCarloSettings_>& simulation,
+                                                  const Matrix_<Cell_>& settings,
+                                                  Handle_<StorableMarketIvScriptPortfolioRefitRequest_>* out) {
+        MarketIvScriptPortfolioRefitRequest_ request{
+            Required(snapshot, "/snapshot").val_, Required(grid, "/grid").val_, Required(model, "/model").val_, {}};
+        ConfigureRefit(&request, "MarketIvScriptPortfolioRefitRequest", ids, steps, valuation, simulation, settings);
+        request.trades_ = PortfolioTrades(trades, request.budget_.maxTrades_);
+        out->reset(new StorableMarketIvScriptPortfolioRefitRequest_(Text(Cell_(name), "/name"), std::move(request)));
+    }
+    void MarketIvScriptPortfolioRefitRiskResult_New(const String_& name,
+                                                     const Handle_<StorableMarketIvScriptPortfolioRefitRequest_>& request,
+                                                     Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>* out) {
+        const auto label = Text(Cell_(name), "/name");
+        out->reset(new StorableMarketIvScriptPortfolioRefitRiskResult_(label, EvaluateMarketIvScriptPortfolioRefitRisk(Required(request, "/request").val_)));
+    }
+    void MarketIvScriptPortfolioRefitRiskResult_Get_Rows(const Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>& result,
+                                                          Matrix_<Cell_>* out) {
+        *out = Rows(Required(result, "/result").val_.rows_);
+    }
+    void MarketIvScriptPortfolioRefitRiskResult_Get_Execution(const Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>& result,
+                                                               Matrix_<Cell_>* out) {
+        *out = Fields(Required(result, "/result").val_.execution_);
+    }
+    void MarketIvScriptPortfolioRefitRiskResult_Get_BaseBlocks(const Handle_<StorableMarketIvScriptPortfolioRefitRiskResult_>& result,
+                                                                Vector_<>* out) {
+        RefitBaseBlocks(result, out);
+    }
     void MarketIvScriptRefitRequest_New(const String_& name,
                                         const Handle_<StorableMarketIvCalibrationSnapshot_>& snapshot,
                                         const Handle_<StorableMarketIvDupireRequest_>& grid,
@@ -344,21 +520,7 @@ namespace Dal {
         Required(product, "/product");
         MarketIvScriptRefitRequest_ request{Required(snapshot, "/snapshot").val_, Required(grid, "/grid").val_, Required(model, "/model").val_,
                                             product};
-        request.quoteIds_ = Excel::MarketIvQuoteIds(ids);
-        request.steps_ = Excel::MarketIvQuoteSteps(steps);
-        if (valuation)
-            request.valuation_ = valuation->val_;
-        if (simulation)
-            request.simulation_ = simulation->val_;
-        Excel::ReadRows(settings, "MarketIvScriptRefitRequest", "settings",
-                        [&](const String_& key, const Cell_& value, const auto&, const String_& field) {
-                            if (key == "blocks")
-                                request.blocks_ = Count(value, field);
-                            else if (key == "paths_per_block")
-                                request.pathsPerBlock_ = Count(value, field);
-                            else if (!SetField(MarketIvLocalVolFields::RefitBudgetFields(), key, value, field, Count, &request.budget_))
-                                Invalid(field, "known sampling or budget field", key);
-                        });
+        ConfigureRefit(&request, "MarketIvScriptRefitRequest", ids, steps, valuation, simulation, settings);
         out->reset(new StorableMarketIvScriptRefitRequest_(Text(Cell_(name), "/name"), std::move(request)));
     }
     void MarketIvScriptRefitRiskResult_New(const String_& name,
@@ -374,9 +536,7 @@ namespace Dal {
         *out = Fields(Required(result, "/result").val_.execution_);
     }
     void MarketIvScriptRefitRiskResult_Get_BaseBlocks(const Handle_<StorableMarketIvScriptRefitRiskResult_>& result, Vector_<>* out) {
-        const auto& means = Required(result, "/result").val_.baseBlockMeans_;
-        REQUIRE(means.size() <= 1048576, "MarketIvBudgetExceeded: base blocks exceed worksheet rows");
-        *out = means;
+        RefitBaseBlocks(result, out);
     }
 
     void MarketIvLocalVolModelSettings_New(const String_& name, const Matrix_<Cell_>& rows, Handle_<StorableMarketIvLocalVolModelSettings_>* out) {
@@ -421,27 +581,41 @@ namespace Dal {
                                                        simulation ? simulation->val_ : MonteCarloSettings_{}));
     }
 #ifdef _WIN32
-    extern "C" __declspec(dllexport) OPER_* xl_MarketIvScriptRefitRiskResult_Write_Rows(const OPER_* result, const OPER_* destination) {
+    template <class R_>
+    OPER_* WriteRefitRows(const OPER_* result,
+                          const OPER_* destination,
+                          void (*get)(const Handle_<R_>&, Matrix_<Cell_>*),
+                          const char* function) {
         ENV_SEED_TYPE(ObjectAccess_);
         try {
-            const auto handle = Excel::ToHandle<StorableMarketIvScriptRefitRiskResult_>(_env, result);
+            const auto handle = Excel::ToHandle<R_>(_env, result);
             Matrix_<Cell_> rows;
-            MarketIvScriptRefitRiskResult_Get_Rows(handle, &rows);
+            get(handle, &rows);
             Excel::WriteRange(destination, rows);
             Excel::Retval_ out;
             out.Load(rows.Rows());
             return out.ToXloper();
         } catch (const std::exception& error) {
-            return Excel::Error(error.what(), "MARKETIVSCRIPTREFITRISKRESULT.WRITE.ROWS");
+            return Excel::Error(error.what(), function);
         } catch (...) {
-            return Excel::Error("Unknown error", "MARKETIVSCRIPTREFITRISKRESULT.WRITE.ROWS");
+            return Excel::Error("Unknown error", function);
         }
+    }
+    extern "C" __declspec(dllexport) OPER_* xl_MarketIvScriptRefitRiskResult_Write_Rows(const OPER_* result, const OPER_* destination) {
+        return WriteRefitRows(result, destination, &MarketIvScriptRefitRiskResult_Get_Rows, "MARKETIVSCRIPTREFITRISKRESULT.WRITE.ROWS");
+    }
+    extern "C" __declspec(dllexport) OPER_* xl_MarketIvScriptPortfolioRefitRiskResult_Write_Rows(const OPER_* result, const OPER_* destination) {
+        return WriteRefitRows(result, destination, &MarketIvScriptPortfolioRefitRiskResult_Get_Rows,
+                              "MARKETIVSCRIPTPORTFOLIOREFITRISKRESULT.WRITE.ROWS");
     }
     namespace {
         const auto registeredWriteRows = [] {
             Excel::RegisterCommand("xl_MarketIvScriptRefitRiskResult_Write_Rows", "MARKETIVSCRIPTREFITRISKRESULT.WRITE.ROWS",
                                    "Write result rows to a worksheet range with empty cells for missing values", "QQU", "result,destination",
                                    {"Script quote-refit result", "Destination range including the header"});
+            Excel::RegisterCommand("xl_MarketIvScriptPortfolioRefitRiskResult_Write_Rows", "MARKETIVSCRIPTPORTFOLIOREFITRISKRESULT.WRITE.ROWS",
+                                   "Write result rows to a worksheet range with empty cells for missing values", "QQU", "result,destination",
+                                   {"Portfolio quote-refit result", "Destination range including the header"});
             return true;
         }();
     } // namespace
@@ -465,6 +639,11 @@ namespace Dal {
 #include <dal-excel/auto/MG_MarketIvLocalVolModelData_New_public.inc>
 #include <dal-excel/auto/MG_MarketIvLocalVolModelSettings_Get_Configuration_public.inc>
 #include <dal-excel/auto/MG_MarketIvLocalVolModelSettings_New_public.inc>
+#include <dal-excel/auto/MG_MarketIvScriptPortfolioRefitRequest_New_public.inc>
+#include <dal-excel/auto/MG_MarketIvScriptPortfolioRefitRiskResult_Get_BaseBlocks_public.inc>
+#include <dal-excel/auto/MG_MarketIvScriptPortfolioRefitRiskResult_Get_Execution_public.inc>
+#include <dal-excel/auto/MG_MarketIvScriptPortfolioRefitRiskResult_Get_Rows_public.inc>
+#include <dal-excel/auto/MG_MarketIvScriptPortfolioRefitRiskResult_New_public.inc>
 #include <dal-excel/auto/MG_MarketIvScriptRefitRequest_New_public.inc>
 #include <dal-excel/auto/MG_MarketIvScriptRefitRiskResult_Get_BaseBlocks_public.inc>
 #include <dal-excel/auto/MG_MarketIvScriptRefitRiskResult_Get_Execution_public.inc>

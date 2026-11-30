@@ -180,6 +180,22 @@ namespace {
         std::cout << "PATHS 2x2=" << counts[0] << " 4x1=" << counts[1] << std::endl;
         REQUIRE(counts[0] == 10 && counts[1] == 10, "path count must include the failing path");
     }
+    void CheckPortfolio() {
+        auto single = FlatRequest();
+        MarketIvScriptPortfolioRefitRequest_ request{
+            single.snapshot_, single.grid_, single.model_, {{"long", single.product_, 1.}, {"short", single.product_, -1.}}};
+        request.valuation_ = single.valuation_;
+        request.quoteIds_ = single.quoteIds_;
+        request.blocks_ = 2;
+        request.pathsPerBlock_ = 3;
+        const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(request);
+        request.trades_.clear();
+        REQUIRE(result.basePv_ == 0. && result.baseBlockMeans_ == Vector_<>(2, 0.), "portfolio base should cancel");
+        REQUIRE(result.rows_.size() == 1 && result.rows_.front().risk_.slope_ == 0. && result.rows_.front().risk_.standardError_ == 0.,
+                "portfolio risk should cancel");
+        REQUIRE(result.execution_.refits_ == 2 && result.execution_.totalPaths_ == 18 && result.execution_.productEvaluations_ == 36,
+                "portfolio refit, path and trade counts differ");
+    }
 } // namespace
 
 int main() {
@@ -189,4 +205,5 @@ int main() {
     CheckPartial();
     CheckParallelShift();
     CheckPayoffFailure();
+    CheckPortfolio();
 }
