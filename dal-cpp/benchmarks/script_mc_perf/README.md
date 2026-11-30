@@ -250,6 +250,18 @@ type and default training count remain unchanged.
 The ordinary double-storage and training-budget defaults remain; rerun the
 experiment for current price/Greek differences, conditioning and resource data.
 
+## Market IV script portfolio refits
+
+Run `script_mc_perf --market-iv-portfolio-refit singleton shared` for one
+trade and one quote. Run `script_mc_perf --market-iv-portfolio-refit multiple shared`
+for eight live trades and three quotes. Use `independent` in place of `shared`
+to time the same inputs through separate single-script refits. Both modes
+preflight the base block PVs, quote slopes and work counts. They report fit,
+grid build, path generation and product evaluation counts before timing.
+The shared run also reports the peak tracked workspace. The singleton
+isolates portfolio overhead. The multiple case exercises fit and path reuse
+with a different payoff at each trade position.
+
 ## Structured native samples
 
 `--lsmc-training-sample` emits one JSON record on stdout and startup/errors on

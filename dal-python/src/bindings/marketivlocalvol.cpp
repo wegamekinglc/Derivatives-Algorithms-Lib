@@ -120,6 +120,26 @@ namespace {
         return ids;
     }
     Vector_<> RefitSteps(const py::handle& value) { return RequestNumbers(value, {"steps", INVALID}, "steps").value_or(Vector_<>{}); }
+    template <class R_, class B_>
+    R_ ConfigureRefit(R_ request,
+                      const py::object& ids,
+                      const py::object& steps,
+                      const py::object& blocks,
+                      const py::object& paths,
+                      const py::object& valuation,
+                      const py::object& simulation,
+                      const py::object& budget) {
+        request.quoteIds_ = QuoteIds(ids);
+        request.steps_ = RefitSteps(steps);
+        request.blocks_ = Count(blocks, "blocks");
+        request.pathsPerBlock_ = Count(paths, "paths_per_block");
+        request.valuation_ = SettingsInput<ScriptValuationSettings_>(valuation, "valuation", "ScriptValuationSettings_");
+        if (!simulation.is_none())
+            request.simulation_ = Input<MonteCarloSettings_>(simulation, "simulation");
+        if (!budget.is_none())
+            request.budget_ = Input<B_>(budget, "budget");
+        return request;
+    }
     MarketIvScriptRefitRequest_ RefitRequest(const MarketIvCalibrationSnapshot_& snapshot,
                                              const MarketIvDupireRequest_& grid,
                                              const MarketIvLocalVolModelSettings_& model,
@@ -131,17 +151,40 @@ namespace {
                                              const py::object& valuation,
                                              const py::object& simulation,
                                              const py::object& budget) {
-        MarketIvScriptRefitRequest_ request{snapshot, grid, model, Handle_<ScriptProductData_>(product)};
-        request.quoteIds_ = QuoteIds(ids);
-        request.steps_ = RefitSteps(steps);
-        request.blocks_ = Count(blocks, "blocks");
-        request.pathsPerBlock_ = Count(paths, "paths_per_block");
-        request.valuation_ = SettingsInput<ScriptValuationSettings_>(valuation, "valuation", "ScriptValuationSettings_");
-        if (!simulation.is_none())
-            request.simulation_ = Input<MonteCarloSettings_>(simulation, "simulation");
-        if (!budget.is_none())
-            request.budget_ = Input<MarketIvScriptRefitBudget_>(budget, "budget");
-        return request;
+        return ConfigureRefit<MarketIvScriptRefitRequest_, MarketIvScriptRefitBudget_>(
+            {snapshot, grid, model, Handle_<ScriptProductData_>(product)}, ids, steps, blocks, paths, valuation, simulation, budget);
+    }
+
+    Vector_<MarketIvScriptPortfolioRefitTrade_> PortfolioTrades(const py::handle& value) {
+        Vector_<MarketIvScriptPortfolioRefitTrade_> result;
+        const auto rows = RequestSequence(value, {"trades", INVALID}, "list or tuple of trade rows");
+        result.reserve(rows.size());
+        for (const auto& item : rows) {
+            const auto row = RequestSequence(item, {"trades[]", INVALID}, "three items: trade ID, product, weight");
+            if (row.size() != 3)
+                throw py::value_error("InvalidMarketIvPortfolioRefit: expected trade ID, product and weight");
+            auto id = TextInput(row[0], "trades[].id");
+            if (!py::isinstance<ScriptProductData_>(row[1]))
+                throw py::type_error(InputContext(row[1], "trades[].product", "ScriptProductData_", INVALID));
+            auto product = py::cast<std::shared_ptr<ScriptProductData_>>(row[1]);
+            result.push_back({std::move(id), Handle_<ScriptProductData_>(std::move(product)), Real(row[2], "trades[].weight")});
+        }
+        return result;
+    }
+
+    MarketIvScriptPortfolioRefitRequest_ PortfolioRefitRequest(const MarketIvCalibrationSnapshot_& snapshot,
+                                                               const MarketIvDupireRequest_& grid,
+                                                               const MarketIvLocalVolModelSettings_& model,
+                                                               const py::object& trades,
+                                                               const py::object& ids,
+                                                               const py::object& steps,
+                                                               const py::object& blocks,
+                                                               const py::object& paths,
+                                                               const py::object& valuation,
+                                                               const py::object& simulation,
+                                                               const py::object& budget) {
+        return ConfigureRefit<MarketIvScriptPortfolioRefitRequest_, MarketIvScriptPortfolioRefitBudget_>(
+            {snapshot, grid, model, PortfolioTrades(trades)}, ids, steps, blocks, paths, valuation, simulation, budget);
     }
     void RegisterRefit(py::module_& m) {
         using Budget_ = MarketIvScriptRefitBudget_;
@@ -177,6 +220,37 @@ namespace {
                 py::gil_scoped_release release;
                 barrier.Wait(&barrierArmed, "MarketIvScriptRefit: GIL test barrier timed out");
                 return EvaluateMarketIvScriptRefitRisk(request);
+            },
+            py::arg("request"));
+    }
+    void RegisterPortfolioRefit(py::module_& m) {
+        using Budget_ = MarketIvScriptPortfolioRefitBudget_;
+        using Request_ = MarketIvScriptPortfolioRefitRequest_;
+        using Result_ = MarketIvScriptPortfolioRefitRiskResult_;
+        auto budget = WithCopies(py::class_<Budget_, MarketIvScriptRefitBudget_>(m, "MarketIvScriptPortfolioRefitBudget_"));
+        budget.def(py::init<>());
+        for (const auto& field : MarketIvLocalVolFields::PortfolioRefitBudgetFields())
+            budget.def_property(
+                field.name_, [field](const Budget_& value) { return value.*field.member_; },
+                [field](Budget_& value, const py::object& input) { value.*field.member_ = Count(input, field.name_); });
+        WithCopies(py::class_<Request_>(m, "MarketIvScriptPortfolioRefitRequest_"))
+            .def(py::init(&PortfolioRefitRequest), py::arg("snapshot"), py::arg("grid"), py::arg("model"), py::arg("trades"),
+                 py::arg("quote_ids"), py::kw_only(), py::arg("steps") = py::none(), py::arg("blocks") = 16, py::arg("paths_per_block") = 1024,
+                 py::arg("valuation") = py::none(), py::arg("simulation") = py::none(), py::arg("budget") = py::none());
+        py::class_<Result_>(m, "MarketIvScriptPortfolioRefitRiskResult_")
+            .def_readonly("base_pv", &Result_::basePv_)
+            .def_property_readonly("pv_currency", [](const Result_& r) { return Text(r.currency_); })
+            .def_property_readonly("base_block_means", [](const Result_& r) { return CopyRiskVector(r.baseBlockMeans_); })
+            .def_property_readonly("simulation_times", [](const Result_& r) { return CopyRiskVector(r.simulationTimes_); })
+            .def_property_readonly("rows", [](const Result_& r) { return Rows(r.rows_); })
+            .def_property_readonly("execution", [](const Result_& r) { return Report(r.execution_); });
+        m.def(
+            "MarketIvScriptPortfolioRefitRiskResult_New",
+            [](Request_ request) {
+                request.valuation_ = ResolveValuationSettings(request.valuation_);
+                py::gil_scoped_release release;
+                barrier.Wait(&barrierArmed, "MarketIvScriptPortfolioRefit: GIL test barrier timed out");
+                return EvaluateMarketIvScriptPortfolioRefitRisk(request);
             },
             py::arg("request"));
     }
@@ -248,6 +322,7 @@ void init_bindings_marketivlocalvol(py::module_& m) {
     RegisterSettings(m);
     RegisterModel(m);
     RegisterRefit(m);
+    RegisterPortfolioRefit(m);
     m.def("_MarketIvLocalVolGilBarrier_ArmForTesting", [] { barrier.Arm(&barrierArmed); });
     m.def("_MarketIvLocalVolGilBarrier_AwaitEntryForTesting", [] {
         py::gil_scoped_release release;

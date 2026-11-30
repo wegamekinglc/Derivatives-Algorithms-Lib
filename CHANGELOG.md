@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-01
+
+- Generate portfolio PV risk to market IV and premium quotes with one fit and
+  shared paths per direction in the C++ SDK, Python and Excel.
+  [Portfolio PV quote risk](docs/models/market-iv-surface.md#portfolio-pv-quote-risk)
+
 ## 2026-11-29
 
 - Compiled Bermudan scripts with a frozen LSMC policy expose native second-order
