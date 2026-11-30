@@ -243,6 +243,24 @@ This interface has no Greeks or local volatility. The
 discretization error and resource limits; native budgets exclude worksheet
 cells, handles and getter copies.
 
+## Market local volatility early exercise PDE
+
+`MARKETIVEARLYEXERCISEPDEREQUEST.NEW(name,contract,grid,[exercise_dates],[settings],[max_coefficient_evaluations])`
+takes the same contract and exercise-date ranges as the constant-volatility
+PDE, and a handle returned by `MARKETIVDUPIRERESULT.NEW`. Spot, carry and
+the evaluation date come from the grid's calibration snapshot. The contract
+must use the same evaluation date. The optional settings handle comes from
+`EARLYEXERCISEPDESETTINGS.NEW`. A blank coefficient limit uses 100 million.
+
+Create the result with `MARKETIVEARLYEXERCISEPDERESULT.NEW(name,request)`.
+Read `GET.SUMMARY` for status, price, residuals and extension flags.
+`GET.GRID`, `GET.TIMEGRID`, `GET.STEPS`, `GET.EXERCISELEVELS` and
+`GET.EXERCISEREGIONS` use the existing PDE table shapes. `GET.EXECUTION`
+also reports planned and actual coefficient evaluations. Read `GET.FAILURE`
+for numerical failure details. `GET.PRICE` returns the price per unit on
+success and an error on failure. See the
+[market local volatility method](../methodology/pde/early-exercise.md#market-local-volatility).
+
 ## Owning early-exercise PDE risk
 
 `EARLYEXERCISEPDERISKREQUEST.NEW(name,valuation,risk)` copies a price-request

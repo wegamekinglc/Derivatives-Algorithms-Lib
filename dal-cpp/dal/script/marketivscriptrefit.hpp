@@ -61,4 +61,54 @@ namespace Dal::Script {
     };
 
     [[nodiscard]] MarketIvScriptRefitRiskResult_ EvaluateMarketIvScriptRefitRisk(const MarketIvScriptRefitRequest_& request);
+
+    struct MarketIvScriptPortfolioRefitTrade_ {
+        String_ id_;
+        Handle_<ScriptProductData_> product_;
+        double weight_ = 1.;
+    };
+
+    struct MarketIvScriptPortfolioRefitBudget_ : MarketIvScriptRefitBudget_ {
+        size_t maxTrades_ = 256;
+        size_t maxProductEvaluations_ = 1U << 28;
+    };
+
+    struct MarketIvScriptPortfolioRefitRequest_ {
+        MarketIvCalibrationSnapshot_ snapshot_;
+        MarketIvDupireRequest_ grid_;
+        MarketIvLocalVolModelSettings_ model_;
+        Vector_<MarketIvScriptPortfolioRefitTrade_> trades_;
+        ScriptValuationSettings_ valuation_;
+        MonteCarloSettings_ simulation_ = [] {
+            MonteCarloSettings_ settings;
+            settings.rsg_ = "mrg32";
+            settings.normalPrecision_ = "Precise";
+            return settings;
+        }();
+        size_t blocks_ = 16, pathsPerBlock_ = 1024;
+        Vector_<String_> quoteIds_;
+        Vector_<> steps_;
+        MarketIvScriptPortfolioRefitBudget_ budget_;
+    };
+
+    struct MarketIvScriptPortfolioRefitRiskRow_ {
+        MarketIvScriptRiskRow_ risk_;
+        String_ plusFailureTradeId_, minusFailureTradeId_, pairedStatisticsFailure_;
+    };
+
+    struct MarketIvScriptPortfolioRefitExecution_ : MarketIvScriptRefitExecution_ {
+        size_t activeTrades_ = 0, productEvaluations_ = 0;
+        size_t plannedRefits_ = 0, plannedScenarios_ = 0, plannedPaths_ = 0, plannedProductEvaluations_ = 0;
+    };
+
+    struct MarketIvScriptPortfolioRefitRiskResult_ {
+        double basePv_ = 0.;
+        String_ currency_;
+        Vector_<MarketIvScriptPortfolioRefitRiskRow_> rows_;
+        Vector_<> baseBlockMeans_, simulationTimes_;
+        MarketIvScriptPortfolioRefitExecution_ execution_{};
+    };
+
+    [[nodiscard]] MarketIvScriptPortfolioRefitRiskResult_
+    EvaluateMarketIvScriptPortfolioRefitRisk(const MarketIvScriptPortfolioRefitRequest_& request);
 } // namespace Dal::Script

@@ -162,6 +162,59 @@ TEST(ExcelEarlyExercisePdeTest, TestEntireBlankOptionalRangeUsesDefaults) {
     ASSERT_EQ(settings->val_.theta_, 1.0);
 }
 
+TEST(ExcelEarlyExercisePdeTest, TestOwningMarketIvGridAndDetachedDiagnostics) {
+    const Date_ today(2026, 11, 16), maturity = today.AddDays(365);
+    const auto market = NewFlatMarketIvMarket(today, 100., 0.05, 0.01, {maturity});
+    MarketIvQuote_ quote;
+    quote.id_ = "atm";
+    quote.expiry_ = maturity;
+    quote.strike_ = market.Terms()[0].forward_;
+    quote.optionType_ = OptionType_("CALL");
+    quote.quoteType_ = MarketIvQuoteType_("DECIMAL_IV");
+    quote.mid_ = 0.2;
+    const auto fit = FitMarketIvSurface({market, {quote}, {}});
+    ASSERT_TRUE(fit.IsSuccess());
+    auto grid = CalibrateMarketIvDupire(fit.Snapshot(), {{80., 100., 120.}, {1.}, {}});
+    ASSERT_TRUE(grid.IsSuccess());
+    Handle_<StorableMarketIvDupireResult_> source(new StorableMarketIvDupireResult_("grid", std::move(grid)));
+    const Matrix_<Cell_> contract = Rows({{"evaluation_date", double(Date::ToExcel(today))},
+                                          {"maturity_date", double(Date::ToExcel(maturity))},
+                                          {"strike", 100.},
+                                          {"option_type", "PUT"},
+                                          {"exercise_style", "AMERICAN"}});
+    Handle_<StorableEarlyExercisePdeSettings_> settings;
+    EarlyExercisePdeSettings_New("settings", Rows({{"grid_points", 101.}, {"ordinary_steps", 80.}}), &settings);
+    Handle_<StorableMarketIvEarlyExercisePdeRequest_> request;
+    MarketIvEarlyExercisePdeRequest_New("request", contract, source, {}, settings, {}, &request);
+    const auto valid = request;
+    ASSERT_THROW(MarketIvEarlyExercisePdeRequest_New("bad", contract, source, {}, settings, Cell_(true), &request), Exception_);
+    ASSERT_EQ(request, valid);
+    Handle_<StorableMarketIvEarlyExercisePdeResult_> priced;
+    MarketIvEarlyExercisePdeResult_New("result", request, &priced);
+    request.reset();
+    ASSERT_TRUE(priced->val_.IsSuccess());
+    double price = 0.0;
+    MarketIvEarlyExercisePdeResult_Get_Price(priced, &price);
+    const auto expected = EvaluateEarlyExercisePde({valid->val_.contract_, {100., 0.2, {{maturity, 0.05, 0.01}}}, settings->val_});
+    ASSERT_NEAR(price, expected.Price(), 1e-10);
+    Matrix_<Cell_> table;
+    MarketIvEarlyExercisePdeResult_Get_Execution(priced, &table);
+    ASSERT_EQ(Cell::ToString(table(table.Rows() - 1, 0)), "coefficient_evaluations");
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(table(table.Rows() - 1, 1)), 7920.);
+    for (auto getter :
+         {MarketIvEarlyExercisePdeResult_Get_Grid, MarketIvEarlyExercisePdeResult_Get_TimeGrid, MarketIvEarlyExercisePdeResult_Get_ExerciseRegions,
+          MarketIvEarlyExercisePdeResult_Get_ExerciseLevels, MarketIvEarlyExercisePdeResult_Get_Steps, MarketIvEarlyExercisePdeResult_Get_Failure})
+        ASSERT_NO_THROW(getter(priced, &table));
+
+    EarlyExercisePdeSettings_New("limited", Rows({{"max_work_units", 0.}}), &settings);
+    MarketIvEarlyExercisePdeRequest_New("limited", contract, source, {}, settings, {}, &request);
+    MarketIvEarlyExercisePdeResult_New("failed", request, &priced);
+    MarketIvEarlyExercisePdeResult_Get_Summary(priced, &table);
+    ASSERT_EQ(Cell::ToString(table(1, 1)), "WORK_LIMIT");
+    ASSERT_TRUE(Cell::IsEmpty(table(4, 1)));
+    ASSERT_THROW(MarketIvEarlyExercisePdeResult_Get_Price(priced, &price), Exception_);
+}
+
 TEST(ExcelEarlyExercisePdeTest, TestTablesPreserveNativePricesDatesAndMissingDiagnostics) {
     const auto request = Request();
     const auto expected = EvaluateEarlyExercisePde(request->val_);

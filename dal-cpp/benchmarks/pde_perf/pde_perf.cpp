@@ -20,6 +20,7 @@ using namespace Dal;
 using namespace Dal::PDE;
 
 int RunPdeRiskBenchmark(int argc, char** argv);
+int RunMarketIvEarlyExercisePdeBenchmarks();
 
 namespace {
     constexpr int kSpaceSteps = 200;
@@ -101,6 +102,8 @@ int main(int argc, char** argv) {
     Dal::RegisterAll_::Init();
     constexpr int kRepeats = 10;
     Bench::PrintHeader();
+    if (argc == 2 && std::string(argv[1]) == "--market-iv-early-exercise")
+        return RunMarketIvEarlyExercisePdeBenchmarks();
 
     if (argc == 2 && std::string(argv[1]) == "--early-exercise") {
         for (const char* name : {"Bermudan", "American", "Daily", "NearZero"}) {

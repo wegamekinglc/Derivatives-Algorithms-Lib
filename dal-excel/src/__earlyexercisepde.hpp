@@ -1,7 +1,9 @@
 #pragma once
 
 #include <dal-public/src/earlyexercisepde.hpp>
+#include <dal-public/src/marketivearlyexercisepde.hpp>
 
+#include "__marketivsurface.hpp"
 #include "__risk.hpp"
 
 #if defined(_WIN32) && defined(DAL_EXCEL_TEST_API_EXPORTS)
@@ -16,6 +18,8 @@ namespace Dal::PDE {
     inline const char* RiskValueType(const EarlyExercisePdeSettings_&) { return "EarlyExercisePdeSettings"; }
     inline const char* RiskValueType(const EarlyExercisePdeRequest_&) { return "EarlyExercisePdeRequest"; }
     inline const char* RiskValueType(const EarlyExercisePdeResult_&) { return "EarlyExercisePdeResult"; }
+    inline const char* RiskValueType(const MarketIvEarlyExercisePdeRequest_&) { return "MarketIvEarlyExercisePdeRequest"; }
+    inline const char* RiskValueType(const MarketIvEarlyExercisePdeResult_&) { return "MarketIvEarlyExercisePdeResult"; }
 } // namespace Dal::PDE
 
 namespace Dal {
@@ -50,6 +54,30 @@ namespace Dal {
     DAL_EARLY_PDE_API void EarlyExercisePdeResult_Get_ExerciseRegions(const Handle_<StorableEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
     DAL_EARLY_PDE_API void EarlyExercisePdeResult_Get_Execution(const Handle_<StorableEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
     DAL_EARLY_PDE_API void EarlyExercisePdeResult_Get_Failure(const Handle_<StorableEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
+
+    using StorableMarketIvEarlyExercisePdeRequest_ = Excel::StorableRiskValue_<MarketIvEarlyExercisePdeRequest_>;
+    using StorableMarketIvEarlyExercisePdeResult_ = Excel::StorableRiskValue_<MarketIvEarlyExercisePdeResult_>;
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeRequest_New(const String_&,
+                                                               const Matrix_<Cell_>&,
+                                                               const Handle_<StorableMarketIvDupireResult_>&,
+                                                               const Matrix_<Cell_>&,
+                                                               const Handle_<StorableEarlyExercisePdeSettings_>&,
+                                                               const Cell_&,
+                                                               Handle_<StorableMarketIvEarlyExercisePdeRequest_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_New(const String_&,
+                                                              const Handle_<StorableMarketIvEarlyExercisePdeRequest_>&,
+                                                              Handle_<StorableMarketIvEarlyExercisePdeResult_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_Price(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&, double*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_Summary(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_Grid(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_TimeGrid(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_Steps(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_ExerciseLevels(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&,
+                                                                             Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_ExerciseRegions(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&,
+                                                                              Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_Execution(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeResult_Get_Failure(const Handle_<StorableMarketIvEarlyExercisePdeResult_>&, Matrix_<Cell_>*);
 } // namespace Dal
 
 #undef DAL_EARLY_PDE_API

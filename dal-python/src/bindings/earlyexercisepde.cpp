@@ -5,6 +5,7 @@
 #include <pybind11/stl.h>
 
 #include <dal-public/src/earlyexercisepde.hpp>
+#include <dal-public/src/marketivearlyexercisepde.hpp>
 
 #include "riskrequest.hpp"
 
@@ -72,6 +73,60 @@ namespace {
         s.workspaceBudgetBytes_ = RequestUnsigned(workspaceBudgetBytes, {"workspace_budget_bytes", IDENTIFIER});
         ValidateEarlyExercisePdeSettings(s);
         return s;
+    }
+    template <class T_> py::class_<T_> BindPriceResult(py::module_& m, const char* name) {
+        auto result = WithCopies(py::class_<T_>(m, name));
+        result.def_property_readonly("status", [](const T_& x) { return std::string(x.Status().String()); })
+            .def_property_readonly("is_success", &T_::IsSuccess)
+            .def_property_readonly("price", &T_::Price)
+            .def_property_readonly("method", [](const T_& x) { return Text(x.Method()); })
+            .def_property_readonly("request", [](const T_& x) { return x.Request(); })
+            .def_property_readonly("grid", [](const T_& x) { return CopyRiskVector(x.Grid()); })
+            .def_property_readonly("values", [](const T_& x) { return CopyRiskVector(x.Values()); })
+            .def_property_readonly("time_grid", [](const T_& x) { return CopyRiskVector(x.TimeGrid()); })
+            .def_property_readonly("step_diagnostics", [](const T_& x) { return CopyRiskVector(x.StepDiagnostics()); })
+            .def_property_readonly("exercise_levels", [](const T_& x) { return CopyRiskVector(x.ExerciseLevels()); })
+            .def_property_readonly("exercise_regions", [](const T_& x) { return CopyRiskVector(x.ExerciseRegions()); })
+            .def_property_readonly("execution", [](const T_& x) { return x.Execution(); })
+            .def_property_readonly("failure", [](const T_& x) { return x.Failure(); });
+        return result;
+    }
+    void BindMarketIvEarlyExercisePde(py::module_& m) {
+        using Request_ = MarketIvEarlyExercisePdeRequest_;
+        using Result_ = MarketIvEarlyExercisePdeResult_;
+        constexpr size_t maxCoefficients = 100000000;
+        auto request = WithCopies(py::class_<Request_>(m, "MarketIvEarlyExercisePdeRequest_"));
+        request.def(py::init([](const EarlyExercisePdeContract_& contract, const MarketIvDupireResult_& grid, const py::object& settings,
+                                const py::object& budget) {
+                        Request_ value{contract, grid, SettingsInput<EarlyExercisePdeSettings_>(settings, "settings", "EarlyExercisePdeSettings_"),
+                                       RequestUnsigned(budget, {"max_coefficient_evaluations", IDENTIFIER})};
+                        {
+                            py::gil_scoped_release release;
+                            ValidateMarketIvEarlyExercisePdeRequest(value);
+                        }
+                        return value;
+                    }),
+                    py::arg("contract"), py::arg("grid"), py::kw_only(), py::arg("settings") = py::none(),
+                    py::arg("max_coefficient_evaluations") = py::int_(maxCoefficients));
+        ReadOnly(&request, "contract", &Request_::contract_);
+        ReadOnly(&request, "grid", &Request_::grid_);
+        ReadOnly(&request, "settings", &Request_::settings_);
+        ReadOnly(&request, "max_coefficient_evaluations", &Request_::maxCoefficientEvaluations_);
+        BindPriceResult<Result_>(m, "MarketIvEarlyExercisePdeResult_")
+            .def_property_readonly("source", [](const Result_& x) { return x.Source(); })
+            .def_property_readonly("planned_coefficient_evaluations", &Result_::PlannedCoefficientEvaluations)
+            .def_property_readonly("coefficient_evaluations", &Result_::CoefficientEvaluations)
+            .def_property_readonly("extends_vol_to_time_zero", &Result_::ExtendsVolToTimeZero)
+            .def_property_readonly("extends_vol_below_grid", &Result_::ExtendsVolBelowGrid)
+            .def_property_readonly("extends_vol_above_grid", &Result_::ExtendsVolAboveGrid);
+        m.def(
+            "MarketIvEarlyExercisePdeResult_New",
+            [](const Request_& value) {
+                const auto request = value;
+                py::gil_scoped_release release;
+                return EvaluateMarketIvEarlyExercisePde(request);
+            },
+            py::arg("request"));
     }
 } // namespace
 
@@ -229,20 +284,7 @@ void init_bindings_earlyexercisepde(py::module_& m) {
     ReadOnly(&failure, "work_units", &EarlyExercisePdeFailure_::workUnits_);
     failure.def_property_readonly("status", [](const EarlyExercisePdeFailure_& x) { return std::string(x.status_.String()); });
     failure.def_property_readonly("reason", [](const EarlyExercisePdeFailure_& x) { return Text(x.reason_); });
-    WithCopies(py::class_<EarlyExercisePdeResult_>(m, "EarlyExercisePdeResult_"))
-        .def_property_readonly("status", [](const EarlyExercisePdeResult_& x) { return std::string(x.Status().String()); })
-        .def_property_readonly("is_success", &EarlyExercisePdeResult_::IsSuccess)
-        .def_property_readonly("price", &EarlyExercisePdeResult_::Price)
-        .def_property_readonly("method", [](const EarlyExercisePdeResult_& x) { return Text(x.Method()); })
-        .def_property_readonly("request", [](const EarlyExercisePdeResult_& x) { return x.Request(); })
-        .def_property_readonly("grid", [](const EarlyExercisePdeResult_& x) { return CopyRiskVector(x.Grid()); })
-        .def_property_readonly("values", [](const EarlyExercisePdeResult_& x) { return CopyRiskVector(x.Values()); })
-        .def_property_readonly("time_grid", [](const EarlyExercisePdeResult_& x) { return CopyRiskVector(x.TimeGrid()); })
-        .def_property_readonly("step_diagnostics", [](const EarlyExercisePdeResult_& x) { return CopyRiskVector(x.StepDiagnostics()); })
-        .def_property_readonly("exercise_levels", [](const EarlyExercisePdeResult_& x) { return CopyRiskVector(x.ExerciseLevels()); })
-        .def_property_readonly("exercise_regions", [](const EarlyExercisePdeResult_& x) { return CopyRiskVector(x.ExerciseRegions()); })
-        .def_property_readonly("execution", [](const EarlyExercisePdeResult_& x) { return x.Execution(); })
-        .def_property_readonly("failure", [](const EarlyExercisePdeResult_& x) { return x.Failure(); });
+    BindPriceResult<EarlyExercisePdeResult_>(m, "EarlyExercisePdeResult_");
     m.def(
         "EarlyExercisePdeResult_New",
         [](const EarlyExercisePdeRequest_& value) {
@@ -251,4 +293,5 @@ void init_bindings_earlyexercisepde(py::module_& m) {
             return EvaluateEarlyExercisePde(request);
         },
         py::arg("request"));
+    BindMarketIvEarlyExercisePde(m);
 }

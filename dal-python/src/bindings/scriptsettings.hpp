@@ -83,7 +83,7 @@ namespace Dal::Python {
         return py::cast<T_>(value);
     }
 
-    template <class T_> py::class_<T_> WithCopies(py::class_<T_> cls) {
+    template <class T_, class... A_> py::class_<T_, A_...> WithCopies(py::class_<T_, A_...> cls) {
         return cls.def("__copy__", [](const T_& value) { return T_(value); })
             .def("__deepcopy__", [](const T_& value, const py::dict&) { return T_(value); }, py::arg("memo"));
     }
