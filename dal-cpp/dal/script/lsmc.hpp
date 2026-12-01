@@ -49,8 +49,8 @@ namespace Dal::Script {
     //  arithmetic is identical for T_ = double (Phase B/C decisions) and AAD number
     //  types (the fuzzy replay differentiates through the frozen continuation)
     template <class T_> T_ PredictContinuation(const double* coefficients, size_t nCoefficients, double mean, double sigma, const T_& x) {
-        if (nCoefficients == 1)
-            return T_(coefficients[0]);
+        if (nCoefficients <= 1)
+            return T_(nCoefficients == 0 ? 0.0 : coefficients[0]);
         const T_ z = (x - mean) / sigma;
         T_ value(0.0);
         for (size_t j = nCoefficients; j-- > 0;)
