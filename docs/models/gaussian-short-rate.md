@@ -119,6 +119,65 @@ The parser also accepts the canonical names `IR[DF]:USD,2028-09-28`,
 
 ## Bermudan products
 
+### Physical exercise into cash flows
+
+Declare each deliverable swap as a named `STREAM`. A dated `EXERCISE INTO`
+row selects the stream the holder can enter on that date. The same event table
+works through C++ `MCSimulation`, Python `MonteCarlo_ValueWithSettings`, and
+Excel `MONTECARLO.VALUEWITHSETTINGS`.
+
+| Date or definition | Event text                                   |
+|--------------------|----------------------------------------------|
+| `N`                | `1.0`                                        |
+| `K`                | `0.03`                                       |
+| `STREAM Swap2Y`    | `SWAP USD 2027-09-28 2029-09-28 PAYER N K`    |
+| `STREAM Swap1Y`    | `SWAP USD 2028-09-28 2029-09-28 PAYER N K`    |
+| `2027-09-28`       | `EXERCISE INTO Swap2Y`                        |
+| `2028-09-28`       | `EXERCISE INTO Swap1Y`                        |
+
+Keep the first stream and exercise row for the European contract. `SWAP`
+builds the coupon schedule from the currency's standard leg and index
+conventions. `PAYER` pays the fixed rate and receives the floating rate.
+Use `RECEIVER` for the reverse direction. The template requires regular
+floating periods that match the model's index tenor. For explicitly defined
+coupons, put the currency alone on the declaration row and write each coupon
+as `Swap2Y PAYS amount ON yyyy-mm-dd` on its amount determination date.
+Omitting `ON` sets the payment date to the event date. Each stream pays
+strictly after its final eligible exercise date. Excel uses date cells for
+event dates and text cells for the right column, including `1.0` and `0.03`.
+Archive explicit coupon rows when the generated calendar and conventions need
+to be fixed as contract data.
+
+The single-factor GSR driver compares the conditional value of delivery
+with the continuation value on each exercise date. It builds its regression
+from the model factor and any relevant outstanding coupons whose amounts are
+already known. It prices a frozen decision policy on a separate Sobol path
+block. Exercising closes the option and delivers the signed coupons at their
+scheduled payment dates. A fixing can be known before exercise or before
+valuation. Historical index fixings use the ordinary script fixing snapshot.
+
+`PRODUCT.DESCRIBE` or `Product_Describe` lists the candidate coupons, fixing
+dates, payment dates, and exercise rows. Add a dated `PV(Swap2Y)` row to query
+the conditional value of that stream's unpaid future coupons. The simulation
+diagnostic reports the fitted proxy and held-out statistics in
+`cashflow_pv_queries`. The query is an observation of the candidate stream.
+
+For valuation on or after a scheduled exercise, use
+`amc_exercise_history_through` to confirm the exercise dates already reviewed
+and `amc_exercised_stream` for the stream selected in that history. Leave the
+stream unset if the holder has passed on every processed exercise. A selected
+stream contributes its remaining payments and closes all future exercise
+rights. `MonteCarlo_ValueWithRisk` also supplies first-order AAD with frozen
+regression coefficients and a smooth exercise decision when AAD is enabled.
+Compiled AAD accepts named frozen diagonal second derivatives. The
+`RetrainedBump` first-order mode adds the common-path secant from retraining
+the exercise policy.
+
+Run the [European and Bermudan example](../../dal-python/examples/amc_swaption.py)
+with `--cashflows` to inspect the expanded schedule for each contract.
+
+### Scalar cash exercise
+
 Use the script's existing `EXERCISE` statement on each permitted date and set
 `regressionFeatures_` to a rate observation. For a bond call, an exercise
 event can be:

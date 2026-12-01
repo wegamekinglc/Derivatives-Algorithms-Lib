@@ -27,6 +27,10 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - Generate portfolio PV risk to market IV and premium quotes with one fit and
   shared paths per direction in the C++ SDK, Python and Excel.
   [Portfolio PV quote risk](docs/models/market-iv-surface.md#portfolio-pv-quote-risk)
+- Single-factor GSR scripts can exercise into dated cash flows for physically
+  settled European and Bermudan swaptions. The engine builds the exercise
+  policy, settles the selected coupons, and provides conditional PV diagnostics
+  and AAD risk with frozen and retrained policy modes. [Physical exercise](docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows)
 
 ## 2026-11-29
 

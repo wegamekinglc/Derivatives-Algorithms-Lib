@@ -1,6 +1,8 @@
 #include <dal/model/factory.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
+#include <dal/script/amc.hpp>
+#include <dal/script/amcsource.hpp>
 #include <dal/script/diagnostics.hpp>
 #include <dal/script/event.hpp>
 #include <dal/script/lsmc.hpp>
@@ -109,6 +111,8 @@ namespace Dal::Script {
     } // namespace
 
     String_ DescribeScriptProductData(const ScriptProductData_& data) {
+        if (data.HasAmcSource())
+            return DescribeAmcSource(*ParseAmcSource(data), data.Name());
         auto product = data.Product();
         product.IndexVariables();
         const auto& defaultName = data.Settings().defaultIndex_;
@@ -172,6 +176,18 @@ namespace Dal::Script {
             out << '}';
         });
         out << '}';
+        return String_(out.str());
+    }
+
+    String_ ExplainExpiredAmcValuation(const ScriptValuationSettings_& settings) {
+        std::ostringstream out;
+        out << "{\"schema\":\"dal.script-valuation/1\",\"evaluation_date\":";
+        JsonWriteString(Date::ToString(*settings.evaluationDate_), out);
+        out << ",\"today_fixing\":\"" << (settings.todayFixingPolicy_ == TodayFixingPolicy_::Value_::MODEL ? "Model" : "RequireHistorical")
+            << "\",\"source_kind\":\"" << FixingSourceKind(settings) << '"';
+        WriteSimulationSettings(out, MonteCarloSettings_());
+        out << ",\"all_expired\":true,\"observation_mode\":\"Legacy\",\"model_bindings\":[],\"requests\":[],\"sample_dates\":[],"
+               "\"timeline\":[],\"event_to_sample\":[],\"live_events\":[],\"sample_definitions\":[],\"numeraire_requests\":[]}";
         return String_(out.str());
     }
 
@@ -293,6 +309,40 @@ namespace Dal::Script {
             out << ",\"exercise_rate\":" << DebugNumber(event.exerciseRate_) << '}';
         }
 
+        void WriteCashflowPv(std::ostream& out, const AmcPvStats_& pv) {
+            out << "{\"source_row\":" << pv.sourceRow_ << ",\"date\":";
+            JsonWriteString(Date::ToString(pv.date_), out);
+            out << ",\"stream\":";
+            JsonWriteString(pv.stream_, out);
+            out << ",\"pricing_paths\":" << pv.nPricingPaths_ << ",\"estimated_mean_at_date\":" << DebugNumber(pv.estimateMean_)
+                << ",\"realized_mean_at_date\":" << DebugNumber(pv.realizedMean_) << ",\"rmse_at_date\":" << DebugNumber(pv.rootMeanSquareError_)
+                << ",\"basis_degree\":" << pv.fit_.basisDegree_ << ",\"features\":";
+            WriteArray(out, pv.features_, [&](const auto& feature, size_t) { JsonWriteString(feature, out); });
+            out << ",\"coefficients\":";
+            WriteArray(out, pv.fit_.coefficients_, [&](double value, size_t) { out << DebugNumber(value); });
+            const auto normalization = [&](const Vector_<>& values, double scalar) {
+                if (values.empty() && pv.features_.size() == 1)
+                    out << '[' << DebugNumber(scalar) << ']';
+                else
+                    WriteArray(out, values, [&](double value, size_t) { out << DebugNumber(value); });
+            };
+            out << ",\"normalization_means\":";
+            normalization(pv.fit_.means_, pv.fit_.mean_);
+            out << ",\"normalization_sigmas\":";
+            normalization(pv.fit_.sigmas_, pv.fit_.sigma_);
+            out << ",\"basis_powers\":";
+            WriteArray(out, pv.fit_.powers_, [&](const auto& powers, size_t) {
+                out << '[';
+                for (size_t i = 0; i < pv.features_.size(); ++i) {
+                    if (i)
+                        out << ',';
+                    out << static_cast<int>(powers[i]);
+                }
+                out << ']';
+            });
+            out << '}';
+        }
+
         void WriteUncertainty(std::ostream& out, const LsmcDiagnostics_& diagnostics) {
             out << "{\"mode\":";
             JsonWriteString(diagnostics.nPaths_ == 0              ? "not_applicable"
@@ -348,21 +398,30 @@ namespace Dal::Script {
                  ScriptError_);
         const auto simulation = requestedSimulation;
         const auto settings = ResolveValuationSettings(valuation);
-        auto model = CreateModel<double>(modelData);
-        const auto prepared = PrepareScript(data, model.get(), settings, simulation);
-        ValidateSimulationSettings(simulation);
 
         LsmcDiagnostics_ diagnostics;
-        RunSimulationDiagnostic(prepared, model.get(), nPaths, &diagnostics);
+        Vector_<AmcPvStats_> pvDiagnostics;
+        if (data.HasAmcSource()) {
+            static_cast<void>(MCCashflowSimulation(data, modelData, nPaths, settings, simulation, {}, &diagnostics, &pvDiagnostics));
+        } else {
+            auto model = CreateModel<double>(modelData);
+            const auto prepared = PrepareScript(data, model.get(), settings, simulation);
+            ValidateSimulationSettings(simulation);
+            RunSimulationDiagnostic(prepared, model.get(), nPaths, &diagnostics);
+        }
 
         std::ostringstream out;
         out << "{\"schema\":\"dal.script-simulation/1\",\"evaluation_date\":";
-        JsonWriteString(Date::ToString(prepared.EvaluationDate()), out);
+        JsonWriteString(Date::ToString(*settings.evaluationDate_), out);
         WriteSimulationSettings(out, simulation);
         out << ",\"n_paths\":" << nPaths << ",\"uncertainty\":";
         WriteUncertainty(out, diagnostics);
         out << ",\"exercise_events\":";
         WriteArray(out, diagnostics.events_, [&](const auto& event, size_t) { WriteExerciseEvent(out, event); });
+        if (data.HasAmcSource()) {
+            out << ",\"cashflow_pv_queries\":";
+            WriteArray(out, pvDiagnostics, [&](const auto& pv, size_t) { WriteCashflowPv(out, pv); });
+        }
         out << '}';
         return String_(out.str());
     }

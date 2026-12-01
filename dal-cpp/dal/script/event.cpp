@@ -4,6 +4,7 @@
 
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
+#include <dal/script/amcsource.hpp>
 #include <dal/script/event.hpp>
 #include <dal/script/parser.hpp>
 #include <dal/script/preprocessor.hpp>
@@ -374,6 +375,17 @@ namespace Dal::Script {
         REQUIRE2(preProcessed_, "product is not pre-processed: call PreProcess() before Compile()", ScriptError_);
 
         return ScriptCompiled_::Build(events_, fuzzy);
+    }
+
+    ScriptProductData_::ScriptProductData_(const String_& name,
+                                           const Vector_<Cell_>& dates,
+                                           const Vector_<String_>& events,
+                                           const ScriptProductSettings_& settings)
+        : Storable_("ScriptProduct", name), eventDates_(dates), eventDesc_(events), settings_(settings), hasAmcSource_(Script::HasAmcSource(dates)) {
+        REQUIRE2(dates.size() == events.size(),
+                 "InvalidSetting: dates.size=" + String_(std::to_string(dates.size())) + "; events.size=" + String_(std::to_string(events.size())) +
+                     "; expected equal lengths",
+                 ScriptError_);
     }
 
 #include <dal/auto/MG_ScriptProductData_v1_Read.inc>

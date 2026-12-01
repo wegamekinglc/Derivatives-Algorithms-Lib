@@ -256,8 +256,13 @@ namespace Dal {
                          if (!Script::TryParseTodayFixingPolicy(text, &policy))
                              THROW(valueContext + "InvalidTodayFixingPolicy: expected Model or RequireHistorical; received " + text);
                          value.todayFixingPolicy_ = policy;
+                     } else if (key == "amc_exercise_history_through") {
+                         value.amcExerciseHistoryThrough_ = EvaluationDate(cell, valueContext);
+                     } else if (key == "amc_exercised_stream") {
+                         value.amcExercisedStream_ = TextValue(cell, valueContext);
                      } else {
-                         THROW(keyContext + "unknown key " + key + "; expected evaluation_date or today_fixing");
+                         THROW(keyContext + "unknown key " + key +
+                               "; expected evaluation_date, today_fixing, amc_exercise_history_through or amc_exercised_stream");
                      }
                  });
         if (fixings) {

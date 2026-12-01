@@ -429,6 +429,11 @@ TEST(ScriptExerciseLSMCTest, TestDefaultRegressionPredictsZero) {
     ASSERT_TRUE(empty.coefficients_.empty());
     ASSERT_EQ(RegressionPredict(empty, 95.0), 0.0);
     ASSERT_EQ(PredictContinuation(static_cast<const double*>(nullptr), 0, 0.0, 1.0, 95.0), 0.0);
+
+    AAD::RecordingScope_ recording;
+    recording.StartRecording();
+    const std::array<AAD::Number_, 3> unusedFeatures{};
+    ASSERT_DOUBLE_EQ(Value(RegressionPredict(empty, unusedFeatures)), 0.0);
 }
 
 TEST(ScriptExerciseLSMCTest, TestTwoStateRegressionRecoversCrossTerm) {

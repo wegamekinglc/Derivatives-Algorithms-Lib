@@ -32,6 +32,12 @@ namespace Dal {
         const auto& productCopy = product;
         const auto& modelCopy = modelData;
         const auto settings = CheckedValuation(productCopy, modelCopy, valuation);
+        if (productCopy->HasAmcSource()) {
+            String_ description;
+            static_cast<void>(Script::MCCashflowSimulation(*productCopy, modelCopy, 0, settings, MonteCarloSettings_(), {}, nullptr, nullptr,
+                                                           [&](const auto& prepared) { description = Script::ExplainPreparedScript(prepared); }));
+            return description.empty() ? Script::ExplainExpiredAmcValuation(settings) : description;
+        }
         auto model = CreateModel<double>(modelCopy);
         const auto prepared = Script::PrepareScript(*productCopy, model.get(), settings, MonteCarloSettings_());
         return Script::ExplainPreparedScript(prepared);

@@ -5,6 +5,7 @@
 #include <dal-excel/src/__xccy_test_api.hpp>
 #include <dal-public/src/global.hpp>
 #include <dal/indice/detail/fixingobserver.hpp>
+#include <dal/model/gsrdata.hpp>
 #include <dal/model/hybriddata.hpp>
 #include <dal/script/detail/simulationobserver.hpp>
 #include <dal/storage/globals.hpp>
@@ -117,6 +118,31 @@ namespace {
         }
     }
 } // namespace
+
+TEST(ScriptExcelContractTest, TestPhysicalAmcUsesSelectedStreamOnItsPaymentDate) {
+    Excel::ScriptTestInitialize(1);
+    const Date_ horizon(2028, 9, 12);
+    const double rate = 0.03;
+    const Handle_<GSRCurveData_> curve(
+        new GSRCurveData_("discount", F, "USD", {F, horizon}, {0.0, -rate * (horizon - F) / 365.0}, {}, Matrix_<>(0, 0)));
+    const Handle_<GSRVolData_> volatility(new GSRVolData_("rate-volatility", {F}, {0.0}, {F}, {1.0}));
+    const Handle_<ModelData_> model(new GSRModelData_("gsr", curve, volatility));
+    Handle_<ScriptProductData_> product;
+    Product_New("physical", {Cell_("STREAM Swap"), Cell_(double(Date::ToExcel(F))), Cell_(double(Date::ToExcel(P)))},
+                {"USD", "EXERCISE INTO Swap", "Swap PAYS -2"}, &product);
+    Matrix_<Cell_> input(3, 2);
+    input(0, 0) = "evaluation_date";
+    input(0, 1) = double(Date::ToExcel(F));
+    input(1, 0) = "amc_exercise_history_through";
+    input(1, 1) = double(Date::ToExcel(F));
+    input(2, 0) = "amc_exercised_stream";
+    input(2, 1) = "Swap";
+    Handle_<StorableScriptValuationSettings_> valuation;
+    ScriptValuationSettings_New("election", input, {}, &valuation);
+    Matrix_<Cell_> price;
+    MonteCarlo_ValueWithSettings(product, model, 64, valuation, {}, &price);
+    ASSERT_NEAR(Result(price).at("PV"), -2.0 * std::exp(-rate * (P - F) / 365.0), 1e-12);
+}
 
 TEST(ScriptExcelContractTest, TestBlankSimulationUsesCompiledEvaluator) {
     Excel::ScriptTestInitialize(1);

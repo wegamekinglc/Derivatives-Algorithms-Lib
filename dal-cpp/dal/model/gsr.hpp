@@ -488,7 +488,8 @@ namespace Dal::AAD {
             return true;
         }
 
-        void GeneratePathWithState(const Vector_<>& gaussian, Scenario_<T_>* path, T_* state, size_t statePrefix) const {
+        template <class F_>
+        void GeneratePathWithState(const Vector_<>& gaussian, Scenario_<T_>* path, T_* state, size_t statePrefix, const F_& observe) const {
             T_ logNumeraire(0.0);
             const T_ zeroSpot(0.0);
             size_t gaussianSlot = 0;
@@ -498,6 +499,7 @@ namespace Dal::AAD {
                     AdvancePath(step, &gaussian[gaussianSlot], state, &logNumeraire);
                     gaussianSlot += NumFactors();
                 }
+                observe(i, state);
                 auto& sample = (*path)[i];
                 sample.spot_ = zeroSpot;
                 sample.numeraire_ = Dal::exp(logNumeraire);
@@ -728,6 +730,7 @@ namespace Dal::AAD {
 
         [[nodiscard]] size_t NumAssets() const override { return 0; }
         [[nodiscard]] size_t NumFactors() const override { return factorNames_.size(); }
+        [[nodiscard]] const String_& Currency() const { return currency_; }
         [[nodiscard]] bool SupportsBrownianBridge() const override { return true; }
         [[nodiscard]] std::optional<Date_> EvaluationDate() const override { return evaluationDate_; }
         [[nodiscard]] bool SupportsDiscountFactors() const override { return true; }
@@ -843,17 +846,34 @@ namespace Dal::AAD {
                     "InvalidGSRPath: Gaussian or scenario dimension mismatch");
             if (path->empty())
                 return;
+            const auto ignoreState = [](size_t, const T_*) {};
             if (NumFactors() == 1) {
                 T_ state(0.0);
-                GeneratePathWithState(gaussian, path, &state, 0);
+                GeneratePathWithState(gaussian, path, &state, 0, ignoreState);
             } else {
                 auto& state = (*path)[0].modelScratch_;
                 state.Resize(NumFactors());
                 // First-sample bond caching shares this vector; establish capacity before taking state pointers.
                 state.reserve(NumFactors() + (reuseBonds_[0] ? bonds_[0].size() : 0));
                 std::fill(state.begin(), state.end(), T_(0.0));
-                GeneratePathWithState(gaussian, path, &state[0], NumFactors());
+                GeneratePathWithState(gaussian, path, &state[0], NumFactors(), ignoreState);
             }
+        }
+
+        void GenerateAmcPath(const Vector_<>& gaussian, Scenario_<T_>* path, const Vector_<size_t>& stateSamples, Vector_<T_>* states) const {
+            REQUIRE(NumFactors() == 1 && gaussian.size() == SimDim() && path && path->size() == productTimeLine_.size() && states,
+                    "InvalidGSRPath: AMC requires a single factor and a matching scenario");
+            REQUIRE(stateSamples.empty() || stateSamples.back() < path->size(), "InvalidGSRPath: AMC state sample outside the timeline");
+            states->Resize(stateSamples.size());
+            T_ state(0.0);
+            size_t slot = 0;
+            const auto recordState = [&](size_t sample, const T_* factor) {
+                if (slot < stateSamples.size() && stateSamples[slot] == sample) {
+                    (*states)[slot] = *factor;
+                    ++slot;
+                }
+            };
+            GeneratePathWithState(gaussian, path, &state, 0, recordState);
         }
     };
 } // namespace Dal::AAD

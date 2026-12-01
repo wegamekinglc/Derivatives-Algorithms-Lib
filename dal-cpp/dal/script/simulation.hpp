@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -1530,6 +1531,17 @@ namespace Dal::Script {
     SimResults_
     MCSecondOrderSimulation(const PreparedScript_& product, const Handle_<ModelData_>& modelData, size_t nPaths, const MonteCarloSettings_& settings);
 
+    struct AmcPvStats_;
+    SimResults_ MCCashflowSimulation(const ScriptProductData_& product,
+                                     const Handle_<ModelData_>& modelData,
+                                     size_t nPaths,
+                                     const ScriptValuationSettings_& valuation,
+                                     const MonteCarloSettings_& simulation,
+                                     const ScriptProductSettings_& contract = {},
+                                     LsmcDiagnostics_* diagnostics = nullptr,
+                                     Vector_<AmcPvStats_>* pvDiagnostics = nullptr,
+                                     const std::function<void(const PreparedScript_&)>& onPrepared = {});
+
     template <class T_>
     SimResults_ MCSimulation(const ScriptProduct_& product,
                              const Handle_<ModelData_>& modelData,
@@ -1601,6 +1613,10 @@ namespace Dal::Script {
         if (execution.enableAad_ && modelCopy)
             RequireMarketIvLocalVolPassive(*modelCopy, "/simulation/enable_aad");
         REQUIRE2((!std::is_same_v<T_, double> || !execution.enableAad_), "UnsupportedExecutionMode: double simulation requested AAD", ScriptError_);
+        if (data.HasAmcSource()) {
+            prepare.Finish();
+            return MCCashflowSimulation(data, modelCopy, nPaths, valuation, execution, contract);
+        }
         auto model = CreateModel<double>(modelCopy);
         if (auto* market = dynamic_cast<AAD::MarketIvLocalVolModel_*>(model.get()))
             market->ValidatePaths(nPaths, execution.rsg_);

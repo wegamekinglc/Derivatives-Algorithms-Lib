@@ -2,10 +2,12 @@
 // Created by wegam on 2022/11/6.
 //
 
+#include <dal/math/random/validation_internal.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
+#include <dal/script/amc.hpp>
+#include <dal/script/amcsource.hpp>
 #include <dal/script/simulation.hpp>
-#include <dal/math/random/validation_internal.hpp>
 
 namespace Dal::Script {
     namespace Detail {
@@ -14,6 +16,21 @@ namespace Dal::Script {
             return observer;
         }
     } // namespace Detail
+
+    SimResults_ MCCashflowSimulation(const ScriptProductData_& product,
+                                     const Handle_<ModelData_>& modelData,
+                                     size_t nPaths,
+                                     const ScriptValuationSettings_& valuation,
+                                     const MonteCarloSettings_& simulation,
+                                     const ScriptProductSettings_& contract,
+                                     LsmcDiagnostics_* diagnostics,
+                                     Vector_<AmcPvStats_>* pvDiagnostics,
+                                     const std::function<void(const PreparedScript_&)>& onPrepared) {
+        const auto source = ParseAmcSource(product);
+        REQUIRE2(source, "InvalidAmcSource: expected a STREAM declaration", ScriptError_);
+        return MCAmericanCashflowSimulation(product, *source, modelData, nPaths, valuation, simulation, contract, diagnostics, pvDiagnostics,
+                                            onPrepared);
+    }
 
     std::unique_ptr<Random_>
     CreateRNG(const String_& method, size_t nDim, bool useBb, std::optional<uint64_t> scrambleKey, const String_& normalPrecision) {

@@ -12,6 +12,7 @@ namespace Dal {
         struct MonteCarloSettings_;
         struct ScriptValuationSettings_;
         String_ DescribeScriptProductData(const ScriptProductData_& data);
+        String_ ExplainExpiredAmcValuation(const ScriptValuationSettings_& settings);
         String_ ExplainPreparedScript(const PreparedScript_& prepared);
         String_ ExplainScriptSimulation(const ScriptProductData_& data,
                                         const Handle_<ModelData_>& modelData,
