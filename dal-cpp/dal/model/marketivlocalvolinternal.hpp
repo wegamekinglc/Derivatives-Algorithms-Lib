@@ -41,6 +41,7 @@ namespace Dal::MarketIvLocalVolDetail {
     struct SourceData_;
     class Source_;
     std::shared_ptr<const Source_> BuildSource(const MarketIvDupireResult_& grid, const MarketIvLocalVolModelSettings_& settings);
+    void ValidateGrid(const MarketIvDupireResult_& grid);
     void ValidateIdentityInput(const MarketIvCalibrationSnapshot_& snapshot, const MarketIvDupireRequest_& request);
     String_ SourceIdentity(const MarketIvCalibrationSnapshot_& snapshot, const MarketIvDupireRequest_& request, const LocalVolSurfaceData_& surface);
     String_ ModelIdentity(const String_& sourceIdentity, const MarketIvLocalVolModelSettings_& settings);

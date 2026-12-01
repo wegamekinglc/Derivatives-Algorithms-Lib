@@ -97,6 +97,7 @@ namespace Dal::AAD {
         friend struct RecordingStateTestAccess_;
         friend struct NativeRecordedOperation_;
         friend std::exception_ptr LastRecordingCleanupFailure();
+        friend bool HasCallerRecording();
         friend void RequireRecordingModeChangeAllowed();
         friend bool TryAcquireSecondOrderRecording();
         friend void ReleaseSecondOrderRecording() noexcept;
@@ -138,4 +139,5 @@ namespace Dal::AAD {
     };
 
     std::exception_ptr LastRecordingCleanupFailure();
+    [[nodiscard]] bool HasCallerRecording();
 } // namespace Dal::AAD

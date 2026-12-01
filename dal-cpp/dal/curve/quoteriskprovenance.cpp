@@ -2,6 +2,7 @@
 #include <dal/platform/strict.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -31,14 +32,32 @@
 
 namespace Dal {
     namespace {
+        std::atomic<size_t> stagedFactorizationCount{0};
+
         CheckedLinearSolve_ FactorStageJacobian(const SquareMatrix_<>& jacobian) {
+            stagedFactorizationCount.fetch_add(1, std::memory_order_relaxed);
             try {
                 return CheckedLinearSolve_(jacobian, Matrix_<>(jacobian.Rows(), 1, 0.), {0., 1.e-12});
             } catch (const Exception_& e) {
                 THROW(String_("Cannot certify a full-rank staged residual Jacobian: ") + e.what());
             }
         }
+
+        bool AdmitsStagedCount(const StagedMultiCurveCalibrationRecord_& record) {
+            return record.stages_.size() == 2 || (record.mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT && record.stages_.size() > 2);
+        }
+
+        CheckedLinearSolveAdjoints_ SolveStagedBlock(
+            const StagedQuoteRiskBlock_& block, const Matrix_<>& gradient, size_t stage, size_t offset, StagedQuoteRiskResponse_* result) {
+            auto solution = block.factor_.ReverseRhs(gradient);
+            for (const int row : block.residualRowByInput_)
+                result->sensitivities_[offset++] = solution.adjoints_.rhs_(row, 0);
+            result->transposeBackwardErrors_[stage] = solution.transposeBackwardErrors_[0];
+            return solution;
+        }
     } // namespace
+
+    size_t StagedQuoteRiskFactorizationCount() { return stagedFactorizationCount.load(std::memory_order_relaxed); }
 
     StagedQuoteRiskBlock_::StagedQuoteRiskBlock_(const SquareMatrix_<>& jacobian, Matrix_<> baseJacobian, const Vector_<int>& residualRowByInput)
         : factor_(FactorStageJacobian(jacobian)), baseJacobian_(std::move(baseJacobian)), residualRowByInput_(residualRowByInput) {
@@ -58,33 +77,38 @@ namespace Dal {
             return {{}, {}, record.unavailableStage_ + " " + record.unavailableReason_};
         String_ stageName;
         try {
-            REQUIRE(record.stages_.size() == 2 && record.stages_[0].quoteRiskBlock_ && record.stages_[1].quoteRiskBlock_,
-                    "Staged quote risk requires both stage factors");
-            if (record.capture_ || record.stages_[0].curve_ || record.stages_[1].curve_)
+            REQUIRE(AdmitsStagedCount(record), "Staged quote risk record has an invalid stage count");
+            if (record.capture_ || std::any_of(record.stages_.begin(), record.stages_.end(), [](const auto& stage) { return bool(stage.curve_); }))
                 record.RequireMatchingCapture();
+            stageName = record.stages_.front().spec_.curveName_;
+            REQUIRE(record.stages_.front().quoteRiskBlock_, "Staged quote risk requires a factor for each stage");
             const auto& discount = *record.stages_[0].quoteRiskBlock_;
-            const auto& forward = *record.stages_[1].quoteRiskBlock_;
-            const int nx = discount.factor_.Solution().Rows(), ny = forward.factor_.Solution().Rows();
-            REQUIRE(discount.baseJacobian_.Cols() == 0 && forward.baseJacobian_.Cols() == nx, "Staged quote risk base Jacobian width mismatch");
-            REQUIRE(gradient.size() == static_cast<size_t>(nx) + ny, "Staged quote risk gradient width mismatch");
-            Matrix_<> gy(ny, 1);
-            std::copy(gradient.begin() + nx, gradient.end(), gy.Data());
-            stageName = record.stages_[1].spec_.curveName_;
-            const auto v = forward.factor_.ReverseRhs(gy);
-            stageName = record.stages_[0].spec_.curveName_;
+            const int nx = discount.factor_.Solution().Rows();
+            REQUIRE(discount.baseJacobian_.Cols() == 0, "Staged quote risk base Jacobian width mismatch");
+            REQUIRE(static_cast<size_t>(nx) <= gradient.size(), "Staged quote risk gradient width mismatch");
+            StagedQuoteRiskResponse_ result{Vector_<>(gradient.size()), Vector_<>(record.stages_.size()), {}};
             Matrix_<> gx(nx, 1);
             std::copy_n(gradient.begin(), nx, gx.Data());
-            for (int row = 0; row < ny; ++row)
-                for (int col = 0; col < nx; ++col)
-                    gx(col, 0) = std::fma(-forward.baseJacobian_(row, col), v.adjoints_.rhs_(row, 0), gx(col, 0));
-            const auto u = discount.factor_.ReverseRhs(gx);
-            StagedQuoteRiskResponse_ result;
-            result.sensitivities_.reserve(gradient.size());
-            for (int row : discount.residualRowByInput_)
-                result.sensitivities_.push_back(u.adjoints_.rhs_(row, 0));
-            for (int row : forward.residualRowByInput_)
-                result.sensitivities_.push_back(v.adjoints_.rhs_(row, 0));
-            result.transposeBackwardErrors_ = {u.transposeBackwardErrors_[0], v.transposeBackwardErrors_[0]};
+            size_t offset = nx;
+            for (size_t s = 1; s < record.stages_.size(); ++s) {
+                const auto& stage = record.stages_[s];
+                stageName = stage.spec_.curveName_;
+                REQUIRE(stage.quoteRiskBlock_, "Staged quote risk requires a factor for each stage");
+                const auto& forward = *stage.quoteRiskBlock_;
+                const int ny = forward.factor_.Solution().Rows();
+                REQUIRE(forward.baseJacobian_.Cols() == nx, "Staged quote risk base Jacobian width mismatch");
+                REQUIRE(static_cast<size_t>(ny) <= gradient.size() - offset, "Staged quote risk gradient width mismatch");
+                Matrix_<> gy(ny, 1);
+                std::copy_n(gradient.begin() + offset, ny, gy.Data());
+                const auto v = SolveStagedBlock(forward, gy, s, offset, &result);
+                for (int row = 0; row < ny; ++row)
+                    for (int col = 0; col < nx; ++col)
+                        gx(col, 0) = std::fma(-forward.baseJacobian_(row, col), v.adjoints_.rhs_(row, 0), gx(col, 0));
+                offset += ny;
+            }
+            REQUIRE(offset == gradient.size(), "Staged quote risk gradient width mismatch");
+            stageName = record.stages_.front().spec_.curveName_;
+            SolveStagedBlock(discount, gx, 0, 0, &result);
             return result;
         } catch (const Exception_& error) {
             return {{}, {}, stageName + " " + error.what()};
@@ -1890,11 +1914,11 @@ namespace Dal {
     }
 
     namespace {
-        void ValidateStagedAxisShape(const CurveCalibrationStageRecord_& stage, int offset, int size) {
+        void ValidateStagedAxisShape(const CurveCalibrationStageRecord_& stage, int baseWidth, int size) {
             const auto& block = stage.quoteRiskBlock_;
             REQUIRE(block && size > 0 && size == block->factor_.Solution().Rows() &&
                         stage.spec_.instruments_.size() == stage.freeParameters_.size() && stage.residualRowByInput_ == block->residualRowByInput_ &&
-                        block->baseJacobian_.Cols() == offset,
+                        block->baseJacobian_.Cols() == baseWidth,
                     "QUOTE_RISK_PROVENANCE_AXIS_INVALID");
         }
 
@@ -1907,7 +1931,8 @@ namespace Dal {
                 const auto key = "stage:" + String::FromInt(s);
                 const int offset = static_cast<int>(axis.parameters_.size());
                 const int size = static_cast<int>(stage.freeParameters_.size());
-                ValidateStagedAxisShape(stage, offset, size);
+                const int baseWidth = s == 0 ? 0 : axis.parameterRanges_.front().size_;
+                ValidateStagedAxisShape(stage, baseWidth, size);
                 axis.parameterRanges_.push_back({key, offset, size});
                 axis.residualRanges_.push_back({key, offset, size});
                 AppendAxisParameters(key, offset, stage.freeParameters_, &axis);
@@ -1922,6 +1947,8 @@ namespace Dal {
             }
             auto identity = AxisJson("STAGED_MULTI_CURVE", axis);
             identity.object_["residualRowsByInput"] = std::move(rows);
+            if (record.mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT)
+                identity.object_["stagedMappingVersion"] = Json_::Number(2);
             axis.fingerprint_ = Fingerprint(identity);
             return axis;
         }
@@ -1983,16 +2010,20 @@ namespace Dal {
         Json_ state = Json_::Object();
         state.object_["kind"] = Json_::String(data->kind_);
         state.object_["scheme"] = Json_::String(data->state_.scheme_);
+        if (record.mode_ == StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT)
+            state.object_["stagedMappingVersion"] = Json_::Number(2);
         if (!record.unavailableReason_.empty()) {
             data->reason_ = record.unavailableStage_ + " " + record.unavailableReason_;
             state.object_["reason"] = Json_::String(data->reason_);
         } else {
-            REQUIRE(record.stages_.size() == 2, "QUOTE_RISK_STAGED_MAPPING_REQUIRES_TWO_STAGES");
+            REQUIRE(AdmitsStagedCount(record), record.mode_ == StagedQuoteRiskMode_::Value_::TWO_STAGE
+                                                   ? "QUOTE_RISK_STAGED_MAPPING_REQUIRES_TWO_STAGES"
+                                                   : "QUOTE_RISK_STAGED_MAPPING_INVALID_STAGE_COUNT");
             record.RequireMatchingCapture();
             data->axis_ = StagedMultiCurveAxis(record);
             ValidateConfig(config, data->axis_.parameterRanges_);
             Json_ stages = Json_::Array();
-            for (int i = 0; i < 2; ++i) {
+            for (size_t i = 0; i < record.stages_.size(); ++i) {
                 const auto& stage = record.stages_[i];
                 const auto& key = data->bindings_.at(data->axis_.parameterRanges_[i].blockKey_);
                 ValidateStagedMarket(stage, boundMarket, key, i == 0 ? Handle_<DiscountCurve_>() : record.stages_[0].curve_);

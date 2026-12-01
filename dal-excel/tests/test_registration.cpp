@@ -225,7 +225,8 @@ TEST(ExcelRegistrationTest, TestCalibrationAndAutomaticRequestContracts) {
         const char* arguments_;
         const char* types_;
     };
-    const Contract_ contracts[] = {{"CalibrationRiskRequest_New", "name,[settings]", "QQQ"},
+    const Contract_ contracts[] = {{"Calibrate_MultiCurveWithSharedDiscountRisk", "stages", "QQ"},
+                                   {"CalibrationRiskRequest_New", "name,[settings]", "QQQ"},
                                    {"CalibrationRiskRequest_Get_Settings", "request", "QQ"},
                                    {"CalibrationRiskPlan_New", "name,calibration,[request]", "QQQQ"},
                                    {"CalibrationRiskPlan_Get_Calibration", "plan", "QQ"},

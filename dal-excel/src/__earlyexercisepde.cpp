@@ -248,6 +248,148 @@ table is cell[][]
     Header plus detached rows; unavailable values are blank; zero-based indices
 -IF-------------------------------------------------------------------------*/
 
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeRequest_New
+    Create an owning market local volatility early exercise request
+&inputs
+name is string
+    Object name
++argName = "name"; Excel::ValidateRiskRequestText(xl_name, "MarketIvEarlyExercisePdeRequest_New; name");
++const Excel::ScriptSettingsInput_ normalized_contract(xl_contract); xl_contract = normalized_contract.Get();
++argName = "contract"; Excel::ValidateEarlyExercisePdeRange(xl_contract, "contract");
++const Excel::ScriptSettingsInput_ normalized_exercise_dates(xl_exercise_dates); xl_exercise_dates = normalized_exercise_dates.Get();
++argName = "exercise_dates"; Excel::ValidateEarlyExercisePdeRange(xl_exercise_dates, "exercise_dates");
++xl_settings = Excel::ScriptScalarInput(xl_settings);
++xl_max_coefficient_evaluations = Excel::ScriptScalarInput(xl_max_coefficient_evaluations);
+contract is cell[][]+
+    Evaluation and maturity dates, strike, option type and exercise style
+grid is handle StorableMarketIvDupireResult
+    Certified Dupire market grid
+&optional
+exercise_dates is cell[][]+
+    Integer Excel date serials; required for Bermudan; blank for American
+settings is handle StorableEarlyExercisePdeSettings
+    Optional settings handle
+max_coefficient_evaluations is cell
+    Maximum interior-node operator evaluations; blank uses default
+&outputs
+request is handle StorableMarketIvEarlyExercisePdeRequest
+    Copied contract and immutable market grid
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_New
+    Price an early exercise option using market local volatility
+&inputs
+name is string
+    Object name
++argName = "name"; Excel::ValidateRiskRequestText(xl_name, "MarketIvEarlyExercisePdeResult_New; name");
+request is handle StorableMarketIvEarlyExercisePdeRequest
+    Owning request handle
+&outputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning pricing result
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_Price
+    Read price if the rollback succeeded
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+price is number
+    Price per unit underlying
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_Summary
+    Create a detached price, status, source-domain and extrapolation summary
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_Grid
+    Copy spot and value rows
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_TimeGrid
+    Copy rollback times, scheduled events and carry knots
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_Steps
+    Copy numerical residual and iteration diagnostics
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_ExerciseLevels
+    Copy exercise diagnostic layers
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_ExerciseRegions
+    Copy exercise contact regions
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_Execution
+    Copy step, solve, coefficient and memory usage
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeResult_Get_Failure
+    Copy numerical failure details
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeResult
+    Owning result handle
+&outputs
+table is cell[][]
+    Header and detached diagnostic rows
+-IF-------------------------------------------------------------------------*/
+
 // clang-format on
 
 namespace Dal {
@@ -403,6 +545,15 @@ namespace Dal {
             }
             return result;
         }
+        EarlyExercisePdeContract_ ReadContract(const Matrix_<Cell_>& contract, const Matrix_<Cell_>& dates) {
+            EarlyExercisePdeContract_ result;
+            const auto seen = Rows(contract, "contract", false, [&](const String_& key, const Cell_& cell, const String_& context) {
+                ReadContractField(&result, key, cell, context);
+            });
+            Required(seen, {"evaluation_date", "maturity_date", "strike", "option_type", "exercise_style"}, "contract");
+            result.exerciseDates_ = ReadExerciseDates(dates);
+            return result;
+        }
     } // namespace
 
     void EarlyExercisePdeSettings_New(const String_& name, const Matrix_<Cell_>& rows, Handle_<StorableEarlyExercisePdeSettings_>* output) {
@@ -447,16 +598,12 @@ namespace Dal {
         Name(name);
         EarlyExercisePdeRequest_ value;
         value.settings_ = settings ? settings->val_ : EarlyExercisePdeSettings_();
-        const auto seenContract = Rows(contract, "contract", false, [&](const String_& key, const Cell_& cell, const String_& context) {
-            ReadContractField(&value.contract_, key, cell, context);
-        });
-        Required(seenContract, {"evaluation_date", "maturity_date", "strike", "option_type", "exercise_style"}, "contract");
+        value.contract_ = ReadContract(contract, dates);
         const auto seenMarket = Rows(market, "market", false, [&](const String_& key, const Cell_& cell, const String_& context) {
             ReadMarketField(&value.market_, key, cell, context);
         });
         Required(seenMarket, {"spot", "volatility"}, "market");
         value.market_.carry_ = ReadCarry(carry);
-        value.contract_.exerciseDates_ = ReadExerciseDates(dates);
         ValidateEarlyExercisePdeRequest(value);
         output->reset(new StorableEarlyExercisePdeRequest_(name, std::move(value)));
     }
@@ -506,139 +653,218 @@ namespace Dal {
     void EarlyExercisePdeResult_Get_Price(const Handle_<StorableEarlyExercisePdeResult_>& result, double* output) {
         *output = Checked(result).Price();
     }
+    namespace {
+        template <class R_> Vector_<std::pair<String_, Cell_>> SummaryFields(const R_& r, const EarlyExercisePdeSettings_& settings) {
+            const auto& e = r.Execution();
+            return {{"Status", ValueCell(r.Status().String())},
+                    {"IsSuccess", ValueCell(r.IsSuccess())},
+                    {"Method", ValueCell(r.Method())},
+                    {"Price", r.IsSuccess() ? ValueCell(r.Price()) : Cell_()},
+                    {"PriceUnit", ValueCell("price per unit underlying")},
+                    {"AbsoluteTolerance", ValueCell(settings.absoluteTolerance_)},
+                    {"RelativeTolerance", ValueCell(settings.relativeTolerance_)},
+                    {"MaxLinearBackwardError", ValueCell(e.maxLinearBackwardError_)},
+                    {"MaxComplementarityResidual", ValueCell(e.maxComplementarityResidual_)}};
+        }
+        template <class R_> void RenderGrid(const R_& r, Matrix_<Cell_>* output) {
+            auto cells = Table(r.Grid().size(), {"NodeIndex", "Spot", "Value"});
+            for (size_t i = 0; i < r.Grid().size(); ++i) {
+                cells(static_cast<int>(i) + 1, 0) = ValueCell(i);
+                cells(static_cast<int>(i) + 1, 1) = r.Grid()[i];
+                if (r.IsSuccess())
+                    cells(static_cast<int>(i) + 1, 2) = r.Values()[i];
+            }
+            *output = std::move(cells);
+        }
+        void RenderTimeGrid(const Vector_<EarlyExercisePdeTimeNode_>& rows, Matrix_<Cell_>* output) {
+            auto cells = Table(rows.size(), {"TimeIndex", "TimeYears", "CalendarDate", "IsExerciseDate", "IsCarryKnot", "IsMaturity"});
+            for (size_t i = 0; i < rows.size(); ++i) {
+                cells(static_cast<int>(i) + 1, 0) = ValueCell(i);
+                cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].timeYears_);
+                cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].calendarDate_);
+                cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].isExerciseDate_);
+                cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].isCarryKnot_);
+                cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].isMaturity_);
+            }
+            *output = std::move(cells);
+        }
+        void RenderSteps(const Vector_<EarlyExercisePdeStepDiagnostic_>& rows, Matrix_<Cell_>* output) {
+            auto cells = Table(rows.size(), {"rollback_step", "source_time_index", "time_index", "solve_count", "dt", "theta", "iteration_change",
+                                             "damped", "projection", "completed", "linear_backward_error", "projection_change", "projection_residual",
+                                             "obstacle_violation", "dual_violation", "complementarity_residual", "normalized_obstacle_violation",
+                                             "normalized_dual_violation", "normalized_complementarity_residual"});
+            for (size_t i = 0; i < rows.size(); ++i) {
+                cells(static_cast<int>(i) + 1, 0) = ValueCell(rows[i].rollbackStep_);
+                cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].sourceTimeIndex_);
+                cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].timeIndex_);
+                cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].solveCount_);
+                cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].dt_);
+                cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].theta_);
+                cells(static_cast<int>(i) + 1, 6) = ValueCell(rows[i].iterationChange_);
+                cells(static_cast<int>(i) + 1, 7) = ValueCell(rows[i].damped_);
+                cells(static_cast<int>(i) + 1, 8) = ValueCell(rows[i].projection_);
+                cells(static_cast<int>(i) + 1, 9) = ValueCell(rows[i].completed_);
+                cells(static_cast<int>(i) + 1, 10) = ValueCell(rows[i].linearBackwardError_);
+                cells(static_cast<int>(i) + 1, 11) = ValueCell(rows[i].projectionChange_);
+                cells(static_cast<int>(i) + 1, 12) = ValueCell(rows[i].projectionResidual_);
+                cells(static_cast<int>(i) + 1, 13) = ValueCell(rows[i].obstacleViolation_);
+                cells(static_cast<int>(i) + 1, 14) = ValueCell(rows[i].dualViolation_);
+                cells(static_cast<int>(i) + 1, 15) = ValueCell(rows[i].complementarityResidual_);
+                cells(static_cast<int>(i) + 1, 16) = ValueCell(rows[i].normalizedObstacleViolation_);
+                cells(static_cast<int>(i) + 1, 17) = ValueCell(rows[i].normalizedDualViolation_);
+                cells(static_cast<int>(i) + 1, 18) = ValueCell(rows[i].normalizedComplementarityResidual_);
+            }
+            *output = std::move(cells);
+        }
+        void RenderExerciseLevels(const Vector_<EarlyExercisePdeExerciseLevel_>& rows, Matrix_<Cell_>* output) {
+            auto cells = Table(rows.size(), {"time_index", "calendar_date", "region_offset", "region_count", "epsilon", "kind"});
+            for (size_t i = 0; i < rows.size(); ++i) {
+                cells(static_cast<int>(i) + 1, 0) = ValueCell(rows[i].timeIndex_);
+                cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].calendarDate_);
+                cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].regionOffset_);
+                cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].regionCount_);
+                cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].epsilon_);
+                cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].kind_.String());
+            }
+            *output = std::move(cells);
+        }
+        void RenderExerciseRegions(const Vector_<EarlyExercisePdeExerciseRegion_>& rows, Matrix_<Cell_>* output) {
+            auto cells = Table(rows.size(), {"time_index", "region_index", "first_node", "last_node", "left_clipped", "right_clipped"});
+            for (size_t i = 0; i < rows.size(); ++i) {
+                cells(static_cast<int>(i) + 1, 0) = ValueCell(rows[i].timeIndex_);
+                cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].regionIndex_);
+                cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].firstNode_);
+                cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].lastNode_);
+                cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].leftClipped_);
+                cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].rightClipped_);
+            }
+            *output = std::move(cells);
+        }
+        Vector_<std::pair<String_, Cell_>> ExecutionFields(const EarlyExercisePdeExecution_& e) {
+            return {{"planned_steps", ValueCell(e.plannedSteps_)},
+                    {"actual_steps", ValueCell(e.actualSteps_)},
+                    {"completed_steps", ValueCell(e.completedSteps_)},
+                    {"base_steps", ValueCell(e.baseSteps_)},
+                    {"damping_added_steps", ValueCell(e.dampingAddedSteps_)},
+                    {"stability_added_steps", ValueCell(e.stabilityAddedSteps_)},
+                    {"effective_rannacher_intervals", ValueCell(e.effectiveRannacherIntervals_)},
+                    {"max_iterations", ValueCell(e.maxIterations_)},
+                    {"upwind_rows", ValueCell(e.upwindRows_)},
+                    {"total_solves", ValueCell(e.totalSolves_)},
+                    {"work_units", ValueCell(e.workUnits_)},
+                    {"planned_region_capacity", ValueCell(e.plannedRegionCapacity_)},
+                    {"region_capacity", ValueCell(e.regionCapacity_)},
+                    {"planned_numeric_payload_bytes", ValueCell(e.plannedNumericPayloadBytes_)},
+                    {"planned_workspace_bytes", ValueCell(e.plannedWorkspaceBytes_)},
+                    {"numeric_payload_bytes", ValueCell(e.numericPayloadBytes_)},
+                    {"peak_workspace_bytes", ValueCell(e.peakWorkspaceBytes_)},
+                    {"epsilon", ValueCell(e.epsilon_)},
+                    {"max_linear_backward_error", ValueCell(e.maxLinearBackwardError_)},
+                    {"max_obstacle_violation", ValueCell(e.maxObstacleViolation_)},
+                    {"max_dual_violation", ValueCell(e.maxDualViolation_)},
+                    {"max_complementarity_residual", ValueCell(e.maxComplementarityResidual_)}};
+        }
+        void RenderFailure(const std::optional<EarlyExercisePdeFailure_>& failure, Matrix_<Cell_>* output) {
+            if (!failure) {
+                *output = Table(0, {"Key", "Value"});
+                return;
+            }
+            const auto& f = *failure;
+            *output = Fields({{"status", ValueCell(f.status_.String())},
+                              {"reason", ValueCell(f.reason_)},
+                              {"time_index", ValueCell(f.timeIndex_)},
+                              {"iteration", ValueCell(f.iteration_)},
+                              {"calendar_date", ValueCell(f.calendarDate_)},
+                              {"node", ValueCell(f.node_)},
+                              {"residual", ValueCell(f.residual_)},
+                              {"threshold", ValueCell(f.threshold_)},
+                              {"work_units", ValueCell(f.workUnits_)}});
+        }
+    } // namespace
     void EarlyExercisePdeResult_Get_Summary(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& r = Checked(result);
-        const auto& e = r.Execution();
-        *output = Fields({{"Status", ValueCell(r.Status().String())},
-                          {"IsSuccess", ValueCell(r.IsSuccess())},
-                          {"Method", ValueCell(r.Method())},
-                          {"Price", r.IsSuccess() ? ValueCell(r.Price()) : Cell_()},
-                          {"PriceUnit", ValueCell("price per unit underlying")},
-                          {"AbsoluteTolerance", ValueCell(r.Request().settings_.absoluteTolerance_)},
-                          {"RelativeTolerance", ValueCell(r.Request().settings_.relativeTolerance_)},
-                          {"MaxLinearBackwardError", ValueCell(e.maxLinearBackwardError_)},
-                          {"MaxComplementarityResidual", ValueCell(e.maxComplementarityResidual_)}});
+        const auto& value = Checked(result);
+        *output = Fields(SummaryFields(value, value.Request().settings_));
     }
     void EarlyExercisePdeResult_Get_Grid(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& r = Checked(result);
-        auto cells = Table(r.Grid().size(), {"NodeIndex", "Spot", "Value"});
-        for (size_t i = 0; i < r.Grid().size(); ++i) {
-            cells(static_cast<int>(i) + 1, 0) = ValueCell(i);
-            cells(static_cast<int>(i) + 1, 1) = r.Grid()[i];
-            if (r.IsSuccess())
-                cells(static_cast<int>(i) + 1, 2) = r.Values()[i];
-        }
-        *output = std::move(cells);
+        RenderGrid(Checked(result), output);
     }
     void EarlyExercisePdeResult_Get_TimeGrid(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& rows = Checked(result).TimeGrid();
-        auto cells = Table(rows.size(), {"TimeIndex", "TimeYears", "CalendarDate", "IsExerciseDate", "IsCarryKnot", "IsMaturity"});
-        for (size_t i = 0; i < rows.size(); ++i) {
-            cells(static_cast<int>(i) + 1, 0) = ValueCell(i);
-            cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].timeYears_);
-            cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].calendarDate_);
-            cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].isExerciseDate_);
-            cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].isCarryKnot_);
-            cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].isMaturity_);
-        }
-        *output = std::move(cells);
+        RenderTimeGrid(Checked(result).TimeGrid(), output);
     }
     void EarlyExercisePdeResult_Get_Steps(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& rows = Checked(result).StepDiagnostics();
-        auto cells = Table(rows.size(), {"rollback_step", "source_time_index", "time_index", "solve_count", "dt", "theta", "iteration_change",
-                                         "damped", "projection", "completed", "linear_backward_error", "projection_change", "projection_residual",
-                                         "obstacle_violation", "dual_violation", "complementarity_residual", "normalized_obstacle_violation",
-                                         "normalized_dual_violation", "normalized_complementarity_residual"});
-        for (size_t i = 0; i < rows.size(); ++i) {
-            cells(static_cast<int>(i) + 1, 0) = ValueCell(rows[i].rollbackStep_);
-            cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].sourceTimeIndex_);
-            cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].timeIndex_);
-            cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].solveCount_);
-            cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].dt_);
-            cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].theta_);
-            cells(static_cast<int>(i) + 1, 6) = ValueCell(rows[i].iterationChange_);
-            cells(static_cast<int>(i) + 1, 7) = ValueCell(rows[i].damped_);
-            cells(static_cast<int>(i) + 1, 8) = ValueCell(rows[i].projection_);
-            cells(static_cast<int>(i) + 1, 9) = ValueCell(rows[i].completed_);
-            cells(static_cast<int>(i) + 1, 10) = ValueCell(rows[i].linearBackwardError_);
-            cells(static_cast<int>(i) + 1, 11) = ValueCell(rows[i].projectionChange_);
-            cells(static_cast<int>(i) + 1, 12) = ValueCell(rows[i].projectionResidual_);
-            cells(static_cast<int>(i) + 1, 13) = ValueCell(rows[i].obstacleViolation_);
-            cells(static_cast<int>(i) + 1, 14) = ValueCell(rows[i].dualViolation_);
-            cells(static_cast<int>(i) + 1, 15) = ValueCell(rows[i].complementarityResidual_);
-            cells(static_cast<int>(i) + 1, 16) = ValueCell(rows[i].normalizedObstacleViolation_);
-            cells(static_cast<int>(i) + 1, 17) = ValueCell(rows[i].normalizedDualViolation_);
-            cells(static_cast<int>(i) + 1, 18) = ValueCell(rows[i].normalizedComplementarityResidual_);
-        }
-        *output = std::move(cells);
+        RenderSteps(Checked(result).StepDiagnostics(), output);
     }
     void EarlyExercisePdeResult_Get_ExerciseLevels(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& rows = Checked(result).ExerciseLevels();
-        auto cells = Table(rows.size(), {"time_index", "calendar_date", "region_offset", "region_count", "epsilon", "kind"});
-        for (size_t i = 0; i < rows.size(); ++i) {
-            cells(static_cast<int>(i) + 1, 0) = ValueCell(rows[i].timeIndex_);
-            cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].calendarDate_);
-            cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].regionOffset_);
-            cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].regionCount_);
-            cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].epsilon_);
-            cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].kind_.String());
-        }
-        *output = std::move(cells);
+        RenderExerciseLevels(Checked(result).ExerciseLevels(), output);
     }
     void EarlyExercisePdeResult_Get_ExerciseRegions(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& rows = Checked(result).ExerciseRegions();
-        auto cells = Table(rows.size(), {"time_index", "region_index", "first_node", "last_node", "left_clipped", "right_clipped"});
-        for (size_t i = 0; i < rows.size(); ++i) {
-            cells(static_cast<int>(i) + 1, 0) = ValueCell(rows[i].timeIndex_);
-            cells(static_cast<int>(i) + 1, 1) = ValueCell(rows[i].regionIndex_);
-            cells(static_cast<int>(i) + 1, 2) = ValueCell(rows[i].firstNode_);
-            cells(static_cast<int>(i) + 1, 3) = ValueCell(rows[i].lastNode_);
-            cells(static_cast<int>(i) + 1, 4) = ValueCell(rows[i].leftClipped_);
-            cells(static_cast<int>(i) + 1, 5) = ValueCell(rows[i].rightClipped_);
-        }
-        *output = std::move(cells);
+        RenderExerciseRegions(Checked(result).ExerciseRegions(), output);
     }
     void EarlyExercisePdeResult_Get_Execution(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& e = Checked(result).Execution();
-        *output = Fields({{"planned_steps", ValueCell(e.plannedSteps_)},
-                          {"actual_steps", ValueCell(e.actualSteps_)},
-                          {"completed_steps", ValueCell(e.completedSteps_)},
-                          {"base_steps", ValueCell(e.baseSteps_)},
-                          {"damping_added_steps", ValueCell(e.dampingAddedSteps_)},
-                          {"stability_added_steps", ValueCell(e.stabilityAddedSteps_)},
-                          {"effective_rannacher_intervals", ValueCell(e.effectiveRannacherIntervals_)},
-                          {"max_iterations", ValueCell(e.maxIterations_)},
-                          {"upwind_rows", ValueCell(e.upwindRows_)},
-                          {"total_solves", ValueCell(e.totalSolves_)},
-                          {"work_units", ValueCell(e.workUnits_)},
-                          {"planned_region_capacity", ValueCell(e.plannedRegionCapacity_)},
-                          {"region_capacity", ValueCell(e.regionCapacity_)},
-                          {"planned_numeric_payload_bytes", ValueCell(e.plannedNumericPayloadBytes_)},
-                          {"planned_workspace_bytes", ValueCell(e.plannedWorkspaceBytes_)},
-                          {"numeric_payload_bytes", ValueCell(e.numericPayloadBytes_)},
-                          {"peak_workspace_bytes", ValueCell(e.peakWorkspaceBytes_)},
-                          {"epsilon", ValueCell(e.epsilon_)},
-                          {"max_linear_backward_error", ValueCell(e.maxLinearBackwardError_)},
-                          {"max_obstacle_violation", ValueCell(e.maxObstacleViolation_)},
-                          {"max_dual_violation", ValueCell(e.maxDualViolation_)},
-                          {"max_complementarity_residual", ValueCell(e.maxComplementarityResidual_)}});
+        *output = Fields(ExecutionFields(Checked(result).Execution()));
     }
     void EarlyExercisePdeResult_Get_Failure(const Handle_<StorableEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
-        const auto& failure = Checked(result).Failure();
-        if (!failure) {
-            *output = Table(0, {"Key", "Value"});
-            return;
-        }
-        const auto& f = *failure;
-        *output = Fields({{"status", ValueCell(f.status_.String())},
-                          {"reason", ValueCell(f.reason_)},
-                          {"time_index", ValueCell(f.timeIndex_)},
-                          {"iteration", ValueCell(f.iteration_)},
-                          {"calendar_date", ValueCell(f.calendarDate_)},
-                          {"node", ValueCell(f.node_)},
-                          {"residual", ValueCell(f.residual_)},
-                          {"threshold", ValueCell(f.threshold_)},
-                          {"work_units", ValueCell(f.workUnits_)}});
+        RenderFailure(Checked(result).Failure(), output);
+    }
+
+    void MarketIvEarlyExercisePdeRequest_New(const String_& name,
+                                             const Matrix_<Cell_>& contract,
+                                             const Handle_<StorableMarketIvDupireResult_>& grid,
+                                             const Matrix_<Cell_>& dates,
+                                             const Handle_<StorableEarlyExercisePdeSettings_>& settings,
+                                             const Cell_& maxCoefficientEvaluations,
+                                             Handle_<StorableMarketIvEarlyExercisePdeRequest_>* output) {
+        Name(name);
+        MarketIvEarlyExercisePdeRequest_ value{ReadContract(contract, dates), Checked(grid), settings ? settings->val_ : EarlyExercisePdeSettings_()};
+        if (!Cell::IsEmpty(maxCoefficientEvaluations))
+            value.maxCoefficientEvaluations_ =
+                Excel::PayloadBudget(maxCoefficientEvaluations, "MarketIvEarlyExercisePdeRequest_New", "max_coefficient_evaluations");
+        ValidateMarketIvEarlyExercisePdeRequest(value);
+        output->reset(new StorableMarketIvEarlyExercisePdeRequest_(name, std::move(value)));
+    }
+    void MarketIvEarlyExercisePdeResult_New(const String_& name,
+                                            const Handle_<StorableMarketIvEarlyExercisePdeRequest_>& request,
+                                            Handle_<StorableMarketIvEarlyExercisePdeResult_>* output) {
+        Name(name);
+        output->reset(new StorableMarketIvEarlyExercisePdeResult_(name, EvaluateMarketIvEarlyExercisePde(Checked(request))));
+    }
+    void MarketIvEarlyExercisePdeResult_Get_Price(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, double* output) {
+        *output = Checked(result).Price();
+    }
+    void MarketIvEarlyExercisePdeResult_Get_Summary(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        const auto& r = Checked(result);
+        auto fields = SummaryFields(r, r.Settings());
+        fields.Append(Vector_<std::pair<String_, Cell_>>{{"ExtendsVolToTimeZero", ValueCell(r.ExtendsVolToTimeZero())},
+                                                         {"ExtendsVolBelowGrid", ValueCell(r.ExtendsVolBelowGrid())},
+                                                         {"ExtendsVolAboveGrid", ValueCell(r.ExtendsVolAboveGrid())},
+                                                         {"SpotGridUpper", ValueCell(r.Grid().back())},
+                                                         {"SourceTimeEnd", ValueCell(r.Source().Request().times_.back())}});
+        *output = Fields(fields);
+    }
+    void MarketIvEarlyExercisePdeResult_Get_Grid(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        RenderGrid(Checked(result), output);
+    }
+    void MarketIvEarlyExercisePdeResult_Get_TimeGrid(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        RenderTimeGrid(Checked(result).TimeGrid(), output);
+    }
+    void MarketIvEarlyExercisePdeResult_Get_Steps(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        RenderSteps(Checked(result).StepDiagnostics(), output);
+    }
+    void MarketIvEarlyExercisePdeResult_Get_ExerciseLevels(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        RenderExerciseLevels(Checked(result).ExerciseLevels(), output);
+    }
+    void MarketIvEarlyExercisePdeResult_Get_ExerciseRegions(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        RenderExerciseRegions(Checked(result).ExerciseRegions(), output);
+    }
+    void MarketIvEarlyExercisePdeResult_Get_Execution(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        const auto& r = Checked(result);
+        auto fields = ExecutionFields(r.Execution());
+        fields.push_back({"planned_coefficient_evaluations", ValueCell(r.PlannedCoefficientEvaluations())});
+        fields.push_back({"coefficient_evaluations", ValueCell(r.CoefficientEvaluations())});
+        *output = Fields(fields);
+    }
+    void MarketIvEarlyExercisePdeResult_Get_Failure(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
+        RenderFailure(Checked(result).Failure(), output);
     }
     // clang-format off
 #ifdef _WIN32
@@ -661,6 +887,17 @@ namespace Dal {
 #include <dal-excel/auto/MG_EarlyExercisePdeResult_Get_ExerciseRegions_public.inc>
 #include <dal-excel/auto/MG_EarlyExercisePdeResult_Get_Execution_public.inc>
 #include <dal-excel/auto/MG_EarlyExercisePdeResult_Get_Failure_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeRequest_New_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_New_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Price_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Summary_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Grid_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_TimeGrid_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Steps_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_ExerciseLevels_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_ExerciseRegions_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Execution_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Failure_public.inc>
 #endif
     // clang-format on
 } // namespace Dal

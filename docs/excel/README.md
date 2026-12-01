@@ -243,6 +243,24 @@ This interface has no Greeks or local volatility. The
 discretization error and resource limits; native budgets exclude worksheet
 cells, handles and getter copies.
 
+## Market local volatility early exercise PDE
+
+`MARKETIVEARLYEXERCISEPDEREQUEST.NEW(name,contract,grid,[exercise_dates],[settings],[max_coefficient_evaluations])`
+takes the same contract and exercise-date ranges as the constant-volatility
+PDE, and a handle returned by `MARKETIVDUPIRERESULT.NEW`. Spot, carry and
+the evaluation date come from the grid's calibration snapshot. The contract
+must use the same evaluation date. The optional settings handle comes from
+`EARLYEXERCISEPDESETTINGS.NEW`. A blank coefficient limit uses 100 million.
+
+Create the result with `MARKETIVEARLYEXERCISEPDERESULT.NEW(name,request)`.
+Read `GET.SUMMARY` for status, price, residuals and extension flags.
+`GET.GRID`, `GET.TIMEGRID`, `GET.STEPS`, `GET.EXERCISELEVELS` and
+`GET.EXERCISEREGIONS` use the existing PDE table shapes. `GET.EXECUTION`
+also reports planned and actual coefficient evaluations. Read `GET.FAILURE`
+for numerical failure details. `GET.PRICE` returns the price per unit on
+success and an error on failure. See the
+[market local volatility method](../methodology/pde/early-exercise.md#market-local-volatility).
+
 ## Owning early-exercise PDE risk
 
 `EARLYEXERCISEPDERISKREQUEST.NEW(name,valuation,risk)` copies a price-request
@@ -830,7 +848,10 @@ K1: =RATEPORTFOLIOQUOTERISK.SPILL(E1, G1, J1)
 `STAGEDXCCYBASISQUOTERISKPROVENANCE.NEW` cover the XCCY calibration domains.
 For sequential same-currency calibration, create each
 `CURVECALIBRATIONSTAGE.NEW(today, currency, instruments, [knotDates], [settings])`
-and pass the ordered stage handles to `CALIBRATE.MULTICURVE(stages, TRUE)`.
+and pass the ordered stage handles to `CALIBRATE.MULTICURVE(stages, TRUE)` for
+a discount and forecast pair. For one OIS discount curve and distinct forecast
+tenors, use `CALIBRATE.MULTICURVEWITHSHAREDDISCOUNTRISK(stages)`, starting
+with the OIS discount stage.
 All stages must use the same `liborBasis`. A conflict names the stages and their
 bases at the calibration cell. Omitting knot dates selects the distinct
 instrument start and maturity dates strictly after the valuation date. For
@@ -840,8 +861,9 @@ Build the market with
 `MULTICURVECALIBRATIONRESULT.GET.CURVE(result, "Discount", "OIS")` and the
 corresponding `"Forward"` tenor. Pass the result, calibration ID, stage keys,
 component keys and market to `STAGEDMULTICURVEQUOTERISKPROVENANCE.NEW`.
-The existing portfolio spill returns the discount then forward quote rows.
-If a recorded stage fails, keep both component keys and curve references in
+The portfolio spill returns the discount then forecast quote rows in calibration
+order. For several forecast tenors, bind every `stage:s` key to its fitted
+component. If a recorded stage fails, keep the declared component keys and curve references in
 `RATEPRICINGMARKET.NEW`. The getter returns the fitted curves and an
 `UnfittedCurve` handle for each declared route left unfinished. The market
 includes only fitted curves. The dedicated source gives the portfolio spill

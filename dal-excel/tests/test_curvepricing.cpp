@@ -125,27 +125,40 @@ namespace {
         return stages;
     }
 
-    Handle_<StorableRatePricingMarket_> StagedMarket(const Handle_<StorableMultiCurveCalibrationResult_>& fit, int minute = 0) {
+    Handle_<StorableRatePricingMarket_>
+    StagedMarket(const Handle_<StorableMultiCurveCalibrationResult_>& fit, int minute = 0, bool includeThreeMonths = false) {
         Handle_<Storable_> discount, forward;
         MultiCurveCalibrationResult_Get_Curve(fit, "Discount", "OIS", &discount);
         MultiCurveCalibrationResult_Get_Curve(fit, "Forward", "6M", &forward);
+        Vector_<String_> keys{"ESTR", "Euribor6M"};
+        Vector_<Handle_<Storable_>> components{discount, forward};
+        if (includeThreeMonths) {
+            Handle_<Storable_> quarterly;
+            MultiCurveCalibrationResult_Get_Curve(fit, "Forward", "3M", &quarterly);
+            keys.push_back("Euribor3M");
+            components.push_back(quarterly);
+        }
         Handle_<StorableRatePricingMarket_> market;
-        RatePricingMarket_New(Cell_(DateTime_(StagedQuoteRiskTest::TODAY, 10, minute)), "USD", {"ESTR", "Euribor6M"}, {discount, forward},
-                              {}, {}, {}, 0., {}, {}, &market);
+        RatePricingMarket_New(Cell_(DateTime_(StagedQuoteRiskTest::TODAY, 10, minute)), "USD", keys, components, {}, {}, {}, 0., {}, {}, &market);
         return market;
     }
 
     Vector_<Handle_<Storable_>> StagedSources(const Handle_<StorableMultiCurveCalibrationResult_>& fit,
-                                              const Handle_<StorableRatePricingMarket_>& market) {
+                                              const Handle_<StorableRatePricingMarket_>& market,
+                                              const RateQuoteRiskProvenanceConfig_& config = StagedQuoteRiskTest::CONFIG) {
         Handle_<StorableRateQuoteRiskProvenance_> source;
-        StagedMultiCurveQuoteRiskProvenance_New(fit, StagedQuoteRiskTest::CONFIG.calibrationId_, {"stage:0", "stage:1"}, {"ESTR", "Euribor6M"},
-                                                market, {}, &source);
+        Vector_<String_> blocks, components;
+        for (const auto& [block, component] : config.componentKeyByParameterBlock_) {
+            blocks.push_back(block);
+            components.push_back(component);
+        }
+        StagedMultiCurveQuoteRiskProvenance_New(fit, config.calibrationId_, blocks, components, market, {}, &source);
         return {Handle_<Storable_>(source)};
     }
 
-    Vector_<Handle_<Storable_>> StagedTrades() {
+    Vector_<Handle_<Storable_>> StagedTrades(bool threeMonthReceiver = false) {
         return {Handle_<Storable_>(new StorableRateTradeDefinition_(StagedQuoteRiskTest::SwapTrade(true))),
-                Handle_<Storable_>(new StorableRateTradeDefinition_(StagedQuoteRiskTest::SwapTrade(false)))};
+                Handle_<Storable_>(new StorableRateTradeDefinition_(StagedQuoteRiskTest::SwapTrade(false, threeMonthReceiver)))};
     }
 
     bool IsNodeLabel(const Cell_& cell) {
@@ -367,6 +380,26 @@ TEST(ExcelCurvePricingTest, TestStagedPortfolioSpillsFourEurBucketsAndStaleSourc
     ASSERT_TRUE(Cell::IsEmpty(spill(0, 7)));
     ASSERT_EQ(Cell::ToString(spill(0, 8)), "unavailable");
     ASSERT_EQ(Cell::ToString(spill(0, 9)), "QUOTE_RISK_CALIBRATION_STATE_MISMATCH");
+}
+
+TEST(ExcelCurvePricingTest, TestSharedDiscountStagedPortfolioSpillsSixEurBuckets) {
+    using namespace StagedQuoteRiskTest;
+    Handle_<StorableMultiCurveCalibrationResult_> fit;
+    Calibrate_MultiCurveWithSharedDiscountRisk(StageHandles(Spec(true)), &fit);
+    ASSERT_TRUE(fit->val_.riskRecord_);
+    ASSERT_TRUE(fit->val_.riskRecord_->unavailableReason_.empty()) << fit->val_.riskRecord_->unavailableReason_;
+    const auto market = StagedMarket(fit, 0, true);
+    Matrix_<Cell_> spill;
+    RatePortfolioQuoteRisk_Spill(StagedTrades(true), market, StagedSources(fit, market, SHARED_CONFIG), &spill);
+    ASSERT_EQ(spill.Rows(), 6);
+    ASSERT_EQ(spill.Cols(), 10);
+    for (int i = 0; i < spill.Rows(); ++i) {
+        ASSERT_EQ(Cell::ToString(spill(i, 2)), "stage:" + String::FromInt(i / 2) + ":" + String::FromInt(i % 2));
+        ASSERT_EQ(Cell::ToString(spill(i, 5)), "EUR");
+        ASSERT_NEAR(Cell::ToDouble(spill(i, 7)), SHARED_PORTFOLIO_DV01[i], 1.e-8);
+        ASSERT_EQ(Cell::ToString(spill(i, 8)), "available");
+        ASSERT_TRUE(Cell::IsEmpty(spill(i, 9)));
+    }
 }
 
 TEST(ExcelCurvePricingTest, TestExcludedCalibrationDomainsSpillFrozenUnavailableReasons) {

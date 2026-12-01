@@ -21,6 +21,16 @@ alternative APPROXIMATE
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
+enumeration StagedQuoteRiskMode
+    Record sequential curve calibration for portfolio quote risk
+switchable
+alternative TWO_STAGE
+    Record one discount curve and one forecast curve
+alternative SHARED_OIS_DISCOUNT
+    Record one OIS discount curve and distinct forecast tenors that depend on it
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
 enumeration CurveParameterization
     Forward curve parameterization
 switchable
@@ -131,6 +141,7 @@ namespace Dal {
 #include <dal/auto/MG_CurveKnotPolicy_enum.hpp>
 #include <dal/auto/MG_CurveParameterization_enum.hpp>
 #include <dal/auto/MG_CurveSolveMode_enum.hpp>
+#include <dal/auto/MG_StagedQuoteRiskMode_enum.hpp>
 
     struct AnalyticEligibilityIssue_ {
         AnalyticIneligibilityReason_ reason_;
@@ -300,6 +311,7 @@ namespace Dal {
         String_ unavailableReason_;
         struct Capture_;
         std::shared_ptr<const Capture_> capture_;
+        StagedQuoteRiskMode_ mode_ = StagedQuoteRiskMode_::Value_::TWO_STAGE;
         void RequireMatchingCapture() const;
     };
 
@@ -322,5 +334,7 @@ namespace Dal {
     CurveCalibrationResult_ CalibrateYieldCurve(const CurveCalibrationSpec_& spec, const CurveCalibrationOptions_& options);
     MultiCurveCalibrationResult_ CalibrateMultiCurve(const MultiCurveCalibrationSpec_& spec);
     MultiCurveCalibrationResult_ CalibrateMultiCurve(const MultiCurveCalibrationSpec_& spec, StagedMultiCurveCalibrationRecord_* riskRecord);
+    MultiCurveCalibrationResult_
+    CalibrateMultiCurve(const MultiCurveCalibrationSpec_& spec, StagedQuoteRiskMode_ mode, StagedMultiCurveCalibrationRecord_* riskRecord);
 
 } // namespace Dal

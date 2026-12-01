@@ -180,20 +180,6 @@ namespace Dal::MarketIvLocalVolDetail {
                      "authoritative node local vol", "different value");
         }
 
-        void ValidateGrid(const MarketIvDupireResult_& grid) {
-            if (!grid.IsSuccess())
-                Fail("MarketIvDupireUnavailable", "Build", "/grid", "successful Dupire result", grid.Failure().substr(0, 160));
-            const auto& snapshot = grid.Snapshot();
-            const auto& fit = MarketIvData(snapshot);
-            if ((fit.status_ != "SUCCESS" && fit.status_ != "SUCCESS_WITH_WARNINGS") || !snapshot.Certificate().certified_)
-                Fail("MarketIvDupireUnavailable", "Build", "/grid/snapshot", "successful certified fit", fit.status_);
-            ValidateGridShape(grid);
-            const auto rows = grid.Request().spots_.size(), cols = grid.Request().times_.size();
-            for (size_t i = 0; i < rows; ++i)
-                for (size_t j = 0; j < cols; ++j)
-                    ValidateGridNode(grid, i, j);
-        }
-
         size_t RetainedBytes(const SourceData_& data) {
             size_t result = CheckedAdd(sizeof(SourceData_), data.snapshot_.Execution().numericPayloadBytes_);
             for (const size_t bytes : {Bytes(data.request_.spots_), Bytes(data.request_.times_), Bytes(data.nodes_), Bytes(data.surface_.spots_),
@@ -290,6 +276,20 @@ namespace Dal::MarketIvLocalVolDetail {
             return result;
         }
     } // namespace
+
+    void ValidateGrid(const MarketIvDupireResult_& grid) {
+        if (!grid.IsSuccess())
+            Fail("MarketIvDupireUnavailable", "Build", "/grid", "successful Dupire result", grid.Failure().substr(0, 160));
+        const auto& snapshot = grid.Snapshot();
+        const auto& fit = MarketIvData(snapshot);
+        if ((fit.status_ != "SUCCESS" && fit.status_ != "SUCCESS_WITH_WARNINGS") || !snapshot.Certificate().certified_)
+            Fail("MarketIvDupireUnavailable", "Build", "/grid/snapshot", "successful certified fit", fit.status_);
+        ValidateGridShape(grid);
+        const auto rows = grid.Request().spots_.size(), cols = grid.Request().times_.size();
+        for (size_t i = 0; i < rows; ++i)
+            for (size_t j = 0; j < cols; ++j)
+                ValidateGridNode(grid, i, j);
+    }
 
     std::shared_ptr<const Source_> BuildSource(const MarketIvDupireResult_& grid, const MarketIvLocalVolModelSettings_& settings) {
         ValidateMarketIvLocalVolModelSettings(settings);

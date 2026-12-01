@@ -10,6 +10,8 @@
 #include <dal/curve/quoteriskmapping.hpp>
 #include <dal/curve/ratecashflowpricing_internal.hpp>
 #include <dal/curve/ycinstrument.hpp>
+#include <dal/math/aad/native.hpp>
+#include <dal/math/aad/statistics.hpp>
 
 using namespace Dal;
 
@@ -17,11 +19,13 @@ namespace {
     constexpr double NOTIONAL = 1'000'000.;
     const Date_ TODAY(2024, 1, 15);
     const RateQuoteRiskProvenanceConfig_ CONFIG{"EUR-calibration", {{"stage:0", "ESTR"}, {"stage:1", "Euribor6M"}}};
+    const RateQuoteRiskProvenanceConfig_ SHARED_CONFIG{"EUR-calibration", {{"stage:0", "ESTR"}, {"stage:1", "Euribor6M"}, {"stage:2", "Euribor3M"}}};
+    constexpr auto SHARED_DISCOUNT = StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT;
 
-    MultiCurveCalibrationSpec_ Spec(int bumpedStage = -1, int bumpedQuote = -1, double bump = 0.) {
+    MultiCurveCalibrationSpec_ Spec(int bumpedStage = -1, int bumpedQuote = -1, double bump = 0., const Vector_<String_>& tenors = {"6M"}) {
         MultiCurveCalibrationSpec_ spec;
         spec.ccy_ = "EUR";
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s <= static_cast<int>(tenors.size()); ++s) {
             CurveCalibrationSpec_ stage;
             stage.today_ = TODAY;
             stage.calibrateDiscountCurve_ = s == 0;
@@ -35,10 +39,11 @@ namespace {
                 stage.tolerance_ = 1.e-13;
                 stage.initialGuess_ = 0.02;
             } else {
-                stage.curveName_ = "Euribor6M";
+                stage.curveName_ = "Euribor" + tenors[s - 1];
                 stage.tolerance_ = 5.e-13;
                 stage.initialGuess_ = 0.01;
-                stage.targetTenor_ = leg.paymentFrequency_;
+                stage.targetTenor_ = PeriodLength_(tenors[s - 1]);
+                leg.paymentFrequency_ = stage.targetTenor_;
                 index.forecastTenor_ = stage.targetTenor_;
                 index.useProjectionCurve_ = true;
             }
@@ -60,22 +65,24 @@ namespace {
         RatePricingMarket_ market;
         market.valuationTime_ = DateTime_(TODAY, 10, 0);
         market.resultCurrency_ = Ccy_("USD"); // Portfolio buckets use the trade's actual PV currency.
-        market.curveComponents_ = {{"ESTR", fitted.discountCurves_.begin()->second}, {"Euribor6M", fitted.forwardCurves_.at(PeriodLength_("6M"))}};
+        market.curveComponents_.emplace("ESTR", fitted.discountCurves_.begin()->second);
+        for (const auto& [tenor, curve] : fitted.forwardCurves_)
+            market.curveComponents_.emplace("Euribor" + String::FromInt(tenor.Months()) + "M", curve);
         return market;
     }
 
-    RateTradeDefinition_ SwapTrade(bool payFixed) {
+    RateTradeDefinition_ SwapTrade(bool payFixed, const String_& tenor = "6M") {
         IrsTradeTerms_ terms;
         auto& swap = terms.value_;
         swap.notional_ = payFixed ? NOTIONAL : 0.4 * NOTIONAL;
         swap.payFixed_ = payFixed;
         swap.contractRate_ = payFixed ? 0.031 : 0.048;
-        swap.floatLeg_.paymentFrequency_ = PeriodLength_("6M");
+        swap.floatLeg_.paymentFrequency_ = PeriodLength_(tenor);
         swap.fixedLeg_.paymentFrequency_ = PeriodLength_("6M");
-        swap.floatIndex_.forecastTenor_ = PeriodLength_("6M");
+        swap.floatIndex_.forecastTenor_ = swap.floatLeg_.paymentFrequency_;
         swap.floatIndex_.useProjectionCurve_ = true;
-        swap.fixingIdentity_ = {"Euribor6M", 11, 0};
-        swap.forecastComponentKey_ = "Euribor6M";
+        swap.forecastComponentKey_ = "Euribor" + tenor;
+        swap.fixingIdentity_ = {swap.forecastComponentKey_, 11, 0};
         swap.discountComponentKey_ = "ESTR";
         return {payFixed ? "payer" : "receiver",
                 RateInstrumentType_::Value_::IRS,
@@ -363,8 +370,13 @@ namespace {
         Prices_ frozenCurve_{};
     };
 
-    BumpedPrices_ Reprice(const Vector_<RateTradeDefinition_>& trades, const CurveCalibrationStageRecord_& forward, int stage, int quote, double h) {
-        auto bumped = Spec(stage, quote, h);
+    BumpedPrices_ Reprice(const Vector_<RateTradeDefinition_>& trades,
+                          const StagedMultiCurveCalibrationRecord_& record,
+                          const Vector_<String_>& tenors,
+                          int stage,
+                          int quote,
+                          double h) {
+        auto bumped = Spec(stage, quote, h, tenors);
         const auto fit = CalibrateMultiCurve(bumped);
         for (const auto& diagnostics : fit.diagnostics_)
             REQUIRE(diagnostics.maxAbsResidual_ <= 1.e-12, "Bumped calibration residual exceeds tolerance");
@@ -374,13 +386,19 @@ namespace {
             // Refit only the discount stage. Compare a frozen outright curve and frozen native spread on the new base.
             bumped.stages_.Resize(1);
             market.curveComponents_["ESTR"] = CalibrateMultiCurve(bumped).discountCurves_.begin()->second;
-            market.curveComponents_["Euribor6M"] = forward.curve_;
+            for (size_t i = 1; i < record.stages_.size(); ++i) {
+                const auto& forward = record.stages_[i];
+                market.curveComponents_.at(forward.spec_.curveName_) = forward.curve_;
+            }
             pv.frozenCurve_ = Prices(trades, market);
-            const auto& spec = forward.spec_;
-            const auto def =
-                MakeCurveDefinition(spec.curveName_, spec.ccy_, spec.parameterization_, spec.logDfScheme_, spec.knotDates_, TODAY, spec.liborBasis_);
-            market.curveComponents_["Euribor6M"] =
-                Handle_<DiscountCurve_>(BuildDiscountCurveUniqueT<double>(def, forward.solution_, market.curveComponents_.at("ESTR")));
+            for (size_t i = 1; i < record.stages_.size(); ++i) {
+                const auto& forward = record.stages_[i];
+                const auto& spec = forward.spec_;
+                const auto def = MakeCurveDefinition(spec.curveName_, spec.ccy_, spec.parameterization_, spec.logDfScheme_, spec.knotDates_, TODAY,
+                                                     spec.liborBasis_);
+                market.curveComponents_.at(spec.curveName_) =
+                    Handle_<DiscountCurve_>(BuildDiscountCurveUniqueT<double>(def, forward.solution_, market.curveComponents_.at("ESTR")));
+            }
             pv.frozenSpread_ = Prices(trades, market);
         }
         return pv;
@@ -418,8 +436,8 @@ TEST(StagedPortfolioQuoteRiskTest, TestEveryBucketAgainstTwoFullSequentialRecali
         ASSERT_EQ(bucket.quoteKey_, "stage:" + String::FromInt(i / 2) + ":" + String::FromInt(i % 2));
         ASSERT_NEAR(bucket.dPvDDecimalQuote_, risk[0].buckets_[i].dPvDDecimalQuote_ + risk[1].buckets_[i].dPvDDecimalQuote_, 1.e-8);
         for (const double h : {1.e-4, 5.e-5}) {
-            const auto up = Reprice(trades, record.stages_[1], i / 2, i % 2, h);
-            const auto down = Reprice(trades, record.stages_[1], i / 2, i % 2, -h);
+            const auto up = Reprice(trades, record, {"6M"}, i / 2, i % 2, h);
+            const auto down = Reprice(trades, record, {"6M"}, i / 2, i % 2, -h);
             const double width = 2. * h * NOTIONAL;
             for (int k = 0; k < 3; ++k) {
                 SCOPED_TRACE(::testing::Message() << bucket.quoteKey_ << " trade set " << k << " h=" << h);
@@ -440,4 +458,188 @@ TEST(StagedPortfolioQuoteRiskTest, TestEveryBucketAgainstTwoFullSequentialRecali
             }
         }
     }
+}
+
+TEST(StagedPortfolioQuoteRiskTest, TestMultipleForecastStagesShareDiscountWidth) {
+    const Vector_<String_> tenors{"6M", "3M"};
+    const Vector_<RateTradeDefinition_> trades{SwapTrade(true), SwapTrade(false, "3M")};
+    const auto spec = Spec(-1, -1, 0., tenors);
+    StagedMultiCurveCalibrationRecord_ record;
+    const int beforeFit = CurveCalibrationInvocationCount();
+    const auto market = Market(CalibrateMultiCurve(spec, SHARED_DISCOUNT, &record));
+    ASSERT_EQ(CurveCalibrationInvocationCount() - beforeFit, 3);
+    ASSERT_TRUE(record.unavailableReason_.empty()) << record.unavailableReason_;
+    ASSERT_EQ(record.stages_.size(), 3u);
+    ASSERT_EQ(record.stages_[1].quoteRiskBlock_->baseJacobian_.Cols(), 2);
+    ASSERT_EQ(record.stages_[2].quoteRiskBlock_->baseJacobian_.Cols(), 2);
+    const auto source = BuildStagedMultiCurveQuoteRiskProvenance(record, market, SHARED_CONFIG);
+    const int beforeAggregation = CurveCalibrationInvocationCount();
+    const std::array<RatePortfolioQuoteRisk_, 3> risks{AggregateRatePortfolioQuoteRisk({trades[0]}, market, {source}),
+                                                       AggregateRatePortfolioQuoteRisk({trades[1]}, market, {source}),
+                                                       AggregateRatePortfolioQuoteRisk(trades, market, {source})};
+    ASSERT_EQ(CurveCalibrationInvocationCount(), beforeAggregation);
+    for (const auto& risk : risks) {
+        ASSERT_TRUE(risk.provenanceFailures_.empty());
+        ASSERT_EQ(risk.buckets_.size(), 6u);
+        for (const auto& meta : risk.meta_)
+            ASSERT_TRUE(meta.eligible_) << meta.originalNodeRiskReason_;
+    }
+    for (int i = 0; i < 6; ++i) {
+        SCOPED_TRACE(i);
+        const int stage = i / 2;
+        const auto& bucket = risks[2].buckets_[i];
+        ASSERT_EQ(bucket.quoteKey_, "stage:" + String::FromInt(stage) + ":" + String::FromInt(i % 2));
+        ASSERT_EQ(bucket.actualPvCcy_, Ccy_("EUR"));
+        ASSERT_DOUBLE_EQ(bucket.dv01_, 1.e-4 * bucket.dPvDDecimalQuote_);
+        ASSERT_NEAR(bucket.dPvDDecimalQuote_, risks[0].buckets_[i].dPvDDecimalQuote_ + risks[1].buckets_[i].dPvDDecimalQuote_, 1.e-8);
+        if (stage != 0)
+            ASSERT_DOUBLE_EQ(risks[2 - stage].buckets_[i].dv01_, 0.);
+        for (double h : {1.e-4, 5.e-5}) {
+            const auto plus = Reprice(trades, record, tenors, stage, i % 2, h);
+            const auto minus = Reprice(trades, record, tenors, stage, i % 2, -h);
+            const double scale = 2. * h * NOTIONAL;
+            for (int k = 0; k < 3; ++k) {
+                const double reference = (plus.full_[k] - minus.full_[k]) / scale;
+                const double tolerance = 1.e-7 + 1.e-5 * std::abs(reference);
+                ASSERT_NEAR(risks[k].buckets_[i].dPvDDecimalQuote_ / NOTIONAL, reference, tolerance);
+                if (stage == 0) {
+                    ASSERT_GT(std::abs((plus.frozenSpread_[k] - minus.frozenSpread_[k]) / scale - reference), tolerance);
+                    ASSERT_GT(std::abs((plus.frozenCurve_[k] - minus.frozenCurve_[k]) / scale - reference), tolerance);
+                }
+            }
+        }
+        std::ostringstream value;
+        value << std::setprecision(16) << bucket.dv01_;
+        RecordProperty("shared_bucket_" + std::to_string(i), value.str());
+    }
+}
+
+TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountModeSeparatesTwoStageIdentities) {
+    const auto spec = Spec();
+    StagedMultiCurveCalibrationRecord_ legacy, shared;
+    const auto legacyMarket = Market(CalibrateMultiCurve(spec, &legacy));
+    const auto sharedMarket = Market(CalibrateMultiCurve(spec, SHARED_DISCOUNT, &shared));
+    const auto legacySource = BuildStagedMultiCurveQuoteRiskProvenance(legacy, legacyMarket, CONFIG);
+    const auto sharedSource = BuildStagedMultiCurveQuoteRiskProvenance(shared, sharedMarket, CONFIG);
+    ASSERT_NE(legacySource.Axis().fingerprint_, sharedSource.Axis().fingerprint_);
+    ASSERT_NE(legacySource.State().fingerprint_, sharedSource.State().fingerprint_);
+    const Vector_<RateTradeDefinition_> trades{SwapTrade(true), SwapTrade(false)};
+    const auto legacyRisk = AggregateRatePortfolioQuoteRisk(trades, legacyMarket, {legacySource});
+    const auto sharedRisk = AggregateRatePortfolioQuoteRisk(trades, sharedMarket, {sharedSource});
+    ASSERT_EQ(legacyRisk.buckets_.size(), 4u);
+    ASSERT_EQ(sharedRisk.buckets_.size(), legacyRisk.buckets_.size());
+    for (size_t i = 0; i < legacyRisk.buckets_.size(); ++i) {
+        ASSERT_EQ(sharedRisk.buckets_[i].quoteKey_, legacyRisk.buckets_[i].quoteKey_);
+        ASSERT_DOUBLE_EQ(sharedRisk.buckets_[i].dv01_, legacyRisk.buckets_[i].dv01_);
+    }
+    shared.mode_ = StagedQuoteRiskMode_::Value_::TWO_STAGE;
+    ASSERT_THROW((void)BuildStagedMultiCurveQuoteRiskProvenance(shared, sharedMarket, CONFIG), Exception_);
+}
+
+TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountStageFailureWithholdsAllBuckets) {
+    for (const Vector_<String_>& tenors : {Vector_<String_>{"6M", "6M"}, Vector_<String_>{"6M", "3M"}}) {
+        const bool duplicate = tenors.front() == tenors.back();
+        auto spec = Spec(-1, -1, 0., tenors);
+        if (!duplicate)
+            spec.stages_[2].solveMode_ = CurveSolveMode_::Value_::APPROXIMATE;
+        StagedMultiCurveCalibrationRecord_ record;
+        const auto market = Market(CalibrateMultiCurve(spec, SHARED_DISCOUNT, &record));
+        ASSERT_EQ(record.unavailableStage_, "Euribor" + tenors.back());
+        ASSERT_NE(record.unavailableReason_.find(duplicate ? "Duplicate forecast tenor" : "requires EXACT"), String_::npos)
+            << record.unavailableReason_;
+        const auto source = BuildStagedMultiCurveQuoteRiskProvenance(record, market, SHARED_CONFIG);
+        const auto risk = AggregateRatePortfolioQuoteRisk({SwapTrade(true)}, market, {source});
+        ASSERT_TRUE(risk.buckets_.empty());
+        ASSERT_EQ(risk.provenanceFailures_.size(), 1u);
+        ASSERT_DOUBLE_EQ(risk.pvByActualPvCcy_.at("EUR"), PriceRateTrade(SwapTrade(true), market).pv_);
+    }
+}
+
+TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountPreservesActiveVectorRecording) {
+    using namespace Dal::AAD;
+    auto* tape = AAD::Tape();
+    Clear(*tape);
+    const auto mode = SetNumResultsForAAD(true, 2);
+    RecordingScope_ outer;
+    Number_ input;
+    outer.RegisterInput(input, 3.);
+    outer.StartRecording();
+    Number_ square = input * input;
+    NativeOperations_::SetSeed(square, 0.25, 1);
+    const auto occupied = MeasureTape(*tape).occupiedBytes_;
+    const auto spec = Spec(-1, -1, 0., {"6M", "3M"});
+    StagedMultiCurveCalibrationRecord_ record;
+    const auto market = Market(CalibrateMultiCurve(spec, SHARED_DISCOUNT, &record));
+    ASSERT_TRUE(record.unavailableReason_.empty()) << record.unavailableReason_;
+    const auto source = BuildStagedMultiCurveQuoteRiskProvenance(record, market, SHARED_CONFIG);
+    const auto risk = AggregateRatePortfolioQuoteRisk({SwapTrade(true), SwapTrade(false, "3M")}, market, {source});
+    ASSERT_EQ(risk.buckets_.size(), 6u);
+    auto stale = market;
+    stale.valuationTime_ = DateTime_(TODAY, 10, 1);
+    ASSERT_EQ(AggregateRatePortfolioQuoteRisk({SwapTrade(true)}, stale, {source}).provenanceFailures_.size(), 1u);
+    ASSERT_EQ(MeasureTape(*tape).occupiedBytes_, occupied);
+    ASSERT_EQ(tape->numAdj_, 2u);
+    ASSERT_TRUE(tape->multi_);
+    ASSERT_DOUBLE_EQ(NativeOperations_::ReadAdjoint(square, 1), 0.25);
+    Number_ payoff = input + square;
+    outer.FinishRecording();
+    NativeOperations_::SetSeed(payoff, 1.0, 0);
+    outer.Reverse();
+    ASSERT_DOUBLE_EQ(NativeOperations_::ReadAdjoint(input, 0), 7.);
+    ASSERT_DOUBLE_EQ(NativeOperations_::ReadAdjoint(input, 1), 1.5);
+}
+
+TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountAggregatesOnAnEmptyVectorTape) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    StagedMultiCurveCalibrationRecord_ record;
+    const auto market = Market(CalibrateMultiCurve(Spec(-1, -1, 0., {"6M", "3M"}), SHARED_DISCOUNT, &record));
+    const auto source = BuildStagedMultiCurveQuoteRiskProvenance(record, market, SHARED_CONFIG);
+    const Vector_<RateTradeDefinition_> trades{SwapTrade(true), SwapTrade(false, "3M")};
+    const auto expected = AggregateRatePortfolioQuoteRisk(trades, market, {source});
+    ASSERT_EQ(expected.buckets_.size(), 6u);
+    ASSERT_NE(expected.buckets_.front().dv01_, 0.);
+    ASSERT_EQ(AAD::MeasureTape(*tape).occupiedBytes_, 0u);
+
+    const auto mode = AAD::SetNumResultsForAAD(true, 2);
+    const auto result = AggregateRatePortfolioQuoteRisk(trades, market, {source});
+    ASSERT_TRUE(tape->multi_);
+    ASSERT_EQ(tape->numAdj_, 2u);
+    ASSERT_EQ(AAD::MeasureTape(*tape).occupiedBytes_, 0u);
+    ASSERT_EQ(result.buckets_.size(), expected.buckets_.size());
+    for (size_t i = 0; i < result.buckets_.size(); ++i)
+        ASSERT_DOUBLE_EQ(result.buckets_[i].dv01_, expected.buckets_[i].dv01_);
+}
+
+TEST(StagedPortfolioQuoteRiskTest, TestSharedDiscountBlockAdjointsWithUnequalWidths) {
+    StagedMultiCurveCalibrationRecord_ record;
+    record.mode_ = SHARED_DISCOUNT;
+    record.stages_.Resize(3);
+    SquareMatrix_<> discount(2);
+    discount(0, 0) = 2.;
+    discount(0, 1) = 1.;
+    discount(1, 1) = 3.;
+    record.stages_[0].quoteRiskBlock_ = std::make_shared<StagedQuoteRiskBlock_>(discount, Matrix_<>(2, 0), Vector_<int>{1, 0});
+    Matrix_<> shortBase(1, 2);
+    shortBase(0, 0) = 2.;
+    shortBase(0, 1) = -1.;
+    record.stages_[1].quoteRiskBlock_ = std::make_shared<StagedQuoteRiskBlock_>(SquareMatrix::M1x1(4.), std::move(shortBase), Vector_<int>{0});
+    SquareMatrix_<> longForward(2);
+    longForward(0, 0) = 1.;
+    longForward(0, 1) = 2.;
+    longForward(1, 1) = 3.;
+    Matrix_<> longBase(2, 2);
+    longBase(0, 0) = 1.;
+    longBase(1, 0) = -2.;
+    longBase(1, 1) = 3.;
+    record.stages_[2].quoteRiskBlock_ = std::make_shared<StagedQuoteRiskBlock_>(longForward, std::move(longBase), Vector_<int>{1, 0});
+    const auto response = MapStagedQuoteRisk(record, {10., 11., 8., 2., 7.});
+    ASSERT_TRUE(response.unavailableReason_.empty()) << response.unavailableReason_;
+    const Vector_<> expected{7. / 3., 3., 2., 1., 2.};
+    ASSERT_EQ(response.sensitivities_.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        ASSERT_NEAR(response.sensitivities_[i], expected[i], 1.e-12);
+    ASSERT_EQ(response.transposeBackwardErrors_.size(), 3u);
+    for (const double error : response.transposeBackwardErrors_)
+        ASSERT_LE(error, 1.e-12);
 }
