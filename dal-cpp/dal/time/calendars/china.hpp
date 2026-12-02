@@ -96,8 +96,16 @@ namespace Dal::China {
                 Date_(2026, 5, 1), Date_(2026, 5, 4), Date_(2026, 5, 5),
                 Date_(2026, 6, 19),
                 Date_(2026, 9, 25),
-                Date_(2026, 10, 1), Date_(2026, 10, 2), Date_(2026, 10, 5), Date_(2026, 10, 6), Date_(2026, 10, 7)
+                Date_(2026, 10, 1), Date_(2026, 10, 2), Date_(2026, 10, 5), Date_(2026, 10, 6), Date_(2026, 10, 7),
 
+                // 2027 weekday closures: State Council holiday notice [2026] No. 10.
+                Date_(2027, 1, 1),
+                Date_(2027, 2, 5), Date_(2027, 2, 8), Date_(2027, 2, 9), Date_(2027, 2, 10), Date_(2027, 2, 11), Date_(2027, 2, 12),
+                Date_(2027, 4, 5),
+                Date_(2027, 5, 3), Date_(2027, 5, 4), Date_(2027, 5, 5),
+                Date_(2027, 6, 9),
+                Date_(2027, 9, 15),
+                Date_(2027, 10, 1), Date_(2027, 10, 4), Date_(2027, 10, 5), Date_(2027, 10, 6), Date_(2027, 10, 7)
         };
     } // namespace SSE
 
@@ -130,7 +138,9 @@ namespace Dal::China {
                 Date_(2023, 4, 23), Date_(2023, 5, 6), Date_(2023, 6, 25), Date_(2023, 10, 7), Date_(2023, 10, 8),
                 Date_(2024, 2, 4), Date_(2024, 2, 18), Date_(2024, 4, 7), Date_(2024, 4, 28), Date_(2024, 5, 11), Date_(2024, 9, 14), Date_(2024, 9, 29), Date_(2024, 10, 12),
                 Date_(2025, 1, 26), Date_(2025, 2, 8), Date_(2025, 4, 27), Date_(2025, 9, 28), Date_(2025, 10, 11),
-                Date_(2026, 1, 4), Date_(2026, 2, 14), Date_(2026, 2, 28), Date_(2026, 5, 9), Date_(2026, 9, 20), Date_(2026, 10, 10)
+                Date_(2026, 1, 4), Date_(2026, 2, 14), Date_(2026, 2, 28), Date_(2026, 5, 9), Date_(2026, 9, 20), Date_(2026, 10, 10),
+                // 2027 make-up workdays per the same notice, pending the CFETS market schedule.
+                Date_(2027, 1, 31), Date_(2027, 2, 14), Date_(2027, 5, 8), Date_(2027, 9, 26), Date_(2027, 10, 9)
         };
     } // namespace IB
 } // namespace Dal::China

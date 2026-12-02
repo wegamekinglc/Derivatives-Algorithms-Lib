@@ -3,8 +3,10 @@
 //
 
 #include <gtest/gtest.h>
+#include <utility>
 #include <dal/platform/platform.hpp>
 #include <dal/time/holidays.hpp>
+#include <dal/time/schedules.hpp>
 
 using namespace Dal;
 
@@ -70,6 +72,39 @@ TEST(ChinaCalendarTest, TestCountBusDays) {
     counter = CountBusDays_(Holidays_("CN.IB"));
     val = counter(start_date, end_date);
     ASSERT_EQ(val, 2);
+}
+
+TEST(ChinaCalendarTest, Test2027HolidaySchedule) {
+    const Holidays_ sse("CN.SSE"), ib("CN.IB");
+    const std::pair<Date_, Date_> closures[] = {
+        {Date_(2027, 1, 1), Date_(2027, 1, 3)},
+        {Date_(2027, 2, 5), Date_(2027, 2, 13)},
+        {Date_(2027, 4, 3), Date_(2027, 4, 5)},
+        {Date_(2027, 5, 1), Date_(2027, 5, 5)},
+        {Date_(2027, 6, 9), Date_(2027, 6, 9)},
+        {Date_(2027, 9, 15), Date_(2027, 9, 15)},
+        {Date_(2027, 10, 1), Date_(2027, 10, 7)},
+    };
+    for (const auto& [start, end] : closures) {
+        for (auto date = start; date <= end; date = date.AddDays(1)) {
+            ASSERT_FALSE(Holidays::IsBusinessDay(sse, date)) << Date::ToString(date);
+            ASSERT_FALSE(Holidays::IsBusinessDay(ib, date)) << Date::ToString(date);
+        }
+    }
+    for (const auto& date : {Date_(2027, 1, 31), Date_(2027, 2, 14), Date_(2027, 5, 8), Date_(2027, 9, 26), Date_(2027, 10, 9)}) {
+        ASSERT_FALSE(Holidays::IsBusinessDay(sse, date)) << Date::ToString(date);
+        ASSERT_TRUE(Holidays::IsBusinessDay(ib, date)) << Date::ToString(date);
+    }
+    const Date_ new_year(2027, 1, 1);
+    ASSERT_EQ(Holidays::NextBus(sse, new_year), Date_(2027, 1, 4));
+    ASSERT_EQ(Holidays::Adjust(ib, new_year, BizDayConvention_("ModifiedFollowing")), Date_(2027, 1, 4));
+    ASSERT_EQ(Holidays::NextBus(sse, Date_(2027, 2, 5)), Date_(2027, 2, 15));
+    ASSERT_EQ(Holidays::NextBus(ib, Date_(2027, 2, 5)), Date_(2027, 2, 14));
+    ASSERT_FALSE(Holidays::IsBusinessDay(ib, Date_(2027, 5, 9)));
+    ASSERT_EQ(CountBusDays_(sse)(Date_(2027, 10, 1), Date_(2027, 10, 11)), 1);
+    ASSERT_EQ(CountBusDays_(ib)(Date_(2027, 10, 1), Date_(2027, 10, 11)), 2);
+    ASSERT_EQ(CountBusDays_(sse)(new_year, Date_(2028, 1, 1)), 243);
+    ASSERT_EQ(CountBusDays_(ib)(new_year, Date_(2028, 1, 1)), 248);
 }
 
 TEST(ChinaCalendarTest, TestHolidays) {
