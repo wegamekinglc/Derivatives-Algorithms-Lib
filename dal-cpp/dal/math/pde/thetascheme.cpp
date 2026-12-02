@@ -227,7 +227,7 @@ namespace Dal::PDE {
             if (theta_ > 0.0)
                 implicitSolve_->SolveLeft(rhs, &dst);
             else
-                dst = rhs;
+                rhs.Swap(&dst);
 
             EnsureTargetLayer(newVals, layer, n);
             Cube_<>& target = *(*newVals)[layer];

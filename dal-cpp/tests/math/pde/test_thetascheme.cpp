@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <dal/platform/platform.hpp>
+#include <dal/math/buffercapacity.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/pde/pdegrid.hpp>
 #include <dal/math/pde/thetascheme.hpp>
@@ -96,6 +98,34 @@ TEST(ThetaSchemeTest, TestExplicitThetaSkipsDecomposition) {
     ASSERT_EQ(scheme.Decompositions(), 0);
     scheme(dt, pde.grids, vals, *pde.disc, *pde.mu, *pde.var, &vals);
     ASSERT_EQ(scheme.Decompositions(), 0);
+}
+
+TEST(ThetaSchemeTest, TestExplicitRollFitsTwoScratchVectors) {
+    constexpr int kNodes = 5;
+    const Vector_<CoordinateVector_> grids(1, MakeUniformGrid(0.0, 4.0, kNodes));
+    const Handle_<ScalarCoeff_> disc(NewConstCoeff(0.0));
+    const Handle_<VectorCoeff_> mu(NewConstCoeff(Vector_<>{0.0}));
+    const Handle_<MatrixCoeff_> var(NewConstCoeff(Matrix_<>(1, 1, 2.0)));
+
+    Vector_<std::shared_ptr<Cube_<>>> source(1, std::make_shared<Cube_<>>(1, 1, kNodes));
+    Vector_<std::shared_ptr<Cube_<>>> target(1, std::make_shared<Cube_<>>(1, 1, kNodes));
+    const Vector_<> initial{2.0, 6.0, 14.0, 10.0, 18.0};
+    const Vector_<> expected{-1.0, 7.0, 11.0, 13.0, 20.0};
+    std::copy(initial.begin(), initial.end(), source[0]->SliceBegin(0, 0));
+    (*target[0])(0, 0, 0) = expected.front();
+    (*target[0])(0, 0, kNodes - 1) = expected.back();
+
+    ThetaScheme_ scheme(0.0);
+    const double dt = 0.25;
+    scheme.Prepare(dt, grids, *disc, *mu, *var);
+    BufferCapacityBudget_ budget(2 * kNodes * sizeof(double));
+    {
+        BufferCapacityScope_ scope(&budget);
+        ASSERT_NO_THROW(scheme(dt, grids, source, *disc, *mu, *var, &target));
+        ASSERT_EQ(budget.CapacityBytes(), 0);
+    }
+    for (int k = 0; k < kNodes; ++k)
+        ASSERT_DOUBLE_EQ((*target[0])(0, 0, k), expected[k]);
 }
 
 TEST(ThetaSchemeTest, TestInPlaceAndOutOfPlaceRollsMatchBitwise) {
