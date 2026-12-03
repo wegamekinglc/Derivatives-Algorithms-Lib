@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <array>
+#include <type_traits>
+#include <utility>
 
 #include <dal/math/pde/pdegrid.hpp>
 #include <dal/math/pde/pdeoperators.hpp>
@@ -137,29 +139,25 @@ namespace Dal::PDE {
         REQUIRE(dt > 0.0, "Prepare requires dt > 0");
         RequireOneDimensionalGrid(xPoints);
 
-        points_ = xPoints[0];
-        x_ = GridLocations(points_);
-        discounting_ = &discounting;
-        advection_ = &advection;
-        diffusion_ = &diffusion;
-        preparedDt_ = dt;
+        auto points = xPoints[0];
+        auto x = GridLocations(points);
 
         Vector_<> r;
         Vector_<> mu;
         Vector_<> var;
-        SampleCoefficients(x_, discounting, advection, diffusion, &r, &mu, &var);
-        const auto samples = ProbeSamples(x_, discounting, advection, diffusion);
-        probeSamples_ = Vector_<>(samples.begin(), samples.end());
+        SampleCoefficients(x, discounting, advection, diffusion, &r, &mu, &var);
+        const auto samples = ProbeSamples(x, discounting, advection, diffusion);
+        Vector_<> probeSamples(samples.begin(), samples.end());
 
-        std::unique_ptr<Sparse::TriDiagonal_> dx(NewDx(x_));
-        std::unique_ptr<Sparse::TriDiagonal_> dxx(NewDxx(x_));
-        const int n = static_cast<int>(x_.size());
-        explicitOp_ = std::make_unique<Sparse::TriDiagonal_>(n);
+        std::unique_ptr<Sparse::TriDiagonal_> dx(NewDx(x));
+        std::unique_ptr<Sparse::TriDiagonal_> dxx(NewDxx(x));
+        const int n = static_cast<int>(x.size());
+        auto explicitOp = std::make_unique<Sparse::TriDiagonal_>(n);
         auto implicitOp = std::make_unique<Sparse::TriDiagonal_>(n);
 
         for (int i = 0; i < n; ++i) {
             if (i == 0 || i == n - 1) {
-                explicitOp_->Set(i, i, 1.0);
+                explicitOp->Set(i, i, 1.0);
                 implicitOp->Set(i, i, 1.0);
                 continue;
             }
@@ -169,17 +167,26 @@ namespace Dal::PDE {
                 if (j == i)
                     generator -= r[i];
                 const double identity = j == i ? 1.0 : 0.0;
-                explicitOp_->Set(i, j, identity + dt * (1.0 - theta_) * generator);
+                explicitOp->Set(i, j, identity + dt * (1.0 - theta_) * generator);
                 implicitOp->Set(i, j, identity - dt * theta_ * generator);
             }
         }
 
-        if (theta_ > 0.0) {
-            implicitSolve_ = implicitOp->Decompose();
+        auto implicitSolve = theta_ > 0.0 ? implicitOp->Decompose() : nullptr;
+
+        // Commit after all potentially throwing preparation steps have succeeded.
+        static_assert(std::is_nothrow_swappable_v<CoordinateVector_>);
+        std::swap(points_, points);
+        x_.Swap(&x);
+        probeSamples_.Swap(&probeSamples);
+        explicitOp_.swap(explicitOp);
+        implicitSolve_.swap(implicitSolve);
+        discounting_ = &discounting;
+        advection_ = &advection;
+        diffusion_ = &diffusion;
+        preparedDt_ = dt;
+        if (theta_ > 0.0)
             ++decompositions_;
-        } else {
-            implicitSolve_.reset();
-        }
     }
 
     void ThetaScheme_::operator()(double dt,

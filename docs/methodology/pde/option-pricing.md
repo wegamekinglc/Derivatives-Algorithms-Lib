@@ -52,10 +52,10 @@ for (int n = 0; n < timeSteps; ++n) {
 }
 ```
 
-`Prepare` can reuse a decomposition while the grid, step, and probed
-coefficients remain the same. The example interpolates the final value layer
-at spot with a cubic interpolator and prints differences from the Black
-analytic price over a Crank–Nicolson grid-refinement sweep.
+The rollback loop reuses the implicit factorization from one successful
+`Prepare` on every step. The example interpolates the final value layer at
+spot with a cubic interpolator and prints differences from the Black analytic
+price over a Crank–Nicolson grid-refinement sweep.
 
 ## Early Exercise Pricing
 

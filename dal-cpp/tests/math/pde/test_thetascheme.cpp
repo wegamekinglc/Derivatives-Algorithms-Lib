@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
+#include <string_view>
 
 #include <dal/platform/platform.hpp>
 #include <dal/math/buffercapacity.hpp>
@@ -68,6 +70,64 @@ namespace {
             if (loc[i] == kSpot)
                 return i;
         THROW("spot must land exactly on the test grid");
+    }
+
+    using ValueLayers_ = Vector_<std::shared_ptr<Cube_<>>>;
+
+    ValueLayers_ SingleLayer(const Vector_<>& values) {
+        ValueLayers_ layers(1, std::make_shared<Cube_<>>(1, 1, static_cast<int>(values.size())));
+        std::copy(values.begin(), values.end(), layers[0]->SliceBegin(0, 0));
+        return layers;
+    }
+
+    Vector_<> LayerValues(const Cube_<>& layer) { return Vector_<>(layer.SliceBegin(0, 0), layer.SliceEnd(0, 0)); }
+
+    void AssertNodeValues(const Vector_<>& actual, const Vector_<>& expected) {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t node = 0; node < expected.size(); ++node)
+            ASSERT_DOUBLE_EQ(actual[node], expected[node]) << "node " << node;
+    }
+
+    struct FivePointPde_ {
+        static constexpr int NODES = 5;
+        const Vector_<CoordinateVector_> grids_{1, MakeUniformGrid(0.0, 4.0, NODES)};
+        const Handle_<ScalarCoeff_> disc_{NewConstCoeff(0.0)};
+        const Handle_<VectorCoeff_> mu_{NewConstCoeff(Vector_<>{0.0})};
+        const Handle_<MatrixCoeff_> var_{NewConstCoeff(Matrix_<>(1, 1, 2.0))};
+        const ValueLayers_ source_ = SingleLayer({2.0, 6.0, 14.0, 10.0, 18.0});
+
+        void Prepare(ThetaScheme_* scheme, double dt, const ScalarCoeff_& disc) const { scheme->Prepare(dt, grids_, disc, *mu_, *var_); }
+
+        Vector_<> Roll(const ThetaScheme_& scheme, double dt, const ScalarCoeff_& disc) const {
+            ValueLayers_ target(1, nullptr);
+            scheme(dt, grids_, source_, disc, *mu_, *var_, &target);
+            return LayerValues(*target[0]);
+        }
+    };
+
+    struct QuoteUnavailable_ : std::runtime_error {
+        QuoteUnavailable_() : std::runtime_error("discount quote unavailable") {}
+    };
+
+    template <class E_ = Exception_, class R_> void AssertRollbackRejected(R_ roll) {
+        const Vector_<> sentinel{-1.0, -2.0, -3.0, -4.0, -5.0};
+        auto target = SingleLayer(sentinel);
+        target.push_back(nullptr);
+        const auto layer = target[0];
+        ASSERT_THROW(roll(&target), E_);
+        ASSERT_EQ(target.size(), 2U);
+        ASSERT_EQ(target[0], layer);
+        ASSERT_EQ(target[1], nullptr);
+        AssertNodeValues(LayerValues(*target[0]), sentinel);
+    }
+
+    template <class P_> void AssertPrepareError(P_ prepare, std::string_view message) {
+        try {
+            prepare();
+            FAIL() << "Expected Prepare to throw Dal::Exception_";
+        } catch (const Exception_& error) {
+            ASSERT_NE(std::string_view(error.what()).find(message), std::string_view::npos) << error.what();
+        }
     }
 } // namespace
 
@@ -197,6 +257,163 @@ TEST(ThetaSchemeTest, TestPreparedStateValidationThrowsOnStaleInputs) {
     guarded.Prepare(dt, pde.grids, *timeDependentDisc, *pde.mu, *pde.var);
     mutableRate = 0.07;
     ASSERT_THROW(guarded(dt, pde.grids, vals, *timeDependentDisc, *pde.mu, *pde.var, &vals), Exception_);
+}
+
+TEST(ThetaSchemeTest, TestFirstFailedPrepareLeavesSchemeUnprepared) {
+    const FivePointPde_ pde;
+    constexpr double DT = 0.125;
+    bool quoteUnavailable = true;
+    const Handle_<ScalarCoeff_> disc(NewScalarCoeff([&](double x) {
+        if (quoteUnavailable && x == 1.0)
+            throw QuoteUnavailable_();
+        return 0.0;
+    }));
+    ThetaScheme_ scheme(0.0);
+    ASSERT_THROW(pde.Prepare(&scheme, DT, *disc), QuoteUnavailable_);
+    ASSERT_EQ(scheme.Decompositions(), 0);
+
+    quoteUnavailable = false;
+    AssertRollbackRejected([&](ValueLayers_* target) { scheme(DT, pde.grids_, pde.source_, *disc, *pde.mu_, *pde.var_, target); });
+    pde.Prepare(&scheme, DT, *disc);
+    AssertNodeValues(pde.Roll(scheme, DT, *disc), {2.0, 6.5, 12.5, 11.5, 18.0});
+    ASSERT_EQ(scheme.Decompositions(), 0);
+}
+
+TEST(ThetaSchemeTest, TestFailedPrepareWithNewTimeStepPreservesPreviousState) {
+    const FivePointPde_ pde;
+    constexpr double PREPARED_DT = 0.25;
+    constexpr double OTHER_DT = 0.125;
+    bool quoteUnavailable = true;
+    const Handle_<ScalarCoeff_> otherDisc(NewScalarCoeff([&](double x) {
+        if (quoteUnavailable && x == 1.0)
+            throw QuoteUnavailable_();
+        return 0.0;
+    }));
+    ThetaScheme_ scheme(0.0);
+    pde.Prepare(&scheme, PREPARED_DT, *pde.disc_);
+    ASSERT_THROW(pde.Prepare(&scheme, OTHER_DT, *otherDisc), QuoteUnavailable_);
+    ASSERT_EQ(scheme.Decompositions(), 0);
+
+    quoteUnavailable = false;
+    for (const ScalarCoeff_* disc : {otherDisc.get(), pde.disc_.get()})
+        AssertRollbackRejected([&](ValueLayers_* target) { scheme(OTHER_DT, pde.grids_, pde.source_, *disc, *pde.mu_, *pde.var_, target); });
+
+    ThetaScheme_ reference(0.0);
+    pde.Prepare(&reference, PREPARED_DT, *pde.disc_);
+    const auto expected = pde.Roll(reference, PREPARED_DT, *pde.disc_);
+    AssertNodeValues(expected, {2.0, 7.0, 11.0, 13.0, 18.0});
+    AssertNodeValues(pde.Roll(scheme, PREPARED_DT, *pde.disc_), expected);
+
+    pde.Prepare(&scheme, OTHER_DT, *otherDisc);
+    AssertNodeValues(pde.Roll(scheme, OTHER_DT, *otherDisc), {2.0, 6.5, 12.5, 11.5, 18.0});
+    AssertRollbackRejected([&](ValueLayers_* target) { scheme(PREPARED_DT, pde.grids_, pde.source_, *pde.disc_, *pde.mu_, *pde.var_, target); });
+    ASSERT_EQ(scheme.Decompositions(), 0);
+}
+
+TEST(ThetaSchemeTest, TestFailedPrepareWithSameTimeStepPreservesCoefficientIdentity) {
+    const FivePointPde_ pde;
+    constexpr double DT = 0.25;
+    bool quoteUnavailable = true;
+    double midpointDiscount = 0.0;
+    const Handle_<ScalarCoeff_> otherDisc(NewScalarCoeff([&](double x) {
+        if (quoteUnavailable && x == 1.0)
+            throw QuoteUnavailable_();
+        return x == 2.0 ? midpointDiscount : 0.0;
+    }));
+    ThetaScheme_ scheme(0.0);
+    pde.Prepare(&scheme, DT, *pde.disc_);
+    ASSERT_THROW(pde.Prepare(&scheme, DT, *otherDisc), QuoteUnavailable_);
+    ASSERT_EQ(scheme.Decompositions(), 0);
+
+    quoteUnavailable = false;
+    AssertRollbackRejected([&](ValueLayers_* target) { scheme(DT, pde.grids_, pde.source_, *otherDisc, *pde.mu_, *pde.var_, target); });
+    AssertNodeValues(pde.Roll(scheme, DT, *pde.disc_), {2.0, 7.0, 11.0, 13.0, 18.0});
+
+    midpointDiscount = 1.0;
+    pde.Prepare(&scheme, DT, *otherDisc);
+    ThetaScheme_ reference(0.0);
+    pde.Prepare(&reference, DT, *otherDisc);
+    const auto expected = pde.Roll(reference, DT, *otherDisc);
+    ASSERT_DOUBLE_EQ(expected[2], 7.5);
+    AssertNodeValues(pde.Roll(scheme, DT, *otherDisc), expected);
+    AssertRollbackRejected([&](ValueLayers_* target) { scheme(DT, pde.grids_, pde.source_, *pde.disc_, *pde.mu_, *pde.var_, target); });
+    ASSERT_EQ(scheme.Decompositions(), 0);
+}
+
+TEST(ThetaSchemeTest, TestFailedPrepareWithSameInputsPreservesPreparedProbes) {
+    const FivePointPde_ pde;
+    constexpr double DT = 0.25;
+    int unavailableNode = -1;
+    double midpointDiscount = 0.0;
+    const Handle_<ScalarCoeff_> disc(NewScalarCoeff([&](double x) {
+        if (x == unavailableNode)
+            throw QuoteUnavailable_();
+        return x == 2.0 ? midpointDiscount : 0.0;
+    }));
+    ThetaScheme_ scheme(0.0);
+    ThetaScheme_ reference(0.0);
+    pde.Prepare(&scheme, DT, *disc);
+    pde.Prepare(&reference, DT, *disc);
+    const auto expected = pde.Roll(reference, DT, *disc);
+    unavailableNode = 1;
+    ASSERT_THROW(pde.Prepare(&scheme, DT, *disc), QuoteUnavailable_);
+
+    unavailableNode = -1;
+    AssertNodeValues(pde.Roll(scheme, DT, *disc), expected);
+    const auto roll = [&](ValueLayers_* target) { scheme(DT, pde.grids_, pde.source_, *disc, *pde.mu_, *pde.var_, target); };
+    midpointDiscount = 1.0;
+    AssertRollbackRejected(roll);
+    unavailableNode = 2;
+    AssertRollbackRejected<QuoteUnavailable_>(roll);
+    ASSERT_EQ(scheme.Decompositions(), 0);
+}
+
+TEST(ThetaSchemeTest, TestFailedPrepareWithZeroPivotPreservesBothOperators) {
+    const FivePointPde_ pde;
+    constexpr double DT = 0.25;
+    double discountAtFirstInteriorNode = 0.0;
+    const Handle_<ScalarCoeff_> disc(NewScalarCoeff([&](double x) { return x == 1.0 ? discountAtFirstInteriorNode : 0.0; }));
+    ThetaScheme_ scheme(0.5);
+    pde.Prepare(&scheme, DT, *disc);
+    ASSERT_EQ(scheme.Decompositions(), 1);
+
+    // The first interior pivot is zero, but all three coefficient probes retain their original values.
+    discountAtFirstInteriorNode = -10.0;
+    ASSERT_NO_FATAL_FAILURE(AssertPrepareError([&] { pde.Prepare(&scheme, DT, *disc); }, "Tri-diagonal decomposition failed"));
+    ASSERT_EQ(scheme.Decompositions(), 1);
+
+    discountAtFirstInteriorNode = 0.0;
+    ThetaScheme_ reference(0.5);
+    pde.Prepare(&reference, DT, *disc);
+    const auto expected = pde.Roll(reference, DT, *disc);
+    AssertNodeValues(pde.Roll(scheme, DT, *disc), expected);
+    ASSERT_EQ(scheme.Decompositions(), 1);
+
+    pde.Prepare(&scheme, DT, *disc);
+    ASSERT_EQ(scheme.Decompositions(), 2);
+    AssertNodeValues(pde.Roll(scheme, DT, *disc), expected);
+    ASSERT_EQ(scheme.Decompositions(), 2);
+}
+
+TEST(ThetaSchemeTest, TestFailedPrepareWithCapacityLimitPreservesGridAndReleasesBuffers) {
+    const FivePointPde_ pde;
+    constexpr double DT = 0.25;
+    const Vector_<CoordinateVector_> otherGrid(1, MakeUniformGrid(1.0, 5.0, FivePointPde_::NODES));
+    ThetaScheme_ scheme(0.0);
+    pde.Prepare(&scheme, DT, *pde.disc_);
+    BufferCapacityBudget_ budget(FivePointPde_::NODES * sizeof(double));
+    {
+        BufferCapacityScope_ scope(&budget);
+        const auto prepare = [&] { scheme.Prepare(DT, otherGrid, *pde.disc_, *pde.mu_, *pde.var_); };
+        ASSERT_NO_FATAL_FAILURE(AssertPrepareError(prepare, "Scratch buffer capacity budget exceeded"));
+        ASSERT_EQ(budget.CapacityBytes(), 0U);
+    }
+    ASSERT_EQ(scheme.Decompositions(), 0);
+
+    ThetaScheme_ reference(0.0);
+    pde.Prepare(&reference, DT, *pde.disc_);
+    AssertNodeValues(pde.Roll(scheme, DT, *pde.disc_), pde.Roll(reference, DT, *pde.disc_));
+    AssertRollbackRejected([&](ValueLayers_* target) { scheme(DT, otherGrid, pde.source_, *pde.disc_, *pde.mu_, *pde.var_, target); });
 }
 
 TEST(ThetaSchemeTest, TestCoefficientScratchPreservesEmptyAndZeroInitializedOutputs) {
