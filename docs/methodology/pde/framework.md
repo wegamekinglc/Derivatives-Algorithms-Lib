@@ -248,16 +248,32 @@ exactly one spatial dimension; a request with any other `xPoints` size throws.
 `Prepare(dt, xPoints, discounting, advection, diffusion)` is the assembly phase. It
 requires `dt > 0`, materializes the grid, samples coefficients, builds the explicit and
 implicit tridiagonal operators with `dt` baked in, and factors the implicit operator when
-`theta > 0`.
+`theta > 0`. If `Prepare` throws, it propagates the original exception and retains the
+last successfully prepared state, including its operators and decomposition count.
+Without a prior successful preparation, the scheme remains unprepared and rejects
+rollback.
 
-The const `operator()` is the roll phase. It does not assemble or factor. It checks that
-the `dt`, grid, and coefficient objects match the prepared state, revalidates coefficient
-probe values at the first, middle, and last nodes, applies the prepared explicit
-operator, and solves the prepared implicit operator when needed.
+The const `operator()` rolls using the state from the last successful `Prepare`. It
+requires the same `dt`, grid bounds and node count, coordinate map object, and coefficient
+objects. It compares coefficient values at the first, middle, and last prepared nodes
+with the cached probes before applying the explicit operator and solving with the stored
+implicit factorization when needed. Keep the prepared coefficient objects alive while
+using that state, and successfully prepare again before rolling with changed coefficient
+or map data.
 
-`Decompositions()` returns the number of implicit factorizations since construction.
-Each `Prepare` with `theta > 0` increments the count once. `Prepare` with `theta == 0`
-does not factor and leaves the count unchanged. `operator()` never changes the count.
+`Decompositions()` counts successful calls to `Prepare` with `theta > 0`. Each such call
+builds a new factorization, even with identical inputs. For `theta == 0` the count is
+always zero.
+
+When a `BufferCapacityBudget_` tracks both preparations, the old and replacement buffers
+coexist during assembly. A tight budget can therefore reject a replacement even when a
+single preparation fits. If the attempt fails, `Prepare` releases the temporary buffers
+it allocated. In a five-node measurement under one budget, changing `dt` from
+`0.25` to `0.125` reached a peak of 864 bytes for the explicit scheme and 1152 bytes for
+both Crank-Nicolson and the fully implicit scheme. The retained nodes, nine probe values,
+and explicit tridiagonal operator from the first preparation accounted for 216 bytes of
+those peaks. A five-node explicit roll with constant coefficients and preallocated source
+and target layers fits in an 80-byte budget scoped to the roll itself.
 
 ### Boundary Policy
 
