@@ -13,12 +13,21 @@ Structured payoffs and their script representation, pricing and sensitivities.
 | [autocallables](products/autocallables/)                 | `autocallables` (builds ten)  | Ten structures with double prices, AAD Greeks and selected second-order risk |
 | [average_option_script](products/average_option_script/) | `average_option_script`       | Arithmetic-average call: conditional quadrature, Monte Carlo and AAD |
 | [basket_mc](products/basket_mc/)                         | `basket_mc`                   | Two-asset basket call and a conditional Black reference              |
+| [bermudan_swaption](products/bermudan_swaption/)         | `bermudan_swaption`            | Physically settled European and Bermudan payer swaptions under GSR    |
 | [digital](products/digital/)                             | `digital`                     | Digital option pricing and sensitivities                             |
 | [script](products/script/)                               | `script`                      | Scripted product definition and evaluation                           |
 | [script_settings](products/script_settings/)             | `dal_script_settings_example` | Contract settings, historical fixings and owning diagnostics         |
 | [script_tree](products/script_tree/)                     | `script_tree`                 | Barrier-product syntax trees in Unicode and ASCII                    |
 | [snowball](products/snowball/)                           | `snowball`                    | Snowball autocallable pricing and Greeks                             |
 | [uoc](products/uoc/)                                     | `uoc`                         | Up-and-out call pricing and Greeks                                   |
+
+The swaption comparison uses a common swap maturity and strike. The European
+holder can enter the two-year swap on the first date. The Bermudan holder can
+also wait one year and enter the remaining one-year swap. The example compares
+the hard-exercise PVs and reports first and second AAD derivatives with respect
+to strike and GSR volatility, using smoothed exercise and frozen regression
+coefficients. For these swaps, the frozen exercise weights stay fixed under
+strike changes, so the linear fixed coupons give zero strike curvature.
 
 ## Curves
 
@@ -79,17 +88,27 @@ Numerical methods and comparison results: Monte Carlo, PDEs, AAD, sampling and p
 | [european_mc](methods/european_mc/)                         | `european_mc`             | Monte Carlo pricing and Greek estimators                                      |
 | [excelwriter](methods/excelwriter/)                         | `excelwriter`             | Export numerical results to Excel (MSVC and Office only)                      |
 | [fix_mc](methods/fix_mc/)                                   | `fix_mc`                  | Monte Carlo scenarios with historical and simulated fixings                   |
+| [pde_second_order](methods/pde_second_order/)               | `pde_second_order`        | Compare AAD, finite differences and exact European call Greeks              |
 | [sobol](methods/sobol/)                                     | `sobol`                   | Sobol quasi-random sampling                                                   |
 | [vanilla](methods/vanilla/)                                 | `vanilla`                 | Compare analytic and Monte Carlo prices, Delta, Vega, Gamma and Volga        |
+
+The second-order PDE example applies native AAD to a European call rollback
+on a fixed log-moneyness grid. Active volatility enters each Crank–Nicolson
+step and active spot enters the final cubic interpolation. The gradient gives
+Delta and Vega. Spot and volatility unit directions give the Hessian entries
+for Gamma, Vanna and Volga. Centered spot and volatility bumps reprice the
+same PDE on the same mesh. The output shows AAD, finite-difference and
+Black–Scholes closed-form values for PV and all five Greeks, with both
+numerical methods' differences from the closed-form values.
 
 ## Build and run
 
 From the workspace root, enable core examples with the public component disabled:
 
 ```bash
-cmake --preset=Release-linux -S . -B build/Release-linux -DDAL_BUILD_PUBLIC=OFF -DDAL_CPP_BUILD_EXAMPLES=ON
-cmake --build build/Release-linux --target snowball curve_calibration gsr_slv_calibration european_fd -j 4
-ctest --test-dir build/Release-linux -R '^(snowball|curve_calibration|gsr_slv_calibration|european_fd)$' --output-on-failure
+cmake --preset=Release-linux -S . -B build/Release-linux -DDAL_BUILD_PUBLIC=OFF -DDAL_BUILD_EXCEL_PORTABLE_TESTS=OFF -DDAL_CPP_BUILD_EXAMPLES=ON
+cmake --build build/Release-linux --target bermudan_swaption pde_second_order -j 4
+ctest --test-dir build/Release-linux -R '^(bermudan_swaption|pde_second_order)$' --output-on-failure
 ```
 
 Source directories follow `dal-cpp/examples/<category>/<program>/`. Target names,
