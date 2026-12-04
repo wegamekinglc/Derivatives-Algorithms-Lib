@@ -3,6 +3,7 @@
 //
 
 #include <cstdio>
+#include <limits>
 
 #include <dal/platform/strict.hpp>
 #include <dal/time/datetime.hpp>
@@ -19,7 +20,8 @@ namespace Dal {
         }
 
         String_ FormatHMS(int h, int m, int s) {
-            char buffer[9];
+            constexpr int MAX_INT_WIDTH = std::numeric_limits<int>::digits10 + 2; // One extra digit and a sign.
+            char buffer[3 * MAX_INT_WIDTH + sizeof("::")];
             std::snprintf(buffer, sizeof(buffer), "%02d:%02d:%02d", h, m, s);
             return String_(buffer);
         }
