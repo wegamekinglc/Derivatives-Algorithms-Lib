@@ -39,6 +39,7 @@ set(DAL_EXAMPLE_TARGETS
     aad_financial
     aad_second_order
     lsmc_second_order
+    pde_second_order
     digital
     concurrency
     curve_calibration
@@ -54,6 +55,7 @@ set(DAL_EXAMPLE_TARGETS
     american_put_mc
     average_option_script
     basket_mc
+    bermudan_swaption
     european_mc
     european_fd
     early_exercise_pde_risk

@@ -1,6 +1,7 @@
 add_subdirectory(autocallables)
 add_subdirectory(average_option_script)
 add_subdirectory(basket_mc)
+add_subdirectory(bermudan_swaption)
 add_subdirectory(digital)
 add_subdirectory(script)
 add_subdirectory(script_settings)

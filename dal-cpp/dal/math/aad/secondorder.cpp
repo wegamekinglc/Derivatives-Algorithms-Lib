@@ -417,6 +417,12 @@ namespace Dal::AAD {
                 for (int row = 0; row < std::max(1, directions.Rows()); ++row) {
                     arena.direction_ = directions.Rows() ? std::optional<size_t>(row) : std::nullopt;
                     try {
+                        if constexpr (std::is_same_v<F_, ReplayFunction_>) {
+                            // Route known protected rows through the retry before recording.
+                            const auto seeds = directions.Row(row);
+                            if (row == function.gradientRow_ || std::any_of(seeds.begin(), seeds.end(), [](double seed) { return seed != 0.0; }))
+                                throw Retry_{};
+                        }
                         value = Record<double>(arena, function, point, directions, row, output, recordedPrice);
                     } catch (const Retry_&) {
                         ++output.work_.safePathActivations_;
