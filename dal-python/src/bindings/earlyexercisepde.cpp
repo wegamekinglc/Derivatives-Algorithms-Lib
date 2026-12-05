@@ -14,6 +14,7 @@ using namespace Dal::Python;
 
 namespace {
     constexpr const char* IDENTIFIER = "InvalidEarlyExercisePdeRequest";
+    constexpr const char* QUOTE_RISK_IDENTIFIER = "InvalidMarketIvEarlyExercisePdeQuoteRiskRequest";
 
     double Real(const py::handle& value, const char* field) {
         const auto context = InputContext(value, field, "finite int or float excluding bool and enums", IDENTIFIER);
@@ -144,13 +145,12 @@ namespace {
         using Work_ = MarketIvEarlyExercisePdeQuoteRiskWork_;
         using Execution_ = MarketIvEarlyExercisePdeQuoteRiskExecution_;
         using Result_ = MarketIvEarlyExercisePdeQuoteRiskResult_;
-        constexpr const char* invalid = "InvalidMarketIvEarlyExercisePdeQuoteRiskRequest";
         auto budget = WithCopies(py::class_<Budget_>(m, "MarketIvEarlyExercisePdeQuoteRiskBudget_"));
         budget.def(py::init([](const py::object& refits, const py::object& rollbacks, const py::object& rows, const py::object& grid,
                                const py::object& bytes) {
                        const auto count = [&](const py::object& value, const char* name) {
-                           const auto number = RequestUnsigned(value, {name, invalid}, "positive size_t integer excluding bool");
-                           REQUIRE(number > 0, InputContext(value, name, "positive size_t integer", invalid));
+                           const auto number = RequestUnsigned(value, {name, QUOTE_RISK_IDENTIFIER}, "positive size_t integer excluding bool");
+                           REQUIRE(number > 0, InputContext(value, name, "positive size_t integer", QUOTE_RISK_IDENTIFIER));
                            return number;
                        };
                        return Budget_{count(refits, "max_refits"), count(rollbacks, "max_rollbacks"), count(rows, "max_model_row_evaluations"),
@@ -171,8 +171,8 @@ namespace {
                 Request_ value{contract,
                                snapshot,
                                grid,
-                               RequestIds(ids, {"quote_ids", invalid}).value_or(Vector_<String_>()),
-                               RequestNumbers(steps, {"steps", invalid}, "steps").value_or(Vector_<>()),
+                               RequestIds(ids, {"quote_ids", QUOTE_RISK_IDENTIFIER}).value_or(Vector_<String_>()),
+                               RequestNumbers(steps, {"steps", QUOTE_RISK_IDENTIFIER}, "steps").value_or(Vector_<>()),
                                budget,
                                SettingsInput<EarlyExercisePdeSettings_>(settings, "settings", "EarlyExercisePdeSettings_")};
                 py::gil_scoped_release release;

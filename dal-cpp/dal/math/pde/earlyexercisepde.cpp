@@ -1685,22 +1685,28 @@ namespace Dal::PDE {
             return Add(maxRollback.payload_, maxRollback.workspace_);
         }
 
+        void ValidateRiskSelection(const RiskRequest_& request) {
+            using namespace MarketIvDetail;
+            const size_t n = request.quoteIds_.size();
+            Check(n > 0 && n == request.steps_.size(), "quote_ids, steps", "matching nonempty selections required");
+            Check(n <= request.snapshot_.Request().quotes_.size(), "quote_ids", "cannot select more IDs than snapshot rows");
+            ValidateRefitQuotes(request.quoteIds_, request.steps_);
+            for (size_t i = 0; i < n; ++i) {
+                const double h = request.steps_[i];
+                Check(h / 2.0 > 0.0 && std::isfinite(2.0 * h), Indexed("steps", i) + "; ID=" + request.quoteIds_[i],
+                      "h/2 and 2*h must be finite positive");
+            }
+            const auto& fit = MarketIvData(request.snapshot_);
+            Check(request.snapshot_.Certificate().certified_ && (fit.status_ == "SUCCESS" || fit.status_ == "SUCCESS_WITH_WARNINGS"), "snapshot",
+                  "a successful certified fit is required");
+        }
+
         RiskAdmission_ AdmitRisk(const RiskRequest_& request) {
             try {
                 using namespace MarketIvDetail;
                 const size_t n = request.quoteIds_.size();
                 const auto& fitRequest = request.snapshot_.Request();
-                Check(n > 0 && n == request.steps_.size(), "quote_ids, steps", "matching nonempty selections required");
-                Check(n <= fitRequest.quotes_.size(), "quote_ids", "cannot select more IDs than snapshot rows");
-                ValidateRefitQuotes(request.quoteIds_, request.steps_);
-                for (size_t i = 0; i < n; ++i) {
-                    const double h = request.steps_[i];
-                    Check(h / 2.0 > 0.0 && std::isfinite(2.0 * h), Indexed("steps", i) + "; ID=" + request.quoteIds_[i],
-                          "h/2 and 2*h must be finite positive");
-                }
-                const auto& fit = MarketIvData(request.snapshot_);
-                Check(request.snapshot_.Certificate().certified_ && (fit.status_ == "SUCCESS" || fit.status_ == "SUCCESS_WITH_WARNINGS"), "snapshot",
-                      "a successful certified fit is required");
+                ValidateRiskSelection(request);
                 const auto dupire = PlanDupire(request.snapshot_, request.grid_);
                 for (size_t i = 1; i < request.grid_.spots_.size(); ++i)
                     Check(std::log(request.grid_.spots_[i]) > std::log(request.grid_.spots_[i - 1]), Indexed("grid.spots", i),
@@ -1858,13 +1864,17 @@ namespace Dal::PDE {
             }
         };
 
+        double CentralRiskSlope(double plus, double minus, double step) {
+            const double difference = plus - minus;
+            // Scale by a power of two if subtraction overflowed before the division.
+            return std::isfinite(difference) ? difference / (2.0 * step) : (0.5 * plus - 0.5 * minus) / step;
+        }
+
         void CompleteRiskStep(RiskStep_* step) {
             if (!step->plus_.pv_ || !step->minus_.pv_)
                 return;
             const double plus = *step->plus_.pv_, minus = *step->minus_.pv_;
-            const double difference = plus - minus;
-            // Scale by a power of two if subtraction overflowed before the division.
-            const double slope = std::isfinite(difference) ? difference / (2.0 * step->step_) : (0.5 * plus - 0.5 * minus) / step->step_;
+            const double slope = CentralRiskSlope(plus, minus, step->step_);
             if (!std::isfinite(slope) || (plus != minus && slope == 0.0)) {
                 step->slopeFailure_ = "central slope is outside the representable double range";
                 return;
@@ -1872,14 +1882,34 @@ namespace Dal::PDE {
             step->slope_ = slope;
             step->status_ = step->plus_.regimeChanged_.value_or(false) || step->minus_.regimeChanged_.value_or(false) ? "REGIME_CHANGED" : "SUCCESS";
         }
+
+        bool RollbackRiskBucket(const RiskEvaluation_& evaluation,
+                                const MarketPlan_& plan,
+                                const PendingGrids_& pending,
+                                MarketIvEarlyExercisePdeQuoteRiskBucket_* bucket) {
+            size_t sideIndex = 0;
+            for (auto* step : {&bucket->fullStep_, &bucket->halfStep_}) {
+                for (auto* side : {&step->plus_, &step->minus_}) {
+                    const auto& grid = pending[sideIndex++];
+                    if (grid)
+                        evaluation.Rollback(*grid, plan, side);
+                }
+                CompleteRiskStep(step);
+            }
+            return bucket->fullStep_.slope_.has_value() && bucket->halfStep_.slope_.has_value();
+        }
+
+        bool GridWorkWithinBudget(const MarketIvEarlyExercisePdeQuoteRiskWork_& actual, const MarketIvEarlyExercisePdeQuoteRiskWork_& upper) {
+            return actual.dupireNodes_ <= upper.dupireNodes_ && actual.coefficientEvaluations_ <= upper.coefficientEvaluations_ &&
+                   actual.solveWorkUnits_ <= upper.solveWorkUnits_ && actual.gridWorkUnits_ <= upper.gridWorkUnits_;
+        }
+
         void FinishRiskWork(RiskExecution_* execution) {
             auto& a = execution->actual_;
             const auto& u = execution->upperBound_;
             a.gridWorkUnits_ = SumBytes({a.dupireNodes_, a.coefficientEvaluations_, a.solveWorkUnits_});
             REQUIRE(a.refits_ <= u.refits_ && a.rollbacks_ <= u.rollbacks_ && a.modelRowEvaluations_ <= u.modelRowEvaluations_ &&
-                        a.dupireNodes_ <= u.dupireNodes_ && a.coefficientEvaluations_ <= u.coefficientEvaluations_ &&
-                        a.solveWorkUnits_ <= u.solveWorkUnits_ && a.gridWorkUnits_ <= u.gridWorkUnits_ &&
-                        a.peakNumericBytes_ <= u.peakNumericBytes_ && execution->commonSteps_ <= execution->stepUpperBound_,
+                        GridWorkWithinBudget(a, u) && a.peakNumericBytes_ <= u.peakNumericBytes_ && execution->commonSteps_ <= execution->stepUpperBound_,
                     "MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded; actual work exceeded the admitted layout");
         }
     } // namespace
@@ -1954,20 +1984,9 @@ namespace Dal::PDE {
             return result;
         }
         result.status_ = "COMPLETE";
-        for (size_t i = 0; i < result.buckets_.size(); ++i) {
-            auto& bucket = result.buckets_[i];
-            size_t sideIndex = 0;
-            for (auto* step : {&bucket.fullStep_, &bucket.halfStep_}) {
-                for (auto* side : {&step->plus_, &step->minus_}) {
-                    const auto& grid = pending[i][sideIndex++];
-                    if (grid)
-                        evaluation.Rollback(*grid, plan, side);
-                }
-                CompleteRiskStep(step);
-                if (!step->slope_)
-                    result.status_ = "PARTIAL";
-            }
-        }
+        for (size_t i = 0; i < result.buckets_.size(); ++i)
+            if (!RollbackRiskBucket(evaluation, plan, pending[i], &result.buckets_[i]))
+                result.status_ = "PARTIAL";
         FinishRiskWork(&result.execution_);
         return result;
     }
