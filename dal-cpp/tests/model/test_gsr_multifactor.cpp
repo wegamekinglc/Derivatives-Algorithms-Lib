@@ -401,3 +401,97 @@ TEST(GSRMultiFactorTest, TestZeroPivotsKeepTheirNormalSlotsWithAndWithoutBridge)
         }
     }
 }
+
+namespace {
+    Vector_<> LogNumeraireAdjoints(const Handle_<Dal::ModelData_>& data, const Vector_<>& timeline) {
+        using namespace Dal::AAD;
+        const Vector_<SampleDef_> definitions(timeline.size());
+        const Dal::TapeGuard_ guard(Tape());
+        auto model = Dal::CreateModel<Number_>(data);
+        model->Allocate(timeline, definitions);
+        Scenario_<Number_> path;
+        AllocatePath(definitions, path);
+        Rewind(*Tape());
+        for (auto* parameter : model->Parameters())
+            PutOnTape(*parameter);
+        NewRecording(*Tape());
+        model->Init(timeline, definitions);
+        model->GeneratePath({0.0, 1.0}, &path);
+        Number_ logNumeraire = Dal::log(path.back().numeraire_);
+        Adjoint(logNumeraire) = 1.0;
+        PropagateToStart(*Tape());
+
+        Vector_<> adjoints;
+        for (const auto* parameter : model->Parameters())
+            adjoints.push_back(Adjoint(*parameter));
+        return adjoints;
+    }
+
+    Dal::MultiFactorGSRVolSettings_ EndpointVol(const Vector_<Date_>& knots, const Vector_<>& slope, double rho) {
+        auto vol = Settings(2);
+        const int n = static_cast<int>(knots.size());
+        vol.gKnotDates_ = vol.hKnotDates_ = knots;
+        vol.gValues_ = Matrix_<>(2, n, 0.02);
+        vol.hValues_ = Matrix_<>(2, n, 0.0);
+        vol.hValues_(0, 0) = 1.0;
+        for (int k = 0; k < n; ++k)
+            vol.gValues_(1, k) = slope[k];
+        vol.hValues_(0, 1) = 0.5;
+        vol.correlations_(0, 1) = vol.correlations_(1, 0) = rho;
+        return vol;
+    }
+} // namespace
+
+TEST(GSRMultiFactorTest, TestEndpointDiscountHasZeroSlopeVolAdjointsAtAdjacentBuckets) {
+    const Date_ today(2026, 10, 2);
+    const double adjacent = std::nextafter(0.013, 1.0);
+    for (const double rho : {-1.0, 1.0}) {
+        SCOPED_TRACE(rho);
+        const auto twoBuckets = Data(EndpointVol({today, today.AddDays(365)}, {0.013, adjacent}, rho));
+        const auto twoAdjoints = LogNumeraireAdjoints(twoBuckets, {0.0, 2.0});
+        ASSERT_NEAR(twoAdjoints[4], 0.0, 1e-12);
+        ASSERT_NEAR(twoAdjoints[5], 0.0, 1e-12);
+
+        const auto threeBuckets = Data(EndpointVol({today, today.AddDays(120), today.AddDays(240)}, {0.013, adjacent, adjacent}, rho));
+        const auto threeAdjoints = LogNumeraireAdjoints(threeBuckets, {0.0, 360.0 / 365.0});
+        // Changing only the first slope bucket keeps the normalized direction fixed.
+        ASSERT_NEAR(threeAdjoints[5], 0.0, 1e-12);
+    }
+}
+
+TEST(GSRMultiFactorTest, TestEndpointDiscountAdjointsMatchSamePathBumpsAcrossThreeBuckets) {
+    using namespace Dal::AAD;
+    const Date_ today(2026, 10, 2);
+    const Vector_<Date_> knots{today, today.AddDays(120), today.AddDays(240)};
+    const Vector_<> timeline{0.0, 360.0 / 365.0};
+    const Vector_<SampleDef_> definitions(timeline.size());
+    for (const double rho : {-1.0, 1.0}) {
+        SCOPED_TRACE(rho);
+        auto vol = EndpointVol(knots, {0.013, 0.011, 0.016}, rho);
+        vol.gValues_(0, 2) = 0.023;
+        vol.hValues_(1, 0) = -0.4;
+        vol.hValues_(1, 1) = 0.75;
+        const auto data = Data(vol);
+        const auto adjoints = LogNumeraireAdjoints(data, timeline);
+        auto passive = Dal::CreateModel<double>(data);
+        passive->Allocate(timeline, definitions);
+        Scenario_<> path;
+        AllocatePath(definitions, path);
+        const auto replay = [&] {
+            passive->Init(timeline, definitions);
+            passive->GeneratePath({0.0, 1.0}, &path);
+            return std::log(path.back().numeraire_);
+        };
+        constexpr double bump = 1e-7;
+        for (size_t i = 0; i < adjoints.size(); ++i) {
+            auto& value = *passive->Parameters()[i];
+            const double base = value;
+            value = base + bump;
+            const double upper = replay();
+            value = base - bump;
+            const double lower = replay();
+            value = base;
+            ASSERT_NEAR(adjoints[i], (upper - lower) / (2.0 * bump), 1e-8) << passive->ParameterLabels()[i];
+        }
+    }
+}

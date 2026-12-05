@@ -194,8 +194,11 @@ over the actual simulation interval. At `rho = ±1`, a change in the volatility
 ratio inside a step can give that step two independent state directions.
 The sampler projects onto the first state direction, then computes the second
 variance from the squared residual segment loadings. This avoids subtracting
-two nearly equal integrated covariances. It projects the interval discount on
-the same directions and gives a null direction zero normal loading.
+two nearly equal integrated covariances. At endpoint correlation, the second
+pivot carries the size of the residual and the discount loading uses its signed
+unit direction. Factoring out the size before differentiating keeps adjacent
+volatility bucket values from introducing spurious sensitivities. A null
+direction has zero normal loading.
 
 Two-factor risk supports `Frozen` first-order AAD on grids where every positive
 time step has full covariance rank. The replay fixes the selected columns,

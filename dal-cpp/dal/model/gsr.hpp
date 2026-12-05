@@ -344,36 +344,85 @@ namespace Dal::AAD {
 
         struct ProjectionReference_ {
             double scaleA_, scaleB_, a_, b_, ratio_;
+            size_t segment_;
         };
 
-        [[nodiscard]] ProjectionReference_ TwoFactorProjectionReference(double previous, const Vector_<>& knots) const {
+        struct ProjectionSegment_ {
+            T_ a_, b_, centered_;
+            double width_;
+            size_t gPiece_;
+        };
+
+        struct ProjectionRow_ {
+            Vector_<ProjectionSegment_> segments_;
+            T_ ratio_, amplitude_ = T_(1.0);
+        };
+
+        [[nodiscard]] ProjectionReference_ TwoFactorProjectionReference(const Vector_<>& knots) const {
             std::array<double, 2> largest{};
-            size_t reference = PieceAt(gTimes_, previous);
+            size_t reference = 0;
             for (size_t k = 0; k + 1 < knots.size(); ++k) {
                 const size_t piece = PieceAt(gTimes_, knots[k]);
                 if (Value(gValues_[0][piece]) > largest[0]) {
                     largest[0] = Value(gValues_[0][piece]);
-                    reference = piece;
+                    reference = k;
                 }
                 largest[1] = std::max(largest[1], Value(gValues_[1][piece]));
             }
             const auto scale = [](double largest) { return largest > 0.0 ? std::scalbn(1.0, std::ilogb(largest)) : 1.0; };
             const double scaleA = scale(largest[0]), scaleB = scale(largest[1]);
-            const double aRef = Value(gValues_[0][reference]) / scaleA;
-            const double bRef = Value(gValues_[1][reference]) / scaleB;
-            return {scaleA, scaleB, aRef, bRef, aRef > 0.0 ? bRef / aRef : 0.0};
+            const size_t piece = PieceAt(gTimes_, knots[reference]);
+            const double aRef = Value(gValues_[0][piece]) / scaleA;
+            const double bRef = Value(gValues_[1][piece]) / scaleB;
+            return {scaleA, scaleB, aRef, bRef, aRef > 0.0 ? bRef / aRef : 0.0, reference};
         }
 
-        void ComputeTwoFactorProjection(double previous, double current, Step_* step) const {
-            const auto knots = IntervalKnots(previous, current);
-            const auto [scaleA, scaleB, aRef, bRef, ratio] = TwoFactorProjectionReference(previous, knots);
-            struct Segment_ {
-                T_ a_, b_, centered_;
-                double width_;
-            };
-            Vector_<Segment_> segments;
-            segments.reserve(knots.size() - 1);
-            T_ normSq(0.0), cross(0.0);
+        [[nodiscard]] static T_ EndpointDirection(const ProjectionSegment_& segment,
+                                                  const ProjectionSegment_& anchor,
+                                                  const ProjectionSegment_& pivot,
+                                                  const T_& determinant) {
+            if (segment.gPiece_ == anchor.gPiece_)
+                return T_(0.0);
+            if (segment.gPiece_ == pivot.gPiece_)
+                return T_(1.0);
+
+            const double a = Value(segment.a_), b = Value(segment.b_);
+            const double anchorA = Value(anchor.a_), anchorB = Value(anchor.b_);
+            const double pivotA = Value(pivot.a_), pivotB = Value(pivot.b_);
+            const double ratio = DifferenceOfProducts(anchorA, b, a, anchorB) / Value(determinant);
+            const double cofactor = DifferenceOfProducts(a, pivotB, pivotA, b) / Value(determinant);
+            const T_ deltaA = (segment.a_ - a) - ratio * (pivot.a_ - pivotA);
+            const T_ deltaB = (segment.b_ - b) - ratio * (pivot.b_ - pivotB);
+            // Expand around the base point so the anchor adjoints use a compensated determinant.
+            const T_ anchorDelta = anchorB * (anchor.a_ - anchorA) - anchorA * (anchor.b_ - anchorB);
+            return ratio + (anchor.a_ * deltaB - anchor.b_ * deltaA + cofactor * anchorDelta) / determinant;
+        }
+
+        static void NormalizeEndpointResidual(size_t reference, ProjectionRow_* row) {
+            const auto& anchor = row->segments_[reference];
+            const double a = Value(anchor.a_), b = Value(anchor.b_);
+            if (a == 0.0)
+                return;
+            const auto pivot = std::max_element(row->segments_.begin(), row->segments_.end(), [](const auto& lhs, const auto& rhs) {
+                return std::abs(Value(lhs.centered_)) < std::abs(Value(rhs.centered_));
+            });
+            if (Value(pivot->centered_) == 0.0)
+                return;
+
+            const double pivotA = Value(pivot->a_), pivotB = Value(pivot->b_);
+            const T_ determinant = DifferenceOfProducts(a, pivotB, pivotA, b) + (anchor.a_ - a) * pivot->b_ - (anchor.b_ - b) * pivot->a_ +
+                                   a * (pivot->b_ - pivotB) - b * (pivot->a_ - pivotA);
+            row->ratio_ = anchor.b_ / anchor.a_;
+            row->amplitude_ = determinant / anchor.a_;
+            // The signed amplitude changes the pivot size but cancels from the unit discount direction.
+            for (auto& segment : row->segments_)
+                segment.centered_ = EndpointDirection(segment, anchor, *pivot, determinant);
+        }
+
+        [[nodiscard]] ProjectionRow_ TwoFactorProjectionRow(const Vector_<>& knots, const ProjectionReference_& reference, bool endpoint) const {
+            const auto [scaleA, scaleB, aRef, bRef, ratio, anchor] = reference;
+            ProjectionRow_ row{{}, T_(ratio)};
+            row.segments_.reserve(knots.size() - 1);
             for (size_t k = 0; k + 1 < knots.size(); ++k) {
                 const size_t piece = PieceAt(gTimes_, knots[k]);
                 const T_ a = gValues_[0][piece] / scaleA, b = gValues_[1][piece] / scaleB;
@@ -381,45 +430,72 @@ namespace Dal::AAD {
                 // Center before projecting so proportional segments have a zero residual, even in a short step.
                 const double center = aRef > 0.0 ? DifferenceOfProducts(b0, aRef, a0, bRef) / aRef : b0;
                 const T_ centered = center + (b - b0) - ratio * (a - a0);
-                const double width = knots[k + 1] - knots[k];
-                normSq += width * a * a;
-                cross += width * a * centered;
-                segments.push_back({a, b, centered, width});
+                row.segments_.push_back({a, b, centered, knots[k + 1] - knots[k], piece});
             }
-            const bool hasFirst = Value(normSq) > 0.0;
-            const T_ firstNorm = hasFirst ? T_(Dal::sqrt(normSq)) : T_(0.0);
-            const T_ projection = hasFirst ? T_(cross / normSq) : T_(0.0);
+            if (endpoint)
+                NormalizeEndpointResidual(anchor, &row);
+            return row;
+        }
+
+        struct DiscountProjection_ {
+            T_ residualSq_ = T_(0.0), first_ = T_(0.0), residual_ = T_(0.0);
+        };
+
+        [[nodiscard]] DiscountProjection_ ProjectTwoFactorDiscount(const Vector_<>& knots,
+                                                                   const ProjectionRow_& row,
+                                                                   const T_& projection,
+                                                                   double first,
+                                                                   double common,
+                                                                   double independent,
+                                                                   double scaleB) const {
+            std::array<T_, 2> loading{T_(0.0), T_(0.0)};
+            DiscountProjection_ result;
+            for (size_t k = row.segments_.size(); k-- > 0;) {
+                const auto& [a, b, centered, width, piece] = row.segments_[k];
+                const T_ h0 = H(0, knots[k]), h1 = H(1, knots[k]);
+                const T_ mid0 = loading[0] + (0.5 * width) * h0, mid1 = loading[1] + (0.5 * width) * h1;
+                const T_ shared = common * (centered - projection * a), separate = independent * b;
+                const T_ discountShared = first * a * mid0 + (common * scaleB) * b * mid1;
+                const T_ discountSeparate = scaleB * separate * mid1;
+                result.residualSq_ += width * (shared * shared + separate * separate);
+                result.first_ += width * a * discountShared;
+                result.residual_ += width * (shared * discountShared + separate * discountSeparate);
+                loading[0] += width * h0;
+                loading[1] += width * h1;
+            }
+            return result;
+        }
+
+        void ComputeTwoFactorProjection(double previous, double current, Step_* step) const {
+            const auto knots = IntervalKnots(previous, current);
+            const auto reference = TwoFactorProjectionReference(knots);
             const double driverA = factorLower_(0, 0), common = factorLower_(1, 0);
             const double covariance = correlations_(1, 0);
             const double determinant = DifferenceOfProducts(correlations_(0, 0), correlations_(1, 1), covariance, covariance);
             const double independent = std::sqrt(std::max(0.0, determinant)) / driverA;
-
-            std::array<T_, 2> loading{T_(0.0), T_(0.0)};
-            T_ residualSq(0.0), discountFirst(0.0), discountResidual(0.0);
-            for (size_t k = segments.size(); k-- > 0;) {
-                const auto& [a, b, centered, width] = segments[k];
-                const T_ h0 = H(0, knots[k]), h1 = H(1, knots[k]);
-                const T_ mid0 = loading[0] + (0.5 * width) * h0, mid1 = loading[1] + (0.5 * width) * h1;
-                const T_ shared = common * (centered - projection * a), separate = independent * b;
-                const T_ discountShared = (driverA * scaleA) * a * mid0 + (common * scaleB) * b * mid1;
-                const T_ discountSeparate = scaleB * separate * mid1;
-                residualSq += width * (shared * shared + separate * separate);
-                discountFirst += width * a * discountShared;
-                discountResidual += width * (shared * discountShared + separate * discountSeparate);
-                loading[0] += width * h0;
-                loading[1] += width * h1;
+            const auto row = TwoFactorProjectionRow(knots, reference, independent == 0.0);
+            T_ normSq(0.0), cross(0.0);
+            for (const auto& segment : row.segments_) {
+                normSq += segment.width_ * segment.a_ * segment.a_;
+                cross += segment.width_ * segment.a_ * segment.centered_;
             }
+            const bool hasFirst = Value(normSq) > 0.0;
+            const T_ firstNorm = hasFirst ? T_(Dal::sqrt(normSq)) : T_(0.0);
+            const T_ projection = hasFirst ? T_(cross / normSq) : T_(0.0);
+            const double first = driverA * reference.scaleA_, scaleB = reference.scaleB_;
+            const auto discount = ProjectTwoFactorDiscount(knots, row, projection, first, common, independent, scaleB);
             step->lower_ = Matrix_<T_>(2, 2, T_(0.0));
-            step->lower_(0, 0) = (driverA * scaleA) * firstNorm;
-            step->lower_(1, 0) = (common * scaleB) * (ratio + projection) * firstNorm;
+            step->lower_(0, 0) = first * firstNorm;
+            step->lower_(1, 0) = (common * scaleB) * (row.ratio_ + row.amplitude_ * projection) * firstNorm;
             if (hasFirst)
-                step->discountNormals_[0] = discountFirst / firstNorm;
-            if (Value(residualSq) > 0.0) {
-                const T_ residualNorm = Dal::sqrt(residualSq);
-                step->lower_(1, 1) = scaleB * residualNorm;
-                step->discountNormals_[1] = discountResidual / residualNorm;
+                step->discountNormals_[0] = discount.first_ / firstNorm;
+            if (Value(discount.residualSq_) > 0.0) {
+                const T_ residualNorm = Dal::sqrt(discount.residualSq_);
+                const double sign = Value(row.amplitude_) < 0.0 ? -1.0 : 1.0;
+                step->lower_(1, 1) = (scaleB * sign) * row.amplitude_ * residualNorm;
+                step->discountNormals_[1] = sign * discount.residual_ / residualNorm;
             } else {
-                REQUIRE(Value(discountResidual) == 0.0, "InvalidCovariance: inconsistent null discount pivot");
+                REQUIRE(Value(discount.residual_) == 0.0, "InvalidCovariance: inconsistent null discount pivot");
             }
         }
 
