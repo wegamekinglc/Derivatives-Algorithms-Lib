@@ -153,9 +153,11 @@ Excel provides `XCCYFXSPOTDELTA.SPILL(trade,market)` and
 `XCCYFXSPOTDELTABATCH.SPILL(trades,market)`, using `RATEXCCYTRADE.NEW` and
 `RATEPRICINGMARKET.NEW` handles. The result columns are
 `InstrumentId`, `Domestic`, `Foreign`, `Pv`, `PvCurrency`, `SpotUnit`,
-`Delta`, `DeltaUnit`, `Status`, `Error`. A blank batch returns the header.
-Failed rows leave PV and Delta blank. An invalid handle or range shape returns
-a single Excel diagnostic.
+`Delta`, `DeltaUnit`, `Status`, `Error`. The batch accepts a row or column of
+trade handles with optional trailing blanks. A blank trade selection returns
+the header and requires a valid market handle. Failed rows leave PV and Delta
+blank. A blank cell followed by a nonblank cell, an invalid handle, or an
+invalid range shape returns a single Excel diagnostic.
 
 ## Staged Basis Calibration
 

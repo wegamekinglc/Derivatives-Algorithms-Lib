@@ -11,6 +11,7 @@
 
 // Native declarations must precede the Windows SDK's enum-name macros.
 #include "__calibrationinput.hpp"
+#include "_xlcall.hpp"
 
 // clang-format off
 /*IF--------------------------------------------------------------------------
@@ -256,9 +257,8 @@ spill is cell[][]
 public XccyFxSpotDeltaBatch_Spill
     Fixed-curve FX spot deltas of cross-currency rate trades in input order
 &inputs
-&optional
-trades is handle[]
-    Row or column of rate trade handles. A blank input produces the header only.
+trades is handle[] or XccyFxSpotDelta->true
+    Row or column of rate trade handles followed by any trailing blanks. A blank selection produces the header only.
 market is handle StorableRatePricingMarket
     Required shared rate pricing market with a domestic-per-foreign FX spot
 &outputs
@@ -466,6 +466,33 @@ spill is cell[][]
     Row order: deterministic buckets, provenance failures, trade failures, excluded-domain failures.
 -IF-------------------------------------------------------------------------*/
 // clang-format on
+
+#ifdef _WIN32
+namespace Dal::Excel {
+    namespace {
+        Vector_<Handle_<Storable_>> ToHandleBaseVector_orXccyFxSpotDelta(_ENV, const OPER_* input, bool allowEmpty) {
+            REQUIRE(input, "Missing trade selection");
+            if (input->xltype & xltypeMulti) {
+                const auto& range = input->val.array;
+                REQUIRE(range.rows >= 0 && range.columns >= 0 && (range.rows == 1 || range.columns == 1),
+                        "Invalid input size -- one-dimensional vector expected");
+                const int count = range.rows * range.columns;
+                REQUIRE(count == 0 || range.lparray, "Trade selection has no cell storage");
+                // The shared vector reader stops at the first blank. Check for later content first.
+                bool seenBlank = false;
+                for (int i = 0; i < count; ++i) {
+                    const auto& cell = range.lparray[i];
+                    REQUIRE(!(cell.xltype & xltypeStr) || cell.val.str, "Trade selection has an invalid text cell");
+                    const bool blank = (cell.xltype & (xltypeMissing | xltypeNil)) || ((cell.xltype & xltypeStr) && cell.val.str[0] == 0);
+                    REQUIRE(!seenBlank || blank, "A nonblank cell follows a blank in the trade selection");
+                    seenBlank = seenBlank || blank;
+                }
+            }
+            return ToHandleBaseVector(_env, input, allowEmpty);
+        }
+    } // namespace
+} // namespace Dal::Excel
+#endif
 
 namespace Dal {
     namespace {

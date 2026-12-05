@@ -78,6 +78,57 @@ namespace {
         return trade;
     }
 
+#ifdef _WIN32
+    struct RawBatchHandle_ {
+        std::wstring text_;
+        OPER_ cell_{};
+
+        explicit RawBatchHandle_(const Handle_<Storable_>& object) {
+            const auto tag = Excel::ScriptTestStoreRepository(object);
+            text_.push_back(static_cast<wchar_t>(tag.size()));
+            text_.append(tag.begin(), tag.end());
+            cell_.xltype = xltypeStr;
+            cell_.val.str = text_.data();
+        }
+    };
+
+    OPER_ RawBatchRange(OPER_* cells, int rows, int columns) {
+        OPER_ range{};
+        range.xltype = xltypeMulti;
+        range.val.array.lparray = cells;
+        range.val.array.rows = rows;
+        range.val.array.columns = columns;
+        return range;
+    }
+
+    using raw_batch_free_t = void (*)(OPER_*);
+    using raw_batch_output_t = std::unique_ptr<OPER_, raw_batch_free_t>;
+
+    raw_batch_output_t CallRawFxSpotDeltaBatch(const OPER_& trades, const OPER_& market) {
+        const auto module = Excel::ModuleForTest();
+        const auto call = reinterpret_cast<OPER_* (*)(const OPER_*, const OPER_*)>(GetProcAddress(module, "xl_XccyFxSpotDeltaBatch_Spill"));
+        const auto free = reinterpret_cast<raw_batch_free_t>(GetProcAddress(module, "xlAutoFree12"));
+        REQUIRE(call && free, "Missing Excel FX spot Delta batch entry or result deallocator");
+        return raw_batch_output_t(call(&trades, &market), free);
+    }
+
+    std::wstring RawBatchText(const OPER_& cell) {
+        REQUIRE(cell.xltype == xltypeStr && cell.val.str, "Expected an Excel text cell");
+        return std::wstring(cell.val.str + 1, cell.val.str[0]);
+    }
+
+    void CheckRawBatchError(const raw_batch_output_t& result, const wchar_t* argument, const wchar_t* detail) {
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->xltype & xltypeMulti);
+        ASSERT_EQ(result->val.array.rows, 1);
+        ASSERT_EQ(result->val.array.columns, 1);
+        const auto message = RawBatchText(result->val.array.lparray[0]);
+        ASSERT_EQ(message.find(L"#Error:"), 0u);
+        ASSERT_NE(message.find(argument), std::wstring::npos);
+        ASSERT_NE(message.find(detail), std::wstring::npos);
+    }
+#endif
+
     struct SingleQuoteRiskFixture_ {
         Handle_<StorableCurveCalibrationResult_> result_;
         Handle_<StorableRatePricingMarket_> market_;
@@ -249,36 +300,80 @@ TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaSpillContract) {
 }
 
 #ifdef _WIN32
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaBatchRawValidatesWholeTradeSelection) {
+    InitGlobalData();
+    Excel::ScriptTestInitialize(1);
+    const Date_ today = Today();
+    const Date_ maturity(2027, 4, 15);
+    const RawBatchHandle_ market(Handle_<Storable_>(Market(today, maturity)));
+    const RawBatchHandle_ deposit(Handle_<Storable_>(DepositTrade(today, maturity, 100.0)));
+    const RawBatchHandle_ irs(Handle_<Storable_>(IrsTrade(today, Date_(2026, 4, 15), maturity)));
+    OPER_ blank{};
+    blank.xltype = xltypeNil;
+    wchar_t emptyText[]{0};
+    OPER_ blankText{};
+    blankText.xltype = xltypeStr;
+    blankText.val.str = emptyText;
+
+    for (const bool horizontal : {true, false}) {
+        SCOPED_TRACE(horizontal ? "row" : "column");
+        const int rows = horizontal ? 1 : 3;
+        const int columns = horizontal ? 3 : 1;
+        for (const auto& gap : {blank, blankText}) {
+            std::array<OPER_, 3> gapped{deposit.cell_, gap, irs.cell_};
+            const auto range = RawBatchRange(gapped.data(), rows, columns);
+            ASSERT_NO_FATAL_FAILURE(
+                CheckRawBatchError(CallRawFxSpotDeltaBatch(range, market.cell_), L"trades (input #1)", L"nonblank cell follows a blank"));
+        }
+
+        std::array<OPER_, 3> padded{deposit.cell_, irs.cell_, blank};
+        const auto paddedRange = RawBatchRange(padded.data(), rows, columns);
+        const auto result = CallRawFxSpotDeltaBatch(paddedRange, market.cell_);
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->xltype & xltypeMulti);
+        ASSERT_EQ(result->val.array.rows, 3);
+        ASSERT_EQ(result->val.array.columns, 10);
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[10]), L"deposit-1");
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[20]), L"irs-1");
+    }
+}
+
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaBatchRawAllowsBlankTradesAndRequiresMarket) {
+    InitGlobalData();
+    Excel::ScriptTestInitialize(1);
+    const Date_ today = Today();
+    const Date_ maturity(2027, 4, 15);
+    const RawBatchHandle_ market(Handle_<Storable_>(Market(today, maturity)));
+    const RawBatchHandle_ wrongType(Handle_<Storable_>(DepositTrade(today, maturity, 100.0)));
+    OPER_ blank{};
+    blank.xltype = xltypeNil;
+    OPER_ missing{};
+    missing.xltype = xltypeMissing;
+    std::array<OPER_, 2> emptyCells{blank, blank};
+    const auto emptyRange = RawBatchRange(emptyCells.data(), 2, 1);
+
+    for (const auto& empty : {blank, missing, emptyRange}) {
+        const auto result = CallRawFxSpotDeltaBatch(empty, market.cell_);
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->xltype & xltypeMulti);
+        ASSERT_EQ(result->val.array.rows, 1);
+        ASSERT_EQ(result->val.array.columns, 10);
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[0]), L"InstrumentId");
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[9]), L"Error");
+
+        ASSERT_NO_FATAL_FAILURE(CheckRawBatchError(CallRawFxSpotDeltaBatch(empty, missing), L"market (input #2)", L"Missing input string"));
+        ASSERT_NO_FATAL_FAILURE(CheckRawBatchError(CallRawFxSpotDeltaBatch(empty, wrongType.cell_), L"market (input #2)", L"wrong type"));
+    }
+}
+
 TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaBatchRawRejectsMatrixInput) {
     InitGlobalData();
     Excel::ScriptTestInitialize(1);
-    const auto module = Excel::ModuleForTest();
-    const auto call = reinterpret_cast<OPER_* (*)(const OPER_*, const OPER_*)>(GetProcAddress(module, "xl_XccyFxSpotDeltaBatch_Spill"));
-    const auto free = reinterpret_cast<void (*)(OPER_*)>(GetProcAddress(module, "xlAutoFree12"));
-    ASSERT_NE(call, nullptr);
-    ASSERT_NE(free, nullptr);
-
     OPER_ blank{};
     blank.xltype = xltypeNil;
     std::array<OPER_, 4> cells{blank, blank, blank, blank};
-    OPER_ range{};
-    range.xltype = xltypeMulti;
-    range.val.array.lparray = cells.data();
-    range.val.array.rows = 2;
-    range.val.array.columns = 2;
-
-    const std::unique_ptr<OPER_, decltype(free)> result(call(&range, &blank), free);
-    ASSERT_TRUE(result);
-    ASSERT_TRUE(result->xltype & xltypeMulti);
-    ASSERT_EQ(result->val.array.rows, 1);
-    ASSERT_EQ(result->val.array.columns, 1);
-    const auto& diagnostic = result->val.array.lparray[0];
-    ASSERT_EQ(diagnostic.xltype, xltypeStr);
-    ASSERT_NE(diagnostic.val.str, nullptr);
-    const std::wstring message(diagnostic.val.str + 1, diagnostic.val.str[0]);
-    ASSERT_EQ(message.find(L"#Error:"), 0u);
-    ASSERT_NE(message.find(L"one-dimensional vector expected"), std::wstring::npos);
-    ASSERT_NE(message.find(L"trades"), std::wstring::npos);
+    const auto range = RawBatchRange(cells.data(), 2, 2);
+    ASSERT_NO_FATAL_FAILURE(CheckRawBatchError(CallRawFxSpotDeltaBatch(range, blank), L"trades (input #1)", L"one-dimensional vector expected"));
 }
 #endif
 
