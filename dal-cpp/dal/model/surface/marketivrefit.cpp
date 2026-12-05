@@ -121,16 +121,21 @@ namespace Dal {
             }
         }
 
-        BumpedRefit_ RefitBumpedQuote(const MarketIvCalibrationSnapshot_& base, size_t quoteIndex, double step, std::optional<size_t> remainingRows) {
+        MarketIvFitRequest_ PrepareBumpedRefit(const MarketIvCalibrationSnapshot_& base, size_t quoteIndex, double step) {
             auto request = base.Request();
             REQUIRE(quoteIndex < request.quotes_.size(), "InvalidMarketIvRequest: refit quote index outside original axis");
+            BumpRefitQuote(&request.quotes_[quoteIndex], step);
+            ValidateMarketIvFitRequest(request);
+            return request;
+        }
+        BumpedRefit_ RefitBumpedQuote(const MarketIvCalibrationSnapshot_& base, size_t quoteIndex, double step, std::optional<size_t> remainingRows) {
+            std::optional<MarketIvFitRequest_> request;
             try {
-                BumpRefitQuote(&request.quotes_[quoteIndex], step);
-                ValidateMarketIvFitRequest(request);
+                request = PrepareBumpedRefit(base, quoteIndex, step);
             } catch (const Exception_& error) {
                 return {std::nullopt, error.what()};
             }
-            return {Access_::Result(Fit(request, remainingRows)), {}};
+            return {Access_::Result(Fit(*request, remainingRows)), {}};
         }
 
         Vector_<RefitQuoteSelection_>

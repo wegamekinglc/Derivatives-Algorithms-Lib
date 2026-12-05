@@ -1,6 +1,12 @@
 #pragma once
 
 #include <dal/math/pde/earlyexercisepde.hpp>
+#include <dal/utilities/detail/scopedthreadobserver.hpp>
+
+namespace Dal::PDE {
+    struct MarketIvEarlyExercisePdeRequest_;
+    class MarketIvEarlyExercisePdeResult_;
+} // namespace Dal::PDE
 
 namespace Dal::PDE::EarlyExercisePdeInternal {
     struct PlanStep_ {
@@ -59,4 +65,13 @@ namespace Dal::PDE::EarlyExercisePdeInternal {
     BuildPlan(const EarlyExercisePdeRequest_& base, const Vector_<EarlyExercisePdeMarket_>& extraMarkets = {}, const PlanLayout_* preview = nullptr);
     [[nodiscard]] EarlyExercisePdeResult_ Rollback(const EarlyExercisePdeRequest_& scenario, const Plan_& plan);
     [[nodiscard]] EarlyExercisePdeResult_ RollbackForRisk(const EarlyExercisePdeRequest_&, const Plan_&, const RollbackControl_* = nullptr);
+
+    struct MarketPlan_ {
+        PlanCounts_ counts_;
+        Vector_<PlanStep_> steps_;
+    };
+    [[nodiscard]] MarketPlan_ BuildMarketPlan(const MarketIvEarlyExercisePdeRequest_&);
+    [[nodiscard]] EarlyExercisePdeResult_ RollbackMarketPlan(const MarketIvEarlyExercisePdeRequest_&, const MarketPlan_&);
+    size_t*& MarketRollbackCounter();
+    using ScopedMarketRollbackCounter_ = Detail::ScopedThreadObserver_<size_t, &MarketRollbackCounter>;
 } // namespace Dal::PDE::EarlyExercisePdeInternal

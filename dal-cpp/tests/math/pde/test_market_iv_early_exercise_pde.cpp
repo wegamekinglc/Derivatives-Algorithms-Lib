@@ -4,7 +4,9 @@
 #include <cmath>
 #include <tuple>
 
+#include <dal/math/pde/earlyexercisepdeinternal.hpp>
 #include <dal/math/pde/marketivearlyexercisepde.hpp>
+#include <dal/model/surface/marketivsurfaceinternal.hpp>
 
 #include <marketivpdefixture.hpp>
 
@@ -15,9 +17,10 @@ namespace {
     const Date_ TODAY(2026, 11, 16);
     const Date_ MATURITY = TODAY.AddDays(365);
 
-    MarketIvDupireResult_ FlatGrid() {
+    MarketIvDupireResult_ FlatGrid(bool atmOnly = false) {
         MarketIvFitRequest_ fit{NewFlatMarketIvMarket(TODAY, 100., 0.05, 0.01, {MATURITY}), {}, {}};
-        for (const double strike : {85., 100., 115.}) {
+        const auto strikes = atmOnly ? Vector_<>{fit.market_.Terms().front().forward_} : Vector_<>{85., 100., 115.};
+        for (const double strike : strikes) {
             MarketIvQuote_ quote;
             quote.id_ = String_(std::to_string(fit.quotes_.size()));
             quote.expiry_ = MATURITY;
@@ -33,6 +36,38 @@ namespace {
     }
 
     EarlyExercisePdeContract_ AmericanPut() { return {TODAY, MATURITY, 100., OptionType_("PUT"), EarlyExerciseStyle_("AMERICAN"), {}}; }
+    MarketIvEarlyExercisePdeQuoteRiskBudget_ RiskBudget(size_t buckets) {
+        return {4 * buckets, 1 + 4 * buckets, 20000000 * buckets, 500000000, 300000000};
+    }
+    MarketIvEarlyExercisePdeQuoteRiskRequest_ BermudanCrankNicolsonQuoteRiskRequest() {
+        const Date_ event = TODAY.AddDays(146);
+        const MarketIvMarket_ market(TODAY, 100., {{event, 102., .99}, {MATURITY, 106., 1.005}});
+        const MarketIvQuote_ quote{"atm", MATURITY, 106., OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .20};
+        const auto fit = FitMarketIvSurface({market, {quote}, {}});
+        REQUIRE(fit.IsSuccess(), fit.Failure());
+        const EarlyExercisePdeContract_ contract{TODAY, MATURITY, 100., OptionType_("PUT"), EarlyExerciseStyle_("BERMUDAN"), {event, MATURITY}};
+        auto settings = EarlyExercisePdeSettings_();
+        settings.gridPoints_ = 41;
+        settings.ordinarySteps_ = 4;
+        settings.theta_ = .5;
+        settings.rannacherIntervals_ = 1;
+        settings.maxActualSteps_ = 512;
+        return {contract, fit.Snapshot(), {{80., 100., 120.}, {.4, 1.}, {}}, {"atm"}, {.15}, RiskBudget(1), settings};
+    }
+    MarketIvDupireResult_ ExplicitRefit(const MarketIvEarlyExercisePdeQuoteRiskRequest_& request, size_t index, double change) {
+        auto quotes = request.snapshot_.Request().quotes_;
+        auto& quote = quotes[index];
+        quote.mid_ += change;
+        if (quote.bid_) {
+            *quote.bid_ += change;
+            *quote.ask_ += change;
+        }
+        const auto fit = RefitMarketIvSurface(request.snapshot_, quotes);
+        REQUIRE(fit.IsSuccess(), fit.Failure());
+        const auto grid = CalibrateMarketIvDupire(fit.Snapshot(), request.grid_);
+        REQUIRE(grid.IsSuccess(), grid.Failure());
+        return grid;
+    }
     double VolatilityAt(const LocalVolSurfaceData_& surface, double x, double t) {
         const auto weights = [](const Vector_<>& knots, double z) {
             const auto upper = std::upper_bound(knots.begin(), knots.end(), z);
@@ -122,6 +157,287 @@ TEST(MarketIvEarlyExercisePdeTest, TestFlatGridMatchesConstantVolatility) {
     ASSERT_EQ(market.Execution().plannedSteps_, legacy.Execution().plannedSteps_);
     ASSERT_EQ(market.ExerciseRegions().size(), legacy.ExerciseRegions().size());
     ASSERT_EQ(market.CoefficientEvaluations(), size_t(101 - 2) * market.Execution().actualSteps_);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskImplicitMatchesExplicitRefit) {
+    const auto grid = FlatGrid(true);
+    MarketIvEarlyExercisePdeQuoteRiskRequest_ request{AmericanPut(), grid.Snapshot(), grid.Request(), {"0"}, {0.001}, RiskBudget(1), {}};
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "COMPLETE") << result.base_.failure_.value_or("");
+    ASSERT_EQ(result.buckets_.size(), 1U);
+    ASSERT_EQ(result.buckets_.front().inputUnit_, "decimal_iv");
+    const auto legacy = EvaluateMarketIvEarlyExercisePde({request.contract_, grid, request.settings_});
+    ASSERT_EQ(result.base_.pv_, legacy.Price());
+    for (const auto& step : {result.buckets_.front().fullStep_, result.buckets_.front().halfStep_}) {
+        const auto repriced = [&](double bump) {
+            return EvaluateMarketIvEarlyExercisePde({request.contract_, ExplicitRefit(request, 0, bump), request.settings_}).Price();
+        };
+        const double plus = repriced(step.step_), minus = repriced(-step.step_);
+        ASSERT_EQ(step.plus_.pv_, plus);
+        ASSERT_EQ(step.minus_.pv_, minus);
+        ASSERT_EQ(step.slope_, (plus - minus) / (2.0 * step.step_));
+    }
+    request.settings_.gridPoints_ = 2 * request.settings_.gridPoints_ - 1;
+    request.settings_.ordinarySteps_ *= 2;
+    const auto refined = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(refined.status_, "COMPLETE");
+    ASSERT_NEAR(*refined.base_.pv_, *result.base_.pv_, .01);
+    ASSERT_NEAR(*refined.buckets_[0].fullStep_.slope_, *result.buckets_[0].fullStep_.slope_, .15);
+    ASSERT_NEAR(*refined.buckets_[0].halfStep_.slope_, *result.buckets_[0].halfStep_.slope_, .15);
+    const auto finePrice = EvaluateMarketIvEarlyExercisePde({request.contract_, grid, request.settings_});
+    const auto boundary = [](const MarketIvEarlyExercisePdeResult_& price) {
+        const auto& level = price.ExerciseLevels().front();
+        REQUIRE(level.timeIndex_ == 0 && level.regionCount_ > 0, "expected the time-zero put exercise region");
+        return price.Grid()[price.ExerciseRegions()[level.regionOffset_].lastNode_];
+    };
+    ASSERT_NEAR(boundary(finePrice), boundary(legacy), 1.0);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskScenarioDeterminesCommonCrankNicolsonPlan) {
+    using namespace EarlyExercisePdeInternal;
+    const auto request = BermudanCrankNicolsonQuoteRiskRequest();
+    const auto& contract = request.contract_;
+    const auto& settings = request.settings_;
+    const auto event = contract.exerciseDates_.front();
+    const auto baseGrid = CalibrateMarketIvDupire(request.snapshot_, request.grid_);
+    const auto base = EvaluateMarketIvEarlyExercisePde({contract, baseGrid, settings});
+    const auto plusGrid = ExplicitRefit(request, 0, .15);
+    const auto leader = EvaluateMarketIvEarlyExercisePde({contract, plusGrid, settings});
+    ASSERT_TRUE(base.IsSuccess());
+    ASSERT_TRUE(leader.IsSuccess());
+    ASSERT_GT(leader.Execution().actualSteps_, base.Execution().actualSteps_);
+    ASSERT_GT(leader.Execution().dampingAddedSteps_, 0);
+    const auto plan = BuildMarketPlan({contract, plusGrid, settings});
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "COMPLETE") << result.base_.failure_.value_or("");
+    ASSERT_EQ(result.execution_.commonSteps_, plan.steps_.size());
+    ASSERT_EQ(result.commonTimeGrid_.size(), leader.TimeGrid().size());
+    ASSERT_EQ(std::count_if(result.commonTimeGrid_.begin(), result.commonTimeGrid_.end(),
+                            [&](const auto& time) { return time.calendarDate_ == event && time.isExerciseDate_ && time.isCarryKnot_; }),
+              1);
+    for (size_t i = 0; i < result.commonTimeGrid_.size(); ++i)
+        ASSERT_DOUBLE_EQ(result.commonTimeGrid_[i].timeYears_, leader.TimeGrid()[i].timeYears_);
+    const auto rollback = [&](const MarketIvDupireResult_& grid) {
+        const auto price = RollbackMarketPlan({contract, grid, settings}, plan);
+        EXPECT_TRUE(price.IsSuccess());
+        return price.Price();
+    };
+    ASSERT_EQ(result.base_.pv_, rollback(baseGrid));
+    ASSERT_NE(result.base_.pv_, base.Price());
+    const auto& bucket = result.buckets_.front();
+    ASSERT_EQ(bucket.fullStep_.plus_.pv_, leader.Price());
+    for (const auto* step : {&bucket.fullStep_, &bucket.halfStep_}) {
+        const double up = rollback(ExplicitRefit(request, 0, step->step_));
+        const double down = rollback(ExplicitRefit(request, 0, -step->step_));
+        ASSERT_EQ(step->plus_.pv_, up);
+        ASSERT_EQ(step->minus_.pv_, down);
+        ASSERT_EQ(step->slope_, (up - down) / (2.0 * step->step_));
+    }
+    ASSERT_EQ(result.execution_.actual_.rollbacks_, 5U);
+    ASSERT_EQ(result.execution_.actual_.coefficientEvaluations_, 5 * leader.CoefficientEvaluations());
+    ASSERT_EQ(result.execution_.actual_.solveWorkUnits_, 5 * leader.Execution().workUnits_);
+
+    auto limited = request;
+    limited.settings_.maxActualSteps_ = base.Execution().actualSteps_;
+    const auto partial = EvaluateMarketIvEarlyExercisePdeQuoteRisk(limited);
+    ASSERT_EQ(partial.status_, "PARTIAL");
+    ASSERT_EQ(partial.buckets_[0].fullStep_.plus_.failureStage_, String_("TIME_PLAN"));
+    ASSERT_TRUE(partial.buckets_[0].fullStep_.plus_.fitStatus_);
+    ASSERT_TRUE(partial.buckets_[0].fullStep_.plus_.selectedStart_);
+    ASSERT_TRUE(partial.buckets_[0].fullStep_.minus_.pv_);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskBermudanSolveBudgetRejectsOnlyExpensiveSide) {
+    auto request = BermudanCrankNicolsonQuoteRiskRequest();
+    request.settings_.maxWorkUnits_ = 2028;
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "PARTIAL") << result.base_.failure_.value_or("");
+    ASSERT_TRUE(result.base_.pv_);
+    ASSERT_EQ(result.execution_.commonSteps_, 52U);
+    ASSERT_EQ(result.execution_.actual_.rollbacks_, 4U);
+    ASSERT_EQ(result.execution_.actual_.solveWorkUnits_, 4U * request.settings_.maxWorkUnits_);
+    ASSERT_EQ(result.buckets_.size(), 1U);
+    const auto& bucket = result.buckets_.front();
+    const auto& rejected = bucket.fullStep_.plus_;
+    ASSERT_EQ(rejected.failureStage_, String_("TIME_PLAN"));
+    ASSERT_TRUE(rejected.failure_);
+    ASSERT_NE(rejected.failure_->find("max_work_units"), String_::npos);
+    ASSERT_NE(rejected.failure_->find("3900"), String_::npos);
+    ASSERT_TRUE(rejected.fitStatus_);
+    ASSERT_TRUE(rejected.selectedStart_);
+    ASSERT_FALSE(rejected.pdeStatus_);
+    ASSERT_FALSE(rejected.pv_);
+    ASSERT_TRUE(bucket.fullStep_.minus_.pv_);
+    ASSERT_FALSE(bucket.fullStep_.slope_);
+    ASSERT_TRUE(bucket.halfStep_.slope_);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskBermudanSolveBudgetPreservesLaterBucket) {
+    auto request = BermudanCrankNicolsonQuoteRiskRequest();
+    auto fitRequest = request.snapshot_.Request();
+    const auto& early = fitRequest.market_.Terms().front();
+    fitRequest.quotes_.push_back({"early", early.expiry_, early.forward_, OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .20});
+    const auto fit = FitMarketIvSurface(fitRequest);
+    ASSERT_TRUE(fit.IsSuccess()) << fit.Failure();
+    request.snapshot_ = fit.Snapshot();
+    request.quoteIds_.push_back("early");
+    request.steps_ = {.06, .001};
+    request.budget_ = RiskBudget(2);
+    request.settings_.maxWorkUnits_ = 2028;
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "PARTIAL") << result.base_.failure_.value_or("");
+    ASSERT_TRUE(result.base_.pv_);
+    ASSERT_EQ(result.buckets_.size(), 2U);
+    const auto& atm = result.buckets_[0];
+    ASSERT_EQ(atm.id_, "atm");
+    ASSERT_EQ(atm.fullStep_.plus_.failureStage_, String_("TIME_PLAN"));
+    ASSERT_TRUE(atm.fullStep_.minus_.pv_) << atm.fullStep_.minus_.failure_.value_or("");
+    ASSERT_TRUE(atm.halfStep_.slope_) << atm.halfStep_.plus_.failure_.value_or("") << atm.halfStep_.minus_.failure_.value_or("");
+    const auto& later = result.buckets_[1];
+    ASSERT_EQ(later.id_, "early");
+    ASSERT_TRUE(later.fullStep_.slope_) << later.fullStep_.plus_.failure_.value_or("") << later.fullStep_.minus_.failure_.value_or("");
+    ASSERT_TRUE(later.halfStep_.slope_) << later.halfStep_.plus_.failure_.value_or("") << later.halfStep_.minus_.failure_.value_or("");
+    ASSERT_EQ(result.execution_.actual_.rollbacks_, 8U);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskPremiumAndSingleSideFailureIsolation) {
+    const auto smile = MarketIvPdeFixture::Grid(TODAY, MATURITY, true);
+    auto fitRequest = smile.Snapshot().Request();
+    auto& premium = fitRequest.quotes_[3];
+    premium.quoteType_ = MarketIvQuoteType_("PRICE");
+    premium.mid_ = *EvaluateMarketIvSurface(smile.Snapshot(), {premium.strike_, (premium.expiry_ - TODAY) / 365.}).CallPrice();
+    premium.bid_ = .00075;
+    premium.ask_ = premium.mid_ + .01;
+    const auto fit = FitMarketIvSurface(fitRequest);
+    ASSERT_TRUE(fit.IsSuccess()) << fit.Failure();
+    auto settings = EarlyExercisePdeSettings_();
+    settings.gridPoints_ = 101;
+    settings.ordinarySteps_ = 100;
+    const MarketIvEarlyExercisePdeQuoteRiskRequest_ request{AmericanPut(), fit.Snapshot(), smile.Request(), {"10", "3"},
+                                                            {.0001, .001}, RiskBudget(2),  settings};
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "PARTIAL") << result.base_.failure_.value_or("");
+    ASSERT_EQ(result.buckets_.size(), 2U);
+    const auto& first = result.buckets_[0];
+    ASSERT_EQ(first.id_, "3");
+    ASSERT_EQ(first.quoteIndex_, 3U);
+    ASSERT_EQ(first.inputUnit_, "premium");
+    ASSERT_EQ(first.fullStep_.status_, "INCOMPLETE");
+    ASSERT_EQ(first.fullStep_.minus_.failureStage_, String_("BUMP"));
+    ASSERT_FALSE(first.fullStep_.minus_.fitStatus_);
+    ASSERT_FALSE(first.fullStep_.minus_.pv_);
+    ASSERT_FALSE(first.fullStep_.slope_);
+    ASSERT_EQ(first.fullStep_.plus_.pv_,
+              EvaluateMarketIvEarlyExercisePde({request.contract_, ExplicitRefit(request, 3, .001), request.settings_}).Price());
+    ASSERT_TRUE(first.halfStep_.slope_);
+    const auto& second = result.buckets_[1];
+    ASSERT_EQ(second.id_, "10");
+    ASSERT_EQ(second.inputUnit_, "decimal_iv");
+    ASSERT_TRUE(second.fullStep_.slope_);
+    ASSERT_TRUE(second.halfStep_.slope_);
+    ASSERT_EQ(result.execution_.actual_.refits_, 7U);
+    ASSERT_EQ(result.execution_.actual_.rollbacks_, 8U);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskReportsFitRegimeChangeWithAvailableSlope) {
+    const auto grid = MarketIvPdeFixture::Grid(TODAY, MATURITY, false);
+    auto settings = EarlyExercisePdeSettings_();
+    settings.gridPoints_ = 101;
+    settings.ordinarySteps_ = 80;
+    const MarketIvEarlyExercisePdeQuoteRiskRequest_ request{AmericanPut(), grid.Snapshot(), grid.Request(), {"3"}, {.0001}, RiskBudget(1), settings};
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "COMPLETE");
+    const auto& step = result.buckets_[0].fullStep_;
+    const auto plus = ExplicitRefit(request, 3, step.step_);
+    const auto minus = ExplicitRefit(request, 3, -step.step_);
+    ASSERT_EQ(step.plus_.regimeChanged_, plus.Snapshot().RegimeSignature() != request.snapshot_.RegimeSignature());
+    ASSERT_EQ(step.minus_.regimeChanged_, minus.Snapshot().RegimeSignature() != request.snapshot_.RegimeSignature());
+    ASSERT_EQ(step.status_, "REGIME_CHANGED");
+    ASSERT_TRUE(step.slope_);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskAdmissionRejectsBeforeNumericalWork) {
+    const auto grid = FlatGrid(true);
+    const auto multipleQuotes = FlatGrid().Snapshot();
+    auto overflowRequest = grid.Snapshot().Request();
+    overflowRequest.settings_.maxModelRowEvaluations_ = (std::numeric_limits<size_t>::max)();
+    const auto overflowFit = FitMarketIvSurface(overflowRequest);
+    ASSERT_TRUE(overflowFit.IsSuccess());
+    MarketIvEarlyExercisePdeQuoteRiskRequest_ request{AmericanPut(), grid.Snapshot(), grid.Request(), {"0"}, {.001}, RiskBudget(1), {}};
+    const auto upper = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request).execution_.upperBound_;
+    request.budget_ = {upper.refits_, upper.rollbacks_, upper.modelRowEvaluations_, upper.gridWorkUnits_, upper.peakNumericBytes_};
+    ASSERT_NO_THROW(ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(request));
+    size_t fits = 0, nodes = 0, rollbacks = 0;
+    const MarketIvDetail::ScopedFitStartCounter_ countFits(&fits);
+    const MarketIvDetail::ScopedDupireNodeCounter_ countNodes(&nodes);
+    const EarlyExercisePdeInternal::ScopedMarketRollbackCounter_ countRollbacks(&rollbacks);
+    for (const auto limit :
+         {&MarketIvEarlyExercisePdeQuoteRiskBudget_::maxRefits_, &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxRollbacks_,
+          &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxModelRowEvaluations_, &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxGridWorkUnits_,
+          &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxPeakNumericBytes_}) {
+        auto shortRequest = request;
+        --(shortRequest.budget_.*limit);
+        try {
+            static_cast<void>(EvaluateMarketIvEarlyExercisePdeQuoteRisk(shortRequest));
+            FAIL() << "Expected an aggregate budget rejection";
+        } catch (const Exception_& error) {
+            ASSERT_NE(std::string(error.what()).find("MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded"), std::string::npos);
+        }
+    }
+    auto invalid = request;
+    invalid.quoteIds_ = {"missing"};
+    ASSERT_THROW(ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(invalid), Exception_);
+    invalid.snapshot_ = multipleQuotes;
+    invalid.quoteIds_ = {"0", "0"};
+    invalid.steps_ = {.001, .002};
+    ASSERT_THROW(ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(invalid), Exception_);
+    invalid = request;
+    for (double h : {0.0, -0.001, std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::max()}) {
+        invalid.steps_.front() = h;
+        ASSERT_THROW(ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(invalid), Exception_);
+    }
+    auto overflow = request;
+    overflow.snapshot_ = overflowFit.Snapshot();
+    try {
+        static_cast<void>(EvaluateMarketIvEarlyExercisePdeQuoteRisk(overflow));
+        FAIL() << "Expected a model-row count overflow";
+    } catch (const Exception_& error) {
+        ASSERT_NE(std::string(error.what()).find("MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded"), std::string::npos);
+        ASSERT_NE(std::string(error.what()).find("overflow"), std::string::npos);
+    }
+    ASSERT_EQ(fits, 0U);
+    ASSERT_EQ(nodes, 0U);
+    ASSERT_EQ(rollbacks, 0U);
+    static_cast<void>(EvaluateMarketIvEarlyExercisePdeQuoteRisk(request));
+    ASSERT_EQ(fits, 4U);
+    ASSERT_EQ(nodes, 15U);
+    ASSERT_EQ(rollbacks, 5U);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskBaseFailuresStopOnceDiagnosed) {
+    const auto grid = FlatGrid(true);
+    MarketIvEarlyExercisePdeQuoteRiskRequest_ request{AmericanPut(), grid.Snapshot(), grid.Request(), {"0"}, {.001}, RiskBudget(1), {}};
+    request.grid_.settings_.evaluation_.densityFactorFloor_ = 2.0;
+    const auto gridFailure = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(gridFailure.status_, "BASE_FAILED");
+    ASSERT_EQ(gridFailure.base_.failureStage_, String_("GRID"));
+    ASSERT_TRUE(gridFailure.buckets_.empty());
+    ASSERT_EQ(gridFailure.execution_.actual_.dupireNodes_, 3U);
+    ASSERT_EQ(gridFailure.execution_.actual_.refits_, 0U);
+    ASSERT_EQ(gridFailure.execution_.actual_.rollbacks_, 0U);
+
+    request.grid_ = grid.Request();
+    request.settings_.maxWorkUnits_ = 0;
+    const auto rollbackFailure = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(rollbackFailure.status_, "BASE_FAILED");
+    ASSERT_EQ(rollbackFailure.base_.failureStage_, String_("ROLLBACK"));
+    ASSERT_EQ(rollbackFailure.base_.pdeStatus_, String_("WORK_LIMIT"));
+    ASSERT_FALSE(rollbackFailure.base_.pv_);
+    ASSERT_TRUE(rollbackFailure.buckets_.empty());
+    ASSERT_EQ(rollbackFailure.execution_.actual_.refits_, 4U);
+    ASSERT_EQ(rollbackFailure.execution_.actual_.rollbacks_, 1U);
+    ASSERT_EQ(rollbackFailure.execution_.actual_.solveWorkUnits_, 0U);
+    ASSERT_GT(rollbackFailure.execution_.actual_.coefficientEvaluations_, 0U);
 }
 
 TEST(MarketIvEarlyExercisePdeTest, TestNonflatReferenceAndNestedExercise) {

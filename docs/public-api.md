@@ -233,6 +233,11 @@ regions, extrapolation and coefficient work. See the
 [method and result contract](methodology/pde/early-exercise.md#market-local-volatility), and the
 [Python](python/README.md#bermudan-and-american-pde-pricing) /
 [Excel](excel/README.md#bermudan-and-american-pde-pricing) examples.
+The same header exports `MarketIvEarlyExercisePdeQuoteRiskRequest_` and
+`EvaluateMarketIvEarlyExercisePdeQuoteRisk` for two bump sizes per selected
+quote. Supply the certified snapshot and Dupire grid request. See the
+[quote-risk contract](methodology/pde/early-exercise.md#market-quote-risk)
+for units, work budgets and side diagnostics.
 
 ### Sobol normal-draw policy
 

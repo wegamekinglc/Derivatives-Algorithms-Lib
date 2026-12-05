@@ -114,6 +114,50 @@ TEST(ExcelEarlyExercisePdeRiskTest, TestGeneratedNativeEntriesPreserveConversion
     ASSERT_NO_FATAL_FAILURE(
         NativeRiskError(NativeRiskOutput(NativeRiskCall("xl_EarlyExercisePdeRiskRequest_New", &name.cell_, &price.cell_, &result.cell_)), "risk"));
 }
+
+TEST(ExcelEarlyExercisePdeRiskTest, TestGeneratedMarketQuoteRowsDistinguishZeroFromMissing) {
+    Excel::ScriptTestInitialize(1);
+    MarketIvEarlyExercisePdeQuoteRiskResult_ value;
+    value.status_ = "PARTIAL";
+    value.base_.pv_ = 0.0;
+    value.buckets_.emplace_back();
+    auto& bucket = value.buckets_.back();
+    bucket.id_ = "atm";
+    bucket.inputUnit_ = "decimal_iv";
+    bucket.fullStep_.plus_.pv_ = 0.0;
+    bucket.fullStep_.minus_.failureStage_ = "BUMP";
+    bucket.halfStep_.slope_ = 0.0;
+    const Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_> result(
+        new StorableMarketIvEarlyExercisePdeQuoteRiskResult_("quote-risk", std::move(value)));
+    const auto handle = NativeRiskHandle(result);
+    const auto release = reinterpret_cast<void (*)(OPER_*)>(GetProcAddress(Excel::ModuleForTest(), "xlAutoFree12"));
+    ASSERT_TRUE(release);
+    const std::unique_ptr<OPER_, decltype(release)> spill(NativeRiskCall("xl_MarketIvEarlyExercisePdeQuoteRiskResult_Get_Rows", &handle.cell_),
+                                                          release);
+    ASSERT_TRUE(spill && (spill->xltype & xltypeMulti));
+    ASSERT_EQ(spill->val.array.rows, 2);
+    const auto& array = spill->val.array;
+    const auto column = [&](const std::wstring& name) -> const OPER_* {
+        for (int i = 0; i < array.columns; ++i) {
+            const auto& header = array.lparray[i];
+            if (header.xltype == xltypeStr && name == std::wstring(header.val.str + 1, header.val.str[0]))
+                return array.lparray + array.columns + i;
+        }
+        return nullptr;
+    };
+    for (const auto* name : {L"base_pv", L"full_step_plus_pv", L"half_step_slope"}) {
+        const auto* cell = column(name);
+        ASSERT_TRUE(cell);
+        ASSERT_EQ(cell->xltype, xltypeNum);
+        ASSERT_DOUBLE_EQ(cell->val.num, 0.0);
+    }
+    for (const auto* name : {L"full_step_minus_pv", L"full_step_slope"}) {
+        const auto* cell = column(name);
+        ASSERT_TRUE(cell);
+        ASSERT_EQ(cell->xltype, xltypeStr);
+        ASSERT_EQ(cell->val.str[0], 0);
+    }
+}
 #endif
 
 TEST(ExcelEarlyExercisePdeRiskTest, TestSettingsDefaultsAndAtomicFailure) {
