@@ -335,6 +335,33 @@ TEST(GSRMultiFactorTest, TestEndpointCorrelationUsesTheIntegratedStepAndStableDi
     }
 }
 
+namespace {
+    Vector_<> MapNormalsToFactorSlots(const Vector_<>& active, const Vector_<>& idle, bool secondSlot) {
+        const auto& first = secondSlot ? idle : active;
+        const auto& second = secondSlot ? active : idle;
+        Vector_<> normals;
+        for (size_t step = 0; step < active.size(); ++step) {
+            normals.push_back(first[step]);
+            normals.push_back(second[step]);
+        }
+        return normals;
+    }
+
+    void CheckZeroPivotSamples(size_t sampleCount,
+                               size_t live,
+                               const Vector_<>& oneStates,
+                               const Vector_<>& twoStates,
+                               const Dal::AAD::Scenario_<>& onePath,
+                               const Dal::AAD::Scenario_<>& twoPath) {
+        for (size_t i = 0; i < sampleCount; ++i) {
+            for (size_t f = 0; f < 2; ++f)
+                ASSERT_NEAR(twoStates[2 * i + f], f == live ? oneStates[i] : 0.0, 1e-15);
+            ASSERT_NEAR(twoPath[i].numeraire_, onePath[i].numeraire_, 1e-14);
+            ASSERT_NEAR(twoPath[i].observations_.front(), onePath[i].observations_.front(), 1e-14);
+        }
+    }
+} // namespace
+
 TEST(GSRMultiFactorTest, TestZeroPivotsKeepTheirNormalSlotsWithAndWithoutBridge) {
     const Vector_<> timeline{0.0, 120.0 / 365.0, 240.0 / 365.0, 1.0};
     auto definitions = BondDefinitions(timeline.size());
@@ -351,11 +378,10 @@ TEST(GSRMultiFactorTest, TestZeroPivotsKeepTheirNormalSlotsWithAndWithoutBridge)
             auto vol = Settings(2);
             vol.correlations_(0, 1) = vol.correlations_(1, 0) = 0.35;
             vol.hValues_(1, 0) = -0.4;
-            for (size_t factor = 0; factor < 2; ++factor)
-                if (factor != live)
-                    vol.gValues_(factor, 0) = 0.0;
+            vol.gValues_(0, 0) = live == 0 ? 0.02 : 0.0;
+            vol.gValues_(1, 0) = live == 1 ? 0.02 : 0.0;
             auto single = Settings(1);
-            single.gValues_(0, 0) = live < 2 ? 0.02 : 0.0;
+            single.gValues_(0, 0) = vol.gValues_(0, 0) + vol.gValues_(1, 0);
             single.hValues_(0, 0) = live == 1 ? -0.4 : 1.0;
             Dal::AAD::GSR_<double> two(dynamic_cast<const Dal::MultiFactorGSRModelData_&>(*Data(vol)));
             Dal::AAD::GSR_<double> one(dynamic_cast<const Dal::MultiFactorGSRModelData_&>(*Data(single)));
@@ -366,21 +392,12 @@ TEST(GSRMultiFactorTest, TestZeroPivotsKeepTheirNormalSlotsWithAndWithoutBridge)
                 model->Allocate(timeline, definitions);
                 model->Init(timeline, definitions);
             }
-            Vector_<> normals;
-            for (size_t step = 0; step < active.size(); ++step) {
-                normals.push_back(live == 1 ? idle[step] : active[step]);
-                normals.push_back(live == 1 ? active[step] : idle[step]);
-            }
+            const auto normals = MapNormalsToFactorSlots(active, idle, live == 1);
             const Vector_<size_t> samples{0, 1, 2, 3};
             Vector_<> oneStates, twoStates;
             one.GenerateAmcPath(active, &onePath, samples, &oneStates);
             two.GenerateAmcPath(normals, &twoPath, samples, &twoStates);
-            for (size_t i = 0; i < timeline.size(); ++i) {
-                for (size_t f = 0; f < 2; ++f)
-                    ASSERT_NEAR(twoStates[2 * i + f], f == live ? oneStates[i] : 0.0, 1e-15);
-                ASSERT_NEAR(twoPath[i].numeraire_, onePath[i].numeraire_, 1e-14);
-                ASSERT_NEAR(twoPath[i].observations_.front(), onePath[i].observations_.front(), 1e-14);
-            }
+            ASSERT_NO_FATAL_FAILURE(CheckZeroPivotSamples(timeline.size(), live, oneStates, twoStates, onePath, twoPath));
         }
     }
 }

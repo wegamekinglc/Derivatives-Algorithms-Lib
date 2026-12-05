@@ -342,8 +342,11 @@ namespace Dal::AAD {
             return std::fma(a, b, -product) - std::fma(c, d, -product);
         }
 
-        void ComputeTwoFactorProjection(double previous, double current, Step_* step) const {
-            const auto knots = IntervalKnots(previous, current);
+        struct ProjectionReference_ {
+            double scaleA_, scaleB_, a_, b_, ratio_;
+        };
+
+        [[nodiscard]] ProjectionReference_ TwoFactorProjectionReference(double previous, const Vector_<>& knots) const {
             std::array<double, 2> largest{};
             size_t reference = PieceAt(gTimes_, previous);
             for (size_t k = 0; k + 1 < knots.size(); ++k) {
@@ -358,8 +361,12 @@ namespace Dal::AAD {
             const double scaleA = scale(largest[0]), scaleB = scale(largest[1]);
             const double aRef = Value(gValues_[0][reference]) / scaleA;
             const double bRef = Value(gValues_[1][reference]) / scaleB;
-            const double ratio = aRef > 0.0 ? bRef / aRef : 0.0;
+            return {scaleA, scaleB, aRef, bRef, aRef > 0.0 ? bRef / aRef : 0.0};
+        }
 
+        void ComputeTwoFactorProjection(double previous, double current, Step_* step) const {
+            const auto knots = IntervalKnots(previous, current);
+            const auto [scaleA, scaleB, aRef, bRef, ratio] = TwoFactorProjectionReference(previous, knots);
             struct Segment_ {
                 T_ a_, b_, centered_;
                 double width_;

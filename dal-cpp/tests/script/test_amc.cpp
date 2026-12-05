@@ -524,138 +524,159 @@ TEST(ScriptAmericanCashflowTest, TestTwoFactorRiskRejectsSingularGridBeforeTrain
     ASSERT_NEAR(result.aggregated_ / 64.0, 0.03, 1e-12);
 }
 
-TEST(ScriptAmericanCashflowTest, TestTwoFactorFrozenReplayMatchesBumpsAndHeldOutWaitingValueNearCollinearity) {
-    const Date_ today(2026, 10, 2), first = today.AddDays(365), second = today.AddDays(730), pay = today.AddDays(1095);
-    const ScriptProductData_ product("near-collinear-wait",
-                                     {Cell_("K"), Cell_("STREAM Early"), Cell_("STREAM Late"), Cell_(first), Cell_(second), Cell_(pay), Cell_(pay)},
-                                     {"0.021", "USD", "USD", "EXERCISE INTO Early", "EXERCISE INTO Late", "Early PAYS K", "Late PAYS 0.02"});
-    constexpr double takeCoupon = 0.021, waitCoupon = 0.02;
-    constexpr size_t training = 1024, heldOut = 256, pricing = 256;
-    ScriptValuationSettings_ valuation;
-    valuation.evaluationDate_ = today;
-    MonteCarloSettings_ simulation;
-    simulation.lsmcTrainingPaths_ = training;
-    simulation.lsmcValidationPaths_ = heldOut;
-    simulation.lsmcBasisDegree_ = 1;
-    simulation.smooth_ = 0.006;
+namespace {
+    std::pair<double, double> FirstExerciseWaitingBondTerms(const MultiFactorGSRVolSettings_& vol, double rho) {
+        // Independent bond at the first decision under piecewise vol and constant H.
+        double variance = 0.0, shiftOfMean = 0.0;
+        for (int k = 0; k < 2; ++k) {
+            const double start = k == 0 ? 0.0 : 180.0 / 365.0, end = k == 0 ? 180.0 / 365.0 : 1.0;
+            const double local = vol.gValues_(0, k) - 0.4 * rho * vol.gValues_(1, k);
+            variance += (end - start) * local * local;
+            shiftOfMean += (end - start) * (1.0 - 0.5 * (start + end)) * local * local;
+        }
+        return {variance, shiftOfMean};
+    }
 
+    template <class SmoothPrice_>
+    void CheckFrozenReplayBumps(const SimResults_& risk,
+                                AAD::GSR_<double>* gsr,
+                                size_t pricing,
+                                double shift,
+                                double takeCoupon,
+                                const SmoothPrice_& smoothPrice) {
+        ASSERT_NEAR(risk.aggregated_ / pricing, smoothPrice(takeCoupon), 1e-12);
+        constexpr double bump = 1e-6;
+        ASSERT_NEAR(risk["K"], (smoothPrice(takeCoupon + bump) - smoothPrice(takeCoupon - bump)) / (2.0 * bump), 1e-8);
+        for (size_t axis = 0; axis < gsr->Parameters().size(); ++axis) {
+            auto* parameter = gsr->Parameters()[axis];
+            const auto& label = gsr->ParameterLabels()[axis];
+            if (shift < 0.001 && label.find("g:") == 0)
+                continue; // Use the interior bucket fixture for central g differences.
+            const double initial = *parameter;
+            *parameter = initial + bump;
+            const double upper = smoothPrice(takeCoupon);
+            *parameter = initial - bump;
+            const double lower = smoothPrice(takeCoupon);
+            *parameter = initial;
+            ASSERT_NEAR(risk[label], (upper - lower) / (2.0 * bump), 1e-7) << label;
+        }
+    }
+
+    void CheckNearCollinearWaitingValueAndReplay(double rho, double shift) {
+        const Date_ today(2026, 10, 2), first = today.AddDays(365), second = today.AddDays(730), pay = today.AddDays(1095);
+        const ScriptProductData_ product("near-collinear-wait",
+                                         {Cell_("K"), Cell_("STREAM Early"), Cell_("STREAM Late"), Cell_(first), Cell_(second), Cell_(pay), Cell_(pay)},
+                                         {"0.021", "USD", "USD", "EXERCISE INTO Early", "EXERCISE INTO Late", "Early PAYS K", "Late PAYS 0.02"});
+        constexpr double takeCoupon = 0.021, waitCoupon = 0.02;
+        constexpr size_t training = 1024, heldOut = 256, pricing = 256;
+        ScriptValuationSettings_ valuation;
+        valuation.evaluationDate_ = today;
+        MonteCarloSettings_ simulation;
+        simulation.lsmcTrainingPaths_ = training;
+        simulation.lsmcValidationPaths_ = heldOut;
+        simulation.lsmcBasisDegree_ = 1;
+        simulation.smooth_ = 0.006;
+
+        auto vol = TwoFactorSettings(today, rho);
+        vol.gKnotDates_ = {today, today.AddDays(180), today.AddDays(540), today.AddDays(900)};
+        vol.gValues_ = Matrix_<>(2, 4, 0.02);
+        for (int k = 0; k < 4; ++k)
+            vol.gValues_(1, k) = 0.013 + (k % 2) * shift;
+        const auto data = NamedGsr(today, vol);
+        const auto source = *ParseAmcSource(product);
+        Vector_<> timeline;
+        Vector_<AAD::SampleDef_> definitions;
+        Vector_<size_t> samples;
+        LsmcDiagnostics_ diagnostics;
+        MCAmericanCashflowSimulation(product, source, data, pricing, valuation, simulation, {}, &diagnostics, nullptr,
+                                     [&](const PreparedScript_& prepared) {
+                                         timeline = prepared.TimeLine();
+                                         definitions = prepared.DefLine();
+                                         const auto& sampleDates = prepared.Plan().SampleDates();
+                                         for (const auto& exercise : {first, second})
+                                             samples.push_back(std::find(sampleDates.begin(), sampleDates.end(), exercise) - sampleDates.begin());
+                                     });
+        ASSERT_EQ(diagnostics.events_.size(), 2u);
+        const size_t expectedRank = shift < 1e-12 ? 2 : 3;
+        for (const auto& event : diagnostics.events_)
+            ASSERT_EQ(event.effectiveRank_, expectedRank);
+        ASSERT_TRUE(diagnostics.events_[0].continuationFit_);
+        const auto& wait = *diagnostics.events_[0].continuationFit_;
+        ASSERT_EQ(wait.effectiveRank_, expectedRank);
+        const auto takeFit = [](const ExerciseEventStats_& stats) {
+            ExerciseRegression_ fit;
+            fit.coefficients_ = stats.coefficients_;
+            fit.means_ = stats.normalizationMeans_;
+            fit.sigmas_ = stats.normalizationSigmas_;
+            fit.powers_ = stats.basisPowers_;
+            fit.basisDegree_ = stats.basisDegree_;
+            return fit;
+        };
+        const auto early = takeFit(diagnostics.events_[0]), late = takeFit(diagnostics.events_[1]);
+
+        auto model = Dal::CreateModel<double>(data);
+        auto* gsr = dynamic_cast<AAD::GSR_<double>*>(model.get());
+        ASSERT_NE(gsr, nullptr);
+        gsr->Allocate(timeline, definitions);
+        gsr->Init(timeline, definitions);
+        AAD::Scenario_<> path;
+        AAD::AllocatePath(definitions, path);
+        Vector_<> states, normals(gsr->SimDim());
+        auto rng = CreateRNG(simulation.rsg_, *model, simulation.useBb_);
+        const auto values = [&] {
+            return std::array<double, 3>{RegressionPredict(early, std::array<double, 3>{states[0], states[1], 0.0}),
+                                         RegressionPredict(wait, std::array<double, 3>{states[0], states[1], 0.0}),
+                                         RegressionPredict(late, std::array<double, 3>{states[2], states[3], 0.0})};
+        };
+        const auto [variance, shiftOfMean] = FirstExerciseWaitingBondTerms(vol, rho);
+        double maxWaitError = 0.0, minGap = 1.0;
+        rng->SkipTo(training);
+        for (size_t i = 0; i < heldOut; ++i) {
+            rng->FillNormal(&normals);
+            gsr->GenerateAmcPath(normals, &path, samples, &states);
+            const auto [take, estimatedWait, later] = values();
+            const double bond = std::exp(-2.0 * RATE - 2.0 * (states[0] - 0.4 * states[1] + shiftOfMean) - 2.0 * variance);
+            const double expectedGap = (takeCoupon - waitCoupon) * bond;
+            maxWaitError = std::max(maxWaitError, std::abs(estimatedWait - waitCoupon * bond));
+            minGap = std::min(minGap, take - estimatedWait);
+            ASSERT_GT(later, 0.0);
+            ASSERT_NEAR(estimatedWait, waitCoupon * bond, 4e-4);
+            ASSERT_NEAR(take - estimatedWait, expectedGap, 2e-4);
+            ASSERT_EQ(take > estimatedWait, expectedGap > 0.0);
+        }
+        std::cout << "rho=" << rho << " shift=" << shift << " take/wait ranks=" << diagnostics.events_[0].effectiveRank_ << "/"
+                  << wait.effectiveRank_ << " max held-out wait error=" << maxWaitError << " min held-out gap=" << minGap << '\n';
+
+        if (shift == 0.0)
+            return; // The dedicated singular-grid test covers rejection of all-axis AAD.
+        const auto ramp = [](double x) {
+            const double u = std::clamp(x, 0.0, 1.0);
+            return u * u * u * (10.0 - u * (15.0 - 6.0 * u));
+        };
+        const auto smoothPrice = [&](double coupon) {
+            gsr->Init(timeline, definitions);
+            rng->SkipTo(training + heldOut);
+            double sum = 0.0;
+            for (size_t i = 0; i < pricing; ++i) {
+                rng->FillNormal(&normals);
+                gsr->GenerateAmcPath(normals, &path, samples, &states);
+                const auto [take, waitValue, later] = values();
+                const double cont = waitCoupon * ramp(later / simulation.smooth_) * ramp(later / simulation.smooth_ + 0.5);
+                const double weight = ramp(take / simulation.smooth_) * ramp((take - waitValue) / simulation.smooth_ + 0.5);
+                sum += (cont + weight * (coupon - cont)) / path.back().numeraire_;
+            }
+            return sum / pricing;
+        };
+        const auto risk = MCSimulation<AAD::Number_>(product, data, pricing, valuation, simulation);
+        CheckFrozenReplayBumps(risk, gsr, pricing, shift, takeCoupon, smoothPrice);
+    }
+} // namespace
+
+TEST(ScriptAmericanCashflowTest, TestTwoFactorFrozenReplayMatchesBumpsAndHeldOutWaitingValueNearCollinearity) {
     for (const double rho : {-1.0, 1.0}) {
         for (const double shift : {0.0, 1e-13, 4e-10, 0.005}) {
             SCOPED_TRACE(testing::Message() << "rho=" << rho << " shift=" << shift);
-            auto vol = TwoFactorSettings(today, rho);
-            vol.gKnotDates_ = {today, today.AddDays(180), today.AddDays(540), today.AddDays(900)};
-            vol.gValues_ = Matrix_<>(2, 4, 0.02);
-            for (int k = 0; k < 4; ++k)
-                vol.gValues_(1, k) = 0.013 + (k % 2) * shift;
-            const auto data = NamedGsr(today, vol);
-            const auto source = *ParseAmcSource(product);
-            Vector_<> timeline;
-            Vector_<AAD::SampleDef_> definitions;
-            Vector_<size_t> samples;
-            LsmcDiagnostics_ diagnostics;
-            MCAmericanCashflowSimulation(product, source, data, pricing, valuation, simulation, {}, &diagnostics, nullptr,
-                                         [&](const PreparedScript_& prepared) {
-                                             timeline = prepared.TimeLine();
-                                             definitions = prepared.DefLine();
-                                             const auto& sampleDates = prepared.Plan().SampleDates();
-                                             for (const auto& exercise : {first, second})
-                                                 samples.push_back(std::find(sampleDates.begin(), sampleDates.end(), exercise) - sampleDates.begin());
-                                         });
-            ASSERT_EQ(diagnostics.events_.size(), 2u);
-            const size_t expectedRank = shift < 1e-12 ? 2 : 3;
-            for (const auto& event : diagnostics.events_)
-                ASSERT_EQ(event.effectiveRank_, expectedRank);
-            ASSERT_TRUE(diagnostics.events_[0].continuationFit_);
-            const auto& wait = *diagnostics.events_[0].continuationFit_;
-            ASSERT_EQ(wait.effectiveRank_, expectedRank);
-            const auto takeFit = [](const ExerciseEventStats_& stats) {
-                ExerciseRegression_ fit;
-                fit.coefficients_ = stats.coefficients_;
-                fit.means_ = stats.normalizationMeans_;
-                fit.sigmas_ = stats.normalizationSigmas_;
-                fit.powers_ = stats.basisPowers_;
-                fit.basisDegree_ = stats.basisDegree_;
-                return fit;
-            };
-            const auto early = takeFit(diagnostics.events_[0]), late = takeFit(diagnostics.events_[1]);
-
-            auto model = Dal::CreateModel<double>(data);
-            auto* gsr = dynamic_cast<AAD::GSR_<double>*>(model.get());
-            ASSERT_NE(gsr, nullptr);
-            gsr->Allocate(timeline, definitions);
-            gsr->Init(timeline, definitions);
-            AAD::Scenario_<> path;
-            AAD::AllocatePath(definitions, path);
-            Vector_<> states, normals(gsr->SimDim());
-            auto rng = CreateRNG(simulation.rsg_, *model, simulation.useBb_);
-            const auto values = [&] {
-                return std::array<double, 3>{RegressionPredict(early, std::array<double, 3>{states[0], states[1], 0.0}),
-                                             RegressionPredict(wait, std::array<double, 3>{states[0], states[1], 0.0}),
-                                             RegressionPredict(late, std::array<double, 3>{states[2], states[3], 0.0})};
-            };
-            // Independent bond at the first decision under piecewise vol and constant H.
-            double variance = 0.0, shiftOfMean = 0.0;
-            for (int k = 0; k < 2; ++k) {
-                const double start = k == 0 ? 0.0 : 180.0 / 365.0, end = k == 0 ? 180.0 / 365.0 : 1.0;
-                const double local = vol.gValues_(0, k) - 0.4 * rho * vol.gValues_(1, k);
-                variance += (end - start) * local * local;
-                shiftOfMean += (end - start) * (1.0 - 0.5 * (start + end)) * local * local;
-            }
-            double maxWaitError = 0.0, minGap = 1.0;
-            rng->SkipTo(training);
-            for (size_t i = 0; i < heldOut; ++i) {
-                rng->FillNormal(&normals);
-                gsr->GenerateAmcPath(normals, &path, samples, &states);
-                const auto [take, estimatedWait, later] = values();
-                const double bond = std::exp(-2.0 * RATE - 2.0 * (states[0] - 0.4 * states[1] + shiftOfMean) - 2.0 * variance);
-                const double expectedGap = (takeCoupon - waitCoupon) * bond;
-                maxWaitError = std::max(maxWaitError, std::abs(estimatedWait - waitCoupon * bond));
-                minGap = std::min(minGap, take - estimatedWait);
-                ASSERT_GT(later, 0.0);
-                ASSERT_NEAR(estimatedWait, waitCoupon * bond, 4e-4);
-                ASSERT_NEAR(take - estimatedWait, expectedGap, 2e-4);
-                ASSERT_EQ(take > estimatedWait, expectedGap > 0.0);
-            }
-            std::cout << "rho=" << rho << " shift=" << shift << " take/wait ranks=" << diagnostics.events_[0].effectiveRank_ << "/"
-                      << wait.effectiveRank_ << " max held-out wait error=" << maxWaitError << " min held-out gap=" << minGap << '\n';
-
-            if (shift == 0.0)
-                continue; // The dedicated singular-grid test covers rejection of all-axis AAD.
-            const auto ramp = [](double x) {
-                const double u = std::clamp(x, 0.0, 1.0);
-                return u * u * u * (10.0 - u * (15.0 - 6.0 * u));
-            };
-            const auto smoothPrice = [&](double coupon) {
-                gsr->Init(timeline, definitions);
-                rng->SkipTo(training + heldOut);
-                double sum = 0.0;
-                for (size_t i = 0; i < pricing; ++i) {
-                    rng->FillNormal(&normals);
-                    gsr->GenerateAmcPath(normals, &path, samples, &states);
-                    const auto [take, waitValue, later] = values();
-                    const double cont = waitCoupon * ramp(later / simulation.smooth_) * ramp(later / simulation.smooth_ + 0.5);
-                    const double weight = ramp(take / simulation.smooth_) * ramp((take - waitValue) / simulation.smooth_ + 0.5);
-                    sum += (cont + weight * (coupon - cont)) / path.back().numeraire_;
-                }
-                return sum / pricing;
-            };
-            const auto risk = MCSimulation<AAD::Number_>(product, data, pricing, valuation, simulation);
-            ASSERT_NEAR(risk.aggregated_ / pricing, smoothPrice(takeCoupon), 1e-12);
-            constexpr double bump = 1e-6;
-            ASSERT_NEAR(risk["K"], (smoothPrice(takeCoupon + bump) - smoothPrice(takeCoupon - bump)) / (2.0 * bump), 1e-8);
-            for (size_t axis = 0; axis < gsr->Parameters().size(); ++axis) {
-                auto* parameter = gsr->Parameters()[axis];
-                const auto& label = gsr->ParameterLabels()[axis];
-                if (shift < 0.001 && label.find("g:") == 0)
-                    continue; // Use the interior bucket fixture for central g differences.
-                const double initial = *parameter;
-                *parameter = initial + bump;
-                const double upper = smoothPrice(takeCoupon);
-                *parameter = initial - bump;
-                const double lower = smoothPrice(takeCoupon);
-                *parameter = initial;
-                ASSERT_NEAR(risk[label], (upper - lower) / (2.0 * bump), 1e-7) << label;
-            }
+            ASSERT_NO_FATAL_FAILURE(CheckNearCollinearWaitingValueAndReplay(rho, shift));
         }
     }
 }
