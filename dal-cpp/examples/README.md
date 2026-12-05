@@ -92,14 +92,17 @@ Numerical methods and comparison results: Monte Carlo, PDEs, AAD, sampling and p
 | [sobol](methods/sobol/)                                     | `sobol`                   | Sobol quasi-random sampling                                                   |
 | [vanilla](methods/vanilla/)                                 | `vanilla`                 | Compare analytic and Monte Carlo prices, Delta, Vega, Gamma and Volga        |
 
-The second-order PDE example applies native AAD to a European call rollback
-on a fixed log-moneyness grid. Active volatility enters each Crank–Nicolson
-step and active spot enters the final cubic interpolation. The gradient gives
-Delta and Vega. Spot and volatility unit directions give the Hessian entries
-for Gamma, Vanna and Volga. Centered spot and volatility bumps reprice the
-same PDE on the same mesh. The output shows AAD, finite-difference and
-Black–Scholes closed-form values for PV and all five Greeks, with both
-numerical methods' differences from the closed-form values.
+The second-order PDE example rolls back a European call price and its first
+two volatility derivatives on a fixed log-moneyness grid. Each time step uses
+the same tridiagonal factors for all three solves, and the rollback stores two
+time layers. Native AAD differentiates the final cubic interpolation to
+combine spot and volatility risk. Centered bumps reprice the same mesh.
+The output compares PV and all five Greeks from the PDE, finite differences,
+and the Black–Scholes formula.
+
+Run `pde_second_order` for 1,281 spatial nodes and 200 time intervals,
+`pde_second_order --wide` for 2,561 nodes and 200 intervals, or
+`pde_second_order --refined` for 2,561 nodes and 800 intervals.
 
 ## Build and run
 
@@ -108,7 +111,7 @@ From the workspace root, enable core examples with the public component disabled
 ```bash
 cmake --preset=Release-linux -S . -B build/Release-linux -DDAL_BUILD_PUBLIC=OFF -DDAL_BUILD_EXCEL_PORTABLE_TESTS=OFF -DDAL_CPP_BUILD_EXAMPLES=ON
 cmake --build build/Release-linux --target bermudan_swaption pde_second_order -j 4
-ctest --test-dir build/Release-linux -R '^(bermudan_swaption|pde_second_order)$' --output-on-failure
+ctest --test-dir build/Release-linux -R '^(bermudan_swaption|pde_second_order(_wide|_refined)?)$' --output-on-failure
 ```
 
 Source directories follow `dal-cpp/examples/<category>/<program>/`. Target names,
