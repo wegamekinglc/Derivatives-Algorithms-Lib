@@ -470,6 +470,11 @@ spill is cell[][]
 #ifdef _WIN32
 namespace Dal::Excel {
     namespace {
+        bool IsBlankXccyTradeCell(const OPER_& cell) {
+            REQUIRE(!(cell.xltype & xltypeStr) || cell.val.str, "Trade selection has an invalid text cell");
+            return (cell.xltype & (xltypeMissing | xltypeNil)) || ((cell.xltype & xltypeStr) && cell.val.str[0] == 0);
+        }
+
         Vector_<Handle_<Storable_>> ToHandleBaseVector_orXccyFxSpotDelta(_ENV, const OPER_* input, bool allowEmpty) {
             REQUIRE(input, "Missing trade selection");
             if (input->xltype & xltypeMulti) {
@@ -481,11 +486,10 @@ namespace Dal::Excel {
                 // The shared vector reader stops at the first blank. Check for later content first.
                 bool seenBlank = false;
                 for (int i = 0; i < count; ++i) {
-                    const auto& cell = range.lparray[i];
-                    REQUIRE(!(cell.xltype & xltypeStr) || cell.val.str, "Trade selection has an invalid text cell");
-                    const bool blank = (cell.xltype & (xltypeMissing | xltypeNil)) || ((cell.xltype & xltypeStr) && cell.val.str[0] == 0);
-                    REQUIRE(!seenBlank || blank, "A nonblank cell follows a blank in the trade selection");
-                    seenBlank = seenBlank || blank;
+                    if (IsBlankXccyTradeCell(range.lparray[i]))
+                        seenBlank = true;
+                    else
+                        REQUIRE(!seenBlank, "A nonblank cell follows a blank in the trade selection");
                 }
             }
             return ToHandleBaseVector(_env, input, allowEmpty);
