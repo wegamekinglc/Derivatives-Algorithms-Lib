@@ -32,6 +32,7 @@ namespace Dal::AAD {
             Vector_<T_> discountNormals_;
             T_ a_ = T_(0.0);
             bool advances_ = false;
+            bool checkDiscountDirectionCondition_ = false;
             Vector_<T_> hybridStateVol_;
             Vector_<T_> hybridNormals_;
             T_ hybridDrift_ = T_(0.0);
@@ -474,6 +475,8 @@ namespace Dal::AAD {
             const double determinant = DifferenceOfProducts(correlations_(0, 0), correlations_(1, 1), covariance, covariance);
             const double independent = std::sqrt(std::max(0.0, determinant)) / driverA;
             const auto row = TwoFactorProjectionRow(knots, reference, independent == 0.0);
+            // At endpoint correlation with two g buckets the normalized slope direction uses only fixed 0/1 coordinates.
+            step->checkDiscountDirectionCondition_ = independent > 0.0 || row.segments_.back().gPiece_ - row.segments_.front().gPiece_ > 1;
             T_ normSq(0.0), cross(0.0);
             for (const auto& segment : row.segments_) {
                 normSq += segment.width_ * segment.a_ * segment.a_;
@@ -1010,6 +1013,32 @@ namespace Dal::AAD {
         }
 
         [[nodiscard]] bool HasPositiveGaussianPivots() const { return !FirstSingularGaussianStep(); }
+
+        struct IllConditionedGaussianStep_ {
+            Date_ start_, end_;
+            double relativePivot_;
+        };
+
+        [[nodiscard]] static double MinimumDiscountDirectionRelativePivot() {
+            // Normalization amplifies rounding by the inverse angle between the scaled state rows.
+            return 8.0 * std::sqrt(std::numeric_limits<double>::epsilon());
+        }
+
+        [[nodiscard]] std::optional<IllConditionedGaussianStep_> FirstIllConditionedGaussianStep() const {
+            const double minimum = MinimumDiscountDirectionRelativePivot();
+            for (size_t i = 0; i < steps_.size(); ++i) {
+                const auto& step = steps_[i];
+                if (!step.checkDiscountDirectionCondition_)
+                    continue;
+                const double second = Value(step.lower_(1, 1));
+                if (second <= 0.0)
+                    continue;
+                const double relative = second / std::hypot(Value(step.lower_(1, 0)), second);
+                if (relative < minimum)
+                    return IllConditionedGaussianStep_{DateAt(i == 0 ? 0.0 : productTimeLine_[i - 1]), DateAt(productTimeLine_[i]), relative};
+            }
+            return std::nullopt;
+        }
 
         [[nodiscard]] const Vector_<String_>& FactorNames() const { return factorNames_; }
 

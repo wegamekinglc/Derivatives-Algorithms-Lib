@@ -196,20 +196,31 @@ The sampler projects onto the first state direction, then computes the second
 variance from the squared residual segment loadings. This avoids subtracting
 two nearly equal integrated covariances. At endpoint correlation, the second
 pivot carries the size of the residual and the discount loading uses its signed
-unit direction. Factoring out the size before differentiating keeps adjacent
-volatility bucket values from introducing spurious sensitivities. A null
-direction has zero normal loading.
+unit direction. A null direction has zero normal loading.
 
-Two-factor risk supports `Frozen` first-order AAD on grids where every positive
-time step has full covariance rank. The replay fixes the selected columns,
-normalization and coefficients, and differentiates path state, discounting and
-delivered cash flows. Zero g buckets on a full-rank grid use the derivative in
-the direction of increasing g. Correlation is passive. A singular step raises
-`UnsupportedAmcSingularStepRisk` with its dates, even if the requested report
-includes only curve inputs, because AAD records all model inputs before
-projecting the report. `RetrainedBump` raises `UnsupportedAmcRiskMode`.
-Second-order inputs or an explicit second-order recording budget raise
-`UnsupportedSecondOrder`.
+Two-factor risk supports `Frozen` first-order AAD on full-rank, well-conditioned
+positive time steps. The replay fixes the selected columns, normalization and
+coefficients, and differentiates path state, discounting and delivered cash
+flows. Zero g buckets on an admitted grid use the derivative in the direction
+of increasing g. Correlation is passive.
+
+The conditioning check uses the second Cholesky pivot divided by the second
+state increment's standard deviation. This ratio is the sine of the angle
+between the two volatility rows in the step's driver space. Differentiating the
+unit discount direction can amplify roundoff by the inverse of that ratio.
+Except at endpoint correlation with two volatility buckets in the step, the
+ratio must be at least eight times the square root of double-precision machine
+epsilon (about `1.19e-7`). The two-bucket endpoint construction removes the
+small volatility difference from the normalized discount direction analytically.
+
+After preparing the actual grid and before training or recording, a singular
+step raises `UnsupportedAmcSingularStepRisk`. A full-rank step below the
+conditioning threshold raises `UnsupportedAmcIllConditionedStepRisk` with its
+dates, measured ratio and threshold. Both checks apply even to curve-only
+reports because AAD records all model inputs before projecting the report.
+Passive PV and diagnostics accept full-rank steps below the risk threshold.
+`RetrainedBump` raises `UnsupportedAmcRiskMode`. Second-order inputs or an
+explicit second-order recording budget raise `UnsupportedSecondOrder`.
 
 Run the [European and Bermudan example](../../dal-python/examples/amc_swaption.py)
 with `--cashflows` to inspect the expanded schedule for each contract.

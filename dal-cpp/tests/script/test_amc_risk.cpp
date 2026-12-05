@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <utility>
 
 #include <dal/model/gsrdata.hpp>
 #include <dal/model/gsrmultidata.hpp>
@@ -99,44 +104,70 @@ TEST(ScriptAmericanCashflowRiskTest, TestHistoricalExerciseKeepsDormantRiskCoord
 }
 
 namespace {
+    template <class Replay_>
+    std::optional<std::pair<double, double>> PairedCentralSlope(double& slot, double bump, size_t paths, const Replay_& replay) {
+        const double base = slot;
+        const double upperSlot = base + bump, lowerSlot = base - bump;
+        slot = upperSlot;
+        const auto upper = replay();
+        slot = lowerSlot;
+        const auto lower = replay();
+        slot = base;
+        if (!upper || !lower)
+            return std::nullopt;
+        const double difference =
+            std::inner_product(upper->begin(), upper->end(), lower->begin(), 0.0, std::plus<double>(), std::minus<double>());
+        const double width = upperSlot - lowerSlot;
+        return std::pair{difference / (paths * width), width};
+    }
+
     void CheckFixedExerciseSlopeBumps(AAD::Model_<double>* model,
                                       const Vector_<>& timeline,
                                       const Vector_<AAD::SampleDef_>& definitions,
                                       const MonteCarloSettings_& simulation,
                                       const SimResults_& frozen,
                                       size_t training,
-                                      size_t paths) {
+                                      size_t paths,
+                                      double bump,
+                                      bool zeroSlope) {
+        const auto* gsr = dynamic_cast<const AAD::GSR_<double>*>(model);
+        ASSERT_NE(gsr, nullptr);
         model->Allocate(timeline, definitions);
         AAD::Scenario_<> path;
         AAD::AllocatePath(definitions, path);
         auto rng = CreateRNG(simulation.rsg_, *model, simulation.useBb_);
         Vector_<> normal(model->SimDim());
-        const auto fixedExercisePv = [&] {
+        const auto fixedExercisePvs = [&]() -> std::optional<Vector_<>> {
             model->Init(timeline, definitions);
+            if (!gsr->HasPositiveGaussianPivots() || gsr->FirstIllConditionedGaussianStep())
+                return std::nullopt;
             rng->SkipTo(training);
-            double pv = 0.0;
-            for (size_t i = 0; i < paths; ++i) {
+            Vector_<> pvs(paths);
+            for (auto& pv : pvs) {
                 rng->FillNormal(&normal);
                 model->GeneratePath(normal, &path);
-                pv += 0.10 / path.back().numeraire_;
+                pv = 0.10 / path.back().numeraire_;
             }
-            return pv / paths;
+            return pvs;
         };
-        ASSERT_NEAR(frozen.aggregated_ / paths, fixedExercisePv(), 1e-12);
-        constexpr double bump = 1e-10;
+        const auto pvs = fixedExercisePvs();
+        ASSERT_TRUE(pvs);
+        ASSERT_NEAR(frozen.aggregated_ / paths, std::accumulate(pvs->begin(), pvs->end(), 0.0) / paths, 1e-12);
         for (size_t i = 0; i < model->Parameters().size(); ++i) {
             const auto& label = model->ParameterLabels()[i];
             if (label.find("g:slope:") != 0)
                 continue;
             auto& slot = *model->Parameters()[i];
-            const double base = slot;
-            slot = base + bump;
-            const double upper = fixedExercisePv();
-            slot = base - bump;
-            const double lower = fixedExercisePv();
-            slot = base;
-            ASSERT_NEAR(frozen[label], 0.0, 1e-12) << label;
-            ASSERT_NEAR(frozen[label], (upper - lower) / (2.0 * bump), 1e-8) << label;
+            const auto wide = PairedCentralSlope(slot, bump, paths, fixedExercisePvs);
+            const auto narrow = PairedCentralSlope(slot, 0.5 * bump, paths, fixedExercisePvs);
+            ASSERT_TRUE(wide && narrow) << label;
+            // Extrapolate the paired differences using the representable bump widths.
+            const double widthRatio = wide->second / narrow->second;
+            const double slope = narrow->first + (narrow->first - wide->first) / (widthRatio * widthRatio - 1.0);
+            if (zeroSlope)
+                ASSERT_NEAR(frozen[label], 0.0, 1e-12) << label;
+            const double tolerance = zeroSlope ? 1e-8 : 1e-8 + 1e-6 * std::abs(slope);
+            ASSERT_NEAR(frozen[label], slope, tolerance) << label;
         }
     }
 } // namespace
@@ -184,6 +215,108 @@ TEST(ScriptAmericanCashflowRiskTest, TestEndpointFrozenSlopeRiskMatchesSamePaths
         const auto frozen = MCSimulation<AAD::Number_>(product, data, paths, valuation, simulation);
         ASSERT_NEAR(frozen.aggregated_ / paths, hard.aggregated_ / paths, 1e-12);
 
-        ASSERT_NO_FATAL_FAILURE(CheckFixedExerciseSlopeBumps(model.get(), timeline, definitions, simulation, frozen, training, paths));
+        ASSERT_NO_FATAL_FAILURE(CheckFixedExerciseSlopeBumps(model.get(), timeline, definitions, simulation, frozen, training, paths, 1e-10, true));
+    }
+}
+
+namespace {
+    const Date_ UNEQUAL_STEP_TODAY(2026, 10, 2);
+    const Date_ UNEQUAL_STEP_EXERCISE = UNEQUAL_STEP_TODAY.AddDays(1460);
+    const Date_ UNEQUAL_STEP_PAY = UNEQUAL_STEP_TODAY.AddDays(1825);
+    constexpr double BASE_SLOPE = 0.013;
+
+    ScriptProductData_ UnequalStepProduct() {
+        return {"endpoint",
+                {Cell_("STREAM Swap"), Cell_(UNEQUAL_STEP_EXERCISE), Cell_(UNEQUAL_STEP_PAY)},
+                {"USD", "EXERCISE INTO Swap", "Swap PAYS 0.10"}};
+    }
+
+    // For segment lengths (1, 1, 2) the slope offsets (0, 2u, 5u) have weighted residual norm sqrt(18) * u.
+    double UnequalStepBoundaryIncrement() { return (2.0 * BASE_SLOPE / std::sqrt(18.0)) * 8.0 * std::sqrt(std::numeric_limits<double>::epsilon()); }
+
+    Handle_<ModelData_> UnequalStepGsr(double rho, double increment, double lastLoading = 1.0) {
+        const auto& today = UNEQUAL_STEP_TODAY;
+        const Handle_<GSRCurveData_> curve(new GSRCurveData_("curve", today, "USD", {today, UNEQUAL_STEP_PAY}, {0.0, -0.15}, {}, Matrix_<>(0, 0)));
+        MultiFactorGSRVolSettings_ vol;
+        vol.factorNames_ = {"level", "slope"};
+        vol.gKnotDates_ = vol.hKnotDates_ = {today, today.AddDays(365), today.AddDays(730), today.AddDays(1640)};
+        vol.gValues_ = Matrix_<>(2, 4, 0.02);
+        vol.gValues_(1, 0) = BASE_SLOPE;
+        vol.gValues_(1, 1) = BASE_SLOPE + 2.0 * increment;
+        vol.gValues_(1, 2) = BASE_SLOPE + 5.0 * increment;
+        vol.gValues_(1, 3) = 0.025;
+        vol.hValues_ = Matrix_<>(2, 4, 0.0);
+        for (int i = 0; i < 4; ++i)
+            vol.hValues_(0, i) = i < 2 ? 1.0 : lastLoading;
+        vol.correlations_ = Matrix_<>(2, 2, rho);
+        vol.correlations_(0, 0) = vol.correlations_(1, 1) = 1.0;
+        const Handle_<MultiFactorGSRVolData_> volatility(new MultiFactorGSRVolData_("vol", vol));
+        return Handle_<ModelData_>(new MultiFactorGSRModelData_("gsr", curve, volatility));
+    }
+} // namespace
+
+TEST(ScriptAmericanCashflowRiskTest, TestUnequalThreeBucketStepPricesButRejectsUnreliableFrozenRisk) {
+    const auto product = UnequalStepProduct();
+    const auto source = *ParseAmcSource(product);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = UNEQUAL_STEP_TODAY;
+    constexpr size_t paths = 64;
+    const double ulp = std::nextafter(BASE_SLOPE, 1.0) - BASE_SLOPE;
+    MonteCarloSettings_ simulation;
+    simulation.enableAad_ = true;
+
+    for (const double rho : {-1.0, 1.0}) {
+        for (const double increment : {ulp, 0.99 * UnequalStepBoundaryIncrement()}) {
+            SCOPED_TRACE(testing::Message() << "rho=" << rho << ", increment=" << increment);
+            const auto data = UnequalStepGsr(rho, increment);
+            ASSERT_NEAR(MCSimulation<double>(product, data, paths, valuation).aggregated_ / paths, 0.10 * std::exp(-0.15), 1e-3);
+
+            bool prepared = false;
+            try {
+                MCAmericanCashflowSimulation(product, source, data, paths, valuation, simulation, {}, nullptr, nullptr,
+                                             [&](const auto&) { prepared = true; });
+                FAIL() << "Expected ill-conditioned frozen risk rejection";
+            } catch (const ScriptError_& error) {
+                const std::string message = error.what();
+                ASSERT_NE(message.find("UnsupportedAmcIllConditionedStepRisk"), std::string::npos) << message;
+                ASSERT_NE(message.find(("2026-10-02 to " + Date::ToString(UNEQUAL_STEP_EXERCISE)).c_str()), std::string::npos) << message;
+                ASSERT_NE(message.find("second pivot / second state standard deviation="), std::string::npos) << message;
+                ASSERT_NE(message.find(", minimum="), std::string::npos) << message;
+            }
+            ASSERT_FALSE(prepared);
+        }
+    }
+}
+
+TEST(ScriptAmericanCashflowRiskTest, TestUnequalThreeBucketFrozenRiskMatchesSamePathsAboveConditioningLimit) {
+    const auto product = UnequalStepProduct();
+    const auto source = *ParseAmcSource(product);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = UNEQUAL_STEP_TODAY;
+    MonteCarloSettings_ simulation;
+    constexpr size_t training = 256, paths = 128;
+    simulation.lsmcTrainingPaths_ = training;
+    simulation.smooth_ = 0.01;
+    const double increment = 1.01 * UnequalStepBoundaryIncrement();
+    const double bump = increment * 1e-3;
+
+    for (const double rho : {-1.0, 1.0}) {
+        SCOPED_TRACE(rho);
+        const auto data = UnequalStepGsr(rho, increment, 0.7);
+        Vector_<> timeline;
+        Vector_<AAD::SampleDef_> definitions;
+        LsmcDiagnostics_ diagnostics;
+        MCAmericanCashflowSimulation(product, source, data, paths, valuation, simulation, {}, &diagnostics, nullptr,
+                                     [&](const PreparedScript_& prepared) {
+                                         timeline = prepared.TimeLine();
+                                         definitions = prepared.DefLine();
+                                     });
+        ASSERT_EQ(timeline, (Vector_<>{4.0, 5.0}));
+        ASSERT_EQ(diagnostics.events_.size(), 1u);
+        ASSERT_DOUBLE_EQ(diagnostics.events_[0].exerciseRate_, 1.0);
+        const auto frozen = MCSimulation<AAD::Number_>(product, data, paths, valuation, simulation);
+        ASSERT_GT(std::abs(frozen["g:slope:2026-10-02"]), 1.0);
+        const auto model = CreateModel<double>(data);
+        ASSERT_NO_FATAL_FAILURE(CheckFixedExerciseSlopeBumps(model.get(), timeline, definitions, simulation, frozen, training, paths, bump, false));
     }
 }

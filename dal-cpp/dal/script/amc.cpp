@@ -1022,6 +1022,21 @@ namespace Dal::Script {
             return CurvaturePlan(prepared, model, names);
         }
 
+        void ValidateTwoFactorFrozenStepRisk(const AAD::GSR_<double>& model) {
+            if (const auto singular = model.FirstSingularGaussianStep())
+                THROW2("UnsupportedAmcSingularStepRisk: two-factor EXERCISE INTO Frozen AAD includes all g inputs and requires full-rank "
+                       "Gaussian steps; singular step " +
+                           Date::ToString(singular->first) + " to " + Date::ToString(singular->second),
+                       ScriptError_);
+            if (const auto illConditioned = model.FirstIllConditionedGaussianStep())
+                THROW2("UnsupportedAmcIllConditionedStepRisk: two-factor EXERCISE INTO Frozen AAD cannot resolve the discount direction's "
+                       "g sensitivities for step " +
+                           Date::ToString(illConditioned->start_) + " to " + Date::ToString(illConditioned->end_) +
+                           "; second pivot / second state standard deviation=" + String::FromDouble(illConditioned->relativePivot_) +
+                           ", minimum=" + String::FromDouble(model.MinimumDiscountDirectionRelativePivot()),
+                       ScriptError_);
+        }
+
         SimResults_ PriceCashflows(const ScriptProductData_& lowered,
                                    const AmcSource_& source,
                                    const Position_& position,
@@ -1036,13 +1051,8 @@ namespace Dal::Script {
             const auto prepared = PrepareScript(lowered, model, settings, simulation, {}, contract);
             const auto names = Vector::Join(model->ParameterLabels(), prepared.ConstVarNames());
             auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
-            if (simulation.enableAad_ && model->NumFactors() == 2) {
-                if (const auto singular = model->FirstSingularGaussianStep())
-                    THROW2("UnsupportedAmcSingularStepRisk: two-factor EXERCISE INTO Frozen AAD includes all g inputs and requires full-rank "
-                           "Gaussian steps; singular step " +
-                               Date::ToString(singular->first) + " to " + Date::ToString(singular->second),
-                           ScriptError_);
-            }
+            if (simulation.enableAad_ && model->NumFactors() == 2)
+                ValidateTwoFactorFrozenStepRisk(*model);
             const auto plan = Plan(prepared, source, position, model->NumFactors());
             if (onPrepared)
                 onPrepared(prepared);
