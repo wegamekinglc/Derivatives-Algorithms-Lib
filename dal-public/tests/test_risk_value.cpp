@@ -281,3 +281,40 @@ TEST(RiskValueTest, TestCoincidentLabelsRetainIndependentColumnsAndExpiredResult
     ASSERT_EQ(zero.Provenance().method_, String_("Expired"));
     ASSERT_TRUE(zero.Provenance().execution_->allExpired_);
 }
+
+TEST(RiskValueTest, TestPhysicalAmcNamedGsrProjectsFullRankRiskAndRejectsCurveOnlyRiskOnSingularSteps) {
+    using namespace Dal;
+    const Date_ today(2026, 10, 2), first(2027, 10, 4), payment(2028, 10, 4);
+    const auto product =
+        NewScriptProduct("physical", {Cell_("STREAM Swap"), Cell_(first), Cell_(payment)}, {"USD", "EXERCISE INTO Swap", "Swap PAYS 0.03"});
+    const auto curve = NewGSRCurveData("curve", today, "USD", {today, payment}, {0.0, -0.06}, {}, {});
+    MultiFactorGSRVolSettings_ vol;
+    vol.factorNames_ = {"level", "slope"};
+    vol.gKnotDates_ = vol.hKnotDates_ = {today};
+    vol.gValues_ = Matrix_<>(2, 1, 0.02);
+    vol.hValues_ = Matrix_<>(2, 1, 1.0);
+    vol.hValues_(1, 0) = -0.4;
+    vol.correlations_ = Matrix_<>(2, 2, 1.0);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    MonteCarloSettings_ simulation;
+    simulation.enableAad_ = true;
+    Script::RiskRequest_ request;
+    request.inputs_ = {"model:0"};
+    const auto model = [&] { return NewMultiFactorGSRModelData("rates", curve, NewMultiFactorGSRVolData("vol", vol)); };
+    const auto singular = model();
+    ASSERT_GT(ValueByMonteCarlo(product, singular, 1024, valuation).at("PV"), 0.0);
+    try {
+        static_cast<void>(ValueByMonteCarloWithRisk(product, singular, 1024, request, valuation, simulation));
+        FAIL() << "Expected singular-step rejection";
+    } catch (const ScriptError_& error) {
+        ASSERT_NE(std::string(error.what()).find("UnsupportedAmcSingularStepRisk"), std::string::npos);
+    }
+    vol.correlations_(0, 1) = vol.correlations_(1, 0) = 0.35;
+    const auto fullRank = model();
+    const auto pv = ValueByMonteCarlo(product, fullRank, 1024, valuation).at("PV");
+    const auto valued = ValueByMonteCarloWithRisk(product, fullRank, 1024, request, valuation, simulation);
+    ASSERT_EQ(valued.InputAxis().front().label_, "logdf:OIS:2028-10-04");
+    ASSERT_NEAR(valued.Values().front(), pv, 1e-12);
+    ASSERT_NEAR(valued.Jacobian()(0, 0), pv, 1e-12);
+}

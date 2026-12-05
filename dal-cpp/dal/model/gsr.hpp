@@ -1,10 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -30,6 +32,7 @@ namespace Dal::AAD {
             Vector_<T_> discountNormals_;
             T_ a_ = T_(0.0);
             bool advances_ = false;
+            bool checkDiscountDirectionCondition_ = false;
             Vector_<T_> hybridStateVol_;
             Vector_<T_> hybridNormals_;
             T_ hybridDrift_ = T_(0.0);
@@ -335,20 +338,187 @@ namespace Dal::AAD {
             addPieces(&hValues_, hTimes_, "H:");
         }
 
-        void ComputeStep(double previous, double current, Step_* step) const {
-            const auto variance = StateVariance(previous, current);
-            const auto covariance = StateDiscountCovariance(previous, current);
-            step->lower_ = CovarianceFactor(variance);
-            step->loading_ = BondLoading(previous, current);
-            step->discountNormals_ = Vector_<T_>(NumFactors(), T_(0.0));
-            for (size_t i = 0; i < NumFactors(); ++i) {
-                T_ residual = covariance[i];
-                for (size_t j = 0; j < i; ++j)
-                    residual -= step->lower_(static_cast<int>(i), static_cast<int>(j)) * step->discountNormals_[j];
-                const T_ diagonal = step->lower_(static_cast<int>(i), static_cast<int>(i));
-                if (Value(diagonal) > 0.0)
-                    step->discountNormals_[i] = residual / diagonal;
+        [[nodiscard]] static double DifferenceOfProducts(double a, double b, double c, double d) {
+            const double product = c * d;
+            return std::fma(a, b, -product) - std::fma(c, d, -product);
+        }
+
+        struct ProjectionReference_ {
+            double scaleA_, scaleB_, a_, b_, ratio_;
+            size_t segment_;
+        };
+
+        struct ProjectionSegment_ {
+            T_ a_, b_, centered_;
+            double width_;
+            size_t gPiece_;
+        };
+
+        struct ProjectionRow_ {
+            Vector_<ProjectionSegment_> segments_;
+            T_ ratio_, amplitude_ = T_(1.0);
+        };
+
+        [[nodiscard]] ProjectionReference_ TwoFactorProjectionReference(const Vector_<>& knots) const {
+            std::array<double, 2> largest{};
+            size_t reference = 0;
+            for (size_t k = 0; k + 1 < knots.size(); ++k) {
+                const size_t piece = PieceAt(gTimes_, knots[k]);
+                if (Value(gValues_[0][piece]) > largest[0]) {
+                    largest[0] = Value(gValues_[0][piece]);
+                    reference = k;
+                }
+                largest[1] = std::max(largest[1], Value(gValues_[1][piece]));
             }
+            const auto scale = [](double largest) { return largest > 0.0 ? std::scalbn(1.0, std::ilogb(largest)) : 1.0; };
+            const double scaleA = scale(largest[0]), scaleB = scale(largest[1]);
+            const size_t piece = PieceAt(gTimes_, knots[reference]);
+            const double aRef = Value(gValues_[0][piece]) / scaleA;
+            const double bRef = Value(gValues_[1][piece]) / scaleB;
+            return {scaleA, scaleB, aRef, bRef, aRef > 0.0 ? bRef / aRef : 0.0, reference};
+        }
+
+        [[nodiscard]] static T_ EndpointDirection(const ProjectionSegment_& segment,
+                                                  const ProjectionSegment_& anchor,
+                                                  const ProjectionSegment_& pivot,
+                                                  const T_& determinant) {
+            if (segment.gPiece_ == anchor.gPiece_)
+                return T_(0.0);
+            if (segment.gPiece_ == pivot.gPiece_)
+                return T_(1.0);
+
+            const double a = Value(segment.a_), b = Value(segment.b_);
+            const double anchorA = Value(anchor.a_), anchorB = Value(anchor.b_);
+            const double pivotA = Value(pivot.a_), pivotB = Value(pivot.b_);
+            const double ratio = DifferenceOfProducts(anchorA, b, a, anchorB) / Value(determinant);
+            const double cofactor = DifferenceOfProducts(a, pivotB, pivotA, b) / Value(determinant);
+            const T_ deltaA = (segment.a_ - a) - ratio * (pivot.a_ - pivotA);
+            const T_ deltaB = (segment.b_ - b) - ratio * (pivot.b_ - pivotB);
+            // Expand around the base point so the anchor adjoints use a compensated determinant.
+            const T_ anchorDelta = anchorB * (anchor.a_ - anchorA) - anchorA * (anchor.b_ - anchorB);
+            return ratio + (anchor.a_ * deltaB - anchor.b_ * deltaA + cofactor * anchorDelta) / determinant;
+        }
+
+        static void NormalizeEndpointResidual(size_t reference, ProjectionRow_* row) {
+            const auto& anchor = row->segments_[reference];
+            const double a = Value(anchor.a_), b = Value(anchor.b_);
+            if (a == 0.0)
+                return;
+            const auto pivot = std::max_element(row->segments_.begin(), row->segments_.end(), [](const auto& lhs, const auto& rhs) {
+                return std::abs(Value(lhs.centered_)) < std::abs(Value(rhs.centered_));
+            });
+            if (Value(pivot->centered_) == 0.0)
+                return;
+
+            const double pivotA = Value(pivot->a_), pivotB = Value(pivot->b_);
+            const T_ determinant = DifferenceOfProducts(a, pivotB, pivotA, b) + (anchor.a_ - a) * pivot->b_ - (anchor.b_ - b) * pivot->a_ +
+                                   a * (pivot->b_ - pivotB) - b * (pivot->a_ - pivotA);
+            row->ratio_ = anchor.b_ / anchor.a_;
+            row->amplitude_ = determinant / anchor.a_;
+            // The signed amplitude changes the pivot size but cancels from the unit discount direction.
+            for (auto& segment : row->segments_)
+                segment.centered_ = EndpointDirection(segment, anchor, *pivot, determinant);
+        }
+
+        [[nodiscard]] ProjectionRow_ TwoFactorProjectionRow(const Vector_<>& knots, const ProjectionReference_& reference, bool endpoint) const {
+            const auto [scaleA, scaleB, aRef, bRef, ratio, anchor] = reference;
+            ProjectionRow_ row{{}, T_(ratio)};
+            row.segments_.reserve(knots.size() - 1);
+            for (size_t k = 0; k + 1 < knots.size(); ++k) {
+                const size_t piece = PieceAt(gTimes_, knots[k]);
+                const T_ a = gValues_[0][piece] / scaleA, b = gValues_[1][piece] / scaleB;
+                const double a0 = Value(a), b0 = Value(b);
+                // Center before projecting so proportional segments have a zero residual, even in a short step.
+                const double center = aRef > 0.0 ? DifferenceOfProducts(b0, aRef, a0, bRef) / aRef : b0;
+                const T_ centered = center + (b - b0) - ratio * (a - a0);
+                row.segments_.push_back({a, b, centered, knots[k + 1] - knots[k], piece});
+            }
+            if (endpoint)
+                NormalizeEndpointResidual(anchor, &row);
+            return row;
+        }
+
+        struct DiscountProjection_ {
+            T_ residualSq_ = T_(0.0), first_ = T_(0.0), residual_ = T_(0.0);
+        };
+
+        [[nodiscard]] DiscountProjection_ ProjectTwoFactorDiscount(const Vector_<>& knots,
+                                                                   const ProjectionRow_& row,
+                                                                   const T_& projection,
+                                                                   double first,
+                                                                   double common,
+                                                                   double independent,
+                                                                   double scaleB) const {
+            std::array<T_, 2> loading{T_(0.0), T_(0.0)};
+            DiscountProjection_ result;
+            for (size_t k = row.segments_.size(); k-- > 0;) {
+                const auto& [a, b, centered, width, piece] = row.segments_[k];
+                const T_ h0 = H(0, knots[k]), h1 = H(1, knots[k]);
+                const T_ mid0 = loading[0] + (0.5 * width) * h0, mid1 = loading[1] + (0.5 * width) * h1;
+                const T_ shared = common * (centered - projection * a), separate = independent * b;
+                const T_ discountShared = first * a * mid0 + (common * scaleB) * b * mid1;
+                const T_ discountSeparate = scaleB * separate * mid1;
+                result.residualSq_ += width * (shared * shared + separate * separate);
+                result.first_ += width * a * discountShared;
+                result.residual_ += width * (shared * discountShared + separate * discountSeparate);
+                loading[0] += width * h0;
+                loading[1] += width * h1;
+            }
+            return result;
+        }
+
+        void ComputeTwoFactorProjection(double previous, double current, Step_* step) const {
+            const auto knots = IntervalKnots(previous, current);
+            const auto reference = TwoFactorProjectionReference(knots);
+            const double driverA = factorLower_(0, 0), common = factorLower_(1, 0);
+            const double covariance = correlations_(1, 0);
+            const double determinant = DifferenceOfProducts(correlations_(0, 0), correlations_(1, 1), covariance, covariance);
+            const double independent = std::sqrt(std::max(0.0, determinant)) / driverA;
+            const auto row = TwoFactorProjectionRow(knots, reference, independent == 0.0);
+            // At endpoint correlation with two g buckets the normalized slope direction uses only fixed 0/1 coordinates.
+            step->checkDiscountDirectionCondition_ = independent > 0.0 || row.segments_.back().gPiece_ - row.segments_.front().gPiece_ > 1;
+            T_ normSq(0.0), cross(0.0);
+            for (const auto& segment : row.segments_) {
+                normSq += segment.width_ * segment.a_ * segment.a_;
+                cross += segment.width_ * segment.a_ * segment.centered_;
+            }
+            const bool hasFirst = Value(normSq) > 0.0;
+            const T_ firstNorm = hasFirst ? T_(Dal::sqrt(normSq)) : T_(0.0);
+            const T_ projection = hasFirst ? T_(cross / normSq) : T_(0.0);
+            const double first = driverA * reference.scaleA_, scaleB = reference.scaleB_;
+            const auto discount = ProjectTwoFactorDiscount(knots, row, projection, first, common, independent, scaleB);
+            step->lower_ = Matrix_<T_>(2, 2, T_(0.0));
+            step->lower_(0, 0) = first * firstNorm;
+            step->lower_(1, 0) = (common * scaleB) * (row.ratio_ + row.amplitude_ * projection) * firstNorm;
+            if (hasFirst)
+                step->discountNormals_[0] = discount.first_ / firstNorm;
+            if (Value(discount.residualSq_) > 0.0) {
+                const T_ residualNorm = Dal::sqrt(discount.residualSq_);
+                const double sign = Value(row.amplitude_) < 0.0 ? -1.0 : 1.0;
+                step->lower_(1, 1) = (scaleB * sign) * row.amplitude_ * residualNorm;
+                step->discountNormals_[1] = sign * discount.residual_ / residualNorm;
+            } else {
+                REQUIRE(Value(discount.residual_) == 0.0, "InvalidCovariance: inconsistent null discount pivot");
+            }
+        }
+
+        void ComputeStep(double previous, double current, Step_* step) const {
+            step->discountNormals_ = Vector_<T_>(NumFactors(), T_(0.0));
+            if (NumFactors() == 2)
+                ComputeTwoFactorProjection(previous, current, step);
+            else {
+                const auto covariance = StateDiscountCovariance(previous, current);
+                step->lower_ = CovarianceFactor(StateVariance(previous, current));
+                for (size_t i = 0; i < NumFactors(); ++i) {
+                    T_ residual = covariance[i];
+                    for (size_t j = 0; j < i; ++j)
+                        residual -= step->lower_(static_cast<int>(i), static_cast<int>(j)) * step->discountNormals_[j];
+                    const T_ diagonal = step->lower_(static_cast<int>(i), static_cast<int>(i));
+                    if (Value(diagonal) > 0.0)
+                        step->discountNormals_[i] = residual / diagonal;
+                }
+            }
+            step->loading_ = BondLoading(previous, current);
             step->a_ = LogDF(current) - LogDF(previous);
             step->a_ += Dot(step->loading_, DiscountedStateMean(previous));
             step->a_ -= 0.5 * Quadratic(step->loading_, StateVariance(0.0, previous));
@@ -825,18 +995,52 @@ namespace Dal::AAD {
         }
 
     public:
-        [[nodiscard]] bool HasPositiveGaussianPivots() const {
-            for (const auto& step : steps_) {
-                if (!step.advances_)
-                    continue;
-                for (int i = 0; i < step.lower_.Rows(); ++i) {
-                    const double pivot = Value(step.lower_(i, i));
-                    if (!std::isfinite(pivot) || pivot <= 0.0)
-                        return false;
+        [[nodiscard]] std::optional<std::pair<Date_, Date_>> FirstSingularGaussianStep() const {
+            double previous = 0.0;
+            for (size_t sample = 0; sample < steps_.size(); ++sample) {
+                const auto& step = steps_[sample];
+                const double current = productTimeLine_[sample];
+                if (step.advances_) {
+                    for (int i = 0; i < step.lower_.Rows(); ++i) {
+                        const double pivot = Value(step.lower_(i, i));
+                        if (!std::isfinite(pivot) || pivot <= 0.0)
+                            return std::pair{DateAt(previous), DateAt(current)};
+                    }
                 }
+                previous = current;
             }
-            return true;
+            return std::nullopt;
         }
+
+        [[nodiscard]] bool HasPositiveGaussianPivots() const { return !FirstSingularGaussianStep(); }
+
+        struct IllConditionedGaussianStep_ {
+            Date_ start_, end_;
+            double relativePivot_;
+        };
+
+        [[nodiscard]] static double MinimumDiscountDirectionRelativePivot() {
+            // Normalization amplifies rounding by the inverse angle between the scaled state rows.
+            return 8.0 * std::sqrt(std::numeric_limits<double>::epsilon());
+        }
+
+        [[nodiscard]] std::optional<IllConditionedGaussianStep_> FirstIllConditionedGaussianStep() const {
+            const double minimum = MinimumDiscountDirectionRelativePivot();
+            for (size_t i = 0; i < steps_.size(); ++i) {
+                const auto& step = steps_[i];
+                if (!step.checkDiscountDirectionCondition_)
+                    continue;
+                const double second = Value(step.lower_(1, 1));
+                if (second <= 0.0)
+                    continue;
+                const double relative = second / std::hypot(Value(step.lower_(1, 0)), second);
+                if (relative < minimum)
+                    return IllConditionedGaussianStep_{DateAt(i == 0 ? 0.0 : productTimeLine_[i - 1]), DateAt(productTimeLine_[i]), relative};
+            }
+            return std::nullopt;
+        }
+
+        [[nodiscard]] const Vector_<String_>& FactorNames() const { return factorNames_; }
 
         [[nodiscard]] size_t SimDim() const override {
             return productTimeLine_.empty() ? 0 : NumFactors() * (productTimeLine_.size() - static_cast<size_t>(productTimeLine_.front() == 0.0));
@@ -846,34 +1050,40 @@ namespace Dal::AAD {
                     "InvalidGSRPath: Gaussian or scenario dimension mismatch");
             if (path->empty())
                 return;
-            const auto ignoreState = [](size_t, const T_*) {};
-            if (NumFactors() == 1) {
-                T_ state(0.0);
-                GeneratePathWithState(gaussian, path, &state, 0, ignoreState);
-            } else {
-                auto& state = (*path)[0].modelScratch_;
-                state.Resize(NumFactors());
-                // First-sample bond caching shares this vector; establish capacity before taking state pointers.
-                state.reserve(NumFactors() + (reuseBonds_[0] ? bonds_[0].size() : 0));
-                std::fill(state.begin(), state.end(), T_(0.0));
-                GeneratePathWithState(gaussian, path, &state[0], NumFactors(), ignoreState);
-            }
+            GenerateObservedPath(gaussian, path, [](size_t, const T_*) {});
         }
 
         void GenerateAmcPath(const Vector_<>& gaussian, Scenario_<T_>* path, const Vector_<size_t>& stateSamples, Vector_<T_>* states) const {
-            REQUIRE(NumFactors() == 1 && gaussian.size() == SimDim() && path && path->size() == productTimeLine_.size() && states,
-                    "InvalidGSRPath: AMC requires a single factor and a matching scenario");
+            const size_t factors = NumFactors();
+            REQUIRE(factors <= 2 && gaussian.size() == SimDim() && path && path->size() == productTimeLine_.size() && states,
+                    "InvalidGSRPath: AMC requires one or two factors and a matching scenario");
             REQUIRE(stateSamples.empty() || stateSamples.back() < path->size(), "InvalidGSRPath: AMC state sample outside the timeline");
-            states->Resize(stateSamples.size());
-            T_ state(0.0);
+            states->Resize(stateSamples.size() * factors);
+            if (path->empty())
+                return;
             size_t slot = 0;
-            const auto recordState = [&](size_t sample, const T_* factor) {
-                if (slot < stateSamples.size() && stateSamples[slot] == sample) {
-                    (*states)[slot] = *factor;
+            GenerateObservedPath(gaussian, path, [&](size_t sample, const T_* state) {
+                while (slot < stateSamples.size() && stateSamples[slot] == sample) {
+                    std::copy_n(state, factors, states->begin() + slot * factors);
                     ++slot;
                 }
-            };
-            GeneratePathWithState(gaussian, path, &state, 0, recordState);
+            });
+        }
+
+    private:
+        template <class F_> void GenerateObservedPath(const Vector_<>& gaussian, Scenario_<T_>* path, const F_& observe) const {
+            const size_t factors = NumFactors();
+            if (factors == 1) {
+                T_ state(0.0);
+                GeneratePathWithState(gaussian, path, &state, 0, observe);
+            } else {
+                auto& state = (*path)[0].modelScratch_;
+                state.Resize(factors);
+                // First-sample bond caching shares this vector; establish capacity before taking state pointers.
+                state.reserve(factors + (reuseBonds_[0] ? bonds_[0].size() : 0));
+                std::fill(state.begin(), state.end(), T_(0.0));
+                GeneratePathWithState(gaussian, path, &state[0], factors, observe);
+            }
         }
     };
 } // namespace Dal::AAD

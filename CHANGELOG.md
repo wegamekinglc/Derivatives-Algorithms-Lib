@@ -16,6 +16,13 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-05
+
+- Physically settled European and Bermudan swaptions support two-factor GSR
+  through the existing C++, Python and Excel Monte Carlo entry points, with
+  hard exercise, held-out diagnostics and frozen first-order AAD on full-rank
+  simulation grids. [Physical exercise](docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows)
+
 ## 2026-12-01
 
 - Curve risk for same-currency portfolios supports multiple forecast tenors
