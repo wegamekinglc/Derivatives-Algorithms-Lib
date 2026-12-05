@@ -261,6 +261,23 @@ for numerical failure details. `GET.PRICE` returns the price per unit on
 success and an error on failure. See the
 [market local volatility method](../methodology/pde/early-exercise.md#market-local-volatility).
 
+For quote risk, call
+`MARKETIVEARLYEXERCISEPDEQUOTERISKREQUEST.NEW(name,contract,snapshot,grid,quote_steps,budget,[dates],[settings])`.
+Use the certified snapshot and the Dupire **request** handle. Supply
+`quote_steps` as two columns with quote ID and original-unit step, and
+`budget` as key and value columns. Both ranges omit headers. The five
+required keys take positive exact integers and are described in the
+[quote-risk method](../methodology/pde/early-exercise.md#market-quote-risk).
+
+Evaluate with `MARKETIVEARLYEXERCISEPDEQUOTERISKRESULT.NEW(name,request)`.
+`GET.SUMMARY` returns the base PV and status, `GET.EXECUTION` returns the
+admitted and actual work, and `GET.TIMEGRID` returns the common timeline.
+`GET.ROWS` returns one row per selected quote in original market row order.
+Each row has full- and half-step results with prices in per-unit PV and
+slopes in PV per `decimal_iv` or `premium`. A failed side and its missing
+central slope spill as zero-length text. Its successful opposite side
+spills as a number. True zero prices and slopes also spill as numbers.
+
 ## Owning early-exercise PDE risk
 
 `EARLYEXERCISEPDERISKREQUEST.NEW(name,valuation,risk)` copies a price-request

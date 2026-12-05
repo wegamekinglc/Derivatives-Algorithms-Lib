@@ -206,6 +206,33 @@ TEST(ExcelEarlyExercisePdeTest, TestOwningMarketIvGridAndDetachedDiagnostics) {
           MarketIvEarlyExercisePdeResult_Get_ExerciseLevels, MarketIvEarlyExercisePdeResult_Get_Steps, MarketIvEarlyExercisePdeResult_Get_Failure})
         ASSERT_NO_THROW(getter(priced, &table));
 
+    Handle_<StorableMarketIvCalibrationSnapshot_> snapshot(new StorableMarketIvCalibrationSnapshot_("snapshot", fit.Snapshot()));
+    Handle_<StorableMarketIvDupireRequest_> gridRequest(new StorableMarketIvDupireRequest_("grid-request", source->val_.Request()));
+    const auto limits = Rows({{"max_refits", 4.},
+                              {"max_rollbacks", 5.},
+                              {"max_model_row_evaluations", 20000000.},
+                              {"max_grid_work_units", 10000000.},
+                              {"max_peak_numeric_bytes", 100000000.}});
+    Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskRequest_> riskRequest;
+    MarketIvEarlyExercisePdeQuoteRiskRequest_New("risk", contract, snapshot, gridRequest, Rows({{"atm", .25}}), limits, {}, settings, &riskRequest);
+    ASSERT_THROW(MarketIvEarlyExercisePdeQuoteRiskRequest_New("bad", contract, snapshot, gridRequest, Rows({{"atm", true}}), limits, {}, settings,
+                                                              &riskRequest),
+                 Exception_);
+    snapshot.reset();
+    gridRequest.reset();
+    Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_> risk;
+    MarketIvEarlyExercisePdeQuoteRiskResult_New("risk-result", riskRequest, &risk);
+    riskRequest.reset();
+    MarketIvEarlyExercisePdeQuoteRiskResult_Get_Rows(risk, &table);
+    ASSERT_EQ(table.Rows(), 2);
+    ASSERT_EQ(Cell::ToString(table(1, 2)), "decimal_iv");
+    ASSERT_TRUE(Cell::IsDouble(table(1, 5)));
+    ASSERT_TRUE(Cell::IsEmpty(table(1, 6)));
+    ASSERT_TRUE(Cell::IsEmpty(table(1, 7)));
+    MarketIvEarlyExercisePdeQuoteRiskResult_Get_Summary(risk, &table);
+    ASSERT_EQ(Cell::ToString(table(1, 1)), "PARTIAL");
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(table(2, 1)), price);
+
     EarlyExercisePdeSettings_New("limited", Rows({{"max_work_units", 0.}}), &settings);
     MarketIvEarlyExercisePdeRequest_New("limited", contract, source, {}, settings, {}, &request);
     MarketIvEarlyExercisePdeResult_New("failed", request, &priced);

@@ -10,6 +10,7 @@
 #include <dal/math/pde/earlyexercisepdeinternal.hpp>
 #include <dal/math/pde/marketivearlyexercisepde.hpp>
 #include <dal/model/marketivlocalvolinternal.hpp>
+#include <dal/model/surface/marketivsurfaceinternal.hpp>
 #include <dal/storage/canonicaljson_internal.hpp>
 
 namespace Dal {
@@ -22,6 +23,7 @@ namespace Dal::PDE {
     namespace {
         using Status_ = EarlyExercisePdeStatus_::Value_;
         using Kind_ = EarlyExercisePdeLevelKind_::Value_;
+        using EarlyExercisePdeInternal::MarketPlan_;
         using EarlyExercisePdeInternal::PlanCounts_;
         using EarlyExercisePdeInternal::PlanStep_;
 
@@ -471,7 +473,7 @@ namespace Dal::PDE {
         struct StorageLayout_ {
             size_t levels_, regions_, payload_, workspace_;
         };
-        StorageLayout_ AdmitStorage(const EarlyExercisePdeRequest_& r, const PlanCounts_& counts) {
+        StorageLayout_ RollbackLayout(const EarlyExercisePdeRequest_& r, const PlanCounts_& counts) {
             const size_t n = r.settings_.gridPoints_, m = counts.steps_, c = r.market_.carry_.size(), d = r.contract_.exerciseDates_.size();
             const size_t levels = American(r) ? Add(m, 1) : d;
             const size_t regions = Multiply(levels - 1, (n + 1) / 2);
@@ -480,9 +482,13 @@ namespace Dal::PDE {
                         Multiply(64, levels)),
                     Multiply(32, regions));
             const size_t workspace = Add(Add(Add(Add(4096, Multiply(256, n)), Multiply(64, m + 1)), Multiply(64, c)), Multiply(16, d));
-            Budget(payload, r.settings_.numericPayloadBudgetBytes_, "numeric_payload_budget_bytes");
-            Budget(workspace, r.settings_.workspaceBudgetBytes_, "workspace_budget_bytes");
             return {levels, regions, payload, workspace};
+        }
+        StorageLayout_ AdmitStorage(const EarlyExercisePdeRequest_& r, const PlanCounts_& counts) {
+            const auto layout = RollbackLayout(r, counts);
+            Budget(layout.payload_, r.settings_.numericPayloadBudgetBytes_, "numeric_payload_budget_bytes");
+            Budget(layout.workspace_, r.settings_.workspaceBudgetBytes_, "workspace_budget_bytes");
+            return layout;
         }
     } // namespace
 
@@ -634,24 +640,30 @@ namespace Dal::PDE {
             }
             return result;
         }
-        ResolvedMarketRequest_ ResolveMarketRequest(const MarketIvEarlyExercisePdeRequest_& input) {
-            ValidateContract(input.contract_);
-            ValidateEarlyExercisePdeSettings(input.settings_);
-            MarketIvLocalVolDetail::ValidateGrid(input.grid_);
-            const auto& market = input.grid_.Snapshot().Request().market_;
-            const auto& c = input.contract_;
+        ResolvedMarketRequest_ ResolveMarketRequest(const EarlyExercisePdeContract_& c,
+                                                    const MarketIvMarket_& market,
+                                                    const Vector_<>& times,
+                                                    const EarlyExercisePdeSettings_& settings) {
+            ValidateContract(c);
+            ValidateEarlyExercisePdeSettings(settings);
             Check(c.evaluationDate_ == market.EvaluationDate(), "contract.evaluation_date", "must equal the market evaluation date");
-            Check(Years(c.maturityDate_, c.evaluationDate_) <= input.grid_.Request().times_.back(), "contract.maturity_date",
+            Check(Years(c.maturityDate_, c.evaluationDate_) <= times.back(), "contract.maturity_date",
                   "must be within the local-volatility time grid");
             const size_t intervals = CarryIntervals(market, c.maturityDate_);
             const size_t carryBytes =
                 market.IsFlatCarry() ? 0 : Add(sizeof(MarketIvLocalVolDetail::Carry_), Multiply(Add(market.Terms().size(), 1), 3 * sizeof(double)));
             const size_t payload = Add(Multiply(c.exerciseDates_.size(), sizeof(Date_)), Multiply(intervals, sizeof(EarlyExercisePdeCarrySegment_)));
             const size_t workspace = Add(sizeof(EarlyExercisePdeRequest_), Add(payload, carryBytes));
-            Budget(workspace, input.settings_.workspaceBudgetBytes_, "workspace_budget_bytes");
-            EarlyExercisePdeRequest_ resolved{c, MarketCarry(market, c, intervals), input.settings_};
+            Budget(workspace, settings.workspaceBudgetBytes_, "workspace_budget_bytes");
+            EarlyExercisePdeRequest_ resolved{c, MarketCarry(market, c, intervals), settings};
             ValidateEarlyExercisePdeRequest(resolved);
             return {std::move(resolved), workspace};
+        }
+        ResolvedMarketRequest_ ResolveMarketRequest(const MarketIvEarlyExercisePdeRequest_& input) {
+            ValidateContract(input.contract_);
+            ValidateEarlyExercisePdeSettings(input.settings_);
+            MarketIvLocalVolDetail::ValidateGrid(input.grid_);
+            return ResolveMarketRequest(input.contract_, input.grid_.Snapshot().Request().market_, input.grid_.Request().times_, input.settings_);
         }
 
         struct LocalVolWeights_ {
@@ -718,20 +730,16 @@ namespace Dal::PDE {
             counts->base_ += static_cast<int>(base);
             return static_cast<int>(base);
         }
+        double MaxMarketVol(const LocalVolSurfaceData_& surface) { return *std::max_element(surface.vols_.begin(), surface.vols_.end()); }
+        size_t MarketOperatorBytes(const Vector_<MarketAnchor_>& anchors, size_t nodes);
         struct MarketOperator_ {
             const LocalVolSurfaceData_& surface_;
-            const Vector_<MarketAnchor_> anchors_;
-            const double maxVol_;
+            const Vector_<MarketAnchor_>& anchors_;
+            double maxVol_;
             Vector_<LocalVolWeights_> spots_;
             size_t planned_ = 0, evaluated_ = 0;
 
-            MarketOperator_(const EarlyExercisePdeRequest_& r, const LocalVolSurfaceData_& surface)
-                : surface_(surface), anchors_(MarketAnchors(r, surface.times_)),
-                  maxVol_(*std::max_element(surface.vols_.begin(), surface.vols_.end())) {}
-
-            size_t WorkspaceBytes(size_t nodes) const {
-                return Add(sizeof(*this), Add(CapacityBytes(anchors_), Multiply(nodes - 2, sizeof(LocalVolWeights_))));
-            }
+            size_t WorkspaceBytes(size_t nodes) const { return MarketOperatorBytes(anchors_, nodes); }
             void PrepareSpots(int nodes, double upper) {
                 spots_.reserve(nodes - 2);
                 for (int i = 1; i < nodes - 1; ++i)
@@ -741,6 +749,9 @@ namespace Dal::PDE {
                 return Interpolate(spots_[node - 1], [&](int row) { return Interpolate(time, [&](int col) { return surface_.vols_(row, col); }); });
             }
         };
+        size_t MarketOperatorBytes(const Vector_<MarketAnchor_>& anchors, size_t nodes) {
+            return Add(sizeof(MarketOperator_), Add(CapacityBytes(anchors), Multiply(nodes - 2, sizeof(LocalVolWeights_))));
+        }
         double MarketDiagonal(const EarlyExercisePdeCarrySegment_& segment, int nodes, double vol) {
             const double scaledVol = vol * (nodes - 2);
             const double drift = (segment.rate_ - segment.dividendYield_) * (nodes - 2);
@@ -760,19 +771,19 @@ namespace Dal::PDE {
             --counts->damping_;
             return 1;
         }
-        template <class F_> PlanCounts_ PlanMarket(const EarlyExercisePdeRequest_& r, const MarketOperator_& market, F_ emit) {
+        template <class F_> PlanCounts_ PlanMarket(const EarlyExercisePdeRequest_& r, const Vector_<MarketAnchor_>& anchors, double maxVol, F_ emit) {
             PlanCounts_ counts;
             const auto& s = r.settings_;
             int carry = static_cast<int>(r.market_.carry_.size()) - 1;
             const int dampingIntervals = s.theta_ == 0.5 ? s.rannacherIntervals_ : 0;
             int damping = dampingIntervals;
-            for (size_t i = market.anchors_.size() - 1; i > 0; --i) {
-                const auto& high = market.anchors_[i];
-                const auto& low = market.anchors_[i - 1];
+            for (size_t i = anchors.size() - 1; i > 0; --i) {
+                const auto& high = anchors[i];
+                const auto& low = anchors[i - 1];
                 if (high.date_)
                     PreviousCarry(r.market_, *high.date_, &carry);
                 const auto& segment = r.market_.carry_[carry];
-                const double bound = MarketDiagonal(segment, s.gridPoints_, market.maxVol_);
+                const double bound = MarketDiagonal(segment, s.gridPoints_, maxVol);
                 const int base = MarketIntervalSteps(r, low, high, &counts);
                 for (int b = 0; b < base; ++b) {
                     const auto step = BaseStep(low.time_, high.time_, b, base, carry, &damping, &counts, s.theta_);
@@ -783,6 +794,12 @@ namespace Dal::PDE {
                     damping = dampingIntervals;
             }
             return counts;
+        }
+        MarketPlan_ MakeMarketPlan(const EarlyExercisePdeRequest_& r, const Vector_<MarketAnchor_>& anchors, double vol, PlanCounts_ counts) {
+            MarketPlan_ plan{counts, {}};
+            plan.steps_.reserve(counts.steps_);
+            PlanMarket(r, anchors, vol, [&](const PlanStep_& step) { plan.steps_.push_back(step); });
+            return plan;
         }
 
         struct RollbackOutput_ {
@@ -1403,43 +1420,55 @@ namespace Dal::PDE {
                 return plan;
             }
             template <bool MARKET>
-            PlanCounts_ CountRollbackSteps(const EarlyExercisePdeRequest_& r, const Plan_* fixed, MarketOperator_* market, size_t maxCoefficients) {
+            PlanCounts_ CountRollbackSteps(const EarlyExercisePdeRequest_& r,
+                                           const Plan_* fixed,
+                                           MarketOperator_* market,
+                                           size_t maxCoefficients,
+                                           const MarketPlan_* marketPlan) {
                 if constexpr (MARKET) {
                     const size_t interior = r.settings_.gridPoints_ - 2;
-                    return PlanMarket(r, *market, [&](const PlanStep_& step) {
+                    const auto count = [&](const PlanStep_& step) {
                         market->planned_ = Add(market->planned_, Multiply(interior, step.theta_ < 1.0 ? 2 : 1));
                         Budget(market->planned_, maxCoefficients, "max_coefficient_evaluations");
-                    });
+                    };
+                    if (marketPlan) {
+                        for (const auto& step : marketPlan->steps_)
+                            count(step);
+                        return marketPlan->counts_;
+                    }
+                    return PlanMarket(r, market->anchors_, market->maxVol_, count);
                 } else
                     return ScenarioCounts(r, fixed);
             }
             template <bool MARKET>
-            Vector_<PlanStep_> RollbackPlan(const EarlyExercisePdeRequest_& r, int steps, bool fixed, MarketOperator_* market) {
+            Vector_<PlanStep_> RollbackPlan(const EarlyExercisePdeRequest_& r, PlanCounts_ counts, bool fixed, MarketOperator_* market) {
                 if constexpr (MARKET) {
-                    Vector_<PlanStep_> plan;
-                    plan.reserve(steps);
-                    PlanMarket(r, *market, [&](const PlanStep_& step) { plan.push_back(step); });
                     market->PrepareSpots(r.settings_.gridPoints_, *r.settings_.upper_);
-                    return plan;
+                    return fixed ? Vector_<PlanStep_>() : MakeMarketPlan(r, market->anchors_, market->maxVol_, counts).steps_;
                 } else
-                    return SinglePlan(r, steps, fixed);
+                    return SinglePlan(r, counts.steps_, fixed);
+            }
+            StorageLayout_ MarketRollbackLayout(
+                const EarlyExercisePdeRequest_& r, const PlanCounts_& counts, size_t operatorBytes, size_t preparationBytes, size_t resolvedBytes) {
+                auto layout = RollbackLayout(r, counts);
+                layout.payload_ = Add(layout.payload_, sizeof(MarketIvEarlyExercisePdeResult_) - sizeof(EarlyExercisePdeResult_));
+                layout.workspace_ = std::max(preparationBytes, Add(layout.workspace_, Add(operatorBytes, resolvedBytes)));
+                return layout;
             }
             template <bool MARKET>
             StorageLayout_ RollbackStorage(const EarlyExercisePdeRequest_& r,
                                            const PlanCounts_& counts,
                                            const MarketOperator_* market,
                                            size_t preparationBytes,
-                                           size_t resolvedBytes,
-                                           size_t resultExtra) {
-                auto layout = AdmitStorage(r, counts);
+                                           size_t resolvedBytes) {
                 if constexpr (MARKET) {
-                    layout.payload_ = Add(layout.payload_, resultExtra);
-                    layout.workspace_ =
-                        std::max(preparationBytes, Add(layout.workspace_, Add(market->WorkspaceBytes(r.settings_.gridPoints_), resolvedBytes)));
+                    const auto layout =
+                        MarketRollbackLayout(r, counts, market->WorkspaceBytes(r.settings_.gridPoints_), preparationBytes, resolvedBytes);
                     Budget(layout.payload_, r.settings_.numericPayloadBudgetBytes_, "numeric_payload_budget_bytes");
                     Budget(layout.workspace_, r.settings_.workspaceBudgetBytes_, "workspace_budget_bytes");
+                    return layout;
                 }
-                return layout;
+                return AdmitStorage(r, counts);
             }
         } // namespace
 
@@ -1511,7 +1540,8 @@ namespace Dal::PDE {
                                                const RollbackControl_* control = nullptr,
                                                MarketOperator_* market = nullptr,
                                                size_t maxCoefficients = 0,
-                                               size_t preparationBytes = 0);
+                                               size_t preparationBytes = 0,
+                                               const MarketPlan_* marketPlan = nullptr);
             static void SanitizePrice(EarlyExercisePdeResult_* result, const RollbackControl_* control);
         };
     } // namespace EarlyExercisePdeInternal
@@ -1522,14 +1552,15 @@ namespace Dal::PDE {
                                                                          const RollbackControl_* control,
                                                                          MarketOperator_* market,
                                                                          size_t maxCoefficients,
-                                                                         size_t preparationBytes) {
+                                                                         size_t preparationBytes,
+                                                                         const MarketPlan_* marketPlan) {
         const size_t n = input.settings_.gridPoints_;
-        const auto counts = CountRollbackSteps<MARKET>(input, fixed, market, maxCoefficients);
+        const auto counts = CountRollbackSteps<MARKET>(input, fixed, market, maxCoefficients, marketPlan);
         Budget(counts.steps_, input.settings_.maxActualSteps_, "max_actual_steps");
         const size_t m = counts.steps_;
         const size_t resolvedBytes = MARKET ? ResolvedWorkspaceBytes(input) : 0;
         constexpr size_t resultExtra = MARKET ? sizeof(MarketIvEarlyExercisePdeResult_) - sizeof(EarlyExercisePdeResult_) : 0;
-        const auto layout = RollbackStorage<MARKET>(input, counts, market, preparationBytes, resolvedBytes, resultExtra);
+        const auto layout = RollbackStorage<MARKET>(input, counts, market, preparationBytes, resolvedBytes);
         const size_t levels = layout.levels_, regions = layout.regions_, payload = layout.payload_;
         EarlyExercisePdeResult_ result;
         result.request_ = ResultRequest(input, fixed);
@@ -1538,8 +1569,8 @@ namespace Dal::PDE {
         auto& e = result.execution_;
         const double scale = std::max(r.market_.spot_, r.contract_.strike_);
         e = Execution(r, counts, layout, fixed ? fixed->Epsilon() : s.absoluteTolerance_ + s.relativeTolerance_ * scale);
-        const auto singlePlan = RollbackPlan<MARKET>(r, counts.steps_, fixed != nullptr, market);
-        const auto& plan = fixed ? fixed->steps_ : singlePlan;
+        const auto singlePlan = RollbackPlan<MARKET>(r, counts, fixed || marketPlan, market);
+        const auto& plan = marketPlan ? marketPlan->steps_ : fixed ? fixed->steps_ : singlePlan;
         const auto carry = CarryIntegrals(r);
         result.grid_.Resize(n);
         result.values_.Resize(n);
@@ -1550,6 +1581,10 @@ namespace Dal::PDE {
         e.regionCapacity_ = result.regions_.capacity();
         InitializeTimeGrid(r, plan, &result.timeGrid_);
         const RollbackOutput_ output{result.timeGrid_, &result.values_, &result.levels_, &result.regions_, &e, &result.status_, &result.failure_};
+        if constexpr (MARKET) {
+            if (auto* counter = EarlyExercisePdeInternal::MarketRollbackCounter())
+                ++*counter;
+        }
         DispatchRollback<MARKET>(r, carry, plan, counts, output, &result.grid_, &result.steps_, regions, control, market);
         if constexpr (MARKET) {
             e.peakWorkspaceBytes_ = std::max(preparationBytes, Add(e.peakWorkspaceBytes_, resolvedBytes));
@@ -1560,7 +1595,8 @@ namespace Dal::PDE {
         if (result.IsSuccess())
             result.price_ = InterpolatedPrice(result.grid_, result.values_, r.market_.spot_);
         // The fixed plan owns its steps; only singlePlan belongs to this rollback.
-        e.peakWorkspaceBytes_ -= CapacityBytes(plan) - CapacityBytes(singlePlan);
+        if (fixed)
+            e.peakWorkspaceBytes_ -= CapacityBytes(plan);
         e.numericPayloadBytes_ = sizeof(result) + resultExtra + CapacityBytes(r.market_.carry_) + CapacityBytes(r.contract_.exerciseDates_) +
                                  CapacityBytes(result.grid_) + CapacityBytes(result.values_) + CapacityBytes(result.timeGrid_) +
                                  CapacityBytes(result.steps_) + CapacityBytes(result.levels_) + CapacityBytes(result.regions_);
@@ -1578,12 +1614,360 @@ namespace Dal::PDE {
 
     MarketIvEarlyExercisePdeResult_ EvaluateMarketIvEarlyExercisePde(const MarketIvEarlyExercisePdeRequest_& request) {
         const auto resolved = ResolveMarketRequest(request);
-        MarketOperator_ market(resolved.value_, request.grid_.SurfaceData());
+        const auto& surface = request.grid_.SurfaceData();
+        const auto anchors = MarketAnchors(resolved.value_, surface.times_);
+        MarketOperator_ market{surface, anchors, MaxMarketVol(surface), {}};
         using EarlyExercisePdeInternal::ResultAccess_;
         auto result =
             ResultAccess_::Run<true>(resolved.value_, nullptr, nullptr, &market, request.maxCoefficientEvaluations_, resolved.preparationBytes_);
         ResultAccess_::SanitizePrice(&result, nullptr);
         return {std::move(result), request, market.planned_, market.evaluated_};
+    }
+
+    namespace {
+        using RiskRequest_ = MarketIvEarlyExercisePdeQuoteRiskRequest_;
+        using RiskResult_ = MarketIvEarlyExercisePdeQuoteRiskResult_;
+        using RiskSide_ = MarketIvEarlyExercisePdeQuoteRiskSide_;
+        using RiskStep_ = MarketIvEarlyExercisePdeQuoteRiskStep_;
+        using RiskExecution_ = MarketIvEarlyExercisePdeQuoteRiskExecution_;
+        using MarketIvDetail::RefitQuoteSelection_;
+        using PendingGrids_ = std::array<std::optional<MarketIvDupireResult_>, 4>;
+
+        struct RiskAdmission_ {
+            ResolvedMarketRequest_ resolved_;
+            Vector_<MarketAnchor_> anchors_;
+            Vector_<RefitQuoteSelection_> quotes_;
+            RiskExecution_ execution_;
+            size_t geometryBytes_, refitCopyBytes_;
+        };
+
+        void RiskBudget(size_t needed, size_t available, const char* field) {
+            REQUIRE(needed <= available, String_("MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded; ") + field + "; required_upper_bound=" +
+                                             String_(std::to_string(needed)) + "; limit=" + String_(std::to_string(available)));
+        }
+        size_t SumBytes(std::initializer_list<size_t> sizes) {
+            size_t total = 0;
+            for (const auto bytes : sizes)
+                total = Add(total, bytes);
+            return total;
+        }
+        size_t TimelineBytes(size_t steps) { return Multiply(Add(steps, 1), sizeof(EarlyExercisePdeTimeNode_)); }
+
+        size_t AdmitRiskTimeGrid(RiskAdmission_* admission) {
+            auto& r = admission->resolved_.value_;
+            auto& settings = r.settings_;
+            const auto layout = [&](int steps) {
+                return EarlyExercisePdeInternal::MarketRollbackLayout(r, PlanCounts_{steps},
+                                                                      MarketOperatorBytes(admission->anchors_, settings.gridPoints_),
+                                                                      admission->resolved_.preparationBytes_, ResolvedWorkspaceBytes(r));
+            };
+            // Reject a known storage shortfall before walking the time intervals.
+            const auto required = layout(settings.ordinarySteps_);
+            RiskBudget(required.payload_, settings.numericPayloadBudgetBytes_, "settings.numeric_payload_budget_bytes");
+            RiskBudget(required.workspace_, settings.workspaceBudgetBytes_, "settings.workspace_budget_bytes");
+            Budget(settings.ordinarySteps_, settings.maxActualSteps_, "max_actual_steps");
+            int lower = settings.ordinarySteps_, upper = settings.maxActualSteps_;
+            while (lower < upper) {
+                const int middle = lower + (upper - lower) / 2 + 1;
+                const auto candidate = layout(middle);
+                if (candidate.payload_ <= settings.numericPayloadBudgetBytes_ && candidate.workspace_ <= settings.workspaceBudgetBytes_)
+                    lower = middle;
+                else
+                    upper = middle - 1;
+            }
+            settings.maxActualSteps_ = lower;
+            const auto structural = PlanMarket(r, admission->anchors_, 0.0, [](const PlanStep_&) {});
+            if (settings.theta_ == 1.0)
+                settings.maxActualSteps_ = structural.steps_;
+            auto& execution = admission->execution_;
+            execution.stepUpperBound_ = settings.maxActualSteps_;
+            const auto maxRollback = layout(settings.maxActualSteps_);
+            return Add(maxRollback.payload_, maxRollback.workspace_);
+        }
+
+        RiskAdmission_ AdmitRisk(const RiskRequest_& request) {
+            try {
+                using namespace MarketIvDetail;
+                const size_t n = request.quoteIds_.size();
+                const auto& fitRequest = request.snapshot_.Request();
+                Check(n > 0 && n == request.steps_.size(), "quote_ids, steps", "matching nonempty selections required");
+                Check(n <= fitRequest.quotes_.size(), "quote_ids", "cannot select more IDs than snapshot rows");
+                ValidateRefitQuotes(request.quoteIds_, request.steps_);
+                for (size_t i = 0; i < n; ++i) {
+                    const double h = request.steps_[i];
+                    Check(h / 2.0 > 0.0 && std::isfinite(2.0 * h), Indexed("steps", i) + "; ID=" + request.quoteIds_[i],
+                          "h/2 and 2*h must be finite positive");
+                }
+                const auto& fit = MarketIvData(request.snapshot_);
+                Check(request.snapshot_.Certificate().certified_ && (fit.status_ == "SUCCESS" || fit.status_ == "SUCCESS_WITH_WARNINGS"), "snapshot",
+                      "a successful certified fit is required");
+                const auto dupire = PlanDupire(request.snapshot_, request.grid_);
+                for (size_t i = 1; i < request.grid_.spots_.size(); ++i)
+                    Check(std::log(request.grid_.spots_[i]) > std::log(request.grid_.spots_[i - 1]), Indexed("grid.spots", i),
+                          "log-spot knots must be distinct");
+                auto resolved = ResolveMarketRequest(request.contract_, fitRequest.market_, request.grid_.times_, request.settings_);
+                auto anchors = MarketAnchors(resolved.value_, request.grid_.times_);
+                const size_t geometryBytes =
+                    std::max(resolved.preparationBytes_, Add(ResolvedWorkspaceBytes(resolved.value_), CapacityBytes(anchors)));
+                const size_t refitCopy = SumBytes({sizeof(fitRequest), Multiply(fitRequest.quotes_.size(), sizeof(MarketIvQuote_)),
+                                                   Multiply(fitRequest.market_.Terms().size(), sizeof(MarketIvTerm_))});
+                RiskAdmission_ admission{
+                    std::move(resolved), std::move(anchors), SelectRefitQuotes(request.snapshot_, request.quoteIds_, request.steps_), {},
+                    geometryBytes,       refitCopy};
+                const auto& budget = request.budget_;
+                auto& execution = admission.execution_;
+                auto& work = execution.upperBound_;
+                work.refits_ = Multiply(4, n);
+                RiskBudget(work.refits_, budget.maxRefits_, "max_refits");
+                work.rollbacks_ = Add(1, work.refits_);
+                RiskBudget(work.rollbacks_, budget.maxRollbacks_, "max_rollbacks");
+                work.modelRowEvaluations_ = Multiply(work.refits_, fitRequest.settings_.maxModelRowEvaluations_);
+                RiskBudget(work.modelRowEvaluations_, budget.maxModelRowEvaluations_, "max_model_row_evaluations");
+                const size_t rollbackBytes = AdmitRiskTimeGrid(&admission);
+                const auto& r = admission.resolved_.value_;
+                const size_t gridNodes = Multiply(request.grid_.spots_.size(), request.grid_.times_.size());
+                const size_t interiorSteps = Multiply(Multiply(work.rollbacks_, r.settings_.gridPoints_ - 2), execution.stepUpperBound_);
+                work.dupireNodes_ = Multiply(work.rollbacks_, gridNodes);
+                work.coefficientEvaluations_ = Multiply(interiorSteps, r.settings_.theta_ == 1.0 ? 1 : 2);
+                work.solveWorkUnits_ = Multiply(interiorSteps, American(r) ? r.settings_.maxIterationsPerStep_ : 1);
+                work.gridWorkUnits_ = SumBytes({work.dupireNodes_, work.coefficientEvaluations_, work.solveWorkUnits_});
+                RiskBudget(work.gridWorkUnits_, budget.maxGridWorkUnits_, "max_grid_work_units");
+
+                const size_t records = SumBytes({sizeof(admission), sizeof(RiskResult_), CapacityBytes(admission.quotes_),
+                                                 Multiply(n, sizeof(PendingGrids_) + sizeof(MarketIvEarlyExercisePdeQuoteRiskBucket_))});
+                const size_t earlierGrids = Multiply(work.refits_, dupire.plannedNumericPayloadBytes_);
+                const auto& fitWork = request.snapshot_.Execution();
+                const size_t fitPeak =
+                    SumBytes({geometryBytes, earlierGrids, refitCopy, fitWork.plannedNumericPayloadBytes_, fitWork.plannedWorkspaceBytes_});
+                const size_t allGrids = Add(earlierGrids, dupire.plannedNumericPayloadBytes_);
+                const size_t dupirePeak = SumBytes({geometryBytes, allGrids, dupire.plannedWorkspaceBytes_});
+                const size_t timeline = TimelineBytes(execution.stepUpperBound_);
+                const size_t planPeak = SumBytes({geometryBytes, allGrids, timeline, Multiply(execution.stepUpperBound_, sizeof(PlanStep_))});
+                const size_t rollbackPeak = SumBytes({allGrids, timeline, rollbackBytes});
+                work.peakNumericBytes_ = Add(records, std::max({fitPeak, dupirePeak, planPeak, rollbackPeak}));
+                RiskBudget(work.peakNumericBytes_, budget.maxPeakNumericBytes_, "max_peak_numeric_bytes");
+                return admission;
+            } catch (const Exception_& error) {
+                const std::string_view message(error.what());
+                if (message.find("MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded") != std::string_view::npos)
+                    throw;
+                const bool capacity = message.find("BudgetExceeded") != std::string_view::npos || message.find("overflow") != std::string_view::npos;
+                THROW(String_(capacity ? "MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded; " : "InvalidMarketIvEarlyExercisePdeQuoteRiskRequest; ") +
+                      error.what());
+            }
+        }
+
+        void RiskSideFailure(RiskSide_* side, const char* stage, const String_& reason) {
+            side->failureStage_ = stage;
+            side->failure_ = reason;
+        }
+        struct RiskEvaluation_ {
+            const RiskRequest_& request_;
+            const RiskAdmission_& admission_;
+            RiskResult_* result_;
+            size_t recordsBytes_, retainedBytes_ = 0;
+            double maxVol_ = 0.0;
+            PlanCounts_ commonCounts_;
+
+            auto& Work() const { return result_->execution_.actual_; }
+            void RecordPeak(size_t live) const { Work().peakNumericBytes_ = std::max(Work().peakNumericBytes_, Add(recordsBytes_, live)); }
+
+            std::optional<MarketIvDupireResult_> PrepareGrid(const MarketIvCalibrationSnapshot_& snapshot, RiskSide_* side) {
+                const char* stage = "GRID";
+                try {
+                    auto grid = CalibrateMarketIvDupire(snapshot, request_.grid_);
+                    const auto& e = grid.Execution();
+                    Work().dupireNodes_ += e.outputEvaluations_;
+                    RecordPeak(SumBytes({admission_.geometryBytes_, retainedBytes_, e.numericPayloadBytes_, e.peakWorkspaceBytes_}));
+                    if (!grid.IsSuccess()) {
+                        RiskSideFailure(side, stage, grid.Failure());
+                        return std::nullopt;
+                    }
+                    stage = "TIME_PLAN";
+                    // Bilinear interpolation and row assembly can round above the exact diagonal bound.
+                    const double maxNode = MaxMarketVol(grid.SurfaceData());
+                    const double vol = admission_.resolved_.value_.settings_.theta_ == 0.5
+                                           ? maxNode * (1.0 + 8.0 * std::numeric_limits<double>::epsilon())
+                                           : maxNode;
+                    const auto counts = PlanMarket(admission_.resolved_.value_, admission_.anchors_, vol, [](const PlanStep_&) {});
+                    // Fixed anchors and carry make the CN subdivision rule monotone in this bound.
+                    if (commonCounts_.steps_ == 0 || vol > maxVol_) {
+                        maxVol_ = vol;
+                        commonCounts_ = counts;
+                    }
+                    retainedBytes_ += e.numericPayloadBytes_;
+                    return grid;
+                } catch (const Exception_& error) {
+                    RiskSideFailure(side, stage, error.what());
+                    return std::nullopt;
+                }
+            }
+            MarketIvFitResult_ FitQuote(size_t index, double bump, const char** stage) {
+                RecordPeak(SumBytes({admission_.geometryBytes_, retainedBytes_, admission_.refitCopyBytes_}));
+                const auto fit = MarketIvDetail::PrepareBumpedRefit(request_.snapshot_, index, bump);
+                *stage = "FIT";
+                ++Work().refits_;
+                auto result = MarketIvDetail::Access_::Result(MarketIvDetail::Fit(fit));
+                const auto& e = result.Execution();
+                Work().modelRowEvaluations_ += e.modelRowEvaluations_;
+                RecordPeak(
+                    SumBytes({admission_.geometryBytes_, retainedBytes_, admission_.refitCopyBytes_, e.numericPayloadBytes_, e.peakWorkspaceBytes_}));
+                return result;
+            }
+            std::optional<MarketIvDupireResult_> PrepareSide(size_t index, double bump, RiskSide_* side) {
+                const char* stage = "BUMP";
+                try {
+                    const auto fit = FitQuote(index, bump, &stage);
+                    side->fitStatus_ = fit.Status();
+                    if (fit.IsSuccess()) {
+                        const auto snapshot = fit.Snapshot();
+                        side->selectedStart_ = fit.SelectedStart();
+                        side->regimeChanged_ = snapshot.RegimeSignature() != request_.snapshot_.RegimeSignature();
+                        return PrepareGrid(snapshot, side);
+                    }
+                    RiskSideFailure(side, stage, fit.Failure());
+                } catch (const Exception_& error) {
+                    RiskSideFailure(side, stage, error.what());
+                }
+                return std::nullopt;
+            }
+            void Rollback(const MarketIvDupireResult_& grid, const MarketPlan_& plan, RiskSide_* side) const {
+                try {
+                    const auto& surface = grid.SurfaceData();
+                    MarketOperator_ market{surface, admission_.anchors_, 0.0, {}};
+                    const auto& resolved = admission_.resolved_;
+                    using EarlyExercisePdeInternal::ResultAccess_;
+                    ++Work().rollbacks_;
+                    auto pde = ResultAccess_::Run<true>(resolved.value_, nullptr, nullptr, &market, (std::numeric_limits<size_t>::max)(),
+                                                        resolved.preparationBytes_, &plan);
+                    ResultAccess_::SanitizePrice(&pde, nullptr);
+                    const auto& e = pde.Execution();
+                    Work().coefficientEvaluations_ += market.evaluated_;
+                    Work().solveWorkUnits_ += e.workUnits_;
+                    RecordPeak(SumBytes({retainedBytes_, CapacityBytes(result_->commonTimeGrid_), e.numericPayloadBytes_, e.peakWorkspaceBytes_}));
+                    side->pdeStatus_ = pde.Status().String();
+                    if (pde.IsSuccess())
+                        side->pv_ = pde.Price();
+                    else
+                        RiskSideFailure(side, "ROLLBACK", pde.Failure()->reason_);
+                } catch (const Exception_& error) {
+                    RiskSideFailure(side, "ROLLBACK", error.what());
+                }
+            }
+        };
+
+        void CompleteRiskStep(RiskStep_* step) {
+            if (!step->plus_.pv_ || !step->minus_.pv_)
+                return;
+            const double plus = *step->plus_.pv_, minus = *step->minus_.pv_;
+            const double difference = plus - minus;
+            // Scale by a power of two if subtraction overflowed before the division.
+            const double slope = std::isfinite(difference) ? difference / (2.0 * step->step_) : (0.5 * plus - 0.5 * minus) / step->step_;
+            if (!std::isfinite(slope) || (plus != minus && slope == 0.0)) {
+                step->slopeFailure_ = "central slope is outside the representable double range";
+                return;
+            }
+            step->slope_ = slope;
+            step->status_ = step->plus_.regimeChanged_.value_or(false) || step->minus_.regimeChanged_.value_or(false) ? "REGIME_CHANGED" : "SUCCESS";
+        }
+        void FinishRiskWork(RiskExecution_* execution) {
+            auto& a = execution->actual_;
+            const auto& u = execution->upperBound_;
+            a.gridWorkUnits_ = SumBytes({a.dupireNodes_, a.coefficientEvaluations_, a.solveWorkUnits_});
+            REQUIRE(a.refits_ <= u.refits_ && a.rollbacks_ <= u.rollbacks_ && a.modelRowEvaluations_ <= u.modelRowEvaluations_ &&
+                        a.dupireNodes_ <= u.dupireNodes_ && a.coefficientEvaluations_ <= u.coefficientEvaluations_ &&
+                        a.solveWorkUnits_ <= u.solveWorkUnits_ && a.gridWorkUnits_ <= u.gridWorkUnits_ &&
+                        a.peakNumericBytes_ <= u.peakNumericBytes_ && execution->commonSteps_ <= execution->stepUpperBound_,
+                    "MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded; actual work exceeded the admitted layout");
+        }
+    } // namespace
+
+    size_t*& EarlyExercisePdeInternal::MarketRollbackCounter() {
+        static thread_local size_t* counter = nullptr;
+        return counter;
+    }
+    MarketPlan_ EarlyExercisePdeInternal::BuildMarketPlan(const MarketIvEarlyExercisePdeRequest_& source) {
+        const auto resolved = ResolveMarketRequest(source);
+        const auto& surface = source.grid_.SurfaceData();
+        const auto anchors = MarketAnchors(resolved.value_, surface.times_);
+        const double vol = MaxMarketVol(surface);
+        return MakeMarketPlan(resolved.value_, anchors, vol, PlanMarket(resolved.value_, anchors, vol, [](const PlanStep_&) {}));
+    }
+    EarlyExercisePdeResult_ EarlyExercisePdeInternal::RollbackMarketPlan(const MarketIvEarlyExercisePdeRequest_& request, const MarketPlan_& plan) {
+        const auto resolved = ResolveMarketRequest(request);
+        const auto& surface = request.grid_.SurfaceData();
+        const auto anchors = MarketAnchors(resolved.value_, surface.times_);
+        MarketOperator_ market{surface, anchors, 0.0, {}};
+        auto result = ResultAccess_::Run<true>(resolved.value_, nullptr, nullptr, &market, request.maxCoefficientEvaluations_,
+                                               resolved.preparationBytes_, &plan);
+        ResultAccess_::SanitizePrice(&result, nullptr);
+        return result;
+    }
+    void ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(const RiskRequest_& request) { static_cast<void>(AdmitRisk(request)); }
+
+    RiskResult_ EvaluateMarketIvEarlyExercisePdeQuoteRisk(const RiskRequest_& request) {
+        const auto admission = AdmitRisk(request);
+        RiskResult_ result;
+        result.execution_ = admission.execution_;
+        const auto& fit = MarketIvData(request.snapshot_);
+        result.base_.fitStatus_ = fit.status_;
+        result.base_.selectedStart_ = fit.selectedStart_;
+        RiskEvaluation_ evaluation{request, admission, &result, SumBytes({sizeof(admission), sizeof(result), CapacityBytes(admission.quotes_)}),
+                                   0,       0.0,       {}};
+        const auto base = evaluation.PrepareGrid(request.snapshot_, &result.base_);
+        if (!base) {
+            FinishRiskWork(&result.execution_);
+            return result;
+        }
+        result.buckets_.reserve(admission.quotes_.size());
+        Vector_<PendingGrids_> pending(admission.quotes_.size());
+        evaluation.recordsBytes_ += Add(CapacityBytes(result.buckets_), CapacityBytes(pending));
+        const auto& quotes = request.snapshot_.Request().quotes_;
+        for (size_t i = 0; i < admission.quotes_.size(); ++i) {
+            const auto& selected = admission.quotes_[i];
+            const size_t index = selected.quoteIndex_;
+            const double h = selected.step_;
+            const auto& quote = quotes[index];
+            result.buckets_.emplace_back();
+            auto& bucket = result.buckets_.back();
+            bucket.quoteIndex_ = index;
+            bucket.id_ = quote.id_;
+            bucket.inputUnit_ = MarketIvDetail::RefitInputUnit(quote);
+            bucket.fullStep_.step_ = h;
+            bucket.halfStep_.step_ = h / 2.0;
+            pending[i] = PendingGrids_{
+                evaluation.PrepareSide(index, h, &bucket.fullStep_.plus_), evaluation.PrepareSide(index, -h, &bucket.fullStep_.minus_),
+                evaluation.PrepareSide(index, h / 2.0, &bucket.halfStep_.plus_), evaluation.PrepareSide(index, -h / 2.0, &bucket.halfStep_.minus_)};
+        }
+        const auto plan = MakeMarketPlan(admission.resolved_.value_, admission.anchors_, evaluation.maxVol_, evaluation.commonCounts_);
+        result.execution_.commonSteps_ = plan.steps_.size();
+        result.commonTimeGrid_.Resize(Add(plan.steps_.size(), 1));
+        InitializeTimeGrid(admission.resolved_.value_, plan.steps_, &result.commonTimeGrid_);
+        evaluation.RecordPeak(
+            SumBytes({admission.geometryBytes_, evaluation.retainedBytes_, CapacityBytes(plan.steps_), CapacityBytes(result.commonTimeGrid_)}));
+        evaluation.Rollback(*base, plan, &result.base_);
+        if (!result.base_.pv_) {
+            result.buckets_ = {};
+            FinishRiskWork(&result.execution_);
+            return result;
+        }
+        result.status_ = "COMPLETE";
+        for (size_t i = 0; i < result.buckets_.size(); ++i) {
+            auto& bucket = result.buckets_[i];
+            size_t sideIndex = 0;
+            for (auto* step : {&bucket.fullStep_, &bucket.halfStep_}) {
+                for (auto* side : {&step->plus_, &step->minus_}) {
+                    const auto& grid = pending[i][sideIndex++];
+                    if (grid)
+                        evaluation.Rollback(*grid, plan, side);
+                }
+                CompleteRiskStep(step);
+                if (!step->slope_)
+                    result.status_ = "PARTIAL";
+            }
+        }
+        FinishRiskWork(&result.execution_);
+        return result;
     }
 
     EarlyExercisePdeResult_ EarlyExercisePdeInternal::Rollback(const EarlyExercisePdeRequest_& input, const Plan_& plan) {

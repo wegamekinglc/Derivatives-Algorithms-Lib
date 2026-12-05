@@ -28,6 +28,7 @@ namespace Dal::MarketIvDetail {
     };
     void ValidateRefitQuotes(const Vector_<String_>& ids, const Vector_<>& steps);
     void BumpRefitQuote(MarketIvQuote_* quote, double step);
+    MarketIvFitRequest_ PrepareBumpedRefit(const MarketIvCalibrationSnapshot_&, size_t quoteIndex, double step);
     struct BumpedRefit_ {
         std::optional<MarketIvFitResult_> fit_;
         String_ bumpFailure_;
@@ -86,6 +87,9 @@ namespace Dal::MarketIvDetail {
     std::pair<double, double> GlobalBounds(double eta, double rhoLimit);
     bool ParametersCertified(const MarketIvFitSettings_&, double rho, double eta);
     MarketIvExecution_ PlanFit(size_t quotes, size_t expiries, size_t terms, const MarketIvFitSettings_&);
+    MarketIvExecution_ PlanDupire(const MarketIvCalibrationSnapshot_&, const MarketIvDupireRequest_&);
+    size_t*& DupireNodeCounter();
+    using ScopedDupireNodeCounter_ = Detail::ScopedThreadObserver_<size_t, &DupireNodeCounter>;
     size_t CheckedAdd(size_t a, size_t b);
     size_t CheckedMultiply(size_t a, size_t b);
     void CheckBudget(size_t payload, size_t workspace, size_t payloadBudget, size_t workspaceBudget);

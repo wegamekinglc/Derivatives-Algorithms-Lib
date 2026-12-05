@@ -128,6 +128,118 @@ namespace {
             },
             py::arg("request"));
     }
+
+    template <class T_> void ReadRiskText(py::class_<T_>* type, const char* name, std::optional<String_> T_::* member) {
+        type->def_property_readonly(name, [member](const T_& value) -> std::optional<std::string> {
+            const auto& text = value.*member;
+            return text ? std::optional<std::string>(Text(*text)) : std::nullopt;
+        });
+    }
+    void BindMarketIvEarlyExercisePdeQuoteRisk(py::module_& m) {
+        using Budget_ = MarketIvEarlyExercisePdeQuoteRiskBudget_;
+        using Request_ = MarketIvEarlyExercisePdeQuoteRiskRequest_;
+        using Side_ = MarketIvEarlyExercisePdeQuoteRiskSide_;
+        using Step_ = MarketIvEarlyExercisePdeQuoteRiskStep_;
+        using Bucket_ = MarketIvEarlyExercisePdeQuoteRiskBucket_;
+        using Work_ = MarketIvEarlyExercisePdeQuoteRiskWork_;
+        using Execution_ = MarketIvEarlyExercisePdeQuoteRiskExecution_;
+        using Result_ = MarketIvEarlyExercisePdeQuoteRiskResult_;
+        constexpr const char* invalid = "InvalidMarketIvEarlyExercisePdeQuoteRiskRequest";
+        auto budget = WithCopies(py::class_<Budget_>(m, "MarketIvEarlyExercisePdeQuoteRiskBudget_"));
+        budget.def(py::init([](const py::object& refits, const py::object& rollbacks, const py::object& rows, const py::object& grid,
+                               const py::object& bytes) {
+                       const auto count = [&](const py::object& value, const char* name) {
+                           const auto number = RequestUnsigned(value, {name, invalid}, "positive size_t integer excluding bool");
+                           REQUIRE(number > 0, InputContext(value, name, "positive size_t integer", invalid));
+                           return number;
+                       };
+                       return Budget_{count(refits, "max_refits"), count(rollbacks, "max_rollbacks"), count(rows, "max_model_row_evaluations"),
+                                      count(grid, "max_grid_work_units"), count(bytes, "max_peak_numeric_bytes")};
+                   }),
+                   py::kw_only(), py::arg("max_refits"), py::arg("max_rollbacks"), py::arg("max_model_row_evaluations"),
+                   py::arg("max_grid_work_units"), py::arg("max_peak_numeric_bytes"));
+        ReadOnly(&budget, "max_refits", &Budget_::maxRefits_);
+        ReadOnly(&budget, "max_rollbacks", &Budget_::maxRollbacks_);
+        ReadOnly(&budget, "max_model_row_evaluations", &Budget_::maxModelRowEvaluations_);
+        ReadOnly(&budget, "max_grid_work_units", &Budget_::maxGridWorkUnits_);
+        ReadOnly(&budget, "max_peak_numeric_bytes", &Budget_::maxPeakNumericBytes_);
+
+        auto request = WithCopies(py::class_<Request_>(m, "MarketIvEarlyExercisePdeQuoteRiskRequest_"));
+        request.def(
+            py::init([](const EarlyExercisePdeContract_& contract, const MarketIvCalibrationSnapshot_& snapshot, const MarketIvDupireRequest_& grid,
+                        const py::object& ids, const py::object& steps, const Budget_& budget, const py::object& settings) {
+                Request_ value{contract,
+                               snapshot,
+                               grid,
+                               RequestIds(ids, {"quote_ids", invalid}).value_or(Vector_<String_>()),
+                               RequestNumbers(steps, {"steps", invalid}, "steps").value_or(Vector_<>()),
+                               budget,
+                               SettingsInput<EarlyExercisePdeSettings_>(settings, "settings", "EarlyExercisePdeSettings_")};
+                py::gil_scoped_release release;
+                ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(value);
+                return value;
+            }),
+            py::arg("contract"), py::arg("snapshot"), py::arg("grid"), py::arg("quote_ids"), py::arg("steps"), py::kw_only(), py::arg("budget"),
+            py::arg("settings") = py::none());
+        ReadOnly(&request, "contract", &Request_::contract_);
+        ReadOnly(&request, "snapshot", &Request_::snapshot_);
+        ReadOnly(&request, "grid", &Request_::grid_);
+        ReadOnly(&request, "budget", &Request_::budget_);
+        ReadOnly(&request, "settings", &Request_::settings_);
+        request.def_property_readonly("quote_ids", [](const Request_& r) { return RiskTextVector(r.quoteIds_); })
+            .def_property_readonly("steps", [](const Request_& r) { return CopyRiskVector(r.steps_); });
+
+        auto side = WithCopies(py::class_<Side_>(m, "MarketIvEarlyExercisePdeQuoteRiskSide_"));
+        ReadOnly(&side, "pv", &Side_::pv_);
+        ReadOnly(&side, "selected_start", &Side_::selectedStart_);
+        ReadOnly(&side, "regime_changed", &Side_::regimeChanged_);
+        ReadRiskText(&side, "fit_status", &Side_::fitStatus_);
+        ReadRiskText(&side, "pde_status", &Side_::pdeStatus_);
+        ReadRiskText(&side, "failure_stage", &Side_::failureStage_);
+        ReadRiskText(&side, "failure", &Side_::failure_);
+        auto step = WithCopies(py::class_<Step_>(m, "MarketIvEarlyExercisePdeQuoteRiskStep_"));
+        ReadOnly(&step, "step", &Step_::step_);
+        ReadOnly(&step, "plus", &Step_::plus_);
+        ReadOnly(&step, "minus", &Step_::minus_);
+        ReadOnly(&step, "slope", &Step_::slope_);
+        ReadRiskText(&step, "slope_failure", &Step_::slopeFailure_);
+        step.def_property_readonly("status", [](const Step_& x) { return Text(x.status_); });
+        auto bucket = WithCopies(py::class_<Bucket_>(m, "MarketIvEarlyExercisePdeQuoteRiskBucket_"));
+        ReadOnly(&bucket, "quote_index", &Bucket_::quoteIndex_);
+        ReadOnly(&bucket, "full_step", &Bucket_::fullStep_);
+        ReadOnly(&bucket, "half_step", &Bucket_::halfStep_);
+        bucket.def_property_readonly("id", [](const Bucket_& x) { return Text(x.id_); }).def_property_readonly("input_unit", [](const Bucket_& x) {
+            return Text(x.inputUnit_);
+        });
+        auto work = WithCopies(py::class_<Work_>(m, "MarketIvEarlyExercisePdeQuoteRiskWork_"));
+        ReadOnly(&work, "refits", &Work_::refits_);
+        ReadOnly(&work, "rollbacks", &Work_::rollbacks_);
+        ReadOnly(&work, "model_row_evaluations", &Work_::modelRowEvaluations_);
+        ReadOnly(&work, "dupire_nodes", &Work_::dupireNodes_);
+        ReadOnly(&work, "coefficient_evaluations", &Work_::coefficientEvaluations_);
+        ReadOnly(&work, "solve_work_units", &Work_::solveWorkUnits_);
+        ReadOnly(&work, "grid_work_units", &Work_::gridWorkUnits_);
+        ReadOnly(&work, "peak_numeric_bytes", &Work_::peakNumericBytes_);
+        auto execution = WithCopies(py::class_<Execution_>(m, "MarketIvEarlyExercisePdeQuoteRiskExecution_"));
+        ReadOnly(&execution, "step_upper_bound", &Execution_::stepUpperBound_);
+        ReadOnly(&execution, "common_steps", &Execution_::commonSteps_);
+        ReadOnly(&execution, "upper_bound", &Execution_::upperBound_);
+        ReadOnly(&execution, "actual", &Execution_::actual_);
+        auto result = WithCopies(py::class_<Result_>(m, "MarketIvEarlyExercisePdeQuoteRiskResult_"));
+        ReadOnly(&result, "base", &Result_::base_);
+        ReadOnly(&result, "execution", &Result_::execution_);
+        result.def_property_readonly("status", [](const Result_& x) { return Text(x.status_); })
+            .def_property_readonly("buckets", [](const Result_& x) { return CopyRiskVector(x.buckets_); })
+            .def_property_readonly("common_time_grid", [](const Result_& x) { return CopyRiskVector(x.commonTimeGrid_); });
+        m.def(
+            "MarketIvEarlyExercisePdeQuoteRiskResult_New",
+            [](const Request_& value) {
+                const auto request = value;
+                py::gil_scoped_release release;
+                return EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+            },
+            py::arg("request"));
+    }
 } // namespace
 
 void init_bindings_earlyexercisepde(py::module_& m) {
@@ -294,4 +406,5 @@ void init_bindings_earlyexercisepde(py::module_& m) {
         },
         py::arg("request"));
     BindMarketIvEarlyExercisePde(m);
+    BindMarketIvEarlyExercisePdeQuoteRisk(m);
 }
