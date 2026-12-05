@@ -88,6 +88,12 @@ standalone price call. The standalone price and the risk base agree on the
 same plan. Full implicit stepping uses the plan determined by carry, time
 anchors and the requested resolution.
 
+A Bermudan bump whose own plan needs more solve work than `max_work_units`
+reports `TIME_PLAN` before it can refine the common grid. One solve per time
+step determines this requirement. For American options the solve count
+depends on the obstacle residual, so the solver checks the limit during
+rollback.
+
 The five explicit aggregate budget fields are `max_refits`, `max_rollbacks`,
 `max_model_row_evaluations`, `max_grid_work_units` and
 `max_peak_numeric_bytes`. Admission reserves up to four refits per bucket
@@ -101,8 +107,8 @@ Crank–Nicolson, the time-step ceiling comes from `max_actual_steps` and the
 single-PDE storage limits. A smaller sufficient ceiling can reduce the
 reservation. Execution diagnostics report admitted and actual work.
 
-Invalid requests and insufficient budgets throw before fitting, Dupire node
-evaluation or rollback. The base record explains a `BASE_FAILED` result,
+Invalid requests and insufficient aggregate budgets throw before fitting,
+Dupire node evaluation or rollback. The base record explains a `BASE_FAILED` result,
 whose bucket list is empty. A failed side reports `BUMP`, `FIT`, `GRID`,
 `TIME_PLAN` or `ROLLBACK`. Available prices, the other bump size, and later
 buckets remain readable in a `PARTIAL` result. Both sides must supply a price

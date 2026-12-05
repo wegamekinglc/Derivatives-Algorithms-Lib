@@ -39,6 +39,21 @@ namespace {
     MarketIvEarlyExercisePdeQuoteRiskBudget_ RiskBudget(size_t buckets) {
         return {4 * buckets, 1 + 4 * buckets, 20000000 * buckets, 500000000, 300000000};
     }
+    MarketIvEarlyExercisePdeQuoteRiskRequest_ BermudanCrankNicolsonQuoteRiskRequest() {
+        const Date_ event = TODAY.AddDays(146);
+        const MarketIvMarket_ market(TODAY, 100., {{event, 102., .99}, {MATURITY, 106., 1.005}});
+        const MarketIvQuote_ quote{"atm", MATURITY, 106., OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .20};
+        const auto fit = FitMarketIvSurface({market, {quote}, {}});
+        REQUIRE(fit.IsSuccess(), fit.Failure());
+        const EarlyExercisePdeContract_ contract{TODAY, MATURITY, 100., OptionType_("PUT"), EarlyExerciseStyle_("BERMUDAN"), {event, MATURITY}};
+        auto settings = EarlyExercisePdeSettings_();
+        settings.gridPoints_ = 41;
+        settings.ordinarySteps_ = 4;
+        settings.theta_ = .5;
+        settings.rannacherIntervals_ = 1;
+        settings.maxActualSteps_ = 512;
+        return {contract, fit.Snapshot(), {{80., 100., 120.}, {.4, 1.}, {}}, {"atm"}, {.15}, RiskBudget(1), settings};
+    }
     MarketIvDupireResult_ ExplicitRefit(const MarketIvEarlyExercisePdeQuoteRiskRequest_& request, size_t index, double change) {
         auto quotes = request.snapshot_.Request().quotes_;
         auto& quote = quotes[index];
@@ -180,22 +195,10 @@ TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskImplicitMatchesExplicitRefit) {
 
 TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskScenarioDeterminesCommonCrankNicolsonPlan) {
     using namespace EarlyExercisePdeInternal;
-    const Date_ event = TODAY.AddDays(146);
-    const MarketIvMarket_ market(TODAY, 100., {{event, 102., .99}, {MATURITY, 106., 1.005}});
-    const MarketIvQuote_ quote{"atm", MATURITY, 106., OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .20};
-    const auto fit = FitMarketIvSurface({market, {quote}, {}});
-    ASSERT_TRUE(fit.IsSuccess()) << fit.Failure();
-    auto contract = AmericanPut();
-    contract.exerciseStyle_ = EarlyExerciseStyle_("BERMUDAN");
-    contract.exerciseDates_ = {event, MATURITY};
-    auto settings = EarlyExercisePdeSettings_();
-    settings.gridPoints_ = 41;
-    settings.ordinarySteps_ = 4;
-    settings.theta_ = .5;
-    settings.rannacherIntervals_ = 1;
-    settings.maxActualSteps_ = 512;
-    const MarketIvEarlyExercisePdeQuoteRiskRequest_ request{contract,      fit.Snapshot(), {{80., 100., 120.}, {.4, 1.}, {}}, {"atm"}, {.15},
-                                                            RiskBudget(1), settings};
+    const auto request = BermudanCrankNicolsonQuoteRiskRequest();
+    const auto& contract = request.contract_;
+    const auto& settings = request.settings_;
+    const auto event = contract.exerciseDates_.front();
     const auto baseGrid = CalibrateMarketIvDupire(request.snapshot_, request.grid_);
     const auto base = EvaluateMarketIvEarlyExercisePde({contract, baseGrid, settings});
     const auto plusGrid = ExplicitRefit(request, 0, .15);
@@ -242,6 +245,59 @@ TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskScenarioDeterminesCommonCrankNic
     ASSERT_TRUE(partial.buckets_[0].fullStep_.plus_.fitStatus_);
     ASSERT_TRUE(partial.buckets_[0].fullStep_.plus_.selectedStart_);
     ASSERT_TRUE(partial.buckets_[0].fullStep_.minus_.pv_);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskBermudanSolveBudgetRejectsOnlyExpensiveSide) {
+    auto request = BermudanCrankNicolsonQuoteRiskRequest();
+    request.settings_.maxWorkUnits_ = 2028;
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "PARTIAL") << result.base_.failure_.value_or("");
+    ASSERT_TRUE(result.base_.pv_);
+    ASSERT_EQ(result.execution_.commonSteps_, 52U);
+    ASSERT_EQ(result.execution_.actual_.rollbacks_, 4U);
+    ASSERT_EQ(result.execution_.actual_.solveWorkUnits_, 4U * request.settings_.maxWorkUnits_);
+    ASSERT_EQ(result.buckets_.size(), 1U);
+    const auto& bucket = result.buckets_.front();
+    const auto& rejected = bucket.fullStep_.plus_;
+    ASSERT_EQ(rejected.failureStage_, String_("TIME_PLAN"));
+    ASSERT_TRUE(rejected.failure_);
+    ASSERT_NE(rejected.failure_->find("max_work_units"), String_::npos);
+    ASSERT_NE(rejected.failure_->find("3900"), String_::npos);
+    ASSERT_TRUE(rejected.fitStatus_);
+    ASSERT_TRUE(rejected.selectedStart_);
+    ASSERT_FALSE(rejected.pdeStatus_);
+    ASSERT_FALSE(rejected.pv_);
+    ASSERT_TRUE(bucket.fullStep_.minus_.pv_);
+    ASSERT_FALSE(bucket.fullStep_.slope_);
+    ASSERT_TRUE(bucket.halfStep_.slope_);
+}
+
+TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskBermudanSolveBudgetPreservesLaterBucket) {
+    auto request = BermudanCrankNicolsonQuoteRiskRequest();
+    auto fitRequest = request.snapshot_.Request();
+    const auto& early = fitRequest.market_.Terms().front();
+    fitRequest.quotes_.push_back({"early", early.expiry_, early.forward_, OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .20});
+    const auto fit = FitMarketIvSurface(fitRequest);
+    ASSERT_TRUE(fit.IsSuccess()) << fit.Failure();
+    request.snapshot_ = fit.Snapshot();
+    request.quoteIds_.push_back("early");
+    request.steps_ = {.06, .001};
+    request.budget_ = RiskBudget(2);
+    request.settings_.maxWorkUnits_ = 2028;
+    const auto result = EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+    ASSERT_EQ(result.status_, "PARTIAL") << result.base_.failure_.value_or("");
+    ASSERT_TRUE(result.base_.pv_);
+    ASSERT_EQ(result.buckets_.size(), 2U);
+    const auto& atm = result.buckets_[0];
+    ASSERT_EQ(atm.id_, "atm");
+    ASSERT_EQ(atm.fullStep_.plus_.failureStage_, String_("TIME_PLAN"));
+    ASSERT_TRUE(atm.fullStep_.minus_.pv_) << atm.fullStep_.minus_.failure_.value_or("");
+    ASSERT_TRUE(atm.halfStep_.slope_) << atm.halfStep_.plus_.failure_.value_or("") << atm.halfStep_.minus_.failure_.value_or("");
+    const auto& later = result.buckets_[1];
+    ASSERT_EQ(later.id_, "early");
+    ASSERT_TRUE(later.fullStep_.slope_) << later.fullStep_.plus_.failure_.value_or("") << later.fullStep_.minus_.failure_.value_or("");
+    ASSERT_TRUE(later.halfStep_.slope_) << later.halfStep_.plus_.failure_.value_or("") << later.halfStep_.minus_.failure_.value_or("");
+    ASSERT_EQ(result.execution_.actual_.rollbacks_, 8U);
 }
 
 TEST(MarketIvEarlyExercisePdeTest, TestQuoteRiskPremiumAndSingleSideFailureIsolation) {

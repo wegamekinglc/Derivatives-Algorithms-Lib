@@ -1772,7 +1772,7 @@ namespace Dal::PDE {
             auto& Work() const { return result_->execution_.actual_; }
             void RecordPeak(size_t live) const { Work().peakNumericBytes_ = std::max(Work().peakNumericBytes_, Add(recordsBytes_, live)); }
 
-            std::optional<MarketIvDupireResult_> PrepareGrid(const MarketIvCalibrationSnapshot_& snapshot, RiskSide_* side) {
+            std::optional<MarketIvDupireResult_> PrepareGrid(const MarketIvCalibrationSnapshot_& snapshot, bool bumped, RiskSide_* side) {
                 const char* stage = "GRID";
                 try {
                     auto grid = CalibrateMarketIvDupire(snapshot, request_.grid_);
@@ -1785,11 +1785,13 @@ namespace Dal::PDE {
                     }
                     stage = "TIME_PLAN";
                     // Bilinear interpolation and row assembly can round above the exact diagonal bound.
+                    const auto& r = admission_.resolved_.value_;
                     const double maxNode = MaxMarketVol(grid.SurfaceData());
-                    const double vol = admission_.resolved_.value_.settings_.theta_ == 0.5
-                                           ? maxNode * (1.0 + 8.0 * std::numeric_limits<double>::epsilon())
-                                           : maxNode;
-                    const auto counts = PlanMarket(admission_.resolved_.value_, admission_.anchors_, vol, [](const PlanStep_&) {});
+                    const double vol = r.settings_.theta_ == 0.5 ? maxNode * (1.0 + 8.0 * std::numeric_limits<double>::epsilon()) : maxNode;
+                    const auto counts = PlanMarket(r, admission_.anchors_, vol, [](const PlanStep_&) {});
+                    // A Bermudan step needs one solve. An American step may already satisfy the obstacle residual.
+                    if (bumped && !American(r))
+                        Budget(Multiply(counts.steps_, r.settings_.gridPoints_ - 2), r.settings_.maxWorkUnits_, "max_work_units");
                     // Fixed anchors and carry make the CN subdivision rule monotone in this bound.
                     if (commonCounts_.steps_ == 0 || vol > maxVol_) {
                         maxVol_ = vol;
@@ -1823,7 +1825,7 @@ namespace Dal::PDE {
                         const auto snapshot = fit.Snapshot();
                         side->selectedStart_ = fit.SelectedStart();
                         side->regimeChanged_ = snapshot.RegimeSignature() != request_.snapshot_.RegimeSignature();
-                        return PrepareGrid(snapshot, side);
+                        return PrepareGrid(snapshot, true, side);
                     }
                     RiskSideFailure(side, stage, fit.Failure());
                 } catch (const Exception_& error) {
@@ -1914,7 +1916,7 @@ namespace Dal::PDE {
         result.base_.selectedStart_ = fit.selectedStart_;
         RiskEvaluation_ evaluation{request, admission, &result, SumBytes({sizeof(admission), sizeof(result), CapacityBytes(admission.quotes_)}),
                                    0,       0.0,       {}};
-        const auto base = evaluation.PrepareGrid(request.snapshot_, &result.base_);
+        const auto base = evaluation.PrepareGrid(request.snapshot_, false, &result.base_);
         if (!base) {
             FinishRiskWork(&result.execution_);
             return result;
