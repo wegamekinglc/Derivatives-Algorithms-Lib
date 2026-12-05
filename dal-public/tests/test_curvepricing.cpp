@@ -6,6 +6,29 @@
 #include <dal-public/src/curvepricing.hpp>
 #include <jointxccyquoteriskfixtures.hpp>
 
+TEST(CurvePricingPublicTest, TestXccyFxSpotDeltaFacade) {
+    const Dal::Date_ start(2026, 1, 15);
+    const Dal::Date_ maturity(2027, 1, 15);
+    Dal::XccyTradeTerms_ terms;
+    terms.positionCount_ = 1.0;
+    terms.config_.pair_ = Dal::CurrencyPair_(Dal::Ccy_("GBP"), Dal::Ccy_("JPY"));
+    terms.config_.convention_.domesticLeg_.paymentFrequency_ = Dal::PeriodLength_("12M");
+    terms.config_.convention_.domesticLeg_.dayBasis_ = Dal::DayBasis_("ACT_365F");
+    terms.config_.convention_.foreignLeg_ = terms.config_.convention_.domesticLeg_;
+    const Dal::RateTradeDefinition_ trade{"settled", Dal::RateInstrumentType_("XCCY"), start, start, maturity, Dal::Ccy_("GBP"), terms};
+    Dal::RatePricingMarket_ market;
+    market.valuationTime_ = Dal::DateTime_(maturity.AddDays(1));
+    const Dal::XccyFxSpotDeltaResult_ row = Dal::XccyFxSpotDelta(trade, market);
+    ASSERT_EQ(row.status_, "OK") << row.error_;
+    ASSERT_EQ(row.pv_, 0.0);
+    ASSERT_EQ(row.delta_, 0.0);
+    ASSERT_EQ(row.spotUnit_, "GBP/JPY");
+    const auto batch = Dal::XccyFxSpotDeltaBatch({trade}, market);
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_EQ(batch[0].delta_, row.delta_);
+    ASSERT_TRUE(Dal::XccyFxSpotDeltaBatch({}, market).empty());
+}
+
 TEST(CurvePricingPublicTest, TestJointUnregisteredXccyBaseRisk) {
     using namespace JointXccyQuoteRiskFixtures;
     const auto spec = JointQuoteRiskFixtures::Spec();

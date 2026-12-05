@@ -14,6 +14,17 @@
 #include <dal-public/src/curvespec.hpp>
 #include <dal-public/tests/stagedquoteriskfixture.hpp>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <array>
+#include <memory>
+
+#include <dal-excel/src/__script_test_api.hpp>
+#include <dal-excel/src/_xlcall.hpp>
+#include <dal-public/src/global.hpp>
+#include "support/excelmodule.hpp"
+#endif
+
 namespace {
     using namespace Dal;
 
@@ -172,6 +183,104 @@ namespace {
         return component == "RIGHT_FORWARD" || component == "LEFT_FORWARD" || component == "ZERO_RATE" || component == "LOG_DISCOUNT_FACTOR";
     }
 } // namespace
+
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaSpillContract) {
+    const Date_ today = Today();
+    const Date_ start(2026, 4, 15);
+    const Date_ maturity(2027, 4, 15);
+    const auto block = [&](const String_& currency, double rate) {
+        const auto discount = DiscountPWCNew(currency, currency, {maturity}, {rate});
+        return Handle_<StorableCurveBlock_>(new StorableCurveBlock_(Handle_<CurveBlock_>(new CurveBlock_(discount))));
+    };
+    Handle_<StorableRatePricingMarket_> market;
+    RatePricingMarket_New(Cell_(DateTime_(today, 10, 30)), "GBP", {}, {}, {}, block("USD", 0.03), block("EUR", 0.02), 1.2, "USD", {}, &market);
+
+    CrossCurrencySwapConfig_ config;
+    config.pair_ = CurrencyPair_New("USD", "EUR");
+    config.convention_.domesticIndex_ = config.convention_.foreignIndex_ = QuarterlyIndex()->val_;
+    config.convention_.domesticLeg_ = config.convention_.foreignLeg_ = AnnualLeg()->val_;
+    config.convention_.finalNotionalExchange_ = true;
+    const Handle_<StorableCrossCurrencySwapConfig_> storedConfig(new StorableCrossCurrencySwapConfig_(config));
+    Handle_<StorableRateTradeDefinition_> header, trade;
+    RateTradeHeader_New("xccy", today, start, maturity, "USD", &header);
+    RateXccyTrade_New(header, 1.0, 0.001, true, true, storedConfig, &trade);
+
+    Matrix_<Cell_> single;
+    XccyFxSpotDelta_Spill(trade, market, &single);
+    ASSERT_EQ(single.Rows(), 2);
+    ASSERT_EQ(single.Cols(), 10);
+    const Vector_<String_> headers{"InstrumentId", "Domestic", "Foreign", "Pv", "PvCurrency", "SpotUnit", "Delta", "DeltaUnit", "Status", "Error"};
+    for (int i = 0; i < single.Cols(); ++i)
+        ASSERT_EQ(Cell::ToString(single(0, i)), headers[i]);
+    ASSERT_EQ(Cell::ToString(single(1, 0)), "xccy");
+    ASSERT_EQ(Cell::ToString(single(1, 1)), "USD");
+    ASSERT_EQ(Cell::ToString(single(1, 2)), "EUR");
+    ASSERT_EQ(Cell::ToString(single(1, 4)), "USD");
+    ASSERT_EQ(Cell::ToString(single(1, 5)), "USD/EUR");
+    ASSERT_EQ(Cell::ToString(single(1, 7)), "EUR");
+    ASSERT_EQ(Cell::ToString(single(1, 8)), "OK");
+    ASSERT_TRUE(Cell::IsEmpty(single(1, 9)));
+    const auto native = XccyFxSpotDelta(trade->val_, market->val_);
+    ASSERT_TRUE(native.pv_);
+    ASSERT_TRUE(native.delta_);
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(single(1, 3)), *native.pv_);
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(single(1, 6)), *native.delta_);
+
+    Matrix_<Cell_> batch;
+    const auto deposit = DepositTrade(today, maturity, 100.0);
+    XccyFxSpotDeltaBatch_Spill(TradeHandles({trade, deposit, trade}), market, &batch);
+    ASSERT_EQ(batch.Rows(), 4);
+    ASSERT_EQ(batch.Cols(), single.Cols());
+    for (int i = 0; i < single.Cols(); ++i) {
+        ASSERT_EQ(batch(0, i), single(0, i));
+        ASSERT_EQ(batch(1, i), single(1, i));
+        ASSERT_EQ(batch(3, i), single(1, i));
+    }
+    ASSERT_EQ(Cell::ToString(batch(2, 0)), "deposit-1");
+    ASSERT_EQ(Cell::ToString(batch(2, 8)), "UNSUPPORTED_TRADE_TYPE");
+    ASSERT_TRUE(Cell::IsString(batch(2, 3)) && Cell::IsEmpty(batch(2, 3)));
+    ASSERT_TRUE(Cell::IsString(batch(2, 6)) && Cell::IsEmpty(batch(2, 6)));
+    ASSERT_FALSE(Cell::IsEmpty(batch(2, 9)));
+    XccyFxSpotDeltaBatch_Spill({}, market, &batch);
+    ASSERT_EQ(batch.Rows(), 1);
+    ASSERT_EQ(batch.Cols(), 10);
+    ASSERT_THROW(XccyFxSpotDeltaBatch_Spill({Handle_<Storable_>(storedConfig)}, market, &batch), Dal::Exception_);
+    ASSERT_THROW(XccyFxSpotDelta_Spill({}, market, &single), Dal::Exception_);
+}
+
+#ifdef _WIN32
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaBatchRawRejectsMatrixInput) {
+    InitGlobalData();
+    Excel::ScriptTestInitialize(1);
+    const auto module = Excel::ModuleForTest();
+    const auto call = reinterpret_cast<OPER_* (*)(const OPER_*, const OPER_*)>(GetProcAddress(module, "xl_XccyFxSpotDeltaBatch_Spill"));
+    const auto free = reinterpret_cast<void (*)(OPER_*)>(GetProcAddress(module, "xlAutoFree12"));
+    ASSERT_NE(call, nullptr);
+    ASSERT_NE(free, nullptr);
+
+    OPER_ blank{};
+    blank.xltype = xltypeNil;
+    std::array<OPER_, 4> cells{blank, blank, blank, blank};
+    OPER_ range{};
+    range.xltype = xltypeMulti;
+    range.val.array.lparray = cells.data();
+    range.val.array.rows = 2;
+    range.val.array.columns = 2;
+
+    const std::unique_ptr<OPER_, decltype(free)> result(call(&range, &blank), free);
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->xltype & xltypeMulti);
+    ASSERT_EQ(result->val.array.rows, 1);
+    ASSERT_EQ(result->val.array.columns, 1);
+    const auto& diagnostic = result->val.array.lparray[0];
+    ASSERT_EQ(diagnostic.xltype, xltypeStr);
+    ASSERT_NE(diagnostic.val.str, nullptr);
+    const std::wstring message(diagnostic.val.str + 1, diagnostic.val.str[0]);
+    ASSERT_EQ(message.find(L"#Error:"), 0u);
+    ASSERT_NE(message.find(L"one-dimensional vector expected"), std::wstring::npos);
+    ASSERT_NE(message.find(L"trades"), std::wstring::npos);
+}
+#endif
 
 TEST(ExcelCurvePricingTest, TestBatchSpillLongFormContract) {
     const Date_ today = Today();
