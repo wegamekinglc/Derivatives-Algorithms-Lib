@@ -6,6 +6,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <dal/curve/tapeguard.hpp>
+#include <dal/math/random/brownianbridge.hpp>
 #include <dal/model/factory.hpp>
 #include <dal/model/gsrmultidata.hpp>
 #include <dal/script/simulation.hpp>
@@ -138,6 +139,30 @@ TEST(GSRMultiFactorTest, TestSingularCorrelationAndZeroFactorsDoNotIntroduceVola
     ASSERT_EQ(model->SimDim(), 3U);
 }
 
+TEST(GSRMultiFactorTest, TestProportionalTwoFactorStepHasExactZeroPivot) {
+    for (const double rho : {-1.0, 1.0}) {
+        auto settings = Settings(2);
+        settings.gValues_(1, 0) = 0.013;
+        settings.hValues_(1, 0) = -0.4;
+        settings.correlations_(0, 1) = settings.correlations_(1, 0) = rho;
+        Dal::AAD::GSR_<double> model(dynamic_cast<const Dal::MultiFactorGSRModelData_&>(*Data(settings)));
+        const Vector_<> timeline{0.0, 120.0 / 365.0};
+        const auto definitions = BondDefinitions(timeline.size());
+        model.Allocate(timeline, definitions);
+        model.Init(timeline, definitions);
+        ASSERT_FALSE(model.HasPositiveGaussianPivots()) << rho;
+
+        Dal::AAD::Scenario_<> path;
+        Dal::AAD::AllocatePath(definitions, path);
+        model.GeneratePath({0.3, -7.0}, &path);
+        const double discount = path.back().numeraire_;
+        const double bond = path.back().observations_.front();
+        model.GeneratePath({0.3, 9.0}, &path);
+        ASSERT_DOUBLE_EQ(path.back().numeraire_, discount);
+        ASSERT_DOUBLE_EQ(path.back().observations_.front(), bond);
+    }
+}
+
 TEST(GSRMultiFactorTest, TestCovarianceFactorPreservesSmallPositiveVarianceAndRejectsIndefiniteMatrices) {
     Matrix_<> covariance(3, 3, 0.0);
     covariance(0, 0) = 1.0;
@@ -267,4 +292,95 @@ TEST(GSRMultiFactorTest, TestArchiveAndBrownianBridgeRepriceDiscountedBond) {
     simulation.useBb_ = true;
     const auto result = Dal::Script::MCSimulation<double>(product, restored, 16384, valuation, simulation);
     ASSERT_NEAR(result.aggregated_ / 16384.0, std::exp(-0.06), 5e-5);
+}
+
+TEST(GSRMultiFactorTest, TestEndpointCorrelationUsesTheIntegratedStepAndStableDiscountProjection) {
+    for (const double rho : {-1.0, 1.0}) {
+        for (const double increment : {0.008, 1e-13}) {
+            SCOPED_TRACE(testing::Message() << "rho=" << rho << " slope increment=" << increment);
+            auto vol = Settings(2);
+            vol.gKnotDates_.push_back(vol.gKnotDates_.front().AddDays(365));
+            vol.hKnotDates_ = vol.gKnotDates_;
+            vol.gValues_ = Matrix_<>(2, 2, 0.02);
+            vol.gValues_(1, 0) = 0.013;
+            vol.gValues_(1, 1) = 0.013 + increment;
+            vol.hValues_ = Matrix_<>(2, 2, 0.0);
+            vol.hValues_(0, 0) = 1.0;
+            vol.hValues_(0, 1) = 0.5;
+            vol.correlations_(0, 1) = vol.correlations_(1, 0) = rho;
+            Dal::AAD::GSR_<double> model(dynamic_cast<const Dal::MultiFactorGSRModelData_&>(*Data(vol)));
+            const Vector_<Dal::AAD::SampleDef_> definitions(2);
+            model.Allocate({0.0, 2.0}, definitions);
+            model.Init({0.0, 2.0}, definitions);
+            ASSERT_TRUE(model.HasPositiveGaussianPivots());
+
+            Dal::AAD::Scenario_<> path;
+            Dal::AAD::AllocatePath(definitions, path);
+            Vector_<> states;
+            model.GenerateAmcPath({0.0, 1.0}, &path, {1}, &states);
+            const double difference = vol.gValues_(1, 1) - vol.gValues_(1, 0);
+            ASSERT_DOUBLE_EQ(states[0], 0.0);
+            ASSERT_NEAR(states[1] / difference, 1.0 / std::sqrt(2.0), 1e-12);
+            const double first = 0.02 * (1.0 + 0.25) / std::sqrt(2.0);
+            const double second = rho * 0.02 * (0.25 - 1.0) / std::sqrt(2.0);
+            ASSERT_NEAR(std::log(path.back().numeraire_), 0.06 + 0.5 * (first * first + second * second) + second, 1e-14);
+
+            model.Allocate({1.0, 2.0}, definitions);
+            model.Init({1.0, 2.0}, definitions);
+            const auto singular = model.FirstSingularGaussianStep();
+            ASSERT_TRUE(singular);
+            ASSERT_EQ(singular->first, vol.gKnotDates_[0]);
+            ASSERT_EQ(singular->second, vol.gKnotDates_[1]);
+        }
+    }
+}
+
+TEST(GSRMultiFactorTest, TestZeroPivotsKeepTheirNormalSlotsWithAndWithoutBridge) {
+    const Vector_<> timeline{0.0, 120.0 / 365.0, 240.0 / 365.0, 1.0};
+    auto definitions = BondDefinitions(timeline.size());
+    definitions[0].discountMats_ = {2.0}; // Exercise state and repeated first-sample bonds share scratch storage.
+    const Vector_<> firstInput{0.4, -0.2, 0.7}, idleInput{-2.0, 1.3, 0.8};
+    const Dal::BrownianBridgeTransform_ bridge(firstInput.size());
+    for (const bool useBridge : {false, true}) {
+        Vector_<> active = firstInput, idle = idleInput;
+        if (useBridge) {
+            bridge.Apply(firstInput, &active);
+            bridge.Apply(idleInput, &idle);
+        }
+        for (const size_t live : {0u, 1u, 2u}) {
+            auto vol = Settings(2);
+            vol.correlations_(0, 1) = vol.correlations_(1, 0) = 0.35;
+            vol.hValues_(1, 0) = -0.4;
+            for (size_t factor = 0; factor < 2; ++factor)
+                if (factor != live)
+                    vol.gValues_(factor, 0) = 0.0;
+            auto single = Settings(1);
+            single.gValues_(0, 0) = live < 2 ? 0.02 : 0.0;
+            single.hValues_(0, 0) = live == 1 ? -0.4 : 1.0;
+            Dal::AAD::GSR_<double> two(dynamic_cast<const Dal::MultiFactorGSRModelData_&>(*Data(vol)));
+            Dal::AAD::GSR_<double> one(dynamic_cast<const Dal::MultiFactorGSRModelData_&>(*Data(single)));
+            Dal::AAD::Scenario_<> twoPath, onePath;
+            Dal::AAD::AllocatePath(definitions, twoPath);
+            Dal::AAD::AllocatePath(definitions, onePath);
+            for (auto* model : {&one, &two}) {
+                model->Allocate(timeline, definitions);
+                model->Init(timeline, definitions);
+            }
+            Vector_<> normals;
+            for (size_t step = 0; step < active.size(); ++step) {
+                normals.push_back(live == 1 ? idle[step] : active[step]);
+                normals.push_back(live == 1 ? active[step] : idle[step]);
+            }
+            const Vector_<size_t> samples{0, 1, 2, 3};
+            Vector_<> oneStates, twoStates;
+            one.GenerateAmcPath(active, &onePath, samples, &oneStates);
+            two.GenerateAmcPath(normals, &twoPath, samples, &twoStates);
+            for (size_t i = 0; i < timeline.size(); ++i) {
+                for (size_t f = 0; f < 2; ++f)
+                    ASSERT_NEAR(twoStates[2 * i + f], f == live ? oneStates[i] : 0.0, 1e-15);
+                ASSERT_NEAR(twoPath[i].numeraire_, onePath[i].numeraire_, 1e-14);
+                ASSERT_NEAR(twoPath[i].observations_.front(), onePath[i].observations_.front(), 1e-14);
+            }
+        }
+    }
 }

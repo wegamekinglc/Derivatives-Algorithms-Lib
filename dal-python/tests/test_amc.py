@@ -92,3 +92,39 @@ def test_historical_election_preserves_selected_cashflow_risk_projection():
     assert result.input_axis[0].id == "constant:0"
     assert result.jacobian[0, 0] == pytest.approx(-df, abs=1e-12)
     assert result.reported_jacobian[0, 0] == pytest.approx(-0.25 * df, abs=1e-12)
+
+
+@pytest.mark.parametrize("rho", [-1.0, 0.35, 1.0])
+def test_named_two_factor_american_cashflow_uses_existing_price_and_risk_bindings(rho):
+    horizon = dal.Date_(2031, 9, 28)
+    curve = dal.GSRCurveData_New(
+        "curve", TODAY, "USD", [TODAY, horizon],
+        [0.0, -RATE * (horizon - TODAY) / 365.0], [], dal.DoubleMatrix_([]),
+    )
+    vol = dal.MultiFactorGSRVolData_New(
+        "vol", ["level", "slope"], [TODAY], dal.DoubleMatrix_([[0.02], [0.013]]),
+        [TODAY], dal.DoubleMatrix_([[1.0], [-0.4]]), dal.DoubleMatrix_([[1.0, rho], [rho, 1.0]]),
+    )
+    model = dal.MultiFactorGSRModelData_New("named rates", curve, vol)
+    product = dal.Product_New(
+        ["K", "STREAM Early", "STREAM Late", FIRST_EXERCISE, SECOND_EXERCISE, MATURITY, MATURITY],
+        ["0.04", "USD", "USD", "EXERCISE INTO Early", "EXERCISE INTO Late", "Early PAYS K", "Late PAYS 0.02"],
+    )
+    valuation = dal.ScriptValuationSettings_(evaluation_date=TODAY)
+    simulation = dal.MonteCarloSettings_(enable_aad=True)
+    request = dal.RiskRequest_(inputs=["model:0"])
+    pv = dal.MonteCarlo_ValueWithSettings(product, model, 1024, valuation=valuation)["PV"]
+    assert pv == pytest.approx(0.04 * discount(MATURITY), abs=8e-5)
+    diagnostic = dal.ScriptSimulation_Explain(product, model, 1024, valuation=valuation)
+    early, late = diagnostic["exercise_events"]
+    assert early["regression_features"] == ["GSR state level", "GSR state slope"]
+    assert "continuation_effective_rank" not in late
+    if abs(rho) == 1.0:
+        assert early["continuation_effective_rank"] < early["num_coefficients"]
+        with pytest.raises(RuntimeError, match="UnsupportedAmcSingularStepRisk"):
+            dal.MonteCarlo_ValueWithRisk(product, model, 1024, valuation=valuation, simulation=simulation, request=request)
+    else:
+        result = dal.MonteCarlo_ValueWithRisk(product, model, 1024, valuation=valuation, simulation=simulation, request=request)
+        assert result.input_axis[0].label == "logdf:OIS:2031-09-28"
+        assert result.values == pytest.approx([pv], abs=1e-10)
+        assert result.jacobian[0, 0] == pytest.approx(pv * (MATURITY - TODAY) / (horizon - TODAY), abs=1e-10)

@@ -1,10 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -335,20 +337,102 @@ namespace Dal::AAD {
             addPieces(&hValues_, hTimes_, "H:");
         }
 
-        void ComputeStep(double previous, double current, Step_* step) const {
-            const auto variance = StateVariance(previous, current);
-            const auto covariance = StateDiscountCovariance(previous, current);
-            step->lower_ = CovarianceFactor(variance);
-            step->loading_ = BondLoading(previous, current);
-            step->discountNormals_ = Vector_<T_>(NumFactors(), T_(0.0));
-            for (size_t i = 0; i < NumFactors(); ++i) {
-                T_ residual = covariance[i];
-                for (size_t j = 0; j < i; ++j)
-                    residual -= step->lower_(static_cast<int>(i), static_cast<int>(j)) * step->discountNormals_[j];
-                const T_ diagonal = step->lower_(static_cast<int>(i), static_cast<int>(i));
-                if (Value(diagonal) > 0.0)
-                    step->discountNormals_[i] = residual / diagonal;
+        [[nodiscard]] static double DifferenceOfProducts(double a, double b, double c, double d) {
+            const double product = c * d;
+            return std::fma(a, b, -product) - std::fma(c, d, -product);
+        }
+
+        void ComputeTwoFactorProjection(double previous, double current, Step_* step) const {
+            const auto knots = IntervalKnots(previous, current);
+            std::array<double, 2> largest{};
+            size_t reference = PieceAt(gTimes_, previous);
+            for (size_t k = 0; k + 1 < knots.size(); ++k) {
+                const size_t piece = PieceAt(gTimes_, knots[k]);
+                if (Value(gValues_[0][piece]) > largest[0]) {
+                    largest[0] = Value(gValues_[0][piece]);
+                    reference = piece;
+                }
+                largest[1] = std::max(largest[1], Value(gValues_[1][piece]));
             }
+            const auto scale = [](double largest) { return largest > 0.0 ? std::scalbn(1.0, std::ilogb(largest)) : 1.0; };
+            const double scaleA = scale(largest[0]), scaleB = scale(largest[1]);
+            const double aRef = Value(gValues_[0][reference]) / scaleA;
+            const double bRef = Value(gValues_[1][reference]) / scaleB;
+            const double ratio = aRef > 0.0 ? bRef / aRef : 0.0;
+
+            struct Segment_ {
+                T_ a_, b_, centered_;
+                double width_;
+            };
+            Vector_<Segment_> segments;
+            segments.reserve(knots.size() - 1);
+            T_ normSq(0.0), cross(0.0);
+            for (size_t k = 0; k + 1 < knots.size(); ++k) {
+                const size_t piece = PieceAt(gTimes_, knots[k]);
+                const T_ a = gValues_[0][piece] / scaleA, b = gValues_[1][piece] / scaleB;
+                const double a0 = Value(a), b0 = Value(b);
+                // Center before projecting so proportional segments have a zero residual, even in a short step.
+                const double center = aRef > 0.0 ? DifferenceOfProducts(b0, aRef, a0, bRef) / aRef : b0;
+                const T_ centered = center + (b - b0) - ratio * (a - a0);
+                const double width = knots[k + 1] - knots[k];
+                normSq += width * a * a;
+                cross += width * a * centered;
+                segments.push_back({a, b, centered, width});
+            }
+            const bool hasFirst = Value(normSq) > 0.0;
+            const T_ firstNorm = hasFirst ? T_(Dal::sqrt(normSq)) : T_(0.0);
+            const T_ projection = hasFirst ? T_(cross / normSq) : T_(0.0);
+            const double driverA = factorLower_(0, 0), common = factorLower_(1, 0);
+            const double covariance = correlations_(1, 0);
+            const double determinant = DifferenceOfProducts(correlations_(0, 0), correlations_(1, 1), covariance, covariance);
+            const double independent = std::sqrt(std::max(0.0, determinant)) / driverA;
+
+            std::array<T_, 2> loading{T_(0.0), T_(0.0)};
+            T_ residualSq(0.0), discountFirst(0.0), discountResidual(0.0);
+            for (size_t k = segments.size(); k-- > 0;) {
+                const auto& [a, b, centered, width] = segments[k];
+                const T_ h0 = H(0, knots[k]), h1 = H(1, knots[k]);
+                const T_ mid0 = loading[0] + (0.5 * width) * h0, mid1 = loading[1] + (0.5 * width) * h1;
+                const T_ shared = common * (centered - projection * a), separate = independent * b;
+                const T_ discountShared = (driverA * scaleA) * a * mid0 + (common * scaleB) * b * mid1;
+                const T_ discountSeparate = scaleB * separate * mid1;
+                residualSq += width * (shared * shared + separate * separate);
+                discountFirst += width * a * discountShared;
+                discountResidual += width * (shared * discountShared + separate * discountSeparate);
+                loading[0] += width * h0;
+                loading[1] += width * h1;
+            }
+            step->lower_ = Matrix_<T_>(2, 2, T_(0.0));
+            step->lower_(0, 0) = (driverA * scaleA) * firstNorm;
+            step->lower_(1, 0) = (common * scaleB) * (ratio + projection) * firstNorm;
+            if (hasFirst)
+                step->discountNormals_[0] = discountFirst / firstNorm;
+            if (Value(residualSq) > 0.0) {
+                const T_ residualNorm = Dal::sqrt(residualSq);
+                step->lower_(1, 1) = scaleB * residualNorm;
+                step->discountNormals_[1] = discountResidual / residualNorm;
+            } else {
+                REQUIRE(Value(discountResidual) == 0.0, "InvalidCovariance: inconsistent null discount pivot");
+            }
+        }
+
+        void ComputeStep(double previous, double current, Step_* step) const {
+            step->discountNormals_ = Vector_<T_>(NumFactors(), T_(0.0));
+            if (NumFactors() == 2)
+                ComputeTwoFactorProjection(previous, current, step);
+            else {
+                const auto covariance = StateDiscountCovariance(previous, current);
+                step->lower_ = CovarianceFactor(StateVariance(previous, current));
+                for (size_t i = 0; i < NumFactors(); ++i) {
+                    T_ residual = covariance[i];
+                    for (size_t j = 0; j < i; ++j)
+                        residual -= step->lower_(static_cast<int>(i), static_cast<int>(j)) * step->discountNormals_[j];
+                    const T_ diagonal = step->lower_(static_cast<int>(i), static_cast<int>(i));
+                    if (Value(diagonal) > 0.0)
+                        step->discountNormals_[i] = residual / diagonal;
+                }
+            }
+            step->loading_ = BondLoading(previous, current);
             step->a_ = LogDF(current) - LogDF(previous);
             step->a_ += Dot(step->loading_, DiscountedStateMean(previous));
             step->a_ -= 0.5 * Quadratic(step->loading_, StateVariance(0.0, previous));
@@ -825,18 +909,26 @@ namespace Dal::AAD {
         }
 
     public:
-        [[nodiscard]] bool HasPositiveGaussianPivots() const {
-            for (const auto& step : steps_) {
-                if (!step.advances_)
-                    continue;
-                for (int i = 0; i < step.lower_.Rows(); ++i) {
-                    const double pivot = Value(step.lower_(i, i));
-                    if (!std::isfinite(pivot) || pivot <= 0.0)
-                        return false;
+        [[nodiscard]] std::optional<std::pair<Date_, Date_>> FirstSingularGaussianStep() const {
+            double previous = 0.0;
+            for (size_t sample = 0; sample < steps_.size(); ++sample) {
+                const auto& step = steps_[sample];
+                const double current = productTimeLine_[sample];
+                if (step.advances_) {
+                    for (int i = 0; i < step.lower_.Rows(); ++i) {
+                        const double pivot = Value(step.lower_(i, i));
+                        if (!std::isfinite(pivot) || pivot <= 0.0)
+                            return std::pair{DateAt(previous), DateAt(current)};
+                    }
                 }
+                previous = current;
             }
-            return true;
+            return std::nullopt;
         }
+
+        [[nodiscard]] bool HasPositiveGaussianPivots() const { return !FirstSingularGaussianStep(); }
+
+        [[nodiscard]] const Vector_<String_>& FactorNames() const { return factorNames_; }
 
         [[nodiscard]] size_t SimDim() const override {
             return productTimeLine_.empty() ? 0 : NumFactors() * (productTimeLine_.size() - static_cast<size_t>(productTimeLine_.front() == 0.0));
@@ -846,34 +938,40 @@ namespace Dal::AAD {
                     "InvalidGSRPath: Gaussian or scenario dimension mismatch");
             if (path->empty())
                 return;
-            const auto ignoreState = [](size_t, const T_*) {};
-            if (NumFactors() == 1) {
-                T_ state(0.0);
-                GeneratePathWithState(gaussian, path, &state, 0, ignoreState);
-            } else {
-                auto& state = (*path)[0].modelScratch_;
-                state.Resize(NumFactors());
-                // First-sample bond caching shares this vector; establish capacity before taking state pointers.
-                state.reserve(NumFactors() + (reuseBonds_[0] ? bonds_[0].size() : 0));
-                std::fill(state.begin(), state.end(), T_(0.0));
-                GeneratePathWithState(gaussian, path, &state[0], NumFactors(), ignoreState);
-            }
+            GenerateObservedPath(gaussian, path, [](size_t, const T_*) {});
         }
 
         void GenerateAmcPath(const Vector_<>& gaussian, Scenario_<T_>* path, const Vector_<size_t>& stateSamples, Vector_<T_>* states) const {
-            REQUIRE(NumFactors() == 1 && gaussian.size() == SimDim() && path && path->size() == productTimeLine_.size() && states,
-                    "InvalidGSRPath: AMC requires a single factor and a matching scenario");
+            const size_t factors = NumFactors();
+            REQUIRE(factors <= 2 && gaussian.size() == SimDim() && path && path->size() == productTimeLine_.size() && states,
+                    "InvalidGSRPath: AMC requires one or two factors and a matching scenario");
             REQUIRE(stateSamples.empty() || stateSamples.back() < path->size(), "InvalidGSRPath: AMC state sample outside the timeline");
-            states->Resize(stateSamples.size());
-            T_ state(0.0);
+            states->Resize(stateSamples.size() * factors);
+            if (path->empty())
+                return;
             size_t slot = 0;
-            const auto recordState = [&](size_t sample, const T_* factor) {
-                if (slot < stateSamples.size() && stateSamples[slot] == sample) {
-                    (*states)[slot] = *factor;
+            GenerateObservedPath(gaussian, path, [&](size_t sample, const T_* state) {
+                while (slot < stateSamples.size() && stateSamples[slot] == sample) {
+                    std::copy_n(state, factors, states->begin() + slot * factors);
                     ++slot;
                 }
-            };
-            GeneratePathWithState(gaussian, path, &state, 0, recordState);
+            });
+        }
+
+    private:
+        template <class F_> void GenerateObservedPath(const Vector_<>& gaussian, Scenario_<T_>* path, const F_& observe) const {
+            const size_t factors = NumFactors();
+            if (factors == 1) {
+                T_ state(0.0);
+                GeneratePathWithState(gaussian, path, &state, 0, observe);
+            } else {
+                auto& state = (*path)[0].modelScratch_;
+                state.Resize(factors);
+                // First-sample bond caching shares this vector; establish capacity before taking state pointers.
+                state.reserve(factors + (reuseBonds_[0] ? bonds_[0].size() : 0));
+                std::fill(state.begin(), state.end(), T_(0.0));
+                GeneratePathWithState(gaussian, path, &state[0], factors, observe);
+            }
         }
     };
 } // namespace Dal::AAD
