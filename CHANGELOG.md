@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-05
+
+- Price fixed-curve FX spot Delta for individual XCCY cash flow trades and
+  batches in C++, Python and Excel.
+  [Fixed-curve FX spot Delta](docs/ccy-curves/pricing-calibration.md#fixed-curve-fx-spot-delta)
+
 ## 2026-12-01
 
 - Curve risk for same-currency portfolios supports multiple forecast tenors

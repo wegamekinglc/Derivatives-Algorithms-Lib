@@ -131,6 +131,13 @@ namespace Dal {
                                                   const Handle_<StorableDiscountCurve_>& basisCurve,
                                                   Handle_<StorableRatePricingMarket_>* market);
 
+    DAL_EXCEL_TEST_API void XccyFxSpotDelta_Spill(const Handle_<StorableRateTradeDefinition_>& trade,
+                                                  const Handle_<StorableRatePricingMarket_>& market,
+                                                  Matrix_<Cell_>* spill);
+
+    DAL_EXCEL_TEST_API void
+    XccyFxSpotDeltaBatch_Spill(const Vector_<Handle_<Storable_>>& trades, const Handle_<StorableRatePricingMarket_>& market, Matrix_<Cell_>* spill);
+
     DAL_EXCEL_TEST_API void RateTradeNodeSensitivitiesBatch_Spill(const Vector_<Handle_<Storable_>>& trades,
                                                                   const Vector_<String_>& componentKeys,
                                                                   const Handle_<StorableRatePricingMarket_>& market,

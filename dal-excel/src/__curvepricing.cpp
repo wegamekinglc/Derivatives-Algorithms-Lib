@@ -3,6 +3,7 @@
 #include "__platform.hpp"
 #include "__settingskeys.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <dal-public/src/curvepricing.hpp>
 #include <dal-public/src/types.hpp>
@@ -10,6 +11,7 @@
 
 // Native declarations must precede the Windows SDK's enum-name macros.
 #include "__calibrationinput.hpp"
+#include "_xlcall.hpp"
 
 // clang-format off
 /*IF--------------------------------------------------------------------------
@@ -239,6 +241,32 @@ market is handle StorableRatePricingMarket
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
+public XccyFxSpotDelta_Spill
+    Fixed-curve FX spot delta of a cross-currency rate trade
+&inputs
+trade is handle StorableRateTradeDefinition
+    Rate trade handle created with RATEXCCYTRADE.NEW
+market is handle StorableRatePricingMarket
+    Shared rate pricing market with a domestic-per-foreign FX spot
+&outputs
+spill is cell[][]
+    Header and one row with PV, FX spot delta, units and status
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public XccyFxSpotDeltaBatch_Spill
+    Fixed-curve FX spot deltas of cross-currency rate trades in input order
+&inputs
+trades is handle[] or XccyFxSpotDelta->true
+    Row or column of rate trade handles followed by any trailing blanks. A blank selection produces the header only.
+market is handle StorableRatePricingMarket
+    Required shared rate pricing market with a domestic-per-foreign FX spot
+&outputs
+spill is cell[][]
+    Header and one PV, FX spot delta, units and status row per input trade
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
 public RateTradeNodeSensitivitiesBatch_Spill
     Node sensitivities of a trade batch as a long-form spill
 &inputs
@@ -439,6 +467,37 @@ spill is cell[][]
 -IF-------------------------------------------------------------------------*/
 // clang-format on
 
+#ifdef _WIN32
+namespace Dal::Excel {
+    namespace {
+        bool IsBlankXccyTradeCell(const OPER_& cell) {
+            REQUIRE(!(cell.xltype & xltypeStr) || cell.val.str, "Trade selection has an invalid text cell");
+            return (cell.xltype & (xltypeMissing | xltypeNil)) || ((cell.xltype & xltypeStr) && cell.val.str[0] == 0);
+        }
+
+        Vector_<Handle_<Storable_>> ToHandleBaseVector_orXccyFxSpotDelta(_ENV, const OPER_* input, bool allowEmpty) {
+            REQUIRE(input, "Missing trade selection");
+            if (input->xltype & xltypeMulti) {
+                const auto& range = input->val.array;
+                REQUIRE(range.rows >= 0 && range.columns >= 0 && (range.rows == 1 || range.columns == 1),
+                        "Invalid input size -- one-dimensional vector expected");
+                const int count = range.rows * range.columns;
+                REQUIRE(count == 0 || range.lparray, "Trade selection has no cell storage");
+                // The shared vector reader stops at the first blank. Check for later content first.
+                bool seenBlank = false;
+                for (int i = 0; i < count; ++i) {
+                    if (IsBlankXccyTradeCell(range.lparray[i]))
+                        seenBlank = true;
+                    else
+                        REQUIRE(!seenBlank, "A nonblank cell follows a blank in the trade selection");
+                }
+            }
+            return ToHandleBaseVector(_env, input, allowEmpty);
+        }
+    } // namespace
+} // namespace Dal::Excel
+#endif
+
 namespace Dal {
     namespace {
         DateTime_ RateValuationTime(const Cell_& value) {
@@ -501,6 +560,33 @@ namespace Dal {
                 result.push_back(trade->val_);
             }
             return result;
+        }
+
+        void WriteXccyFxSpotDeltaSpill(const Vector_<XccyFxSpotDeltaResult_>& rows, Matrix_<Cell_>* spill) {
+            static constexpr std::array HEADERS{"InstrumentId", "Domestic", "Foreign",   "Pv",     "PvCurrency",
+                                                "SpotUnit",     "Delta",    "DeltaUnit", "Status", "Error"};
+            const auto currencyCell = [](const Ccy_& ccy) {
+                const char* name = ccy.String();
+                return Cell_(name ? name : "");
+            };
+            const auto numberCell = [](const std::optional<double>& value) { return value ? Cell_(*value) : Cell_(""); };
+            spill->Resize(static_cast<int>(rows.size()) + 1, static_cast<int>(HEADERS.size()));
+            for (int col = 0; col < static_cast<int>(HEADERS.size()); ++col)
+                (*spill)(0, col) = Cell_(HEADERS[col]);
+            int index = 1;
+            for (const auto& row : rows) {
+                (*spill)(index, 0) = Cell_(row.instrumentId_);
+                (*spill)(index, 1) = row.pair_ ? currencyCell(row.pair_->domestic_) : Cell_("");
+                (*spill)(index, 2) = row.pair_ ? currencyCell(row.pair_->foreign_) : Cell_("");
+                (*spill)(index, 3) = numberCell(row.pv_);
+                (*spill)(index, 4) = currencyCell(row.pvCurrency_);
+                (*spill)(index, 5) = Cell_(row.spotUnit_);
+                (*spill)(index, 6) = numberCell(row.delta_);
+                (*spill)(index, 7) = currencyCell(row.deltaUnit_);
+                (*spill)(index, 8) = Cell_(row.status_);
+                (*spill)(index, 9) = Cell_(row.error_);
+                ++index;
+            }
         }
 
         RateQuoteRiskProvenanceConfig_
@@ -992,6 +1078,20 @@ namespace Dal {
         market->reset(new StorableRatePricingMarket_(result));
     }
 
+    void XccyFxSpotDelta_Spill(const Handle_<StorableRateTradeDefinition_>& trade,
+                               const Handle_<StorableRatePricingMarket_>& market,
+                               Matrix_<Cell_>* spill) {
+        REQUIRE(trade, "Invalid rate trade definition handle");
+        REQUIRE(market, "Invalid rate pricing market handle");
+        WriteXccyFxSpotDeltaSpill({XccyFxSpotDelta(trade->val_, market->val_)}, spill);
+    }
+
+    void
+    XccyFxSpotDeltaBatch_Spill(const Vector_<Handle_<Storable_>>& trades, const Handle_<StorableRatePricingMarket_>& market, Matrix_<Cell_>* spill) {
+        REQUIRE(market, "Invalid rate pricing market handle");
+        WriteXccyFxSpotDeltaSpill(XccyFxSpotDeltaBatch(TradesFromHandles(trades), market->val_), spill);
+    }
+
     void RateTradeNodeSensitivitiesBatch_Spill(const Vector_<Handle_<Storable_>>& trades,
                                                const Vector_<String_>& componentKeys,
                                                const Handle_<StorableRatePricingMarket_>& market,
@@ -1195,6 +1295,8 @@ namespace Dal {
 #include <dal-excel/auto/MG_RateBasisTrade_New_public.inc>
 #include <dal-excel/auto/MG_RateXccyTrade_New_public.inc>
 #include <dal-excel/auto/MG_RatePricingMarket_New_public.inc>
+#include <dal-excel/auto/MG_XccyFxSpotDelta_Spill_public.inc>
+#include <dal-excel/auto/MG_XccyFxSpotDeltaBatch_Spill_public.inc>
 #include <dal-excel/auto/MG_RateTradeNodeSensitivitiesBatch_Spill_public.inc>
 #include <dal-excel/auto/MG_RatePortfolioNodeRisk_Spill_public.inc>
 #include <dal-excel/auto/MG_SingleCurveQuoteRiskProvenance_New_public.inc>

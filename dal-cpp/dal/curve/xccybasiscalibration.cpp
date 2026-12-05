@@ -10,6 +10,7 @@
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/jointcalibration_internal.hpp>
+#include <dal/curve/passivediscountcurve_internal.hpp>
 #include <dal/curve/xccybasiscalibration.hpp>
 #include <dal/curve/xccycalibration.hpp>
 #include <dal/curve/xccygaussianstaged.hpp>
@@ -164,25 +165,9 @@ namespace Dal {
                 REQUIRE(spec.knotDates_[i] > spec.knotDates_[i - 1], "Cross-currency calibration basis knot dates must be strictly increasing");
         }
 
-        template <class T_> class PassiveDiscountCurve_ : public Tape::DiscountCurve_<T_> {
-            const Dal::DiscountCurve_* source_;
-
-        public:
-            explicit PassiveDiscountCurve_(const Dal::DiscountCurve_& source)
-                : Tape::DiscountCurve_<T_>(source.Name(), source.ccy_.String()), source_(&source) {}
-
-            T_ operator()(const Date_& from, const Date_& to) const override { return T_((*source_)(from, to)); }
-            void Poll(Vector_<const YCComponent_*>* all) const override { all->push_back(this); }
-            void Poll(std::map<const YCComponent_*, Handle_<YCComponent_>>*) const override {}
-            [[nodiscard]] std::unique_ptr<YCComponent_> Clone(const String_&, const YCComponent_::substitutions_t&) const override {
-                return std::make_unique<PassiveDiscountCurve_>(*source_);
-            }
-            void Write(Archive::Store_&) const override {}
-        };
-
         template <class T_> struct TypedBlockStorage_ {
             Tape::JointCurveBlock_<T_> block_;
-            std::vector<std::unique_ptr<PassiveDiscountCurve_<T_>>> owned_;
+            std::vector<std::unique_ptr<Tape::PassiveDiscountCurve_<T_>>> owned_;
 
             TypedBlockStorage_() = default;
             // Vector_ reallocation must move rather than fall back to a deleted copy.
@@ -194,7 +179,7 @@ namespace Dal {
             if constexpr (std::is_same_v<T_, double>) {
                 return &source;
             } else {
-                storage->owned_.emplace_back(new PassiveDiscountCurve_<T_>(source));
+                storage->owned_.emplace_back(new Tape::PassiveDiscountCurve_<T_>(source));
                 return storage->owned_.back().get();
             }
         }

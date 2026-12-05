@@ -14,6 +14,17 @@
 #include <dal-public/src/curvespec.hpp>
 #include <dal-public/tests/stagedquoteriskfixture.hpp>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <array>
+#include <memory>
+
+#include <dal-excel/src/__script_test_api.hpp>
+#include <dal-excel/src/_xlcall.hpp>
+#include <dal-public/src/global.hpp>
+#include "support/excelmodule.hpp"
+#endif
+
 namespace {
     using namespace Dal;
 
@@ -66,6 +77,57 @@ namespace {
                                 "discount", &trade);
         return trade;
     }
+
+#ifdef _WIN32
+    struct RawBatchHandle_ {
+        std::wstring text_;
+        OPER_ cell_{};
+
+        explicit RawBatchHandle_(const Handle_<Storable_>& object) {
+            const auto tag = Excel::ScriptTestStoreRepository(object);
+            text_.push_back(static_cast<wchar_t>(tag.size()));
+            text_.append(tag.begin(), tag.end());
+            cell_.xltype = xltypeStr;
+            cell_.val.str = text_.data();
+        }
+    };
+
+    OPER_ RawBatchRange(OPER_* cells, int rows, int columns) {
+        OPER_ range{};
+        range.xltype = xltypeMulti;
+        range.val.array.lparray = cells;
+        range.val.array.rows = rows;
+        range.val.array.columns = columns;
+        return range;
+    }
+
+    using raw_batch_free_t = void (*)(OPER_*);
+    using raw_batch_output_t = std::unique_ptr<OPER_, raw_batch_free_t>;
+
+    raw_batch_output_t CallRawFxSpotDeltaBatch(const OPER_& trades, const OPER_& market) {
+        const auto module = Excel::ModuleForTest();
+        const auto call = reinterpret_cast<OPER_* (*)(const OPER_*, const OPER_*)>(GetProcAddress(module, "xl_XccyFxSpotDeltaBatch_Spill"));
+        const auto free = reinterpret_cast<raw_batch_free_t>(GetProcAddress(module, "xlAutoFree12"));
+        REQUIRE(call && free, "Missing Excel FX spot Delta batch entry or result deallocator");
+        return raw_batch_output_t(call(&trades, &market), free);
+    }
+
+    std::wstring RawBatchText(const OPER_& cell) {
+        REQUIRE(cell.xltype == xltypeStr && cell.val.str, "Expected an Excel text cell");
+        return std::wstring(cell.val.str + 1, cell.val.str[0]);
+    }
+
+    void CheckRawBatchError(const raw_batch_output_t& result, const wchar_t* argument, const wchar_t* detail) {
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->xltype & xltypeMulti);
+        ASSERT_EQ(result->val.array.rows, 1);
+        ASSERT_EQ(result->val.array.columns, 1);
+        const auto message = RawBatchText(result->val.array.lparray[0]);
+        ASSERT_EQ(message.find(L"#Error:"), 0u);
+        ASSERT_NE(message.find(argument), std::wstring::npos);
+        ASSERT_NE(message.find(detail), std::wstring::npos);
+    }
+#endif
 
     struct SingleQuoteRiskFixture_ {
         Handle_<StorableCurveCalibrationResult_> result_;
@@ -172,6 +234,148 @@ namespace {
         return component == "RIGHT_FORWARD" || component == "LEFT_FORWARD" || component == "ZERO_RATE" || component == "LOG_DISCOUNT_FACTOR";
     }
 } // namespace
+
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaSpillContract) {
+    const Date_ today = Today();
+    const Date_ start(2026, 4, 15);
+    const Date_ maturity(2027, 4, 15);
+    const auto block = [&](const String_& currency, double rate) {
+        const auto discount = DiscountPWCNew(currency, currency, {maturity}, {rate});
+        return Handle_<StorableCurveBlock_>(new StorableCurveBlock_(Handle_<CurveBlock_>(new CurveBlock_(discount))));
+    };
+    Handle_<StorableRatePricingMarket_> market;
+    RatePricingMarket_New(Cell_(DateTime_(today, 10, 30)), "GBP", {}, {}, {}, block("USD", 0.03), block("EUR", 0.02), 1.2, "USD", {}, &market);
+
+    CrossCurrencySwapConfig_ config;
+    config.pair_ = CurrencyPair_New("USD", "EUR");
+    config.convention_.domesticIndex_ = config.convention_.foreignIndex_ = QuarterlyIndex()->val_;
+    config.convention_.domesticLeg_ = config.convention_.foreignLeg_ = AnnualLeg()->val_;
+    config.convention_.finalNotionalExchange_ = true;
+    const Handle_<StorableCrossCurrencySwapConfig_> storedConfig(new StorableCrossCurrencySwapConfig_(config));
+    Handle_<StorableRateTradeDefinition_> header, trade;
+    RateTradeHeader_New("xccy", today, start, maturity, "USD", &header);
+    RateXccyTrade_New(header, 1.0, 0.001, true, true, storedConfig, &trade);
+
+    Matrix_<Cell_> single;
+    XccyFxSpotDelta_Spill(trade, market, &single);
+    ASSERT_EQ(single.Rows(), 2);
+    ASSERT_EQ(single.Cols(), 10);
+    const Vector_<String_> headers{"InstrumentId", "Domestic", "Foreign", "Pv", "PvCurrency", "SpotUnit", "Delta", "DeltaUnit", "Status", "Error"};
+    for (int i = 0; i < single.Cols(); ++i)
+        ASSERT_EQ(Cell::ToString(single(0, i)), headers[i]);
+    ASSERT_EQ(Cell::ToString(single(1, 0)), "xccy");
+    ASSERT_EQ(Cell::ToString(single(1, 1)), "USD");
+    ASSERT_EQ(Cell::ToString(single(1, 2)), "EUR");
+    ASSERT_EQ(Cell::ToString(single(1, 4)), "USD");
+    ASSERT_EQ(Cell::ToString(single(1, 5)), "USD/EUR");
+    ASSERT_EQ(Cell::ToString(single(1, 7)), "EUR");
+    ASSERT_EQ(Cell::ToString(single(1, 8)), "OK");
+    ASSERT_TRUE(Cell::IsEmpty(single(1, 9)));
+    const auto native = XccyFxSpotDelta(trade->val_, market->val_);
+    ASSERT_TRUE(native.pv_);
+    ASSERT_TRUE(native.delta_);
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(single(1, 3)), *native.pv_);
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(single(1, 6)), *native.delta_);
+
+    Matrix_<Cell_> batch;
+    const auto deposit = DepositTrade(today, maturity, 100.0);
+    XccyFxSpotDeltaBatch_Spill(TradeHandles({trade, deposit, trade}), market, &batch);
+    ASSERT_EQ(batch.Rows(), 4);
+    ASSERT_EQ(batch.Cols(), single.Cols());
+    for (int i = 0; i < single.Cols(); ++i) {
+        ASSERT_EQ(batch(0, i), single(0, i));
+        ASSERT_EQ(batch(1, i), single(1, i));
+        ASSERT_EQ(batch(3, i), single(1, i));
+    }
+    ASSERT_EQ(Cell::ToString(batch(2, 0)), "deposit-1");
+    ASSERT_EQ(Cell::ToString(batch(2, 8)), "UNSUPPORTED_TRADE_TYPE");
+    ASSERT_TRUE(Cell::IsString(batch(2, 3)) && Cell::IsEmpty(batch(2, 3)));
+    ASSERT_TRUE(Cell::IsString(batch(2, 6)) && Cell::IsEmpty(batch(2, 6)));
+    ASSERT_FALSE(Cell::IsEmpty(batch(2, 9)));
+    XccyFxSpotDeltaBatch_Spill({}, market, &batch);
+    ASSERT_EQ(batch.Rows(), 1);
+    ASSERT_EQ(batch.Cols(), 10);
+    ASSERT_THROW(XccyFxSpotDeltaBatch_Spill({Handle_<Storable_>(storedConfig)}, market, &batch), Dal::Exception_);
+    ASSERT_THROW(XccyFxSpotDelta_Spill({}, market, &single), Dal::Exception_);
+}
+
+#ifdef _WIN32
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaBatchRawValidatesWholeTradeSelection) {
+    InitGlobalData();
+    Excel::ScriptTestInitialize(1);
+    const Date_ today = Today();
+    const Date_ maturity(2027, 4, 15);
+    const RawBatchHandle_ market(Handle_<Storable_>(Market(today, maturity)));
+    const RawBatchHandle_ deposit(Handle_<Storable_>(DepositTrade(today, maturity, 100.0)));
+    const RawBatchHandle_ irs(Handle_<Storable_>(IrsTrade(today, Date_(2026, 4, 15), maturity)));
+    OPER_ blank{};
+    blank.xltype = xltypeNil;
+    wchar_t emptyText[]{0};
+    OPER_ blankText{};
+    blankText.xltype = xltypeStr;
+    blankText.val.str = emptyText;
+
+    for (const bool horizontal : {true, false}) {
+        SCOPED_TRACE(horizontal ? "row" : "column");
+        const int rows = horizontal ? 1 : 3;
+        const int columns = horizontal ? 3 : 1;
+        for (const auto& gap : {blank, blankText}) {
+            std::array<OPER_, 3> gapped{deposit.cell_, gap, irs.cell_};
+            const auto range = RawBatchRange(gapped.data(), rows, columns);
+            ASSERT_NO_FATAL_FAILURE(
+                CheckRawBatchError(CallRawFxSpotDeltaBatch(range, market.cell_), L"trades (input #1)", L"nonblank cell follows a blank"));
+        }
+
+        std::array<OPER_, 3> padded{deposit.cell_, irs.cell_, blank};
+        const auto paddedRange = RawBatchRange(padded.data(), rows, columns);
+        const auto result = CallRawFxSpotDeltaBatch(paddedRange, market.cell_);
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->xltype & xltypeMulti);
+        ASSERT_EQ(result->val.array.rows, 3);
+        ASSERT_EQ(result->val.array.columns, 10);
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[10]), L"deposit-1");
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[20]), L"irs-1");
+    }
+}
+
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaBatchRawAllowsBlankTradesAndRequiresMarket) {
+    InitGlobalData();
+    Excel::ScriptTestInitialize(1);
+    const Date_ today = Today();
+    const Date_ maturity(2027, 4, 15);
+    const RawBatchHandle_ market(Handle_<Storable_>(Market(today, maturity)));
+    const RawBatchHandle_ wrongType(Handle_<Storable_>(DepositTrade(today, maturity, 100.0)));
+    OPER_ blank{};
+    blank.xltype = xltypeNil;
+    OPER_ missing{};
+    missing.xltype = xltypeMissing;
+    std::array<OPER_, 2> emptyCells{blank, blank};
+    const auto emptyRange = RawBatchRange(emptyCells.data(), 2, 1);
+
+    for (const auto& empty : {blank, missing, emptyRange}) {
+        const auto result = CallRawFxSpotDeltaBatch(empty, market.cell_);
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->xltype & xltypeMulti);
+        ASSERT_EQ(result->val.array.rows, 1);
+        ASSERT_EQ(result->val.array.columns, 10);
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[0]), L"InstrumentId");
+        ASSERT_EQ(RawBatchText(result->val.array.lparray[9]), L"Error");
+
+        ASSERT_NO_FATAL_FAILURE(CheckRawBatchError(CallRawFxSpotDeltaBatch(empty, missing), L"market (input #2)", L"Missing input string"));
+        ASSERT_NO_FATAL_FAILURE(CheckRawBatchError(CallRawFxSpotDeltaBatch(empty, wrongType.cell_), L"market (input #2)", L"wrong type"));
+    }
+}
+
+TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaBatchRawRejectsMatrixInput) {
+    InitGlobalData();
+    Excel::ScriptTestInitialize(1);
+    OPER_ blank{};
+    blank.xltype = xltypeNil;
+    std::array<OPER_, 4> cells{blank, blank, blank, blank};
+    const auto range = RawBatchRange(cells.data(), 2, 2);
+    ASSERT_NO_FATAL_FAILURE(CheckRawBatchError(CallRawFxSpotDeltaBatch(range, blank), L"trades (input #1)", L"one-dimensional vector expected"));
+}
+#endif
 
 TEST(ExcelCurvePricingTest, TestBatchSpillLongFormContract) {
     const Date_ today = Today();

@@ -62,6 +62,70 @@ def test_keyword_only_deposit_pricing_calls_native_cashflow_kernel():
     assert aad.reason == ""  # nosec B101
 
 
+def test_xccy_fx_spot_delta_single_and_batch_contract():
+    today, start, maturity = (dal.Date_(2026, 1, 15), dal.Date_(2026, 4, 15), dal.Date_(2027, 4, 15))
+    valuation_time = dal.DateTime_(today, 10, 30)
+    basis = dal.DayBasis_New("ACT_365F")
+    ois = dal.CollateralType_OIS()
+
+    def block(currency, rate):
+        curve = dal.DiscountPWC_New(currency, currency, [maturity], [rate])
+        return dal.CurveBlock_New(currency, currency, {ois: curve}, {}, basis)
+
+    domestic, foreign = block("USD", 0.03), block("EUR", 0.02)
+
+    def market_at(spot):
+        xccy = dal.CrossCurrencyMarket_New(
+            domestic_block=domestic, foreign_block=foreign, fx_spot=spot,
+            valuation_time=valuation_time, collateral_currency="USD",
+        )
+        return dal.RatePricingMarket_(
+            valuation_time=valuation_time, result_currency="GBP", curve_components={}, xccy_market=xccy,
+        )
+
+    convention = dal.CrossCurrencyConvention_()
+    convention.domestic_index = convention.foreign_index = dal.RateIndexConvention_New(dal.PeriodLength_New("3M"), basis, ois)
+    convention.domestic_leg = convention.foreign_leg = dal.RateLegConvention_New(dal.PeriodLength_New("12M"), basis)
+    convention.final_notional_exchange = True
+    config = dal.CrossCurrencySwapConfig_()
+    config.pair = dal.CurrencyPair_New("USD", "EUR")
+    config.convention = convention
+    terms = dal.XccyTradeTerms_(
+        position_count=1.0, contract_spread=0.001, spread_on_foreign_leg=True, receive_non_spread_pay_spread=True, config=config,
+    )
+    trade = dal.RateTradeDefinition_(
+        instrument_id="xccy", instrument_type=dal.RateInstrumentType.XCCY, trade_date=today, start_date=start,
+        maturity_date=maturity, currency="USD", terms=terms,
+    )
+    market = market_at(1.2)
+    result = dal.XccyFxSpotDelta(trade, market)
+    assert result.status == "OK", result.error  # nosec B101
+    assert result.error == ""  # nosec B101
+    assert result.instrument_id == "xccy"  # nosec B101
+    assert (str(result.pair.domestic), str(result.pair.foreign)) == ("USD", "EUR")  # nosec B101
+    assert (result.pv_currency, result.spot_unit, result.delta_unit) == ("USD", "USD/EUR", "EUR")  # nosec B101
+    prices = [
+        dal.PriceRateTrades(trades=[trade], market=market_at(spot))[0]
+        for spot in (1.2, 1.2001, 1.1999)
+    ]
+    assert all(row.succeeded for row in prices)  # nosec B101
+    assert result.pv == pytest.approx(prices[0].pv)  # nosec B101
+    assert result.delta == pytest.approx((prices[1].pv - prices[2].pv) / 0.0002)  # nosec B101
+    with pytest.raises(AttributeError):
+        result.delta = 0.0
+
+    deposit, _ = _deposit_inputs()
+    batch = dal.XccyFxSpotDeltaBatch([trade, deposit, trade], market)
+    assert [row.instrument_id for row in batch] == ["xccy", "deposit-1", "xccy"]  # nosec B101
+    assert [row.status for row in batch] == ["OK", "UNSUPPORTED_TRADE_TYPE", "OK"]  # nosec B101
+    assert batch[0].delta == batch[2].delta == result.delta  # nosec B101
+    assert batch[1].pv is None and batch[1].delta is None and batch[1].pair is None  # nosec B101
+    assert batch[1].error  # nosec B101
+    assert dal.XccyFxSpotDeltaBatch([], market) == []  # nosec B101
+    with pytest.raises(TypeError):
+        dal.XccyFxSpotDeltaBatch([trade, "not a trade"], market)
+
+
 def test_prepared_pricing_owns_inputs_and_preserves_price_risk_failures():
     valid, market = _deposit_inputs()
     invalid, _ = _deposit_inputs(notional=float("nan"))
