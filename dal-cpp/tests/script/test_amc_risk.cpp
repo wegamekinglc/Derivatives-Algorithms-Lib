@@ -121,6 +121,13 @@ namespace {
         return std::pair{difference / (paths * width), width};
     }
 
+    void CheckSlopeBumpAgreement(double frozen, double slope, bool zeroSlope, const String_& label) {
+        if (zeroSlope)
+            ASSERT_NEAR(frozen, 0.0, 1e-12) << label;
+        const double tolerance = zeroSlope ? 1e-8 : 1e-8 + 1e-6 * std::abs(slope);
+        ASSERT_NEAR(frozen, slope, tolerance) << label;
+    }
+
     void CheckFixedExerciseSlopeBumps(AAD::Model_<double>* model,
                                       const Vector_<>& timeline,
                                       const Vector_<AAD::SampleDef_>& definitions,
@@ -164,10 +171,7 @@ namespace {
             // Extrapolate the paired differences using the representable bump widths.
             const double widthRatio = wide->second / narrow->second;
             const double slope = narrow->first + (narrow->first - wide->first) / (widthRatio * widthRatio - 1.0);
-            if (zeroSlope)
-                ASSERT_NEAR(frozen[label], 0.0, 1e-12) << label;
-            const double tolerance = zeroSlope ? 1e-8 : 1e-8 + 1e-6 * std::abs(slope);
-            ASSERT_NEAR(frozen[label], slope, tolerance) << label;
+            ASSERT_NO_FATAL_FAILURE(CheckSlopeBumpAgreement(frozen[label], slope, zeroSlope, label));
         }
     }
 } // namespace
