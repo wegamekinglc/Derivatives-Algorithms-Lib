@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-05
+
+- Compute Bermudan and American market local-volatility PDE risk per IV or
+  premium quote on a shared time grid in C++, Python and Excel.
+  [Market quote risk](docs/methodology/pde/early-exercise.md#market-quote-risk)
+
 ## 2026-12-01
 
 - Curve risk for same-currency portfolios supports multiple forecast tenors
