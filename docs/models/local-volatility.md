@@ -178,12 +178,14 @@ subdivided using `ceil(interval_length/maxStep_)` with the original endpoints
 retained and representability checked. No tolerance merges nearby knots.
 The actual step count and `SimDim()` include these unions and subdivisions.
 An all-today request without future maturities may have zero steps.
-`CreateModel<AAD::Number_>`, `enableAad_`, native/quote risk
-and weighted/Jacobian replay are rejected before sampling or tape recording;
-curvature and segmented risk are unavailable. EXERCISE is rejected before
-training or sampling. The new model rejects archives; a standalone grid archive
-cannot restore its source. Existing Hybrid native AAD and archives retain their
-own contracts.
+The ordinary script model supports passive pricing. Requests for AAD, weighted
+or Jacobian replay, curvature, segmented risk, or EXERCISE fail before sampling.
+For sensitivity to the original IV quotes, rebuild the model and pair passive
+valuations on common paths. See [script quote refits](market-iv-surface.md#script-pv-quote-risk-in-the-sdk-python-and-excel)
+and [portfolio quote refits](market-iv-surface.md#portfolio-pv-quote-risk).
+A separate PDE request prices American and Bermudan vanillas directly from
+the certified grid. See [market local volatility in the PDE](../methodology/pde/early-exercise.md#market-local-volatility).
+Model archives are unsupported.
 
 Direct `AAD::MarketIvLocalVolModel_` callers must pass `Init` the complete values
 frozen by the most recent successful `Allocate`: timeline, numeraire flags,

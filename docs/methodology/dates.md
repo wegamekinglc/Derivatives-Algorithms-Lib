@@ -72,7 +72,10 @@ that count as business days). `Holidays::AddCenter` registers a center;
 `Calendars_::Init` (`dal-cpp/dal/time/calendars/init.cpp`) registers the
 built-in centers — `CN.SSE`, `CN.IB` (which adds work weekends), and `TARGET`
 (computed over 2000-2100) — when `RegisterAll_::Init` runs at library
-initialization.
+initialization. The bundled Chinese calendars include 2027. For that year
+`CN.SSE` and `CN.IB` use the weekday closures listed in the State Council notice.
+The five `CN.IB` make-up weekends follow the same notice and are marked provisional
+in the [calendar data](../../dal-cpp/dal/time/calendars/china.hpp).
 
 A `Holidays_` object (`dal-cpp/dal/time/holidays.hpp`) is built from a
 space-separated list of center names and unions their calendars; the empty

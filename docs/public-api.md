@@ -293,7 +293,9 @@ arguments and defaults. It forwards to the same preparation used by
 `ValueByMonteCarlo(product, modelData, numPath, valuation, simulation)`.
 The typed fourth argument is required; simulation settings are optional.
 Write an explicit `ScriptValuationSettings_`, since a bare fourth-argument
-`{}` is ambiguous. Results contain only `PV` and optional `d_` parameter risks.
+`{}` is ambiguous. Results contain `PV` and, for AAD valuations, first derivatives
+under `d_<name>`. Selecting `simulation.secondOrderInputs_` enables AAD and adds
+one diagonal second derivative under `d2_<name>` per selected input.
 
 `NewScriptProduct(name, dates, events, contract)` accepts
 `ScriptProductSettings_`; the three-argument form uses an empty default index.
@@ -337,7 +339,9 @@ remain available. The executable
 [`dal-cpp/examples/products/script_settings/`](../dal-cpp/examples/products/script_settings/) checks historical
 compiled-AAD `PV=160` and `d_SCALE=80` with an explicit date/snapshot and zero rates.
 
-`DescribeScriptProduct(product)` returns `dal.script-product/2`: original and
+`DescribeScriptProduct(product)` returns `dal.script-amc-product/1` for physical
+stream contracts, including candidate coupons and exercise dates.
+For ordinary scripts, `dal.script-product/2` reports original and
 canonical identities, all dated syntax, default/explicit fixing dates, and
 source locations, with zero history, model, or global-date access. It has no
 valuation-dependent phase and does not establish pricing readiness.
@@ -348,16 +352,15 @@ It reports actual requests/uses, historical values, the model index, event-to-sa
 and numeraire mappings. Every Explain and Value prepares independently; use
 the same explicit date/snapshot to compare the same market.
 `ExplainScriptSimulation(product, modelData, numPath, valuation=ScriptValuationSettings_(),
-simulation=MonteCarloSettings_())` returns `dal.script-simulation/1`. Unlike the
-valuation Explain it explicitly runs a full Monte Carlo valuation with `numPath`
-paths on exercise products, so its cost is path generation plus worker
-parallelism plus the exercise regressions; products without `EXERCISE` skip the
-run, since the LSMC driver is the only source of exercise statistics. It
-supports the double tree-walk and compiled modes and rejects
-`simulation.enableAad_ = true`. Products without `EXERCISE` return an empty
-`exercise_events` array; exercise products report per-exercise-event regression
-degree, regressor index, in-the-money condition-true path count, coefficients,
-degenerate flag with PascalCase reason, and exercise rate.
+simulation=MonteCarloSettings_())` returns `dal.script-simulation/1`. It runs
+double valuation for exercise products and rejects `simulation.enableAad_ = true`.
+Plain products skip simulation and return an empty `exercise_events` array.
+For scalar `EXERCISE`, the LSMC driver reports the fit for each exercise date.
+Its `num_cond_true_paths` counts training paths that satisfy the exercise
+condition and have positive exercise value. For physical `EXERCISE INTO`,
+the cash-flow driver fits delivery value on every training path and reports that
+full count. In both cases `exercise_rate` measures exercise on pricing paths.
+See the [simulation diagnostic fields](methodology/script_engine.md#simulation-diagnostic-full-valuation-with-exercise-statistics).
 
 Product archives write v3 with `default_index` and `regression_features`, and
 retain the v1 and v2 readers. They preserve contract text/identity and exclude
@@ -813,12 +816,14 @@ const auto quoteRisk = Dal::AggregateRatePortfolioQuoteRisk(
 | Generic joint curves | `BuildJointMultiCurveQuoteRiskProvenance` | Dense effective inverse |
 | Sequential same-currency discount and forward curves | `BuildStagedMultiCurveQuoteRiskProvenance` | Block transpose solve |
 
-For two square EXACT stages, call `CalibrateMultiCurveBundle(spec, true)`, put
-the fitted curves in the market and pass the bundle to
-`BuildStagedMultiCurveQuoteRiskProvenance(bundle, market, config)`. Bind
-`stage:0` to the discount component and `stage:1` to the forward component.
-Aggregation solves the transposed forward block first and carries its discount
-dependence into the transposed discount solve. The buckets follow each stage's
+For a discount and forecast pair, request capture with `CalibrateMultiCurveBundle(spec, true)`.
+For distinct forecast tenors sharing one OIS discount curve, use
+`CalibrateMultiCurveBundle(spec, StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT)`.
+Both modes require square, full-rank EXACT stages. Put the fitted curves in the market,
+bind `stage:0` to the discount component and each subsequent `stage:s` to its forecast
+component, then call `BuildStagedMultiCurveQuoteRiskProvenance(bundle, market, config)`.
+Aggregation solves each transposed forecast block and carries its discount
+dependence into one transposed discount solve. The buckets follow each stage's
 input quote order. [Sequential calibration and mapping](yield-curves/construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting)
 
 `NewCalibrationPullback` and `BuildGSRCurveQuoteRisk` require a dense

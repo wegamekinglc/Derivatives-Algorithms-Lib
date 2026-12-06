@@ -162,8 +162,10 @@ preserving old call signatures. See the
 historical fixings (global store or explicit snapshot), future fixings
 (simulated model paths), mixed payoffs, and the evaluation-date fixing policy.
 
-`DescribeScriptProduct` returns contract JSON `dal.script-product/2` with no
-history/model/global-date access. `ExplainScriptValuation` returns
+`DescribeScriptProduct` describes ordinary event scripts without reading market
+data or the global date. It returns `dal.script-product/2` for those scripts
+and `dal.script-amc-product/1` for [physical exercise into cash flows](docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
+`ExplainScriptValuation` returns
 `dal.script-valuation/1` from one default price preparation: it may read history,
 submits no workers, and does not cache the next valuation.
 `ExplainScriptSimulation` returns `dal.script-simulation/1` from a full
@@ -182,7 +184,7 @@ Excel exposes settings handles with `PRODUCT.NEWWITHSETTINGS` /
 Legacy script dumps include the s-expression listing
 (`DebugScriptProduct` in C++, `Product_Debug` in Python), a versioned JSON AST
 for machine consumers (`DebugScriptProductJson` / `Product_DebugJson`, schema
-`dal.script-product/1`, rejecting FIX or nonempty default indices), and a
+`dal.script-product/1`, rejecting FIX, scalar EXERCISE or nonempty default indices), and a
 width-aware Unicode tree with an ASCII fallback
 (`DebugScriptProductTree` / `Product_DebugTree`). See
 [Product Debug Outputs](docs/methodology/script_engine.md#product-debug-outputs)
