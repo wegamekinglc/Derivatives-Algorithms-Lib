@@ -110,6 +110,55 @@ first collect and deduplicate all required historical observations across all
 instruments and copy them from the process-wide fixing store once. Later global
 mutations cannot change the captured solve.
 
+## Fixed-Curve FX Spot Delta
+
+`XccyFxSpotDelta(trade, market)` and `XccyFxSpotDeltaBatch(trades, market)`
+accept the same XCCY rate trade definitions and pricing market used by
+`PriceRateTrades`. In C++, include `<dal-public/src/curvepricing.hpp>`. Python
+exposes both functions as `dal.XccyFxSpotDelta` and
+`dal.XccyFxSpotDeltaBatch`. The batch uses one market, returns one row per
+input trade in order, and preserves duplicate identifiers.
+
+For `CurrencyPair_(USD, EUR)`, the spot unit is `USD/EUR` and the PV currency
+is `USD`, the domestic currency from the trade. Delta is the signed derivative
+`dPV/dS` per 1.0 move in the raw spot quote, in `EUR`. The C++ result is
+`XccyFxSpotDeltaResult_` and the Python result exposes read-only fields
+`instrument_id`, `pair`, `pv`, `pv_currency`, `spot_unit`, `delta`,
+`delta_unit`, `status`, and `error`.
+
+Only the market FX spot is differentiated. Discount, projection, and basis
+curves retain their values, and the observed fixings remain fixed. The explicit
+`RatePricingMarket_::fixings_` takes precedence, even when empty. Otherwise the
+pricing request uses the nested XCCY market snapshot, or an empty snapshot if
+neither is supplied. A reset fixing exactly at the valuation timestamp freezes
+the reset observation when supplied. When absent, that reset uses the model FX
+forward and contributes spot sensitivity through the cash flows that it drives.
+Conversion of unpaid foreign cash flows remains spot-sensitive in both cases.
+A fixing earlier on the same date is historical.
+
+Trades past contractual maturity and trades with all cash flows settled return
+`OK` with zero PV and Delta. The maturity cutoff applies even if the schedule
+has a payment lag. While the trade is in scope, cash flows payable on the
+valuation date are included.
+
+The row statuses are `OK`, `UNSUPPORTED_TRADE_TYPE`,
+`TRADE_VALIDATION_FAILED`, `MISSING_HISTORICAL_FIXING`, and
+`AAD_EVALUATION_FAILED`. An unsuccessful row carries an error message and
+keeps the trade identifier and any known pair. The missing-fixing message
+identifies the first missing index and timestamp. Both PV and Delta are absent
+on failure (`std::nullopt` in C++, `None` in Python), and the batch continues
+to the next trade.
+
+Excel provides `XCCYFXSPOTDELTA.SPILL(trade,market)` and
+`XCCYFXSPOTDELTABATCH.SPILL(trades,market)`, using `RATEXCCYTRADE.NEW` and
+`RATEPRICINGMARKET.NEW` handles. The result columns are
+`InstrumentId`, `Domestic`, `Foreign`, `Pv`, `PvCurrency`, `SpotUnit`,
+`Delta`, `DeltaUnit`, `Status`, `Error`. The batch accepts a row or column of
+trade handles with optional trailing blanks. A blank trade selection returns
+the header and requires a valid market handle. Failed rows leave PV and Delta
+blank. A blank cell followed by a nonblank cell, an invalid handle, or an
+invalid range shape returns a single Excel diagnostic.
+
 ## Staged Basis Calibration
 
 `CalibrateCrossCurrencyMarket` takes pre-calibrated domestic and foreign

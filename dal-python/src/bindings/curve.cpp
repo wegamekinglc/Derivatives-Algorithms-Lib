@@ -1034,6 +1034,27 @@ namespace {
                                    })
             .def_property_readonly("error", [](const RatePricingTradeResult_& value) { return StdString(value.error_); });
 
+        py::class_<XccyFxSpotDeltaResult_>(m, "XccyFxSpotDeltaResult_")
+            .def_property_readonly("instrument_id", [](const XccyFxSpotDeltaResult_& value) { return StdString(value.instrumentId_); })
+            .def_property_readonly("pair", [](const XccyFxSpotDeltaResult_& value) { return value.pair_; })
+            .def_readonly("pv", &XccyFxSpotDeltaResult_::pv_)
+            .def_property_readonly("pv_currency", [](const XccyFxSpotDeltaResult_& value) { return value.pvCurrency_.String(); })
+            .def_property_readonly("spot_unit", [](const XccyFxSpotDeltaResult_& value) { return StdString(value.spotUnit_); })
+            .def_readonly("delta", &XccyFxSpotDeltaResult_::delta_)
+            .def_property_readonly("delta_unit", [](const XccyFxSpotDeltaResult_& value) { return value.deltaUnit_.String(); })
+            .def_property_readonly("status", [](const XccyFxSpotDeltaResult_& value) { return StdString(value.status_); })
+            .def_property_readonly("error", [](const XccyFxSpotDeltaResult_& value) { return StdString(value.error_); });
+
+        m.def("XccyFxSpotDelta", &XccyFxSpotDelta, py::arg("trade"), py::arg("market"), py::call_guard<py::gil_scoped_release>());
+        m.def(
+            "XccyFxSpotDeltaBatch",
+            [](const std::vector<RateTradeDefinition_>& trades, const RatePricingMarket_& market) {
+                const Vector_<RateTradeDefinition_> native(trades.begin(), trades.end());
+                const auto rows = XccyFxSpotDeltaBatch(native, market);
+                return std::vector<XccyFxSpotDeltaResult_>(rows.begin(), rows.end());
+            },
+            py::arg("trades"), py::arg("market"), py::call_guard<py::gil_scoped_release>());
+
         py::class_<RateTradeNodeSensitivityResult_>(m, "RateTradeNodeSensitivityResult_")
             .def_readonly("eligible", &RateTradeNodeSensitivityResult_::eligible_)
             .def_readonly("pv", &RateTradeNodeSensitivityResult_::pv_)

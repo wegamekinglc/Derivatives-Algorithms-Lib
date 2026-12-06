@@ -2164,6 +2164,263 @@ TEST(RateCashflowPricingTest, TestXccyNodeAADAddressingNegativeCases) {
     }
 }
 
+TEST(RateCashflowPricingTest, TestXccyFxSpotDeltaAtExactResetFixingTime) {
+    const Dal::Date_ start(2025, 1, 15);
+    const Dal::Date_ today(2026, 1, 15);
+    const Dal::Date_ maturity(2027, 1, 15);
+    auto terms = XccyTerms();
+    terms.config_.notionalMode_ = Dal::XccyNotionalMode_::Value_::MARK_TO_MARKET;
+    terms.config_.convention_.finalNotionalExchange_ = true;
+    terms.config_.fxReset_ = {0, Dal::Holidays::None(), Dal::BizDayConvention_("Preceding"), 10, 30};
+    const auto trade = Trade(Dal::RateInstrumentType_("XCCY"), start, start, maturity, terms);
+    const auto plan = Dal::BuildXccyCashflowPlan(start, maturity, terms.config_);
+    const Dal::DateTime_ valuationTime(today, 10, 30);
+    ASSERT_EQ(plan.resets_.size(), 1u);
+    ASSERT_EQ(plan.resets_[0].fxFixingTime_, valuationTime);
+
+    Dal::MarketFixingSnapshot_::values_t history;
+    for (const auto& request : Dal::RequiredHistoricalFixings(plan, valuationTime))
+        history[request.indexName_][request.fixingTime_] = 0.03;
+    const auto projected = Dal::Handle_<Dal::MarketFixingSnapshot_>(new Dal::MarketFixingSnapshot_(history));
+    history["FX[USD/EUR]"][valuationTime] = 1.0 / 1.35;
+    auto spec = FlatXccySpec(maturity);
+    spec.fixings_ = Dal::Handle_<Dal::MarketFixingSnapshot_>(new Dal::MarketFixingSnapshot_(history));
+    const auto marketAt = [&](double spot, bool supplied) {
+        auto bumped = spec;
+        bumped.fxSpot_ = spot;
+        auto market = BuildXccyMarket(today, bumped);
+        market.fixings_ = supplied ? Dal::Handle_<Dal::MarketFixingSnapshot_>() : projected;
+        return market;
+    };
+
+    for (const bool supplied : {false, true}) {
+        SCOPED_TRACE(supplied);
+        const auto result = Dal::XccyFxSpotDelta(trade, marketAt(spec.fxSpot_, supplied));
+        ASSERT_EQ(result.status_, "OK") << result.error_;
+        ASSERT_TRUE(result.pv_);
+        ASSERT_TRUE(result.delta_);
+        constexpr double BUMP = 1e-4;
+        const auto base = Dal::PriceRateTrade(trade, marketAt(spec.fxSpot_, supplied));
+        const auto up = Dal::PriceRateTrade(trade, marketAt(spec.fxSpot_ + BUMP, supplied));
+        const auto down = Dal::PriceRateTrade(trade, marketAt(spec.fxSpot_ - BUMP, supplied));
+        ASSERT_TRUE(base.succeeded_) << base.error_;
+        ASSERT_TRUE(up.succeeded_) << up.error_;
+        ASSERT_TRUE(down.succeeded_) << down.error_;
+        ASSERT_NEAR(*result.pv_, base.pv_, 1e-8);
+        ASSERT_NEAR(*result.delta_, (up.pv_ - down.pv_) / (2 * BUMP), 1e-5);
+    }
+
+    const auto implied = Dal::XccyFxSpotDelta(trade, marketAt(spec.fxSpot_, false));
+    const auto known = Dal::XccyFxSpotDelta(trade, marketAt(spec.fxSpot_, true));
+    ASSERT_NEAR(*implied.delta_ - *known.delta_,
+                terms.config_.foreignNotional_ * (1.0 + (*spec.domesticOis_)(today, maturity) / (*spec.domesticFwd3M_)(today, maturity)), 1e-8);
+    ASSERT_NE(*known.delta_, 0.0);
+
+    auto earlier = trade;
+    --std::get<Dal::XccyTradeTerms_>(earlier.terms_).config_.fxReset_.fixingMinute_;
+    const auto missing = Dal::XccyFxSpotDelta(earlier, marketAt(spec.fxSpot_, true));
+    ASSERT_EQ(missing.status_, "MISSING_HISTORICAL_FIXING") << missing.error_;
+    ASSERT_FALSE(missing.pv_);
+    ASSERT_FALSE(missing.delta_);
+    ASSERT_NE(missing.error_.find("FX[EUR/USD]"), Dal::String_::npos);
+    ASSERT_NE(missing.error_.find(Dal::DateTime::ToString(Dal::DateTime_(today, 10, 29))), Dal::String_::npos);
+
+    auto emptyOverride = marketAt(spec.fxSpot_, true);
+    emptyOverride.fixings_ = Dal::Handle_<Dal::MarketFixingSnapshot_>(new Dal::MarketFixingSnapshot_());
+    const auto emptyRisk = Dal::XccyFxSpotDelta(trade, emptyOverride);
+    ASSERT_EQ(emptyRisk.status_, "MISSING_HISTORICAL_FIXING");
+    ASSERT_FALSE(emptyRisk.delta_);
+}
+
+TEST(RateCashflowPricingTest, TestXccyFxSpotDeltaMatchesFixedCurveRepricingForEachMode) {
+    const Dal::Date_ today(2026, 1, 15);
+    const Dal::Date_ start(2026, 5, 15);
+    const Dal::Date_ maturity(2028, 5, 15);
+    const auto spec = FlatXccySpec(maturity);
+    const auto marketAt = [&](double spot) {
+        auto bumped = spec;
+        bumped.fxSpot_ = spot;
+        auto market = BuildXccyMarket(today, bumped);
+        market.resultCurrency_ = Dal::Ccy_("GBP");
+        return market;
+    };
+
+    const auto market = marketAt(spec.fxSpot_);
+    constexpr double BUMP = 1e-4;
+    const auto up = marketAt(spec.fxSpot_ + BUMP);
+    const auto down = marketAt(spec.fxSpot_ - BUMP);
+    for (const auto mode :
+         {Dal::XccyNotionalMode_::Value_::FIXED, Dal::XccyNotionalMode_::Value_::RESETTABLE, Dal::XccyNotionalMode_::Value_::MARK_TO_MARKET}) {
+        SCOPED_TRACE(Dal::XccyNotionalMode_(mode).String());
+        auto terms = XccyTerms();
+        terms.config_.notionalMode_ = mode;
+        terms.config_.convention_.initialNotionalExchange_ = true;
+        terms.config_.convention_.finalNotionalExchange_ = true;
+        terms.config_.fxReset_ = {0, Dal::Holidays::None(), Dal::BizDayConvention_("Preceding"), 10, 30};
+        auto trade = Trade(Dal::RateInstrumentType_("XCCY"), today, start, maturity, terms);
+        const auto risk = Dal::XccyFxSpotDelta(trade, market);
+        ASSERT_EQ(risk.status_, "OK") << risk.error_;
+        ASSERT_TRUE(risk.error_.empty());
+        ASSERT_EQ(risk.pair_, terms.config_.pair_);
+        ASSERT_EQ(risk.pvCurrency_, Dal::Ccy_("USD"));
+        ASSERT_EQ(risk.spotUnit_, "USD/EUR");
+        ASSERT_EQ(risk.deltaUnit_, Dal::Ccy_("EUR"));
+        ASSERT_TRUE(risk.pv_);
+        ASSERT_TRUE(risk.delta_);
+
+        const auto base = Dal::PriceRateTrade(trade, market);
+        const auto upPv = Dal::PriceRateTrade(trade, up);
+        const auto downPv = Dal::PriceRateTrade(trade, down);
+        ASSERT_TRUE(base.succeeded_) << base.error_;
+        ASSERT_TRUE(upPv.succeeded_) << upPv.error_;
+        ASSERT_TRUE(downPv.succeeded_) << downPv.error_;
+        ASSERT_NEAR(*risk.pv_, base.pv_, 1e-8);
+        ASSERT_NEAR(*risk.delta_, (upPv.pv_ - downPv.pv_) / (2 * BUMP), 1e-5);
+
+        if (mode == Dal::XccyNotionalMode_::Value_::FIXED) {
+            const auto plan = Dal::BuildXccyCashflowPlan(start, maturity, terms.config_);
+            const auto convertedDfPerSpot = [&](const Dal::Date_& payment) {
+                return (*spec.foreignOis_)(today, payment) / (*spec.basis_)(today, payment);
+            };
+            double foreignLegPerSpot = convertedDfPerSpot(maturity) - convertedDfPerSpot(start);
+            for (const auto& period : plan.foreignPeriods_) {
+                const auto& dates = period.schedule_;
+                const double forecastDf = (*spec.foreignFwd3M_)(dates.accrualStart_, dates.accrualEnd_);
+                foreignLegPerSpot += (1.0 / forecastDf - 1.0 + terms.contractSpread_ * period.accrual_.dcf_) * convertedDfPerSpot(dates.paymentDate_);
+            }
+            ASSERT_LT(*risk.delta_, 0.0);
+            ASSERT_NEAR(*risk.delta_, -terms.config_.foreignNotional_ * foreignLegPerSpot, 1e-8);
+        }
+
+        terms.receiveNonSpreadPaySpread_ = false;
+        trade.terms_ = terms;
+        const auto opposite = Dal::XccyFxSpotDelta(trade, market);
+        ASSERT_EQ(opposite.status_, "OK") << opposite.error_;
+        ASSERT_NEAR(*opposite.pv_, -*risk.pv_, 1e-8);
+        ASSERT_NEAR(*opposite.delta_, -*risk.delta_, 1e-8);
+
+        terms.config_.domesticNotional_ *= 2.5;
+        terms.config_.foreignNotional_ *= 2.5;
+        trade.terms_ = terms;
+        const auto scaled = Dal::XccyFxSpotDelta(trade, market);
+        ASSERT_EQ(scaled.status_, "OK") << scaled.error_;
+        ASSERT_NEAR(*scaled.pv_, 2.5 * *opposite.pv_, 1e-8);
+        ASSERT_NEAR(*scaled.delta_, 2.5 * *opposite.delta_, 1e-8);
+    }
+}
+
+TEST(RateCashflowPricingTest, TestXccyFxSpotDeltaRewindsSameTapeAfterSuccessAndFailure) {
+    const Dal::Date_ today(2026, 1, 15);
+    const Dal::Date_ start(2026, 4, 15);
+    const Dal::Date_ maturity(2027, 4, 15);
+    const auto market = FlatXccyMarket(today);
+    const auto trade = Trade(Dal::RateInstrumentType_("XCCY"), today, start, maturity, XccyTerms());
+    auto invalid = trade;
+    invalid.instrumentId_ = "overflow";
+    std::get<Dal::XccyTradeTerms_>(invalid.terms_).positionCount_ = std::numeric_limits<double>::max();
+    auto* const tape = Dal::AAD::Tape();
+    Dal::AAD::Rewind(*tape);
+
+    const auto verifyRewind = [&] {
+        ASSERT_EQ(Dal::AAD::Tape(), tape);
+        ASSERT_FALSE(Dal::AAD::HasCallerRecording());
+        ASSERT_EQ(tape->nodes_.OccupiedSlots(), 0u);
+        ASSERT_EQ(tape->ders_.OccupiedSlots(), 0u);
+        ASSERT_EQ(tape->argPtrs_.OccupiedSlots(), 0u);
+    };
+    const auto first = Dal::XccyFxSpotDelta(trade, market);
+    ASSERT_EQ(first.status_, "OK") << first.error_;
+    ASSERT_NO_FATAL_FAILURE(verifyRewind());
+    const auto failed = Dal::XccyFxSpotDelta(invalid, market);
+    ASSERT_EQ(failed.status_, "AAD_EVALUATION_FAILED") << failed.error_;
+    ASSERT_FALSE(failed.pv_);
+    ASSERT_FALSE(failed.delta_);
+    ASSERT_NO_FATAL_FAILURE(verifyRewind());
+    const auto last = Dal::XccyFxSpotDelta(trade, market);
+    ASSERT_EQ(last.status_, "OK") << last.error_;
+    ASSERT_EQ(last.pv_, first.pv_);
+    ASSERT_EQ(last.delta_, first.delta_);
+    ASSERT_NO_FATAL_FAILURE(verifyRewind());
+
+    Dal::AAD::RecordingScope_ caller(tape);
+    Dal::AAD::Number_ input;
+    caller.RegisterInput(input, 3.0);
+    caller.StartRecording();
+    Dal::AAD::Number_ output = input * input;
+    const auto size = tape->nodes_.OccupiedSlots();
+    const auto batch = Dal::XccyFxSpotDeltaBatch({trade, invalid, trade}, market);
+    ASSERT_EQ(batch.size(), 3u);
+    ASSERT_EQ(batch[0].instrumentId_, trade.instrumentId_);
+    ASSERT_EQ(batch[1].instrumentId_, invalid.instrumentId_);
+    ASSERT_EQ(batch[2].instrumentId_, trade.instrumentId_);
+    ASSERT_EQ(batch[0].status_, "OK");
+    ASSERT_EQ(batch[1].status_, "AAD_EVALUATION_FAILED");
+    ASSERT_EQ(batch[2].status_, "OK");
+    ASSERT_EQ(batch[0].delta_, first.delta_);
+    ASSERT_FALSE(batch[1].delta_);
+    ASSERT_EQ(batch[2].delta_, first.delta_);
+    ASSERT_EQ(tape->nodes_.OccupiedSlots(), size);
+    caller.FinishRecording();
+    Dal::AAD::Adjoint(output) = 1.0;
+    caller.Reverse();
+    ASSERT_DOUBLE_EQ(Dal::AAD::AdjointValue(input), 6.0);
+    caller.Close();
+    ASSERT_NO_FATAL_FAILURE(verifyRewind());
+
+    const auto mode = Dal::AAD::SetNumResultsForAAD(true, 3);
+    const auto vectorCaller = Dal::XccyFxSpotDelta(trade, market);
+    ASSERT_EQ(vectorCaller.status_, "OK") << vectorCaller.error_;
+    ASSERT_EQ(vectorCaller.delta_, first.delta_);
+    ASSERT_TRUE(tape->multi_);
+    ASSERT_EQ(tape->numAdj_, 3u);
+    ASSERT_NO_FATAL_FAILURE(verifyRewind());
+}
+
+TEST(RateCashflowPricingTest, TestXccyFxSpotDeltaValidatesPairAndSkipsSettledTrades) {
+    const Dal::Date_ today(2026, 1, 15);
+    const Dal::Date_ maturity(2027, 1, 15);
+    auto terms = XccyTerms();
+    terms.config_.convention_.domesticLeg_.paymentLag_ = 2;
+    terms.config_.convention_.foreignLeg_.paymentLag_ = 2;
+    const auto trade = Trade(Dal::RateInstrumentType_("XCCY"), today, today, maturity, terms);
+
+    Dal::RatePricingMarket_ settledMarket;
+    settledMarket.valuationTime_ = Dal::DateTime_(maturity.AddDays(1));
+    const auto settled = Dal::XccyFxSpotDelta(trade, settledMarket);
+    ASSERT_EQ(settled.status_, "OK") << settled.error_;
+    ASSERT_EQ(settled.pv_, 0.0);
+    ASSERT_EQ(settled.delta_, 0.0);
+
+    const Dal::Date_ weekendMaturity(2027, 4, 18);
+    auto adjusted = trade;
+    adjusted.startDate_ = Dal::Date_(2026, 12, 15);
+    adjusted.maturityDate_ = weekendMaturity;
+    auto& convention = std::get<Dal::XccyTradeTerms_>(adjusted.terms_).config_.convention_;
+    convention.domesticLeg_ = AnnualLeg();
+    convention.domesticLeg_.businessDayConvention_ = Dal::BizDayConvention_("Preceding");
+    convention.domesticLeg_.paymentConvention_ = Dal::BizDayConvention_("Preceding");
+    convention.foreignLeg_ = convention.domesticLeg_;
+    const auto plan =
+        Dal::BuildXccyCashflowPlan(adjusted.startDate_, adjusted.maturityDate_, std::get<Dal::XccyTradeTerms_>(adjusted.terms_).config_);
+    ASSERT_LT(plan.domesticPeriods_.back().schedule_.paymentDate_, weekendMaturity);
+    ASSERT_LT(plan.foreignPeriods_.back().schedule_.paymentDate_, weekendMaturity);
+    settledMarket.valuationTime_ = Dal::DateTime_(weekendMaturity);
+    const auto alreadyPaid = Dal::XccyFxSpotDelta(adjusted, settledMarket);
+    ASSERT_EQ(alreadyPaid.status_, "OK") << alreadyPaid.error_;
+    ASSERT_EQ(alreadyPaid.pv_, 0.0);
+    ASSERT_EQ(alreadyPaid.delta_, 0.0);
+
+    terms.config_.pair_ = terms.config_.pair_.Reversed();
+    auto reversed = trade;
+    reversed.terms_ = terms;
+    const auto invalid = Dal::XccyFxSpotDelta(reversed, FlatXccyMarket(today));
+    ASSERT_EQ(invalid.status_, "TRADE_VALIDATION_FAILED");
+    ASSERT_EQ(invalid.pair_, terms.config_.pair_);
+    ASSERT_EQ(invalid.spotUnit_, "EUR/USD");
+    ASSERT_FALSE(invalid.pv_);
+    ASSERT_FALSE(invalid.delta_);
+}
+
 TEST(RateCashflowPricingTest, TestXccyNodeAADBeforeAndAfterMaturityExpiry) {
     const Dal::Date_ today(2026, 1, 15);
     const Dal::Date_ start(2026, 2, 15);

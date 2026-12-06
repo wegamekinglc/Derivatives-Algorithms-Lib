@@ -2,6 +2,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <variant>
 
 #include <dal/curve/discount.hpp>
@@ -140,6 +141,18 @@ namespace Dal {
         String_ error_;
     };
 
+    struct XccyFxSpotDeltaResult_ {
+        String_ instrumentId_;
+        std::optional<CurrencyPair_> pair_;
+        std::optional<double> pv_;
+        Ccy_ pvCurrency_;
+        String_ spotUnit_;
+        std::optional<double> delta_;
+        Ccy_ deltaUnit_;
+        String_ status_;
+        String_ error_;
+    };
+
     struct RateTradeNodeSensitivityResult_ {
         bool eligible_ = false;
         double pv_ = 0.0;
@@ -203,6 +216,10 @@ namespace Dal {
     RateCashflowPlan_ BuildRateCashflowPlan(const RateTradeDefinition_& trade, const RatePricingMarket_& market);
     RatePricingTradeResult_ PriceRateTrade(const RateTradeDefinition_& trade, const RatePricingMarket_& market);
     Vector_<RatePricingTradeResult_> PriceRateTrades(const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market);
+    // Differentiate domestic PV with respect to domestic currency per unit of foreign currency.
+    // Curves and observed fixings are fixed. Batch rows follow input order, including failures.
+    XccyFxSpotDeltaResult_ XccyFxSpotDelta(const RateTradeDefinition_& trade, const RatePricingMarket_& market);
+    Vector_<XccyFxSpotDeltaResult_> XccyFxSpotDeltaBatch(const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market);
     RateTradeNodeSensitivityResult_
     RateTradeNodeSensitivities(const RateTradeDefinition_& trade, const RatePricingMarket_& market, const String_& componentKey);
     // Batch sweep over the Cartesian product of trades and one shared componentKeys list, serially

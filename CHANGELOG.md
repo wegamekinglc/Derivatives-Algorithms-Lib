@@ -25,6 +25,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   through the existing C++, Python and Excel Monte Carlo entry points, with
   hard exercise, held-out diagnostics and frozen first-order AAD on full-rank
   simulation grids. [Physical exercise](docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows)
+- Price fixed-curve FX spot Delta for individual XCCY cash flow trades and
+  batches in C++, Python and Excel.
+  [Fixed-curve FX spot Delta](docs/ccy-curves/pricing-calibration.md#fixed-curve-fx-spot-delta)
 
 ## 2026-12-01
 

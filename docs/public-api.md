@@ -620,11 +620,11 @@ and XCCY trades; for FRA, OIS, and IRS the requested component may be either
 dependency (forecast or discount), for futures the forecast dependency, for
 deposits the discount dependency, for basis swaps any of the three
 dependencies (spread forecast, reference forecast, or discount), and for XCCY
-any consumed curve registered under a component key. XCCY node risk ships
-rate axes only — the FX spot is a constant, not an AAD input — so consumers
-must not read it as complete XCCY risk. The first
-failing gate
-selects the reason in this order: family (`TRADE_FAMILY_NOT_AAD_ENABLED`),
+any consumed curve registered under a component key. XCCY node risk holds
+FX spot fixed. Use `XccyFxSpotDelta` or `XccyFxSpotDeltaBatch` to differentiate
+spot with the curves fixed. [Fixed-curve FX spot Delta](ccy-curves/pricing-calibration.md#fixed-curve-fx-spot-delta)
+
+The first failing gate selects the reason in this order: family (`TRADE_FAMILY_NOT_AAD_ENABLED`),
 requested dependency (`TRADE_DOES_NOT_DEPEND_ON_COMPONENT`), component
 availability (`CURVE_COMPONENT_UNAVAILABLE`), curve representation
 (`CURVE_REPRESENTATION_NOT_AAD_ENABLED`), passive trade validation

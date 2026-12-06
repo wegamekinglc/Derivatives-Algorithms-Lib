@@ -15,6 +15,7 @@
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/jointrate.hpp>
+#include <dal/curve/passivediscountcurve_internal.hpp>
 #include <dal/curve/quoteriskaggregation.hpp>
 #include <dal/curve/quoteriskmapping.hpp>
 #include <dal/curve/quoteriskprovenance_internal.hpp>
@@ -286,6 +287,13 @@ namespace Dal {
 
         void ValidateTermMatch(const RateTradeDefinition_& trade) {
             REQUIRE(TermsMatchFamily(trade), "Rate instrument type does not match its immutable terms alternative");
+        }
+
+        void ValidateRateTradeDates(const RateTradeDefinition_& trade, const DateTime_& valuationTime) {
+            REQUIRE(trade.tradeDate_.IsValid() && trade.startDate_.IsValid() && trade.maturityDate_.IsValid() &&
+                        trade.startDate_ < trade.maturityDate_,
+                    "Rate trade dates must be valid and start before maturity");
+            REQUIRE(valuationTime.IsValid(), "Rate cashflow plan requires a valid valuation time");
         }
 
         bool IsFamilyAadEnabled(const RateTradeDefinition_& trade) {
@@ -766,6 +774,117 @@ namespace Dal {
             assembly->view_.foreign_ = &assembly->foreign_;
             if (const DiscountCurve_* basisCurve = nativeMarket.BasisCurve())
                 assembly->view_.basis_ = assembly->active_.at(basisCurve).get();
+        }
+
+        bool XccyCashflowsSettled(const XccyCashflowPlan_& plan, const Date_& valuationDate) {
+            if (plan.maturity_ < valuationDate)
+                return true;
+            const auto& convention = plan.config_.convention_;
+            if (convention.finalNotionalExchange_ || (convention.initialNotionalExchange_ && plan.start_ >= valuationDate))
+                return false;
+            const auto stillPayable = [&](const XccyCouponPeriod_& period) { return period.schedule_.paymentDate_ >= valuationDate; };
+            if (std::any_of(plan.domesticPeriods_.begin(), plan.domesticPeriods_.end(), stillPayable) ||
+                std::any_of(plan.foreignPeriods_.begin(), plan.foreignPeriods_.end(), stillPayable))
+                return false;
+            return plan.config_.notionalMode_ != XccyNotionalMode_::Value_::MARK_TO_MARKET ||
+                   std::none_of(plan.resets_.begin(), plan.resets_.end(), [&](const auto& reset) { return reset.effectiveDate_ >= valuationDate; });
+        }
+
+        // On an exceptional pricing path, replay the passive pricer to distinguish a
+        // contract or market error from an error specific to AAD.
+        void CheckXccyPassivePrice(const RateTradeDefinition_& trade,
+                                   const XccyTradeTerms_& terms,
+                                   const RatePricingMarket_& market,
+                                   XccyFxSpotDeltaResult_* result) {
+            try {
+                RatePricingTradeResult_ diagnostics;
+                (void)PriceXccy(trade, terms, market, &diagnostics);
+            } catch (const std::exception& error) {
+                result->status_ = "TRADE_VALIDATION_FAILED";
+                result->error_ = error.what();
+            }
+        }
+
+        // #lizard forgives -- the row boundary owns validation, recording and failure projection.
+        XccyFxSpotDeltaResult_ XccyFxSpotDeltaOnTape(const RateTradeDefinition_& trade, const RatePricingMarket_& market) {
+            XccyFxSpotDeltaResult_ result;
+            result.instrumentId_ = trade.instrumentId_;
+            const auto* terms = std::get_if<XccyTradeTerms_>(&trade.terms_);
+            if (terms) {
+                result.pair_ = terms->config_.pair_;
+                result.pvCurrency_ = result.pair_->domestic_;
+                result.deltaUnit_ = result.pair_->foreign_;
+                const char* domestic = result.pvCurrency_.String();
+                const char* foreign = result.deltaUnit_.String();
+                if (domestic && foreign)
+                    result.spotUnit_ = String_(domestic) + "/" + foreign;
+            }
+            if (trade.instrumentType_ != RateInstrumentType_::Value_::XCCY || !terms) {
+                result.status_ = "UNSUPPORTED_TRADE_TYPE";
+                result.error_ = "FX spot delta requires a rate trade with XCCY family and terms";
+                return result;
+            }
+
+            result.status_ = "TRADE_VALIDATION_FAILED";
+            bool evaluatingContract = false;
+            try {
+                ValidateRateTradeDates(trade, market.valuationTime_);
+                ValidateXccyPosition(*terms);
+                const auto plan = BuildXccyCashflowPlan(trade.startDate_, trade.maturityDate_, terms->config_);
+                if (XccyCashflowsSettled(plan, market.valuationTime_.Date())) {
+                    result.pv_ = 0.0;
+                    result.delta_ = 0.0;
+                    result.status_ = "OK";
+                    return result;
+                }
+                const auto& nativeMarket = ValidateXccyTradeMarket(*terms, market);
+                const auto& fixings = XccyFixings(market, nativeMarket);
+                for (const auto& request : RequiredHistoricalFixings(plan, market.valuationTime_)) {
+                    if (!fixings.Find(request.indexName_, request.fixingTime_)) {
+                        result.status_ = "MISSING_HISTORICAL_FIXING";
+                        result.error_ = "Missing historical fixing " + request.indexName_ + " at " + DateTime::ToString(request.fixingTime_);
+                        return result;
+                    }
+                }
+                XccyActiveAssembly_ assembly;
+                for (const auto* curve : ConsumedXccyCurves(*terms, nativeMarket))
+                    assembly.active_.emplace(curve, std::make_shared<Tape::PassiveDiscountCurve_<AAD::Number_>>(*curve));
+
+                result.status_ = "AAD_EVALUATION_FAILED";
+                AAD::RecordingScope_ recording;
+                recording.EnablePassiveConstants();
+                FillXccyActiveView(*terms, market, nativeMarket, &assembly);
+                auto& spot = assembly.view_.fxSpot_;
+                recording.RegisterInput(spot, nativeMarket.FxSpot());
+                recording.StartRecording();
+                evaluatingContract = true;
+                AAD::Number_ pv = terms->positionCount_ * PriceXccyContract(plan, assembly.view_, fixings, terms->contractSpread_,
+                                                                            terms->spreadOnForeignLeg_, terms->receiveNonSpreadPaySpread_);
+                evaluatingContract = false;
+                const double value = AAD::Value(pv);
+                REQUIRE(std::isfinite(value), "XCCY FX spot delta requires a finite PV");
+                recording.FinishRecording();
+                AAD::Adjoint(pv) = 1.0;
+                recording.Reverse();
+                const double delta = AAD::AdjointValue(spot);
+                REQUIRE(std::isfinite(delta), "XCCY FX spot delta requires a finite spot derivative");
+                recording.Close();
+                result.pv_ = value;
+                result.delta_ = delta;
+                result.status_ = "OK";
+            } catch (const std::exception& error) {
+                result.error_ = error.what();
+                if (evaluatingContract)
+                    CheckXccyPassivePrice(trade, *terms, market, &result);
+            }
+            return result;
+        }
+
+        template <class F_> auto RunXccyFxSpotRisk(F_&& evaluate) {
+            // A scalar recording must preserve an existing caller graph or vector adjoint mode.
+            if (AAD::Tape()->multi_ || AAD::HasCallerRecording())
+                return std::async(std::launch::async, std::forward<F_>(evaluate)).get();
+            return evaluate();
         }
 
         void AssembleXccyActiveView(const XccyTradeTerms_& terms,
@@ -1272,10 +1391,7 @@ namespace Dal {
         RateCashflowPlan_
         BuildRateCashflowPlanPrepared(const RateTradeDefinition_& trade, const DateTime_& valuationTime, RequestCashflows_* cashflows) {
             ValidateTermMatch(trade);
-            REQUIRE(trade.tradeDate_.IsValid() && trade.startDate_.IsValid() && trade.maturityDate_.IsValid() &&
-                        trade.startDate_ < trade.maturityDate_,
-                    "Rate trade dates must be valid and start before maturity");
-            REQUIRE(valuationTime.IsValid(), "Rate cashflow plan requires a valid valuation time");
+            ValidateRateTradeDates(trade, valuationTime);
             RateCashflowPlan_ result;
             result.trade_ = trade;
             AppendDependencyKeys(trade.terms_, &result.dependencyComponentKeys_);
@@ -2096,6 +2212,22 @@ namespace Dal {
         for (const auto& trade : trades)
             result.push_back(PriceRateTrade(trade, market));
         return result;
+    }
+
+    XccyFxSpotDeltaResult_ XccyFxSpotDelta(const RateTradeDefinition_& trade, const RatePricingMarket_& market) {
+        return RunXccyFxSpotRisk([&] { return XccyFxSpotDeltaOnTape(trade, market); });
+    }
+
+    Vector_<XccyFxSpotDeltaResult_> XccyFxSpotDeltaBatch(const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market) {
+        if (trades.empty())
+            return {};
+        return RunXccyFxSpotRisk([&] {
+            Vector_<XccyFxSpotDeltaResult_> result;
+            result.reserve(trades.size());
+            for (const auto& trade : trades)
+                result.push_back(XccyFxSpotDeltaOnTape(trade, market));
+            return result;
+        });
     }
 
     // #lizard forgives -- backend eligibility and diagnostics must remain aligned in one boundary.
