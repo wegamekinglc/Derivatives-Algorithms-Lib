@@ -2,9 +2,10 @@
 
 The public C++ call `ValueByMonteCarlo` prepares a script, builds a model,
 generates future paths, evaluates payments, and returns a `PV` with optional
-`d_` parameter sensitivities. The core driver is `MCSimulation<T_>` in
-`dal-cpp/dal/script/simulation.hpp`. A product containing `EXERCISE` is sent to
-the separate [LSM driver](lsm.md); the ordinary driver does no regression.
+`d_` parameter sensitivities and selected `d2_` diagonal second derivatives.
+The core driver is `MCSimulation<T_>` in `dal-cpp/dal/script/simulation.hpp`.
+Scalar exercise uses the [LSM driver](lsm.md). Physical `EXERCISE INTO` uses
+the [GSR cash-flow driver](../../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
 
 ## A C++ Valuation
 

@@ -65,6 +65,62 @@ result, along with the immutable source and local volatility work diagnostics.
 See the [worksheet form](../../excel/README.md#market-local-volatility-early-exercise-pde)
 and [numerical tests](../../../dal-cpp/tests/math/pde/test_market_iv_early_exercise_pde.cpp).
 
+### Market quote risk
+
+`EvaluateMarketIvEarlyExercisePdeQuoteRisk` takes an owning request with the
+contract, certified calibration snapshot, Dupire grid request, PDE settings,
+and paired quote IDs and positive steps. All bumps start from the original
+snapshot. The refit shifts the mid and any bid and ask by the same amount in
+the supplied unit. Results follow the snapshot's quote order.
+
+Each bucket reports both sides at `h` and `h/2`. The central slope for each
+size is `(PV+ − PV−) / (2 × step)`, in per-unit option PV per `decimal_iv` or
+`premium`. A move of 0.01 in decimal IV is one volatility point, so multiply
+the decimal-IV slope by 0.01 for PV per volatility point. A fitted side
+reports its selected start and whether the fit signature changed relative
+to the base. Check both slopes around an exercise or fit regime change.
+
+All rollbacks use the same space grid, time steps, carry and event markers.
+The largest local-volatility bound among the base and the admitted scenarios
+controls the Crank–Nicolson grid. The bound includes a rounding allowance
+for interpolation and coefficient assembly. It can give a finer base valuation than the
+standalone price call. The standalone price and the risk base agree on the
+same plan. Full implicit stepping uses the plan determined by carry, time
+anchors and the requested resolution.
+
+A Bermudan bump whose own plan needs more solve work than `max_work_units`
+reports `TIME_PLAN` before it can refine the common grid. One solve per time
+step determines this requirement. For American options the solve count
+depends on the obstacle residual, so the solver checks the limit during
+rollback.
+
+The five explicit aggregate budget fields are `max_refits`, `max_rollbacks`,
+`max_model_row_evaluations`, `max_grid_work_units` and
+`max_peak_numeric_bytes`. Admission reserves up to four refits per bucket
+and one rollback per side plus the base. Refits reserve the snapshot fit
+setting's row-evaluation limit. For each rollback, grid work reserves the
+Dupire nodes, up to two coefficient evaluations per interior node and time
+step, and one solve per node and step for Bermudan or the iteration limit
+for American. The storage envelope covers candidate snapshots and grids,
+fit and export workspace, and the common plan and one live rollback. Under
+Crank–Nicolson, the time-step ceiling comes from `max_actual_steps` and the
+single-PDE storage limits. A smaller sufficient ceiling can reduce the
+reservation. Execution diagnostics report admitted and actual work.
+
+Invalid requests and insufficient aggregate budgets throw before fitting,
+Dupire node evaluation or rollback. The base record explains a `BASE_FAILED` result,
+whose bucket list is empty. A failed side reports `BUMP`, `FIT`, `GRID`,
+`TIME_PLAN` or `ROLLBACK`. Available prices, the other bump size, and later
+buckets remain readable in a `PARTIAL` result. Both sides must supply a price
+for their central slope to be available.
+
+In Python, construct
+`MarketIvEarlyExercisePdeQuoteRiskRequest_(contract, snapshot, grid, quote_ids, steps, *, budget, settings=None)`
+with a `MarketIvEarlyExercisePdeQuoteRiskBudget_` and call
+`MarketIvEarlyExercisePdeQuoteRiskResult_New(request)`. Read `base.pv`,
+`buckets`, `common_time_grid` and `execution`. Missing values are `None`.
+See the [worksheet functions](../../excel/README.md#market-local-volatility-early-exercise-pde).
+
 ## Dates, Carry and Units
 
 The contract supplies explicit evaluation and maturity dates, positive strike,

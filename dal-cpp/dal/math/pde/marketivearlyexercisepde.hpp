@@ -50,4 +50,54 @@ namespace Dal::PDE {
 
     void ValidateMarketIvEarlyExercisePdeRequest(const MarketIvEarlyExercisePdeRequest_& request);
     [[nodiscard]] MarketIvEarlyExercisePdeResult_ EvaluateMarketIvEarlyExercisePde(const MarketIvEarlyExercisePdeRequest_& request);
+
+    struct MarketIvEarlyExercisePdeQuoteRiskBudget_ {
+        size_t maxRefits_ = 0, maxRollbacks_ = 0, maxModelRowEvaluations_ = 0, maxGridWorkUnits_ = 0, maxPeakNumericBytes_ = 0;
+    };
+    struct MarketIvEarlyExercisePdeQuoteRiskRequest_ {
+        EarlyExercisePdeContract_ contract_;
+        MarketIvCalibrationSnapshot_ snapshot_;
+        MarketIvDupireRequest_ grid_;
+        Vector_<String_> quoteIds_;
+        Vector_<> steps_;
+        MarketIvEarlyExercisePdeQuoteRiskBudget_ budget_;
+        EarlyExercisePdeSettings_ settings_;
+    };
+    struct MarketIvEarlyExercisePdeQuoteRiskSide_ {
+        std::optional<double> pv_;
+        std::optional<String_> fitStatus_, pdeStatus_, failureStage_, failure_;
+        std::optional<int> selectedStart_;
+        std::optional<bool> regimeChanged_;
+    };
+    struct MarketIvEarlyExercisePdeQuoteRiskStep_ {
+        double step_ = 0.0;
+        MarketIvEarlyExercisePdeQuoteRiskSide_ plus_, minus_;
+        std::optional<double> slope_;
+        String_ status_ = "INCOMPLETE";
+        std::optional<String_> slopeFailure_;
+    };
+    struct MarketIvEarlyExercisePdeQuoteRiskBucket_ {
+        size_t quoteIndex_ = 0;
+        String_ id_, inputUnit_;
+        MarketIvEarlyExercisePdeQuoteRiskStep_ fullStep_, halfStep_;
+    };
+    struct MarketIvEarlyExercisePdeQuoteRiskWork_ {
+        size_t refits_ = 0, rollbacks_ = 0, modelRowEvaluations_ = 0, dupireNodes_ = 0, coefficientEvaluations_ = 0, solveWorkUnits_ = 0,
+               gridWorkUnits_ = 0, peakNumericBytes_ = 0;
+    };
+    struct MarketIvEarlyExercisePdeQuoteRiskExecution_ {
+        size_t stepUpperBound_ = 0, commonSteps_ = 0;
+        MarketIvEarlyExercisePdeQuoteRiskWork_ upperBound_, actual_;
+    };
+    struct MarketIvEarlyExercisePdeQuoteRiskResult_ {
+        String_ status_ = "BASE_FAILED";
+        MarketIvEarlyExercisePdeQuoteRiskSide_ base_;
+        Vector_<MarketIvEarlyExercisePdeQuoteRiskBucket_> buckets_;
+        Vector_<EarlyExercisePdeTimeNode_> commonTimeGrid_;
+        MarketIvEarlyExercisePdeQuoteRiskExecution_ execution_;
+    };
+
+    void ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(const MarketIvEarlyExercisePdeQuoteRiskRequest_&);
+    [[nodiscard]] MarketIvEarlyExercisePdeQuoteRiskResult_
+    EvaluateMarketIvEarlyExercisePdeQuoteRisk(const MarketIvEarlyExercisePdeQuoteRiskRequest_&);
 } // namespace Dal::PDE

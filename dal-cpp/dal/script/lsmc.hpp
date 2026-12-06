@@ -104,6 +104,7 @@ namespace Dal::Script {
         String_ fallbackReason_;
         std::optional<double> validationMse_;
         double exerciseRate_ = 0.0;
+        std::optional<ExerciseRegression_> continuationFit_;
     };
 
     struct LsmcDiagnostics_ {

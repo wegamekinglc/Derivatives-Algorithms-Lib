@@ -392,6 +392,101 @@ table is cell[][]
 
 // clang-format on
 
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeQuoteRiskRequest_New
+    Create an owning market local volatility early exercise quote risk request
+&inputs
+name is string
+    Object name
++argName = "name"; Excel::ValidateRiskRequestText(xl_name, "MarketIvEarlyExercisePdeQuoteRiskRequest_New; name");
++const Excel::ScriptSettingsInput_ normalized_contract(xl_contract); xl_contract = normalized_contract.Get();
++argName = "contract"; Excel::ValidateEarlyExercisePdeRange(xl_contract, "contract");
++const Excel::ScriptSettingsInput_ normalized_dates(xl_dates); xl_dates = normalized_dates.Get();
++argName = "dates"; Excel::ValidateEarlyExercisePdeRange(xl_dates, "dates");
++const Excel::ScriptSettingsInput_ normalized_quote_steps(xl_quote_steps); xl_quote_steps = normalized_quote_steps.Get();
++argName = "quote_steps"; Excel::ValidateEarlyExercisePdeRange(xl_quote_steps, "quote_steps");
++const Excel::ScriptSettingsInput_ normalized_budget(xl_budget); xl_budget = normalized_budget.Get();
++argName = "budget"; Excel::ValidateEarlyExercisePdeRange(xl_budget, "budget");
++xl_settings = Excel::ScriptScalarInput(xl_settings);
+contract is cell[][]+
+    Evaluation and maturity dates, strike, option type and exercise style
+snapshot is handle StorableMarketIvCalibrationSnapshot
+    Certified market IV snapshot
+grid is handle StorableMarketIvDupireRequest
+    Dupire grid axes and settings
+quote_steps is cell[][]+
+    Quote ID and bump in decimal IV or premium, without a header
+budget is cell[][]+
+    Five required positive work limits as key and value rows
+&optional
+dates is cell[][]+
+    Integer Excel exercise dates
+settings is handle StorableEarlyExercisePdeSettings
+    Optional PDE settings
+&outputs
+request is handle StorableMarketIvEarlyExercisePdeQuoteRiskRequest
+    Owning quote risk request
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeQuoteRiskResult_New
+    Refit and reprice both sides of two bumps on a shared time grid
+&inputs
+name is string
+    Object name
++argName = "name"; Excel::ValidateRiskRequestText(xl_name, "MarketIvEarlyExercisePdeQuoteRiskResult_New; name");
+request is handle StorableMarketIvEarlyExercisePdeQuoteRiskRequest
+    Owning quote risk request
+&outputs
+result is handle StorableMarketIvEarlyExercisePdeQuoteRiskResult
+    Owning quote risk result
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeQuoteRiskResult_Get_Summary
+    Read overall status and base diagnostics
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeQuoteRiskResult
+    Owning quote risk result
+&outputs
+table is cell[][]
+    Summary key and value rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeQuoteRiskResult_Get_Execution
+    Read planned and actual quote risk work
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeQuoteRiskResult
+    Owning quote risk result
+&outputs
+table is cell[][]
+    Work key and value rows
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeQuoteRiskResult_Get_TimeGrid
+    Read the shared time grid and event markers
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeQuoteRiskResult
+    Owning quote risk result
+&outputs
+table is cell[][]
+    Common time grid
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public MarketIvEarlyExercisePdeQuoteRiskResult_Get_Rows
+    Read both bump sizes, prices, slopes and failure stages in quote order
+&inputs
+result is handle StorableMarketIvEarlyExercisePdeQuoteRiskResult
+    Owning quote risk result
+&outputs
+table is cell[][]
+    Header and one row per selected quote
+-IF-------------------------------------------------------------------------*/
+// clang-format on
+
 namespace Dal {
     namespace {
         template <class T_> const T_& Checked(const Handle_<Excel::StorableRiskValue_<T_>>& value) {
@@ -866,6 +961,133 @@ namespace Dal {
     void MarketIvEarlyExercisePdeResult_Get_Failure(const Handle_<StorableMarketIvEarlyExercisePdeResult_>& result, Matrix_<Cell_>* output) {
         RenderFailure(Checked(result).Failure(), output);
     }
+    namespace {
+        using RiskFields_ = Vector_<std::pair<String_, Cell_>>;
+        const std::array<std::pair<const char*, size_t MarketIvEarlyExercisePdeQuoteRiskBudget_::*>, 5> QUOTE_RISK_LIMITS{
+            {{"max_refits", &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxRefits_},
+             {"max_rollbacks", &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxRollbacks_},
+             {"max_model_row_evaluations", &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxModelRowEvaluations_},
+             {"max_grid_work_units", &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxGridWorkUnits_},
+             {"max_peak_numeric_bytes", &MarketIvEarlyExercisePdeQuoteRiskBudget_::maxPeakNumericBytes_}}};
+
+        MarketIvEarlyExercisePdeQuoteRiskBudget_ ReadQuoteRiskBudget(const Matrix_<Cell_>& budget) {
+            MarketIvEarlyExercisePdeQuoteRiskBudget_ result;
+            const auto seen = Rows(budget, "budget", false, [&](const String_& key, const Cell_& cell, const String_& context) {
+                const auto field =
+                    std::find_if(QUOTE_RISK_LIMITS.begin(), QUOTE_RISK_LIMITS.end(), [&](const auto& limit) { return key == limit.first; });
+                REQUIRE(field != QUOTE_RISK_LIMITS.end(), context + "; unknown budget key");
+                const size_t value = Excel::PayloadBudget(cell, context, field->first);
+                REQUIRE(value > 0, context + "; expected positive integer");
+                result.*(field->second) = value;
+            });
+            for (const auto& field : QUOTE_RISK_LIMITS)
+                Required(seen, {field.first}, "budget");
+            return result;
+        }
+        void AddRiskSideFields(const String_& prefix, const MarketIvEarlyExercisePdeQuoteRiskSide_& side, RiskFields_* fields) {
+            fields->Append(RiskFields_{{prefix + "fit_status", ValueCell(side.fitStatus_)},
+                                       {prefix + "selected_start", ValueCell(side.selectedStart_)},
+                                       {prefix + "regime_changed", ValueCell(side.regimeChanged_)},
+                                       {prefix + "pde_status", ValueCell(side.pdeStatus_)},
+                                       {prefix + "failure_stage", ValueCell(side.failureStage_)},
+                                       {prefix + "failure", ValueCell(side.failure_)}});
+        }
+        void AddRiskStepFields(const String_& prefix, const MarketIvEarlyExercisePdeQuoteRiskStep_& step, RiskFields_* fields) {
+            fields->Append(RiskFields_{{prefix + "step", ValueCell(step.step_)},
+                                       {prefix + "plus_pv", ValueCell(step.plus_.pv_)},
+                                       {prefix + "minus_pv", ValueCell(step.minus_.pv_)},
+                                       {prefix + "slope", ValueCell(step.slope_)},
+                                       {prefix + "status", ValueCell(step.status_)},
+                                       {prefix + "slope_failure", ValueCell(step.slopeFailure_)}});
+            AddRiskSideFields(prefix + "plus_", step.plus_, fields);
+            AddRiskSideFields(prefix + "minus_", step.minus_, fields);
+        }
+        RiskFields_ QuoteRiskRow(const MarketIvEarlyExercisePdeQuoteRiskBucket_& bucket, const std::optional<double>& base) {
+            RiskFields_ fields{{"quote_index", ValueCell(bucket.quoteIndex_)},
+                               {"id", ValueCell(bucket.id_)},
+                               {"input_unit", ValueCell(bucket.inputUnit_)},
+                               {"base_pv", ValueCell(base)}};
+            AddRiskStepFields("full_step_", bucket.fullStep_, &fields);
+            AddRiskStepFields("half_step_", bucket.halfStep_, &fields);
+            return fields;
+        }
+        void AddRiskWorkFields(const String_& prefix, const MarketIvEarlyExercisePdeQuoteRiskWork_& work, RiskFields_* fields) {
+            fields->Append(RiskFields_{{prefix + "refits", ValueCell(work.refits_)},
+                                       {prefix + "rollbacks", ValueCell(work.rollbacks_)},
+                                       {prefix + "model_row_evaluations", ValueCell(work.modelRowEvaluations_)},
+                                       {prefix + "dupire_nodes", ValueCell(work.dupireNodes_)},
+                                       {prefix + "coefficient_evaluations", ValueCell(work.coefficientEvaluations_)},
+                                       {prefix + "solve_work_units", ValueCell(work.solveWorkUnits_)},
+                                       {prefix + "grid_work_units", ValueCell(work.gridWorkUnits_)},
+                                       {prefix + "peak_numeric_bytes", ValueCell(work.peakNumericBytes_)}});
+        }
+    } // namespace
+
+    void MarketIvEarlyExercisePdeQuoteRiskRequest_New(const String_& name,
+                                                      const Matrix_<Cell_>& contract,
+                                                      const Handle_<StorableMarketIvCalibrationSnapshot_>& snapshot,
+                                                      const Handle_<StorableMarketIvDupireRequest_>& grid,
+                                                      const Matrix_<Cell_>& quoteSteps,
+                                                      const Matrix_<Cell_>& budget,
+                                                      const Matrix_<Cell_>& dates,
+                                                      const Handle_<StorableEarlyExercisePdeSettings_>& settings,
+                                                      Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskRequest_>* output) {
+        Name(name);
+        MarketIvEarlyExercisePdeQuoteRiskRequest_ request{ReadContract(contract, dates),
+                                                          Checked(snapshot),
+                                                          Checked(grid),
+                                                          {},
+                                                          {},
+                                                          ReadQuoteRiskBudget(budget),
+                                                          settings ? settings->val_ : EarlyExercisePdeSettings_()};
+        REQUIRE(quoteSteps.Cols() == 2 && quoteSteps.Rows() > 0,
+                "InvalidMarketIvEarlyExercisePdeQuoteRiskRequest; quote_steps; expected ID and step columns");
+        for (int i = 0; i < quoteSteps.Rows(); ++i) {
+            const auto context = Excel::ScriptSettingLocation("MarketIvEarlyExercisePdeQuoteRisk", "quote_steps", i + 1, 2);
+            request.quoteIds_.push_back(Excel::TextValue(quoteSteps(i, 0), context + "; quote ID"));
+            request.steps_.push_back(Number(quoteSteps(i, 1), context + "; step"));
+        }
+        ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(request);
+        output->reset(new StorableMarketIvEarlyExercisePdeQuoteRiskRequest_(name, std::move(request)));
+    }
+    void MarketIvEarlyExercisePdeQuoteRiskResult_New(const String_& name,
+                                                     const Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskRequest_>& request,
+                                                     Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_>* output) {
+        Name(name);
+        output->reset(new StorableMarketIvEarlyExercisePdeQuoteRiskResult_(name, EvaluateMarketIvEarlyExercisePdeQuoteRisk(Checked(request))));
+    }
+    void MarketIvEarlyExercisePdeQuoteRiskResult_Get_Summary(const Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_>& result,
+                                                             Matrix_<Cell_>* output) {
+        const auto& r = Checked(result);
+        RiskFields_ fields{{"status", ValueCell(r.status_)}, {"base_pv", ValueCell(r.base_.pv_)}};
+        AddRiskSideFields("base_", r.base_, &fields);
+        *output = Fields(fields);
+    }
+    void MarketIvEarlyExercisePdeQuoteRiskResult_Get_Execution(const Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_>& result,
+                                                               Matrix_<Cell_>* output) {
+        const auto& e = Checked(result).execution_;
+        RiskFields_ fields{{"step_upper_bound", ValueCell(e.stepUpperBound_)}, {"common_steps", ValueCell(e.commonSteps_)}};
+        AddRiskWorkFields("upper_bound_", e.upperBound_, &fields);
+        AddRiskWorkFields("actual_", e.actual_, &fields);
+        *output = Fields(fields);
+    }
+    void MarketIvEarlyExercisePdeQuoteRiskResult_Get_TimeGrid(const Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_>& result,
+                                                              Matrix_<Cell_>* output) {
+        RenderTimeGrid(Checked(result).commonTimeGrid_, output);
+    }
+    void MarketIvEarlyExercisePdeQuoteRiskResult_Get_Rows(const Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_>& result,
+                                                          Matrix_<Cell_>* output) {
+        const auto& r = Checked(result);
+        const auto headers = QuoteRiskRow({}, {});
+        output->Resize(static_cast<int>(r.buckets_.size()) + 1, static_cast<int>(headers.size()));
+        for (int c = 0; c < output->Cols(); ++c)
+            (*output)(0, c) = ValueCell(headers[c].first);
+        for (int i = 1; i < output->Rows(); ++i) {
+            const auto cells = QuoteRiskRow(r.buckets_[i - 1], r.base_.pv_);
+            for (int c = 0; c < output->Cols(); ++c)
+                (*output)(i, c) = cells[c].second;
+        }
+    }
     // clang-format off
 #ifdef _WIN32
 #include <dal-excel/auto/MG_EarlyExercisePdeSettings_New_public.inc>
@@ -898,6 +1120,12 @@ namespace Dal {
 #include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_ExerciseRegions_public.inc>
 #include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Execution_public.inc>
 #include <dal-excel/auto/MG_MarketIvEarlyExercisePdeResult_Get_Failure_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeQuoteRiskRequest_New_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeQuoteRiskResult_New_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeQuoteRiskResult_Get_Summary_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeQuoteRiskResult_Get_Execution_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeQuoteRiskResult_Get_TimeGrid_public.inc>
+#include <dal-excel/auto/MG_MarketIvEarlyExercisePdeQuoteRiskResult_Get_Rows_public.inc>
 #endif
     // clang-format on
 } // namespace Dal

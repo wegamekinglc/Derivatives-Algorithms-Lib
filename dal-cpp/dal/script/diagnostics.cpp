@@ -306,7 +306,12 @@ namespace Dal::Script {
             WriteArray(out, event.coefficients_, [&](double coefficient, size_t) { out << DebugNumber(coefficient); });
             out << ",\"degenerate\":" << (event.degenerate_ ? "true" : "false") << ",\"degenerate_reason\":";
             JsonWriteStringOrNull(event.degenerateReason_, out);
-            out << ",\"exercise_rate\":" << DebugNumber(event.exerciseRate_) << '}';
+            out << ",\"exercise_rate\":" << DebugNumber(event.exerciseRate_);
+            if (event.continuationFit_) {
+                out << ",\"continuation_effective_rank\":" << event.continuationFit_->effectiveRank_ << ",\"continuation_fallback_reason\":";
+                JsonWriteStringOrNull(event.continuationFit_->fallbackReason_, out);
+            }
+            out << '}';
         }
 
         void WriteCashflowPv(std::ostream& out, const AmcPvStats_& pv) {

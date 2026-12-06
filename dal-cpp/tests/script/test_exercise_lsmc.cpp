@@ -1923,3 +1923,52 @@ TEST(ScriptExerciseLSMCTest, TestHistoricalFixingTimesExerciseAad) {
         AssertHistoryExerciseAad(Handle_<MarketFixingSnapshot_>());
     }
 }
+
+TEST(ScriptExerciseLSMCTest, TestTakeAndWaitCrossTheMultivariateMinimumSampleThresholdsTogether) {
+    constexpr size_t count = 40;
+    Vector_<> first(count), second(count), third(count), take(count), wait(count);
+    Vector_<char> included(count, 1);
+    for (size_t i = 0; i < count; ++i) {
+        first[i] = i % 4;
+        second[i] = (i / 4) % 3;
+        third[i] = (i / 12) % 2;
+        take[i] = 0.032 + 0.002 * first[i] + 0.002 * third[i];
+        wait[i] = 0.027 + 0.003 * second[i];
+    }
+    const std::array<double, 3> heldOut{0.05, 2.1, 0.0};
+    MultivariateRegressionRows_ rows;
+    rows.features_ = {&first[0], &second[0], &third[0]};
+    rows.included_ = &included[0];
+    for (const size_t dimensions : {2u, 3u}) {
+        rows.nFeatures_ = dimensions;
+        const size_t threshold = (dimensions + 1) * 10;
+        for (const size_t paths : {threshold - 1, threshold}) {
+            rows.n_ = paths;
+            // Keep the two-dimensional target linear in its two admitted columns.
+            Vector_<> takeTarget(take);
+            if (dimensions == 2)
+                for (size_t i = 0; i < paths; ++i)
+                    takeTarget[i] -= 0.002 * third[i];
+            rows.targets_ = &takeTarget[0];
+            const auto immediate = SolveMultivariateExerciseRegression(rows, 1);
+            rows.targets_ = &wait[0];
+            const auto continuation = SolveMultivariateExerciseRegression(rows, 1);
+            const double takeValue = RegressionPredict(immediate, heldOut);
+            const double waitValue = RegressionPredict(continuation, heldOut);
+            if (paths == threshold) {
+                ASSERT_EQ(immediate.effectiveRank_, dimensions + 1);
+                ASSERT_EQ(continuation.effectiveRank_, dimensions + 1);
+                ASSERT_NEAR(takeValue, 0.0321, 1e-12);
+                ASSERT_NEAR(waitValue, 0.0333, 1e-12);
+                ASSERT_LT(takeValue - waitValue, 0.0);
+            } else {
+                ASSERT_EQ(immediate.effectiveRank_, 1u);
+                ASSERT_EQ(continuation.effectiveRank_, 1u);
+                ASSERT_EQ(immediate.fallbackReason_, "ConditionPathsBelowMin");
+                ASSERT_EQ(continuation.fallbackReason_, "ConditionPathsBelowMin");
+                ASSERT_NEAR(waitValue, std::accumulate(wait.begin(), wait.begin() + paths, 0.0) / paths, 1e-12);
+                ASSERT_GT(takeValue - waitValue, 0.0);
+            }
+        }
+    }
+}
