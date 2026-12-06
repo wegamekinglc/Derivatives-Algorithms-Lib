@@ -533,17 +533,21 @@ The [smooth Monte Carlo Volga example](examples/025.mc_volga.py) selects
 Passive-constant mode rejects second-order selections. See
 [selected second-order risk](../docs/methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
 
-For `EXERCISE`, `regression_features` selects up to three distinct
+For scalar `EXERCISE`, `regression_features` selects up to three distinct
 model-supported EQ/IR observations or scalar `VAR[name]` states. For example,
 `ScriptProductSettings_(regression_features=["EQ[A]", "VAR[runningAverage]"])`
 retains equity and accumulated script state for each exercise fit. Rate-only
 GSR scalar exercise requires explicit features, such as `["IR[USD,SWAP,5Y]"]`.
-For physical `EXERCISE INTO`, leave the list empty. The one-factor GSR driver
-constructs its own regression state. See [physical exercise and election history](../docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
-The getter returns a new list; assign the property to replace the selection.
-Product construction copies it, and `Product_Describe` reports the selection.
+The getter returns a new list. Assign the property to replace the selection.
+Product construction copies it. For `dal.script-product/2`,
+`Product_Describe(product)["regression_features"]` returns the configured list.
 Model support and feature names are checked during preparation; see
 [LSM basis selection](../docs/methodology/monte-carlo/lsm.md#basis-and-regression-choice).
+
+For physical `EXERCISE INTO`, leave the list empty. The one-factor GSR driver
+constructs its own regression state. The `dal.script-amc-product/1` description
+lists `streams`, `coupons`, `exercises` and `pv_queries` and omits
+`regression_features`. See [physical exercise and election history](../docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
 
 For exercise products, training and pricing counts can be set independently:
 
@@ -684,11 +688,13 @@ simulation echo with `lsmc_basis_degree`, `lsmc_training_paths`, and
 count `n_paths`, an `uncertainty` object with replicate means and their
 conditional standard error, and one
 `exercise_events` entry per exercise date (degree, basis, solver, effective rank,
-fallback reason, validation MSE, regressor index, in-the-money condition-true
-count, coefficients, degenerate flag/reason,
-exercise rate).
-Regression counts describe the training block; exercise rates describe the
-pricing block. The blocks do not overlap; they use deterministic Sobol points
+fallback reason, validation MSE, regressor index, training count, coefficients,
+degenerate flag/reason and exercise rate).
+For scalar `EXERCISE`, `num_cond_true_paths` counts training paths with positive
+exercise value that satisfy the exercise condition. For physical `EXERCISE INTO`,
+it counts all training paths in the delivery-value fit. The `exercise_rate`
+uses the separate pricing block and can be zero even with a full training count.
+The blocks use deterministic Sobol points
 unless RQMC replicates are enabled.
 Products without `EXERCISE` return an empty `exercise_events` list. The
 [early-exercise example](examples/013.exercise_bermudan.py) prices the

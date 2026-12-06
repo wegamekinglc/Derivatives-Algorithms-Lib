@@ -109,8 +109,12 @@ event and only at the event top level). A second `EXERCISE` in one event raises
 `UnsupportedExerciseNesting`; a condition that ends on a statement keyword
 raises `InvalidExerciseCondition`. All three carry input row/line context.
 
-Physical settlement uses a separate stream parser. A dated `EXERCISE INTO`
-elects a named stream whose coupons pay on their scheduled dates.
+Physical settlement uses a separate stream parser. A dated `EXERCISE INTO` row
+gives the holder the option to enter the named stream on that date. On a hard
+pricing path, the holder exercises on the first eligible date when the estimated
+delivery value is positive and strictly exceeds the estimated continuation value.
+Exercise delivers the stream's coupons on their scheduled payment dates. If the
+holder passes on every date, the option pays zero on that path.
 See [physical exercise into cash flows](../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
 
 `FIX`, `EXERCISE`, `FOR`, `APPEND`, `SUM`, and `AVERAGE` are also reserved for macro and constant-variable
@@ -1702,12 +1706,10 @@ keys to Value's numeric map.
 ### Simulation Diagnostic: Full Valuation with Exercise Statistics
 
 `ExplainScriptSimulation(product, modelData, numPath, valuation, simulation)`
-emits `dal.script-simulation/1`. Unlike the valuation Explain it explicitly
-runs a full three-phase double valuation — path generation, worker
-parallelism, and the exercise regressions — on exercise products, so its cost
-is the cost of a simulation, and that cost is part of its contract. Products
-without `EXERCISE` skip the run entirely: the LSMC driver is the only source
-of exercise statistics, so a plain product's simulation would be discarded.
+emits `dal.script-simulation/1`. For scalar `EXERCISE`, the LSMC driver
+collects statistics during double valuation. For physical `EXERCISE INTO`,
+`MCCashflowSimulation` supplies the exercise statistics and any dated
+`PV(stream)` diagnostics. Plain products skip the simulation.
 The optional valuation and
 simulation settings default exactly as in
 [public C++ settings](#fields-and-defaults); `simulation.compiled_` selects the
@@ -1733,8 +1735,8 @@ event carries `event_id`, `date`, the effective `basis_degree`
 (`0` marks the degenerate constant basis), `regressor_index` (the canonical
 index name of the model-sourced regressor — the same join space as Explain's
 `requests[].index_canonical`; null for a multivariate selection or a scalar
-script-state/unbound `SPOT()` regressor), `num_cond_true_paths` (the in-the-money
-condition-true path count entering the regression), `num_coefficients`
+script-state/unbound `SPOT()` regressor), `num_cond_true_paths` (training paths
+included in the fit), `num_coefficients`
 with the frozen `coefficients` on the z-normalized monomial basis, the
 `basis` family (`NormalizedMonomial` or `Constant`), selected
 `regression_features`, `normalization_means`, `normalization_sigmas`, and
@@ -1747,6 +1749,12 @@ with the frozen `coefficients` on the z-normalized monomial basis, the
 path-set `exercise_rate`. A degenerate day reports the constant fit, so its
 coefficients remain meaningful; a truly low exercise rate is distinguishable
 from a degenerate regression by the flag.
+
+For scalar exercise, `num_cond_true_paths` counts training paths with a positive
+exercise value that satisfy the exercise condition, if supplied. For physical
+exercise, the delivery-value fit uses every training path. Its count can therefore
+equal the full training count even when `exercise_rate`, the fraction of pricing
+paths exercising on that date, is zero.
 
 Python exposes the same diagnostic as
 `ScriptSimulation_Explain(product, modelData, num_path, *, valuation=None, simulation=None)`

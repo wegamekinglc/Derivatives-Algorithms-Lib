@@ -387,8 +387,11 @@ simulation echo (including `normal_precision`, `lsmc_basis_degree`, `lsmc_traini
 an `uncertainty` object with budgets, seeds, replicate means and error, and
 one `exercise_events` entry per exercise date with the selected degree, basis,
 solver, effective rank, fallback reason, validation MSE, regressor index,
-in-the-money condition-true path count, frozen coefficients,
-degenerate flag and reason, and the exercise rate. Physical streams also report
+frozen coefficients, degenerate flag and reason, and the exercise rate.
+For scalar `EXERCISE`, `num_cond_true_paths` counts training paths with positive
+exercise value that satisfy the exercise condition. For physical `EXERCISE INTO`,
+the delivery-value fit counts all training paths. The `exercise_rate` is the
+fraction of pricing paths exercising on that date. Physical streams also report
 their dated `PV(stream)` observations in `cashflow_pv_queries`. Products with
 no exercise events skip the simulation run and return an empty
 `exercise_events` array. `enable_aad` settings are rejected with

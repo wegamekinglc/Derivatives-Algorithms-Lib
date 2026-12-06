@@ -347,16 +347,15 @@ It reports actual requests/uses, historical values, the model index, event-to-sa
 and numeraire mappings. Every Explain and Value prepares independently; use
 the same explicit date/snapshot to compare the same market.
 `ExplainScriptSimulation(product, modelData, numPath, valuation=ScriptValuationSettings_(),
-simulation=MonteCarloSettings_())` returns `dal.script-simulation/1`. Unlike the
-valuation Explain it explicitly runs a full Monte Carlo valuation with `numPath`
-paths on exercise products, so its cost is path generation plus worker
-parallelism plus the exercise regressions; products without `EXERCISE` skip the
-run, since the LSMC driver is the only source of exercise statistics. It
-supports the double tree-walk and compiled modes and rejects
-`simulation.enableAad_ = true`. Products without `EXERCISE` return an empty
-`exercise_events` array; exercise products report per-exercise-event regression
-degree, regressor index, in-the-money condition-true path count, coefficients,
-degenerate flag with PascalCase reason, and exercise rate.
+simulation=MonteCarloSettings_())` returns `dal.script-simulation/1`. It runs
+double valuation for exercise products and rejects `simulation.enableAad_ = true`.
+Plain products skip simulation and return an empty `exercise_events` array.
+For scalar `EXERCISE`, the LSMC driver reports the fit for each exercise date.
+Its `num_cond_true_paths` counts training paths that satisfy the exercise
+condition and have positive exercise value. For physical `EXERCISE INTO`,
+the cash-flow driver fits delivery value on every training path and reports that
+full count. In both cases `exercise_rate` measures exercise on pricing paths.
+See the [simulation diagnostic fields](methodology/script_engine.md#simulation-diagnostic-full-valuation-with-exercise-statistics).
 
 Product archives write v3 with `default_index` and `regression_features`, and
 retain the v1 and v2 readers. They preserve contract text/identity and exclude
