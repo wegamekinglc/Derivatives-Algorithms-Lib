@@ -109,6 +109,14 @@ event and only at the event top level). A second `EXERCISE` in one event raises
 `UnsupportedExerciseNesting`; a condition that ends on a statement keyword
 raises `InvalidExerciseCondition`. All three carry input row/line context.
 
+Physical settlement uses a separate stream parser. A dated `EXERCISE INTO` row
+gives the holder the option to enter the named stream on that date. On a hard
+pricing path, the holder exercises on the first eligible date when the estimated
+delivery value is positive and strictly exceeds the estimated continuation value.
+Exercise delivers the stream's coupons on their scheduled payment dates. If the
+holder passes on every date, the option pays zero on that path.
+See [physical exercise into cash flows](../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
+
 `FIX`, `EXERCISE`, `FOR`, `APPEND`, `SUM`, and `AVERAGE` are also reserved for macro and constant-variable
 definitions. A conflicting definition or variable produces `ReservedIdentifier`
 with source context and a request to rename it. Keyword comparisons are
@@ -425,13 +433,23 @@ use-history-if-available policy. The product default supplies identity only;
 it neither binds a model nor changes model spot/volatility inputs. Explicit
 `FIX(index)` obtains its identity from the script and needs no product default.
 
+For physical stream contracts, `valuation.amcExerciseHistoryThrough_` records
+the election cutoff and `valuation.amcExercisedStream_` names the elected stream.
+They default to an unset date and an empty name. For selected diagonal risks,
+`simulation.secondOrderInputs_` names the inputs and defaults to an empty vector.
+The optional `lsmcSecondOrderRecordingCapacityBudgetBytes_` bounds recording
+capacity per worker for frozen-policy second-order replay.
+
 `NewScriptProduct` checks equal date/event lengths and copies the input table
 and contract settings. It performs no parsing or market access. Full script
 and index validation occurs in description or preparation; pricing additionally
 requires dated events and a syntactic `PAYS` or `EXERCISE`. Product and model handles must
-be non-null, the model must be BS, correlated BS, GSR, or hybrid, and `numPath` must be a positive
-`int`. C++ cannot detect fractional values already converted to `int` before
-entry, and these typed settings have no string-key dictionary interface.
+be non-null and `numPath` must be a positive `int`. Model data can be BS,
+correlated BS, single- or multi-factor GSR, GSR-SLV, hybrid, or
+[market-grid local volatility](../models/local-volatility.md#owning-market-model-in-core-c).
+The market-grid model supports passive pricing. C++ cannot detect fractional
+values already converted to `int` before entry, and these typed settings have
+no string-key dictionary interface.
 
 Errors retain a stable identifier, the offending field/value and its constraint,
 with the throwing function in DAL exception context. Examples include
@@ -466,9 +484,11 @@ an operation reads them. Entry copies do not make unsynchronized writes safe.
 
 Each valuation creates fresh preparation. Its worker reads use only the sealed
 plan and scenario; historical AAD state is rebuilt on the worker's own recording.
-The returned map contains `PV` and, with AAD, `d_<model parameter>` and
-`d_<script constant parameter>` only. PV is a path mean; risks are already
-normalized. There are no fixing-risk, preparation, or diagnostic result keys.
+The returned map contains the mean `PV` and, with AAD, first derivatives
+under `d_<name>` for model parameters and script constants. A nonempty
+`secondOrderInputs_` also enables AAD and adds a normalized `d2_<name>`
+for each selected diagonal second derivative.
+See [selected second-order risk](aad.md#selected-second-order-risk-in-monte-carlo-pricing).
 
 The example in [`dal-cpp/examples/products/script_settings/`](../../dal-cpp/examples/products/script_settings/)
 uses an explicit date and snapshot, historical `SCALE * FIX(EQ[DAL196_TEST])`,
@@ -646,7 +666,9 @@ For a multi-asset model, unbound `SPOT()` always raises `MissingDefaultIndex`;
 the default identifies the intended asset. Multi-asset LSM exercise selects
 either this single default or an explicit `regressionFeatures_` list of up to
 three supported EQ/IR model outputs and scalar `VAR[...]` script variables.
-Rate-only exercise requires an explicit list; see [LSM basis selection](monte-carlo/lsm.md#basis-and-regression-choice).
+Rate-only scalar exercise requires an explicit list. Physical stream exercise
+derives its features from the GSR state and the coupon schedule and requires an empty list.
+See [LSM basis selection](monte-carlo/lsm.md#basis-and-regression-choice).
 The selected values feed training, frozen hard pricing, and fuzzy AAD replay.
 
 ### Retained Observations and Payment Dates
@@ -1106,8 +1128,7 @@ endpoints, they record the original difference and kernel arithmetic. Active
 operands still evaluate in order, so their arithmetic and read errors remain
 observable. Compiled passive operands can use constant-folding metadata; tree
 evaluation specializes literal operands. Named script parameters and ordinary
-tree variables remain active. Segmented curvature tracing classifies the same passive
-gap and endpoints without adding a difference to the tape.
+tree variables remain active.
 
 ### Nested If Evaluation
 
@@ -1568,9 +1589,10 @@ independently versioned formats:
 | Archive v1 reader        | `ScriptProductData_v1`                                  | Read name/dates/events with an empty default index.                     |
 | Archive v2 reader        | `ScriptProductData_v2`                                  | Read the contract with optional `default_index`.                        |
 | Archive v3 reader/writer | `ScriptProductData_v3`                                  | Persist `default_index` and selected `regression_features`.             |
-| Contract JSON /2         | `DescribeScriptProduct(product)`                        | Describe all parsed syntax without market or valuation-date access.     |
+| Contract JSON /2         | `DescribeScriptProduct(product)`                        | Describe ordinary event scripts, including their AST.                   |
+| AMC contract JSON /1     | `DescribeScriptProduct(product)`                        | Describe physical streams, coupons, exercise dates and PV queries.      |
 | Valuation JSON /1        | `ExplainScriptValuation(product, modelData, valuation)` | Prepare once with default price settings and report the resulting plan. |
-| Legacy debug JSON /1     | `DebugScriptProductJson(product)`                       | Date-partitioned legacy AST; reject FIX and nonempty defaults.          |
+| Legacy debug JSON /1     | `DebugScriptProductJson(product)`                       | Date-partitioned AST excluding FIX, EXERCISE and default indices.       |
 
 ### Contract Archive
 
@@ -1593,7 +1615,10 @@ consumers and bindings against matching core/public headers and libraries.
 
 ### Describe: Pure Contract Syntax
 
-`DescribeScriptProduct` emits `dal.script-product/2`. It parses a fresh copy
+For a physical `STREAM` product, `DescribeScriptProduct` emits
+`dal.script-amc-product/1`, listing candidate streams, coupons, exercise dates
+and conditional PV queries. For an ordinary event script it emits
+`dal.script-product/2`. It parses a fresh copy
 of the original table, indexes variables, and validates index identities and
 the date constraint `F <= E`. It reads no historical data or global evaluation
 date, constructs no model, and submits no workers. It retains all dated events
@@ -1681,12 +1706,10 @@ keys to Value's numeric map.
 ### Simulation Diagnostic: Full Valuation with Exercise Statistics
 
 `ExplainScriptSimulation(product, modelData, numPath, valuation, simulation)`
-emits `dal.script-simulation/1`. Unlike the valuation Explain it explicitly
-runs a full three-phase double valuation — path generation, worker
-parallelism, and the exercise regressions — on exercise products, so its cost
-is the cost of a simulation, and that cost is part of its contract. Products
-without `EXERCISE` skip the run entirely: the LSMC driver is the only source
-of exercise statistics, so a plain product's simulation would be discarded.
+emits `dal.script-simulation/1`. For scalar `EXERCISE`, the LSMC driver
+collects statistics during double valuation. For physical `EXERCISE INTO`,
+`MCCashflowSimulation` supplies the exercise statistics and any dated
+`PV(stream)` diagnostics. Plain products skip the simulation.
 The optional valuation and
 simulation settings default exactly as in
 [public C++ settings](#fields-and-defaults); `simulation.compiled_` selects the
@@ -1712,8 +1735,8 @@ event carries `event_id`, `date`, the effective `basis_degree`
 (`0` marks the degenerate constant basis), `regressor_index` (the canonical
 index name of the model-sourced regressor — the same join space as Explain's
 `requests[].index_canonical`; null for a multivariate selection or a scalar
-script-state/unbound `SPOT()` regressor), `num_cond_true_paths` (the in-the-money
-condition-true path count entering the regression), `num_coefficients`
+script-state/unbound `SPOT()` regressor), `num_cond_true_paths` (training paths
+included in the fit), `num_coefficients`
 with the frozen `coefficients` on the z-normalized monomial basis, the
 `basis` family (`NormalizedMonomial` or `Constant`), selected
 `regression_features`, `normalization_means`, `normalization_sigmas`, and
@@ -1726,6 +1749,12 @@ with the frozen `coefficients` on the z-normalized monomial basis, the
 path-set `exercise_rate`. A degenerate day reports the constant fit, so its
 coefficients remain meaningful; a truly low exercise rate is distinguishable
 from a degenerate regression by the flag.
+
+For scalar exercise, `num_cond_true_paths` counts training paths with a positive
+exercise value that satisfy the exercise condition, if supplied. For physical
+exercise, the delivery-value fit uses every training path. Its count can therefore
+equal the full training count even when `exercise_rate`, the fraction of pricing
+paths exercising on that date, is zero.
 
 Python exposes the same diagnostic as
 `ScriptSimulation_Explain(product, modelData, num_path, *, valuation=None, simulation=None)`
@@ -1805,7 +1834,7 @@ variable-table header. It raises `empty script product description` when no
 live event remains. `DebugScriptProductJson` and `DebugScriptProductTree` run
 `IndexVariables` on their partitioned copies, so indices, variable/constant
 tables, and the payoff slot are resolved while both phases and raw branches
-remain inspectable. Public JSON keeps schema `/1` and rejects any FIX or
+remain inspectable. Public JSON keeps schema `/1` and rejects FIX, scalar EXERCISE or a
 nonempty product default index, even an unused default on an empty product,
 with `DebugSchemaUnsupported` and a Describe /2 migration hint. Archive v1
 and debug /1 are independent versions. The Python

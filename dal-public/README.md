@@ -63,15 +63,17 @@ BS accepts one. See the
 [field/default contract](../docs/methodology/script_engine.md#public-c-settings)
 and executable [core settings example in `dal-cpp/examples/products/script_settings/`](../dal-cpp/examples/products/script_settings/).
 
-`DescribeScriptProduct` provides contract JSON /2 without historical, model,
-or global-date access. `ExplainScriptValuation` provides valuation JSON /1
+`DescribeScriptProduct` provides `dal.script-product/2` for ordinary event
+scripts without reading market data or the global date. Physical stream
+contracts use `dal.script-amc-product/1`.
+`ExplainScriptValuation` provides valuation JSON /1
 using default price preparation with history access but no workers; every
 call prepares independently. `ExplainScriptSimulation` provides simulation
 JSON /1 from a full double valuation on exercise products (plain products
 skip the run) with per-exercise-event statistics.
 Product archive v3 preserves the original contract, default index, and selected
 regression features, and retains v1 and v2 readers. Legacy debug JSON /1 rejects
-FIX/nonempty defaults with a Describe /2 migration hint. See
+FIX, scalar EXERCISE and nonempty default indices with a Describe /2 migration hint. See
 [archives and diagnostics](../docs/methodology/script_engine.md#product-archive-and-diagnostics).
 
 `dal-public/src/curvespec.hpp` exposes generic joint multi-curve calibration

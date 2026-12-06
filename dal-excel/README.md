@@ -246,6 +246,8 @@ XCCY basis results. `JOINTMULTICURVEQUOTERISKPROVENANCE.NEW` supports generic
 joint results produced by the [joint construction recipe](examples/009.generic_joint_quote_risk.md).
 `STAGEDMULTICURVEQUOTERISKPROVENANCE.NEW` supports sequential same-currency
 discount and forward fits recorded with `CALIBRATE.MULTICURVE(stages, TRUE)`.
+For several forecast tenors sharing the OIS discount stage, use
+`CALIBRATE.MULTICURVEWITHSHAREDDISCOUNTRISK(stages)` and bind every stage in order.
 See the [staged worksheet setup](../docs/excel/README.md#rate-risk).
 `RATEQUOTERISKPROVENANCE.NEW` retains its v1 dispatcher contract. Ordinary
 staged multi-curve chains and generic joint multi-curve results sent to that dispatcher
