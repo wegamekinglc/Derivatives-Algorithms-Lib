@@ -21,6 +21,10 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - Compute Bermudan and American market local-volatility PDE risk per IV or
   premium quote on a shared time grid in C++, Python and Excel.
   [Market quote risk](docs/methodology/pde/early-exercise.md#market-quote-risk)
+- Physically settled European and Bermudan swaptions support two-factor GSR
+  through the existing C++, Python and Excel Monte Carlo entry points, with
+  hard exercise, held-out diagnostics and frozen first-order AAD on full-rank
+  simulation grids. [Physical exercise](docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows)
 
 ## 2026-12-01
 

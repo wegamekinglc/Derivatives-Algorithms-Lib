@@ -100,11 +100,16 @@ namespace Dal::Script {
         }
 
         template <class T_> std::unique_ptr<AAD::GSR_<T_>> MakeGsr(const Handle_<ModelData_>& data) {
-            auto model = CreateModel<T_>(data);
-            auto* gsr = dynamic_cast<AAD::GSR_<T_>*>(model.get());
-            REQUIRE2(gsr && gsr->NumFactors() == 1, "UnsupportedAmcModel: EXERCISE INTO requires one-factor GSR", ScriptError_);
-            model.release();
-            return std::unique_ptr<AAD::GSR_<T_>>(gsr);
+            if (const auto* legacy = dynamic_cast<const GSRModelData_*>(data.get()))
+                return std::make_unique<AAD::GSR_<T_>>(*legacy);
+            if (const auto* named = dynamic_cast<const MultiFactorGSRModelData_*>(data.get())) {
+                const size_t factors = named->vol_->factorNames_.size();
+                REQUIRE2(factors <= 2, "UnsupportedAmcModel: EXERCISE INTO requires one or two GSR factors; got " + String_(std::to_string(factors)),
+                         ScriptError_);
+                return std::make_unique<AAD::GSR_<T_>>(*named);
+            }
+            THROW2("UnsupportedAmcModel: EXERCISE INTO requires one- or two-factor GSR; got " + (data ? data->Type() : String_("null")),
+                   ScriptError_);
         }
 
         size_t VariableSlot(const ScriptProduct_& product, const String_& variable) {
@@ -122,6 +127,7 @@ namespace Dal::Script {
         };
 
         struct CashflowPlan_ {
+            size_t factors_;
             Vector_<size_t> stateSamples_;
             Vector_<ExercisePlan_> exercises_;
             std::optional<size_t> selectedSlot_;
@@ -141,8 +147,8 @@ namespace Dal::Script {
             return knownMarketState;
         }
 
-        CashflowPlan_ Plan(const PreparedScript_& prepared, const AmcSource_& source, const Position_& position) {
-            CashflowPlan_ ret;
+        CashflowPlan_ Plan(const PreparedScript_& prepared, const AmcSource_& source, const Position_& position, size_t factors) {
+            CashflowPlan_ ret{factors, {}, {}, std::nullopt};
             if (position.selected_)
                 ret.selectedSlot_ = VariableSlot(prepared.Product(), source.streams_[*position.selected_].name_);
             const auto& samples = prepared.Plan().SampleDates();
@@ -206,7 +212,7 @@ namespace Dal::Script {
                 : plan_(plan), model_(model),
                   random_(CreateRNG(
                       prepared.Simulation().rsg_, model, prepared.Simulation().useBb_, scrambleKey, prepared.Simulation().normalPrecision_)),
-                  gaussians_(model.SimDim()), states_(plan.stateSamples_.size()) {
+                  gaussians_(model.SimDim()), states_(plan.stateSamples_.size() * plan.factors_) {
                 AllocatePath(prepared.DefLine(), path_);
                 if (random_)
                     random_->SkipTo(offset);
@@ -276,7 +282,7 @@ namespace Dal::Script {
             if (nPaths == 0)
                 return rows;
             for (const auto& day : plan.exercises_)
-                rows.emplace_back(1 + day.knownSlots_.size(), nPaths);
+                rows.emplace_back(plan.factors_ + day.knownSlots_.size(), nPaths);
             Detail::RunSimulationBatches(ThreadPool_::GetInstance(), BatchPlan_(nPaths, 1), nullptr,
                                          [&](size_t, const PathBatch_& batch, std::unique_ptr<Random_>) {
                                              Paths_<double> paths(prepared, plan, model, key, offset + batch.firstPath_);
@@ -289,9 +295,10 @@ namespace Dal::Script {
                                                      for (size_t k = 0; k < rows.size(); ++k) {
                                                          auto& row = rows[k];
                                                          const auto& day = plan.exercises_[k];
-                                                         row.features_[0][i] = paths.states_[k];
+                                                         for (size_t factor = 0; factor < plan.factors_; ++factor)
+                                                             row.features_[factor][i] = paths.states_[k * plan.factors_ + factor];
                                                          for (size_t j = 0; j < day.knownSlots_.size(); ++j)
-                                                             row.features_[j + 1][i] = values[day.knownSlots_[j]];
+                                                             row.features_[plan.factors_ + j][i] = values[day.knownSlots_[j]];
                                                          row.take_[i] = values[day.streamSlot_];
                                                          row.numeraire_[i] = paths.path_[plan.stateSamples_[k]].numeraire_;
                                                      }
@@ -302,7 +309,7 @@ namespace Dal::Script {
         }
 
         // Remove deterministic or identical state columns before applying the shared regression budget.
-        Vector_<size_t> PathFeatures(const TrainingDay_& row, size_t sourceRow) {
+        Vector_<size_t> PathFeatures(const TrainingDay_& row, const ExercisePlan_& day) {
             Vector_<size_t> ret;
             for (size_t j = 0; j < row.features_.size(); ++j) {
                 const auto& values = row.features_[j];
@@ -315,8 +322,8 @@ namespace Dal::Script {
                 ret.push_back(j);
             }
             REQUIRE2(ret.size() <= BASIS_FEATURES,
-                     "InvalidAmcFeatureBudget: exercise row " + String_(std::to_string(sourceRow)) +
-                         " needs more than three independent state coordinates",
+                     "InvalidAmcFeatureBudget: exercise row " + String_(std::to_string(day.sourceRow_)) + " on " + Date::ToString(day.date_) +
+                         " has " + String_(std::to_string(ret.size())) + " effective features; maximum is " + String_(std::to_string(BASIS_FEATURES)),
                      ScriptError_);
             return ret;
         }
@@ -436,7 +443,7 @@ namespace Dal::Script {
             Vector_<> validationNext(counts.validation_, 0.0);
             Vector_<Policy_> policy(plan.exercises_.size());
             for (size_t k = policy.size(); k-- > 0;) {
-                const auto cols = PathFeatures(training[k], plan.exercises_[k].sourceRow_);
+                const auto cols = PathFeatures(training[k], plan.exercises_[k]);
                 REQUIRE2(cols.size() <= 1 || settings.lsmcBasisDegree_ <= 3,
                          "InvalidLsmcFeatureBudget: multivariate EXERCISE INTO basis degree must be in 1..3", ScriptError_);
                 const bool last = k + 1 == policy.size();
@@ -452,8 +459,12 @@ namespace Dal::Script {
         }
 
         template <class T_>
-        std::array<T_, BASIS_FEATURES> Features(const Policy_& policy, const ExercisePlan_& day, const T_& state, const Vector_<T_>& values) {
-            return Features<T_>(policy, [&](size_t column) -> const T_& { return column == 0 ? state : values[day.knownSlots_[column - 1]]; });
+        std::array<T_, BASIS_FEATURES>
+        Features(const Policy_& policy, const CashflowPlan_& plan, size_t day, const Vector_<T_>& states, const Vector_<T_>& values) {
+            return Features<T_>(policy, [&](size_t column) -> const T_& {
+                return column < plan.factors_ ? states[day * plan.factors_ + column]
+                                              : values[plan.exercises_[day].knownSlots_[column - plan.factors_]];
+            });
         }
 
         double HardValue(
@@ -462,7 +473,7 @@ namespace Dal::Script {
                 return values[*plan.selectedSlot_];
             for (size_t k = 0; k < policy.size(); ++k) {
                 const auto& day = plan.exercises_[k];
-                if (Exercise(policy[k], Features(policy[k], day, states[k], values))) {
+                if (Exercise(policy[k], Features(policy[k], plan, k, states, values))) {
                     ++(*exercises)[k];
                     return values[day.streamSlot_];
                 }
@@ -479,7 +490,7 @@ namespace Dal::Script {
             const double half = 0.5 * smoothing;
             for (size_t k = policy.size(); k-- > 0;) {
                 const auto& day = plan.exercises_[k];
-                const auto [take, wait] = BranchValues(policy[k], Features(policy[k], day, states[k], values));
+                const auto [take, wait] = BranchValues(policy[k], Features(policy[k], plan, k, states, values));
                 const double entry = AAD::Value(take);
                 const double gap = entry - AAD::Value(wait);
                 if (entry <= 0.0 || gap <= -half)
@@ -717,12 +728,18 @@ namespace Dal::Script {
             }
         }
 
-        String_ FeatureName(const PreparedScript_& prepared, const ExercisePlan_& day, size_t column) {
-            return column == 0 ? String_("GSR state") : prepared.Product().VarNames()[day.knownSlots_[column - 1]];
+        String_ FeatureName(const PreparedScript_& prepared, const ExercisePlan_& day, const Vector_<String_>& factorNames, size_t column) {
+            if (column < factorNames.size())
+                return factorNames.size() == 1 ? String_("GSR state") : "GSR state " + factorNames[column];
+            return prepared.Product().VarNames()[day.knownSlots_[column - factorNames.size()]];
         }
 
-        ExerciseEventStats_ ExerciseDiagnostics(
-            const PreparedScript_& prepared, const ExercisePlan_& day, const Policy_& policy, size_t eventIndex, double exerciseRate) {
+        ExerciseEventStats_ ExerciseDiagnostics(const PreparedScript_& prepared,
+                                                const ExercisePlan_& day,
+                                                const Policy_& policy,
+                                                const Vector_<String_>& factorNames,
+                                                size_t eventIndex,
+                                                double exerciseRate) {
             const auto& fit = policy.take_;
             ExerciseEventStats_ event;
             event.eventId_ = eventIndex;
@@ -738,8 +755,10 @@ namespace Dal::Script {
             event.fallbackReason_ = fit.fallbackReason_;
             event.validationMse_ = fit.validationMse_;
             event.exerciseRate_ = exerciseRate;
+            if (factorNames.size() == 2 && !policy.wait_.coefficients_.empty())
+                event.continuationFit_ = policy.wait_;
             for (size_t column : policy.columns_)
-                event.regressionFeatures_.push_back(FeatureName(prepared, day, column));
+                event.regressionFeatures_.push_back(FeatureName(prepared, day, factorNames, column));
             event.normalizationMeans_ = fit.means_.empty() && !policy.columns_.empty() ? Vector_<>{fit.mean_} : fit.means_;
             event.normalizationSigmas_ = fit.sigmas_.empty() && !policy.columns_.empty() ? Vector_<>{fit.sigma_} : fit.sigmas_;
             event.basisPowers_ = fit.powers_;
@@ -749,6 +768,7 @@ namespace Dal::Script {
         void SetDiagnostics(const PreparedScript_& prepared,
                             const CashflowPlan_& plan,
                             const Vector_<Policy_>& policy,
+                            const Vector_<String_>& factorNames,
                             const PathCounts_& counts,
                             size_t nPaths,
                             const PricingBatch_& pricing,
@@ -770,7 +790,7 @@ namespace Dal::Script {
                 out->scrambleIdentity_ = "sobol-xor-shift-v1";
             }
             for (size_t k = 0; k < policy.size(); ++k)
-                out->events_.push_back(ExerciseDiagnostics(prepared, plan.exercises_[k], policy[k], k,
+                out->events_.push_back(ExerciseDiagnostics(prepared, plan.exercises_[k], policy[k], factorNames, k,
                                                            static_cast<double>(pricing.exerciseCounts_[k]) / static_cast<double>(out->nPaths_)));
         }
 
@@ -802,7 +822,7 @@ namespace Dal::Script {
                                 paths.Generate();
                                 Evaluate(prepared, paths.path_, evaluator, false);
                                 const auto& values = evaluator->VarVals();
-                                const double estimate = RegressionPredict(fit.take_, Features(fit, day, paths.states_.front(), values));
+                                const double estimate = RegressionPredict(fit.take_, Features(fit, plan, 0, paths.states_, values));
                                 const double actual = values[day.streamSlot_] * paths.path_[plan.stateSamples_.front()].numeraire_;
                                 const double error = estimate - actual;
                                 REQUIRE2(std::isfinite(estimate) && std::isfinite(actual) && std::isfinite(error * error),
@@ -845,11 +865,11 @@ namespace Dal::Script {
             }
             const auto prepared = PrepareScript(Lower(data, source, payable, query.loweredRow_), model, settings, simulation, {}, contract);
             const AmcExercise_ observation{query.date_, query.stream_, query.sourceRow_};
-            const auto plan = Plan(prepared, source, Position_{std::nullopt, {observation}});
+            const auto plan = Plan(prepared, source, Position_{std::nullopt, {observation}}, model->NumFactors());
             const auto fit = Train(prepared, plan, *model, counts).front();
             report->fit_ = fit.take_;
             for (size_t column : fit.columns_)
-                report->features_.push_back(FeatureName(prepared, plan.exercises_.front(), column));
+                report->features_.push_back(FeatureName(prepared, plan.exercises_.front(), model->FactorNames(), column));
             const auto total = SampleQuery(prepared, plan, fit, *model, counts, nPaths);
             const double paths = static_cast<double>(report->nPricingPaths_);
             report->estimateMean_ = total.estimate_ / paths;
@@ -990,7 +1010,7 @@ namespace Dal::Script {
                 result->risks_[j] = total.risks_[j] / denominator;
             for (size_t j = 0; j < nCurvatures; ++j)
                 result->secondOrderRisks_[j] = total.curvatures_[j] / denominator;
-            SetDiagnostics(run.prepared_, run.plan_, run.policy_, counts, nPaths, total, replicateMeans, diagnostics);
+            SetDiagnostics(run.prepared_, run.plan_, run.policy_, run.model_.FactorNames(), counts, nPaths, total, replicateMeans, diagnostics);
         }
 
         std::optional<CurvaturePlan_>
@@ -1000,6 +1020,21 @@ namespace Dal::Script {
             REQUIRE2(model.HasPositiveGaussianPivots(), "UnsupportedSecondOrder: EXERCISE INTO curvature requires positive Gaussian variance",
                      ScriptError_);
             return CurvaturePlan(prepared, model, names);
+        }
+
+        void ValidateTwoFactorFrozenStepRisk(const AAD::GSR_<double>& model) {
+            if (const auto singular = model.FirstSingularGaussianStep())
+                THROW2("UnsupportedAmcSingularStepRisk: two-factor EXERCISE INTO Frozen AAD includes all g inputs and requires full-rank "
+                       "Gaussian steps; singular step " +
+                           Date::ToString(singular->first) + " to " + Date::ToString(singular->second),
+                       ScriptError_);
+            if (const auto illConditioned = model.FirstIllConditionedGaussianStep())
+                THROW2("UnsupportedAmcIllConditionedStepRisk: two-factor EXERCISE INTO Frozen AAD cannot resolve the discount direction's "
+                       "g sensitivities for step " +
+                           Date::ToString(illConditioned->start_) + " to " + Date::ToString(illConditioned->end_) +
+                           "; second pivot / second state standard deviation=" + String::FromDouble(illConditioned->relativePivot_) +
+                           ", minimum=" + String::FromDouble(model.MinimumDiscountDirectionRelativePivot()),
+                       ScriptError_);
         }
 
         SimResults_ PriceCashflows(const ScriptProductData_& lowered,
@@ -1016,7 +1051,9 @@ namespace Dal::Script {
             const auto prepared = PrepareScript(lowered, model, settings, simulation, {}, contract);
             const auto names = Vector::Join(model->ParameterLabels(), prepared.ConstVarNames());
             auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
-            const auto plan = Plan(prepared, source, position);
+            if (simulation.enableAad_ && model->NumFactors() == 2)
+                ValidateTwoFactorFrozenStepRisk(*model);
+            const auto plan = Plan(prepared, source, position, model->NumFactors());
             if (onPrepared)
                 onPrepared(prepared);
             if (nPaths == 0)
@@ -1059,8 +1096,17 @@ namespace Dal::Script {
         const auto settings = ResolveValuationSettings(valuation);
         const bool diagnosticsRequested = diagnostics || pvDiagnostics;
         ValidateAmcRequest(data, nPaths, simulation, contract, diagnosticsRequested, onPrepared && !diagnosticsRequested);
-        const auto position = Position(source, settings);
         auto model = MakeGsr<double>(modelData);
+        if (model->NumFactors() == 2) {
+            REQUIRE2(simulation.lsmcPolicyRiskMode_ == "Frozen",
+                     "UnsupportedAmcRiskMode: two-factor EXERCISE INTO requires Frozen first-order AAD; lsmcPolicyRiskMode_=RetrainedBump",
+                     ScriptError_);
+            REQUIRE2(simulation.secondOrderInputs_.empty() && !simulation.lsmcSecondOrderRecordingCapacityBudgetBytes_,
+                     "UnsupportedSecondOrder: two-factor EXERCISE INTO supports Frozen first-order AAD; secondOrderInputs_ and "
+                     "lsmcSecondOrderRecordingCapacityBudgetBytes_ require one-factor GSR",
+                     ScriptError_);
+        }
+        const auto position = Position(source, settings);
         ValidateModel(*model, source, settings);
         const auto payable = EligibleCashflows(source, position, *settings.evaluationDate_);
         const bool hasPendingCashflows = std::any_of(payable.begin(), payable.end(), [](char item) { return item != 0; });

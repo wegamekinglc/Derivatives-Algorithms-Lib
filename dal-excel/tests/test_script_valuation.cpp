@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include <dal-excel/src/__models_test_api.hpp>
 #include <dal-excel/src/__script_test_api.hpp>
 #include <dal-excel/src/__xccy_test_api.hpp>
 #include <dal-public/src/global.hpp>
@@ -607,4 +608,25 @@ TEST(ScriptExcelContractTest, TestExerciseValuesAboveEuropeanAndReportsAadRisks)
             ASSERT_EQ(risks.count(key), 1u) << key;
         ASSERT_NEAR(risks.at("PV"), bermudanPv, 0.02);
     }
+}
+
+TEST(ScriptExcelContractTest, TestPhysicalAmcUsesNamedTwoFactorGsrAndProjectsSingularRiskError) {
+    Excel::ScriptTestInitialize(1);
+    const DateScope_ date(D);
+    Handle_<GSRCurveData_> curve;
+    GSRCurveData_New("curve", D, "USD", {D, P}, {0.0, -0.001}, {}, {}, &curve);
+    Handle_<MultiFactorGSRVolData_> vol;
+    Matrix_<> h(2, 1, 1.0);
+    h(1, 0) = -0.4;
+    MultiFactorGSRVolData_New("vol", {"level", "slope"}, {D}, Matrix_<>(2, 1, 0.02), {D}, h, Matrix_<>(2, 2, 1.0), &vol);
+    Handle_<ModelData_> model;
+    MultiFactorGSRModelData_New("named rates", curve, vol, &model);
+    Handle_<ScriptProductData_> product;
+    Product_New("physical", {Cell_("STREAM Swap"), Cell_(F), Cell_(P)}, {"USD", "EXERCISE INTO Swap", "Swap PAYS 0.04"}, &product);
+    Matrix_<Cell_> values;
+    MonteCarlo_ValueWithSettings(product, model, 1024, {}, {}, &values);
+    ASSERT_NEAR(Result(values).at("PV"), 0.04 * std::exp(-0.001), 1e-8);
+    Handle_<StorableMonteCarloSettings_> aad;
+    MonteCarloSettings_New("aad", Setting("enable_aad", Cell_(true)), &aad);
+    Error([&] { MonteCarlo_ValueWithSettings(product, model, 1024, {}, aad, &values); }, {"UnsupportedAmcSingularStepRisk", "g inputs"});
 }

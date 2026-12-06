@@ -45,9 +45,9 @@ labels are `g:<factor>:YYYY-MM-DD` and `H:<factor>:YYYY-MM-DD`; correlations
 are passive inputs. These are **model input** derivatives;
 they are not calibrated quote DV01s. Curve snapshots detach the inputs from
 the source curve's calibration graph.
-At the degenerate `g = 0` boundary, AAD uses a zero subgradient for the
-Gaussian step size, so a one-sided volatility sensitivity of a kinked payoff
-should be evaluated with a positive bump instead.
+In the one-factor kernel, AAD uses a zero subgradient when `g = 0` makes the
+Gaussian step degenerate. A positive bump gives the one-sided volatility
+sensitivity of a kinked payoff at that boundary.
 
 ## Curves and observations
 
@@ -148,13 +148,29 @@ event dates and text cells for the right column, including `1.0` and `0.03`.
 Archive explicit coupon rows when the generated calendar and conventions need
 to be fixed as contract data.
 
-The single-factor GSR driver compares the conditional value of delivery
-with the continuation value on each exercise date. It builds its regression
-from the model factor and any relevant outstanding coupons whose amounts are
-already known. It prices a frozen decision policy on a separate Sobol path
-block. Exercising closes the option and delivers the signed coupons at their
-scheduled payment dates. A fixing can be known before exercise or before
-valuation. Historical index fixings use the ordinary script fixing snapshot.
+The physical exercise driver accepts one or two standalone GSR factors.
+Use the same event table and valuation settings with either model handle.
+The named-factor constructors are `NewMultiFactorGSRVolData` and
+`NewMultiFactorGSRModelData` in C++, `MultiFactorGSRVolData_New` and
+`MultiFactorGSRModelData_New` in Python, and `MULTIFACTORGSRVOLDATA.NEW` and
+`MULTIFACTORGSRMODELDATA.NEW` in Excel.
+
+Each decision compares the conditional value of delivery with the continuation
+value. The regression starts with the GSR states in constructor order and adds
+the amounts of relevant stochastic coupons whose fixings are already known and
+whose payments are still due. It removes constant and exactly duplicate
+training columns and admits at most three remaining features. Proportional
+and nearly collinear columns still count toward the limit. A decision or PV
+query that exceeds it raises `InvalidAmcFeatureBudget`. With two or three
+features the available polynomial degrees are 1–3, with rank and sample-count
+fallbacks. Diagnostics identify the GSR states by factor name when two factors
+are supplied and report the rank of both the delivery and continuation fits
+where a continuation fit is present.
+
+Training, optional held-out degree selection and hard-exercise pricing use
+separate Sobol path blocks. Exercising closes the option and delivers the
+signed coupons at their scheduled payment dates. Historical index fixings use
+the ordinary script fixing snapshot.
 
 `PRODUCT.DESCRIBE` or `Product_Describe` lists the candidate coupons, fixing
 dates, payment dates, and exercise rows. Add a dated `PV(Swap2Y)` row to query
@@ -169,9 +185,42 @@ stream unset if the holder has passed on every processed exercise. A selected
 stream contributes its remaining payments and closes all future exercise
 rights. `MonteCarlo_ValueWithRisk` also supplies first-order AAD with frozen
 regression coefficients and a smooth exercise decision when AAD is enabled.
-Compiled AAD accepts named frozen diagonal second derivatives. The
-`RetrainedBump` first-order mode adds the common-path secant from retraining
-the exercise policy.
+With one factor, compiled AAD accepts named frozen diagonal second derivatives
+and `RetrainedBump` adds the common-path secant from retraining the policy.
+
+With two factors, passive pricing and diagnostics accept zero volatility and
+singular correlation. The step covariance integrates the piecewise volatility
+over the actual simulation interval. At `rho = ±1`, a change in the volatility
+ratio inside a step can give that step two independent state directions.
+The sampler projects onto the first state direction, then computes the second
+variance from the squared residual segment loadings. This avoids subtracting
+two nearly equal integrated covariances. At endpoint correlation, the second
+pivot carries the size of the residual and the discount loading uses its signed
+unit direction. A null direction has zero normal loading.
+
+Two-factor risk supports `Frozen` first-order AAD on full-rank, well-conditioned
+positive time steps. The replay fixes the selected columns, normalization and
+coefficients, and differentiates path state, discounting and delivered cash
+flows. Zero g buckets on an admitted grid use the derivative in the direction
+of increasing g. Correlation is passive.
+
+The conditioning check uses the second Cholesky pivot divided by the second
+state increment's standard deviation. This ratio is the sine of the angle
+between the two volatility rows in the step's driver space. Differentiating the
+unit discount direction can amplify roundoff by the inverse of that ratio.
+Except at endpoint correlation with two volatility buckets in the step, the
+ratio must be at least eight times the square root of double-precision machine
+epsilon (about `1.19e-7`). The two-bucket endpoint construction removes the
+small volatility difference from the normalized discount direction analytically.
+
+After preparing the actual grid and before training or recording, a singular
+step raises `UnsupportedAmcSingularStepRisk`. A full-rank step below the
+conditioning threshold raises `UnsupportedAmcIllConditionedStepRisk` with its
+dates, measured ratio and threshold. Both checks apply even to curve-only
+reports because AAD records all model inputs before projecting the report.
+Passive PV and diagnostics accept full-rank steps below the risk threshold.
+`RetrainedBump` raises `UnsupportedAmcRiskMode`. Second-order inputs or an
+explicit second-order recording budget raise `UnsupportedSecondOrder`.
 
 Run the [European and Bermudan example](../../dal-python/examples/amc_swaption.py)
 with `--cashflows` to inspect the expanded schedule for each contract.
