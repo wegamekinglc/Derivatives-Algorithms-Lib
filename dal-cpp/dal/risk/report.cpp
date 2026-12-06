@@ -62,6 +62,7 @@ namespace Dal {
         for (const auto& a : axes) {
             NOTICE(a.name_);
             const int which = static_cast<int>(axes_.size()); // number which preceded it
+            REQUIRE(a.size_ >= 0, "Negative size is not allowed");
             REQUIRE(a.size_ > 0 || which == 0, "Zero size is not allowed");
             axes_[a.name_] = which;
             strides_ *= a.size_;
@@ -95,7 +96,7 @@ namespace Dal {
     }
 
     double& Report_::operator[](const Report::Address_& loc) {
-        assert(*MinElement(loc.locs_) >= 0);
+        REQUIRE(*MinElement(loc.locs_) >= 0, "Negative index into report");
         const int which = InnerProduct(loc.locs_, strides_);
         if (which >= vals_.size()) {
             vals_.resize((loc.locs_[0] + 1) * strides_[0]); // make it big enough by extending the first axis only
@@ -105,7 +106,7 @@ namespace Dal {
     }
 
     const double& Report_::operator[](const Report::Address_& loc) const {
-        assert(*MinElement(loc.locs_) >= 0);
+        REQUIRE(*MinElement(loc.locs_) >= 0, "Negative index into report");
         const int which = InnerProduct(loc.locs_, strides_);
         REQUIRE(which < vals_.size(), "Invalid index into const report");
         return vals_[which];
@@ -132,6 +133,7 @@ namespace Dal {
     Report::Address_ Report_::MakeAddress() const { return Report::Address_(axes_); }
 
     void Report_::AddHeaderRow(const String_& axes, int offset, const Vector_<Cell_>& values) {
+        REQUIRE(offset >= 0, "Negative header row offset");
         auto& [labels_, values_] = headers_[FindAxis(axes_, axes)];
         const int nLabels = static_cast<int>(labels_.size());
         const int nValues = static_cast<int>(values.size());

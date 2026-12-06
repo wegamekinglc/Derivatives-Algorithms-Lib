@@ -126,6 +126,9 @@ $(\Delta, \Lambda)$, where both are sensitivities to the de-annualized inputs:
 | Forward delta $\Delta$          | CALL: $\Phi(d_{+})$; PUT: $-\Phi(-d_{+})$; STRADDLE: $\Phi(d_{+}) - \Phi(-d_{+})$ | CALL: $\Phi(d)$; PUT: $-\Phi(-d)$; STRADDLE: $2\Phi(d) - 1$ |
 | Vega $\Lambda$ (per unit $\nu$) | CALL/PUT: $F\,\varphi(d_{+})$; STRADDLE: $2 F\,\varphi(d_{+})$                    | CALL/PUT: $\varphi(d)$; STRADDLE: $2\,\varphi(d)$           |
 
+At $\nu=0$, both Greek functions use the limiting values of these formulas rather than dividing by zero. At-the-money uses $d=0$;
+away from the money uses $d=\pm\infty$, preserving finite delta and vega.
+
 Note that the **vega** returned here is $\partial V / \partial \nu$ — i.e. per unit of
 *de-annualized* standard deviation, not per unit of annualized vol $\sigma$. The
 `DistributionNormalLike_::VolVega` method rescales it: because the distribution stores
@@ -152,8 +155,8 @@ contracts differ.
 
 ### Black inversion
 
-Black solves in the log-volatility coordinate $x=\ln\nu$, so
-$\nu=\exp(x)$ remains positive. A positive guess becomes $\ln g$; otherwise the
+A price exactly at intrinsic returns $\nu=0$ before setting up the logarithmic solve. Otherwise, Black solves in the log-volatility
+coordinate $x=\ln\nu$, so $\nu=\exp(x)$ remains positive. A positive guess becomes $\ln g$; otherwise the
 initial coordinate is $-1.5$. `Brent_` accepts either a residual magnitude below
 $10^{-10}\max(1,\text{price})$ or a coordinate-bracket width below
 $10^{-10}\max(1,|F|)$. The solve has a 30-evaluation budget. A price below the

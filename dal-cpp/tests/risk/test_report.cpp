@@ -65,6 +65,11 @@ TEST(RiskTest, TestReportRejectsZeroSizeAfterFirstAxis) {
     ASSERT_THROW(Report_("test_report", axes), Dal::Exception_);
 }
 
+TEST(RiskTest, TestReportRejectsNegativeAxisSize) {
+    const Vector_<Report::Axis_> axes = {{"header", -1, {"a"}}};
+    ASSERT_THROW(Report_("test_report", axes), Dal::Exception_);
+}
+
 TEST(RiskTest, TestReportRejectsUnknownAxisLookup) {
     const Vector_<Report::Axis_> axes = {{"header1", 1, {"a"}}};
     Report_ report("test_report", axes);
@@ -111,6 +116,16 @@ TEST(RiskTest, TestReportConstAccessRejectsOutOfRangeAddress) {
     address["header1"] = 1;
     address["header2"] = 5;
     ASSERT_THROW((void)report[address], Dal::Exception_);
+}
+
+TEST(RiskTest, TestReportAccessRejectsNegativeAddress) {
+    const Vector_<Report::Axis_> axes = {{"header", 1, {"a"}}};
+    Report_ report("test_report", axes);
+    auto address = report.MakeAddress();
+    address["header"] = -1;
+    ASSERT_THROW((void)report[address], Dal::Exception_);
+    const Report_& constReport = report;
+    ASSERT_THROW((void)constReport[address], Dal::Exception_);
 }
 
 TEST(RiskTest, TestReportFirstAxisGrowsOnWrite) {
@@ -180,6 +195,12 @@ TEST(RiskTest, TestReportAddHeaderRowExtendsValues) {
     const auto& header = report.Header("header1");
     ASSERT_EQ(header.values_.Rows(), 3);
     ASSERT_NEAR(Cell::ToDouble(header.values_(2, 0)), 42.0, 1e-10);
+}
+
+TEST(RiskTest, TestReportAddHeaderRowRejectsNegativeOffset) {
+    const Vector_<Report::Axis_> axes = {{"header", 1, {"a"}}};
+    Report_ report("test_report", axes);
+    ASSERT_THROW(report.AddHeaderRow("header", -1, {Cell_(42.0)}), Dal::Exception_);
 }
 
 TEST(RiskTest, TestReportRoundTripsThroughJSON) {

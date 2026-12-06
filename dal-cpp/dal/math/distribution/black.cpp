@@ -132,13 +132,21 @@ namespace Dal {
         } // namespace
 
         double BlackIV(double fwd, double strike, const OptionType_& type, double price, double guess) {
-            REQUIRE(price >= type.Payout(fwd, strike), "value below intrinsic value in BlackIV");
+            const double intrinsic = type.Payout(fwd, strike);
+            REQUIRE(price >= intrinsic, "value below intrinsic value in BlackIV");
+            if (price == intrinsic)
+                return 0.0;
             auto pricer = [&](double vol) { return BlackOpt(fwd, vol, strike, type); };
             auto guessTransform = [](double g, double) { return g > 0.0 ? log(g) : -1.5; };
             return SolveIV(fwd, price, "BlackIV", pricer, guessTransform, [](double x) { return exp(x); }, guess);
         }
 
         Vector_<> BlackGreeks(double fwd, double vol, double strike, const OptionType_& type) {
+            if (IsZero(vol)) {
+                const double d = fwd == strike ? 0.0 : (fwd > strike ? std::numeric_limits<double>::infinity()
+                                                                     : -std::numeric_limits<double>::infinity());
+                return GreeksFromD(d, fwd, type);
+            }
             const double dMinus = log(fwd / strike) / vol - 0.5 * vol;
             const double dPlus = dMinus + vol;
             return GreeksFromD(dPlus, fwd, type);
@@ -150,6 +158,11 @@ namespace Dal {
 
         Vector_<> BachelierGreeks(double fwd, double vol, double strike, const OptionType_& type) {
             const double diff = fwd - strike;
+            if (IsZero(vol)) {
+                const double d = diff == 0.0 ? 0.0 : (diff > 0.0 ? std::numeric_limits<double>::infinity()
+                                                                 : -std::numeric_limits<double>::infinity());
+                return GreeksFromD(d, 1.0, type);
+            }
             const double d = diff / vol;
             return GreeksFromD(d, 1.0, type);
         }

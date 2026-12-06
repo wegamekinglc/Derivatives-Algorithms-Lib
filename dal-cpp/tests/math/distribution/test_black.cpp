@@ -9,6 +9,7 @@
 
 #include <dal/platform/platform.hpp>
 
+#include <dal/math/analytics/vanilla.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/operators.hpp>
 
@@ -74,6 +75,38 @@ TEST(DistributionTest, TestBlackOptionIV) {
     auto straddle_price = black.OptionPrice(120.0, OptionType_("Straddle"));
     auto straddle_iv = Distribution::BlackIV(forward, strike, OptionType_("Straddle"), straddle_price);
     ASSERT_NEAR(straddle_iv, vol * sqrt(T), 1e-6);
+}
+
+TEST(DistributionTest, TestBlackIntrinsicHasZeroImpliedVol) {
+    const OptionType_ types[] = {OptionType_("Call"), OptionType_("Put"), OptionType_("Straddle")};
+    for (const auto& type : types) {
+        const double price = type.Payout(100.0, 1000000.0);
+        ASSERT_DOUBLE_EQ(Distribution::BlackIV(100.0, 1000000.0, type, price), 0.0);
+        ASSERT_DOUBLE_EQ(Distribution::BlackIV(100.0, 1000000.0, type, price, 0.5), 0.0);
+    }
+    ASSERT_DOUBLE_EQ(AAD::BlackScholesIVol(100.0, 1000000.0, 0.0, 4.0), 0.0);
+}
+
+TEST(DistributionTest, TestZeroVolGreeksUseDistributionLimits) {
+    const OptionType_ types[] = {OptionType_("Call"), OptionType_("Put"), OptionType_("Straddle")};
+    for (const auto& type : types) {
+        const auto black = Distribution::BlackGreeks(100.0, 0.0, 100.0, type);
+        const auto bachelier = Distribution::BachelierGreeks(100.0, 0.0, 100.0, type);
+        const double delta = type.Switch() == OptionType_::Value_::CALL ? 0.5 : type.Switch() == OptionType_::Value_::PUT ? -0.5 : 0.0;
+        const double vegaScale = type.Switch() == OptionType_::Value_::STRADDLE ? 2.0 : 1.0;
+        ASSERT_DOUBLE_EQ(black[0], delta);
+        ASSERT_DOUBLE_EQ(bachelier[0], delta);
+        ASSERT_DOUBLE_EQ(black[1], vegaScale * 100.0 * NPDF(0.0));
+        ASSERT_DOUBLE_EQ(bachelier[1], vegaScale * NPDF(0.0));
+    }
+    for (const double strike : {80.0, 120.0}) {
+        const OptionType_ call("Call");
+        const double delta = strike < 100.0 ? 1.0 : 0.0;
+        ASSERT_DOUBLE_EQ(Distribution::BlackGreeks(100.0, 0.0, strike, call)[0], delta);
+        ASSERT_DOUBLE_EQ(Distribution::BlackGreeks(100.0, 0.0, strike, call)[1], 0.0);
+        ASSERT_DOUBLE_EQ(Distribution::BachelierGreeks(100.0, 0.0, strike, call)[0], delta);
+        ASSERT_DOUBLE_EQ(Distribution::BachelierGreeks(100.0, 0.0, strike, call)[1], 0.0);
+    }
 }
 
 TEST(DistributionTest, TestBlackParameterDerivatives) {
