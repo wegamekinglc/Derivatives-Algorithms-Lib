@@ -384,9 +384,10 @@ fresh default price preparation without paths, workers, or a subsequent Value
 cache. `SCRIPTSIMULATION.EXPLAIN(product, modelData, n_paths, [valuation],
 [simulation])` runs the full double valuation on exercise products (plain
 products skip the run) and returns the
-`dal.script-simulation/1` exercise diagnostics. Their `dal.script-product/2`,
-`dal.script-valuation/1`, and `dal.script-simulation/1` JSON is returned
-as one column of text chunks: concatenate in order without separators before
+`dal.script-simulation/1` exercise diagnostics. Describe uses `dal.script-product/2`
+for ordinary scripts and `dal.script-amc-product/1` for physical stream contracts.
+Valuation Explain uses `dal.script-valuation/1`. Each function returns one column
+of JSON text chunks. Concatenate the chunks in order without separators before
 parsing. Functions are nonvolatile; explicitly recalculate after global-state
 changes. See the [Excel FIX guide](script-settings.md) for exact defaults,
 matrix/handle rules, diagnostics, and the executable workbook with PV/AAD oracles.

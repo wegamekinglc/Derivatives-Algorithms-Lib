@@ -288,7 +288,9 @@ arguments and defaults. It forwards to the same preparation used by
 `ValueByMonteCarlo(product, modelData, numPath, valuation, simulation)`.
 The typed fourth argument is required; simulation settings are optional.
 Write an explicit `ScriptValuationSettings_`, since a bare fourth-argument
-`{}` is ambiguous. Results contain only `PV` and optional `d_` parameter risks.
+`{}` is ambiguous. Results contain `PV` and, for AAD valuations, first derivatives
+under `d_<name>`. Selecting `simulation.secondOrderInputs_` enables AAD and adds
+one diagonal second derivative under `d2_<name>` per selected input.
 
 `NewScriptProduct(name, dates, events, contract)` accepts
 `ScriptProductSettings_`; the three-argument form uses an empty default index.
@@ -332,7 +334,9 @@ remain available. The executable
 [`dal-cpp/examples/products/script_settings/`](../dal-cpp/examples/products/script_settings/) checks historical
 compiled-AAD `PV=160` and `d_SCALE=80` with an explicit date/snapshot and zero rates.
 
-`DescribeScriptProduct(product)` returns `dal.script-product/2`: original and
+`DescribeScriptProduct(product)` returns `dal.script-amc-product/1` for physical
+stream contracts, including candidate coupons and exercise dates.
+For ordinary scripts, `dal.script-product/2` reports original and
 canonical identities, all dated syntax, default/explicit fixing dates, and
 source locations, with zero history, model, or global-date access. It has no
 valuation-dependent phase and does not establish pricing readiness.
@@ -808,12 +812,14 @@ const auto quoteRisk = Dal::AggregateRatePortfolioQuoteRisk(
 | Generic joint curves | `BuildJointMultiCurveQuoteRiskProvenance` | Dense effective inverse |
 | Sequential same-currency discount and forward curves | `BuildStagedMultiCurveQuoteRiskProvenance` | Block transpose solve |
 
-For two square EXACT stages, call `CalibrateMultiCurveBundle(spec, true)`, put
-the fitted curves in the market and pass the bundle to
-`BuildStagedMultiCurveQuoteRiskProvenance(bundle, market, config)`. Bind
-`stage:0` to the discount component and `stage:1` to the forward component.
-Aggregation solves the transposed forward block first and carries its discount
-dependence into the transposed discount solve. The buckets follow each stage's
+For a discount and forecast pair, request capture with `CalibrateMultiCurveBundle(spec, true)`.
+For distinct forecast tenors sharing one OIS discount curve, use
+`CalibrateMultiCurveBundle(spec, StagedQuoteRiskMode_::Value_::SHARED_OIS_DISCOUNT)`.
+Both modes require square, full-rank EXACT stages. Put the fitted curves in the market,
+bind `stage:0` to the discount component and each subsequent `stage:s` to its forecast
+component, then call `BuildStagedMultiCurveQuoteRiskProvenance(bundle, market, config)`.
+Aggregation solves each transposed forecast block and carries its discount
+dependence into one transposed discount solve. The buckets follow each stage's
 input quote order. [Sequential calibration and mapping](yield-curves/construction.md#sequential-multi-curve-calibration-ois-discounting--tenor-forecasting)
 
 `NewCalibrationPullback` and `BuildGSRCurveQuoteRisk` require a dense

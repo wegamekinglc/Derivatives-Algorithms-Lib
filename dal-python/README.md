@@ -434,9 +434,9 @@ local_vol_model = dal.BSLocalVolModelData_New(
 ### Products
 
 - `dal.Product_New(events_dates, events, *, settings=None)` — Create a script product; `settings` is a `ScriptProductSettings_` or `None`
-- `dal.Product_Describe(product)` — Return a contract dictionary with schema `dal.script-product/2`
+- `dal.Product_Describe(product)` — Return a contract dictionary. Check its `schema` before reading the fields. Physical stream products use `dal.script-amc-product/1` and ordinary event scripts use `dal.script-product/2`.
 - `dal.Product_Debug(product)` — Return the legacy human-readable product structure as a string
-- `dal.Product_DebugJson(product)` — Legacy JSON string (schema `dal.script-product/1`); rejects FIX and nonempty defaults with `DebugSchemaUnsupported`
+- `dal.Product_DebugJson(product)` — Return the legacy JSON string (schema `dal.script-product/1`). FIX, scalar EXERCISE and a nonempty default index raise `DebugSchemaUnsupported`.
 - `dal.Product_DebugTree(product, ascii=False, width=125)` — Width-aware Unicode (or ASCII) product tree
 
 ### Valuation
@@ -448,7 +448,7 @@ local_vol_model = dal.BSLocalVolModelData_New(
 
 **Parameters:**
 - `product` — Script product (from `Product_New`)
-- `modelData` — Model data from any of the four factories above
+- `modelData` — A BS, correlated BS, GSR, GSR-SLV, hybrid, or market-grid local-volatility model. The [market-grid model](../docs/models/local-volatility.md#owning-market-model-in-core-c) supports passive pricing.
 - `num_path` — Integer or valid `__index__` value in `1..2147483647`, excluding booleans and enums; floats such as `1.0` are rejected in both Value entries
 - `method` — Random generator: `"sobol"` (default), `"mrg32"`, or `"irn"`
 - `use_bb` — Use Brownian bridge construction (default `False`)
@@ -458,13 +458,13 @@ local_vol_model = dal.BSLocalVolModelData_New(
 
 **Returns:** Dictionary with keys:
 - `"PV"` — Present value
-- `"d_spot"`, `"d_vol"`, `"d_rate"`, `"d_div"` — Black-Scholes model AAD Greeks (only if `enable_aad=True`)
+- `"d_spot"`, `"d_vol"`, `"d_rate"`, `"d_div"` — Black-Scholes model Greeks for an AAD valuation
 - `"d_<name>"` — AAD sensitivity to a named product constant, such as `"d_STRIKE"`
   when the product declares a `STRIKE` constant
+- `"d2_<name>"` — Diagonal second derivative for each input selected in `simulation.second_order_inputs` on `MonteCarlo_ValueWithSettings`. A nonempty selection also enables first-order AAD.
 
-Both Value entries return `dict[str, float]` containing only `PV` and optional
-`d_` parameter risks. PV is a path mean and risks are already normalized;
-neither should be divided by the path count again. Historical fixing values
+Both Value entries return `dict[str, float]`. PV and the reported derivatives
+are already normalized by the path count. Historical fixing values
 carry no fixing-risk keys. AAD preserves historical parameter dependencies,
 uses hard historical decisions, and smooths future comparisons. Its PV can
 differ from exact non-AAD pricing near a future discontinuity; `compiled` only
@@ -479,7 +479,8 @@ is also supported.
 ```text
 ScriptProductSettings_(*, default_index="", regression_features=None)
 ScriptValuationSettings_(*, evaluation_date=None, today_fixing="Model",
-                         fixings=None)
+                         fixings=None, amc_exercise_history_through=None,
+                         amc_exercised_stream=None)
 MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
                    smooth=0.01, compiled=True, lsmc_basis_degree=3,
                    lsmc_training_paths=None, lsmc_validation_paths=None,
@@ -498,6 +499,8 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
 | `evaluation_date`                         | Valid DAL `Date_`, or `None` to capture global date at each call                                                | A date copy or `None`               |
 | `today_fixing`                            | Policy enum or exact `Model` / `RequireHistorical` string; default `Model`                                      | `TodayFixingPolicy_` member         |
 | `fixings`                                 | `MarketFixingSnapshot_`, or `None` for global capture                                                           | Immutable snapshot handle or `None` |
+| `amc_exercise_history_through`            | Valid `Date_` through which physical exercise decisions are known, or `None`                                    | A date copy or `None`               |
+| `amc_exercised_stream`                    | Name of the stream elected by that date (`str` or `String_`), or `None` for no election                         | `str`, empty for no election        |
 | `method`                                  | `str` / `String_`: `sobol`, `mrg32`, `irn` (case-insensitive); default `sobol`                                  | `str`, preserving spelling          |
 | `use_bb`, `enable_aad`                    | Python `bool` only; default `False`                                                                             | `bool`                              |
 | `smooth`                                  | Finite positive Python `int` / `float`, excluding bool and enums; default `0.01`                                | `float`                             |
@@ -534,7 +537,9 @@ For `EXERCISE`, `regression_features` selects up to three distinct
 model-supported EQ/IR observations or scalar `VAR[name]` states. For example,
 `ScriptProductSettings_(regression_features=["EQ[A]", "VAR[runningAverage]"])`
 retains equity and accumulated script state for each exercise fit. Rate-only
-GSR exercise requires explicit features, such as `["IR[USD,SWAP,5Y]"]`.
+GSR scalar exercise requires explicit features, such as `["IR[USD,SWAP,5Y]"]`.
+For physical `EXERCISE INTO`, leave the list empty. The one-factor GSR driver
+constructs its own regression state. See [physical exercise and election history](../docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
 The getter returns a new list; assign the property to replace the selection.
 Product construction copies it, and `Product_Describe` reports the selection.
 Model support and feature names are checked during preparation; see
@@ -691,14 +696,15 @@ Bermudan and weekly-exercise puts and reads the diagnostic. The example runs
 3 x 2^18-path LSMC valuations by default; set `DAL_EXAMPLE_NPATHS` to a
 smaller path count for a quicker smoke run.
 
-- **Describe**, schema `dal.script-product/2`, parses all contract syntax with
+- **Describe** uses `dal.script-amc-product/1` for physical stream contracts.
+  For ordinary event scripts, `dal.script-product/2` reports
   original/canonical identities, input rows, events, source positions and nodes.
   It has no market I/O, model, global-date read or valuation phase. Success does
   not establish that the product can be priced.
 - **Explain**, schema `dal.script-valuation/1`, prepares independently on every
   call. It may read history, initialize a model and replay past state, but starts
   no workers and generates no paths. Its fixed simulation is exact non-AAD,
-  Sobol, no bridge, smoothing `0.01`, tree. It accepts no path count or simulation
+  Sobol, no bridge, smoothing `0.01`, compiled. It accepts no path count or simulation
   settings and does not describe a preceding compiled/AAD call or cache the next
   Value. Its requests/uses, history IDs, model slots, live-event/sample mappings
   and numeraire requests come from that preparation.
