@@ -38,9 +38,10 @@ MONTECARLO.VALUE(product, modelData, n_paths, rsg, use_bb, enable_aad, smooth)
 
 It uses default valuation settings and has no compiled-selection argument.
 Both Value functions require a finite integer `n_paths` in `1..2147483647`
-and use the same native preparation. Model data must be Black-Scholes,
-correlated BS, GSR, or Hybrid. Both return a headerless two-column table: column 1 contains `PV` and
-optional `d_<parameter>` keys; column 2 contains their numeric values. Look up
+and use the same native preparation. Supported models include Black-Scholes,
+correlated BS, GSR, GSR-SLV, Hybrid and market-grid local volatility for passive pricing.
+Both return a headerless two-column table. Column 1 contains `PV` and
+optional `d_<parameter>` keys. Column 2 contains their numeric values. Look up
 keys instead of assuming PV is the first row. AAD adds model and script-constant
 risks; risks are already normalized, and there are no fixing-risk or diagnostic
 rows. With AAD disabled the result is a 1×2 PV table.
@@ -326,8 +327,9 @@ that single-state default or a `regression_features` row, for example
 script variables are recorded at every exercise date for continuation
 regression. A `VAR[...]` name must refer to a scalar script variable; the
 product may still need `default_index` if its script calls `SPOT()`.
-Rate-only exercise requires explicit features, such as `IR[USD,SWAP,5Y]` for
-a supported GSR model; see [GSR Bermudan products](../models/gaussian-short-rate.md#bermudan-products).
+Rate-only GSR scalar exercise requires explicit features, such as `IR[USD,SWAP,5Y]`.
+For physical `EXERCISE INTO`, omit the `regression_features` row. The driver
+builds the regression state from the GSR factor and the coupons. See [GSR Bermudan products](../models/gaussian-short-rate.md#bermudan-products).
 
 A two-equity hybrid worksheet can create two components with
 `HYBRIDBSEQUITYDATA.NEW`, a domestic `HYBRIDDETERMINISTICRATEDATA.NEW`, and a
@@ -385,8 +387,11 @@ simulation echo (including `normal_precision`, `lsmc_basis_degree`, `lsmc_traini
 an `uncertainty` object with budgets, seeds, replicate means and error, and
 one `exercise_events` entry per exercise date with the selected degree, basis,
 solver, effective rank, fallback reason, validation MSE, regressor index,
-in-the-money condition-true path count, frozen coefficients,
-degenerate flag and reason, and the exercise rate. Physical streams also report
+frozen coefficients, degenerate flag and reason, and the exercise rate.
+For scalar `EXERCISE`, `num_cond_true_paths` counts training paths with positive
+exercise value that satisfy the exercise condition. For physical `EXERCISE INTO`,
+the delivery-value fit counts all training paths. The `exercise_rate` is the
+fraction of pricing paths exercising on that date. Physical streams also report
 their dated `PV(stream)` observations in `cashflow_pv_queries`. Products with
 no exercise events skip the simulation run and return an empty
 `exercise_events` array. `enable_aad` settings are rejected with

@@ -53,3 +53,31 @@ def test_failure_and_strict_coefficient_budget():
                                                 max_coefficient_evaluations=7919)
     with pytest.raises(RuntimeError, match="max_coefficient_evaluations"):
         dal.MarketIvEarlyExercisePdeResult_New(narrow)
+
+
+def test_quote_risk_owns_input_and_preserves_missing_sides():
+    data = request()
+    budget = dal.MarketIvEarlyExercisePdeQuoteRiskBudget_(
+        max_refits=4, max_rollbacks=5, max_model_row_evaluations=20_000_000,
+        max_grid_work_units=10_000_000, max_peak_numeric_bytes=100_000_000
+    )
+    args = data.contract, data.grid.snapshot, data.grid.request
+    owning = dal.MarketIvEarlyExercisePdeQuoteRiskRequest_(*args, ["atm"], [.25], budget=budget, settings=data.settings)
+    value = dal.MarketIvEarlyExercisePdeQuoteRiskResult_New(owning)
+    assert value.base.pv == dal.MarketIvEarlyExercisePdeResult_New(data).price
+    del data, owning
+    assert value.status == "PARTIAL"
+    bucket, = value.buckets
+    assert (bucket.quote_index, bucket.id, bucket.input_unit) == (0, "atm", "decimal_iv")
+    assert bucket.full_step.plus.pv > value.base.pv
+    assert bucket.full_step.minus.failure_stage == "BUMP"
+    assert bucket.full_step.minus.pv is None
+    assert bucket.full_step.slope is None
+    assert bucket.half_step.slope is not None
+    assert value.execution.actual.refits == 3
+    assert value.execution.actual.rollbacks == 4
+    assert len(value.common_time_grid) == value.execution.common_steps + 1
+    with pytest.raises(RuntimeError, match="InvalidMarketIvEarlyExercisePdeQuoteRiskRequest"):
+        dal.MarketIvEarlyExercisePdeQuoteRiskRequest_(*args, ["unknown"], [.25], budget=budget)
+    with pytest.raises(TypeError, match="steps"):
+        dal.MarketIvEarlyExercisePdeQuoteRiskRequest_(*args, ["atm"], [True], budget=budget)

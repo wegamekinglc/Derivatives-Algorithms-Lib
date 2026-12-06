@@ -8,7 +8,11 @@ basis approximation or finite-training bias. The implementation prices
 `EXERCISE` statements in the C++ script engine; see
 [simulation](simulation.md) for ordinary non-exercise products.
 
-Products containing `EXERCISE` divert from the plain double driver to the LSMC
+Physical `EXERCISE INTO` uses one-factor GSR and builds its own regression state
+from the factor and outstanding known coupons. Leave the product's regression
+features empty for this form. See [physical exercise into cash flows](../../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
+
+Products containing scalar `EXERCISE <value>` divert from the plain double driver to the LSMC
 driver (`MCLsmcSimulation` in `dal-cpp/dal/script/lsmc.cpp`), in both tree and
 compiled execution. `nPaths` is the pricing count; `nTrainingPaths` is
 `simulation.lsmcTrainingPaths_` when set, otherwise `nPaths`. Training can use fewer or
@@ -233,7 +237,7 @@ coordinates, for example `{"EQ[A]", "EQ[B]"}` or
 at each exercise event, after the preceding statements have run. This lets a
 path-dependent payoff retain its running state in the continuation fit.
 Named EQ coordinates and model-supported IR discount-factor, Libor, or swap
-indices request model outputs at exercise dates. For a rate-only GSR model,
+indices request model outputs at exercise dates. For scalar exercise under rate-only GSR,
 an explicit feature list is required, for example `{"IR[USD,SWAP,5Y]"}`;
 see [GSR Bermudan products](../../models/gaussian-short-rate.md#bermudan-products).
 Explicit features need no default SPOT binding unless the script itself calls `SPOT()`.

@@ -204,12 +204,14 @@ For numerical behavior, see [normal precision](../methodology/monte-carlo/sampli
 For multi-asset `EXERCISE`, pass a list of at most three state names, such as
 `ScriptProductSettings_(regression_features=["EQ[A]", "VAR[runningAverage]"])`.
 `EQ[...]` samples a model equity at each exercise date; `VAR[...]` reads a
-scalar script variable at that event. The list is stored with the product and
-is available in `Product_Describe`. With no list, `default_index` remains the
+scalar script variable at that event. The product stores the list and its
+`dal.script-product/2` description exposes it as `regression_features`.
+With no list, `default_index` remains the
 single regression state for a multi-asset exercise product.
 Model-supported IR discount-factor, Libor, and swap names can also be selected.
-Rate-only GSR exercise requires an explicit list, such as
-`ScriptProductSettings_(regression_features=["IR[USD,SWAP,5Y]"])`; see
+Rate-only GSR scalar exercise requires an explicit list, such as
+`ScriptProductSettings_(regression_features=["IR[USD,SWAP,5Y]"])`.
+Physical `EXERCISE INTO` derives its own regression state and requires an empty list. See
 [GSR Bermudan products](../models/gaussian-short-rate.md#bermudan-products).
 
 Snapshot keys require `DateTime_(date, 0)` for exact midnight.
@@ -229,7 +231,10 @@ for defaults, strict field types, setters, detached property copies and
 copy/deepcopy semantics. Snapshot handles share immutable data; workers use
 native copies without Python callbacks or mutable dictionaries.
 
-High-level Describe returns a `dal.script-product/2` dictionary without market
+High-level Describe returns a `dal.script-amc-product/1` dictionary for a physical
+stream product. It lists the candidate streams, coupons, exercises and PV queries
+and omits `regression_features`.
+For an ordinary event script it returns a `dal.script-product/2` dictionary without market
 I/O, global-date access or valuation phase. High-level Explain returns a
 `dal.script-valuation/1` dictionary from one independent default exact/compiled
 price preparation. It may read history and initialize a model, but generates
@@ -253,7 +258,7 @@ uses `dates` and requires `Cell_` elements. High-level conversion leaves existin
 cells intact. Unknown keywords, wrong types or extra positional settings raise
 `TypeError`; unknown attributes raise `AttributeError`; invalid values and native
 failures raise `RuntimeError` with field/constraint and source context.
-`Product_DebugJson` remains a JSON string with schema /1 and rejects FIX or
+`Product_DebugJson` returns a JSON string with schema /1 and rejects FIX, scalar EXERCISE or
 nonempty defaults with `DebugSchemaUnsupported`.
 
 ## Structured script risk
