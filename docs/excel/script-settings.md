@@ -75,7 +75,7 @@ the original product table and model-data JSON chunks. Concatenate model chunks
 without separators. `.GET.LEGACYVALUES` returns raw `PV`/`d_...` and rejects
 colliding display labels. Results survive later valuation/failure; request/result
 handle serialization explicitly fails with `RiskArchiveUnsupported`.
-The [AAD methodology](../methodology/aad.md#structured-scalar-risk-results)
+The [AAD methodology](../methodology/aad/scalar-risk.md#structured-scalar-risk-results)
 defines normalization, reporting factors and mixed LSM policy risk. Numeric
 payload budgets exclude metadata, worker/tape storage and subsequent getter copies.
 
@@ -159,7 +159,7 @@ component/payload and the result's actual combined method. Valuation provenance
 remains `calibration=fixed`; the quote result records the subsequent mapping.
 Getters read retained passive data. Immutable calibration/request handles reject
 serialization with `CalibrationArchiveUnsupported`. See
-[automatic native requests](../methodology/aad.md#automatic-c-dupire-risk-requests).
+[automatic native requests](../methodology/aad/dupire-quote-risk.md#automatic-c-dupire-risk-requests).
 
 ## Settings Ranges
 
@@ -218,7 +218,7 @@ bias and retraining uncertainty.
 `lsmc_policy_risk_mode=RetrainedBump` adds a common-path retrained-policy
 secant for model-parameter and script-constant AAD risks.
 `lsmc_policy_bump_relative` sets the relative input bump; see
-[early-exercise AAD](../methodology/monte-carlo/lsm.md#early-exercise-aad) for the
+[early-exercise AAD](../methodology/aad/lsmc-policy-risk.md#early-exercise-aad) for the
 exact derivative semantics and boundary behavior.
 
 Omitting a matrix, passing `""`, or referencing one blank cell selects defaults.

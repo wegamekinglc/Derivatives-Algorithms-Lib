@@ -198,7 +198,7 @@ for fresh defaults. Their constructors use keyword-only fields. The
 [Python settings reference](../../dal-python/README.md#script-settings-and-copies)
 owns the complete field list, defaults, accepted Python types and copy semantics.
 For numerical behavior, see [normal precision](../methodology/monte-carlo/sampling.md#monte-carlo-normal-precision),
-[exercise-policy risks](../methodology/monte-carlo/lsm.md#early-exercise-aad) and
+[exercise-policy risks](../methodology/aad/lsmc-policy-risk.md#early-exercise-aad) and
 [training checkpoints](../methodology/monte-carlo/lsm.md#opt-in-training-checkpoints).
 
 For multi-asset `EXERCISE`, pass a list of at most three state names, such as
@@ -290,7 +290,7 @@ worker/tape storage and getter copies.
 Changing a returned matrix or copied simulation settings cannot change the result.
 Coordinate IDs identify model/script ordinals within the retained snapshot;
 physical units can be unknown. The raw legacy view rejects display collisions.
-The [AAD methodology](../methodology/aad.md#structured-scalar-risk-results)
+The [AAD methodology](../methodology/aad/scalar-risk.md#structured-scalar-risk-results)
 describes the retained product/model/history settings and mixed LSM policy risk.
 
 ## Weighted script risk
@@ -339,7 +339,7 @@ copies, and copy/deepcopy retain the passive result after caller objects die.
 The numeric budget covers `8 * (1 + inputs + 2 * outputs)` bytes: objective,
 raw gradient, component means and weights. Metadata, worker/tape storage,
 source snapshots and detached getter copies are excluded. See the
-[weighted AAD methodology](../methodology/aad.md#weighted-script-risk-results).
+[weighted AAD methodology](../methodology/aad/weighted-risk.md#weighted-script-risk-results).
 
 ## Budgeted script Jacobians
 
@@ -378,7 +378,7 @@ inputs retain `(m, 0)`. Execution properties are `actual_widths`,
 `peak_scratch_bytes`. Native work releases the GIL after copying typed request
 and settings inputs. Each native output block replays all requested paths;
 explicit passive mode performs one replay with no risk columns. The
-[AAD methodology](../methodology/aad.md#budgeted-script-jacobians) defines
+[AAD methodology](../methodology/aad/script-jacobians.md#budgeted-script-jacobians) defines
 capacity scopes, exclusions and failure behavior.
 
 ## Compatible script portfolios
@@ -424,7 +424,7 @@ and zero risk columns; recording limits have no effect in that mode. Native
 explicit empty `inputs=[]` retains native fuzzy prices and zero-column shapes.
 Omitted inputs select all native columns; omitted outputs select each trade's
 payoff in original order. Global IDs and reporting factors follow the
-[C++ portfolio rules](../methodology/aad.md#sealed-script-portfolio-coordinates).
+[C++ portfolio rules](../methodology/aad/portfolio-risk.md#sealed-script-portfolio-coordinates).
 
 The immutable request types share `inputs`, `outputs`, `report_factors` and the
 three optional byte budgets: `numeric_payload_budget_bytes`,
@@ -614,7 +614,7 @@ the GIL; the snapshot retains no Python callback, and native pullbacks release
 the GIL. Later changes or destruction of the IVS do not affect prior results.
 Numeric configuration excludes bool and enums; invalid domains, missing surface
 columns and incompatible identities fail explicitly. See the
-[discrete derivative and estimator boundaries](../methodology/aad.md#discrete-dupire-calibration-pullback).
+[discrete derivative and estimator boundaries](../methodology/aad/dupire-quote-risk.md#discrete-dupire-calibration-pullback).
 
 ## Common calibration quote requests
 
@@ -711,7 +711,7 @@ Results expose `valuation`, `quote_risk`, `component`, `method` and
 `numeric_payload_bytes`; `quote_risk` is a `CalibrationRiskResult_`. All properties
 are read-only and detached. Copy/deepcopy retain owning passive values. Planning
 and execution release the GIL after copying typed inputs. See the
-[native automatic request boundaries](../methodology/aad.md#automatic-c-dupire-risk-requests).
+[native automatic request boundaries](../methodology/aad/dupire-quote-risk.md#automatic-c-dupire-risk-requests).
 
 ## Fixed-plan native Dupire quote Greeks
 
@@ -719,7 +719,7 @@ Use `DupireQuoteSecondOrderPlan_New(calibration, *, strike, maturity,
 underlying_id, currency, grid)` with an existing `DupireCalibrationSnapshot_`.
 The registered contract uses strike 105, maturity 1.0 and grid `(0.8, 81, 64)`
 in the order log-spot half-width, space nodes and time steps. The
-[fixed-plan contract](../models/dupire.md#fixed-plan-european-call-quote-greeks)
+[fixed-plan contract](../methodology/aad/dupire-second-order.md)
 specifies the exact quote spreads, grids and floating-point environment.
 
 `DupireQuoteSecondOrderResult_New(plan, *, input_axis, directions,
@@ -774,7 +774,7 @@ model remains price-only.
 
 The price, gradient and selected curvature use common paths and bounded batches.
 `MAX`/`MIN` payoffs use the local `smooth` approximation described in the
-[methodology](../methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
+[methodology](../methodology/aad/monte-carlo-second-order.md#selected-second-order-risk-in-monte-carlo-pricing).
 Gamma therefore carries both smoothing and sampling error; it is not an
 unbiased estimator for the original kinked payoff. The
 [European example](../../dal-python/examples/001.european.py) prints Delta,
@@ -785,7 +785,7 @@ exact polynomial curvature.
 For live `EXERCISE`, use compiled evaluation, `lsmc_policy_risk_mode="Frozen"`
 and a positive `smooth` width. The eligible Black–Scholes and one-factor GSR
 paths return PV and first- and second-order risks from the same
-[C² exercise replay](../methodology/aad.md#live-exercise-with-a-frozen-policy).
+[C² exercise replay](../methodology/aad/frozen-exercise-risk.md#live-exercise-with-a-frozen-policy).
 Set `lsmc_second_order_recording_capacity_budget_bytes` to cap each worker's
 replay batch, including cleanup reserve. Omitting it or passing `None` leaves
 the replay batch bound in effect. An empty `second_order_inputs` keeps the
@@ -1044,6 +1044,6 @@ The numeric budget covers `8*(17+nodes+6*(ordinary_steps+2))` retained doubles,
 excluding labels, containers and temporary copies. The recording limit uses
 actual retained tape/event capacity with a cleanup reservation; it is not a
 process heap quota. Zero limits reject nonempty requests. See
-[the financial program and budget details](../methodology/pde/aad.md#owning-financial-request).
+[the financial program and budget details](../methodology/aad/european-pde-risk.md#owning-financial-request).
 
 See [dal-python/README.md](../../dal-python/README.md) for package-focused examples.

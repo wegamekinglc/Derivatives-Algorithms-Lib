@@ -319,7 +319,7 @@ volatility arguments use decimal units. The strike must lie strictly inside
 the grid and away from a node, where its payoff derivative is not unique.
 The method uses four implicit half-steps followed by Crank–Nicolson; actual
 step count is `ordinary_steps + 2`. See the
-[financial PDE contract](../methodology/pde/aad.md#owning-financial-request).
+[financial PDE contract](../methodology/aad/european-pde-risk.md#owning-financial-request).
 
 Settings keys match case-insensitively and may also specify `upper`,
 `spot_index`, `expiry`, `dividend_yield`, `forward_backward_error_limit`,
@@ -458,7 +458,7 @@ spill one blank cell; `GET.SHAPE` reports `(1,0)`. Empty native inputs retain
 AAD smoothing. `GET.INPUTS(result, [complete])`, `GET.PROVENANCE`, `GET.HISTORY`,
 `GET.PRODUCT` and `GET.MODELSNAPSHOT` copy retained passive data without history
 access or valuation. Requests/results do not support archive serialization.
-See the [weighted AAD methodology](../methodology/aad.md#weighted-script-risk-results).
+See the [weighted AAD methodology](../methodology/aad/weighted-risk.md#weighted-script-risk-results).
 
 ## Budgeted script Jacobians
 
@@ -491,7 +491,7 @@ data and perform no valuation. A zero-column Jacobian spills one blank cell;
 above `2^53-1` are text to preserve their exact integer values. Native blocks
 replay the full path range, while passive mode selects no risk columns and
 performs one forward replay. See the
-[AAD capacity contract](../methodology/aad.md#budgeted-script-jacobians).
+[AAD capacity contract](../methodology/aad/script-jacobians.md#budgeted-script-jacobians).
 
 ## Compatible script portfolios
 
@@ -572,7 +572,7 @@ integers; text and booleans are rejected. Getters copy retained data and perform
 no history access or valuation. Zero-column matrices spill one blank cell, while
 `GET.SHAPE` retains their exact dimensions. Execution integer counts above
 `2^53-1` are text to preserve their values. Requests/results do not support
-archive serialization. See [portfolio risk semantics](../methodology/aad.md#script-portfolio-jacobians).
+archive serialization. See [portfolio risk semantics](../methodology/aad/portfolio-risk.md#script-portfolio-jacobians).
 
 ## Market-grid local-volatility Monte Carlo
 
@@ -763,7 +763,7 @@ Composite getters return passive `VALUATION`, `QUOTERISK` and `PROVENANCE`;
 they run no valuation or history lookup. Seeds and results are immutable
 handles and do not support archive serialization. Snapshot mismatches and
 missing selected surface risks fail explicitly. See the
-[discrete calibration method](../methodology/aad.md#discrete-dupire-calibration-pullback)
+[discrete calibration method](../methodology/aad/dupire-quote-risk.md#discrete-dupire-calibration-pullback)
 for identity, units, rounding and estimator boundaries.
 
 ## Curve workflows

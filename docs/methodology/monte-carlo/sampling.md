@@ -538,6 +538,6 @@ identically.
 - [Script engine](../script_engine.md) — the Monte Carlo driver that consumes these
   generators; the Brownian bridge is most effective when wrapped around a Sobol
   sequence for path-dependent payoffs.
-- [AAD methodology](../aad.md) — Sobol's direct `SkipTo` and the per-thread tape make
+- [AAD methodology](../aad/README.md) — Sobol's direct `SkipTo` and the per-thread tape make
   pathwise-adjoint Monte Carlo parallelisable without synchronisation during the
   forward or reverse passes.

@@ -54,7 +54,7 @@ through shared helpers or conditional targets.
 Examples using facade builders or valuations live under `dal-public/examples/`
 and link `DAL::public`, which depends on `DAL::cpp`. `DAL_PUBLIC_BUILD_EXAMPLES`
 controls these targets within the public component. See the
-[example catalog](examples.md) for runnable workflows and the
+[example catalog](methodology/aad/examples.md) for runnable workflows and the
 [installation guide](installation.md#common-cmake-options) for defaults.
 
 ## Core Organization
