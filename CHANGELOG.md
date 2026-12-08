@@ -49,13 +49,13 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 - Compiled Bermudan scripts with a frozen LSMC policy expose native second-order
   risks for single-asset Black–Scholes and one-factor GSR through the ordinary
-  Monte Carlo value interfaces. [Live exercise risk](docs/methodology/aad.md#live-exercise-with-a-frozen-policy)
+  Monte Carlo value interfaces. [Live exercise risk](docs/methodology/aad/frozen-exercise-risk.md#live-exercise-with-a-frozen-policy)
 - Monte Carlo pricing accepts named diagonal second-order selections and returns
   Gamma/Volga-style results through the ordinary C++ and Python value interfaces.
   The previous BumpOverAAD curvature engines and their direction/step APIs are
-  removed. See [selected second-order risk](docs/methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
+  removed. See [selected second-order risk](docs/methodology/aad/monte-carlo-second-order.md#selected-second-order-risk-in-monte-carlo-pricing).
 - Native second-order AAD supports smooth pointwise/shared Hessian products and
-  fixed-plan Dupire quote Greeks. See [Dupire quote Greeks](docs/models/dupire.md#fixed-plan-european-call-quote-greeks).
+  fixed-plan Dupire quote Greeks. See [Dupire quote Greeks](docs/methodology/aad/dupire-second-order.md).
 
 ## 2026-11-23
 
@@ -436,7 +436,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - **Scoped GSR passive constants** — core C++ prepared compiled scalar AAD
   Monte Carlo can opt into shared constant leaves for native three-factor GSR,
   preserving default input registration and constructor semantics. See
-  [scoped passive constants](docs/methodology/passive-constants.md).
+  [scoped passive constants](docs/methodology/aad/passive-constants.md).
 
 ## 2026-10-16
 
@@ -502,7 +502,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   fixed-grid call/put prices and rate/volatility/strike adjoints, sharing the
   full terminal/coefficient/boundary chain with the native example and reporting
   actual per-step solve accuracy and separate payload/recording budgets. See
-  [the financial interface](docs/methodology/pde/aad.md#owning-financial-request).
+  [the financial interface](docs/methodology/aad/european-pde-risk.md#owning-financial-request).
 
 - **LSMC financial interfaces** — public C++ and Python own closed Black–Scholes
   EXERCISE preparation and expose frozen/retrained policy curvature with complete
@@ -524,7 +524,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   number and request driver compute smooth directional Hessian products without
   an outer finite-difference step, with scoped recording budgets and explicit
   capability limits. See
-  [the forward-over-reverse contract](docs/methodology/aad.md#smooth-native-forward-over-reverse).
+  [the forward-over-reverse contract](docs/methodology/aad/forward-over-reverse.md).
 - **Native LSMC policy curvature** — Black–Scholes C++ requests distinguish
   curvature conditional on one frozen policy from differences of retrained
   policy-secanted gradients, with common paths, active historical constants
@@ -576,35 +576,35 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - **Segmented Black–Scholes Monte Carlo** — explicit native mean prices and
   gradients use common-path RNG/bridge integration, bounded exclusive lanes,
   ordered fixed-batch reduction and drained failure recovery. See
-  [segmented Monte Carlo](docs/methodology/aad.md#segmented-blackscholes-monte-carlo).
+  [segmented Monte Carlo](docs/methodology/aad/segmented-black-scholes.md#segmented-blackscholes-monte-carlo).
 - **Compiled Black–Scholes segmentation** — explicit native fixed-path gradients
   retain complete script/vector/fixing state, rebuild historical constant risks
   and check exact replay decisions while recording one segment at a time. See
-  [compiled Black–Scholes paths](docs/methodology/aad.md#compiled-blackscholes-paths).
+  [compiled Black–Scholes paths](docs/methodology/aad/segmented-black-scholes.md#compiled-blackscholes-paths).
 - **Segmented native path gradients** — an opt-in fixed-state C++ kernel driver
   recomputes fresh local recordings, checks branch/state replay and accumulates
   initialization, terminal and along-path parameter contributions with capacity
-  budgets. See [segmented path recomputation](docs/methodology/aad.md#segmented-path-recomputation).
+  budgets. See [segmented path recomputation](docs/methodology/aad/segmented-paths.md#segmented-path-recomputation).
 - **Rate-trade Jacobian strategies** — direct dense planning avoids conflict
   construction; an explicit cached-plan request verifies current structure and
   falls back to the current dense matrix when reuse is unavailable. See
-  [strategy selection](docs/methodology/aad-sparsity.md#choosing-a-strategy).
+  [strategy selection](docs/methodology/aad/rate-trade-jacobians.md#choosing-a-strategy).
 - **Rate-trade parameter Jacobians** — dense and verified compressed native AAD
   execution return complete owning price/parameter matrices across layered curves
   and the closed pricing families. See
-  [complete rate-trade Jacobians](docs/methodology/aad-sparsity.md#complete-rate-trade-jacobians).
+  [complete rate-trade Jacobians](docs/methodology/aad/rate-trade-jacobians.md#complete-rate-trade-jacobians).
 - **Rate-trade structural dependencies** — owning curve-coordinate supports and
   complete structural identity cover the closed pricing families and layered
   bases, admitting fresh numerical points while rejecting unavailable proof.
-  See [rate-trade dependency capture](docs/methodology/aad-sparsity.md#rate-trade-dependency-provider).
+  See [rate-trade dependency capture](docs/methodology/aad/rate-trade-jacobians.md#rate-trade-dependency-provider).
 - **Native structural Jacobians** — scope-bound input identity and fixed-width
   compressed reverse blocks reconstruct complete owning matrices from proven
   supports, including aliases and recorded solver composition. See
-  [native execution](docs/methodology/aad-sparsity.md#native-aad-execution).
+  [native execution](docs/methodology/aad/structural-jacobians.md#native-aad-execution).
 - **Structural Jacobian plans** — owning conservative row supports and
   deterministic greedy colors recover complete matrices from supplied compressed
   gradients, with exact numeric payload admission. Supports require caller proof.
-  See [structural plans](docs/methodology/aad-sparsity.md).
+  See [structural plans](docs/methodology/aad/structural-jacobians.md).
 
 ## 2026-10-08
 
@@ -612,25 +612,25 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   ordinary expressions and serial rollback, accumulating declared state,
   coefficient, boundary and time/theta risks with owning accuracy reports and
   capacity budgets. See
-  [recorded PDE steps](docs/methodology/aad.md#recorded-sampled-pde-theta-steps).
+  [recorded PDE steps](docs/methodology/aad/pde-theta-steps.md#recorded-sampled-pde-theta-steps).
 - **Sampled PDE theta-step pullback** — an owning numeric operator returns
   discrete state, boundary, rate, drift, variance, time-step and theta risks
   using a cached adjacent-pivot tridiagonal solve with physical forward/transpose
   accuracy checks and linear buffer capacity. See
-  [sampled PDE steps](docs/methodology/aad.md#owning-sampled-pde-theta-steps).
+  [sampled PDE steps](docs/methodology/aad/pde-theta-steps.md#owning-sampled-pde-theta-steps).
 - **Recorded implicit roots** — native AAD composes owning equation
   linearizations with ordinary expressions and serial root events, preserving
   declared residual/transpose limits, shared invocation reports and capacity
-  budgets. See [recorded implicit roots](docs/methodology/aad.md#recorded-implicit-roots).
+  budgets. See [recorded implicit roots](docs/methodology/aad/implicit-roots.md#recorded-implicit-roots).
 - **Implicit-root linearization** — an owning numeric operator maps supplied
   root-candidate adjoints through complete equation Jacobians, enforcing
   per-equation residual and transpose accuracy limits with independent seed
   columns and tracked buffers. See
-  [implicit roots](docs/methodology/aad.md#owning-implicit-root-linearization).
+  [implicit roots](docs/methodology/aad/implicit-roots.md#owning-implicit-root-linearization).
 - **Recorded coordinate accuracy** — native AAD checks packed symmetric/banded
   solves under explicit forward/transpose limits, shares owning invocation
   reports with dense solves and contracts risk into packed inputs. See
-  [recorded coordinate accuracy](docs/methodology/aad.md#recorded-coordinate-accuracy).
+  [recorded coordinate accuracy](docs/methodology/aad/linear-solves.md#recorded-coordinate-accuracy).
 - **Checked coordinate accuracy** — an optional owning numeric solver enforces
   physical forward/transpose accuracy for packed symmetric and banded inputs,
   returning parameter risks directly without a dense matrix gradient or a
@@ -640,7 +640,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   forward/transpose limits and return owning reports from successful full,
   suffix or prefix reverse invocations. Reports identify actual event/channel
   execution and survive checkpoint restoration and recording close. See
-  [recorded accuracy](docs/methodology/aad.md#recorded-solve-accuracy).
+  [recorded accuracy](docs/methodology/aad/linear-solves.md#recorded-solve-accuracy).
 - **Explicit solve accuracy** — an optional owning numeric solver checks declared
   forward and transpose backward-error limits, returns independent reverse
   reports and preserves large finite equation risks. Physical transpose
@@ -650,7 +650,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   banded parameters with ordinary expressions, aliases and scalar/vector
   reverse sweeps. One owning event retains packed bindings without a dense
   active expansion, with the existing checkpoint and capacity contracts. See
-  [recorded coordinates](docs/methodology/aad.md#recorded-solve-coordinates).
+  [recorded coordinates](docs/methodology/aad/linear-solves.md#recorded-solve-coordinates).
 - **Explicit solve coordinates** — numeric linear-solve pullbacks accept packed
   symmetric and variable-row band parameters, sum coupled symmetric gradients
   and compute parameter contributions directly without a dense matrix adjoint.
@@ -660,7 +660,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   differentiable outputs and an owning passive diagnostic report, reusing one
   LU across forward, diagnostics and reverse. Cached and returned reports obey
   tape and caller budgets respectively; the report survives restore and close.
-  See [recorded solves](docs/methodology/aad.md#recorded-dense-linear-solves).
+  See [recorded solves](docs/methodology/aad/linear-solves.md#recorded-dense-linear-solves).
 - **Opt-in linear-solve diagnostics** — numeric solves reuse their LU to report
   infinity-norm reciprocal conditioning and per-RHS componentwise backward
   errors, with scaled compensated residuals and tracked scratch. Ordinary
@@ -673,7 +673,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   native recordings, aliases, repeated reverse and checkpoint reuse, with
   owned caches and preallocation tape-budget admission. Tape copying/moving
   is uniformly disabled to preserve graph ownership. See
-  [recorded solves](docs/methodology/aad.md#recorded-dense-linear-solves).
+  [recorded solves](docs/methodology/aad/linear-solves.md#recorded-dense-linear-solves).
 - **Independent dense linear-solve pullback** — a core C++ numeric operator owns
   normalized pivoted LU factors, supports multiple RHS and repeated concurrent
   reverse calls with adaptive RHS scaling, and returns dense matrix/RHS contributions with explicit pivot
@@ -685,7 +685,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   execution. Weighted objectives and blocked Jacobians return owning risk,
   capacity and provenance results, with native-empty and passive zero-column
   execution. See [portfolio APIs](docs/public-api.md#c-weighted-script-portfolios)
-  and [portfolio methodology](docs/methodology/aad.md#sealed-script-portfolio-coordinates).
+  and [portfolio methodology](docs/methodology/aad/portfolio-risk.md#sealed-script-portfolio-coordinates).
 
 ## 2026-10-06
 
@@ -698,7 +698,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - **Tracked DAL numeric allocation** — native scratch budgets use a stateless
   allocator across shared-library boundaries. This changes underlying standard
   iterator types; C++ consumers must rebuild and use DAL iterator aliases. See
-  [capacity semantics](docs/methodology/aad.md#budgeted-script-jacobians).
+  [capacity semantics](docs/methodology/aad/script-jacobians.md#budgeted-script-jacobians).
 - **C++/Python/Excel weighted script risk** — ordered scalar output choices and passive
   weights produce one native AAD objective, with owning component means,
   weighted mean/gradient, reporting and preparation provenance. Exact numeric
@@ -732,7 +732,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   the combined valuation/quote payload before execution. Explicit constant
   dependencies add fixed-surface quote partials once; immutable results preserve
   native estimator, provenance and report projections. See
-  [automatic requests](docs/methodology/aad.md#automatic-c-dupire-risk-requests).
+  [automatic requests](docs/methodology/aad/dupire-quote-risk.md#automatic-c-dupire-risk-requests).
 - **C++ calibration-coordinate requests** — passive owning plans select source-scoped
   quote coordinates, expose native axes and preflight the complete retained
   contribution payload. Immutable results preserve raw native derivatives and
@@ -755,7 +755,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   Hybrid adapter checks retained model coordinates and typed component layout,
   requires every surface seed and returns quote risk alongside the passive
   valuation without rerunning Monte Carlo. See
-  [AAD methodology](docs/methodology/aad.md#discrete-dupire-calibration-pullback).
+  [AAD methodology](docs/methodology/aad/dupire-quote-risk.md#discrete-dupire-calibration-pullback).
   Python exposes the full chain with keyword configuration, custom/Merton IVS,
   detached surfaces and readonly passive results; the public C++ flat-BS
   convenience preserves deterministic carry. Excel exposes immutable calibration,
@@ -767,7 +767,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   results with ordered model/script IDs, mean derivatives, report factors and
   retained execution/model/history snapshots. Requests validate numeric payload
   budgets before preparation; getters extract existing data and diagnose legacy
-  display collisions. See [AAD methodology](docs/methodology/aad.md#structured-scalar-risk-results).
+  display collisions. See [AAD methodology](docs/methodology/aad/scalar-risk.md#structured-scalar-risk-results).
 
 ## 2026-10-04
 
@@ -776,7 +776,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   storage, successful block allocations, and selected array payloads. The
   default-OFF build removes hot-loop instrumentation. `script_mc_perf` adds
   explicit cold, warm, and phase modes with fixed-path price/risk validation.
-  See [AAD methodology](docs/methodology/aad.md#native-production-profiling).
+  See [AAD methodology](docs/methodology/aad/profiling.md#native-production-profiling).
 
 - **Native AAD only** — remove XAD, CoDiPack and Adept implementations,
   submodule dependencies, build selections and installation exports. Enabled
@@ -787,19 +787,19 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   `DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS` build checks active operands and adjoints
   for foreign tapes, discarded recordings/suffixes and reused slots before node
   access. Its ABI definition propagates to installed consumers and bindings.
-  See [AAD methodology](docs/methodology/aad.md#native-active-number-lifetime-diagnostics).
+  See [AAD methodology](docs/methodology/aad/lifetime-diagnostics.md#native-active-number-lifetime-diagnostics).
 
 - **Scoped AAD recordings and checkpoints** — recording phases, opaque checkpoint
   handles, and owner/mode boundaries diagnose invalid use before tape mutation.
   Independent curve, MC, and LSM replay recordings reject nesting and recover
   after backend/cleanup failures. Native full clearing includes every vector
-  channel and leaf. See [AAD methodology](docs/methodology/aad.md#independent-recording-ownership).
+  channel and leaf. See [AAD methodology](docs/methodology/aad/recording.md#independent-recording-ownership).
 
 - **Native AAD propagation precision** — nonzero adjoints are no longer truncated
   by an absolute threshold, preserving derivatives under intermediate rescaling.
   Multi-result zero seeds are isolated from non-finite local derivatives, and
   public Monte Carlo valuation diagnoses non-finite risk results. See
-  [AAD methodology](docs/methodology/aad.md).
+  [AAD methodology](docs/methodology/aad/README.md).
 
 ## 2026-10-03
 
@@ -1325,7 +1325,7 @@ These are documented today and represent the current documented surface; they ar
 here as the baseline rather than dated releases:
 
 - **Automatic Adjoint Differentiation (AAD)** — built-in native reverse-mode AD
-  for risk sensitivities. See `docs/methodology/aad.md`.
+  for risk sensitivities. See the [AAD chapter](docs/methodology/aad/README.md).
 - **Yield Curve Construction** — discount-factor / forward-rate parameterised curves
   calibrated to market instruments. See `docs/yield-curves/construction.md`.
 - **Underdetermined Search** — constrained least-change solver for over-parameterised
@@ -1542,7 +1542,7 @@ here as the baseline rather than dated releases:
   per-tape members so tapes configured with different result arities no longer
   interfere. The `SetNumResultsForAAD` scope guard now restores the enclosing
   mode on destruction instead of forcing scalar defaults. The Adept, XAD, and
-  CoDiPack backends are unaffected. See `docs/methodology/aad.md`.
+  CoDiPack backends are unaffected. See the [AAD chapter](docs/methodology/aad/README.md).
 
 - `time`: Made `Date_` construction strict. The year must lie in [1900, 2199],
   the month in [1, 12], and the day within the actual length of the given month
@@ -1703,7 +1703,7 @@ here as the baseline rather than dated releases:
   `XCurveJacobian_` (`dal-cpp/dal/curve/curvejacobian.hpp`) serves both the single-curve and joint
   paths. All four AAD backends (native, Adept, XAD, CoDiPack) verified with 750/750 tests passing,
   including 4 new oracle tests at `dal-cpp/tests/curve/test_joint_analytic_jacobian.cpp`.
-  See `docs/yield-curves/construction.md` and `docs/methodology/aad.md`. Non-breaking (additive
+  See `docs/yield-curves/construction.md` and the [AAD chapter](docs/methodology/aad/README.md). Non-breaking (additive
   public surface; existing single-arg callers exercise the AAD path by default on eligible specs).
 
 <!-- Add new qualifying changes below as dated sections, e.g. -->

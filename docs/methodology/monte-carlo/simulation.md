@@ -132,9 +132,9 @@ and tape on each worker. Model parameters and script constants are registered
 once per worker; each path rewinds to a tape mark, evaluates fuzzy future
 conditions, and back-propagates the path payoff. After each chunk the prefix
 reverses, input adjoints are harvested and cleared, and numeric contributions are reduced
-into the risk vector. The [AAD guide](../aad.md#pathwise-adjoints-in-monte-carlo)
+into the risk vector. The [AAD guide](../aad/monte-carlo.md#pathwise-adjoints-in-monte-carlo)
 explains tape ownership and smoothing. For `EXERCISE`, the AAD meaning depends
-on the [frozen or retrained policy mode](lsm.md#early-exercise-aad).
+on the [frozen or retrained policy mode](../aad/lsmc-policy-risk.md#early-exercise-aad).
 
 Ordinary scalar and weighted AAD valuations construct the final risk labels and
 lookup map once. Workers accumulate numeric payoff sums, normalized risks and,

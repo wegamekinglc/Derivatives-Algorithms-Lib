@@ -165,7 +165,7 @@ links `DAL::public` independently of core benchmark targets. See the
 checks and changes diagnostic number/node layouts. Its compile definition is propagated to linked
 and installed consumers through the exported targets; do not combine headers
 or libraries built with different settings. See
-[AAD lifetime diagnostics](methodology/aad.md#native-active-number-lifetime-diagnostics).
+[AAD lifetime diagnostics](methodology/aad/lifetime-diagnostics.md#native-active-number-lifetime-diagnostics).
 
 `DAL_ENABLE_AAD_PROFILING=ON` enables explicit request and task collectors, phase
 timing, tape snapshots, and selected array-memory measurements. It is independent
@@ -174,7 +174,7 @@ Its compile definition also propagates through exported targets; headers and
 libraries must use matching settings. The installed core package exposes the
 setting as `DAL_CPP_AAD_PROFILING`. Measurement starts only inside an explicit
 `AAD::ProfilingScope_`; ordinary requests do not scan tape or array storage.
-See [native production profiling](methodology/aad.md#native-production-profiling)
+See [native production profiling](methodology/aad/profiling.md#native-production-profiling)
 for timing relationships, memory coverage, and the benchmark CLI.
 
 For a separate profiling build with the production benchmark:

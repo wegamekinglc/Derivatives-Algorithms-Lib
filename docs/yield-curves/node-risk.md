@@ -66,7 +66,7 @@ Each sweep owns its thread's tape through `TapeGuard_`, registers inputs,
 records pricing, seeds the PV adjoint, propagates, and validates the finite
 gradient and its expected width. The guard rewinds on exit, including failure.
 Batch execution is serial and deterministic; it does not dispatch sweeps to the
-thread pool. See [AAD methodology](../methodology/aad.md) for backend and tape ownership.
+thread pool. See [AAD methodology](../methodology/aad/README.md) for backend and tape ownership.
 
 ## Eligibility and Failure Isolation
 

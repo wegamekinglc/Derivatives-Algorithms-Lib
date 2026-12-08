@@ -209,7 +209,7 @@ and handle conventions. Python examples are in the
 
 Methodology notes (see the index above for the full list):
 
-- [AAD](docs/methodology/aad.md) — Automatic adjoint differentiation: expression templates, tape, propagation
+- [Automatic Adjoint Differentiation](docs/methodology/aad/README.md) — recording, numerical operators, Monte Carlo and financial risk
 - [Yield Curve](docs/yield-curves/construction.md) and [Yield-Curve Jacobian](docs/yield-curves/jacobian-risk.md) — discount curves, calibration, inverse-Jacobian transforms, and production quote-space DV01
 - [Cross-Currency Pricing and Calibration](docs/ccy-curves/pricing-calibration.md) — fixed, resettable, and MTM swaps; immutable fixing snapshots; staged basis and simultaneous domestic/foreign/basis calibration
 - [Interpolation](docs/methodology/interpolation.md) — linear, log-linear, cubic interpolators

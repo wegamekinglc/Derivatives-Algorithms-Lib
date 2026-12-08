@@ -88,7 +88,7 @@ See the [quote-space DV01 contract](../docs/public-api.md#c-quote-space-dv01).
 `dal-public/src/europeanpderisk.hpp` exposes the closed owning European PDE
 price/rate/volatility/strike-risk request. It shares the full native financial
 program with the example and reports detached per-step solve diagnostics.
-See [the financial contract](../docs/methodology/pde/aad.md#owning-financial-request).
+See [the financial contract](../docs/methodology/aad/european-pde-risk.md#owning-financial-request).
 
 ## Examples
 
@@ -136,7 +136,7 @@ These programs are CTest `examples` smoke tests. Their small stochastic
 budgets demonstrate interfaces; they do not establish full numerical acceptance
 or calibrated quote risk. See the [script calibration guide](../docs/methodology/script_calibration_contract.md)
 for supported execution modes and statistical limits, and the
-[native AAD guide](../docs/examples.md#public-facade-and-owning-results) for the risk example.
+[native AAD guide](../docs/methodology/aad/examples.md#public-facade-and-owning-results) for the risk example.
 The [core examples](../dal-cpp/examples/README.md) retain their locations and
 depend only on `DAL::cpp`.
 

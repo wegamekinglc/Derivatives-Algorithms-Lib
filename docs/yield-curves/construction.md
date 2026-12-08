@@ -935,7 +935,7 @@ API citations:
   that performs the calibration solve.
 - [Cross-currency calibration](../ccy-curves/pricing-calibration.md) — extends this framework to a
   cross-currency basis curve.
-- [AAD methodology](../methodology/aad.md) — supplies the analytic Jacobian used in calibration
+- [AAD methodology](../methodology/aad/README.md) — supplies the analytic Jacobian used in calibration
   and the curve risk sensitivities.
 - [Log-Discount Curve](log-discount.md) — scalar-generic log-DF interpolation and
   its pinned-anchor column layout.

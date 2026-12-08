@@ -10,7 +10,7 @@ focuses on the C++ public facade and points to the dedicated [Python](python/REA
 and [Excel](excel/README.md) chapters. It is not an exhaustive reference for
 every core numerical type.
 
-The [native AAD example catalog](examples.md) maps operators, financial risk and
+The [native AAD example catalog](methodology/aad/examples.md) maps operators, financial risk and
 curvature to complete runnable programs. Numerical definitions live in methodology
 chapters; Python types and worksheet cell contracts live in their language guides.
 
@@ -198,7 +198,7 @@ and common `CalibrationPullback_` semantics intact.
 `EuropeanPdeSettings_` and `EvaluateEuropeanPdeRisk`. One request owns the
 rate/volatility/strike point and passive mesh/time/domain settings; one result
 owns both option prices, their 2-by-3 Jacobian and actual solve diagnostics.
-See [the complete financial program](methodology/pde/aad.md#owning-financial-request)
+See [the complete financial program](methodology/aad/european-pde-risk.md#owning-financial-request)
 for a minimal call, units, error policies and resource-budget scope.
 
 ### Bermudan and American PDE pricing
@@ -401,7 +401,7 @@ factors apply only in the separate reported getter.
 `numericPayloadBudgetBytes_` bounds numeric values/raw-Jacobian storage;
 metadata, worker/tape storage and getter copies are outside that budget.
 Results retain actual execution/product/history snapshots and expose no tape
-state. The [AAD methodology](methodology/aad.md#structured-scalar-risk-results)
+state. The [AAD methodology](methodology/aad/scalar-risk.md#structured-scalar-risk-results)
 defines units, normalization and estimator provenance.
 
 ### Weighted script risk
@@ -428,7 +428,7 @@ weights, the objective mean/gradient and actual execution provenance. Selecting
 several outputs uses one forward evaluation and one suffix reverse per path.
 The retained numeric payload is `sizeof(double) * (1 + inputs + 2 * outputs)`.
 Vectors, exercise and fully expired products are not supported as weighted
-outputs. See [weighted AAD methodology](methodology/aad.md#weighted-script-risk-results)
+outputs. See [weighted AAD methodology](methodology/aad/weighted-risk.md#weighted-script-risk-results)
 for validation, normalization and the native-empty/price-only distinction.
 
 ### Budgeted script Jacobians
@@ -459,7 +459,7 @@ diagnostics disclose actual widths, replay attempts, executed paths and capacity
 peaks. Native empty inputs retain fuzzy prices and `(m, 0)`; passive execution
 selects no risk columns and performs one forward replay. Exercise and fully
 expired products are unsupported. See the
-[capacity and replay contract](methodology/aad.md#budgeted-script-jacobians).
+[capacity and replay contract](methodology/aad/script-jacobians.md#budgeted-script-jacobians).
 
 ### C++ weighted script portfolios
 
@@ -475,8 +475,8 @@ provenance. Its gradient has one row, including explicit zero-column execution.
 Compatible trades share scenarios while retaining private evaluator/history state;
 incompatible trades retain their original sampling plans. Whole-request numeric,
 recording and scratch budgets admit known shapes before history and guard runtime
-growth. See [portfolio construction](methodology/aad.md#sealed-script-portfolio-coordinates)
-and [weighted execution](methodology/aad.md#weighted-script-portfolio-risk).
+growth. See [portfolio construction](methodology/aad/portfolio-risk.md#sealed-script-portfolio-coordinates)
+and [weighted execution](methodology/aad/portfolio-risk.md#weighted-script-portfolio-risk).
 
 ### C++ portfolio Jacobians
 
@@ -492,7 +492,7 @@ maximum, actual per-group widths and scenario/evaluator/reversal counts. Known
 block capacities admit before history; capacity-only narrowing retains the same
 estimator. Passive execution retains sharp pricing and `(m, 0)`, evaluates each
 selected group once without native widths/reversals, and ignores recording limits.
-See [portfolio Jacobians](methodology/aad.md#script-portfolio-jacobians).
+See [portfolio Jacobians](methodology/aad/portfolio-risk.md#script-portfolio-jacobians).
 
 For language projections, use the [Python portfolio guide](python/README.md#compatible-script-portfolios)
 and [Excel portfolio guide](excel/README.md#compatible-script-portfolios).

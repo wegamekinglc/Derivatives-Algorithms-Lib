@@ -122,7 +122,7 @@ places it in `bin/snowball`. Multi-configuration generators also add the build
 configuration, such as `Release`, to the executable directory. CTest resolves the
 correct target location automatically.
 
-See [second-order AAD and Dupire quote Greeks](../../docs/examples.md#pointwise-second-order-aad-and-dupire-quote-greeks)
+See [second-order AAD and Dupire quote Greeks](../../docs/methodology/aad/examples.md#pointwise-second-order-aad-and-dupire-quote-greeks)
 for a core-only build and the input and output conventions of those two examples.
 
 Run the two uninstalled executables `dal_script_settings_example` and
@@ -136,5 +136,5 @@ UOC's output and invalid-argument checks remain registered with the UOC target.
 
 Shared `aadreport.hpp` and `floatformat.hpp` stay at the examples root. Numerical
 algorithms live in the library; the examples illustrate their use. See the
-[native AAD workflows](../../docs/examples.md), [installation guide](../../docs/installation.md)
+[native AAD workflows](../../docs/methodology/aad/examples.md), [installation guide](../../docs/installation.md)
 and [methodology index](../../docs/README.md#quantitative-methods) for details.

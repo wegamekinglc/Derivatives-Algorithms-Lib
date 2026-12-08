@@ -488,7 +488,7 @@ The returned map contains the mean `PV` and, with AAD, first derivatives
 under `d_<name>` for model parameters and script constants. A nonempty
 `secondOrderInputs_` also enables AAD and adds a normalized `d2_<name>`
 for each selected diagonal second derivative.
-See [selected second-order risk](aad.md#selected-second-order-risk-in-monte-carlo-pricing).
+See [selected second-order risk](aad/monte-carlo-second-order.md).
 
 The example in [`dal-cpp/examples/products/script_settings/`](../../dal-cpp/examples/products/script_settings/)
 uses an explicit date and snapshot, historical `SCALE * FIX(EQ[DAL196_TEST])`,
@@ -842,11 +842,11 @@ make `MCSimulation<double>` a fuzzy pricing entry; it rejects AAD-enabled settin
 ### Early-Exercise AAD
 
 The early-exercise AAD estimator, including frozen-policy and retrained-policy
-sensitivities, is documented in [LSM AAD](monte-carlo/lsm.md#early-exercise-aad).
+sensitivities, is documented in [LSM AAD](aad/lsmc-policy-risk.md#early-exercise-aad).
 
 ### LSMC Policy Sensitivity Validation
 
-See [LSM validation](monte-carlo/lsm.md#lsmc-policy-sensitivity-validation).
+See [LSM validation](aad/lsmc-policy-risk.md#lsmc-policy-sensitivity-validation).
 
 ### Historical State and Recording Lifetime
 
@@ -1060,7 +1060,7 @@ truth flags or remove branches from the prepared AST.
 
 `FuzzyEvaluator_<T>` in `dal-cpp/dal/script/visitor/fuzzy.hpp` is a templated
 AST evaluator that smooths discontinuous payoff functions for pathwise AAD (see
-[Automatic Adjoint Differentiation](aad.md)). Indicator functions
+[Automatic Adjoint Differentiation](aad/README.md)). Indicator functions
 $\mathbb{1}_{S>K}$ are replaced by smooth approximations over a small spread,
 trading a small controlled bias for a finite, low-variance derivative.
 
@@ -1207,7 +1207,7 @@ and is deliberately separate.
 `MCSimulation<T_>` (`dal-cpp/dal/script/simulation.hpp`) drives Monte Carlo
 valuation of a `ScriptProduct_`. It has two instantiations: `T_ = double`
 (value-only) and `T_ = AAD::Number_` (pathwise-adjoint, see
-[Automatic Adjoint Differentiation](aad.md)). Named observations use the
+[Automatic Adjoint Differentiation](aad/README.md)). Named observations use the
 [core double/tree entry](#core-doubletree-fixing-valuation) or the
 [core AAD/tree entry](#core-aadtree-fixing-valuation), with compiled execution
 available for both. Nonexpired AAD through a raw `ScriptProduct_` requires no
@@ -1258,7 +1258,7 @@ Reduction follows absolute chunk order, so ordinary prices, all Greeks and
 weighted components repeat exactly across worker counts and task assignment
 for the same build, floating-point environment and simulation inputs.
 This is the parallel structure described in
-[Pathwise Adjoints in Monte Carlo](aad.md#pathwise-adjoints-in-monte-carlo).
+[Pathwise Adjoints in Monte Carlo](aad/monte-carlo.md#pathwise-adjoints-in-monte-carlo).
 
 ### Value-Only vs AAD Evaluation
 
@@ -1844,7 +1844,7 @@ uses the legacy text wrapper.
 
 ## See Also
 
-- [Automatic Adjoint Differentiation](aad.md) — the reverse-mode machinery that
+- [Automatic Adjoint Differentiation](aad/README.md) — the reverse-mode machinery that
   fuzzy evaluation feeds, enabling pathwise Greeks through discontinuous payoffs.
 - [`dal-cpp/examples/products/script_settings/`](../../dal-cpp/examples/products/script_settings/)
   — historical fixing, explicit date/snapshot, compiled AAD, and product/valuation diagnostics.

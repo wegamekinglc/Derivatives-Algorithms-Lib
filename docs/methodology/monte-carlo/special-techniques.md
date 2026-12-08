@@ -72,15 +72,9 @@ state variables omitted by the single-regressor basis. See the
 
 ## Early-Exercise AAD
 
-The default `Frozen` mode differentiates a fuzzy replay while treating fitted
-continuation coefficients as constants. `RetrainedBump` retrains a hard policy
-at positive and negative input bumps on common training paths, reprices those
-policies on the unchanged base model and common pricing paths, and adds the
-resulting policy secant to the frozen-policy adjoint. The PV is the same in
-both modes; the latter costs roughly two extra fits and two value-only replays
-per unconstrained input. Neither mode is an analytic derivative through the
-regression solver. See [LSM AAD](lsm.md#early-exercise-aad) for the exact
-recursion, bump rule, and nonsmooth cases.
+The [LSMC policy-risk guide](../aad/lsmc-policy-risk.md) explains the Frozen
+adjoint and the additional policy secant in RetrainedBump mode, including
+the replay recursion, bump selection and validation.
 
 ## Execution and Validation Choices
 

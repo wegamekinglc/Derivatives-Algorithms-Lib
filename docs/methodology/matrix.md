@@ -160,7 +160,7 @@ For p parameters and m RHS columns, the parameter contraction costs $O(pm)$
 and reverse allocates $O(p+nm)$ output storage, without a dense matrix adjoint.
 Transpose substitution still costs $O(n^2m)$; factorization and retained storage
 remain dense. This numeric surface does not record native tape events. The
-[native coordinate overloads](aad.md#recorded-solve-coordinates) compose the same
+[native coordinate overloads](aad/linear-solves.md#recorded-solve-coordinates) compose the same
 layouts and owning cache with ordinary active expressions in a recording scope.
 
 ### Optional Solve Diagnostics
@@ -212,7 +212,7 @@ inverse range even if the supplied RHS alone is solvable. Ordinary
 `LinearSolvePullback_` and native recorded solves keep their existing work,
 layout and caches. The optional native `LinearSolveWithDiagnostics` returns
 the same passive diagnostics alongside recorded outputs; see
-[recorded dense solves](aad.md#recorded-dense-linear-solves).
+[recorded dense solves](aad/linear-solves.md#recorded-dense-linear-solves).
 
 The reciprocal definition and componentwise metric correspond to the
 [LAPACK condition interface](https://www.netlib.org/lapack/explore-html/d4/daf/group__gecon_ga4f9b830e19e12c7f082ddb497a57af18.html)

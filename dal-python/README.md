@@ -517,7 +517,7 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
 `lsmc_second_order_recording_capacity_budget_bytes` takes a nonnegative integer
 or `None`. It caps the recording capacity and cleanup reserve of each
 frozen-policy second-order replay batch. See the
-[Bermudan examples](../docs/examples.md#frozen-policy-bermudan-risk).
+[Bermudan examples](../docs/methodology/aad/examples.md#frozen-policy-bermudan-risk).
 
 `lsmc_checkpoint_block_events` and `lsmc_training_memory_mb` accept the same
 positive integer inputs as `lsmc_training_paths` and default to `None`.
@@ -529,9 +529,9 @@ Second-order requests use compiled AAD and return one `d2_<name>` diagonal Hessi
 entry per selected input. Selecting the inputs enables the second-order path.
 The [smooth Monte Carlo Volga example](examples/025.mc_volga.py) selects
 `["vol"]` and reads `d2_vol`. Qualified compiled Frozen-policy exercise uses the
-[Bermudan replay path](../docs/examples.md#frozen-policy-bermudan-risk).
+[Bermudan replay path](../docs/methodology/aad/examples.md#frozen-policy-bermudan-risk).
 Passive-constant mode rejects second-order selections. See
-[selected second-order risk](../docs/methodology/aad.md#selected-second-order-risk-in-monte-carlo-pricing).
+[selected second-order risk](../docs/methodology/aad/monte-carlo-second-order.md#selected-second-order-risk-in-monte-carlo-pricing).
 
 For scalar `EXERCISE`, `regression_features` selects up to three distinct
 model-supported EQ/IR observations or scalar `VAR[name]` states. For example,

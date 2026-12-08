@@ -203,7 +203,7 @@ variables. A current curve-calibration `Gradient` evaluation follows this sequen
 
 The recording sequence is implemented by the curve calibration adapters and
 `HarvestCurveJacobian` under `dal-cpp/dal/curve/`. Native recording and
-adjoint-zeroing details are covered in [AAD methodology](aad.md#native-aad).
+adjoint-zeroing details are covered in [recording and gradient clearing](aad/recording.md#recording-and-gradient-clearing).
 
 ### From the AAD Matrix to a Solver Step
 
@@ -471,4 +471,4 @@ overload shown above.
 - [Yield curve construction](../yield-curves/construction.md) — the primary consumer of this solver.
 - [Cross-currency calibration](../ccy-curves/pricing-calibration.md) — applies the same solver to a
   basis curve.
-- [AAD methodology](aad.md) — supplies the analytic Jacobian used by the solver.
+- [AAD methodology](aad/README.md) — supplies the analytic Jacobian used by the solver.

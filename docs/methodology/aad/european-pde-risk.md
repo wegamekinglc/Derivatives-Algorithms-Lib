@@ -2,13 +2,13 @@
 
 The runnable [European AAD example](../../../dal-cpp/examples/methods/european_aad_fd/european_aad_fd.cpp)
 records a complete Black-Scholes call/put rollback through
-[native sampled theta steps](../aad.md#recorded-sampled-pde-theta-steps).
+[native sampled theta steps](pde-theta-steps.md#recorded-sampled-pde-theta-steps).
 Two price layers share rate, volatility and strike inputs. Two reverse channels
 return each price's rho, vega and strike derivative, including the terminal
 payoff and discounted boundary contributions.
 
 For Bermudan/American exercise, use the separate passive
-[owning full-repricing risk interface](early-exercise.md#owning-core-risk-request),
+[owning full-repricing risk interface](../pde/early-exercise.md#owning-core-risk-request),
 with finite-scale Gamma and per-risk availability.
 
 ## Discrete Financial Program

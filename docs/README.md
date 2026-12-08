@@ -11,7 +11,7 @@ the dedicated Python and Excel chapters, examples use C++ by default.
 - [C++ public API](public-api.md) — facade headers, construction, pricing, and risk.
 - [Python interface](python/README.md) — bindings, settings, examples, and package usage.
 - [Excel interface](excel/README.md) — worksheet functions, handles, and examples.
-- [Native AAD examples](examples.md) — runnable operators, financial risk and worksheet recipes.
+- [Automatic adjoint differentiation](methodology/aad/README.md) — core recording, numerical operators and financial risk. See the [runnable examples](methodology/aad/examples.md).
 - [Public C++ examples](../dal-public/README.md#examples) — script curve/GSR/XCCY calibration, phased MC and prepared baskets.
 - [Contributing](../CONTRIBUTING.md) — build, test, and review workflow.
 
@@ -41,7 +41,7 @@ The [prepared XCCY basket calling recipe](methodology/script_calibration_contrac
 covers required C++/Python/Excel inputs, owning failures, JSON exports and the
 public C++ example.
 
-The [fixed-grid European PDE example](methodology/pde/aad.md) covers complete
+The [fixed-grid European PDE example](methodology/aad/european-pde-risk.md) covers complete
 call/put native adjoints and separate derivative/grid-convergence acceptance.
 The [Bermudan/American PDE guide](methodology/pde/early-exercise.md) covers
 deterministic-carry BS vanilla prices, exact dated events, original LCP
@@ -66,11 +66,11 @@ Its [independent qualification method](methodology/monte-carlo/market-iv-local-v
 separates fit, grid, time-step and statistical gates, with fixed Brownian
 coordinates and producer-specific evidence reuse.
 
-The [structural Jacobian guide](methodology/aad-sparsity.md) describes conservative
-row supports, compressed direction recovery, numeric payload admission and
-rate-trade dependency capture with complete structural identity, and
-[complete rate-trade Jacobian execution](methodology/aad-sparsity.md#complete-rate-trade-jacobians).
-The [scoped passive-constant guide](methodology/passive-constants.md) covers the
+The [structural Jacobian guide](methodology/aad/structural-jacobians.md) describes
+conservative row supports, compressed direction recovery and numeric payload
+admission. The [rate-trade guide](methodology/aad/rate-trade-jacobians.md) covers
+dependency capture, structural identity and complete Jacobian execution.
+The [scoped passive-constant guide](methodology/aad/passive-constants.md) covers the
 core GSR Monte Carlo opt-in, recording ownership and memory limits.
 
 ## Component Guides

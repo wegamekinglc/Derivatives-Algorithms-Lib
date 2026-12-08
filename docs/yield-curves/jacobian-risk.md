@@ -161,7 +161,7 @@ residuals, run one reverse sweep per residual row — but the routing of a
 discount-factor read now has to choose between multiple curves, and the curve
 types themselves have to carry their parameter dependence through that routing.
 The library encodes this in three templated primitives under `namespace Dal::Tape`
-(see [AAD methodology — Tape-Layer Primitives for Curve Calibration](../methodology/aad.md#tape-layer-primitives-for-curve-calibration)
+(see [AAD methodology — Tape-Layer Primitives for Curve Calibration](../methodology/aad/curve-calibration.md#tape-layer-primitives-for-curve-calibration)
 for the type-by-type detail). The methodology that is *specific* to the joint
 path — the routing rules, the eligibility gate, the smoothing — is what this
 section covers.
@@ -590,7 +590,7 @@ same source. Wrong dimensions, nonfinite seeds or outputs, unavailable mappings
 and source mismatches fail explicitly. Missing captured content reports
 `QUOTE_RISK_CALIBRATION_RECORD_NOT_RETAINED`.
 
-For [Dupire](../methodology/aad.md#discrete-dupire-calibration-pullback), pass
+For [Dupire](../methodology/aad/dupire-quote-risk.md#discrete-dupire-calibration-pullback), pass
 the frozen snapshot to the same boundary factory. Its native matrix layouts,
 method and units remain; direct seeds may use another fixed base with identical
 ordered quote axes and values. Dupire retains its independent native recording
@@ -839,7 +839,7 @@ for the facade workflow. Its checks use a fixed deterministic Deposit contract.
   `effJacobianInverse_`.
 - [Underdetermined search](../methodology/underdetermined_search.md) — the solver whose residual
   scaling motivates the `/tolerance_` correction.
-- [AAD methodology](../methodology/aad.md) — the reverse-mode machinery behind the analytic
+- [AAD methodology](../methodology/aad/README.md) — the reverse-mode machinery behind the analytic
   Jacobian.
 - [Single-curve AAD calibration internals](construction.md#single-curve-aad-calibration-internals)
   — the `CurveJacobianMode_::{BUMPED,ANALYTIC}` selection and eligibility rules.
