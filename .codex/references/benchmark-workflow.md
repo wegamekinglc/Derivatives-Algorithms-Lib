@@ -13,6 +13,7 @@ substitute for correctness review.
 - [Release builds](#release-builds)
 - [Paired measurement](#paired-measurement)
 - [Scheduled workflow reproduction](#scheduled-workflow-reproduction)
+- [Python A/A timing controls](#python-aa-timing-controls)
 - [Threshold and verdict](#threshold-and-verdict)
 - [Report contract](#report-contract)
 - [Coverage advisory](#coverage-advisory)
@@ -289,6 +290,43 @@ workload tests on both native builds. The historical baseline's own full Python 
 diagnostic: its output and exit status are retained in `python-baseline-tests/`, and a failure
 emits a warning. Historical defects outside the shared workloads do not block measuring a fix;
 head-suite failures and either build's shared-workload failures still stop the comparisons.
+
+## Python A/A Timing Controls
+
+When the formal Python A/B step fails, CI runs two A/A controls after the gated
+comparisons. The baseline control uses the original baseline build as `base`, and
+the head control uses the original head build as `base`. In both controls, `head`
+is a copy of that build's DAL package and CMake cache in a separate build root.
+See the [scheduled workflow](../../.github/workflows/benchmarks.yml).
+
+Each control collects two rounds of ten interleaved process pairs, alternating which
+arm runs first, and evaluates both slowdown directions on those same samples. A case
+emits a warning only when the same arm's round minimum exceeds the other arm's by
+strictly more than 4% in both rounds and at least 9 of 10 matched pairs exceed 4%
+in that direction in each round.
+
+In `results.json`, each `aa_warnings` entry gives the case, the `slower_arm` (`base`
+or `head`), round minima, percentage slowdowns and paired support. For each round,
+`round_delta_percent` is 100 × (slower minimum − faster minimum) / faster minimum.
+The paired check uses the faster arm's time in each matched pair as its reference.
+Each `round_minima_ns` pair is ordered `[base, head]` regardless of the slower arm.
+
+Use separate, fixed build roots for the two arms. The diagnostic requires matching
+Git source commits and byte-identical native extensions. For each measured process,
+the worker snapshots the relative paths and SHA-256 hashes of DAL package `.py`
+files before importing DAL. After sampling it verifies the file set and hashes
+again and checks that loaded DAL modules come from the selected build root. Both
+snapshots are outside the timed workloads. Process reports retain the verified
+snapshot in `environment.dal_package_sha256`, which must match across all samples
+and both arms. The two snapshots can miss changes that are reverted between them.
+Finish builds and package copies before sampling and keep both build roots fixed
+until the control completes.
+
+A valid control exits 0 and emits warnings for qualifying timing imbalances. An identity,
+preflight or sample validation failure marks the control as failed, exits 1 and
+leaves `aa_warnings` empty. Consult `summary.md` and the per-process reports and
+logs under `raw/`. The formal A/B gate retains its own result, failure evidence and
+one retry for eligible relative timing failures with byte-identical native modules.
 
 ## Manual DAL-469 Diagnostic
 

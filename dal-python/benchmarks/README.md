@@ -264,17 +264,21 @@ in each round. A minimum-only signal appears as unconfirmed in the report, so
 an unusually fast sample on one side does not become a regression verdict.
 Exactly +4% passes.
 
-After a Python gate failure, CI also runs the complete suite twice as A/A controls:
-once with the baseline module on both sides and once with the head module on both
-sides. These run after all gated comparisons, use the same sampling rule, and retain
-their own module hashes and raw reports in `python-baseline-aa` and `python-head-aa`.
-Each control copies the selected package and build configuration into a separate
-root, preserving the gate's directory checks; it is not an independent rebuild.
-They help diagnose timing variability on that runner; they never replace or clear
-a confirmed base/head failure. The artifact also retains both built `dal` packages
-under `python-reproduction` for binary-level investigation. These packages use the
-recorded CI interpreter, platform and native CPU flags; they are diagnostic build
-outputs, not portable distribution wheels.
+When the formal Python A/B step fails, CI runs a baseline A/A control and a head
+A/A control after the gated comparisons. Each uses the original build and a copy
+of its package and CMake cache in a separate build root. The complete suite runs
+for two rounds of ten interleaved process pairs per control. The diagnostic checks
+both slowdown directions on the same samples and retains the results and raw
+reports in `python-baseline-aa` and `python-head-aa`.
+
+Timing imbalances appear in `aa_warnings` with exit code 0. Identity, preflight
+or sample validation failures exit 1 with an empty `aa_warnings` list. The formal
+A/B gate retains its own verdict and eligible byte-identical native-module retry.
+For build isolation, identity checks and report fields, see the
+[Python A/A timing controls](../../.codex/references/benchmark-workflow.md#python-aa-timing-controls).
+
+The artifact also retains both built `dal` packages under `python-reproduction`
+for reproduction with the recorded CI interpreter, platform and native CPU flags.
 
 The same head benchmark code and workload metadata must be used for both sides,
 including when the base predates this benchmark suite. Every case in the complete

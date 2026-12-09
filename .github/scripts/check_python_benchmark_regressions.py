@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Gate the complete Python suite against independent base/head DAL builds."""
+"""Compare the complete Python suite on independent DAL build roots."""
 
 import argparse
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import subprocess
 import sys
-
+from pathlib import Path
 
 TIMEOUT_SECONDS = 600
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,7 +90,7 @@ def removed_cases(base_inventory, head_inventory):
     return sorted(base - head)
 
 
-def run_worker(suite, package, output, inventory=False):
+def run_worker(suite, package, output, inventory=False, *, aa_diagnostic=False):
     output.mkdir(parents=True, exist_ok=True)
     path = output / ("inventory.json" if inventory else "results.json")
     path.unlink(missing_ok=True)
@@ -108,10 +107,30 @@ def run_worker(suite, package, output, inventory=False):
     ]
     if inventory:
         command.append("--inventory")
+    if aa_diagnostic:
+        command.append("--aa-diagnostic")
     environment = os.environ.copy()
     environment["PYTHONPATH"] = ""
     environment["PYTHONNOUSERSITE"] = "1"
     environment.setdefault("DAL_NUM_THREADS", "4")
+    execute_worker(command, output, environment)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not inventory:
+        validate_report(report)
+        native = Path(report["environment"]["native_module"]).resolve()
+        require(
+            native.is_relative_to(package.resolve() / "dal"),
+            "reported native module is outside selected build",
+        )
+        require(
+            hashlib.sha256(native.read_bytes()).hexdigest()
+            == report["environment"]["native_sha256"],
+            "reported native module hash changed",
+        )
+    return report
+
+
+def execute_worker(command, output, environment):
     try:
         # The interpreter and worker are fixed by this process; paths are separate
         # arguments and no shell interprets them, as in the native benchmark gate.
@@ -140,23 +159,9 @@ def run_worker(suite, package, output, inventory=False):
         raise RuntimeError(
             f"Python benchmark worker exited {completed.returncode}; see {output}"
         )
-    report = json.loads(path.read_text(encoding="utf-8"))
-    if not inventory:
-        validate_report(report)
-        native = Path(report["environment"]["native_module"]).resolve()
-        require(
-            native.is_relative_to(package.resolve() / "dal"),
-            "reported native module is outside selected build",
-        )
-        require(
-            hashlib.sha256(native.read_bytes()).hexdigest()
-            == report["environment"]["native_sha256"],
-            "reported native module hash changed",
-        )
-    return report
 
 
-def collect(suite, packages, sample_count, output):
+def collect(suite, packages, sample_count, output, **worker_options):
     collected = {"base": [], "head": []}
     for sample in range(sample_count):
         order = ("base", "head") if sample % 2 == 0 else ("head", "base")
@@ -165,7 +170,8 @@ def collect(suite, packages, sample_count, output):
                 f"Python gate: process {sample + 1}/{sample_count} {side}", flush=True
             )
             result = run_worker(
-                suite, packages[side], output / "raw" / f"{sample + 1:02d}-{side}"
+                suite, packages[side], output / "raw" / f"{sample + 1:02d}-{side}",
+                **worker_options,
             )
             collected[side].append(result)
     return collected
@@ -198,31 +204,74 @@ def comparable_samples(base, head):
     return values
 
 
-def evaluate(base, head, samples, rounds, threshold):
+def validated_samples(base, head, samples, rounds):
     require(len(base) == len(head) == samples * rounds, "incomplete process samples")
     require(samples > 0 and rounds > 0, "empty sampling schedule")
-    values = comparable_samples(base, head)
+    return comparable_samples(base, head)
+
+
+def validate_aa_package_sources(collected):
+    expected = collected["base"][0]["environment"].get("dal_package_sha256")
+    for side in ("base", "head"):
+        for sample, report in enumerate(collected[side], start=1):
+            sources = report["environment"].get("dal_package_sha256")
+            require(
+                isinstance(sources, dict) and "__init__.py" in sources,
+                f"A/A diagnostic missing DAL Python package sources for {side} sample {sample}",
+            )
+            if sources != expected:
+                differences = sorted(
+                    path for path in sources.keys() | expected.keys()
+                    if sources.get(path) != expected.get(path)
+                )
+                raise ValueError(
+                    f"A/A diagnostic requires identical DAL Python package sources; "
+                    f"{side} sample {sample} differs from base sample 1 in {', '.join(differences)}"
+                )
+
+
+def evaluate(base, head, samples, rounds, threshold):
+    values = validated_samples(base, head, samples, rounds)
+    return evaluate_samples(values["base"], values["head"], samples, rounds, threshold)
+
+
+def round_evidence(base_values, head_values, samples, rounds, threshold):
+    round_minima = [
+        (
+            min(base_values[i * samples : (i + 1) * samples]),
+            min(head_values[i * samples : (i + 1) * samples]),
+        )
+        for i in range(rounds)
+    ]
+    deltas = [100 * (h - b) / b for b, h in round_minima]
+    # A minimum from each side can come from different load conditions. Require
+    # the slowdown in the interleaved process pairs as well as both minima.
+    paired_exceedances = [
+        sum(
+            100 * head_values[i] > (100 + threshold) * base_values[i]
+            for i in range(start, start + samples)
+        )
+        for start in range(0, samples * rounds, samples)
+    ]
+    return round_minima, deltas, paired_exceedances
+
+
+def format_regression_failure(name, threshold, deltas, paired_exceedances, samples):
+    return (
+        f"{name}: every confirmation round exceeds +{threshold:g}% "
+        f"({', '.join(f'{x:+.2f}%' for x in deltas)}); "
+        f"paired support {', '.join(str(count) for count in paired_exceedances)}/{samples}"
+    )
+
+
+def evaluate_samples(base, head, samples, rounds, threshold):
     rows, failures = [], []
     required_pairs = (9 * samples + 9) // 10
-    for name in sorted(values["base"]):
-        base_values, head_values = values["base"][name], values["head"][name]
-        round_minima = [
-            (
-                min(base_values[i * samples : (i + 1) * samples]),
-                min(head_values[i * samples : (i + 1) * samples]),
-            )
-            for i in range(rounds)
-        ]
-        deltas = [100 * (h - b) / b for b, h in round_minima]
-        # A minimum from each side can come from different load conditions. Require
-        # the slowdown in the interleaved process pairs as well as both minima.
-        paired_exceedances = [
-            sum(
-                100 * head_values[i] > (100 + threshold) * base_values[i]
-                for i in range(start, start + samples)
-            )
-            for start in range(0, samples * rounds, samples)
-        ]
+    for name in sorted(base):
+        base_values, head_values = base[name], head[name]
+        round_minima, deltas, paired_exceedances = round_evidence(
+            base_values, head_values, samples, rounds, threshold
+        )
         minima_exceed = all(100 * h > (100 + threshold) * b for b, h in round_minima)
         confirmed = minima_exceed and all(
             count >= required_pairs for count in paired_exceedances
@@ -242,11 +291,36 @@ def evaluate(base, head, samples, rounds, threshold):
         )
         if confirmed:
             failures.append(
-                f"{name}: every confirmation round exceeds +{threshold:g}% "
-                f"({', '.join(f'{x:+.2f}%' for x in deltas)}); "
-                f"paired support {', '.join(str(count) for count in paired_exceedances)}/{samples}"
+                format_regression_failure(name, threshold, deltas, paired_exceedances, samples)
             )
     return rows, failures
+
+
+def aa_warnings(values, samples, rounds, threshold):
+    warnings = []
+    for faster, slower in (("base", "head"), ("head", "base")):
+        rows, _ = evaluate_samples(
+            values[faster], values[slower], samples, rounds, threshold
+        )
+        for row in rows:
+            if row["passed"]:
+                continue
+            # Write minima in workflow base/head order in both directions.
+            minima = [
+                (fast, slow) if slower == "head" else (slow, fast)
+                for fast, slow in row["round_minima_ns"]
+            ]
+            warnings.append(
+                {
+                    "case": row["case"],
+                    "slower_arm": slower,
+                    "round_minima_ns": minima,
+                    "round_delta_percent": row["round_delta_percent"],
+                    "round_paired_exceedances": row["round_paired_exceedances"],
+                    "required_paired_exceedances": row["required_paired_exceedances"],
+                }
+            )
+    return sorted(warnings, key=lambda row: row["case"])
 
 
 def build_configuration(build, source):
@@ -300,11 +374,15 @@ def source_sha(source):
     ).stdout.strip()
 
 
-def write_report(output, result, summary_file=None):
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "results.json").write_text(
-        json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+def format_round_changes(row, samples):
+    changes = ", ".join(f"{value:+.2f}%" for value in row["round_delta_percent"])
+    support = ", ".join(
+        f"{count}/{samples}" for count in row["round_paired_exceedances"]
     )
+    return changes, support
+
+
+def gate_summary_lines(result):
     lines = [
         "## Python interface performance regression gate",
         "",
@@ -327,10 +405,7 @@ def write_report(output, result, summary_file=None):
         "|---|---:|---:|---|---|---|",
     ]
     for row in result.get("comparisons", []):
-        changes = ", ".join(f"{value:+.2f}%" for value in row["round_delta_percent"])
-        support = ", ".join(
-            f"{count}/{result['samples']}" for count in row["round_paired_exceedances"]
-        )
+        changes, support = format_round_changes(row, result["samples"])
         verdict = (
             "FAIL"
             if not row["passed"]
@@ -339,6 +414,52 @@ def write_report(output, result, summary_file=None):
         lines.append(
             f"| {row['case']} | {row['base_ns'] / 1e6:.6f} | {row['head_ns'] / 1e6:.6f} | {changes} | {support} | {verdict} |"
         )
+    return lines
+
+
+def aa_summary_lines(result):
+    warnings = result["aa_warnings"]
+    lines = [
+        "## Python A/A timing diagnostic",
+        "",
+        f"Status: **{result['status']}**.",
+        "",
+        f"{result['rounds']} rounds x {result['samples']} interleaved processes per arm; best-of-N, strict +{result['threshold_percent']:g}% in every round, confirmed by at least 90% of process pairs per round.",
+        "",
+        f"Timing imbalance warnings: {len(warnings)}.",
+        "",
+    ]
+    if warnings:
+        lines.extend(
+            [
+                "Round slowdowns are relative to the faster arm.",
+                "",
+                "| Case | Slower arm | Base round minima (ms) | Head round minima (ms) | Round slowdowns | Paired support |",
+                "|---|---|---:|---:|---|---|",
+            ]
+        )
+    for row in warnings:
+        base_minima, head_minima = (
+            ", ".join(f"{value / 1e6:.6f}" for value in arm)
+            for arm in zip(*row["round_minima_ns"])
+        )
+        changes, support = format_round_changes(row, result["samples"])
+        lines.append(
+            f"| {row['case']} | {row['slower_arm']} | {base_minima} | {head_minima} | {changes} | {support} |"
+        )
+    return lines
+
+
+def write_report(output, result, summary_file=None):
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "results.json").write_text(
+        json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    lines = (
+        aa_summary_lines(result)
+        if "aa_warnings" in result
+        else gate_summary_lines(result)
+    )
     lines += [
         "",
         *[f"- {failure}" for failure in result.get("failures", [])],
@@ -364,10 +485,16 @@ def arguments(argv):
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--confirmation-rounds", type=int, default=2)
     parser.add_argument("--threshold-percent", type=float, default=4)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--retry-identical-binaries",
         action="store_true",
         help="Retry relative timing failures once when both native modules are byte-identical.",
+    )
+    mode.add_argument(
+        "--aa-diagnostic",
+        action="store_true",
+        help="Warn about timing imbalances in either direction between copies of the same build.",
     )
     args = parser.parse_args(argv)
     if args.samples < 10 or args.confirmation_rounds < 2:
@@ -441,10 +568,17 @@ def run_gate(args, result):
         }
         for side in builds
     }
+    if args.aa_diagnostic:
+        require(
+            result["builds"]["base"]["sha"] == result["builds"]["head"]["sha"],
+            "A/A diagnostic requires the same source revision",
+        )
     packages = {side: build / "dal-python" for side, build in builds.items()}
+    worker_options = {"aa_diagnostic": True} if args.aa_diagnostic else {}
     suite = sources["head"] / "dal-python/benchmarks"
     inventory = run_worker(
-        suite, packages["head"], args.output_dir / "head-inventory", inventory=True
+        suite, packages["head"], args.output_dir / "head-inventory", inventory=True,
+        **worker_options,
     )
     removed_cases(
         inventory, inventory
@@ -456,29 +590,45 @@ def run_gate(args, result):
             packages["base"],
             args.output_dir / "base-inventory",
             inventory=True,
+            **worker_options,
         )
         removed = removed_cases(base_inventory, inventory)
         require(not removed, f"removed baseline cases: {removed}")
     result["baseline_has_suite"] = base_suite.exists()
     collected = collect(
-        suite, packages, args.samples * args.confirmation_rounds, args.output_dir
+        suite, packages, args.samples * args.confirmation_rounds, args.output_dir,
+        **worker_options,
     )
-    result["comparisons"], result["failures"] = evaluate(
-        collected["base"],
-        collected["head"],
-        args.samples,
-        args.confirmation_rounds,
-        args.threshold_percent,
+    values = validated_samples(
+        collected["base"], collected["head"], args.samples, args.confirmation_rounds
     )
+    if not args.aa_diagnostic:
+        result["comparisons"], result["failures"] = evaluate_samples(
+            values["base"],
+            values["head"],
+            args.samples,
+            args.confirmation_rounds,
+            args.threshold_percent,
+        )
     _, measured_descriptions = validate_report(collected["head"][0])
     require(
         measured_descriptions == {row["name"]: row for row in inventory},
         "sampled cases differ from head inventory",
     )
-    result["environments"] = {
+    environments = {
         side: reports[0]["environment"] for side, reports in collected.items()
     }
-    result["raw_samples_ns"] = comparable_samples(collected["base"], collected["head"])
+    result["environments"] = environments
+    result["raw_samples_ns"] = values
+    if args.aa_diagnostic:
+        require(
+            environments["base"]["native_sha256"] == environments["head"]["native_sha256"],
+            "A/A diagnostic requires byte-identical native modules",
+        )
+        validate_aa_package_sources(collected)
+        result["aa_warnings"] = aa_warnings(
+            values, args.samples, args.confirmation_rounds, args.threshold_percent
+        )
     result["status"] = "failed" if result["failures"] else "passed"
     result["retried_identical_binaries"] = False
     if args.retry_identical_binaries and result["failures"]:
@@ -497,6 +647,8 @@ def main(argv=None):
         "comparisons": [],
         "failures": [],
     }
+    if args.aa_diagnostic:
+        result["aa_warnings"] = []
     write_report(args.output_dir, result)
     try:
         run_gate(args, result)
@@ -511,9 +663,20 @@ def main(argv=None):
         result["status"] = "failed"
         result["failures"].append(f"{type(error).__name__}: {error}")
     write_report(args.output_dir, result, args.summary_file)
-    print(
-        f"Python performance gate: {result['status']}; {len(result['comparisons'])} cases; {args.output_dir}"
-    )
+    if args.aa_diagnostic:
+        print(
+            f"Python A/A timing diagnostic: {result['status']}; "
+            f"{len(result['aa_warnings'])} warnings; {args.output_dir}"
+        )
+        for row in result["aa_warnings"]:
+            print(
+                f"::warning::Python A/A timing imbalance for {row['case']} "
+                f"({row['slower_arm']} arm slower)"
+            )
+    else:
+        print(
+            f"Python performance gate: {result['status']}; {len(result['comparisons'])} cases; {args.output_dir}"
+        )
     for failure in result["failures"]:
         print(failure, file=sys.stderr)
     return 0 if result["status"] == "passed" else 1
