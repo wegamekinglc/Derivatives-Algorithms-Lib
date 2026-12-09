@@ -113,6 +113,24 @@ def run_worker(suite, package, output, inventory=False, *, aa_diagnostic=False):
     environment["PYTHONPATH"] = ""
     environment["PYTHONNOUSERSITE"] = "1"
     environment.setdefault("DAL_NUM_THREADS", "4")
+    execute_worker(command, output, environment)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not inventory:
+        validate_report(report)
+        native = Path(report["environment"]["native_module"]).resolve()
+        require(
+            native.is_relative_to(package.resolve() / "dal"),
+            "reported native module is outside selected build",
+        )
+        require(
+            hashlib.sha256(native.read_bytes()).hexdigest()
+            == report["environment"]["native_sha256"],
+            "reported native module hash changed",
+        )
+    return report
+
+
+def execute_worker(command, output, environment):
     try:
         # The interpreter and worker are fixed by this process; paths are separate
         # arguments and no shell interprets them, as in the native benchmark gate.
@@ -141,20 +159,6 @@ def run_worker(suite, package, output, inventory=False, *, aa_diagnostic=False):
         raise RuntimeError(
             f"Python benchmark worker exited {completed.returncode}; see {output}"
         )
-    report = json.loads(path.read_text(encoding="utf-8"))
-    if not inventory:
-        validate_report(report)
-        native = Path(report["environment"]["native_module"]).resolve()
-        require(
-            native.is_relative_to(package.resolve() / "dal"),
-            "reported native module is outside selected build",
-        )
-        require(
-            hashlib.sha256(native.read_bytes()).hexdigest()
-            == report["environment"]["native_sha256"],
-            "reported native module hash changed",
-        )
-    return report
 
 
 def collect(suite, packages, sample_count, output, **worker_options):
@@ -231,28 +235,43 @@ def evaluate(base, head, samples, rounds, threshold):
     return evaluate_samples(values["base"], values["head"], samples, rounds, threshold)
 
 
+def round_evidence(base_values, head_values, samples, rounds, threshold):
+    round_minima = [
+        (
+            min(base_values[i * samples : (i + 1) * samples]),
+            min(head_values[i * samples : (i + 1) * samples]),
+        )
+        for i in range(rounds)
+    ]
+    deltas = [100 * (h - b) / b for b, h in round_minima]
+    # A minimum from each side can come from different load conditions. Require
+    # the slowdown in the interleaved process pairs as well as both minima.
+    paired_exceedances = [
+        sum(
+            100 * head_values[i] > (100 + threshold) * base_values[i]
+            for i in range(start, start + samples)
+        )
+        for start in range(0, samples * rounds, samples)
+    ]
+    return round_minima, deltas, paired_exceedances
+
+
+def format_regression_failure(name, threshold, deltas, paired_exceedances, samples):
+    return (
+        f"{name}: every confirmation round exceeds +{threshold:g}% "
+        f"({', '.join(f'{x:+.2f}%' for x in deltas)}); "
+        f"paired support {', '.join(str(count) for count in paired_exceedances)}/{samples}"
+    )
+
+
 def evaluate_samples(base, head, samples, rounds, threshold):
     rows, failures = [], []
     required_pairs = (9 * samples + 9) // 10
     for name in sorted(base):
         base_values, head_values = base[name], head[name]
-        round_minima = [
-            (
-                min(base_values[i * samples : (i + 1) * samples]),
-                min(head_values[i * samples : (i + 1) * samples]),
-            )
-            for i in range(rounds)
-        ]
-        deltas = [100 * (h - b) / b for b, h in round_minima]
-        # A minimum from each side can come from different load conditions. Require
-        # the slowdown in the interleaved process pairs as well as both minima.
-        paired_exceedances = [
-            sum(
-                100 * head_values[i] > (100 + threshold) * base_values[i]
-                for i in range(start, start + samples)
-            )
-            for start in range(0, samples * rounds, samples)
-        ]
+        round_minima, deltas, paired_exceedances = round_evidence(
+            base_values, head_values, samples, rounds, threshold
+        )
         minima_exceed = all(100 * h > (100 + threshold) * b for b, h in round_minima)
         confirmed = minima_exceed and all(
             count >= required_pairs for count in paired_exceedances
@@ -272,9 +291,7 @@ def evaluate_samples(base, head, samples, rounds, threshold):
         )
         if confirmed:
             failures.append(
-                f"{name}: every confirmation round exceeds +{threshold:g}% "
-                f"({', '.join(f'{x:+.2f}%' for x in deltas)}); "
-                f"paired support {', '.join(str(count) for count in paired_exceedances)}/{samples}"
+                format_regression_failure(name, threshold, deltas, paired_exceedances, samples)
             )
     return rows, failures
 

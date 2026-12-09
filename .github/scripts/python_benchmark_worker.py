@@ -33,17 +33,20 @@ def verify_package_sources(root, before):
     for name, module in sys.modules.items():
         if name != "dal" and not name.startswith("dal."):
             continue
-        filename = getattr(module, "__file__", None)
-        if filename is None:
-            continue
-        path = Path(filename)
-        if not path.is_relative_to(root) or not path.resolve().is_relative_to(root):
-            raise ValueError(f"DAL import escaped the selected build: {path}")
-        if (
-            path.relative_to(root).as_posix() not in before
-            and not filename.endswith(tuple(EXTENSION_SUFFIXES))
-        ):
-            raise ValueError(f"DAL import has no Python package source: {path}")
+        verify_module_path(root, before, getattr(module, "__file__", None))
+
+
+def verify_module_path(root, sources, filename):
+    if filename is None:
+        return
+    path = Path(filename)
+    if not path.is_relative_to(root) or not path.resolve().is_relative_to(root):
+        raise ValueError(f"DAL import escaped the selected build: {path}")
+    if (
+        path.relative_to(root).as_posix() not in sources
+        and not filename.endswith(tuple(EXTENSION_SUFFIXES))
+    ):
+        raise ValueError(f"DAL import has no Python package source: {path}")
 
 
 def record_elapsed(output, started, package_root, sources_before):
@@ -85,6 +88,16 @@ def main():
     return run(args, started)
 
 
+def verify_dal_import(dal, package_root):
+    if not any(
+        str(dal._dal.__file__).endswith(suffix) for suffix in EXTENSION_SUFFIXES
+    ):
+        raise ValueError("DAL benchmark requires the compiled native extension")
+    for path in (dal.__file__, dal._dal.__file__):
+        if not Path(path).resolve().is_relative_to(package_root):
+            raise ValueError(f"DAL import escaped the selected build: {path}")
+
+
 def run(args, started):
     package = args.package.resolve()
     package_root = package / "dal"
@@ -96,13 +109,7 @@ def run(args, started):
     sys.path[:0] = [str(package), str(args.suite.resolve())]
     import dal
 
-    if not any(
-        str(dal._dal.__file__).endswith(suffix) for suffix in EXTENSION_SUFFIXES
-    ):
-        raise ValueError("DAL benchmark requires the compiled native extension")
-    for path in (dal.__file__, dal._dal.__file__):
-        if not Path(path).resolve().is_relative_to(package_root):
-            raise ValueError(f"DAL import escaped the selected build: {path}")
+    verify_dal_import(dal, package_root)
     from dal_benchmarks.cases import build_cases
     from dal_benchmarks.runner import main as run_benchmarks
 
