@@ -343,6 +343,7 @@ jobs:
             --head-root benchmark-baseline-aa \
             --output-dir benchmark-results/python-baseline-aa \
             --summary-file "$GITHUB_STEP_SUMMARY" \
+            --aa-diagnostic \
             --samples 10 --confirmation-rounds 2 --threshold-percent 4
 
       - name: Diagnose Python regression with head A/A
@@ -358,6 +359,7 @@ jobs:
             --base-root build/benchmark-head --head-root benchmark-head-aa \
             --output-dir benchmark-results/python-head-aa \
             --summary-file "$GITHUB_STEP_SUMMARY" \
+            --aa-diagnostic \
             --samples 10 --confirmation-rounds 2 --threshold-percent 4
 
       - name: Preserve Python binaries after a regression

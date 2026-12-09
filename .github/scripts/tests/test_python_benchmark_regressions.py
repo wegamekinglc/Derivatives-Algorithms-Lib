@@ -1,17 +1,21 @@
 """Fail-closed contracts for the Python-interface paired performance gate."""
 
-import copy
 import contextlib
+import copy
+import hashlib
 import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+import py_compile
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 from unittest import mock
 
 
@@ -50,7 +54,154 @@ def report(duration=100):
     }
 
 
+def aa_report(duration=100):
+    result = report(duration)
+    result["environment"]["dal_package_sha256"] = {"__init__.py": "initializer", "dal.py": "shim"}
+    return result
+
+
 class PythonBenchmarkRegressionTest(unittest.TestCase):
+    def run_aa(self, base, head, source_shas=("commit", "commit")):
+        calls = []
+        reports = {"base-build": iter(base), "head-build": iter(head)}
+
+        def worker(suite, package, output, inventory=False, *, aa_diagnostic=False):
+            self.assertTrue(aa_diagnostic)
+            calls.append(output)
+            if inventory:
+                row = report()["results"][0]
+                return [{key: row[key] for key in ("name", "cpp_target", "workload")}]
+            return next(reports[package.parent.name])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for side in ("base", "head"):
+                (root / f"{side}-source/dal-python/benchmarks").mkdir(parents=True)
+            argv = [
+                "--base-root", str(root / "base-build"),
+                "--head-root", str(root / "head-build"),
+                "--base-source", str(root / "base-source"),
+                "--head-source", str(root / "head-source"),
+                "--output-dir", str(root / "results"),
+                "--summary-file", str(root / "workflow-summary.md"),
+                "--aa-diagnostic",
+            ]
+            with (
+                mock.patch.object(GATE, "build_configuration", return_value={}),
+                mock.patch.object(GATE, "source_sha", side_effect=source_shas),
+                mock.patch.object(GATE, "run_worker", side_effect=worker),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                exit_code = GATE.main(argv)
+            result = json.loads((root / "results/results.json").read_text())
+            summary = (root / "results/summary.md").read_text()
+            self.assertEqual((root / "workflow-summary.md").read_text(), summary)
+        return exit_code, result, summary, stdout.getvalue(), len(calls)
+
+    def test_aa_warns_when_base_is_slower_without_resampling(self):
+        base = [aa_report(1_050_000)] * 20
+        head = [aa_report(1_000_000)] * 20
+        head[9] = aa_report(1_050_000)
+        exit_code, result, summary, stdout, calls = self.run_aa(base, head)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(calls, 42)  # two inventories plus 20 base/head pairs
+        self.assertEqual(
+            result["aa_warnings"],
+            [
+                {
+                    "case": "case",
+                    "slower_arm": "base",
+                    "round_minima_ns": [[1_050_000, 1_000_000], [1_050_000, 1_000_000]],
+                    "round_delta_percent": [5.0, 5.0],
+                    "round_paired_exceedances": [9, 10],
+                    "required_paired_exceedances": 9,
+                }
+            ],
+        )
+        self.assertIn(
+            "| case | base | 1.050000, 1.050000 | 1.000000, 1.000000 | +5.00%, +5.00% | 9/10, 10/10 |",
+            summary,
+        )
+        self.assertIn("::warning::Python A/A timing imbalance for case (base arm slower)", stdout)
+
+    def test_aa_warns_when_head_is_slower(self):
+        exit_code, result, summary, stdout, calls = self.run_aa(
+            [aa_report(100)] * 20, [aa_report(105)] * 20
+        )
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(calls, 42)
+        warning, = result["aa_warnings"]
+        self.assertEqual(warning["slower_arm"], "head")
+        self.assertEqual(warning["round_minima_ns"], [[100, 105], [100, 105]])
+        self.assertIn("| case | head |", summary)
+        self.assertIn("::warning::Python A/A timing imbalance for case (head arm slower)", stdout)
+
+    def test_aa_requires_strict_threshold_and_nine_pairs_in_both_rounds(self):
+        for label, slower in (
+            ("at the threshold", [104] * 20),
+            ("one round", [105] * 10 + [100] * 10),
+            ("eight pairs in one round", [105] * 20),
+        ):
+            faster = [100] * 20
+            if label == "eight pairs in one round":
+                faster[8:10] = [105, 105]
+            for base, head in ((faster, slower), (slower, faster)):
+                with self.subTest(scenario=label, base=base, head=head):
+                    exit_code, result, summary, stdout, _ = self.run_aa(
+                        list(map(aa_report, base)), list(map(aa_report, head))
+                    )
+                    self.assertEqual(exit_code, 0)
+                    self.assertEqual(result["aa_warnings"], [])
+                    self.assertIn("Timing imbalance warnings: 0.", summary)
+                    self.assertNotIn("::warning::", stdout)
+
+    def test_aa_rejects_different_source_revisions_before_sampling(self):
+        exit_code, result, _, _, calls = self.run_aa([], [], ("base", "head"))
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(calls, 0)
+        self.assertEqual(result["aa_warnings"], [])
+        self.assertIn("same source revision", result["failures"][0])
+
+    def test_aa_rejects_incomparable_or_incomplete_samples(self):
+        for change, error in (
+            (lambda row: row["environment"].update(native_sha256="different"), "byte-identical"),
+            (lambda row: row["environment"]["suite_sha256"].update(other="different"), "incomparable suite_sha256"),
+            (lambda row: row["results"][0]["workload"].update(paths=1), "workload differs"),
+            (lambda row: row["results"][0]["samples_ns"].clear(), "incomplete samples"),
+            (lambda row: row["results"][0].update(status="failed"), "failed case"),
+        ):
+            with self.subTest(error=error):
+                head = aa_report(105)
+                change(head)
+                exit_code, result, summary, stdout, _ = self.run_aa(
+                    [aa_report(100)] * 20, [head] * 20
+                )
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["aa_warnings"], [])
+                self.assertIn(error, result["failures"][0])
+                self.assertIn(error, summary)
+                self.assertNotIn("::warning::", stdout)
+
+    def test_aa_rejects_a_missing_or_changed_package_identity_late_in_sampling(self):
+        for changed, reason in (
+            ({}, "missing DAL Python package sources"),
+            ({"__init__.py": "initializer", "dal.py": "changed"}, "differs from base sample 1 in dal.py"),
+        ):
+            with self.subTest(reason=reason):
+                base, head = [aa_report(100)] * 20, [aa_report(110)] * 20
+                head[-1] = aa_report(110)
+                head[-1]["environment"]["dal_package_sha256"] = changed
+                code, result, summary, stdout, _ = self.run_aa(base, head)
+                self.assertEqual((code, result["aa_warnings"]), (1, []))
+                self.assertIn(reason, summary)
+                self.assertNotIn("::warning::", stdout)
+
     @unittest.skipIf(sys.platform == "win32", "Linux workflow requires bash")
     def test_historical_suite_failure_is_retained_without_bypassing_required_workloads(self):
         workflow = (SCRIPTS.parent / "workflows/benchmarks.yml").read_text()
@@ -304,7 +455,7 @@ python3() {
                 GATE.run_worker(root, root, root, inventory=True)
 
     def test_first_introduction_compares_all_cases_and_propagates_regression_exit(self):
-        for head_duration, expected_exit in ((100, 0), (105, 1)):
+        for head_duration, expected_exit in ((95, 0), (100, 0), (105, 1)):
             calls = []
 
             def worker(suite, package, output, inventory=False):
@@ -341,6 +492,18 @@ python3() {
                 ):
                     self.assertEqual(GATE.main(argv), expected_exit)
                 result = json.loads((root / "results/results.json").read_text())
+                self.assertEqual(result["schema"], "dal.python-performance-gate/1")
+                self.assertEqual(
+                    set(result),
+                    {
+                        "schema", "status", "samples", "rounds", "threshold_percent",
+                        "comparisons", "failures", "builds", "baseline_has_suite",
+                        "environments", "raw_samples_ns", "retried_identical_binaries",
+                    },
+                )
+                rows, failures = GATE.evaluate([report()] * 20, [report(head_duration)] * 20, 10, 2, 4)
+                self.assertEqual(result["comparisons"], json.loads(json.dumps(rows)))
+                self.assertEqual(result["failures"], failures)
                 self.assertEqual(
                     result["status"], "passed" if expected_exit == 0 else "failed"
                 )
@@ -358,14 +521,21 @@ python3() {
                 )
 
     def test_relative_failure_retries_only_byte_identical_native_modules(self):
-        for identical, drift in ((True, False), (False, False), (True, True)):
-            with self.subTest(identical=identical, drift=drift), tempfile.TemporaryDirectory() as directory:
+        for identical, drift, retry_duration, expected_exit in (
+            (True, False, 100, 0),
+            (True, False, 105, 1),
+            (False, False, 100, 1),
+            (True, True, 100, 1),
+        ):
+            with self.subTest(identical=identical, drift=drift, retry_duration=retry_duration), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 calls = []
 
-                def measured(package, output):
+                def measured(package, output, retry_duration=retry_duration):
                     retry = "retry" in output.parts
-                    value = 100 if retry or package.parent.name == "base-build" else 105
+                    value = 100
+                    if package.parent.name == "head-build":
+                        value = retry_duration if retry else 105
                     result = report(value)
                     if package.parent.name == "head-build" and (not identical or (drift and retry)):
                         result["environment"]["native_sha256"] = "changed"
@@ -400,7 +570,7 @@ python3() {
                     contextlib.redirect_stdout(io.StringIO()),
                     contextlib.redirect_stderr(io.StringIO()),
                 ):
-                    self.assertEqual(GATE.main(argv), 0 if identical and not drift else 1)
+                    self.assertEqual(GATE.main(argv), expected_exit)
                 result = json.loads((root / "results/results.json").read_text())
                 self.assertEqual(result["retried_identical_binaries"], identical)
                 self.assertEqual(len(calls), 81 if identical else 41)
@@ -415,7 +585,8 @@ python3() {
                         )
                     else:
                         retry = json.loads((root / "results/retry/results.json").read_text())
-                        self.assertEqual(retry["status"], "passed")
+                        self.assertEqual(retry["status"], "failed" if expected_exit else "passed")
+                        self.assertEqual(result, retry)
                 else:
                     self.assertFalse((root / "results/initial-results.json").exists())
 
@@ -435,6 +606,7 @@ python3() {
             ["--confirmation-rounds", "1"],
             ["--threshold-percent", "nan"],
             ["--threshold-percent", "-1"],
+            ["--aa-diagnostic", "--retry-identical-binaries"],
         ):
             with (
                 contextlib.redirect_stderr(io.StringIO()),
@@ -519,6 +691,7 @@ python3() {
         ):
             self.assertIn(flag, gate)
         self.assertNotIn("continue-on-error", gate)
+        self.assertNotIn("--aa-diagnostic", gate)
         for step in (
             "Compare base and head performance",
             "Diagnose Python regression with baseline A/A",
@@ -532,6 +705,243 @@ python3() {
         self.assertIn(
             "if: always()", job.split("- name: Upload benchmark evidence", 1)[1]
         )
+
+    @unittest.skipIf(sys.platform == "win32", "Linux workflow requires bash")
+    def test_workflow_runs_one_aa_diagnostic_for_each_original_build(self):
+        workflow = (SCRIPTS.parent / "workflows/benchmarks.yml").read_text()
+        for label, source, build in (
+            ("baseline", "benchmark-base", "benchmark-base/build/benchmark-base"),
+            ("head", ".", "build/benchmark-head"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                original = root / build
+                package = original / "dal-python/dal"
+                package.mkdir(parents=True)
+                (package / "module.so").write_bytes(b"native module")
+                (original / "CMakeCache.txt").write_text("cache")
+                step = workflow.split(f"- name: Diagnose Python regression with {label} A/A", 1)[1]
+                step = step.split("      - name:", 1)[0]
+                self.assertIn("steps.python-performance.outcome == 'failure'", step)
+                script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+                stub = "python3() { printf '%s\\n' \"$@\"; }\n"
+                summary = str(root / "summary.md")
+                completed = subprocess.run(
+                    ["bash", "-e", "-c", stub + script],
+                    cwd=root,
+                    env={**os.environ, "GITHUB_STEP_SUMMARY": summary},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                control = f"benchmark-{label}-aa"
+                self.assertEqual(
+                    completed.stdout.splitlines(),
+                    [
+                        ".github/scripts/check_python_benchmark_regressions.py",
+                        "--base-source", source, "--head-source", source,
+                        "--base-root", build, "--head-root", control,
+                        "--output-dir", f"benchmark-results/python-{label}-aa",
+                        "--summary-file", summary, "--aa-diagnostic",
+                        "--samples", "10", "--confirmation-rounds", "2", "--threshold-percent", "4",
+                    ],
+                )
+                self.assertEqual((root / control / "dal-python/dal/module.so").read_bytes(), b"native module")
+                self.assertEqual((root / control / "CMakeCache.txt").read_text(), "cache")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "requires a Linux C compiler")
+class PythonAAPackageIdentityTest(unittest.TestCase):
+    def setUp(self):
+        include = Path(sysconfig.get_path("include"))
+        if not (include / "Python.h").is_file():
+            self.skipTest("requires Python development headers")
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        extension = self.root / ("_dal" + sysconfig.get_config_var("EXT_SUFFIX"))
+        subprocess.run(
+            ["cc", "-shared", "-fPIC", "-I", str(include), "-x", "c", "-", "-o", str(extension)],
+            input=textwrap.dedent("""
+                #include <Python.h>
+                static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_dal"};
+                PyMODINIT_FUNC PyInit__dal(void) { return PyModule_Create(&module); }
+            """),
+            text=True,
+            check=True,
+        )
+        self.extension = extension
+
+    def prepare_builds(self, label):
+        source = self.root / "benchmark-base" if label == "baseline" else self.root
+        original = source / f"build/benchmark-{'base' if label == 'baseline' else 'head'}"
+        control = self.root / f"benchmark-{label}-aa"
+        package = original / "dal-python/dal"
+        package.mkdir(parents=True)
+        shutil.copyfile(self.extension, package / self.extension.name)
+        (package / "__init__.py").write_text(
+            'from . import _dal\nfrom .api import sample\n__version__ = "fixture"\n'
+        )
+        (package / "api.py").write_text("from .dal import duration\ndef sample(): return duration()\n")
+        (package / "dal.py").write_text("def duration(): return 100\n")
+        (original / "CMakeCache.txt").write_text(
+            f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n"
+            "CMAKE_BUILD_TYPE:STRING=Release\nDAL_BUILD_PYTHON:BOOL=ON\n"
+        )
+        shutil.copytree(original, control)
+        suite = source / "dal-python/benchmarks/dal_benchmarks"
+        suite.mkdir(parents=True)
+        (suite / "cases.py").write_text(
+            "class Case:\n"
+            f"    def description(self): return {self.description()!r}\n"
+            "def build_cases(smoke): return [Case()]\n"
+        )
+        (suite / "runner.py").write_text(textwrap.dedent("""
+            import hashlib
+            import json
+            import os
+            import sys
+            from pathlib import Path
+            import dal
+            from .cases import build_cases
+
+            def main(argv):
+                duration = dal.sample()
+                native = Path(dal._dal.__file__)
+                row = build_cases(smoke=False)[0].description()
+                row.update(status="passed", samples_ns=[duration], min_ns=duration)
+                report = {
+                    "schema": "dal.python-benchmarks/1", "profile": "full",
+                    "status": "passed", "samples": 1, "warmups": 2, "results": [row],
+                    "environment": {
+                        "suite_sha256": {"runner.py": "fixture"},
+                        "native_module": str(native),
+                        "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
+                        "dal_version": dal.__version__,
+                        "python": sys.version,
+                        "thread_environment": {"DAL_NUM_THREADS": os.environ["DAL_NUM_THREADS"]},
+                    },
+                }
+                (Path(argv[-1]) / "results.json").write_text(json.dumps(report))
+                return 0
+        """))
+        return source, original, control
+
+    @staticmethod
+    def description():
+        row = report()["results"][0]
+        return {key: row[key] for key in ("name", "cpp_target", "workload")}
+
+    def run_diagnostic(self, source, original, control):
+        output = control / "gate"
+        argv = [
+            "--aa-diagnostic",
+            "--base-source", str(source), "--head-source", str(source),
+            "--base-root", str(original), "--head-root", str(control),
+            "--output-dir", str(output),
+        ]
+        with (
+            mock.patch.object(GATE, "source_sha", return_value="same-commit"),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            status = GATE.main(argv)
+        return status, json.loads((output / "results.json").read_text()), stdout.getvalue()
+
+    def test_aa_rejects_wrapper_difference_with_the_same_version_and_native_extension(self):
+        source, original, control = self.prepare_builds("head")
+        wrapper = control / "dal-python/dal/api.py"
+        wrapper.write_text(wrapper.read_text() + "\ndef sample(): return duration() + 10\n")
+        status, result, stdout = self.run_diagnostic(source, original, control)
+
+        self.assertEqual((status, result["status"], result["aa_warnings"]), (1, "failed", []), stdout)
+        self.assertIn("DAL Python package sources", result["failures"][0])
+        self.assertIn("api.py", (control / "gate/summary.md").read_text())
+        self.assertNotIn("::warning::", stdout)
+
+    def test_aa_rejects_source_replaced_inside_a_measured_worker(self):
+        source, original, control = self.prepare_builds("head")
+        wrapper = control / "dal-python/dal/api.py"
+        original_bytes = wrapper.read_bytes()
+        wrapper.with_suffix(".next").write_bytes(original_bytes)
+        wrapper.write_text(wrapper.read_text() + textwrap.dedent("""
+
+            from pathlib import Path
+            def sample():
+                # Keep executing the imported function after replacing its source.
+                Path(__file__).with_suffix(".next").replace(__file__)
+                return duration() + 20
+        """))
+        status, result, stdout = self.run_diagnostic(source, original, control)
+
+        self.assertEqual(wrapper.read_bytes(), original_bytes)
+        self.assertEqual(
+            (status, result["status"], result["aa_warnings"]), (1, "failed", []),
+            f"{result.get('raw_samples_ns')}\n{stdout}",
+        )
+        self.assertNotIn("::warning::", stdout)
+        raw = control / "gate/raw"
+        self.assertEqual(sorted(path.name for path in raw.iterdir()), ["01-base", "01-head"])
+        rejected = json.loads((raw / "01-head/results.json").read_text())
+        self.assertEqual(rejected["status"], "failed")
+        self.assertEqual(rejected["error"], "DAL Python package sources changed during sampling: api.py")
+        self.assertEqual(rejected["results"][0]["samples_ns"], [120])
+        self.assertNotIn("dal_package_sha256", rejected["environment"])
+        self.assertIn(
+            "DAL Python package sources changed during sampling: api.py",
+            (raw / "01-head/worker.log").read_text(),
+        )
+
+    def test_workflow_workers_load_matching_sources_from_each_build_with_stale_cache(self):
+        workflow = (SCRIPTS.parent / "workflows/benchmarks.yml").read_text()
+        (self.root / ".github").mkdir()
+        (self.root / ".github/scripts").symlink_to(SCRIPTS, target_is_directory=True)
+        for label in ("baseline", "head"):
+            with self.subTest(label=label):
+                source, original, control = self.prepare_builds(label)
+                subprocess.run(["git", "init", "-q", str(source)], check=True)
+                subprocess.run(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                     "commit", "-qm", "Fixture", "--allow-empty"],
+                    cwd=source, check=True,
+                )
+                generated = control / "dal-python/dal/dal.py"
+                original_bytes = generated.read_bytes()
+                generated.write_text("def duration(): return 200\n")
+                cached = py_compile.compile(
+                    str(generated), doraise=True,
+                    invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+                )
+                generated.write_bytes(original_bytes)
+                step = workflow.split(f"- name: Diagnose Python regression with {label} A/A", 1)[1]
+                step = step.split("      - name:", 1)[0]
+                script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+                completed = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=self.root,
+                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(self.root / "summary.md")},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                output = self.root / f"benchmark-results/python-{label}-aa"
+                result = json.loads((output / "results.json").read_text())
+                self.assertEqual(result["aa_warnings"], [])
+                self.assertEqual(len(list((output / "raw").glob("*/results.json"))), 40)
+                for side, build in (("base", original), ("head", control)):
+                    env = result["environments"][side]
+                    package = build / "dal-python/dal"
+                    self.assertEqual(Path(env["native_module"]).parent, package)
+                    self.assertEqual(
+                        env["dal_package_sha256"],
+                        {
+                            name: hashlib.sha256((package / name).read_bytes()).hexdigest()
+                            for name in ("__init__.py", "api.py", "dal.py")
+                        },
+                    )
+                    self.assertEqual(result["raw_samples_ns"][side]["case"], [100] * 20)
+                self.assertTrue(Path(cached).is_file())
 
 
 if __name__ == "__main__":
