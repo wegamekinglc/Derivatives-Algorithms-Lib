@@ -67,12 +67,13 @@ $$
 The library evaluates these via `Distribution::BlackOpt(F, \nu, K, type)`. The
 `OptionType_` argument selects `CALL`, `PUT`, or `STRADDLE` (aliases `C`, `P`, `V`);
 `STRADDLE` is priced as $C + P$, equivalently $F\,(1 - 2\Phi(-d_{+})) + K\,(1 - 2\Phi(d_{-}))$.
-Two degenerate cases short-circuit the formula and return the intrinsic
-$\max(0, F - K)$ / $\max(0, K - F)$ / $|F - K|$ directly: when $\nu = 0$ (no uncertainty),
-and when $F \cdot K \le 0$ (either input is zero or the inputs have opposite signs).
-The supported lognormal domain is $F>0$ and $K>0$; both-negative inputs are outside
-that domain even though their positive product does not trigger the fallback. This
-domain restriction belongs to Black only; it does not apply to Bachelier.
+The kernel returns intrinsic value
+$\max(0, F - K)$ / $\max(0, K - F)$ / $|F - K|$ when `IsZero(ν)` holds.
+For finite $F$ and $K$, it also returns intrinsic value when either input is
+zero or their signs differ. The supported
+lognormal domain is $F>0$ and $K>0$. Positive pairs enter the formula regardless
+of the size of their product. Both-negative pairs are outside the supported
+domain and retain the `IsPositive(F * K)` test for entering the formula.
 
 ## The Bachelier (Normal) Closed Form
 
@@ -155,12 +156,35 @@ contracts differ.
 
 ### Black inversion
 
-A price exactly at intrinsic returns $\nu=0$ before setting up the logarithmic solve. Otherwise, Black solves in the log-volatility
-coordinate $x=\ln\nu$, so $\nu=\exp(x)$ remains positive. A positive guess becomes $\ln g$; otherwise the
-initial coordinate is $-1.5$. `Brent_` accepts either a residual magnitude below
-$10^{-10}\max(1,\text{price})$ or a coordinate-bracket width below
-$10^{-10}\max(1,|F|)$. The solve has a 30-evaluation budget. A price below the
-option's intrinsic value is rejected before iteration.
+A price below intrinsic is rejected before iteration. A price exactly at
+intrinsic returns $\nu=0$. For a higher price, Black solves in the log-volatility
+coordinate $x=\ln\nu$, starting at $\ln g$ for a positive guess $g$ and at
+$-1.5$ otherwise.
+
+For finite positive $F$ and $K$ and a finite quote $p$, the quote must be
+strictly below the limiting price ($F$ for a call, $K$ for a put, and $F+K$
+for a straddle). The search and solve share a budget of 100 trial iterations.
+Brent uses the normalized residual $(V(\exp(x))-p)/S$, where
+$S=\max(F,K,p)$. It compares residual signs directly and falls back to
+bisection if interpolation produces a non-finite trial coordinate. If the
+trial price overflows to positive infinity, the solver reprices with scaled
+inputs to obtain a positive residual for updating the bracket.
+
+Acceptance requires a finite volatility and a repricing error measured in the
+original price units. With time value $q=p-\text{intrinsic}$ and double-precision
+machine epsilon $\epsilon$, the solver accepts a trial whose absolute error is
+at most $\min(q/4,\max(10^{-10}q,\epsilon p))$. When the log-volatility bracket
+narrows to $4\epsilon\max(1,|x|)$ or less, the solver can return the best trial
+by absolute repricing error if that error is at most $\min(q/4,4\epsilon S)$.
+Both tolerances cap the allowed error at a quarter of the quoted time value.
+
+A quote at or above the limiting price, an unsuccessful stalled search, or
+exhaustion of the trial budget raises `exhausted iterations in BlackIV`.
+The same error is raised if the trial volatility is non-finite or the
+normalized residual is non-finite or rounds to zero before the price check
+passes. Inputs outside the finite positive forward and strike path or with a
+non-finite quote use the 30-iteration compatibility solver after the intrinsic
+checks.
 
 ### Bachelier inversion
 
