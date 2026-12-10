@@ -157,7 +157,7 @@ namespace Dal {
             // BlackOpt combines terms at forward and strike scale, even for a much smaller premium.
             const double priceResolution = min(maxPriceError, 4.0 * EPS * scale);
             static const int MAX_ITERATIONS = 100;
-            Brent_ task(logGuess);
+            auto task = Brent_::WithSafeResiduals(logGuess);
             double bestVol = 0.0;
             double bestError = std::numeric_limits<double>::infinity();
             for (int i = 0; i < MAX_ITERATIONS; ++i) {
@@ -169,7 +169,12 @@ namespace Dal {
                 const double absError = std::abs(error);
                 if (absError <= priceTolerance)
                     return vol;
-                const double residual = error / scale;
+                double residual = error / scale;
+                if (error == std::numeric_limits<double>::infinity()) {
+                    // An overflowing trial is above the finite quote. Recover its residual at a safe scale.
+                    const double scaledError = BlackOpt(fwd / scale, vol, strike / scale, type) - price / scale;
+                    residual = max(EPS, scaledError);
+                }
                 if (!std::isfinite(residual) || residual == 0.0)
                     break;
                 if (absError < bestError) {
