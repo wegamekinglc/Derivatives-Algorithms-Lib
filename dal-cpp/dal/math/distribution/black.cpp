@@ -151,21 +151,37 @@ namespace Dal {
             const double scale = max(fwd, max(strike, price));
             const double timeValue = price - intrinsic;
             // Permit roundoff in the total premium without accepting a material fraction of time value.
-            const double roundoff = std::numeric_limits<double>::epsilon() * price;
-            const double priceTolerance = min(0.25 * timeValue, max(1.0e-10 * timeValue, roundoff));
+            static constexpr double EPS = std::numeric_limits<double>::epsilon();
+            const double maxPriceError = 0.25 * timeValue;
+            const double priceTolerance = min(maxPriceError, max(1.0e-10 * timeValue, EPS * price));
+            // BlackOpt combines terms at forward and strike scale, even for a much smaller premium.
+            const double priceResolution = min(maxPriceError, 4.0 * EPS * scale);
             static const int MAX_ITERATIONS = 100;
             Brent_ task(logGuess);
+            double bestVol = 0.0;
+            double bestError = std::numeric_limits<double>::infinity();
             for (int i = 0; i < MAX_ITERATIONS; ++i) {
-                const double vol = exp(task.NextX());
+                const double logVol = task.NextX();
+                const double vol = exp(logVol);
                 if (!std::isfinite(vol))
                     break;
                 const double error = pricer(vol) - price;
-                if (std::abs(error) <= priceTolerance)
+                const double absError = std::abs(error);
+                if (absError <= priceTolerance)
                     return vol;
                 const double residual = error / scale;
                 if (!std::isfinite(residual) || residual == 0.0)
                     break;
+                if (absError < bestError) {
+                    bestVol = vol;
+                    bestError = absError;
+                }
                 task.PutY(residual);
+                if (task.BracketWidth() <= 4.0 * EPS * max(1.0, std::abs(logVol))) {
+                    if (bestError <= priceResolution)
+                        return bestVol;
+                    break;
+                }
             }
             THROW("exhausted iterations in BlackIV");
         }
