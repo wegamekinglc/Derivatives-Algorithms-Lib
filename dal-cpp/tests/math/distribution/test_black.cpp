@@ -124,6 +124,24 @@ TEST(DistributionTest, TestBlackStraddleIVAtPriceResolution) {
     }
 }
 
+TEST(DistributionTest, TestBlackDeepOutOfTheMoneyIV) {
+    const OptionType_ call("Call");
+    const double vol = 0.025;
+    const double price = Distribution::BlackOpt(100.0, vol, 200.0, call);
+    ASSERT_NEAR(price / 2.1647059319773522e-170, 1.0, 1e-8);
+    CheckBlackRoundTrip(100.0, 200.0, call, price, vol);
+}
+
+TEST(DistributionTest, TestBlackLargeStraddleIVWithOverflowingTrials) {
+    const OptionType_ straddle("Straddle");
+    const double forward = 1e308;
+    const double vol = 2.0;
+    const double price = Distribution::BlackOpt(forward, vol, forward, straddle);
+    ASSERT_NEAR(price / forward, 1.3653789842741716, 1e-12);
+    ASSERT_TRUE(std::isinf(Distribution::BlackOpt(forward, 4.0, forward, straddle)));
+    CheckBlackRoundTrip(forward, forward, straddle, price, vol);
+}
+
 TEST(DistributionTest, TestBlackSmallPositiveAtmPrice) {
     const double vol = 0.2;
     for (double scale : {1e-7, 1e-10, 1e-200}) {
