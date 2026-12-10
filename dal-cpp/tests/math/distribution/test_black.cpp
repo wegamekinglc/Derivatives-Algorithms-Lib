@@ -6,9 +6,12 @@
 
 #include <cmath>
 #include <limits>
+#include <string>
 
 #include <dal/platform/platform.hpp>
 
+#include <dal/math/aad/native.hpp>
+#include <dal/math/aad/recording.hpp>
 #include <dal/math/analytics/vanilla.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/operators.hpp>
@@ -16,6 +19,18 @@
 using namespace Dal;
 
 namespace {
+    double BlackAtmOracle(double forward, double vol) {
+        return forward * std::erf(vol / (2.0 * std::sqrt(2.0)));
+    }
+
+    void CheckBlackRoundTrip(double forward, double strike, const OptionType_& type, double price, double vol, double guess = 0.0) {
+        const double implied = Distribution::BlackIV(forward, strike, type, price, guess);
+        ASSERT_NEAR(implied, vol, 1e-6);
+        const double repriced = Distribution::BlackOpt(forward, implied, strike, type);
+        const double timeValue = price - type.Payout(forward, strike);
+        ASSERT_NEAR((repriced - price) / timeValue, 0.0, 5e-6);
+    }
+
     double BachelierOracleFromMoneyness(double moneyness, double vol, const OptionType_& type) {
         const double d = moneyness / vol;
         const double cdf = 0.5 * std::erfc(-d / std::sqrt(2.0));
@@ -85,6 +100,105 @@ TEST(DistributionTest, TestBlackIntrinsicHasZeroImpliedVol) {
         ASSERT_DOUBLE_EQ(Distribution::BlackIV(100.0, 1000000.0, type, price, 0.5), 0.0);
     }
     ASSERT_DOUBLE_EQ(AAD::BlackScholesIVol(100.0, 1000000.0, 0.0, 4.0), 0.0);
+}
+
+TEST(DistributionTest, TestBlackSmallPositiveAtmPrice) {
+    const double vol = 0.2;
+    for (double scale : {1e-7, 1e-10, 1e-200}) {
+        for (const OptionType_& type : {OptionType_("Call"), OptionType_("Put"), OptionType_("Straddle")}) {
+            SCOPED_TRACE(testing::Message() << scale << " " << type.String());
+            const double expected = BlackAtmOracle(scale, vol) * (type.Switch() == OptionType_::Value_::STRADDLE ? 2.0 : 1.0);
+            const double price = Distribution::BlackOpt(scale, vol, scale, type);
+            ASSERT_NEAR(price / expected, 1.0, 1e-10);
+            ASSERT_DOUBLE_EQ(Distribution::BlackOpt(scale, 0.0, scale, type), 0.0);
+        }
+    }
+}
+
+TEST(DistributionTest, TestBlackSmallPositiveAtmIV) {
+    const double vol = 0.2;
+    for (double scale : {1e-10, 1e-7, 1e-200}) {
+        for (const OptionType_& type : {OptionType_("Call"), OptionType_("Put"), OptionType_("Straddle")}) {
+            SCOPED_TRACE(testing::Message() << scale << " " << type.String());
+            const double expected = BlackAtmOracle(scale, vol) * (type.Switch() == OptionType_::Value_::STRADDLE ? 2.0 : 1.0);
+            ASSERT_NO_FATAL_FAILURE(CheckBlackRoundTrip(scale, scale, type, expected, vol));
+            ASSERT_NO_FATAL_FAILURE(CheckBlackRoundTrip(scale, scale, type, Distribution::BlackOpt(scale, vol, scale, type), vol));
+        }
+    }
+    const double tiny = 1e-200;
+    CheckBlackRoundTrip(tiny, tiny, OptionType_("Call"), BlackAtmOracle(tiny, vol), vol, 0.65);
+}
+
+TEST(DistributionTest, TestBlackSmallPositiveOffAtmIV) {
+    const double forward = 1e-10;
+    const double strike = 1.2e-10;
+    const OptionType_ put("Put");
+    const double normalStrike = strike / forward;
+    for (double vol : {0.2, 0.032}) {
+        SCOPED_TRACE(vol);
+        const double dMinus = -std::log(normalStrike) / vol - 0.5 * vol;
+        const double cdfMinus = 0.5 * std::erfc(-dMinus / std::sqrt(2.0));
+        const double cdfPlus = 0.5 * std::erfc(-(dMinus + vol) / std::sqrt(2.0));
+        const double timeValue = forward * (cdfPlus - normalStrike * cdfMinus);
+        ASSERT_NO_FATAL_FAILURE(CheckBlackRoundTrip(forward, strike, put, (strike - forward) + timeValue, vol));
+    }
+}
+
+TEST(DistributionTest, TestBlackSmallPositiveUnattainableQuote) {
+    ASSERT_THROW(
+        {
+            try {
+                Distribution::BlackIV(1e-10, 1e-10, OptionType_("Call"), 2e-10);
+            } catch (const Dal::Exception_& error) {
+                EXPECT_NE(std::string(error.what()).find("exhausted iterations in BlackIV"), std::string::npos);
+                throw;
+            }
+        },
+        Dal::Exception_);
+}
+
+TEST(DistributionTest, TestBlackLegacyPriceBoundaries) {
+    const double vol = 0.2;
+    const OptionType_ call("Call"), put("Put"), straddle("Straddle");
+    for (const OptionType_& type : {call, put, straddle}) {
+        const double expected = BlackAtmOracle(-1.0, vol) * (type.Switch() == OptionType_::Value_::STRADDLE ? 2.0 : 1.0);
+        const double negativePrice = Distribution::BlackOpt(-1.0, vol, -1.0, type);
+        ASSERT_NEAR(negativePrice / expected, 1.0, 1e-10);
+        ASSERT_DOUBLE_EQ(Distribution::BlackOpt(-1e-8, vol, -1e-8, type), 0.0);
+        ASSERT_DOUBLE_EQ(Distribution::BlackIV(-1.0, -1.0, type, 0.0), 0.0);
+        ASSERT_THROW(Distribution::BlackIV(-1.0, -1.0, type, negativePrice), Dal::Exception_);
+        for (double strike : {80.0, 100.0, 120.0})
+            ASSERT_DOUBLE_EQ(Distribution::BlackOpt(100.0, 0.0, strike, type), type.Payout(100.0, strike));
+    }
+    ASSERT_DOUBLE_EQ(Distribution::BlackOpt(0.0, vol, 1.0, put), 1.0);
+    ASSERT_DOUBLE_EQ(Distribution::BlackOpt(1.0, vol, -1.0, call), 2.0);
+}
+
+TEST(DistributionTest, TestBlackSmallPositiveAadVega) {
+    const double forward = 1e-10;
+    const double vol = 0.2;
+    AAD::RecordingScope_ recording;
+    AAD::Number_ activeVol;
+    recording.RegisterInput(activeVol, vol);
+    recording.StartRecording();
+    const AAD::Number_ atm = forward;
+    auto price = Distribution::BlackOpt(atm, activeVol, atm, OptionType_("Call"));
+    ASSERT_NEAR(Value(price) / BlackAtmOracle(forward, vol), 1.0, 1e-10);
+    recording.FinishRecording();
+    AAD::NativeOperations_::SetSeed(price, 1.0, 0);
+    recording.Reverse();
+    ASSERT_NEAR(AAD::NativeOperations_::ReadAdjoint(activeVol, 0) / (forward * NPDF(vol / 2.0)), 1.0, 1e-10);
+    recording.Close();
+}
+
+TEST(DistributionTest, TestBlackSmallPositiveAnnualizedRoundTrip) {
+    const double forward = 1e-10;
+    const double maturity = 0.25;
+    const double annualVol = 0.4;
+    const double price = BlackAtmOracle(forward, 0.2);
+    ASSERT_NEAR(AAD::BlackScholes(forward, forward, annualVol, maturity) / price, 1.0, 1e-10);
+    ASSERT_NEAR(AAD::BlackScholesIVol(forward, forward, price, maturity), annualVol, 1e-6);
+    ASSERT_THROW(AAD::BlackScholesIVol(forward, forward, price, 0.0), Dal::Exception_);
 }
 
 TEST(DistributionTest, TestZeroVolGreeksUseDistributionLimits) {
