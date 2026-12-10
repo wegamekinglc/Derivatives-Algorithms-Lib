@@ -102,6 +102,28 @@ TEST(DistributionTest, TestBlackIntrinsicHasZeroImpliedVol) {
     ASSERT_DOUBLE_EQ(AAD::BlackScholesIVol(100.0, 1000000.0, 0.0, 4.0), 0.0);
 }
 
+TEST(DistributionTest, TestBlackStraddleIVAtPriceResolution) {
+    const OptionType_ straddle("Straddle");
+    const double forward = 100.0;
+    struct Quote_ {
+        double strike_;
+        double vol_;
+        double price_;
+    };
+    const Quote_ quotes[] = {{132.27513227513228, 0.070710678118654766, 32.275273468213769},
+                             {161.29032258064515, 0.094868329805051388, 61.290323624295198},
+                             {161.29032258064515, 0.11401754250991381, 61.290409061133502}};
+    for (const auto& quote : quotes) {
+        SCOPED_TRACE(testing::Message() << quote.strike_ << " " << quote.vol_);
+        const double modelPrice = Distribution::BlackOpt(forward, quote.vol_, quote.strike_, straddle);
+        for (double price : {modelPrice, quote.price_}) {
+            const double implied = Distribution::BlackIV(forward, quote.strike_, straddle, price);
+            ASSERT_NEAR(implied, quote.vol_, 2e-9);
+            ASSERT_NEAR(Distribution::BlackOpt(forward, implied, quote.strike_, straddle), price, 2e-12);
+        }
+    }
+}
+
 TEST(DistributionTest, TestBlackSmallPositiveAtmPrice) {
     const double vol = 0.2;
     for (double scale : {1e-7, 1e-10, 1e-200}) {
