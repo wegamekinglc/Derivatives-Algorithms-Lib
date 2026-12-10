@@ -16,26 +16,31 @@
 namespace Dal {
     namespace Distribution {
         namespace {
-            // Black maps the solver coordinate through exp. Bachelier uses a separate finite bracket below.
-            template <class Pricer_, class GuessTransform_, class VolTransform_>
-            double SolveIV(double fwd,
-                           double price,
-                           const char* caller,
-                           Pricer_ pricer,
-                           GuessTransform_ guessTransform,
-                           VolTransform_ volTransform,
-                           double guess) {
+            template <class Pricer_>
+            double SolveLegacyBlackIV(double fwd, double price, Pricer_ pricer, double logGuess) {
                 static const int MAX_ITERATIONS = 30;
                 static const double TOL = 1.0e-10;
-                Brent_ task(guessTransform(guess, fwd));
+                Brent_ task(logGuess);
                 Converged_ done(TOL * max(1.0, std::abs(fwd)), TOL * max(1.0, price));
                 for (int i = 0; i < MAX_ITERATIONS; ++i) {
-                    const double vol = volTransform(task.NextX());
-                    if (done(task, pricer(vol) - price)) {
+                    const double vol = exp(task.NextX());
+                    if (done(task, pricer(vol) - price))
                         return vol;
-                    }
                 }
-                THROW("exhausted iterations in " + String_(caller));
+                THROW("exhausted iterations in BlackIV");
+            }
+
+            double BlackUpperPrice(double fwd, double strike, const OptionType_& type) {
+                switch (type.Switch()) {
+                case OptionType_::Value_::CALL:
+                    return fwd;
+                case OptionType_::Value_::PUT:
+                    return strike;
+                case OptionType_::Value_::STRADDLE:
+                    return fwd + strike;
+                default:
+                    THROW("invalid option type");
+                }
             }
 
             double BachelierResidual(double fwd, double strike, const OptionType_& type, double price, double vol) {
@@ -137,8 +142,32 @@ namespace Dal {
             if (price == intrinsic)
                 return 0.0;
             auto pricer = [&](double vol) { return BlackOpt(fwd, vol, strike, type); };
-            auto guessTransform = [](double g, double) { return g > 0.0 ? log(g) : -1.5; };
-            return SolveIV(fwd, price, "BlackIV", pricer, guessTransform, [](double x) { return exp(x); }, guess);
+            const double logGuess = guess > 0.0 ? log(guess) : -1.5;
+            if (!(fwd > 0.0 && strike > 0.0 && std::isfinite(fwd) && std::isfinite(strike) && std::isfinite(price)))
+                return SolveLegacyBlackIV(fwd, price, pricer, logGuess);
+
+            REQUIRE(price < BlackUpperPrice(fwd, strike, type), "exhausted iterations in BlackIV");
+
+            const double scale = max(fwd, max(strike, price));
+            const double timeValue = price - intrinsic;
+            // Permit roundoff in the total premium without accepting a material fraction of time value.
+            const double roundoff = std::numeric_limits<double>::epsilon() * price;
+            const double priceTolerance = min(0.25 * timeValue, max(1.0e-10 * timeValue, roundoff));
+            static const int MAX_ITERATIONS = 100;
+            Brent_ task(logGuess);
+            for (int i = 0; i < MAX_ITERATIONS; ++i) {
+                const double vol = exp(task.NextX());
+                if (!std::isfinite(vol))
+                    break;
+                const double error = pricer(vol) - price;
+                if (std::abs(error) <= priceTolerance)
+                    return vol;
+                const double residual = error / scale;
+                if (!std::isfinite(residual) || residual == 0.0)
+                    break;
+                task.PutY(residual);
+            }
+            THROW("exhausted iterations in BlackIV");
         }
 
         Vector_<> BlackGreeks(double fwd, double vol, double strike, const OptionType_& type) {
