@@ -42,10 +42,11 @@ namespace Dal {
         std::pair<double, double> a_, b_, c_;
         const double tol_;
         bool bisect_;
+        const bool safeResiduals_;
         double d_;
 
         friend class Brent_;
-        explicit BracketedBrent_(double tol) : tol_(tol), bisect_(false), d_(0.0) {}
+        BracketedBrent_(double tol, bool safeResiduals) : tol_(tol), bisect_(false), safeResiduals_(safeResiduals), d_(0.0) {}
 
         void Initialize(const std::pair<double, double>& low, const std::pair<double, double>& high);
 
@@ -64,8 +65,11 @@ namespace Dal {
         std::pair<double, double> knownPoint_;
         BracketedBrent_ engine_;
 
+        Brent_(double guess, double tol, double step_size, bool safeResiduals);
+
     public:
         explicit Brent_(double guess, double tol = Dal::EPSILON, double step_size = 0.0);
+        static Brent_ WithSafeResiduals(double guess, double tol = Dal::EPSILON, double step_size = 0.0);
         double NextX() override;
         void PutY(double y) override;
         [[nodiscard]] double BracketWidth() const override;

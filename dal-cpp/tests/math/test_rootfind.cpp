@@ -61,3 +61,31 @@ TEST(RootFinderTest, TestBracketedBrentWithNonBracketedInterval) {
     ASSERT_THROW(BracketedBrent_(std::make_pair(0.0, func(0.0)), std::make_pair(0.2, func(0.2)), 1e-8),
                  Exception_);
 }
+
+TEST(RootFinderTest, TestBrentPreservesSignsOfTinyResiduals) {
+    auto finder = Brent_::WithSafeResiduals(0.0, 1e-12, 1.0);
+    ASSERT_DOUBLE_EQ(finder.NextX(), 0.0);
+    finder.PutY(-2e-200);
+    ASSERT_DOUBLE_EQ(finder.NextX(), 1.0);
+    finder.PutY(-1e-200);
+    ASSERT_EQ(finder.BracketWidth(), Dal::INF);
+
+    const double upper = finder.NextX();
+    ASSERT_GT(upper, 1.0);
+    finder.PutY(1e-200);
+    const double candidate = finder.NextX();
+    finder.PutY(-0.5e-200);
+    ASSERT_NEAR(finder.BracketWidth(), upper - candidate, 1e-12);
+}
+
+TEST(RootFinderTest, TestBracketedBrentBisectsAfterNonFiniteInterpolation) {
+    auto finder = Brent_::WithSafeResiduals(0.0, 1e-12, 2.0);
+    ASSERT_DOUBLE_EQ(finder.NextX(), 0.0);
+    finder.PutY(-2e-200);
+    ASSERT_DOUBLE_EQ(finder.NextX(), 2.0);
+    finder.PutY(1e-200);
+    const double first = finder.NextX();
+    ASSERT_NEAR(first, 4.0 / 3.0, 1e-12);
+    finder.PutY(0.5e-200);
+    ASSERT_NEAR(finder.NextX(), first / 2.0, 1e-12);
+}

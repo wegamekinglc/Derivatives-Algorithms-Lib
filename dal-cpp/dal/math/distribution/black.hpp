@@ -12,7 +12,7 @@ namespace Dal {
     namespace Distribution {
         template <class T_>
         T_ BlackOpt(const T_& fwd, const T_& vol, const T_& strike, const OptionType_& type) {
-            if (IsZero(vol) || !IsPositive(fwd * strike))
+            if (IsZero(vol) || (!(fwd > 0.0 && strike > 0.0) && !IsPositive(fwd * strike)))
                 return type.Payout(fwd, strike);
             T_ dMinus = log(fwd / strike) / vol - 0.5 * vol;
             T_ dPlus = dMinus + vol;
