@@ -61,7 +61,7 @@ def aa_report(duration=100):
 
 
 class PythonBenchmarkRegressionTest(unittest.TestCase):
-    def run_aa(self, base, head, source_shas=("commit", "commit")):
+    def run_aa(self, base, head, source_shas=("commit", "commit"), *, threshold=None):
         calls = []
         reports = {"base-build": iter(base), "head-build": iter(head)}
 
@@ -86,6 +86,8 @@ class PythonBenchmarkRegressionTest(unittest.TestCase):
                 "--summary-file", str(root / "workflow-summary.md"),
                 "--aa-diagnostic",
             ]
+            if threshold is not None:
+                argv.extend(["--threshold-percent", threshold])
             with (
                 mock.patch.object(GATE, "build_configuration", return_value={}),
                 mock.patch.object(GATE, "source_sha", side_effect=source_shas),
@@ -159,6 +161,26 @@ class PythonBenchmarkRegressionTest(unittest.TestCase):
                     self.assertEqual(result["aa_warnings"], [])
                     self.assertIn("Timing imbalance warnings: 0.", summary)
                     self.assertNotIn("::warning::", stdout)
+
+    def test_aa_decimal_threshold_is_strict_in_both_directions(self):
+        faster = [aa_report(1_311_000)] * 20
+        for difference in (0, 1):
+            slower = [aa_report(1_312_311 + difference)] * 20
+            for base, head, slower_arm in (
+                (faster, slower, "head"),
+                (slower, faster, "base"),
+            ):
+                with self.subTest(difference=difference, slower_arm=slower_arm):
+                    code, result, _, stdout, _ = self.run_aa(base, head, threshold="0.1")
+                    self.assertEqual(code, 0)
+                    self.assertEqual(result["threshold_percent"], 0.1)
+                    self.assertEqual(result["failures"], [])
+                    self.assertEqual(len(result["aa_warnings"]), difference)
+                    self.assertEqual(stdout.count("::warning::"), difference)
+                    if difference:
+                        warning, = result["aa_warnings"]
+                        self.assertEqual(warning["slower_arm"], slower_arm)
+                        self.assertEqual(warning["round_paired_exceedances"], [10, 10])
 
     def test_aa_rejects_different_source_revisions_before_sampling(self):
         exit_code, result, _, _, calls = self.run_aa([], [], ("base", "head"))
@@ -310,6 +332,21 @@ python3() {
         rows, failures = GATE.evaluate(base, [report(104)] * 20, 10, 2, 4)
         self.assertEqual(failures, [])
         self.assertEqual(rows[0]["round_delta_percent"], [4.0, 4.0])
+
+    def test_decimal_threshold_applies_to_minima_and_pairs_independently(self):
+        base = [report(1_311_000)] * 20
+        head = [report(1_312_311)] + [report(1_312_312)] * 9
+        rows, failures = GATE.evaluate(base, head * 2, 10, 2, 0.1)
+        self.assertEqual(failures, [])
+        self.assertFalse(rows[0]["unconfirmed"])
+        self.assertEqual(rows[0]["round_paired_exceedances"], [9, 9])
+
+        base = ([report(1_310_000)] + base[:9]) * 2
+        head = ([report(1_312_000)] + [report(1_312_311)] * 9) * 2
+        rows, failures = GATE.evaluate(base, head, 10, 2, 0.1)
+        self.assertEqual(failures, [])
+        self.assertTrue(rows[0]["unconfirmed"])
+        self.assertEqual(rows[0]["round_paired_exceedances"], [1, 1])
 
     def test_fast_baseline_outlier_does_not_confirm_regression(self):
         base = [report(value) for value in ([90] + [100] * 9) * 2]

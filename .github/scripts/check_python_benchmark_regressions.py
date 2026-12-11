@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 TIMEOUT_SECONDS = 600
@@ -235,7 +236,11 @@ def evaluate(base, head, samples, rounds, threshold):
     return evaluate_samples(values["base"], values["head"], samples, rounds, threshold)
 
 
-def round_evidence(base_values, head_values, samples, rounds, threshold):
+def exceeds_threshold(base_ns, head_ns, threshold_factor):
+    return Fraction(str(head_ns)) > threshold_factor * Fraction(str(base_ns))
+
+
+def round_evidence(base_values, head_values, samples, rounds, threshold_factor):
     round_minima = [
         (
             min(base_values[i * samples : (i + 1) * samples]),
@@ -248,7 +253,7 @@ def round_evidence(base_values, head_values, samples, rounds, threshold):
     # the slowdown in the interleaved process pairs as well as both minima.
     paired_exceedances = [
         sum(
-            100 * head_values[i] > (100 + threshold) * base_values[i]
+            exceeds_threshold(base_values[i], head_values[i], threshold_factor)
             for i in range(start, start + samples)
         )
         for start in range(0, samples * rounds, samples)
@@ -267,12 +272,14 @@ def format_regression_failure(name, threshold, deltas, paired_exceedances, sampl
 def evaluate_samples(base, head, samples, rounds, threshold):
     rows, failures = [], []
     required_pairs = (9 * samples + 9) // 10
+    # Use exact decimal ratios so equality survives the strict comparison.
+    threshold_factor = 1 + Fraction(str(threshold)) / 100
     for name in sorted(base):
         base_values, head_values = base[name], head[name]
         round_minima, deltas, paired_exceedances = round_evidence(
-            base_values, head_values, samples, rounds, threshold
+            base_values, head_values, samples, rounds, threshold_factor
         )
-        minima_exceed = all(100 * h > (100 + threshold) * b for b, h in round_minima)
+        minima_exceed = all(exceeds_threshold(b, h, threshold_factor) for b, h in round_minima)
         confirmed = minima_exceed and all(
             count >= required_pairs for count in paired_exceedances
         )
