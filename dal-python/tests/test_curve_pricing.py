@@ -2,6 +2,7 @@
 
 import gc
 import weakref
+from types import MappingProxyType
 
 import dal
 import pytest
@@ -39,6 +40,42 @@ def _deposit_inputs(*, notional=100.0, contract_rate=0.05):
         fixings=dal.MarketFixingSnapshot_New({}),
     )
     return trade, market
+
+
+@pytest.mark.parametrize(
+    "names", [("DISCOUNT", "discount"), ("discount", "DISCOUNT"), ("discount", b"discount"), (b"discount", "discount")]
+)
+def test_market_rejects_ambiguous_curve_names_but_accepts_case_insensitive_lookup(names):
+    trade, _ = _deposit_inputs()
+    curves = [dal.DiscountPWC_New("usd", "USD", [dal.Date_(2027, 1, 15)], [r]) for r in (0.04, 0.05)]
+
+    def market(components):
+        return dal.RatePricingMarket_(
+            valuation_time=dal.DateTime_(dal.Date_(2026, 1, 15), 10, 30),
+            result_currency="USD",
+            curve_components=components,
+            fixings=dal.MarketFixingSnapshot_New({}),
+        )
+
+    with pytest.raises(ValueError, match="curve_components") as error:
+        market(dict(zip(names, curves)))
+    for name in names:
+        assert repr(name) in str(error.value)  # nosec B101
+    assert dal.PriceRateTrades(trades=[trade], market=market({names[0]: curves[0]}))[0].succeeded  # nosec B101
+    readonly = MappingProxyType({names[0]: curves[0]})
+    assert dal.PriceRateTrades(trades=[trade], market=market(readonly))[0].succeeded  # nosec B101
+    with pytest.raises(TypeError):
+        market([("discount", curves[0])])
+
+
+def test_fixing_snapshot_combines_compatible_histories_and_rejects_conflicting_values():
+    first = dal.DateTime_(dal.Date_(2026, 1, 15), 10, 30)
+    second = dal.DateTime_(dal.Date_(2026, 1, 16), 10, 30)
+    snapshot = dal.MarketFixingSnapshot_New({"USD": {first: 0.04}, "usd": {first: 0.04, second: 0.05}})
+    assert snapshot.find("USD", first) == 0.04  # nosec B101
+    assert snapshot.find("USD", second) == 0.05  # nosec B101
+    with pytest.raises(ValueError, match="Conflicting fixing"):
+        dal.MarketFixingSnapshot_New({"USD": {first: 0.04}, "usd": {first: 0.05}})
 
 
 def test_keyword_only_deposit_pricing_calls_native_cashflow_kernel():

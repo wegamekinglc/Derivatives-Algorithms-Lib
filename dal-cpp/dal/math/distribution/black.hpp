@@ -33,17 +33,25 @@ namespace Dal {
 
         template <class T_>
         T_ BachelierOpt(const T_& fwd, const T_& vol, const T_& strike, const OptionType_& type) {
-            if (IsZero(vol))
+            if (vol == 0.0)
                 return type.Payout(fwd, strike);
-            T_ diff = fwd - strike;
-            T_ d = diff / vol;
+            const T_ diff = fwd - strike;
+            const bool callItm = diff > 0.0;
+            // Price the smaller leg first so rounding the ITM CDF cannot take the price below intrinsic.
+            const T_ otmDiff = callItm ? T_(-diff) : diff;
+            const T_ d = otmDiff / vol;
+            // Keep the same Gaussian tail in both terms and their adjoints.
+            const auto density = exp(-0.5 * d * d) / M_SQRT_2_PI;
+            const T_ timeValue = otmDiff * (0.5 * erfc(-d / M_SQRT_2)) + vol * density;
+            if (timeValue < 0.0 && vol > 0.0)
+                return type.Payout(fwd, strike);
             switch (type.Switch()) {
             case OptionType_::Value_::CALL:
-                return diff * NCDF(d) + vol * NPDF(d);
+                return callItm ? T_(diff + timeValue) : timeValue;
             case OptionType_::Value_::PUT:
-                return -diff * NCDF(T_(-d)) + vol * NPDF(d);
+                return callItm ? timeValue : T_(timeValue - diff);
             case OptionType_::Value_::STRADDLE:
-                return diff * (2.0 * NCDF(d) - 1.0) + 2.0 * vol * NPDF(d);
+                return 2.0 * timeValue - otmDiff;
             default:
                 THROW("invalid option type");
             }

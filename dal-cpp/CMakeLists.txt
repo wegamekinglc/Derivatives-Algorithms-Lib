@@ -308,10 +308,10 @@ if(DAL_CPP_BUILD_TESTS)
                 DAL_DUPIRE_REPLAY_FMA_SUPPORTED)
         endif()
         if(DAL_DUPIRE_REPLAY_FMA_SUPPORTED)
-            # Exact legacy snapshot comparisons stay in the uniform-ISA core target.
-            # Reproduce scalar/active contraction differences without changing library flags.
+            # Check exact scalar snapshots and bounded active replay across different contraction settings.
             add_executable(dal_cpp_dupire_replay_rounding_tests
                 "${PROJECT_SOURCE_DIR}/dal/model/dupirerisk.cpp"
+                "${PROJECT_SOURCE_DIR}/tests/model/test_dupire_snapshot.cpp"
                 "${PROJECT_SOURCE_DIR}/tests/model/test_dupire_risk.cpp")
             target_link_libraries(dal_cpp_dupire_replay_rounding_tests PRIVATE dal_cpp gtest_main)
             dal_apply_platform_options(dal_cpp_dupire_replay_rounding_tests)

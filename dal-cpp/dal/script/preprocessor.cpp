@@ -16,7 +16,7 @@
 
 namespace Dal::Script {
     namespace {
-        template <class F_> String_ ExpandWithSource(F_ expand, size_t row, std::optional<Date_> date) {
+        template <class F_> auto ExpandWithSource(F_ expand, size_t row, std::optional<Date_> date) {
             try {
                 return expand();
             } catch (const ScriptError_& error) {
@@ -154,8 +154,7 @@ namespace Dal::Script {
                 // distinguish macro/const-variable definitions from schedules
                 auto desc = Cell::ToString(cell);
                 if (IsSchedule(desc)) {
-                    // find a schedule
-                    auto schedule = ParseSchedule(Tokenize(desc));
+                    const auto schedule = ExpandWithSource([&] { return ParseSchedule(Tokenize(desc)); }, row, std::nullopt);
                     String_ replaced = ExpandWithSource([&] { return ExpandMacros(event.second, macros); }, row, std::nullopt);
 
                     for (const auto& s : schedule) {

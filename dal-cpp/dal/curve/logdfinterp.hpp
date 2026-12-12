@@ -7,13 +7,24 @@
 #include <dal/math/interp/interpweights.hpp>
 
 namespace Dal {
+    namespace Detail {
+        class PreparedLogDfInterpolation_ {
+            int firstCubicKnot_;
+            Vector_<> upper_;
+            Vector_<> curvature_;
+
+        public:
+            PreparedLogDfInterpolation_(const Vector_<>& yf, LogDfScheme_ scheme);
+            void Update(const Vector_<>& yf, const Vector_<>& values);
+            [[nodiscard]] double Evaluate(const Vector_<>& yf, const Vector_<>& values, double query) const;
+        };
+    } // namespace Detail
+
     class LogDfInterpolation_ {
         Vector_<> yf_;
-        LogDfScheme_ scheme_;
         Interp::LinearWeightGeometry_ linear_;
         std::unique_ptr<Interp::NaturalCubicWeightGeometry_> cubic_;
-        int cubicStorageOffset_ = 0;
-        int mixedCutoffIndex_ = -1;
+        int firstCubicKnot_;
 
         [[nodiscard]] Interp::InterpWeights_ SecantExtrapolation(double yf) const;
         [[nodiscard]] double EvaluateDouble(const Vector_<>& values, double yf) const;

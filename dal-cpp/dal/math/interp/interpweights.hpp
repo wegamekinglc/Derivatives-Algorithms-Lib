@@ -31,9 +31,12 @@ namespace Dal {
             Vector_<> x_;
             Vector_<Vector_<>> secondDerivativeWeights_;
 
+            template <class F_> void ForEachWeight(double x, const F_& consume) const;
+
         public:
             explicit NaturalCubicWeightGeometry_(const Vector_<>& x);
             [[nodiscard]] InterpWeights_ At(double x) const;
+            [[nodiscard]] double Evaluate(const Vector_<>& values, double x, size_t offset = 0) const;
         };
     } // namespace Interp
 } // namespace Dal

@@ -3902,6 +3902,33 @@ TEST(RateCashflowPricingTest, TestNodeSensitivityTapeObservationIsScopedAndConcu
     ASSERT_EQ(internal::g_nodeSensitivityTapeSizeSink.load(), nullptr);
 }
 
+TEST(RateCashflowPricingTest, TestRepeatedKeysReuseSweepWithinEachTradeAndKeepMetaOrder) {
+    const Dal::Date_ today(2026, 1, 15);
+    const Dal::Date_ maturity(2027, 1, 15);
+    const auto market = Market(today, FlatCurve(maturity));
+    const auto trade = Trade(Dal::RateInstrumentType_("DEPOSIT"), today, today, maturity, DepositTerms());
+    const Dal::Vector_<Dal::String_> keys{"discount", "missing", "DISCOUNT", "missing"};
+    const auto& sweeps = Dal::RateCashflowPricingInternal::g_nodeSensitivitySweepCount;
+    const int before = sweeps.load();
+    const auto aggregate = Dal::AggregateRatePortfolioNodeRisk({trade, trade}, market, keys);
+    ASSERT_EQ(sweeps.load() - before, 2);
+    ASSERT_EQ(aggregate.meta_.size(), 8u);
+    ASSERT_EQ(aggregate.components_.size(), 1u);
+    const auto cells = Dal::RateTradeNodeSensitivitiesBatch({trade, trade}, market, keys);
+    ASSERT_EQ(sweeps.load() - before, 4);
+    ASSERT_EQ(cells.size(), aggregate.meta_.size());
+    for (size_t i = 0; i < cells.size(); ++i) {
+        const auto& meta = aggregate.meta_[i];
+        ASSERT_STREQ(keys[i % keys.size()].c_str(), meta.componentKey_.c_str());
+        ASSERT_STREQ(meta.componentKey_.c_str(), cells[i].componentKey_.c_str());
+        ASSERT_EQ(meta.eligible_, i % 2 == 0);
+        ASSERT_EQ(meta.eligible_, cells[i].result_.eligible_);
+        ASSERT_EQ(meta.reason_, cells[i].result_.reason_);
+        ASSERT_DOUBLE_EQ(meta.pv_, cells[i].result_.pv_);
+    }
+    ASSERT_DOUBLE_EQ(aggregate.pvByActualPvCcy_.at("USD"), 2.0 * cells[0].result_.pv_);
+}
+
 TEST(RateCashflowPricingTest, TestAggregatePortfolioNodeRiskCountsDuplicateKeysOnce) {
     const Dal::Date_ today(2026, 1, 15);
     const Dal::Date_ maturity(2027, 1, 15);

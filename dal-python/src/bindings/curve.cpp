@@ -27,6 +27,12 @@
 
 using namespace Dal;
 
+// Load the owned trade snapshot directly into the container consumed under the released GIL.
+namespace pybind11::detail {
+    template <> struct type_caster<Dal::Vector_<Dal::RateTradeDefinition_>>
+        : list_caster<Dal::Vector_<Dal::RateTradeDefinition_>, Dal::RateTradeDefinition_> {};
+} // namespace pybind11::detail
+
 namespace {
     std::atomic<int> s_curveCalibrationGilBarrierMilliseconds{0};
     std::atomic<int> s_quoteRiskGilBarrierMilliseconds{0};
@@ -75,28 +81,26 @@ namespace {
     // by value for the callers to marshal back under the GIL. Keeping the released section in a
     // plain function (no lambda captures, no Python objects inside) makes the GIL-free region
     // explicit and identical between the two entry points.
-    Vector_<RateTradeNodeSensitivityCell_> RunRateTradeNodeSensitivitiesBatch(const std::vector<RateTradeDefinition_>& trades,
+    Vector_<RateTradeNodeSensitivityCell_> RunRateTradeNodeSensitivitiesBatch(const Vector_<RateTradeDefinition_>& trades,
                                                                               const RatePricingMarket_& market,
                                                                               const Vector_<String_>& componentKeys) {
-        const Vector_<RateTradeDefinition_> nativeTrades(trades.begin(), trades.end());
         Vector_<RateTradeNodeSensitivityCell_> cells;
         {
             py::gil_scoped_release release;
             RunRateRiskGilBarrierForTesting();
-            cells = RateTradeNodeSensitivitiesBatch(nativeTrades, market, componentKeys);
+            cells = RateTradeNodeSensitivitiesBatch(trades, market, componentKeys);
         }
         return cells;
     }
 
-    RatePortfolioNodeRisk_ RunAggregateRatePortfolioNodeRisk(const std::vector<RateTradeDefinition_>& trades,
+    RatePortfolioNodeRisk_ RunAggregateRatePortfolioNodeRisk(const Vector_<RateTradeDefinition_>& trades,
                                                              const RatePricingMarket_& market,
                                                              const Vector_<String_>& componentKeys) {
-        const Vector_<RateTradeDefinition_> nativeTrades(trades.begin(), trades.end());
         RatePortfolioNodeRisk_ aggregate;
         {
             py::gil_scoped_release release;
             RunRateRiskGilBarrierForTesting();
-            aggregate = AggregateRatePortfolioNodeRisk(nativeTrades, market, componentKeys);
+            aggregate = AggregateRatePortfolioNodeRisk(trades, market, componentKeys);
         }
         return aggregate;
     }
@@ -133,12 +137,11 @@ namespace {
         return RunQuoteRiskWithReleasedGil([&]() { return BuildStagedXccyBasisQuoteRiskProvenance(spec, result, options, boundMarket, config); });
     }
 
-    RatePortfolioQuoteRisk_ RunAggregateRatePortfolioQuoteRisk(const std::vector<RateTradeDefinition_>& trades,
+    RatePortfolioQuoteRisk_ RunAggregateRatePortfolioQuoteRisk(const Vector_<RateTradeDefinition_>& trades,
                                                                const RatePricingMarket_& market,
                                                                const std::vector<RateQuoteRiskProvenance_>& provenances) {
-        const Vector_<RateTradeDefinition_> nativeTrades(trades.begin(), trades.end());
         const Vector_<RateQuoteRiskProvenance_> nativeProvenances(provenances.begin(), provenances.end());
-        return RunQuoteRiskWithReleasedGil([&]() { return AggregateRatePortfolioQuoteRisk(nativeTrades, market, nativeProvenances); });
+        return RunQuoteRiskWithReleasedGil([&]() { return AggregateRatePortfolioQuoteRisk(trades, market, nativeProvenances); });
     }
 
     template <class Class_, class Member_>
@@ -222,6 +225,13 @@ namespace {
         return result;
     }
 
+    template <class Value_> py::list MoveToList(Vector_<Value_>&& values) {
+        py::list result(values.size());
+        for (size_t i = 0; i < values.size(); ++i)
+            result[i] = py::cast(std::move(values[i]));
+        return result;
+    }
+
     void SetDoubles(Vector_<>* destination, const py::iterable& values) {
         destination->clear();
         for (const auto item : values)
@@ -288,10 +298,35 @@ namespace {
             const auto history = py::cast<py::dict>(pair[1]);
             for (const auto innerItem : py::reinterpret_borrow<py::iterable>(history.attr("items")())) {
                 const auto fixing = py::reinterpret_borrow<py::tuple>(innerItem);
-                result[indexName][py::cast<DateTime_>(fixing[0])] = py::cast<double>(fixing[1]);
+                const double value = py::cast<double>(fixing[1]);
+                const auto [existing, inserted] = result[indexName].emplace(py::cast<DateTime_>(fixing[0]), value);
+                if (!inserted && existing->second != value)
+                    throw py::value_error("Conflicting fixing for '" + StdString(indexName) + "'");
             }
         }
         return result;
+    }
+
+    void LoadCurveComponents(const py::object& mapping, RatePricingMarket_* market) {
+        if (!PyMapping_Check(mapping.ptr()) || !py::hasattr(mapping, "keys"))
+            throw py::type_error("curve_components must be a mapping");
+        const py::dict components(mapping);
+        try {
+            for (const auto& [name, value] : components) {
+                const String_ key(py::cast<std::string>(name));
+                const auto curve = py::cast<std::shared_ptr<DiscountCurve_>>(value);
+                if (market->curveComponents_.emplace(key, std::const_pointer_cast<const DiscountCurve_>(curve)).second)
+                    continue;
+                // Recover both Python spellings only on the error path, including str/bytes collisions.
+                for (const auto& entry : components) {
+                    if (String_(py::cast<std::string>(entry.first)) == key)
+                        throw py::value_error("curve_components contains conflicting names " + py::repr(entry.first).cast<std::string>() +
+                                              " and " + py::repr(name).cast<std::string>());
+                }
+            }
+        } catch (const py::cast_error&) {
+            throw py::type_error("curve_components must map curve names to discount curves");
+        }
     }
 
     void AddMatrixSnakeCaseAliases(py::module_& m) {
@@ -975,13 +1010,12 @@ namespace {
 
         py::class_<RatePricingMarket_>(m, "RatePricingMarket_")
             .def(py::init([](const DateTime_& valuationTime, const std::string& resultCurrency,
-                             const std::map<std::string, std::shared_ptr<DiscountCurve_>>& curveComponents,
+                             const py::object& curveComponents,
                              const std::shared_ptr<CrossCurrencyMarket_>& xccyMarket, const std::shared_ptr<MarketFixingSnapshot_>& fixings) {
                      RatePricingMarket_ result;
                      result.valuationTime_ = valuationTime;
                      result.resultCurrency_ = Ccy_(String_(resultCurrency));
-                     for (const auto& [key, curve] : curveComponents)
-                         result.curveComponents_[String_(key)] = Handle_<DiscountCurve_>(std::const_pointer_cast<const DiscountCurve_>(curve));
+                     LoadCurveComponents(curveComponents, &result);
                      result.xccyMarket_ = xccyMarket;
                      result.fixings_ = ConstSnapshot(fixings);
                      return result;
@@ -1048,9 +1082,8 @@ namespace {
         m.def("XccyFxSpotDelta", &XccyFxSpotDelta, py::arg("trade"), py::arg("market"), py::call_guard<py::gil_scoped_release>());
         m.def(
             "XccyFxSpotDeltaBatch",
-            [](const std::vector<RateTradeDefinition_>& trades, const RatePricingMarket_& market) {
-                const Vector_<RateTradeDefinition_> native(trades.begin(), trades.end());
-                const auto rows = XccyFxSpotDeltaBatch(native, market);
+            [](const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market) {
+                const auto rows = XccyFxSpotDeltaBatch(trades, market);
                 return std::vector<XccyFxSpotDeltaResult_>(rows.begin(), rows.end());
             },
             py::arg("trades"), py::arg("market"), py::call_guard<py::gil_scoped_release>());
@@ -1065,17 +1098,13 @@ namespace {
 
         m.def(
             "PriceRateTrades",
-            [](const std::vector<RateTradeDefinition_>& trades, const RatePricingMarket_& market) {
-                Vector_<RateTradeDefinition_> native(trades.begin(), trades.end());
+            [](const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market) {
                 Vector_<RatePricingTradeResult_> priced;
                 {
                     py::gil_scoped_release release;
-                    priced = PriceRateTrades(native, market);
+                    priced = PriceRateTrades(trades, market);
                 }
-                py::list result;
-                for (const auto& row : priced)
-                    result.append(row);
-                return result;
+                return MoveToList(std::move(priced));
             },
             py::kw_only(), py::arg("trades"), py::arg("market"));
 
@@ -1170,13 +1199,8 @@ namespace {
 
         m.def(
             "RateTradeNodeSensitivitiesBatch",
-            [](const std::vector<RateTradeDefinition_>& trades, const RatePricingMarket_& market, const py::list& componentKeys) {
-                const Vector_<RateTradeNodeSensitivityCell_> cells =
-                    RunRateTradeNodeSensitivitiesBatch(trades, market, NativeComponentKeys(componentKeys));
-                py::list result;
-                for (const auto& cell : cells)
-                    result.append(cell);
-                return result;
+            [](const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market, const py::list& componentKeys) {
+                return MoveToList(RunRateTradeNodeSensitivitiesBatch(trades, market, NativeComponentKeys(componentKeys)));
             },
             py::kw_only(), py::arg("trades"), py::arg("market"), py::arg("component_keys"));
 
@@ -1185,10 +1209,9 @@ namespace {
 
         m.def(
             "PreparedRateTrades_New",
-            [](const std::vector<RateTradeDefinition_>& trades) {
-                Vector_<RateTradeDefinition_> native(trades.begin(), trades.end());
+            [](Vector_<RateTradeDefinition_> trades) {
                 py::gil_scoped_release release;
-                return std::make_shared<PreparedRateTrades_>(std::move(native));
+                return std::make_shared<PreparedRateTrades_>(std::move(trades));
             },
             py::kw_only(), py::arg("trades"));
 
@@ -1200,7 +1223,7 @@ namespace {
                     py::gil_scoped_release release;
                     rows = prepared.Price(market);
                 }
-                return ValuesToList(rows);
+                return MoveToList(std::move(rows));
             },
             py::kw_only(), py::arg("prepared"), py::arg("market"));
 
@@ -1214,13 +1237,13 @@ namespace {
                     RunRateRiskGilBarrierForTesting();
                     cells = prepared.NodeSensitivities(market, keys);
                 }
-                return ValuesToList(cells);
+                return MoveToList(std::move(cells));
             },
             py::kw_only(), py::arg("prepared"), py::arg("market"), py::arg("component_keys"));
 
         m.def(
             "AggregateRatePortfolioNodeRisk",
-            [](const std::vector<RateTradeDefinition_>& trades, const RatePricingMarket_& market, const py::list& componentKeys) {
+            [](const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market, const py::list& componentKeys) {
                 return RunAggregateRatePortfolioNodeRisk(trades, market, NativeComponentKeys(componentKeys));
             },
             py::kw_only(), py::arg("trades"), py::arg("market"), py::arg("component_keys"));

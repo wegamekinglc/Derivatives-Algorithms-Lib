@@ -58,9 +58,10 @@ clamps outside its range. Natural-cubic geometry uses the first or last cubic se
 extrapolation and generally returns a dense weight vector because a natural spline's
 second derivatives depend globally on all ordinates.
 
-The archive-backed `Interp1_` factories remain the public general-purpose interpolation
-surface. The weight geometry is the scalar-generic evaluation primitive used by the
-yield-curve layer; it prevents passive and AAD paths from maintaining separate formulas.
+The archive-backed `Interp1_` factories provide general-purpose interpolation.
+For natural cubic queries with arbitrary `double` ordinates, the geometry
+accumulates the weighted sum directly. A passive log-discount curve with its
+own ordinates can also [prepare the knot curvatures](../yield-curves/log-discount.md#natural-cubic).
 
 ## Linear
 
@@ -79,6 +80,35 @@ not assert differentiability at a knot. The separate passive weight geometry
 above differentiates only the ordinates.
 
 Factory: `Interp::NewLinear(name, x, f)` (`dal-cpp/dal/math/interp/interplinear.hpp`).
+
+## Smoothed Linear Fits
+
+`Interp1NewLinearSmoothedAdjacent(name, x, y, smoothing, fitWeights)` fits
+ordinates $z$ before constructing an ordinary linear interpolator. For
+$\lambda=\texttt{smoothing}$ it minimizes
+
+$$
+\sum_{i=0}^{n-1} w_i(z_i-y_i)^2 +
+\lambda \sum_{i=0}^{n-2}\frac{(z_{i+1}-z_i)^2}{x_{i+1}-x_i}.
+$$
+
+Use at least two strictly increasing finite knots and one finite observation
+per knot. Smoothing and weights must be finite and nonnegative. Omit the
+weights for a unit fit weight at every point. Positive smoothing allows a
+zero weight at any knot as long as at least one weight is positive. With
+zero smoothing every weight must be positive. Singular systems and
+non-finite fits raise `Exception_`.
+
+The compatibility factory `Interp1NewLinearSmoothed` and Excel's
+`Interp1_New_Linear_Smoothed` isolate the first knot. For each edge
+$i=1,\ldots,n-2$ they divide its penalty by
+$\max(x_i-x_{i-1},10^{-9})$ and allow repeated knots. With positive
+smoothing the first weight must be positive and the remaining group
+must have a positive weight. The core entry points are `SmoothedAdjacentVals`
+and `SmoothedVals`, respectively.
+
+For $x=(0,1,2)$, $y=(1,3,5)$, unit weights and $\lambda=1$, the adjacent
+fit returns $(2,3,4)$. The compatibility fit returns $(1,11/3,13/3)$.
 
 ## Log-Linear
 
@@ -153,12 +183,9 @@ carrying `cutoffYf_` and the two cubic `Boundary_` conditions
 (`dal-cpp/dal/math/interp/interpmixed.hpp`). This scheme backs the `MIXED` value of
 `LogDfScheme_` — see [Log-discount curve](../yield-curves/log-discount.md).
 
-`Tape::DiscountLogDF_` uses the scalar-generic `LogDfInterpolation_` rather than this
-archive-backed composite. Its compatibility cutoff is storage index
-$\max(1,N-5)$; the cubic tail's local weight indices are translated back to the full
-storage-node indices before evaluation. Both implementations therefore retain the
-linear-head/natural-cubic-tail contract, while the curve implementation can apply the
-identical weights to passive and AAD-active ordinates.
+`Tape::DiscountLogDF_` uses storage index $\max(1,N-5)$ as the cutoff.
+The passive curve prepares curvatures over the tail. The active curve translates
+the tail's local weight indices to full storage-node indices before evaluation.
 
 ## Bilinear (2D)
 
@@ -171,11 +198,14 @@ t = \frac{x - x_{\text{lo}}}{x_{\text{hi}} - x_{\text{lo}}},
 $$
 
 with the per-row $f(x_{\text{lo}}, y)$ and $f(x_{\text{hi}}, y)$ obtained by the same
-linear kernel as the 1D case. It is implemented by `Interp2Linear_` and constructed through
+linear interpolation rule as the 1D case. It is implemented by `Interp2Linear_` and constructed through
 `Interp::NewLinear2(name, x, y, f)` where `f` is a row-major `Matrix_<>` of shape
 $(N_x, N_y)$ (`dal-cpp/dal/math/interp/interp2d.hpp`).
 Both axes must be nonempty and non-decreasing. A singleton axis is supported;
 queries outside the grid clamp to its boundary values.
+The kernel locates each axis once and reads at most four matrix entries.
+Repeated $x$ knots select the last matching row, and repeated $y$ knots
+select the first matching column.
 `AAD::RiskView_` applies the same axis validation when constructed from a grid;
 its default constructor represents an empty risk view and returns zero spread.
 

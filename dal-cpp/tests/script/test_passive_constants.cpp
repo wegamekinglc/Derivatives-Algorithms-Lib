@@ -130,10 +130,12 @@ TEST(GSRPassiveConstantsTest, TestReclaimsRetainedBlockAndPreservesDefaultAfterO
     const auto original = Graph(base, data);
     const auto shared = Graph(sink, data);
     const auto restored = Graph(base, data);
-    ASSERT_EQ(original.nodes_ - shared.nodes_, 3813U);
+    // The quarterly observations use anchored five-year swap schedules.
+    constexpr size_t passiveNodes = 3795U;
+    ASSERT_EQ(original.nodes_ - shared.nodes_, passiveNodes);
     ASSERT_EQ(original.edges_, shared.edges_);
     ASSERT_EQ(original.capacityBytes_ - shared.capacityBytes_, AAD::BLOCK_SIZE * sizeof(AAD::TapNode_));
-    ASSERT_EQ(original.occupiedBytes_ - shared.occupiedBytes_, 3813U * sizeof(AAD::TapNode_));
+    ASSERT_EQ(original.occupiedBytes_ - shared.occupiedBytes_, passiveNodes * sizeof(AAD::TapNode_));
     ASSERT_EQ(restored.nodes_, original.nodes_);
     ASSERT_EQ(restored.capacityBytes_, original.capacityBytes_);
     AAD::Number_ a(3.0), b(3.0);

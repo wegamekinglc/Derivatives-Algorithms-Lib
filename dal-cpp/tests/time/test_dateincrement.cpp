@@ -10,6 +10,11 @@
 
 using namespace Dal;
 
+TEST(DateIncrementTest, TestNumericIncrementsRequireAUnitAndRepresentableCount) {
+    for (const auto* text : {"1", "17;", "2147483648M", "2147483647W", "2147483647Y"})
+        ASSERT_THROW((void)Date::ParseIncrement(text), Exception_);
+}
+
 TEST(DateIncrementTest, TestIsLiborTenor) {
     String_ tenor("3m");
     ASSERT_TRUE(IsLiborTenor(tenor));

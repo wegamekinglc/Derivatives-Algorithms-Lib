@@ -41,6 +41,19 @@ namespace Dal::AAD {
             lVolsBegin[i] = lVolsBegin[high - 1];
     }
 
+    namespace Detail {
+        template <class T_>
+        void CalibrateDupireRows(const IVS_& ivs, const Vector_<>& spots, const Vector_<>& times,
+                                 const RiskView_<T_>& riskView, Matrix_<T_>* rows) {
+            for (size_t j = 0; j < times.size(); ++j)
+                DupireCalibMaturity(ivs, times[j], spots.begin(), spots.end(), (*rows)[j], riskView);
+        }
+
+        // Keep the scalar finite differences identical across callers with different contraction settings.
+        void CalibrateDupireRows(const IVS_& ivs, const Vector_<>& spots, const Vector_<>& times,
+                                 const RiskView_<double>& riskView, Matrix_<>* rows);
+    } // namespace Detail
+
     template <class T_ = double>
     auto DupireCalib(const IVS_& ivs,
                      const Vector_<>& inclSpots,
@@ -62,8 +75,7 @@ namespace Dal::AAD {
         results.spots_ = FillData(inclSpots, maxDs, 0.01);
         results.times_ = FillData(inclTimes, maxDt, ONE_HOUR_YF, &maxDt, &maxDt + 1);
         Matrix_<T_> timeMajor(results.times_.size(), results.spots_.size());
-        for (size_t j = 0; j < results.times_.size(); ++j)
-            DupireCalibMaturity(ivs, results.times_[j], results.spots_.begin(), results.spots_.end(), timeMajor[j], riskView);
+        Detail::CalibrateDupireRows(ivs, results.spots_, results.times_, riskView, &timeMajor);
         results.lVols_ = Matrix::MakeTranspose(timeMajor);
         return results;
     }
