@@ -6,6 +6,11 @@
 #include <dal/platform/platform.hpp>
 
 namespace Dal {
+    void AAD::Detail::CalibrateDupireRows(const IVS_& ivs, const Vector_<>& spots, const Vector_<>& times,
+                                          const RiskView_<double>& riskView, Matrix_<>* rows) {
+        CalibrateDupireRows<double>(ivs, spots, times, riskView, rows);
+    }
+
     Handle_<LocalVolSurfaceData_> CalibrateDupireLocalVolSurface(const String_& name,
                                                                  const AAD::IVS_& ivs,
                                                                  const Vector_<>& inclusionSpots,
