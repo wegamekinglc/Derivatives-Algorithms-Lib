@@ -349,6 +349,79 @@ TEST(DistributionTest, TestBachelierRealForwardStrikeRoundTrips) {
     }
 }
 
+TEST(DistributionTest, TestBachelierIVRepricesSmallTailPremiums) {
+    const OptionType_ call("Call"), put("Put");
+    const double vol = 0.01;
+    for (const double spread : {0.06, 0.07, 0.12, 0.28}) {
+        const double premium = BachelierOracleFromMoneyness(-spread, vol, call);
+        ASSERT_GT(premium, 0.0);
+        for (const auto& type : {call, put}) {
+            const double strike = type == call ? spread : -spread;
+            const double price = Distribution::BachelierOpt(0.0, vol, strike, type);
+            ASSERT_NEAR(price / premium, 1.0, 1e-9);
+            for (const double guess : {0.0, 1.0, 1e120}) {
+                const double implied = Distribution::BachelierIV(0.0, strike, type, premium, guess);
+                ASSERT_NEAR(implied / vol, 1.0, 1e-9);
+                ASSERT_NEAR(Distribution::BachelierOpt(0.0, implied, strike, type) / premium, 1.0, 1e-9);
+            }
+        }
+    }
+}
+
+TEST(DistributionTest, TestBachelierDeepTailVega) {
+    const OptionType_ call("Call");
+    const double vol = 0.01;
+    const double strike = 0.12;
+    const double vega = std::exp(-72.0) / M_SQRT_2_PI;
+    ASSERT_NEAR(Distribution::BachelierGreeks(0.0, vol, strike, call)[1] / vega, 1.0, 1e-10);
+    AAD::RecordingScope_ recording;
+    AAD::Number_ activeVol;
+    recording.RegisterInput(activeVol, vol);
+    recording.StartRecording();
+    auto price = Distribution::BachelierOpt(AAD::Number_(0.0), activeVol, AAD::Number_(strike), call);
+    ASSERT_NEAR(Value(price) / BachelierOracleFromMoneyness(-strike, vol, call), 1.0, 1e-10);
+    recording.FinishRecording();
+    AAD::NativeOperations_::SetSeed(price, 1.0, 0);
+    recording.Reverse();
+    ASSERT_NEAR(AAD::NativeOperations_::ReadAdjoint(activeVol, 0) / vega, 1.0, 1e-10);
+    recording.Close();
+}
+
+TEST(DistributionTest, TestBachelierIVShiftedTail) {
+    const OptionType_ call("Call");
+    const double spread = 0.0625;
+    const double vol = spread / 6.0;
+    const double premium = BachelierOracleFromMoneyness(-spread, vol, call);
+    for (const double forward : {-1e14, 0.0, 1e14}) {
+        const double strike = forward + spread;
+        ASSERT_DOUBLE_EQ(strike - forward, spread);
+        const double implied = Distribution::BachelierIV(forward, strike, call, premium);
+        ASSERT_NEAR(implied / vol, 1.0, 1e-9);
+        ASSERT_NEAR(Distribution::BachelierOpt(forward, implied, strike, call) / premium, 1.0, 1e-9);
+        ASSERT_NEAR(AAD::BachelierIVol(forward, strike, premium, 4.0) / vol, 0.5, 1e-9);
+    }
+}
+
+TEST(DistributionTest, TestBachelierTinyAtmVolatilityIsPositive) {
+    const OptionType_ call("Call");
+    const double vol = 1e-16;
+    const double premium = vol / M_SQRT_2_PI;
+    ASSERT_NEAR(Distribution::BachelierOpt(0.0, vol, 0.0, call) / premium, 1.0, 1e-10);
+    ASSERT_NEAR(Distribution::BachelierIV(0.0, 0.0, call, premium) / vol, 1.0, 1e-10);
+}
+
+TEST(DistributionTest, TestBachelierRoundedPricesRespectIntrinsic) {
+    for (const auto& type : {OptionType_("Call"), OptionType_("Put"), OptionType_("Straddle")}) {
+        for (const double strike : {-165.0, -163.0, 161.0, 165.0}) {
+            const double premium = Distribution::BachelierOpt(0.0, 20.0, strike, type);
+            const double intrinsic = type.Payout(0.0, strike);
+            ASSERT_GE(premium, intrinsic);
+            if (premium == intrinsic)
+                ASSERT_DOUBLE_EQ(Distribution::BachelierIV(0.0, strike, type, premium), 0.0);
+        }
+    }
+}
+
 TEST(DistributionTest, TestBachelierIntrinsicHasZeroImpliedVol) {
     const OptionType_ types[] = {OptionType_("Call"), OptionType_("Put"), OptionType_("Straddle")};
     for (const auto& type : types) {
@@ -402,6 +475,15 @@ TEST(DistributionTest, TestBachelierIVRejectsNonFiniteInputs) {
 TEST(DistributionTest, TestBachelierIVThrowsWhenFiniteUpperBracketCannotBeFound) {
     const double maxPrice = std::numeric_limits<double>::max();
     ASSERT_THROW(Distribution::BachelierIV(0.0, 0.0, OptionType_("Call"), maxPrice), Dal::Exception_);
+}
+
+TEST(DistributionTest, TestBachelierIVUsesLastFiniteBracket) {
+    const double vol = 1.7e308;
+    const double premium = vol / M_SQRT_2_PI;
+    const OptionType_ call("Call");
+    const double implied = Distribution::BachelierIV(0.0, 0.0, call, premium);
+    ASSERT_NEAR(implied / vol, 1.0, 1e-10);
+    ASSERT_NEAR(Distribution::BachelierOpt(0.0, implied, 0.0, call) / premium, 1.0, 1e-10);
 }
 
 TEST(DistributionTest, TestBachelierParameterDerivatives) {

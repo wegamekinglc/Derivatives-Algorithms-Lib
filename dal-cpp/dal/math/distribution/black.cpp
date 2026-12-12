@@ -16,6 +16,11 @@
 namespace Dal {
     namespace Distribution {
         namespace {
+            double PremiumTolerance(double price, double timeValue) {
+                // Permit total-premium roundoff without losing a material fraction of time value.
+                return min(0.25 * timeValue, max(1.0e-10 * timeValue, std::numeric_limits<double>::epsilon() * price));
+            }
+
             template <class Pricer_>
             double SolveLegacyBlackIV(double fwd, double price, Pricer_ pricer, double logGuess) {
                 static const int MAX_ITERATIONS = 30;
@@ -53,16 +58,11 @@ namespace Dal {
             }
 
             template <class Residual_> std::pair<double, double> HuntBachelierUpperBracket(double upperVol, Residual_ residual) {
-                static const int MAX_BRACKET_EXPANSIONS = 1024;
-                static const double EXPANSION_FACTOR = 2.0;
+                static constexpr double MAX_VOL = std::numeric_limits<double>::max();
                 double upperResidual = residual(upperVol);
-                int expansion = 0;
-                while (upperResidual < 0.0 && expansion < MAX_BRACKET_EXPANSIONS) {
-                    if (upperVol > std::numeric_limits<double>::max() / EXPANSION_FACTOR)
-                        THROW("unable to bracket Bachelier volatility before endpoint overflow");
-                    upperVol *= EXPANSION_FACTOR;
+                for (int step = 0; step < 2 && upperResidual < 0.0 && upperVol < MAX_VOL; ++step) {
+                    upperVol = upperVol > MAX_VOL / 2.0 ? MAX_VOL : upperVol * 2.0;
                     upperResidual = residual(upperVol);
-                    ++expansion;
                 }
                 REQUIRE(upperResidual >= 0.0, "unable to bracket Bachelier volatility with a finite upper endpoint");
                 return {upperVol, upperResidual};
@@ -70,8 +70,7 @@ namespace Dal {
 
             double SolveBachelierIV(double fwd, double strike, const OptionType_& type, double price, double guess) {
                 static const int MAX_SOLVE_ITERATIONS = 100;
-                static const double TOL = 1.0e-10;
-                static const double MIN_UPPER_VOL = 0.01;
+                static constexpr double EPS = std::numeric_limits<double>::epsilon();
 
                 REQUIRE(std::isfinite(fwd), "non-finite forward in BachelierIV");
                 REQUIRE(std::isfinite(strike), "non-finite strike in BachelierIV");
@@ -87,44 +86,42 @@ namespace Dal {
                     return 0.0;
 
                 auto residual = [&](double vol) { return BachelierResidual(fwd, strike, type, price, vol); };
-                const double lowerResidual = intrinsic - price;
-                const double invariantScale = max(1.0, max(std::abs(moneyness), price));
-                double initialUpperVol = max(MIN_UPPER_VOL, max(std::abs(moneyness), price));
-                if (guess > 0.0)
-                    initialUpperVol = max(initialUpperVol, guess);
-                REQUIRE(std::isfinite(initialUpperVol) && initialUpperVol > 0.0, "unable to bracket Bachelier volatility: invalid upper endpoint");
+                const double timeValue = price - intrinsic;
+                const double priceTolerance = PremiumTolerance(price, timeValue);
+                const double scale = max(std::abs(moneyness), price);
+                // At four times this scale even the OTM leg is worth at least scale.
+                const double initialUpperVol = guess > scale && guess / 4.0 <= scale ? guess : scale;
                 const auto [upperVol, upperResidual] = HuntBachelierUpperBracket(initialUpperVol, residual);
+                if (upperResidual <= priceTolerance)
+                    return upperVol;
 
-                const double volTolerance = TOL * invariantScale;
-                const double priceTolerance = TOL * max(1.0, price);
-                BracketedBrent_ task({0.0, lowerResidual}, {upperVol, upperResidual}, volTolerance);
-                Converged_ done(volTolerance, priceTolerance);
+                // Normalize the search, but accept only a successful repricing in the original units.
+                auto task = BracketedBrent_::WithSafeResiduals({0.0, -timeValue / upperVol}, {1.0, upperResidual / upperVol}, EPS);
                 for (int i = 0; i < MAX_SOLVE_ITERATIONS; ++i) {
-                    const double vol = task.NextX();
-                    if (done(task, residual(vol)))
+                    const double vol = task.NextX() * upperVol;
+                    const double error = residual(vol);
+                    if (std::abs(error) <= priceTolerance)
                         return vol;
+                    task.PutY(error / upperVol);
                 }
                 THROW("exhausted iterations in BachelierIV");
             }
 
-            // Shared OptionType_ switch + push_back scaffolding for the (delta, vega) pair.
-            // vegaScale is `fwd` for Black and `1.0` for Bachelier, reproducing the original
-            // `fwd * NPDF(dPlus)` / `NPDF(d)` expressions verbatim.
-            Vector_<> GreeksFromD(double d, double vegaScale, const OptionType_& type) {
+            Vector_<> GreeksFromD(double d, double vegaScale, double density, const OptionType_& type) {
                 double fwdDelta = 0.0;
                 double vega = 0.0;
                 switch (type.Switch()) {
                 case OptionType_::Value_::CALL:
                     fwdDelta = NCDF(d);
-                    vega = vegaScale * NPDF(d);
+                    vega = vegaScale * density;
                     break;
                 case OptionType_::Value_::PUT:
                     fwdDelta = -NCDF(-d);
-                    vega = vegaScale * NPDF(d);
+                    vega = vegaScale * density;
                     break;
                 case OptionType_::Value_::STRADDLE:
                     fwdDelta = NCDF(d) - NCDF(-d);
-                    vega = 2.0 * vegaScale * NPDF(d);
+                    vega = 2.0 * vegaScale * density;
                     break;
                 default:
                     THROW("invalid option type");
@@ -150,10 +147,9 @@ namespace Dal {
 
             const double scale = max(fwd, max(strike, price));
             const double timeValue = price - intrinsic;
-            // Permit roundoff in the total premium without accepting a material fraction of time value.
             static constexpr double EPS = std::numeric_limits<double>::epsilon();
             const double maxPriceError = 0.25 * timeValue;
-            const double priceTolerance = min(maxPriceError, max(1.0e-10 * timeValue, EPS * price));
+            const double priceTolerance = PremiumTolerance(price, timeValue);
             // BlackOpt combines terms at forward and strike scale, even for a much smaller premium.
             const double priceResolution = min(maxPriceError, 4.0 * EPS * scale);
             static const int MAX_ITERATIONS = 100;
@@ -195,11 +191,11 @@ namespace Dal {
             if (IsZero(vol)) {
                 const double d = fwd == strike ? 0.0 : (fwd > strike ? std::numeric_limits<double>::infinity()
                                                                      : -std::numeric_limits<double>::infinity());
-                return GreeksFromD(d, fwd, type);
+                return GreeksFromD(d, fwd, NPDF(d), type);
             }
             const double dMinus = log(fwd / strike) / vol - 0.5 * vol;
             const double dPlus = dMinus + vol;
-            return GreeksFromD(dPlus, fwd, type);
+            return GreeksFromD(dPlus, fwd, NPDF(dPlus), type);
         }
 
         double BachelierIV(double fwd, double strike, const OptionType_& type, double price, double guess) {
@@ -208,13 +204,13 @@ namespace Dal {
 
         Vector_<> BachelierGreeks(double fwd, double vol, double strike, const OptionType_& type) {
             const double diff = fwd - strike;
-            if (IsZero(vol)) {
+            if (vol == 0.0) {
                 const double d = diff == 0.0 ? 0.0 : (diff > 0.0 ? std::numeric_limits<double>::infinity()
                                                                  : -std::numeric_limits<double>::infinity());
-                return GreeksFromD(d, 1.0, type);
+                return GreeksFromD(d, 1.0, NPDF(d), type);
             }
             const double d = diff / vol;
-            return GreeksFromD(d, 1.0, type);
+            return GreeksFromD(d, 1.0, std::exp(-0.5 * d * d) / M_SQRT_2_PI, type);
         }
     } // namespace Distribution
 
