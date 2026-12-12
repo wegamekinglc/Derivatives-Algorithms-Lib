@@ -2238,68 +2238,63 @@ namespace Dal {
     }
 
     namespace {
-        // Deterministic serial order (frozen P0 contract 6): trade-major, then the shared key list.
+        Vector_<size_t> FirstComponentIndices(const Vector_<String_>& keys) {
+            Vector_<size_t> first;
+            first.reserve(keys.size());
+            std::map<String_, size_t> seen;
+            for (const auto& key : keys)
+                first.push_back(seen.emplace(key, first.size()).first->second);
+            return first;
+        }
+
         Vector_<RateTradeNodeSensitivityCell_> SweepBatchCells(NodeSensitivitySweeper_& sweeper,
                                                                const Vector_<RateTradeDefinition_>& trades,
                                                                const Vector_<String_>& componentKeys,
                                                                bool jointCoordinates = false) {
             Vector_<RateTradeNodeSensitivityCell_> cells;
             cells.reserve(trades.size() * componentKeys.size());
-            for (const auto& trade : trades)
-                for (const auto& key : componentKeys)
-                    cells.push_back(RateTradeNodeSensitivityCell_{trade.instrumentId_, key, sweeper.Sweep(trade, key, jointCoordinates)});
+            const auto first = FirstComponentIndices(componentKeys);
+            for (const auto& trade : trades) {
+                const auto start = cells.size();
+                for (size_t i = 0; i < componentKeys.size(); ++i) {
+                    const auto& key = componentKeys[i];
+                    auto result = first[i] == i ? sweeper.Sweep(trade, key, jointCoordinates) : cells[start + first[i]].result_;
+                    cells.push_back({trade.instrumentId_, key, std::move(result)});
+                }
+            }
             return cells;
         }
 
-        // Meta rows plus the per-currency PV totals and per-component gradient sums. Duplicate
-        // keys in componentKeys still produce one meta row per cell (the meta table stays parallel
-        // to the batch cells) but contribute their PV and gradient once per trade, at each key's
-        // first occurrence -- never once per duplicate.
-        struct AggregationAccumulator_ {
-            Vector_<RatePortfolioNodeRiskMetaEntry_> meta_;
-            std::map<String_, double> pvByActualPvCcy_;
-            std::map<String_, Vector_<>> gradientSums_;
-        };
-
-        void AddGradientSum(const RateTradeNodeSensitivityCell_& cell, std::map<String_, Vector_<>>* gradientSums) {
-            Vector_<>& sum = (*gradientSums)[cell.componentKey_];
-            if (sum.empty()) {
-                sum.Resize(cell.result_.gradient_.size());
-                std::fill(sum.begin(), sum.end(), 0.0);
-            }
-            for (int node = 0; node < static_cast<int>(cell.result_.gradient_.size()); ++node)
-                sum[node] += cell.result_.gradient_[node];
-        }
-
-        void AccumulateTradeCells(const RateTradeDefinition_& trade,
-                                  const Vector_<RateTradeNodeSensitivityCell_>& cells,
-                                  int firstCell,
-                                  int cellCount,
-                                  AggregationAccumulator_* accumulator) {
-            REQUIRE(firstCell >= 0 && cellCount >= 0 && firstCell + cellCount <= static_cast<int>(cells.size()),
-                    "Aggregation cell window is out of range");
-            const Ccy_ actualPvCcy = ActualPvCurrency(trade);
+        void AggregateTrade(const RateTradeDefinition_& trade,
+                            const Vector_<String_>& keys,
+                            const Vector_<size_t>& first,
+                            NodeSensitivitySweeper_* sweeper,
+                            Vector_<Vector_<>>* sums,
+                            RatePortfolioNodeRisk_* result) {
+            const auto start = result->meta_.size();
+            const Ccy_ currency = ActualPvCurrency(trade);
             bool pvCounted = false;
-            std::set<String_> gradientCounted;
-            for (int index = firstCell; index < firstCell + cellCount; ++index) {
-                const auto& cell = cells[index];
-                RatePortfolioNodeRiskMetaEntry_ meta;
-                meta.instrumentId_ = cell.instrumentId_;
-                meta.componentKey_ = cell.componentKey_;
-                meta.eligible_ = cell.result_.eligible_;
-                meta.reason_ = cell.result_.reason_;
-                meta.actualPvCcy_ = actualPvCcy;
-                meta.pv_ = cell.result_.pv_;
-                accumulator->meta_.push_back(meta);
-                if (!cell.result_.eligible_)
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (first[i] != i) {
+                    // Preserve the original key spelling and one metadata row per request.
+                    result->meta_.push_back(result->meta_[start + first[i]]);
+                    result->meta_.back().componentKey_ = keys[i];
+                    continue;
+                }
+                auto cell = sweeper->Sweep(trade, keys[i]);
+                result->meta_.push_back({trade.instrumentId_, keys[i], cell.eligible_, std::move(cell.reason_), currency, cell.pv_});
+                if (!cell.eligible_)
                     continue;
                 if (!pvCounted) {
-                    accumulator->pvByActualPvCcy_[actualPvCcy.String()] += cell.result_.pv_;
+                    result->pvByActualPvCcy_[currency.String()] += cell.pv_;
                     pvCounted = true;
                 }
-                if (!gradientCounted.insert(cell.componentKey_).second)
-                    continue;
-                AddGradientSum(cell, &accumulator->gradientSums_);
+                auto& sum = (*sums)[i];
+                if (sum.empty())
+                    sum.Resize(cell.gradient_.size());
+                REQUIRE(sum.size() == cell.gradient_.size(), "Inconsistent gradient width in portfolio aggregation");
+                for (size_t node = 0; node < sum.size(); ++node)
+                    sum[node] += cell.gradient_[node];
             }
         }
 
@@ -2327,14 +2322,6 @@ namespace Dal {
             return component;
         }
 
-        Vector_<String_> UniqueKeysInOrder(const Vector_<String_>& componentKeys) {
-            Vector_<String_> ordered;
-            std::set<String_> seen;
-            for (const auto& key : componentKeys)
-                if (seen.insert(key).second)
-                    ordered.push_back(key);
-            return ordered;
-        }
     } // namespace
 
     Vector_<RateTradeNodeSensitivityCell_> PreparedRateTrades_::NodeSensitivities(const RatePricingMarket_& market,
@@ -2364,27 +2351,22 @@ namespace Dal {
                                                           const Vector_<String_>& componentKeys) {
         RatePortfolioNodeRisk_ result;
         NodeSensitivitySweeper_ sweeper(market);
-        const Vector_<RateTradeNodeSensitivityCell_> cells = SweepBatchCells(sweeper, trades, componentKeys);
+        const auto first = FirstComponentIndices(componentKeys);
+        Vector_<Vector_<>> sums(componentKeys.size());
+        result.meta_.reserve(trades.size() * componentKeys.size());
+        for (const auto& trade : trades)
+            AggregateTrade(trade, componentKeys, first, &sweeper, &sums, &result);
 
-        AggregationAccumulator_ accumulator;
-        int cellIndex = 0;
-        for (const auto& trade : trades) {
-            AccumulateTradeCells(trade, cells, cellIndex, static_cast<int>(componentKeys.size()), &accumulator);
-            cellIndex += static_cast<int>(componentKeys.size());
-        }
-        result.meta_ = std::move(accumulator.meta_);
-        result.pvByActualPvCcy_ = std::move(accumulator.pvByActualPvCcy_);
-
-        // Components whose classification or preparation fail carry no tensor -- their tokens
-        // live in the meta table only, and no padding convention is introduced.
-        for (const auto& key : UniqueKeysInOrder(componentKeys)) {
+        for (size_t i = 0; i < componentKeys.size(); ++i) {
+            if (first[i] != i)
+                continue;
+            const auto& key = componentKeys[i];
             const auto* preparation = sweeper.PreparationForKey(key);
             if (!preparation)
                 continue;
-            const auto found = accumulator.gradientSums_.find(key);
-            const Vector_<> zeros(preparation->expectedParameterCount_, 0.0);
-            result.components_.push_back(
-                AggregateComponentTensor(key, *preparation, found != accumulator.gradientSums_.end() ? found->second : zeros));
+            if (sums[i].empty())
+                sums[i].Resize(preparation->expectedParameterCount_);
+            result.components_.push_back(AggregateComponentTensor(key, *preparation, sums[i]));
         }
         return result;
     }
