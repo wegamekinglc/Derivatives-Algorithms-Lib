@@ -39,7 +39,18 @@ AGENT_DOCS = tuple(
 )
 CODEX_DOCS = tuple(sorted((ROOT / ".codex").rglob("*.md")))
 GITHUB_DOCS = tuple(sorted((ROOT / ".github").rglob("*.md")))
-ALL_DOCS = tuple(sorted({*DOCS, *AGENT_DOCS, *CODEX_DOCS, *GITHUB_DOCS}))
+SUPPLEMENTAL_DOCS = {
+    path
+    for pattern in (
+        ".claude/agents", ".claude/rules", ".claude/skills",
+        "dal-*/benchmarks", "dal-*/examples", "dal-*/experimental", "dal-*/tests",
+        "datasets", "tests",
+    )
+    for directory in ROOT.glob(pattern)
+    for path in directory.rglob("*.md")
+    if not any(part in {".pytest_cache", ".venv"} for part in path.relative_to(ROOT).parts)
+}
+ALL_DOCS = tuple(sorted({*DOCS, *AGENT_DOCS, *CODEX_DOCS, *GITHUB_DOCS, *SUPPLEMENTAL_DOCS}))
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*$")
@@ -851,6 +862,45 @@ def check_agent_paths(documents: tuple[Path, ...], root: Path, errors: list[str]
             )
 
 
+def check_mirror_identity(name: str, role: dict, header: str, errors: list[str]) -> None:
+    for field, expected in (("name", name), ("description", role.get("description"))):
+        values = re.findall(rf"^{field}:[ \t]*(.+)$", header, re.MULTILINE)
+        if not expected or role.get(field) != expected or values != [expected]:
+            errors.append(f"{name}: inconsistent {field}")
+
+
+def check_role_pair(source: Path, mirror: Path, errors: list[str]) -> None:
+    name = source.stem
+    try:
+        role = tomllib.loads(source.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        errors.append(f"{name}: invalid role TOML: {exc}")
+        return
+    text = mirror.read_text(encoding="utf-8")
+    header, separator, body = text.partition("\n---\n")
+    if not separator or not header.startswith("---\n"):
+        errors.append(f"{name}: expected Claude frontmatter")
+        return
+    check_mirror_identity(name, role, header, errors)
+    body = re.sub(r"^\s*<!-- Shared role contract:.*?-->", "", body, count=1, flags=re.DOTALL)
+    contract = role.get("developer_instructions")
+    if not isinstance(contract, str) or not contract.strip() or body.strip() != contract.strip():
+        errors.append(f"{name}: inconsistent role instructions")
+
+
+def check_role_mirrors(root: Path, errors: list[str]) -> None:
+    """Check shared fields without interpreting platform-specific registration options."""
+    roles = {p.stem: p for p in (root / ".codex/agents").glob("*.toml")}
+    mirrors = {p.stem: p for p in (root / ".claude/agents").glob("dal-*.md")}
+    if not roles:
+        errors.append("No DAL role contracts found")
+    for name in sorted(roles.keys() ^ mirrors.keys()):
+        errors.append(f"{name}: missing role contract or Claude mirror")
+    for name in sorted(roles.keys() & mirrors.keys()):
+        check_role_pair(roles[name], mirrors[name], errors)
+    check_agent_paths(tuple(mirrors.values()), root, errors)
+
+
 def main() -> int:
     errors: list[str] = []
     check_links(ALL_DOCS, errors)
@@ -860,6 +910,7 @@ def main() -> int:
     check_stale_commands(ALL_DOCS, errors)
     check_math_macros(ALL_DOCS, errors)
     check_agent_paths(AGENT_DOCS, ROOT, errors)
+    check_role_mirrors(ROOT, errors)
     check_current_state_doc_locations(errors)
     check_ci_compiler_inventory(errors)
     check_benchmark_inventory(errors)

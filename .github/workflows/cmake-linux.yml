@@ -344,6 +344,7 @@ jobs:
           python3 -m unittest discover -s .github/scripts/tests -p test_check_docs.py -v
           python3 -m unittest discover -s .github/scripts/tests -p test_checkout_dependencies.py
           python3 -m unittest discover -s .github/scripts/tests -p test_check_benchmark_regressions.py -v
+          uv run --no-project --python 3.12 python3 -m unittest discover -s .github/scripts/tests -p test_python_benchmark_regressions.py -v
           # Gate-contract tests must run on PRs, not only in the scheduled
           # benchmarks job they protect: a PR that breaks run_benchmarks.py
           # or the change classifier would otherwise merge green and fail
