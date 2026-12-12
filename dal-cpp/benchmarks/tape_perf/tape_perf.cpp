@@ -3,7 +3,12 @@
 // (e.g. tape reuse, lazy clear) can be measured against the current native backend.
 
 #include <array>
+#include <optional>
 #include <utility>
+
+#if defined(DAL_TAPE_PERF_WITH_XAD)
+#include <XAD/XAD.hpp>
+#endif
 
 #include <dal/benchmarks/aad.hpp>
 #include <dal/benchmarks/bench.hpp>
@@ -40,11 +45,11 @@ namespace {
     // Historical case labels are retained; actual counts include active constants and expression fusion.
     constexpr int kChainSteps = 50000;
 
-    template <bool A_ = true> Number_ BuildChain(const Number_& seed) {
-        Number_ x = seed;
+    template <bool A_ = true, class T_> T_ BuildChain(const T_& seed) {
+        T_ x = seed;
         for (int i = 0; i < kChainSteps; ++i) {
             if constexpr (A_)
-                x = x * Number_(1.0001) + Number_(0.0001);
+                x = x * T_(1.0001) + T_(0.0001);
             else
                 x = x * 1.0001 + 0.0001;
         }
@@ -52,6 +57,73 @@ namespace {
     }
 
     double ExpectedDerivative() { return std::pow(1.0001, kChainSteps); }
+
+#if defined(DAL_TAPE_PERF_WITH_XAD)
+    template <class R_, class S_, class P_>
+    void CompareFirstOrder(const std::string& name, const R_& record, const S_& resetAndSeed, const P_& reverseAndRead) {
+        double price = 0.0, gradient = 0.0;
+        const auto replay = [&] {
+            resetAndSeed();
+            gradient = reverseAndRead();
+        };
+        Bench::Print(Bench::Run(name + " record", [&] { price = record(); }, 3, 100));
+        Bench::VerifyAadResult(price, 2.0 * ExpectedDerivative() - 1.0);
+        replay();
+        Bench::VerifyAadResult(gradient, ExpectedDerivative());
+        Bench::Print(Bench::Run(name + " clear and seed", resetAndSeed, 3, 100));
+        Bench::Print(Bench::Run(name + " clear, seed, reverse and read", replay, 3, 100));
+        Bench::VerifyAadResult(gradient, ExpectedDerivative());
+    }
+
+    void RunDalFirstOrder() {
+        Number_ input, output;
+        CompareFirstOrder(
+            "DAL",
+            [&] {
+                Rewind(*Tape());
+                RegisterIndependent(input, 1.0);
+                NewRecording(*Tape());
+                output = BuildChain<false>(input);
+                return Value(output);
+            },
+            [&] {
+                ZeroAdjoints(*Tape());
+                Adjoint(output) = 1.0;
+            },
+            [&] {
+                PropagateToStart(*Tape());
+                return Adjoint(input);
+            });
+        Bench::PrintTapeStatistics("first order", *Tape(), 1, 1);
+        Clear(*Tape());
+    }
+
+    void RunXadFirstOrder() {
+        xad::Tape<double> tape;
+        std::optional<xad::AReal<double>> seed, top;
+        CompareFirstOrder(
+            "XAD",
+            [&] {
+                top.reset();
+                seed.reset();
+                tape.clearAll();
+                tape.registerInput(seed.emplace(1.0));
+                tape.newRecording();
+                tape.registerOutput(top.emplace(BuildChain<false>(*seed)));
+                return xad::value(*top);
+            },
+            [&] {
+                tape.clearDerivatives();
+                xad::derivative(*top) = 1.0;
+            },
+            [&] {
+                tape.computeAdjoints();
+                return xad::derivative(*seed);
+            });
+        std::cout << "XAD_TAPE statements=" << tape.getNumStatements() << " operations=" << tape.getNumOperations()
+                  << " reported_bytes=" << tape.getMemory() << '\n';
+    }
+#endif
 
     void RunPassiveCases(int repeats, bool diagnostics) {
         double sink = 0.0;
@@ -112,6 +184,19 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(DAL_TAPE_PERF_WITH_XAD)
+    if (argc >= 2 && std::string(argv[1]) == "--first-order") {
+        if (argc > 3 || (argc == 3 && std::string(argv[2]) != "--xad-first"))
+            return 2;
+        Bench::PrintHeader();
+        if (argc == 3)
+            RunXadFirstOrder();
+        RunDalFirstOrder();
+        if (argc == 2)
+            RunXadFirstOrder();
+        return 0;
+    }
+#endif
     if (const auto run = SelectedBenchmark(argc, argv))
         return run(argc - 1, argv + 1);
     const bool diagnostics = argc == 2 && std::string(argv[1]) == "--diagnostics";

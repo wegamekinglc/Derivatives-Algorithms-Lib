@@ -1,4 +1,22 @@
-# Native second-order Greeks benchmarks
+# Native AAD benchmarks
+
+## First-order comparison
+
+The optional XAD build below also enables `tape_perf --first-order`.
+Use `--first-order --xad-first` on alternate runs to balance execution order.
+Both libraries register one independent input at 1 and apply
+$x \leftarrow 1.0001x + 0.0001$ for 50,000 steps with passive coefficients.
+The recording timer includes resetting the previous recording and registering
+the input. The two replay timers measure clearing and seeding alone, then
+clearing, seeding, one reverse sweep and reading the input gradient together.
+Each library's storage policy can defer work between phases. Both the value
+and the repeated gradient are checked against the closed form.
+
+DAL reports logical and allocated storage. XAD reports `Tape::getMemory()`
+for the recorded graph after replay. These counters use different accounting
+rules and neither measures peak process memory.
+
+## Second-order Greeks
 
 `tape_perf --second-order-greeks` measures owning requests with one
 direction and multiple directions on each fixed pricing kernel.
