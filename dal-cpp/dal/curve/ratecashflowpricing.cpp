@@ -645,8 +645,8 @@ namespace Dal {
             return result;
         }
 
-        // An addressed curve must also be registered under a stable key in curveComponents_; the
-        // shared-ownership Handles make pointer comparison well-defined with no false positives.
+        // A key can register the consumed curve directly or the handle captured at calibration.
+        // Both routes address the same frozen parameters during the sensitivity sweep.
         // Without an XCCY market — or against a block the config cannot route — no key can be
         // established, so the dependency gate reports every request as not consumed.
         struct XccyConsumedCurves_ {
@@ -672,9 +672,11 @@ namespace Dal {
 
         Vector_<String_> DependencyKeysForConsumedCurves(const Vector_<const DiscountCurve_*>& curves, const RatePricingMarket_& market) {
             Vector_<String_> result;
+            if (!market.xccyMarket_ || market.curveComponents_.empty())
+                return result;
             for (const auto* curve : curves)
                 for (const auto& [key, handle] : market.curveComponents_)
-                    if (handle && handle.get() == curve)
+                    if (handle && XccyCalibrationInternal::ResolveComponent(*market.xccyMarket_, handle.get()) == curve)
                         AddUnique(key, &result);
             return result;
         }
@@ -1087,15 +1089,17 @@ namespace Dal {
             ConsumesComponent(const RateTradeDefinition_& trade, const Vector_<String_>& dependencies, const String_& key, bool jointCoordinates) {
                 if (!jointCoordinates)
                     return std::find(dependencies.begin(), dependencies.end(), key) != dependencies.end();
-                const auto target = market_.curveComponents_.find(key);
-                if (target == market_.curveComponents_.end() || !target->second)
+                const auto& gate = GateForKey(key);
+                if (!gate.available_)
                     return true;
-                if (std::holds_alternative<XccyTradeTerms_>(trade.terms_) && trade.maturityDate_ < market_.valuationTime_.Date()) {
+                const bool xccy = std::holds_alternative<XccyTradeTerms_>(trade.terms_);
+                const auto* curve = xccy ? gate.xccyCurve_ : gate.curve_;
+                if (xccy && trade.maturityDate_ < market_.valuationTime_.Date()) {
                     const auto& roots = HoistXccy(trade, std::get<XccyTradeTerms_>(trade.terms_), true).consumed_.curves_;
-                    return std::any_of(roots.begin(), roots.end(), [&](const auto* root) { return CurveDependsOn(root, target->second.get()); });
+                    return std::any_of(roots.begin(), roots.end(), [&](const auto* root) { return CurveDependsOn(root, curve); });
                 }
                 const auto& closure = JointClosureFor(trade);
-                return !closure.complete_ || closure.bases_.count(target->second.get());
+                return !closure.complete_ || closure.bases_.count(curve);
             }
 
             const RatePricingTradeResult_& PassivePrice(const RateTradeDefinition_& trade) {
@@ -1173,6 +1177,7 @@ namespace Dal {
                 bool available_ = false;
                 bool representable_ = false;
                 const DiscountCurve_* curve_ = nullptr;
+                const DiscountCurve_* xccyCurve_ = nullptr;
                 RateCashflowPricingInternal::NodeSensitivityCurve_ classification_;
             };
 
@@ -1185,6 +1190,8 @@ namespace Dal {
                 gate.available_ = component != market_.curveComponents_.end() && component->second;
                 if (gate.available_) {
                     gate.curve_ = component->second.get();
+                    gate.xccyCurve_ =
+                        market_.xccyMarket_ ? XccyCalibrationInternal::ResolveComponent(*market_.xccyMarket_, gate.curve_) : gate.curve_;
                     gate.classification_ = RateCashflowPricingInternal::ClassifyNodeSensitivityCurve(*component->second);
                     gate.representable_ = !std::holds_alternative<std::monostate>(gate.classification_);
                 }
@@ -1251,7 +1258,7 @@ namespace Dal {
                 const auto& gate = GateForKey(key);
                 if (!gate.available_)
                     return RateCashflowPricingInternal::NodeSensitivityFailure("CURVE_COMPONENT_UNAVAILABLE");
-                const auto* target = gate.curve_;
+                const auto* target = hoist ? gate.xccyCurve_ : gate.curve_;
                 const auto preparations = JointPreparations(closure, target, hoist != nullptr);
                 if (!preparations.count(target))
                     return RateCashflowPricingInternal::NodeSensitivityFailure("AAD_EVALUATION_FAILED");
@@ -1348,7 +1355,7 @@ namespace Dal {
                 const auto& gate = GateForKey(componentKey);
                 if (!gate.available_)
                     return NodeSensitivityFailure("CURVE_COMPONENT_UNAVAILABLE");
-                const DiscountCurve_* targetCurve = gate.curve_;
+                const auto* targetCurve = gate.xccyCurve_;
                 if (hoist.classificationFailureCurve_)
                     return NodeSensitivityFailure(hoist.classificationFailureCurve_ == targetCurve ? "CURVE_REPRESENTATION_NOT_AAD_ENABLED"
                                                                                                    : "AAD_EVALUATION_FAILED");

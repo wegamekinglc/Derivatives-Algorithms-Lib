@@ -562,7 +562,36 @@ namespace Dal {
             Check(bool(copy), "CalibrationContextMismatch", "/market/routes", "cloned discount curve");
             return copy;
         }
-        Handle_<CurveBlock_> CloneBlock(const CurveBlock_& block) {
+        // The caller can still register the original handles after calibration. Keep only weak
+        // identities so an input can be released and its address reused without matching a clone.
+        struct FrozenCurveBlock_ final : CurveBlock_ {
+            struct Binding_ {
+                std::weak_ptr<const YCComponent_> input_;
+                const DiscountCurve_* frozen_;
+            };
+            std::map<const YCComponent_*, Binding_> bindings_;
+
+            FrozenCurveBlock_(const CurveBlock_& block,
+                              const std::map<CollateralType_, Handle_<DiscountCurve_>>& discounts,
+                              const std::map<PeriodLength_, Handle_<DiscountCurve_>>& forwards,
+                              const YCComponent_::substitutions_t& replacements)
+                : CurveBlock_(block.Name(), block.ccy_.String(), discounts, forwards, block.LiborBasis()) {
+                YCComponent_::substitutions_t inputs;
+                const auto collect = [&](const auto& routes) {
+                    for (const auto& [key, curve] : routes) {
+                        inputs.emplace(curve.get(), handle_cast<YCComponent_>(curve));
+                        curve->Poll(&inputs);
+                    }
+                };
+                collect(block.DiscountCurves());
+                collect(block.ForwardCurves());
+                for (const auto& [source, handle] : inputs)
+                    if (const auto* copy = dynamic_cast<const DiscountCurve_*>(replacements.at(source).get()))
+                        bindings_.emplace(source, Binding_{handle, copy});
+            }
+        };
+
+        Handle_<CurveBlock_> CloneBlock(const CurveBlock_& block, bool bindInputs = false) {
             YCComponent_::substitutions_t replacements;
             std::map<CollateralType_, Handle_<DiscountCurve_>> discounts;
             std::map<PeriodLength_, Handle_<DiscountCurve_>> forwards;
@@ -575,6 +604,8 @@ namespace Dal {
                 discounts[key] = FreezeCurve(*curve, &replacements);
             for (const auto& [key, curve] : block.ForwardCurves())
                 forwards[key] = FreezeCurve(*curve, &replacements);
+            if (bindInputs)
+                return Handle_<CurveBlock_>(new FrozenCurveBlock_(block, discounts, forwards, replacements));
             return Handle_<CurveBlock_>(new CurveBlock_(block.Name(), block.ccy_.String(), discounts, forwards, block.LiborBasis()));
         }
         Handle_<CurveBlock_> Freeze(const Handle_<CurveBlock_>& block, const String_& field) {
@@ -1195,6 +1226,16 @@ namespace Dal {
         return result;
     }
 
+    const DiscountCurve_* XccyCalibrationInternal::ResolveComponent(const CrossCurrencyMarket_& market, const DiscountCurve_* component) {
+        const auto& block = component->ccy_ == market.DomesticCcy() ? market.DomesticBlock() : market.ForeignBlock();
+        if (const auto* frozen = dynamic_cast<const XccyInstrumentInternal::FrozenCurveBlock_*>(&block)) {
+            const auto found = frozen->bindings_.find(component);
+            if (found != frozen->bindings_.end() && !found->second.input_.expired())
+                return found->second.frozen_;
+        }
+        return component;
+    }
+
     CrossCurrencyCalibrationResult_ XccyCalibrationInternal::RefitBasis(const XccyBasisRefitInputs_& inputs, double spot) {
         RecordCurveCalibrationInvocation();
         auto spec = inputs.spec_;
@@ -1214,8 +1255,8 @@ namespace Dal {
             return SolveStagedBasis(spec, options, valuationTime, collateralCurrency);
 
         auto snapshot = spec;
-        snapshot.domesticCurveBlock_ = XccyInstrumentInternal::CloneBlock(*spec.domesticCurveBlock_);
-        snapshot.foreignCurveBlock_ = XccyInstrumentInternal::CloneBlock(*spec.foreignCurveBlock_);
+        snapshot.domesticCurveBlock_ = XccyInstrumentInternal::CloneBlock(*spec.domesticCurveBlock_, true);
+        snapshot.foreignCurveBlock_ = XccyInstrumentInternal::CloneBlock(*spec.foreignCurveBlock_, true);
         for (auto& instrument : snapshot.instruments_)
             instrument.reset(new CrossCurrencySwap_(*instrument));
         auto result = SolveStagedBasis(snapshot, options, valuationTime, collateralCurrency);

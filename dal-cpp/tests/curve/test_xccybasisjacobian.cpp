@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveblock.hpp>
 #include <dal/curve/piecewiseconstant.hpp>
 #include <dal/curve/piecewiselinear.hpp>
+#include <dal/curve/ratecashflowpricing_internal.hpp>
 #include <dal/curve/xccycalibration.hpp>
 #include <dal/curve/xccyfxspotrefit.hpp>
 #include <dal/curve/xccypricing.hpp>
@@ -324,6 +326,78 @@ namespace {
     }
 } // namespace
 
+TEST(XccyFxSpotRefitTest, TestInputComponentsAddressFrozenNodeRisk) {
+    auto config = MtmConfig();
+    config.notionalMode_ = XccyNotionalMode_::Value_::FIXED;
+    const Date_ today(2025, 1, 16), start(2025, 4, 16), end(2027, 4, 16);
+    const auto curve = [&](const String_& ccy, double rate) {
+        return std::make_shared<Tape::DiscountPWC_<double>>(ccy, ccy, Vector_<Date_>{end}, Vector_<>{rate});
+    };
+    const auto usd = curve("USD", 0.04), usd3m = curve("USD", 0.04), eur = curve("EUR", 0.03), eur3m = curve("EUR", 0.03);
+    const CollateralType_ ois("OIS");
+    const PeriodLength_ tenor("3M");
+    const auto block = [&](const String_& ccy, const auto& discount, const auto& forecast) {
+        return Handle_<CurveBlock_>(
+            new CurveBlock_(ccy, ccy, {{ois, Handle_<DiscountCurve_>(discount)}}, {{tenor, Handle_<DiscountCurve_>(forecast)}}));
+    };
+    CrossCurrencyCalibrationSpec_ spec;
+    spec.today_ = today;
+    spec.basisPair_ = config.pair_;
+    spec.fxSpot_ = 1.10;
+    spec.domesticCurveBlock_ = block("USD", usd, usd3m);
+    spec.foreignCurveBlock_ = block("EUR", eur, eur3m);
+    spec.instruments_ = {Handle_<CrossCurrencySwap_>(new CrossCurrencySwap_(today, start, end, 0.001, config))};
+    spec.knotDates_ = {end};
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const auto trade = RefitTrade(spec, config.notionalMode_);
+    auto market = PricingMarket(base);
+    market.curveComponents_ = {{"usd", Handle_<DiscountCurve_>(usd)},         {"usd3m", Handle_<DiscountCurve_>(usd3m)},
+                               {"eur", Handle_<DiscountCurve_>(eur)},         {"eur3m", Handle_<DiscountCurve_>(eur3m)},
+                               {"basis", base.basisCurves_.at(config.pair_)}, {"unused", Handle_<DiscountCurve_>(curve("USD", 0.04))}};
+    const Vector_<String_> keys{"usd", "usd3m", "eur", "eur3m", "basis"};
+    const auto price = PriceRateTrade(trade, market);
+    ASSERT_TRUE(price.succeeded_) << price.error_;
+    ASSERT_EQ(price.dependencyComponentKeys_, keys);
+    ASSERT_EQ(BuildRateCashflowPlan(trade, market).dependencyComponentKeys_, keys);
+    const auto unrelated = RateTradeNodeSensitivities(trade, market, "unused");
+    ASSERT_FALSE(unrelated.eligible_);
+    ASSERT_EQ(unrelated.reason_, "TRADE_DOES_NOT_DEPEND_ON_COMPONENT");
+
+    // Bump the original curves in a separate live market, leaving the calibrated market untouched.
+    const auto basis = curve("USD", Parameters(base, config.pair_).front());
+    auto live = std::make_shared<CrossCurrencyMarket_>(spec.domesticCurveBlock_, spec.foreignCurveBlock_, spec.fxSpot_, DateTime_(today),
+                                                       config.pair_.domestic_);
+    live->SetBasisCurve(Handle_<DiscountCurve_>(basis));
+    auto reference = market;
+    reference.xccyMarket_ = live;
+    const auto cells = RateTradeNodeSensitivitiesBatch({trade}, market, keys);
+    ASSERT_EQ(cells.size(), keys.size());
+    auto direct = market;
+    direct.curveComponents_["usd"] = base.market_.DomesticBlock().DiscountCurves().at(ois);
+    ASSERT_EQ(BuildRateCashflowPlan(trade, direct).dependencyComponentKeys_, keys);
+    ASSERT_EQ(RateTradeNodeSensitivities(trade, direct, "usd").gradient_, cells.front().result_.gradient_);
+    size_t i = 0;
+    for (const auto& target : {usd, usd3m, eur, eur3m, basis}) {
+        SCOPED_TRACE(keys[i]);
+        const auto& risk = cells[i].result_;
+        ASSERT_TRUE(risk.eligible_) << risk.reason_;
+        ASSERT_EQ(risk.gradient_.size(), 1u);
+        ASSERT_NEAR(risk.pv_, price.pv_, 1e-10);
+        const Vector_<> bump{1e-6};
+        target->ApplyDX(bump.begin(), 1.);
+        const auto high = PriceRateTrade(trade, reference);
+        ASSERT_EQ(PriceRateTrade(trade, market).pv_, price.pv_);
+        ASSERT_EQ(RateTradeNodeSensitivities(trade, market, keys[i]).gradient_, risk.gradient_);
+        target->ApplyDX(bump.begin(), -2.);
+        const auto low = PriceRateTrade(trade, reference);
+        target->ApplyDX(bump.begin(), 1.);
+        ASSERT_TRUE(high.succeeded_ && low.succeeded_);
+        ASSERT_GT(std::abs(risk.gradient_[0]), 1e-6);
+        ASSERT_NEAR(risk.gradient_[0], (high.pv_ - low.pv_) / (2 * bump[0]), 1e-7);
+        ++i;
+    }
+}
+
 TEST(XccyFxSpotRefitTest, TestQuoteMutationDoesNotChangeCalibratedRisk) {
     auto spec = MakeFixture().spec_;
     const auto swap = std::make_shared<CrossCurrencySwap_>(*spec.instruments_.front());
@@ -353,12 +427,26 @@ TEST(XccyFxSpotRefitTest, TestNestedCurveMutationsDoNotChangeCalibratedRisk) {
     const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
     const auto base = CalibrateCrossCurrencyMarket(spec);
     ASSERT_EQ(base.market_.ForeignBlock().LiborBasis(), DayBasis_("ACT_360"));
+    auto market = PricingMarket(base);
+    market.curveComponents_ = {{"usd", Handle_<DiscountCurve_>(usd)}, {"eur", Handle_<DiscountCurve_>(eur)}};
+    ASSERT_TRUE(BuildRateCashflowPlan(trade, market).dependencyComponentKeys_.empty());
+    const Vector_<String_> keys{"usd", "eur"};
+    const auto joint = RateCashflowPricingInternal::JointNodeSensitivitiesBatch({trade}, market, keys);
+    ASSERT_EQ(joint.size(), keys.size());
+    for (const auto& cell : joint) {
+        ASSERT_TRUE(cell.result_.eligible_) << cell.result_.reason_;
+        ASSERT_TRUE(std::any_of(cell.result_.gradient_.begin(), cell.result_.gradient_.end(), [](double g) { return std::abs(g) > 1e-6; }));
+    }
     const auto before = XccyFxSpotRefitDeltaBatch({trade}, base, 1e-4);
     ASSERT_EQ(before.size(), 1u);
     for (const auto& curve : {usd, eur}) {
         const Vector_<> bump(curve->NX(), 1e-4);
         curve->ApplyDX(bump.begin(), 1.0);
         AssertUnchangedSpotRisk(base, trade, before.front());
+        const auto after = RateCashflowPricingInternal::JointNodeSensitivitiesBatch({trade}, market, keys);
+        ASSERT_EQ(after.size(), joint.size());
+        for (size_t i = 0; i < joint.size(); ++i)
+            ASSERT_EQ(after[i].result_.gradient_, joint[i].result_.gradient_);
         curve->ApplyDX(bump.begin(), -1.0);
     }
 }

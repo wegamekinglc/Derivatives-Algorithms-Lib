@@ -186,6 +186,60 @@ def _refit_trade():
     return trade, config
 
 
+def test_staged_xccy_node_risk_uses_original_curve_handles():
+    from test_xccy_calibration import _make_xccy_instruments, _today
+
+    trade, _ = _refit_trade()
+    time = dal.DateTime_(_today(), 0, 0)
+    instruments, knots = _make_xccy_instruments(1.10, years=(2,))
+
+    def curve(currency, rate):
+        return dal.DiscountPWC_New(currency, currency, knots, [rate])
+
+    usd, eur = curve("USD", 0.04), curve("EUR", 0.03)
+    builder = dal.CrossCurrencyCalibrationSpecBuilder_()
+    builder.today, builder.fx_spot = _today(), 1.10
+    builder.basis_pair = dal.CurrencyPair_New("USD", "EUR")
+    builder.domestic_curve_block = dal.CurveBlock_New(usd)
+    builder.foreign_curve_block = dal.CurveBlock_New(eur)
+    builder.instruments, builder.knot_dates = instruments, knots
+    result = dal.CalibrateXccyMarket(builder.Build())
+    components = {"usd": usd, "eur": eur, "basis": result.basis_curve, "unused": curve("USD", 0.04)}
+
+    def market(xccy):
+        return dal.RatePricingMarket_(
+            valuation_time=time, result_currency="USD", curve_components=components, xccy_market=xccy,
+        )
+
+    def bumped_pv(usd_rate, eur_rate, basis_rate):
+        xccy = dal.CrossCurrencyMarket_New(
+            domestic_block=dal.CurveBlock_New(curve("USD", usd_rate)),
+            foreign_block=dal.CurveBlock_New(curve("EUR", eur_rate)),
+            fx_spot=1.10, valuation_time=time, collateral_currency="USD", basis_curve=curve("USD", basis_rate),
+        )
+        price, = dal.PriceRateTrades(trades=[trade], market=market(xccy))
+        assert price.succeeded, price.error  # nosec B101
+        return price.pv
+
+    calibrated = market(result.market)
+    price, = dal.PriceRateTrades(trades=[trade], market=calibrated)
+    assert price.succeeded, price.error  # nosec B101
+    assert price.dependency_component_keys == ("usd", "eur", "basis")  # nosec B101
+    rates = [0.04, 0.03, result.basis_curve.right_forwards[0]]
+    for i, key in enumerate(price.dependency_component_keys):
+        risk = dal.RateTradeNodeSensitivities(trade=trade, market=calibrated, component_key=key)
+        assert risk.eligible, risk.reason  # nosec B101
+        assert risk.pv == pytest.approx(price.pv, abs=1e-10)  # nosec B101
+        high, low = rates.copy(), rates.copy()
+        high[i] += 1e-6
+        low[i] -= 1e-6
+        expected = (bumped_pv(*high) - bumped_pv(*low)) / 2e-6
+        assert abs(expected) > 1e-6  # nosec B101
+        assert risk.gradient == pytest.approx([expected], abs=1e-7)  # nosec B101
+    unused = dal.RateTradeNodeSensitivities(trade=trade, market=calibrated, component_key="unused")
+    assert not unused.eligible and unused.reason == "TRADE_DOES_NOT_DEPEND_ON_COMPONENT"  # nosec B101
+
+
 def test_xccy_fx_spot_refit_delta_batch():
     from test_xccy_calibration import _make_xccy_spec
 
