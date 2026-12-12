@@ -13,6 +13,7 @@
 #include <dal/curve/passivediscountcurve_internal.hpp>
 #include <dal/curve/xccybasiscalibration.hpp>
 #include <dal/curve/xccycalibration.hpp>
+#include <dal/curve/xccycalibration_internal.hpp>
 #include <dal/curve/xccygaussianstaged.hpp>
 #include <dal/curve/xccypricing.hpp>
 #include <dal/curve/xccyscript_internal.hpp>
@@ -550,27 +551,36 @@ namespace Dal {
                 failure->candidate_.reset(new XccyInstrumentCalibrationCandidate_(std::move(result)));
             throw CalibrationError_(__FILE__, __LINE__, __func__, failure);
         }
-        Handle_<DiscountCurve_> FreezeCurve(const Handle_<DiscountCurve_>& curve) {
-            Check(bool(curve), "CalibrationContextMismatch", "/market/routes", "nonnull explicit curve");
+        Handle_<DiscountCurve_> FreezeCurve(const DiscountCurve_& curve, YCComponent_::substitutions_t* replacements) {
             Vector_<const YCComponent_*> components;
-            curve->Poll(&components);
-            YCComponent_::substitutions_t replacements;
+            curve.Poll(&components);
+            // Clone bases before their dependent curves, preserving shared routes within a block.
             for (auto i = components.rbegin(); i != components.rend(); ++i)
-                replacements[*i].reset((*i)->Clone((*i)->Name(), replacements).release());
-            const auto copy = handle_cast<DiscountCurve_>(replacements.at(curve.get()));
+                if (!replacements->count(*i))
+                    replacements->emplace(*i, Handle_<YCComponent_>((*i)->Clone((*i)->Name(), *replacements)));
+            const auto copy = handle_cast<DiscountCurve_>(replacements->at(&curve));
             Check(bool(copy), "CalibrationContextMismatch", "/market/routes", "cloned discount curve");
             return copy;
+        }
+        Handle_<CurveBlock_> CloneBlock(const CurveBlock_& block) {
+            YCComponent_::substitutions_t replacements;
+            std::map<CollateralType_, Handle_<DiscountCurve_>> discounts;
+            std::map<PeriodLength_, Handle_<DiscountCurve_>> forwards;
+            // A reference-backed block routes every request to one curve without populating its maps.
+            if (block.DiscountCurves().empty()) {
+                const CollateralType_ ois(CollateralType_::Value_::OIS);
+                discounts[ois] = FreezeCurve(block.Discount(ois), &replacements);
+            }
+            for (const auto& [key, curve] : block.DiscountCurves())
+                discounts[key] = FreezeCurve(*curve, &replacements);
+            for (const auto& [key, curve] : block.ForwardCurves())
+                forwards[key] = FreezeCurve(*curve, &replacements);
+            return Handle_<CurveBlock_>(new CurveBlock_(block.Name(), block.ccy_.String(), discounts, forwards, block.LiborBasis()));
         }
         Handle_<CurveBlock_> Freeze(const Handle_<CurveBlock_>& block, const String_& field) {
             Check(bool(block), "CalibrationContextMismatch", field, "explicit frozen currency block");
             Check(HasAct365FLiborBasis(block->LiborBasis()), "CalibrationContextMismatch", field + "/libor_basis", "ACT_365F native mapping");
-            std::map<CollateralType_, Handle_<DiscountCurve_>> discounts;
-            std::map<PeriodLength_, Handle_<DiscountCurve_>> forwards;
-            for (const auto& [key, curve] : block->DiscountCurves())
-                discounts[key] = FreezeCurve(curve);
-            for (const auto& [key, curve] : block->ForwardCurves())
-                forwards[key] = FreezeCurve(curve);
-            return Handle_<CurveBlock_>(new CurveBlock_(block->Name(), block->ccy_.String(), discounts, forwards, block->LiborBasis()));
+            return CloneBlock(*block);
         }
         Json_ BackgroundIdentity(const CurveBlock_& block) {
             auto discounts = Json_::Array(), forwards = Json_::Array();
@@ -1143,14 +1153,10 @@ namespace Dal {
         return report;
     }
 
-    CrossCurrencyCalibrationResult_ CalibrateCrossCurrencyMarket(const CrossCurrencyCalibrationSpec_& spec,
-                                                                 const CrossCurrencyCalibrationOptions_& options) {
-        RecordCurveCalibrationInvocation();
-        const DateTime_ valuationTime = ResolveValuationTime(spec);
-        const Ccy_ collateralCurrency = ResolveCollateralCurrency(spec);
-        ValidateSpec(spec, valuationTime, collateralCurrency);
-        REQUIRE(options.jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC || options.jacobianMode_ == CurveJacobianMode_::Value_::BUMPED,
-                "Cross-currency calibration requires ANALYTIC or BUMPED Jacobian mode");
+    static CrossCurrencyCalibrationResult_ SolveStagedBasis(const CrossCurrencyCalibrationSpec_& spec,
+                                                            const CrossCurrencyCalibrationOptions_& options,
+                                                            const DateTime_& valuationTime,
+                                                            const Ccy_& collateralCurrency) {
         const Vector_<XccyCashflowPlan_> plans = BuildInstrumentPlans(spec);
         const Handle_<MarketFixingSnapshot_> fixings = ResolveFixings(spec, valuationTime, plans);
 
@@ -1186,8 +1192,34 @@ namespace Dal {
                                     NonConvergenceStats(result.diagnostics_.residuals_, evaluationCount, false);
             THROW2(message, Underdetermined::ConvergenceError_);
         }
-        if (spec.solveMode_ == CurveSolveMode_::Value_::EXACT)
-            result.refitInputs_ = std::make_shared<const XccyBasisRefitInputs_>(spec, options.jacobianMode_, result.market_);
+        return result;
+    }
+
+    CrossCurrencyCalibrationResult_ XccyCalibrationInternal::RefitBasis(const XccyBasisRefitInputs_& inputs, double spot) {
+        RecordCurveCalibrationInvocation();
+        auto spec = inputs.spec_;
+        spec.fxSpot_ = spot;
+        return SolveStagedBasis(spec, {inputs.jacobianMode_, false, false}, spec.valuationTime_, spec.collateralCurrency_);
+    }
+
+    CrossCurrencyCalibrationResult_ CalibrateCrossCurrencyMarket(const CrossCurrencyCalibrationSpec_& spec,
+                                                                 const CrossCurrencyCalibrationOptions_& options) {
+        RecordCurveCalibrationInvocation();
+        const DateTime_ valuationTime = ResolveValuationTime(spec);
+        const Ccy_ collateralCurrency = ResolveCollateralCurrency(spec);
+        ValidateSpec(spec, valuationTime, collateralCurrency);
+        REQUIRE(options.jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC || options.jacobianMode_ == CurveJacobianMode_::Value_::BUMPED,
+                "Cross-currency calibration requires ANALYTIC or BUMPED Jacobian mode");
+        if (spec.solveMode_ != CurveSolveMode_::Value_::EXACT)
+            return SolveStagedBasis(spec, options, valuationTime, collateralCurrency);
+
+        auto snapshot = spec;
+        snapshot.domesticCurveBlock_ = XccyInstrumentInternal::CloneBlock(*spec.domesticCurveBlock_);
+        snapshot.foreignCurveBlock_ = XccyInstrumentInternal::CloneBlock(*spec.foreignCurveBlock_);
+        for (auto& instrument : snapshot.instruments_)
+            instrument.reset(new CrossCurrencySwap_(*instrument));
+        auto result = SolveStagedBasis(snapshot, options, valuationTime, collateralCurrency);
+        result.refitInputs_ = std::make_shared<const XccyBasisRefitInputs_>(snapshot, options.jacobianMode_, result.market_);
         return result;
     }
 } // namespace Dal

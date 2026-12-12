@@ -24,6 +24,7 @@
 #include <dal/curve/rateparameterjacobian.hpp>
 #include <dal/curve/ratestructuraljacobian_internal.hpp>
 #include <dal/curve/ratetradeobjective_internal.hpp>
+#include <dal/curve/xccycalibration_internal.hpp>
 #include <dal/curve/xccyfxspotrefit.hpp>
 #include <dal/curve/xccyinstrument.hpp>
 #include <dal/curve/xccypricing.hpp>
@@ -2261,12 +2262,9 @@ namespace Dal {
         };
 
         SpotRefit_ RefitSpot(const XccyBasisRefitInputs_& inputs, double spot) {
-            auto spec = inputs.spec_;
-            spec.fxSpot_ = spot;
-            const CrossCurrencyCalibrationOptions_ options{inputs.jacobianMode_, false, false};
             SpotRefit_ result;
             try {
-                const auto fit = CalibrateCrossCurrencyMarket(spec, options);
+                const auto fit = XccyCalibrationInternal::RefitBasis(inputs, spot);
                 result.market_ = SpotPricingMarket(fit.market_);
                 result.diagnostics_.maxAbsResidual_ = fit.diagnostics_.maxAbsResidual_;
             } catch (const Underdetermined::ConvergenceError_& error) {

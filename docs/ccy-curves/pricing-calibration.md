@@ -163,8 +163,10 @@ invalid range shape returns a single Excel diagnostic.
 
 Use `XccyFxSpotRefitDeltaBatch(trades, base, step)` in C++ or Python to
 hold the quoted basis spreads fixed. Pass the result of a staged
-`CalibrateXccyMarket` solve in `EXACT` mode. The result retains the two
-curve blocks, calibration instruments and quotes, knot dates, solver
+`CalibrateXccyMarket` solve in `EXACT` mode. The result owns copies of both
+curve blocks (including nested base curves), calibration contracts and
+quotes. Later changes to the caller's curves or instruments leave the fixed
+and refitted Deltas unchanged. Both sides reuse the knot dates, solver
 settings, resolved valuation time, collateral and fixing snapshot. Supply
 all trade fixings in that snapshot when calibrating the base. Automatic
 capture only requests historical observations needed by the calibration

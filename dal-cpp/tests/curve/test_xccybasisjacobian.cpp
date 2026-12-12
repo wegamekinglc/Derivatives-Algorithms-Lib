@@ -11,6 +11,7 @@
 #include <dal/curve/xccypricing.hpp>
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/ycimp.hpp>
+#include <dal/curve/ycpwlf.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/storage/_repository.hpp>
@@ -304,7 +305,77 @@ namespace {
         const auto& market = result.market_;
         return {market.ValuationTime(), market.DomesticCcy(), {}, std::make_shared<CrossCurrencyMarket_>(market), market.Fixings()};
     }
+
+    void AssertUnchangedSpotRisk(const CrossCurrencyCalibrationResult_& base,
+                                 const RateTradeDefinition_& trade,
+                                 const XccyFxSpotRefitDeltaResult_& before) {
+        const auto rows = XccyFxSpotRefitDeltaBatch({trade}, base, 1e-4);
+        ASSERT_EQ(rows.size(), 1u);
+        const auto& after = rows.front();
+        ASSERT_EQ(before.status_, "OK");
+        ASSERT_EQ(after.status_, "OK");
+        ASSERT_EQ(after.fixed_.delta_, before.fixed_.delta_);
+        ASSERT_EQ(after.refitDelta_, before.refitDelta_);
+        ASSERT_EQ(after.difference_, before.difference_);
+        ASSERT_EQ(after.fixed_.pv_, before.fixed_.pv_);
+        ASSERT_EQ(after.up_.pv_, before.up_.pv_);
+        ASSERT_EQ(after.down_.pv_, before.down_.pv_);
+        ASSERT_EQ(XccyFxSpotDelta(trade, PricingMarket(base)).delta_, before.fixed_.delta_);
+    }
 } // namespace
+
+TEST(XccyFxSpotRefitTest, TestQuoteMutationDoesNotChangeCalibratedRisk) {
+    auto spec = MakeFixture().spec_;
+    const auto swap = std::make_shared<CrossCurrencySwap_>(*spec.instruments_.front());
+    spec.instruments_.front() = Handle_<CrossCurrencySwap_>(swap);
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::FIXED);
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const auto before = XccyFxSpotRefitDeltaBatch({trade}, base, 1e-4);
+    ASSERT_EQ(before.size(), 1u);
+    const auto [start, end] = swap->TimeSpan();
+    *swap = CrossCurrencySwap_(swap->TradeDate(), start, end, swap->MarketRate() + 1e-4, swap->Config());
+    ASSERT_NE(swap->MarketRate(), base.diagnostics_.marketRates_.front());
+    AssertUnchangedSpotRisk(base, trade, before.front());
+}
+
+TEST(XccyFxSpotRefitTest, TestNestedCurveMutationsDoNotChangeCalibratedRisk) {
+    auto spec = MakeFixture().spec_;
+    const auto& knots = spec.knotDates_;
+    const Vector_<> usdRates(knots.size(), 0.02), eurRates(knots.size(), 0.01);
+    const auto usd = std::make_shared<Tape::DiscountPWLF_<double>>("usd", "USD", knots, usdRates, usdRates);
+    const auto eur = std::make_shared<Tape::DiscountPWLF_<double>>("eur", "EUR", knots, eurRates, eurRates);
+    const PiecewiseConstant_ zeroSpread(knots, Vector_<>(knots.size(), 0.0));
+    const Handle_<DiscountCurve_> discount(NewDiscountPWC("usd_ois", "USD", zeroSpread, Handle_<DiscountCurve_>(usd)));
+    const Handle_<DiscountCurve_> forecast(NewDiscountPWC("eur_3m", "EUR", zeroSpread, Handle_<DiscountCurve_>(eur)));
+    spec.domesticCurveBlock_.reset(new CurveBlock_(discount));
+    spec.foreignCurveBlock_.reset(
+        new CurveBlock_("eur", "EUR", spec.foreignCurveBlock_->DiscountCurves(), {{PeriodLength_("3M"), forecast}}, DayBasis_("ACT_360")));
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    ASSERT_EQ(base.market_.ForeignBlock().LiborBasis(), DayBasis_("ACT_360"));
+    const auto before = XccyFxSpotRefitDeltaBatch({trade}, base, 1e-4);
+    ASSERT_EQ(before.size(), 1u);
+    for (const auto& curve : {usd, eur}) {
+        const Vector_<> bump(curve->NX(), 1e-4);
+        curve->ApplyDX(bump.begin(), 1.0);
+        AssertUnchangedSpotRisk(base, trade, before.front());
+        curve->ApplyDX(bump.begin(), -1.0);
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestReferenceBackedBlockRetainsCurveAndDayBasis) {
+    auto spec = MakeFixture().spec_;
+    const auto usd = MakeFlatCurve("usd", "USD", spec.today_, 0.02);
+    spec.domesticCurveBlock_.reset(new CurveBlock_(*usd, DayBasis_("ACT_360")));
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    ASSERT_EQ(base.market_.DomesticBlock().LiborBasis(), DayBasis_("ACT_360"));
+    const auto& curve = base.market_.DomesticDiscountCurve(CollateralType_(CollateralType_::Value_::OIS));
+    ASSERT_NE(&curve, usd.get());
+    ASSERT_EQ(curve(spec.today_, spec.knotDates_.back()), (*usd)(spec.today_, spec.knotDates_.back()));
+    const auto rows = XccyFxSpotRefitDeltaBatch({RefitTrade(spec, XccyNotionalMode_::Value_::FIXED)}, base, 1e-4);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows.front().status_, "OK") << rows.front().fixed_.error_;
+}
 
 TEST(XccyFxSpotRefitTest, TestTwoCalibrationsMatchIndependentRepricing) {
     const auto spec = MakeFixture().spec_;
