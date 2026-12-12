@@ -1004,6 +1004,34 @@ are exposed. See the [method guide](../methodology/pde/early-exercise.md) for
 ACT/365 events, CN limits, all defaults, original LCP residuals and zero-based
 region slices; a success status is not a continuous-model accuracy certificate.
 
+### Portfolio market IV quote risk
+
+Use a certified market IV `snapshot`, a Dupire grid **request** `grid`, and
+two contracts on the same evaluation date. In this example the snapshot
+contains an `atm` decimal IV quote and the contracts use implicit stepping.
+
+```python
+trades = [
+    dal.MarketIvEarlyExercisePdeTrade_("put", put, 2.0),
+    dal.MarketIvEarlyExercisePdeTrade_("call", call, -0.5),
+]
+budget = dal.MarketIvEarlyExercisePdeQuoteRiskBudget_(
+    max_refits=4, max_rollbacks=10, max_model_row_evaluations=20_000_000,
+    max_grid_work_units=500_000_000, max_peak_numeric_bytes=300_000_000,
+)
+request = dal.MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_(
+    trades, snapshot, grid, ["atm"], [0.001], budget=budget,
+)
+result = dal.MarketIvEarlyExercisePdePortfolioQuoteRiskResult_New(request)
+weighted = result.buckets[0] if result.buckets else None
+individual = [(trade.id, trade.weight, trade.risk) for trade in result.trades]
+```
+
+Inspect `result.status`, `result.base.pv` and each bucket's `full_step`
+and `half_step`. Missing prices and slopes are `None`. Each trade retains
+its own `risk.common_time_grid`. See the
+[budget and failure rules](../methodology/pde/early-exercise.md#portfolio-market-quote-risk).
+
 ## Owning early-exercise PDE risk
 
 An existing price request can be copied into a risk request:

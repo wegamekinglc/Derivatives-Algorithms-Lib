@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-13
+
+- Share market IV refits across Bermudan and American PDE trades and report
+  individual and [weighted portfolio quote risk](docs/methodology/pde/early-exercise.md#portfolio-market-quote-risk)
+  in C++, Python and Excel.
+
 ## 2026-12-12
 
 - Generate monthly coupon dates from the original schedule anchor. A short
