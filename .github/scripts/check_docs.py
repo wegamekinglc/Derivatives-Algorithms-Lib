@@ -862,6 +862,32 @@ def check_agent_paths(documents: tuple[Path, ...], root: Path, errors: list[str]
             )
 
 
+def check_mirror_identity(name: str, role: dict, header: str, errors: list[str]) -> None:
+    for field, expected in (("name", name), ("description", role.get("description"))):
+        values = re.findall(rf"^{field}:[ \t]*(.+)$", header, re.MULTILINE)
+        if not expected or role.get(field) != expected or values != [expected]:
+            errors.append(f"{name}: inconsistent {field}")
+
+
+def check_role_pair(source: Path, mirror: Path, errors: list[str]) -> None:
+    name = source.stem
+    try:
+        role = tomllib.loads(source.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        errors.append(f"{name}: invalid role TOML: {exc}")
+        return
+    text = mirror.read_text(encoding="utf-8")
+    header, separator, body = text.partition("\n---\n")
+    if not separator or not header.startswith("---\n"):
+        errors.append(f"{name}: expected Claude frontmatter")
+        return
+    check_mirror_identity(name, role, header, errors)
+    body = re.sub(r"^\s*<!-- Shared role contract:.*?-->", "", body, count=1, flags=re.DOTALL)
+    contract = role.get("developer_instructions")
+    if not isinstance(contract, str) or not contract.strip() or body.strip() != contract.strip():
+        errors.append(f"{name}: inconsistent role instructions")
+
+
 def check_role_mirrors(root: Path, errors: list[str]) -> None:
     """Check shared fields without interpreting platform-specific registration options."""
     roles = {p.stem: p for p in (root / ".codex/agents").glob("*.toml")}
@@ -871,24 +897,7 @@ def check_role_mirrors(root: Path, errors: list[str]) -> None:
     for name in sorted(roles.keys() ^ mirrors.keys()):
         errors.append(f"{name}: missing role contract or Claude mirror")
     for name in sorted(roles.keys() & mirrors.keys()):
-        try:
-            role = tomllib.loads(roles[name].read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
-            errors.append(f"{name}: invalid role TOML: {exc}")
-            continue
-        text = mirrors[name].read_text(encoding="utf-8")
-        header, separator, body = text.partition("\n---\n")
-        if not separator or not header.startswith("---\n"):
-            errors.append(f"{name}: expected Claude frontmatter")
-            continue
-        for field, expected in (("name", name), ("description", role.get("description"))):
-            values = re.findall(rf"^{field}:[ \t]*(.+)$", header, re.MULTILINE)
-            if not expected or role.get(field) != expected or values != [expected]:
-                errors.append(f"{name}: inconsistent {field}")
-        body = re.sub(r"^\s*<!-- Shared role contract:.*?-->", "", body, count=1, flags=re.DOTALL)
-        contract = role.get("developer_instructions")
-        if not isinstance(contract, str) or not contract.strip() or body.strip() != contract.strip():
-            errors.append(f"{name}: inconsistent role instructions")
+        check_role_pair(roles[name], mirrors[name], errors)
     check_agent_paths(tuple(mirrors.values()), root, errors)
 
 
