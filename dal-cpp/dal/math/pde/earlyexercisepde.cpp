@@ -2089,6 +2089,16 @@ namespace Dal::PDE {
                 side->failureStage_ = "AGGREGATION";
         }
 
+        template <class F_> void AggregateRiskStep(const PortfolioResult_& result, F_ get, RiskStep_* step) {
+            AggregateSide(result, [&](const RiskResult_& risk) { return get(risk).plus_.pv_; }, &step->plus_);
+            AggregateSide(result, [&](const RiskResult_& risk) { return get(risk).minus_.pv_; }, &step->minus_);
+            if (!step->plus_.pv_ || !step->minus_.pv_)
+                return;
+            const auto slope = WeightedValue(result, [&](const RiskResult_& risk) { return get(risk).slope_; }, &step->slopeFailure_);
+            if (slope)
+                PublishRiskSlope(step, *slope);
+        }
+
         void AggregateRisk(PortfolioResult_* result) {
             AggregateSide(*result, [](const RiskResult_& risk) { return risk.base_.pv_; }, &result->base_);
             result->status_ = result->base_.pv_ ? "COMPLETE" : "BASE_FAILED";
@@ -2096,13 +2106,7 @@ namespace Dal::PDE {
                 for (auto member : {&RiskBucket_::fullStep_, &RiskBucket_::halfStep_}) {
                     auto& step = result->buckets_[i].*member;
                     const auto get = [&](const RiskResult_& risk) -> const RiskStep_& { return risk.buckets_[i].*member; };
-                    AggregateSide(*result, [&](const RiskResult_& risk) { return get(risk).plus_.pv_; }, &step.plus_);
-                    AggregateSide(*result, [&](const RiskResult_& risk) { return get(risk).minus_.pv_; }, &step.minus_);
-                    if (step.plus_.pv_ && step.minus_.pv_) {
-                        const auto slope = WeightedValue(*result, [&](const RiskResult_& risk) { return get(risk).slope_; }, &step.slopeFailure_);
-                        if (slope)
-                            PublishRiskSlope(&step, *slope);
-                    }
+                    AggregateRiskStep(*result, get, &step);
                     if (!step.slope_ && result->base_.pv_)
                         result->status_ = "PARTIAL";
                 }

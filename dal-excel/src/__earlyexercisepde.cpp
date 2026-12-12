@@ -1093,6 +1093,29 @@ namespace Dal {
             AddRiskStepFields("half_step_", bucket.halfStep_, &fields);
             return fields;
         }
+        template <class R_>
+        void AppendPortfolioRiskRows(const R_& risk, const MarketIvEarlyExercisePdeTradeQuoteRisk_* trade, int* nextRow, Matrix_<Cell_>* output) {
+            auto& rows = *output;
+            RiskFields_ diagnostics;
+            AddRiskSideFields("base_", risk.base_, &diagnostics);
+            const int start = rows.Cols() - static_cast<int>(diagnostics.size());
+            for (size_t i = 0; i < std::max<size_t>(1, risk.buckets_.size()); ++i) {
+                const int row = (*nextRow)++;
+                rows(row, 0) = trade ? "TRADE" : "PORTFOLIO";
+                if (trade) {
+                    rows(row, 1) = trade->id_;
+                    rows(row, 2) = trade->weight_;
+                }
+                rows(row, 3) = risk.status_;
+                if (!risk.buckets_.empty()) {
+                    const auto cells = QuoteRiskRow(risk.buckets_[i], risk.base_.pv_);
+                    for (size_t j = 0; j < cells.size(); ++j)
+                        rows(row, 4 + static_cast<int>(j)) = cells[j].second;
+                }
+                for (int j = start; j < rows.Cols(); ++j)
+                    rows(row, j) = diagnostics[j - start].second;
+            }
+        }
         void AddRiskWorkFields(const String_& prefix, const MarketIvEarlyExercisePdeQuoteRiskWork_& work, RiskFields_* fields) {
             fields->Append(RiskFields_{{prefix + "refits", ValueCell(work.refits_)},
                                        {prefix + "rollbacks", ValueCell(work.rollbacks_)},
@@ -1250,31 +1273,10 @@ namespace Dal {
         Matrix_<Cell_> rows(static_cast<int>(count) + 1, static_cast<int>(headers.size()));
         for (int c = 0; c < rows.Cols(); ++c)
             rows(0, c) = headers[c].first;
-        int row = 0;
-        const auto append = [&](const auto& risk, const MarketIvEarlyExercisePdeTradeQuoteRisk_* trade) {
-            for (size_t i = 0; i < std::max<size_t>(1, risk.buckets_.size()); ++i) {
-                ++row;
-                rows(row, 0) = trade ? "TRADE" : "PORTFOLIO";
-                if (trade) {
-                    rows(row, 1) = trade->id_;
-                    rows(row, 2) = trade->weight_;
-                }
-                rows(row, 3) = risk.status_;
-                if (!risk.buckets_.empty()) {
-                    const auto cells = QuoteRiskRow(risk.buckets_[i], risk.base_.pv_);
-                    for (size_t j = 0; j < cells.size(); ++j)
-                        rows(row, 4 + static_cast<int>(j)) = cells[j].second;
-                }
-                RiskFields_ diagnostics;
-                AddRiskSideFields("base_", risk.base_, &diagnostics);
-                const int start = rows.Cols() - static_cast<int>(diagnostics.size());
-                for (int j = start; j < rows.Cols(); ++j)
-                    rows(row, j) = diagnostics[j - start].second;
-            }
-        };
+        int nextRow = 1;
         for (const auto& trade : r.trades_)
-            append(trade.risk_, &trade);
-        append(r, nullptr);
+            AppendPortfolioRiskRows(trade.risk_, &trade, &nextRow, &rows);
+        AppendPortfolioRiskRows(r, nullptr, &nextRow, &rows);
         *output = std::move(rows);
     }
 
