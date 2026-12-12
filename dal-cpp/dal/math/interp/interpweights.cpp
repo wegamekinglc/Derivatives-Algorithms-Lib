@@ -119,10 +119,12 @@ namespace Dal {
             secondDerivativeWeights_ = NaturalSecondDerivativeWeights(x_);
         }
 
-        InterpWeights_ NaturalCubicWeightGeometry_::At(double x) const {
+        template <class F_> void NaturalCubicWeightGeometry_::ForEachWeight(double x, const F_& consume) const {
             const auto pGE = LowerBound(x_, x);
-            if (pGE != x_.end() && *pGE == x)
-                return {{static_cast<int>(pGE - x_.begin()), 1.0}};
+            if (pGE != x_.end() && *pGE == x) {
+                consume(static_cast<int>(pGE - x_.begin()), 1.0, 1);
+                return;
+            }
 
             const int n = static_cast<int>(x_.size());
             const int iGE = std::min(n - 1, std::max(1, static_cast<int>(pGE - x_.begin())));
@@ -132,8 +134,6 @@ namespace Dal {
             const double lowerWeight = 1.0 - upperWeight;
             const double factor = lowerWeight * upperWeight * width * width / 6.0;
 
-            InterpWeights_ result;
-            result.reserve(n);
             for (int storageNode = 0; storageNode < n; ++storageNode) {
                 double weight = 0.0;
                 if (storageNode == iLT)
@@ -142,8 +142,24 @@ namespace Dal {
                     weight += upperWeight;
                 weight -= factor * ((1.0 + lowerWeight) * secondDerivativeWeights_[iLT][storageNode] +
                                     (1.0 + upperWeight) * secondDerivativeWeights_[iGE][storageNode]);
-                result.emplace_back(storageNode, weight);
+                consume(storageNode, weight, n);
             }
+        }
+
+        InterpWeights_ NaturalCubicWeightGeometry_::At(double x) const {
+            InterpWeights_ result;
+            ForEachWeight(x, [&](int index, double weight, int count) {
+                if (result.empty())
+                    result.reserve(count);
+                result.emplace_back(index, weight);
+            });
+            return result;
+        }
+
+        double NaturalCubicWeightGeometry_::Evaluate(const Vector_<>& values, double x, size_t offset) const {
+            REQUIRE(offset <= values.size() && values.size() - offset == x_.size(), "Cubic interpolation requires one ordinate per knot");
+            double result = 0.0;
+            ForEachWeight(x, [&](int index, double weight, int) { result += weight * values[offset + index]; });
             return result;
         }
     } // namespace Interp

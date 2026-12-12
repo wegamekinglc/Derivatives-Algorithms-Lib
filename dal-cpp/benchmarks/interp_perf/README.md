@@ -42,3 +42,13 @@ destruction; their lifecycle timings are not directly interchangeable with this
 profile. Compare two rounds of ten alternating fresh processes per side using
 minimum reductions and the repository's noise rules; do not infer a regression
 from one process or extend these rows to whole-request performance.
+
+## Surface and log-discount queries
+
+Run `interp_perf --surface-profile` or CTest `interp_surface_profile` for
+bilinear evaluation, scalar natural-cubic geometry, and date-based queries
+on a prepared natural-cubic log-discount curve. Each row covers 10,000
+interior queries on 8, 64 or 256 knots. The surface has two rows. The
+curve uses ACT/365F and a flat 3% continuously compounded rate.
+Construction and checks against the plane and analytic discount factors
+precede timing. Each row reports ten sweeps after three warmups.

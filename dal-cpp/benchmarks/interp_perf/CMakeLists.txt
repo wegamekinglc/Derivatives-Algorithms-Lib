@@ -21,3 +21,6 @@ set_tests_properties(interp_perf PROPERTIES LABELS "benchmark")
 add_test(NAME interp_active_interval COMMAND interp_perf --active-profile interval)
 add_test(NAME interp_active_flat COMMAND interp_perf --active-profile flat)
 set_tests_properties(interp_active_interval interp_active_flat PROPERTIES LABELS "benchmark")
+
+add_test(NAME interp_surface_profile COMMAND interp_perf --surface-profile)
+set_tests_properties(interp_surface_profile PROPERTIES LABELS "benchmark")

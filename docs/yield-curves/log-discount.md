@@ -47,10 +47,10 @@ $$
 \ell(\tau)=\sum_{j=0}^{N-1}w_j(\tau)\ell_j.
 $$
 
-The same object and the same weights are used for `double` and `AAD::Number_`. Knot
-positions, segment choices, mixed cutoffs, and extrapolation weights remain passive;
-only the stored ordinates carry adjoints. There is no separate hand-maintained AAD
-interpolation formula and no passive interpolator to rebuild after a node bump.
+Knot positions, segment choices, mixed cutoffs, and extrapolation weights
+remain passive. Only the stored ordinates carry adjoints. An active curve
+applies explicit weights. For arbitrary `double` ordinates, `Evaluate` accumulates
+the same sum without allocating a temporary weight vector.
 
 The weight primitives live in `dal-cpp/dal/math/interp/interpweights.hpp`:
 
@@ -95,10 +95,16 @@ h_{i-1}\ell''_{i-1}+2(h_{i-1}+h_i)\ell''_i+h_i\ell''_{i+1}
 -\frac{\ell_i-\ell_{i-1}}{h_{i-1}}\right),
 $$
 
-with $h_i=\tau_{i+1}-\tau_i$ and $\ell''_0=\ell''_{N-1}=0$. Geometry
-construction solves this system once for each unit ordinate. The resulting dense
-second-derivative weight map depends only on the passive abscissae and can be reused
-after every ordinate change.
+with $h_i=\tau_{i+1}-\tau_i$ and $\ell''_0=\ell''_{N-1}=0$.
+The weight geometry solves this system for each unit ordinate. The resulting
+dense second-derivative map depends only on the passive abscissae and can be
+reused after every ordinate change.
+
+A passive `DiscountLogDF_` solves directly for its stored ordinates. It keeps
+the elimination factors and knot curvatures, using $O(N)$ storage. Each
+query locates one interval by binary search and uses only its two endpoint
+values and curvatures. The weighted sum and this local formula are
+mathematically equivalent and can round differently.
 
 ### Mixed
 
@@ -174,8 +180,9 @@ The base type is independently templated:
 Consequently a base-layered log-DF forward declaration carries cross-curve sensitivities
 to its discount declaration just like PWC and PWL forward declarations.
 
-`ApplyDX` changes only free ordinates `logDF_[1..]`. Interpolation geometry is unchanged,
-so no coefficient or interpolator rebuild is required.
+`ApplyDX` changes only free ordinates `logDF_[1..]`. The geometry stays
+fixed. A passive curve recomputes cubic curvatures in its existing buffers
+over the full grid or the mixed tail. Clones keep independent buffers.
 
 ## Persistence
 

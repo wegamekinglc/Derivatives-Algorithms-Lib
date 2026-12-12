@@ -12,6 +12,8 @@ namespace Dal {
     Handle_<Interp1_> Interp1NewLinear(const String_& name, const Vector_<>& x, const Vector_<>& y);
     Handle_<Interp1_>
     Interp1NewLinearSmoothed(const String_& name, const Vector_<>& x, const Vector_<>& y, double smoothing, const Vector_<>& fitWeights = {});
+    Handle_<Interp1_>
+    Interp1NewLinearSmoothedAdjacent(const String_& name, const Vector_<>& x, const Vector_<>& y, double smoothing, const Vector_<>& fitWeights = {});
     Handle_<Interp1_> Interp1NewCubic(
         const String_& name, const Vector_<>& x, const Vector_<>& y, const Vector_<int>& boundaryOrder = {}, const Vector_<>& boundaryValue = {});
     Vector_<> Interp1Get(const Handle_<Interp1_>& interpolator, const Vector_<>& x);
