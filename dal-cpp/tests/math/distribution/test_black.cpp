@@ -349,6 +349,23 @@ TEST(DistributionTest, TestBachelierRealForwardStrikeRoundTrips) {
     }
 }
 
+TEST(DistributionTest, TestBachelierIVRepricesAcrossMoneynessAndScale) {
+    for (const auto& type : {OptionType_("Call"), OptionType_("Put"), OptionType_("Straddle")}) {
+        for (const double vol : {1e-140, 0.01, 1e140}) {
+            for (const double distance : {-3.0, -2.4, -0.5, 0.0, 0.5, 2.4, 3.0}) {
+                const double strike = distance * vol;
+                const double price = Distribution::BachelierOpt(0.0, vol, strike, type);
+                const double timeValue = price - type.Payout(0.0, strike);
+                ASSERT_GT(timeValue, 0.0);
+                const double implied = Distribution::BachelierIV(0.0, strike, type, price);
+                ASSERT_NEAR(implied / vol, 1.0, 1e-10);
+                const double repriced = Distribution::BachelierOpt(0.0, implied, strike, type);
+                ASSERT_LE(std::abs(repriced - price), 1e-10 * timeValue);
+            }
+        }
+    }
+}
+
 TEST(DistributionTest, TestBachelierIVRepricesSmallTailPremiums) {
     const OptionType_ call("Call"), put("Put");
     const double vol = 0.01;

@@ -151,7 +151,7 @@ exposed through
 
 Asking `ParameterDerivatives` for any other name throws.
 
-## Implied Volatility by Brent Inversion
+## Implied Volatility Inversion
 
 `Distribution::BlackIV(F, K, type, price, guess)` and
 `Distribution::BachelierIV(...)` invert their respective pricers to recover the
@@ -193,12 +193,16 @@ checks.
 
 ### Bachelier inversion
 
-Bachelier brackets the price-unit volatility $\nu$ on a finite nonnegative
-interval. `BachelierIV` first requires finite forward, strike,
+`BachelierIV` requires finite forward, strike,
 price, guess, represented moneyness $F-K$, and intrinsic value. A price below
-intrinsic is rejected; a price exactly at intrinsic returns $\nu=0$.
+intrinsic is rejected. A price exactly at intrinsic returns $\nu=0$.
 
-The lower endpoint is $\nu=0$. For $S=\max(|F-K|,p)$, the initial upper
+For ordinary quotes, the solver uses a near-the-money approximation to
+start up to six Newton trials with analytic vega. Each trial is checked
+against the original pricing function. Deep tails, large inputs and
+unsuccessful trials fall back to a finite bracket for $\nu$.
+
+The bracket starts at $\nu=0$. For $S=\max(|F-K|,p)$, the initial upper
 endpoint is $S$ unless the supplied guess lies in $(S,4S]$, in which case
 the solver uses the guess. At $\nu=4S$ even the out-of-the-money leg is
 worth at least $S$ since $4\varphi(1/4)-1/2 > 1$. The solver therefore
@@ -214,7 +218,7 @@ back to bisection.
 Every accepted endpoint or trial must reproduce the quoted premium $p$ in
 the original price units. The absolute error limit is
 $\min(q/4,\max(10^{-10}q,\epsilon p))$ with $q=p-\text{intrinsic}$ and
-double-precision machine epsilon $\epsilon$. After 100 unsuccessful trials
+double-precision machine epsilon $\epsilon$. After 100 unsuccessful Brent trials
 the solve raises a DAL exception. The result is invariant under common
 shifts of forward and strike that preserve the represented difference $F-K$.
 

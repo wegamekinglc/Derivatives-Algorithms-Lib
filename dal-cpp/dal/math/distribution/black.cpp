@@ -68,6 +68,30 @@ namespace Dal {
                 return {upperVol, upperResidual};
             }
 
+            template <class Residual_>
+            double TryBachelierNewton(double gap, double timeValue, double legs, double tolerance, Residual_ residual) {
+                const double otmPrice = timeValue / legs;
+                if (otmPrice <= 0.001 * gap)
+                    return 0.0;
+
+                // Invert the first two even terms of the straddle price near the money.
+                const double atmVol = M_SQRT_2_PI * (otmPrice + 0.5 * gap);
+                if (atmVol > std::numeric_limits<double>::max() / 2.0)
+                    return 0.0;
+                double vol = atmVol - 0.5 * gap * (gap / atmVol);
+                for (int i = 0; i < 6 && vol > 0.0; ++i) {
+                    const double error = residual(vol);
+                    if (std::abs(error) <= tolerance)
+                        return vol;
+                    const double d = gap / vol;
+                    const double vega = legs * std::exp(-0.5 * d * d) / M_SQRT_2_PI;
+                    if (vega == 0.0)
+                        break;
+                    vol -= error / vega;
+                }
+                return 0.0;
+            }
+
             double SolveBachelierIV(double fwd, double strike, const OptionType_& type, double price, double guess) {
                 static const int MAX_SOLVE_ITERATIONS = 100;
                 static constexpr double EPS = std::numeric_limits<double>::epsilon();
@@ -88,7 +112,13 @@ namespace Dal {
                 auto residual = [&](double vol) { return BachelierResidual(fwd, strike, type, price, vol); };
                 const double timeValue = price - intrinsic;
                 const double priceTolerance = PremiumTolerance(price, timeValue);
-                const double scale = max(std::abs(moneyness), price);
+                const double legs = type.Switch() == OptionType_::Value_::STRADDLE ? 2.0 : 1.0;
+                const double gap = std::abs(moneyness);
+                const double candidate = TryBachelierNewton(gap, timeValue, legs, priceTolerance, residual);
+                if (candidate > 0.0)
+                    return candidate;
+
+                const double scale = max(gap, price);
                 // At four times this scale even the OTM leg is worth at least scale.
                 const double initialUpperVol = guess > scale && guess / 4.0 <= scale ? guess : scale;
                 const auto [upperVol, upperResidual] = HuntBachelierUpperBracket(initialUpperVol, residual);
