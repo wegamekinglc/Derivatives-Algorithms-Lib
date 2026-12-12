@@ -45,7 +45,9 @@ from one process or extend these rows to whole-request performance.
 
 ## Surface and log-discount queries
 
-Run `interp_perf --surface-profile` or CTest `interp_surface_profile` for
+The yield-curve benchmark loads the curve registry independently of
+the 1D interpolation benchmark. Run `ycinstrument_perf --surface-profile`
+or CTest `interp_surface_profile` for
 bilinear evaluation, scalar natural-cubic geometry, and date-based queries
 on a prepared natural-cubic log-discount curve. Each row covers 10,000
 interior queries on 8, 64 or 256 knots. The surface has two rows. The
