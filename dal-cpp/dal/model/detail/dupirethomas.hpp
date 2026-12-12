@@ -113,17 +113,16 @@ namespace Dal::DupireSecondOrderDetail::Thomas {
             Forward(y);
             CheckResidual<false>(rhs, *y);
 
-            rhs = previousDot;
-            rhs.back() = Accumulate(rhs.back(), -dots_[2].back() * right);
+            const double boundary = Accumulate(previousDot.back(), -dots_[2].back() * right);
             for (size_t i = 0; i < N_; ++i) {
-                auto value = Accumulate(rhs[i], -dots_[1][i] * (*y)[i]);
+                auto value = Accumulate(i + 1 == N_ ? boundary : previousDot[i], -dots_[1][i] * (*y)[i]);
                 if (i != 0)
                     value = Accumulate(value, -dots_[0][i] * (*y)[i - 1]);
                 if (i + 1 != N_)
                     value = Accumulate(value, -dots_[2][i] * (*y)[i + 1]);
                 rhs[i] = value;
+                (*dy)[i] = value;
             }
-            *dy = rhs;
             Forward<true>(dy);
             CheckResidual<false>(rhs, *dy);
         }
@@ -140,16 +139,15 @@ namespace Dal::DupireSecondOrderDetail::Thomas {
             Transpose(adjoint);
             CheckResidual<true>(rhs, *adjoint);
 
-            rhs = *adjointDot;
             for (size_t i = 0; i < N_; ++i) {
-                auto value = Accumulate(rhs[i], -dots_[1][i] * (*adjoint)[i]);
+                auto value = Accumulate((*adjointDot)[i], -dots_[1][i] * (*adjoint)[i]);
                 if (i != 0)
                     value = Accumulate(value, -dots_[2][i - 1] * (*adjoint)[i - 1]);
                 if (i + 1 != N_)
                     value = Accumulate(value, -dots_[0][i + 1] * (*adjoint)[i + 1]);
                 rhs[i] = value;
+                (*adjointDot)[i] = value;
             }
-            *adjointDot = rhs;
             Transpose(adjointDot);
             CheckResidual<true>(rhs, *adjointDot);
 

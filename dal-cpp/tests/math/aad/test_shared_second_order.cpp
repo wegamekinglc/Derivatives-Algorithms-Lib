@@ -121,6 +121,25 @@ TEST(AADSharedSecondOrderTest, TestOwningRequestSharesOneGraphAcrossDirectionBlo
     ASSERT_EQ(risk.Execution().replayDirections_, 0U);
 }
 
+TEST(AADSharedSecondOrderTest, TestLinearEdgesPreserveRepeatedOperandOrderAcrossBlocks) {
+    Matrix_<> seeds(5, 2, 0.0);
+    for (int i = 0; i < seeds.Rows(); ++i) {
+        seeds(i, 0) = i - 2;
+        seeds(i, 1) = 1 - i;
+    }
+    const auto kernel = [](const auto& x) {
+        return (x[0] + x[1]) * (x[0] - x[1]) + (x[0] + x[0]) * (x[1] - x[1]);
+    };
+    const auto risk = EvaluateSharedSecondOrder(kernel, {3.0, 2.0}, seeds);
+    ASSERT_EQ(risk.Gradient(), (Vector_<>{6.0, -4.0}));
+    for (int i = 0; i < seeds.Rows(); ++i) {
+        ASSERT_DOUBLE_EQ(risk.DirectionalDerivatives()[i], 6.0 * seeds(i, 0) - 4.0 * seeds(i, 1));
+        ASSERT_DOUBLE_EQ(risk.HessianProducts()(i, 0), 2.0 * seeds(i, 0));
+        ASSERT_DOUBLE_EQ(risk.HessianProducts()(i, 1), -2.0 * seeds(i, 1));
+    }
+    ASSERT_EQ(risk.Execution().replayDirections_, 0u);
+}
+
 TEST(AADSharedSecondOrderTest, TestReplayStartsOnlyForProtectionAndPreservesPointwiseRetention) {
     std::async(std::launch::async, [] {
         const Vector_<> point{2.0};
