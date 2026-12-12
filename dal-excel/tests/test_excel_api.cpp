@@ -396,6 +396,59 @@ TEST(ExcelApiTest, TestXccyFxSpotRefitDeltaBatchSpill) {
     ASSERT_THROW(XccyFxSpotRefitDeltaBatch_Spill({}, {}, 1e-4, &spill), Exception_);
 }
 
+TEST(ExcelApiTest, TestFraFixingSerialIndependentOfXccyBlocks) {
+    const Date_ end = Today().AddDays(90);
+    const auto usd = DiscountPWCNew("usd", "USD", {end}, {0.04});
+    const Handle_<Storable_> component(new StorableDiscountCurve_(usd));
+    const Handle_<StorableCurveBlock_> domestic(new StorableCurveBlock_(CurveBlockNew(usd)));
+    const Handle_<StorableCurveBlock_> foreign(new StorableCurveBlock_(CurveBlockNew(DiscountPWCNew("eur", "EUR", {end}, {0.03}))));
+    Handle_<StorableRateTradeDefinition_> header, trade;
+    RateTradeHeader_New("fra", Today(), Today(), end, "USD", &header);
+    Handle_<StorableMarketFixingSnapshot_> empty;
+    MarketFixingSnapshot_New({}, {}, {}, &empty);
+    const double tenor = 90.0 / 365.0;
+    const double df = std::exp(-0.04 * tenor);
+    for (int hour : {10, 11}) {
+        SCOPED_TRACE(hour);
+        Handle_<StorableFixingIdentity_> identity;
+        RateFixingIdentity_New("USD-SOFR", hour, 0, &identity);
+        RateFraTrade_New(header, 1'000'000., 0., true, true, ::Index("ACT_365F"), identity, "forecast", "discount", &trade);
+        const double serial = Date::ToExcel(Today()) + hour / 24.0;
+        Handle_<StorableMarketFixingSnapshot_> zero;
+        MarketFixingSnapshot_New({"USD-SOFR"}, {Cell_(serial)}, {0.0}, &zero);
+        const auto check = [&](double time, bool fixed, bool xccy) {
+            SCOPED_TRACE(time);
+            SCOPED_TRACE(fixed);
+            SCOPED_TRACE(xccy);
+            Handle_<StorableRatePricingMarket_> market;
+            const Handle_<StorableCurveBlock_> none;
+            RatePricingMarket_New(Cell_(time), "USD", {"forecast", "discount"}, {component, component}, fixed ? zero : empty, xccy ? domestic : none,
+                                  xccy ? foreign : none, xccy ? 1.10 : 0., xccy ? "USD" : "", {}, &market);
+            const auto price = PriceRateTrade(trade->val_, market->val_);
+            Matrix_<Cell_> spill;
+            RateTradeNodeSensitivitiesBatch_Spill({Handle_<Storable_>(trade)}, {"forecast"}, market, &spill);
+            ASSERT_EQ(spill.Rows(), 1);
+            if (time > serial && !fixed) {
+                ASSERT_FALSE(price.succeeded_);
+                ASSERT_EQ(price.missingHistoricalFixings_.size(), 1u);
+                ASSERT_EQ(Cell::ToString(spill(0, 2)), "TRADE_VALIDATION_FAILED");
+                ASSERT_TRUE(Cell::IsEmpty(spill(0, 5)));
+                return;
+            }
+            const bool projected = time < serial || !fixed;
+            ASSERT_TRUE(price.succeeded_) << price.error_;
+            ASSERT_NEAR(price.pv_, projected ? 1e6 * (1. - df) : 0., 1e-8);
+            ASSERT_TRUE(Cell::IsEmpty(spill(0, 2)));
+            ASSERT_NEAR(Cell::ToDouble(spill(0, 3)), price.pv_, 1e-8);
+            ASSERT_NEAR(Cell::ToDouble(spill(0, 5)), projected ? 1e6 * tenor * df : 0., 1e-8);
+        };
+        for (double time : {std::nextafter(serial, 0.), serial, std::nextafter(serial, serial + 1.), Date::ToExcel(Today()) + 0.5})
+            for (bool fixed : {false, true})
+                for (bool xccy : {false, true})
+                    check(time, fixed, xccy);
+    }
+}
+
 TEST(ExcelApiTest, TestXccyFxSpotRefitMinuteSerialMatchesNativeFixing) {
     for (int hour : {10, 11}) {
         SCOPED_TRACE(hour);

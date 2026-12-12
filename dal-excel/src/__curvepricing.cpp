@@ -516,18 +516,6 @@ namespace Dal::Excel {
 
 namespace Dal {
     namespace {
-        DateTime_ RateValuationTime(const Cell_& value) {
-            if (Cell::IsDouble(value)) {
-                const double serial = Cell::ToDouble(value);
-                REQUIRE(std::isfinite(serial), "Rate pricing valuation time must be a finite Excel serial date");
-                const int dateSerial = static_cast<int>(std::floor(serial));
-                return DateTime_(Date::FromExcel(dateSerial), serial - dateSerial);
-            }
-            if (Cell::IsDate(value))
-                return DateTime_(Cell::ToDate(value));
-            return Cell::ToDateTime(value);
-        }
-
         // Family of the terms alternative -- the immutable terms/type pairing the core validates.
         RateInstrumentType_ FamilyOfTerms(const RateTradeTerms_& terms) {
             return std::visit(
@@ -1099,7 +1087,7 @@ namespace Dal {
                                const Handle_<StorableDiscountCurve_>& basisCurve,
                                Handle_<StorableRatePricingMarket_>* market) {
         RatePricingMarket_ result;
-        result.valuationTime_ = domesticBlock ? Excel::RateTime(valuationTime, "Rate pricing valuation time") : RateValuationTime(valuationTime);
+        result.valuationTime_ = Excel::RateTime(valuationTime, "Rate pricing valuation time");
         result.resultCurrency_ = Ccy_(resultCurrency);
         AddCurveComponents(componentKeys, componentCurves, &result);
         if (fixings)
