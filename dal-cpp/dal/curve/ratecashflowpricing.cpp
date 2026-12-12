@@ -1510,6 +1510,41 @@ namespace Dal {
     namespace {
         using RateStructuralRecord_ = RateStructuralJacobianInternal::Canonical_;
 
+        bool IsXccyRow(const RateTradeDefinition_& trade) { return std::holds_alternative<XccyTradeTerms_>(trade.terms_); }
+
+        // Resolve a staged market once, before checking registration, capturing aliases or selecting active parameters.
+        std::optional<RatePricingMarket_> FrozenJacobianMarket(const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market) {
+            std::optional<RatePricingMarket_> result;
+            if (!market.xccyMarket_ || std::none_of(trades.begin(), trades.end(), IsXccyRow))
+                return result;
+            for (const auto& [key, handle] : market.curveComponents_) {
+                if (!handle)
+                    continue;
+                const auto* resolved = XccyCalibrationInternal::ResolveComponent(*market.xccyMarket_, handle.get());
+                if (resolved != handle.get()) {
+                    if (!result)
+                        result = market;
+                    result->curveComponents_.at(key) = Handle_<DiscountCurve_>(std::shared_ptr<const DiscountCurve_>(market.xccyMarket_, resolved));
+                }
+            }
+            return result;
+        }
+
+        // Only mixed portfolios with remapped handles need two component tables.
+        struct RateJacobianMarkets_ {
+            const RatePricingMarket_& original_;
+            const std::optional<RatePricingMarket_> frozen_;
+            const bool split_;
+
+            RateJacobianMarkets_(const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market)
+                : original_(market), frozen_(FrozenJacobianMarket(trades, market)),
+                  split_(frozen_ && !std::all_of(trades.begin(), trades.end(), IsXccyRow)) {}
+
+            const RatePricingMarket_& Primary() const { return frozen_ && !split_ ? *frozen_ : original_; }
+            const RatePricingMarket_& For(const RateTradeDefinition_& trade) const { return frozen_ && IsXccyRow(trade) ? *frozen_ : original_; }
+            bool SeparateXccy(const RateTradeDefinition_& trade) const { return split_ && IsXccyRow(trade); }
+        };
+
         struct RateStructuralCapture_ {
             std::map<const DiscountCurve_*, CurveParameterState_> states_;
             std::map<const DiscountCurve_*, size_t> ordinals_;
@@ -1837,18 +1872,24 @@ namespace Dal {
         data->supports_.Resize(trades.size());
         RateStructuralCapture_ capture(&data->canonical_);
         capture.record_.Fields(size_t{1}, market.valuationTime_, market.resultCurrency_.String(), inputAxis.size(), trades.size());
-        const auto inputs = RateStructuralInputCurves(market, inputAxis, data.get(), &capture);
+        const RateJacobianMarkets_ markets(trades, market);
+        const auto inputs = RateStructuralInputCurves(markets.Primary(), inputAxis, data.get(), &capture);
+        Vector_<const DiscountCurve_*> frozenInputs;
+        if (markets.split_)
+            frozenInputs = RateStructuralInputCurves(*markets.frozen_, inputAxis, data.get(), &capture);
         if (!data->reason_.empty())
             return RateStructuralJacobianDescriptor_(std::move(data));
-        for (size_t row = 0; row < trades.size(); ++row)
-            if (!CaptureRateStructuralRow(trades[row], market, inputs, row, data.get(), &capture))
+        for (size_t row = 0; row < trades.size(); ++row) {
+            const auto& selected = markets.SeparateXccy(trades[row]) ? frozenInputs : inputs;
+            if (!CaptureRateStructuralRow(trades[row], markets.For(trades[row]), selected, row, data.get(), &capture))
                 break;
+        }
         return RateStructuralJacobianDescriptor_(std::move(data));
     }
 
     namespace {
         struct RateJacobianPreparation_ {
-            Vector_<const DiscountCurve_*> inputs_;
+            Vector_<> inputValues_;
             std::map<const DiscountCurve_*, CurveParameterState_> curves_;
             std::map<const DiscountCurve_*, Vector_<std::pair<size_t, size_t>>> selected_;
         };
@@ -1863,11 +1904,9 @@ namespace Dal {
             preparation->curves_.emplace(curve, std::move(state));
         }
 
-        RateJacobianPreparation_ PrepareRateJacobian(const Vector_<RateTradeDefinition_>& trades,
-                                                     const RatePricingMarket_& market,
-                                                     const Vector_<RateCurveParameterCoordinate_>& axis,
-                                                     const String_& operation = "RateJacobian") {
-            RateJacobianPreparation_ result;
+        Vector_<const DiscountCurve_*> SelectRateJacobianInputs(const RatePricingMarket_& market,
+                                                                const Vector_<RateCurveParameterCoordinate_>& axis,
+                                                                RateJacobianPreparation_* result) {
             Vector_<const DiscountCurve_*> roots;
             std::set<std::pair<const DiscountCurve_*, size_t>> distinct;
             for (size_t column = 0; column < axis.size(); ++column) {
@@ -1878,15 +1917,28 @@ namespace Dal {
                 const auto* curve = found->second.get();
                 REQUIRE(distinct.emplace(curve, coordinate.parameterOrdinal_).second,
                         "RateJacobian: duplicate physical input coordinate: " + coordinate.componentKey_);
-                AddRateJacobianCurve(curve, market, &result);
-                REQUIRE(coordinate.parameterOrdinal_ < static_cast<size_t>(result.curves_.at(curve).expectedParameterCount_),
+                AddRateJacobianCurve(curve, market, result);
+                const auto& state = result->curves_.at(curve);
+                REQUIRE(coordinate.parameterOrdinal_ < static_cast<size_t>(state.expectedParameterCount_),
                         "RateJacobian: input parameter ordinal is outside component: " + coordinate.componentKey_);
-                result.inputs_.push_back(curve);
-                result.selected_[curve].emplace_back(coordinate.parameterOrdinal_, column);
+                result->inputValues_.push_back(state.passiveParameters_[coordinate.parameterOrdinal_]);
+                result->selected_[curve].emplace_back(coordinate.parameterOrdinal_, column);
                 AddUniqueCurve(curve, &roots);
             }
+            return roots;
+        }
+
+        RateJacobianPreparation_ PrepareRateJacobian(const Vector_<RateTradeDefinition_>& trades,
+                                                     const RatePricingMarket_& market,
+                                                     const Vector_<RateCurveParameterCoordinate_>& axis,
+                                                     const String_& operation = "RateJacobian",
+                                                     const RateJacobianMarkets_* routes = nullptr) {
+            RateJacobianPreparation_ result;
+            auto roots = SelectRateJacobianInputs(market, axis, &result);
             for (size_t row = 0; row < trades.size(); ++row) {
                 const auto& trade = trades[row];
+                if (routes && &routes->For(trade) != &market)
+                    continue;
                 const auto context = [&] {
                     if (operation == "RateJacobian")
                         return trade.instrumentId_;
@@ -1928,14 +1980,27 @@ namespace Dal {
             }
         }
 
-        Vector_<AAD::Number_> RegisterRateJacobianInputs(AAD::RecordingScope_* recording,
-                                                         const RateJacobianPreparation_& preparation,
-                                                         const Vector_<RateCurveParameterCoordinate_>& axis) {
-            Vector_<AAD::Number_> inputs(axis.size());
-            for (size_t column = 0; column < axis.size(); ++column)
-                recording->RegisterInput(inputs[column],
-                                         preparation.curves_.at(preparation.inputs_[column]).passiveParameters_[axis[column].parameterOrdinal_]);
+        Vector_<AAD::Number_> RegisterRateJacobianInputs(AAD::RecordingScope_* recording, const Vector_<>& values) {
+            Vector_<AAD::Number_> inputs(values.size());
+            for (size_t column = 0; column < values.size(); ++column)
+                recording->RegisterInput(inputs[column], values[column]);
             return inputs;
+        }
+
+        ActiveCurveMap_ RateJacobianActiveCurves(const RateJacobianPreparation_& preparation, const Vector_<AAD::Number_>& inputs) {
+            ActiveCurveMap_ active;
+            for (const auto& [curve, state] : preparation.curves_)
+                BuildRateJacobianActiveCurve(curve, preparation, inputs, &active);
+            return active;
+        }
+
+        // In a mixed portfolio each input moves both routes by the same increment from their own pricing points.
+        Vector_<AAD::Number_> FrozenJacobianInputs(const Vector_<AAD::Number_>& inputs, const Vector_<>& live, const Vector_<>& frozen) {
+            auto shifted = inputs;
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (live[i] != frozen[i])
+                    shifted[i] = (inputs[i] - live[i]) + frozen[i];
+            return shifted;
         }
 
         Vector_<RatePricingTradeResult_> ValidateRateJacobianPrices(const Vector_<RateTradeDefinition_>& trades,
@@ -1988,7 +2053,11 @@ namespace Dal {
                                                           const RateJacobianExecutionSettings_& settings) {
             ValidateRateJacobianSettings(numeric, settings);
             const auto mode = AAD::SetNumResultsForAAD(settings.vectorAdjoints_, settings.adjointWidth_);
-            const auto preparation = PrepareRateJacobian(trades, market, axis);
+            const RateJacobianMarkets_ markets(trades, market);
+            const auto preparation = PrepareRateJacobian(trades, markets.Primary(), axis, "RateJacobian", &markets);
+            std::optional<RateJacobianPreparation_> frozen;
+            if (markets.split_)
+                frozen = PrepareRateJacobian(trades, *markets.frozen_, axis, "RateJacobian", &markets);
             Vector_<RequestCashflows_> cashflows(trades.size());
             RateTradeParameterJacobianResult_ result;
             result.prices_ = ValidateRateJacobianPrices(trades, market, &cashflows);
@@ -1996,16 +2065,18 @@ namespace Dal {
             for (const auto& trade : trades)
                 result.outputAxis_.push_back(trade.instrumentId_);
             AAD::RecordingScope_ recording;
-            const auto inputs = RegisterRateJacobianInputs(&recording, preparation, axis);
+            const auto inputs = RegisterRateJacobianInputs(&recording, preparation.inputValues_);
             recording.StartRecording();
             const auto bindings = AAD::BindStructuralJacobianInputs(&recording, inputs);
-            ActiveCurveMap_ active;
-            for (const auto& [curve, state] : preparation.curves_)
-                BuildRateJacobianActiveCurve(curve, preparation, inputs, &active);
+            const auto active = RateJacobianActiveCurves(preparation, inputs);
+            ActiveCurveMap_ frozenActive;
+            if (frozen)
+                frozenActive = RateJacobianActiveCurves(*frozen, FrozenJacobianInputs(inputs, preparation.inputValues_, frozen->inputValues_));
             Vector_<AAD::Number_> outputs;
             outputs.reserve(trades.size());
             for (size_t row = 0; row < trades.size(); ++row) {
-                outputs.push_back(PriceRateJacobianOutput(trades[row], market, active, &cashflows[row]));
+                const auto& curves = markets.SeparateXccy(trades[row]) ? frozenActive : active;
+                outputs.push_back(PriceRateJacobianOutput(trades[row], market, curves, &cashflows[row]));
                 result.prices_[row].pv_ = AAD::Value(outputs.back());
             }
             recording.FinishRecording();
@@ -2036,9 +2107,7 @@ namespace Dal {
 
             AAD::Number_ Evaluate(const Vector_<AAD::Number_>& inputs) const {
                 REQUIRE(inputs.size() == inputs_, "RateTradeObjective: objective input count must match the captured axis and tail");
-                ActiveCurveMap_ active;
-                for (const auto& [curve, state] : preparation_.curves_)
-                    BuildRateJacobianActiveCurve(curve, preparation_, inputs, &active);
+                const auto active = RateJacobianActiveCurves(preparation_, inputs);
                 AAD::Number_ value(0.0);
                 for (size_t row = 0; row < trades_.size(); ++row) {
                     try {

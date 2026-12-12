@@ -8,6 +8,7 @@
 #include <dal/curve/piecewiseconstant.hpp>
 #include <dal/curve/piecewiselinear.hpp>
 #include <dal/curve/ratecashflowpricing_internal.hpp>
+#include <dal/curve/rateparameterjacobian.hpp>
 #include <dal/curve/xccycalibration.hpp>
 #include <dal/curve/xccyfxspotrefit.hpp>
 #include <dal/curve/xccypricing.hpp>
@@ -324,36 +325,83 @@ namespace {
         ASSERT_EQ(after.down_.pv_, before.down_.pv_);
         ASSERT_EQ(XccyFxSpotDelta(trade, PricingMarket(base)).delta_, before.fixed_.delta_);
     }
+
+    struct StagedNodeMarket_ {
+        RateTradeDefinition_ trade_;
+        RatePricingMarket_ market_, reference_;
+        std::array<std::shared_ptr<Tape::DiscountPWC_<double>>, 5> curves_;
+    };
+
+    StagedNodeMarket_ MakeStagedNodeMarket() {
+        auto config = MtmConfig();
+        config.notionalMode_ = XccyNotionalMode_::Value_::FIXED;
+        const Date_ today(2025, 1, 16), start(2025, 4, 16), end(2027, 4, 16);
+        const auto curve = [&](const String_& ccy, double rate) {
+            return std::make_shared<Tape::DiscountPWC_<double>>(ccy, ccy, Vector_<Date_>{end}, Vector_<>{rate});
+        };
+        const auto usd = curve("USD", 0.04), usd3m = curve("USD", 0.04), eur = curve("EUR", 0.03), eur3m = curve("EUR", 0.03);
+        const CollateralType_ ois("OIS");
+        const PeriodLength_ tenor("3M");
+        const auto block = [&](const String_& ccy, const auto& discount, const auto& forecast) {
+            return Handle_<CurveBlock_>(
+                new CurveBlock_(ccy, ccy, {{ois, Handle_<DiscountCurve_>(discount)}}, {{tenor, Handle_<DiscountCurve_>(forecast)}}));
+        };
+        CrossCurrencyCalibrationSpec_ spec;
+        spec.today_ = today;
+        spec.basisPair_ = config.pair_;
+        spec.fxSpot_ = 1.10;
+        spec.domesticCurveBlock_ = block("USD", usd, usd3m);
+        spec.foreignCurveBlock_ = block("EUR", eur, eur3m);
+        spec.instruments_ = {Handle_<CrossCurrencySwap_>(new CrossCurrencySwap_(today, start, end, 0.001, config))};
+        spec.knotDates_ = {end};
+        const auto base = CalibrateCrossCurrencyMarket(spec);
+        const auto trade = RefitTrade(spec, config.notionalMode_);
+        auto market = PricingMarket(base);
+        market.curveComponents_ = {{"usd", Handle_<DiscountCurve_>(usd)},         {"usd3m", Handle_<DiscountCurve_>(usd3m)},
+                                   {"eur", Handle_<DiscountCurve_>(eur)},         {"eur3m", Handle_<DiscountCurve_>(eur3m)},
+                                   {"basis", base.basisCurves_.at(config.pair_)}, {"unused", Handle_<DiscountCurve_>(curve("USD", 0.04))}};
+        // Bump the original curves in a separate live market, leaving the calibrated market untouched.
+        const auto basis = curve("USD", Parameters(base, config.pair_).front());
+        auto live = std::make_shared<CrossCurrencyMarket_>(spec.domesticCurveBlock_, spec.foreignCurveBlock_, spec.fxSpot_, DateTime_(today),
+                                                           config.pair_.domestic_);
+        live->SetBasisCurve(Handle_<DiscountCurve_>(basis));
+        auto reference = market;
+        reference.xccyMarket_ = live;
+        return {trade, market, reference, {usd, usd3m, eur, eur3m, basis}};
+    }
+
+    RatePricingMarket_ FrozenComponents(const RatePricingMarket_& market) {
+        auto result = market;
+        const auto& domestic = market.xccyMarket_->DomesticBlock();
+        const auto& foreign = market.xccyMarket_->ForeignBlock();
+        result.curveComponents_["usd"] = domestic.DiscountCurves().at(CollateralType_("OIS"));
+        result.curveComponents_["usd3m"] = domestic.ForwardCurves().at(PeriodLength_("3M"));
+        result.curveComponents_["eur"] = foreign.DiscountCurves().at(CollateralType_("OIS"));
+        result.curveComponents_["eur3m"] = foreign.ForwardCurves().at(PeriodLength_("3M"));
+        return result;
+    }
+
+    void AssertUsdJacobian(const RateTradeDefinition_& trade, const RatePricingMarket_& market, double expected) {
+        const Vector_<RateCurveParameterCoordinate_> axis{{"usd", 0}};
+        const auto risk = RateTradeNodeSensitivities(trade, market, "usd");
+        ASSERT_TRUE(risk.eligible_) << risk.reason_;
+        ASSERT_EQ(risk.gradient_.size(), 1u);
+        ASSERT_NEAR(risk.gradient_[0], expected, 1e-7);
+        const auto descriptor = CaptureRateStructuralJacobian({trade}, market, axis);
+        ASSERT_TRUE(descriptor.Available()) << descriptor.Reason();
+        ASSERT_EQ(descriptor.RowSupport(0), (Vector_<size_t>{0}));
+        const auto dense = RateTradeParameterJacobian({trade}, market, axis);
+        const auto compressed = ExecuteRateStructuralJacobian({trade}, market, PlanRateStructuralJacobian(descriptor));
+        for (const auto* result : {&dense, &compressed}) {
+            ASSERT_NEAR(result->prices_.front().pv_, risk.pv_, 1e-10);
+            ASSERT_NEAR(result->jacobian_(0, 0), risk.gradient_[0], 1e-10);
+            ASSERT_NEAR(result->jacobian_(0, 0), expected, 1e-7);
+        }
+    }
 } // namespace
 
 TEST(XccyFxSpotRefitTest, TestInputComponentsAddressFrozenNodeRisk) {
-    auto config = MtmConfig();
-    config.notionalMode_ = XccyNotionalMode_::Value_::FIXED;
-    const Date_ today(2025, 1, 16), start(2025, 4, 16), end(2027, 4, 16);
-    const auto curve = [&](const String_& ccy, double rate) {
-        return std::make_shared<Tape::DiscountPWC_<double>>(ccy, ccy, Vector_<Date_>{end}, Vector_<>{rate});
-    };
-    const auto usd = curve("USD", 0.04), usd3m = curve("USD", 0.04), eur = curve("EUR", 0.03), eur3m = curve("EUR", 0.03);
-    const CollateralType_ ois("OIS");
-    const PeriodLength_ tenor("3M");
-    const auto block = [&](const String_& ccy, const auto& discount, const auto& forecast) {
-        return Handle_<CurveBlock_>(
-            new CurveBlock_(ccy, ccy, {{ois, Handle_<DiscountCurve_>(discount)}}, {{tenor, Handle_<DiscountCurve_>(forecast)}}));
-    };
-    CrossCurrencyCalibrationSpec_ spec;
-    spec.today_ = today;
-    spec.basisPair_ = config.pair_;
-    spec.fxSpot_ = 1.10;
-    spec.domesticCurveBlock_ = block("USD", usd, usd3m);
-    spec.foreignCurveBlock_ = block("EUR", eur, eur3m);
-    spec.instruments_ = {Handle_<CrossCurrencySwap_>(new CrossCurrencySwap_(today, start, end, 0.001, config))};
-    spec.knotDates_ = {end};
-    const auto base = CalibrateCrossCurrencyMarket(spec);
-    const auto trade = RefitTrade(spec, config.notionalMode_);
-    auto market = PricingMarket(base);
-    market.curveComponents_ = {{"usd", Handle_<DiscountCurve_>(usd)},         {"usd3m", Handle_<DiscountCurve_>(usd3m)},
-                               {"eur", Handle_<DiscountCurve_>(eur)},         {"eur3m", Handle_<DiscountCurve_>(eur3m)},
-                               {"basis", base.basisCurves_.at(config.pair_)}, {"unused", Handle_<DiscountCurve_>(curve("USD", 0.04))}};
+    const auto [trade, market, reference, curves] = MakeStagedNodeMarket();
     const Vector_<String_> keys{"usd", "usd3m", "eur", "eur3m", "basis"};
     const auto price = PriceRateTrade(trade, market);
     ASSERT_TRUE(price.succeeded_) << price.error_;
@@ -362,22 +410,14 @@ TEST(XccyFxSpotRefitTest, TestInputComponentsAddressFrozenNodeRisk) {
     const auto unrelated = RateTradeNodeSensitivities(trade, market, "unused");
     ASSERT_FALSE(unrelated.eligible_);
     ASSERT_EQ(unrelated.reason_, "TRADE_DOES_NOT_DEPEND_ON_COMPONENT");
-
-    // Bump the original curves in a separate live market, leaving the calibrated market untouched.
-    const auto basis = curve("USD", Parameters(base, config.pair_).front());
-    auto live = std::make_shared<CrossCurrencyMarket_>(spec.domesticCurveBlock_, spec.foreignCurveBlock_, spec.fxSpot_, DateTime_(today),
-                                                       config.pair_.domestic_);
-    live->SetBasisCurve(Handle_<DiscountCurve_>(basis));
-    auto reference = market;
-    reference.xccyMarket_ = live;
     const auto cells = RateTradeNodeSensitivitiesBatch({trade}, market, keys);
     ASSERT_EQ(cells.size(), keys.size());
     auto direct = market;
-    direct.curveComponents_["usd"] = base.market_.DomesticBlock().DiscountCurves().at(ois);
+    direct.curveComponents_["usd"] = market.xccyMarket_->DomesticBlock().DiscountCurves().at(CollateralType_("OIS"));
     ASSERT_EQ(BuildRateCashflowPlan(trade, direct).dependencyComponentKeys_, keys);
     ASSERT_EQ(RateTradeNodeSensitivities(trade, direct, "usd").gradient_, cells.front().result_.gradient_);
     size_t i = 0;
-    for (const auto& target : {usd, usd3m, eur, eur3m, basis}) {
+    for (const auto& target : curves) {
         SCOPED_TRACE(keys[i]);
         const auto& risk = cells[i].result_;
         ASSERT_TRUE(risk.eligible_) << risk.reason_;
@@ -395,6 +435,74 @@ TEST(XccyFxSpotRefitTest, TestInputComponentsAddressFrozenNodeRisk) {
         ASSERT_GT(std::abs(risk.gradient_[0]), 1e-6);
         ASSERT_NEAR(risk.gradient_[0], (high.pv_ - low.pv_) / (2 * bump[0]), 1e-7);
         ++i;
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestUsdParameterJacobianWithOriginalAndFrozenHandles) {
+    const auto [trade, market, reference, curves] = MakeStagedNodeMarket();
+    const auto& usd = curves.front();
+    const Vector_<> bump{1e-6};
+    usd->ApplyDX(bump.begin(), 1.);
+    const auto high = PriceRateTrade(trade, reference);
+    usd->ApplyDX(bump.begin(), -2.);
+    const auto low = PriceRateTrade(trade, reference);
+    usd->ApplyDX(bump.begin(), 1.);
+    ASSERT_TRUE(high.succeeded_ && low.succeeded_);
+    const double expected = (high.pv_ - low.pv_) / (2. * bump[0]);
+    ASSERT_GT(std::abs(expected), 1.);
+    const auto frozen = FrozenComponents(market);
+    auto both = frozen;
+    both.curveComponents_["frozen_usd"] = frozen.curveComponents_.at("usd");
+    both.curveComponents_["usd"] = market.curveComponents_.at("usd");
+    AssertUsdJacobian(trade, market, expected);
+    AssertUsdJacobian(trade, both, expected);
+    AssertUsdJacobian(trade, frozen, expected);
+    const Vector_<RateCurveParameterCoordinate_> axis{{"usd", 0}};
+    const auto original = CaptureRateStructuralJacobian({trade}, market, axis);
+    ASSERT_TRUE(SameRateStructuralJacobianStructure(original, CaptureRateStructuralJacobian({trade}, frozen, axis)));
+    ASSERT_FALSE(SameRateStructuralJacobianStructure(original, CaptureRateStructuralJacobian({trade}, both, axis)));
+    auto unrelated = market;
+    unrelated.curveComponents_["usd"] = market.curveComponents_.at("unused");
+    ASSERT_EQ(CaptureRateStructuralJacobian({trade}, unrelated, axis).Reason(), "RATE_STRUCTURAL_UNREGISTERED_CONSUMED_CURVE");
+    ASSERT_THROW(static_cast<void>(RateTradeParameterJacobian({trade}, unrelated, axis)), Exception_);
+    const Vector_<RateCurveParameterCoordinate_> duplicate{{"usd", 0}, {"frozen_usd", 0}};
+    ASSERT_THROW(static_cast<void>(CaptureRateStructuralJacobian({trade}, both, duplicate)), Exception_);
+    ASSERT_THROW(static_cast<void>(RateTradeParameterJacobian({trade}, both, duplicate)), Exception_);
+}
+
+TEST(XccyFxSpotRefitTest, TestUsdParameterJacobianKeepsSingleCurrencyRoute) {
+    auto fixture = MakeStagedNodeMarket();
+    const auto& swap = fixture.trade_;
+    auto& market = fixture.market_;
+    market.curveComponents_["frozen_usd"] = FrozenComponents(market).curveComponents_.at("usd");
+    const auto deposit = [&](const String_& key) {
+        const DepositTradeTerms_ terms{100., 0.05, true, MtmConfig().convention_.domesticIndex_, key};
+        return RateTradeDefinition_{key, RateInstrumentType_("DEPOSIT"), swap.tradeDate_, swap.startDate_, swap.maturityDate_, Ccy_("USD"), terms};
+    };
+    const Vector_<RateTradeDefinition_> trades{swap, deposit("usd"), deposit("frozen_usd")};
+    const Vector_<RateCurveParameterCoordinate_> axis{{"usd", 0}};
+    const auto plan = PlanRateStructuralJacobian(CaptureRateStructuralJacobian(trades, market, axis));
+    const Vector_<> shift{0.01};
+    fixture.curves_.front()->ApplyDX(shift.begin(), 1.);
+    const auto xccy = RateTradeNodeSensitivities(swap, market, "usd");
+    const auto live = RateTradeNodeSensitivities(trades[1], market, "usd");
+    const auto frozen = RateTradeNodeSensitivities(trades[2], market, "frozen_usd");
+    ASSERT_TRUE(xccy.eligible_ && live.eligible_ && frozen.eligible_);
+    ASSERT_NE(live.pv_, frozen.pv_);
+    const auto dense = RateTradeParameterJacobian(trades, market, axis);
+    const auto compressed = ExecuteRateStructuralJacobian(trades, market, plan);
+    const auto single = RateTradeParameterJacobian({trades[1]}, market, axis);
+    ASSERT_NEAR(single.jacobian_(0, 0), live.gradient_.front(), 1e-10);
+    ASSERT_EQ(plan.Descriptor().RowSupport(0), (Vector_<size_t>{0}));
+    ASSERT_EQ(plan.Descriptor().RowSupport(1), (Vector_<size_t>{0}));
+    ASSERT_TRUE(plan.Descriptor().RowSupport(2).empty());
+    for (const auto* result : {&dense, &compressed}) {
+        ASSERT_NEAR(result->prices_[0].pv_, xccy.pv_, 1e-10);
+        ASSERT_NEAR(result->prices_[1].pv_, live.pv_, 1e-10);
+        ASSERT_NEAR(result->prices_[2].pv_, frozen.pv_, 1e-10);
+        ASSERT_NEAR(result->jacobian_(0, 0), xccy.gradient_.front(), 1e-10);
+        ASSERT_NEAR(result->jacobian_(1, 0), live.gradient_.front(), 1e-10);
+        ASSERT_EQ(result->jacobian_(2, 0), 0.);
     }
 }
 
