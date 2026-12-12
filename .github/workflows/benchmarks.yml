@@ -58,7 +58,7 @@ jobs:
           sudo apt install -y gcc-14 g++-14 make cmake time \
             libc++-dev autotools-dev autoconf libtool
 
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # @v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # @v10.4.2
 
       - name: Set up benchmark Python
         run: |
@@ -511,7 +511,7 @@ jobs:
       - name: Set up diagnostic toolchain
         run: |
           python3 .github/scripts/setup_dal469_toolchain.py
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # @v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # @v10.4.2
       - name: Set up diagnostic Python and CMake
         run: |
           uv venv .diagnostic-venv --python 3.13.17
