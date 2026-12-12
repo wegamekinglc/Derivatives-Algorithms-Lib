@@ -151,7 +151,12 @@ namespace Dal::AAD {
             }
             // Same consumed-adjoint zeroing as PropagateOne: repeated sweeps must
             // not re-propagate stale slots. Leaves (n_ == 0) retain theirs for harvest.
-            std::fill_n(pAdjoints_, numAdj, 0.0);
+            if constexpr (R_ == 32) {
+                // Fixed groups keep the dense clear inline alongside the vector updates.
+                for (size_t j = 0; j < R_; j += 8)
+                    std::fill_n(pAdjoints_ + j, 8, 0.0);
+            } else
+                std::fill_n(pAdjoints_, numAdj, 0.0);
         }
     };
 } // namespace Dal::AAD
