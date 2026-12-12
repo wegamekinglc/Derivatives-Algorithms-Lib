@@ -1,6 +1,7 @@
 #include "__curve_storable.hpp"
 #include "__curvepricing_test_api.hpp"
 #include "__platform.hpp"
+#include "__ratetime.hpp"
 #include "__settingskeys.hpp"
 #include <algorithm>
 #include <array>
@@ -1098,7 +1099,7 @@ namespace Dal {
                                const Handle_<StorableDiscountCurve_>& basisCurve,
                                Handle_<StorableRatePricingMarket_>* market) {
         RatePricingMarket_ result;
-        result.valuationTime_ = RateValuationTime(valuationTime);
+        result.valuationTime_ = domesticBlock ? Excel::RateTime(valuationTime, "Rate pricing valuation time") : RateValuationTime(valuationTime);
         result.resultCurrency_ = Ccy_(resultCurrency);
         AddCurveComponents(componentKeys, componentCurves, &result);
         if (fixings)

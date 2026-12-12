@@ -123,6 +123,25 @@ namespace {
         return {Handle_<Storable_>(trade), Handle_<Storable_>(trade)};
     }
 
+    void AssertFixedSpillMatchesRefit(const Handle_<StorableRateTradeDefinition_>& trade,
+                                      const Handle_<StorableCrossCurrencyCalibrationResult_>& base,
+                                      const Cell_& valuationTime,
+                                      const Handle_<StorableMarketFixingSnapshot_>& snapshot,
+                                      const Matrix_<Cell_>& refit) {
+        const Handle_<StorableCurveBlock_> domestic(new StorableCurveBlock_(base->spec_.domesticCurveBlock_));
+        const Handle_<StorableCurveBlock_> foreign(new StorableCurveBlock_(base->spec_.foreignCurveBlock_));
+        Handle_<StorableDiscountCurve_> basis;
+        XccyCalibrationResult_Get_BasisCurve(base, &basis);
+        Handle_<StorableRatePricingMarket_> market;
+        RatePricingMarket_New(valuationTime, "USD", {}, {}, snapshot, domestic, foreign, base->spec_.fxSpot_, "USD", basis, &market);
+        Matrix_<Cell_> fixed;
+        XccyFxSpotDelta_Spill(trade, market, &fixed);
+        ASSERT_EQ(fixed.Rows(), 2);
+        ASSERT_EQ(fixed.Cols(), 10);
+        for (int col = 0; col < fixed.Cols(); ++col)
+            ASSERT_EQ(fixed(1, col), refit(1, col)) << col;
+    }
+
     Matrix_<Cell_> IntradayRefit(int hour, const Cell_& valuationTime, const Cell_& fxFixing = {}) {
         const Date_ start(2024, 7, 16);
         Handle_<StorableFxResetConvention_> reset;
@@ -147,6 +166,7 @@ namespace {
         const auto base = StagedResult(StagedSettings(), valuationTime, snapshot);
         Matrix_<Cell_> spill;
         XccyFxSpotRefitDeltaBatch_Spill({Handle_<Storable_>(trade)}, base, 1e-4, &spill);
+        AssertFixedSpillMatchesRefit(trade, base, valuationTime, snapshot, spill);
         return spill;
     }
 
