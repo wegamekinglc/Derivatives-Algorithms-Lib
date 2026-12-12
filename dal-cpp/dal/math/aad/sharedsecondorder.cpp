@@ -345,7 +345,15 @@ namespace Dal::AAD::SharedSecondOrderDetail {
             const auto& node = nodes[i];
             const auto left = static_cast<size_t>(node.left_) * L_, right = static_cast<size_t>(node.right_) * L_;
             const auto out = (1 + tape.inputs_ + i) * L_;
-            if (node.right_ && node.dlr_ == 0.0) {
+            if (node.IsSubtractProduct()) {
+                const auto b = static_cast<size_t>(node.factors_.left_) * L_, c = static_cast<size_t>(node.factors_.right_) * L_;
+                for (size_t lane = 0; lane < L_; ++lane) {
+                    const auto dl = Multiply<true>(node.dl_, tangent.Read(b + lane));
+                    const auto dr = Multiply<true>(node.rightWeightOrCurvature_, tangent.Read(c + lane));
+                    const auto product = SumTangents(dl, dr);
+                    tangent.Write(out + lane, SumTangents(tangent.Read(right + lane), {-product.high_, -product.low_}));
+                }
+            } else if (node.right_ && node.dlr_ == 0.0) {
                 for (size_t lane = 0; lane < L_; ++lane) {
                     auto b = tangent.Read(right + lane);
                     if (node.rightWeightOrCurvature_ < 0.0)
@@ -375,6 +383,27 @@ namespace Dal::AAD::SharedSecondOrderDetail {
     }
 
     template <size_t L_>
+    FORCE_INLINE void ReverseSubtractProduct(
+        const Node_& node, size_t out, bool makeGradient, Lanes_ gradient, Lanes_ tangent, Lanes_ product, Twofold_ bar) {
+        const auto b = node.factors_.left_, c = node.factors_.right_;
+        const Twofold_ negative{-bar.high_, -bar.low_};
+        if (makeGradient) {
+            AccumulateAdjoint(gradient, node.right_, 1.0, bar);
+            AccumulateAdjoint(gradient, b, node.dl_, negative);
+            AccumulateAdjoint(gradient, c, node.rightWeightOrCurvature_, negative);
+        }
+        for (size_t lane = 0; lane < L_; ++lane) {
+            const auto base = node.right_ * L_ + lane, left = b * L_ + lane, right = c * L_ + lane;
+            const auto dot = product.Read(out * L_ + lane);
+            if (dot.high_ != 0.0)
+                product.Write(base, NormalizeReverse(Add(product.Read(base), dot)));
+            const Twofold_ negativeDot{-dot.high_, -dot.low_};
+            Accumulate(product, left, node.dl_, negativeDot, negative, tangent.Read(right));
+            Accumulate(product, right, node.rightWeightOrCurvature_, negativeDot, negative, tangent.Read(left));
+        }
+    }
+
+    template <size_t L_>
     FORCE_INLINE void
     ReverseNodes(const Tape_& tape, Slot_ root, bool makeGradient, size_t slots, size_t lanes, Lanes_ gradient, Lanes_ tangent, Lanes_ product) {
         const auto* nodes = tape.nodes_.values_.get();
@@ -391,6 +420,10 @@ namespace Dal::AAD::SharedSecondOrderDetail {
                 // The ordinary adjoint supplies the full curvature
                 // coefficient even when a later block reuses the gradient.
                 const auto bar = gradient.Read(out);
+                if (node.IsSubtractProduct()) {
+                    ReverseSubtractProduct<L_>(node, out, makeGradient, gradient, tangent, product, bar);
+                    continue;
+                }
                 const auto left = static_cast<size_t>(node.left_) * L_, right = static_cast<size_t>(node.right_) * L_;
                 if (makeGradient)
                     AccumulateAdjoint(gradient, node.left_, node.dl_, bar);

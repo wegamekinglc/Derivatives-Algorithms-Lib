@@ -213,6 +213,13 @@ namespace Dal::DupireSecondOrderDetail {
             return t.left_ == t.right_ ? left : T_(left + (slices[t.right_][i] - left) * t.weight_);
         }
 
+        template <class T_> static void SubtractProduct(T_* base, const T_& left, const T_& right) {
+            if constexpr (std::is_same_v<T_, AAD::SharedSecondOrderNumber_>)
+                *base = AAD::SharedSecondOrderDetail::SubtractProduct(*base, left, right);
+            else
+                *base -= left * right;
+        }
+
         template <class T_> FORCE_INLINE void CheckPivot(const T_& pivot, int step, int i, Margins_* margins) const {
             if constexpr (std::is_same_v<T_, Bound_>)
                 CertifyActualPivot(pivot.value_, step, i, margins->pivot_);
@@ -243,7 +250,7 @@ namespace Dal::DupireSecondOrderDetail {
                 if constexpr (std::is_same_v<T_, Bound_>)
                     CertifyRow(lower[i], pivot, upper, step, i, *margins);
                 if (i != 0)
-                    pivot -= lower[i] * scaledUpper[i - 1];
+                    SubtractProduct(&pivot, lower[i], scaledUpper[i - 1]);
                 CheckPivot(pivot, step, i, margins);
                 invPivot[i] = 1.0 / pivot;
                 if (i + 1 != INTERIOR)
@@ -264,11 +271,11 @@ namespace Dal::DupireSecondOrderDetail {
                 if (i + 1 == INTERIOR)
                     values[i] -= boundaryUpper * rightBoundary_[step];
                 if (i != 0)
-                    values[i] -= lower[i] * values[i - 1];
+                    SubtractProduct(&values[i], lower[i], values[i - 1]);
                 values[i] *= invPivot[i];
             }
             for (int i = INTERIOR - 2; i >= 0; --i)
-                values[i] -= scaledUpper[i] * values[i + 1];
+                SubtractProduct(&values[i], scaledUpper[i], values[i + 1]);
         }
 
         template <class T_> static void TraceRollback(const Dal::Vector_<T_>& values, int step, PrimalTrace_* trace) {
