@@ -272,7 +272,8 @@ namespace Dal::AAD {
             return {prepareBond(start), prepareBond(maturity), scale, accrual};
         }
 
-        template <class F_> [[nodiscard]] static T_ Libor(const LiborObservation_& request, const F_& price) {
+        // Keep the fixing inside the coupon expression until the floating leg is accumulated.
+        template <class F_> [[nodiscard]] static auto Libor(const LiborObservation_& request, const F_& price) {
             return (request.scale_ * price(request.start_) / price(request.end_) - 1.0) / request.accrual_;
         }
 
@@ -676,10 +677,9 @@ namespace Dal::AAD {
                 if (reuseBonds_[i]) {
                     auto& prices = sample.modelScratch_;
                     const size_t prefix = i == 0 ? statePrefix : 0;
-                    prices.Resize(prefix);
-                    prices.reserve(prefix + bonds_[i].size());
+                    prices.Resize(prefix + bonds_[i].size());
                     for (const auto& bond : bonds_[i])
-                        prices.push_back(Bond(bond, state));
+                        prices[prefix + bond.index_] = Bond(bond, state);
                     WriteObservations(i, [&](const Bond_& bond) -> const T_& { return prices[prefix + bond.index_]; }, &sample);
                 } else
                     WriteObservations(i, [&](const Bond_& bond) { return Bond(bond, state); }, &sample);
