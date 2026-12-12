@@ -49,5 +49,8 @@ Tracked `.claude/**` and `CLAUDE.md` are preserved unless explicitly requested. 
 
 ## Validation
 
-Validate all agent TOMLs, the surviving skill and its YAML metadata, direct local Markdown
-links, exact reference and artifact sets, protected Claude paths, and `git diff --check`.
+Run `python3 .github/scripts/check_docs.py` to check local Markdown links, role
+membership, names, descriptions, mirrored instructions and referenced paths.
+Validate the skill and its YAML metadata, exact reference and artifact sets,
+protected Claude paths and `git diff --check`. Report drift without editing
+Claude or external registrations unless the user explicitly authorizes synchronization.

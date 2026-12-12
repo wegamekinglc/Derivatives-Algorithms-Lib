@@ -17,6 +17,39 @@ SPEC.loader.exec_module(CHECK_DOCS)
 
 
 class AgentDocsTest(unittest.TestCase):
+    def test_nested_examples_benchmarks_and_claude_guides_are_checked(self):
+        for name in (
+            "dal-python/benchmarks/README.md",
+            "dal-cpp/examples/README.md",
+            ".claude/agents/dal-reviewer.md",
+        ):
+            self.assertIn(CHECK_DOCS.ROOT / name, CHECK_DOCS.ALL_DOCS)
+
+    def test_role_mirrors_check_identity_contract_and_membership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex = root / ".codex/agents/dal-reviewer.toml"
+            claude = root / ".claude/agents/dal-reviewer.md"
+            codex.parent.mkdir(parents=True)
+            claude.parent.mkdir(parents=True)
+            codex.write_text('name = "dal-reviewer"\ndescription = "Review"\ndeveloper_instructions = "Check code."\n')
+            content = "---\nname: dal-reviewer\ndescription: Review\nmodel: inherit\ncolor: violet\n---\n\nCheck code.\n"
+            for before, after in (
+                ("inherit", "other"),
+                ("dal-reviewer", "dal-other"),
+                ("Review", "Other"),
+                ("Check code.", "Skip checks."),
+            ):
+                with self.subTest(field=before):
+                    claude.write_text(content.replace(before, after))
+                    errors = []
+                    CHECK_DOCS.check_role_mirrors(root, errors)
+                    self.assertEqual(bool(errors), before != "inherit", errors)
+            claude.unlink()
+            errors = []
+            CHECK_DOCS.check_role_mirrors(root, errors)
+            self.assertTrue(errors)
+
     def test_all_docs_cover_codex_skills_and_references(self):
         relative = {path.relative_to(CHECK_DOCS.ROOT).as_posix() for path in CHECK_DOCS.ALL_DOCS}
 
