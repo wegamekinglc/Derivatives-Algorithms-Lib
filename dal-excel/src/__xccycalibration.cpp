@@ -34,6 +34,10 @@ knotDates is date[]
 settings is cell[][]
     &$.Cols() == 2 || $.Empty()\must have two columns (key, value)
     Optional two-column (key,value) settings. Keys: fxSpot, fxForwardCollateral, smoothingWeight, tolerance, fitTolerance, initialGuess, maxEvaluations, maxRestarts, solveMode (EXACT|APPROXIMATE), jacobianMode (ANALYTIC|BUMPED), computeEffJacobianInverse, computeForwardJacobian
+valuationTime is cell
+    Optional valuation timestamp on today, default midnight
+fixings is handle StorableMarketFixingSnapshot
+    Immutable observations for calibration and spot refits, including trade fixings
 &outputs
 result is handle StorableCrossCurrencyCalibrationResult
     The cross-currency calibration result (basis curve + diagnostics)
@@ -531,12 +535,18 @@ namespace Dal {
                               const Vector_<Handle_<Storable_>>& instrumentWrappers,
                               const Vector_<Date_>& knotDates,
                               const Matrix_<Cell_>& settings,
+                              const Cell_& valuationTime,
+                              const Handle_<StorableMarketFixingSnapshot_>& fixings,
                               Handle_<StorableCrossCurrencyCalibrationResult_>* result) {
         REQUIRE(domesticBlock, "Invalid domestic curve block handle");
         REQUIRE(foreignBlock, "Invalid foreign curve block handle");
 
         CrossCurrencyCalibrationSpecBuilder_ builder;
         builder.today_ = today;
+        if (!Cell::IsEmpty(valuationTime))
+            builder.valuationTime_ = JointValuationTime(valuationTime);
+        if (fixings)
+            builder.fixings_ = fixings->val_;
         builder.basisPair_ = CurrencyPair_New(domesticCcy, foreignCcy);
         builder.domesticCurveBlock_ = domesticBlock->val_;
         builder.foreignCurveBlock_ = foreignBlock->val_;

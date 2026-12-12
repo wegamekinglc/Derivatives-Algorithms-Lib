@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-13
+
+- Add [batch XCCY spot Delta with basis recalibration](docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration)
+  to C++, Python and Excel. Staged EXACT results now retain their calibration
+  inputs. Rebuild C++ clients for the changed result layout.
+
 ## 2026-12-12
 
 - Generate monthly coupon dates from the original schedule anchor. A short

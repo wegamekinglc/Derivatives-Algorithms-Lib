@@ -1792,6 +1792,26 @@ namespace {
             return std::const_pointer_cast<DiscountCurve_>(XccyResultBasisCurve(value));
         });
 
+        py::class_<XccyFxSpotRefitSide_>(m, "XccyFxSpotRefitSide_")
+            .def_readonly("pv", &XccyFxSpotRefitSide_::pv_)
+            .def_readonly("max_abs_residual", &XccyFxSpotRefitSide_::maxAbsResidual_)
+            .def_property_readonly("status", [](const XccyFxSpotRefitSide_& side) { return StdString(side.status_); })
+            .def_property_readonly("error", [](const XccyFxSpotRefitSide_& side) { return StdString(side.error_); });
+        py::class_<XccyFxSpotRefitDeltaResult_>(m, "XccyFxSpotRefitDeltaResult_")
+            .def_readonly("fixed", &XccyFxSpotRefitDeltaResult_::fixed_)
+            .def_readonly("up", &XccyFxSpotRefitDeltaResult_::up_)
+            .def_readonly("down", &XccyFxSpotRefitDeltaResult_::down_)
+            .def_readonly("refit_delta", &XccyFxSpotRefitDeltaResult_::refitDelta_)
+            .def_readonly("difference", &XccyFxSpotRefitDeltaResult_::difference_)
+            .def_property_readonly("status", [](const XccyFxSpotRefitDeltaResult_& row) { return StdString(row.status_); });
+        m.def(
+            "XccyFxSpotRefitDeltaBatch",
+            [](const Vector_<RateTradeDefinition_>& trades, const CrossCurrencyCalibrationResult_& base, double step) {
+                const auto rows = XccyFxSpotRefitDeltaBatch(trades, base, step);
+                return std::vector<XccyFxSpotRefitDeltaResult_>(rows.begin(), rows.end());
+            },
+            py::arg("trades"), py::arg("base"), py::arg("step"), py::call_guard<py::gil_scoped_release>());
+
         auto solverOptions = py::class_<CurveSolverOptions_>(m, "CurveSolverOptions_");
         solverOptions.def(py::init<>());
         DefReadWriteAliases(solverOptions, "smoothingWeight_", "smoothing_weight", &CurveSolverOptions_::smoothingWeight_);

@@ -24,6 +24,7 @@
 #include <dal/curve/rateparameterjacobian.hpp>
 #include <dal/curve/ratestructuraljacobian_internal.hpp>
 #include <dal/curve/ratetradeobjective_internal.hpp>
+#include <dal/curve/xccyfxspotrefit.hpp>
 #include <dal/curve/xccyinstrument.hpp>
 #include <dal/curve/xccypricing.hpp>
 #include <dal/curve/ycconst.hpp>
@@ -2227,6 +2228,99 @@ namespace Dal {
             for (const auto& trade : trades)
                 result.push_back(XccyFxSpotDeltaOnTape(trade, market));
             return result;
+        });
+    }
+
+    namespace {
+        RatePricingMarket_ SpotPricingMarket(const CrossCurrencyMarket_& market) {
+            return {market.ValuationTime(), market.DomesticCcy(), {}, std::make_shared<CrossCurrencyMarket_>(market), market.Fixings()};
+        }
+
+        struct SpotRefit_ {
+            RatePricingMarket_ market_;
+            XccyFxSpotRefitSide_ diagnostics_;
+
+            XccyFxSpotRefitSide_ Price(const RateTradeDefinition_& trade, bool eligible) const {
+                auto side = diagnostics_;
+                if (!market_.xccyMarket_)
+                    return side;
+                if (!eligible) {
+                    side.status_ = "NOT_PRICED";
+                    return side;
+                }
+                const auto price = PriceRateTrade(trade, market_);
+                if (price.succeeded_) {
+                    side.pv_ = price.pv_;
+                    side.status_ = "OK";
+                } else {
+                    side.status_ = "PRICING_FAILED";
+                    side.error_ = price.error_;
+                }
+                return side;
+            }
+        };
+
+        SpotRefit_ RefitSpot(const XccyBasisRefitInputs_& inputs, double spot) {
+            auto spec = inputs.spec_;
+            spec.fxSpot_ = spot;
+            const CrossCurrencyCalibrationOptions_ options{inputs.jacobianMode_, false, false};
+            SpotRefit_ result;
+            try {
+                const auto fit = CalibrateCrossCurrencyMarket(spec, options);
+                result.market_ = SpotPricingMarket(fit.market_);
+                result.diagnostics_.maxAbsResidual_ = fit.diagnostics_.maxAbsResidual_;
+            } catch (const Underdetermined::ConvergenceError_& error) {
+                result.diagnostics_.status_ = "NOT_CONVERGED";
+                result.diagnostics_.error_ = error.what();
+            } catch (const Exception_& error) {
+                result.diagnostics_.status_ = "CALIBRATION_FAILED";
+                result.diagnostics_.error_ = error.what();
+            }
+            return result;
+        }
+
+        XccyFxSpotRefitDeltaResult_
+        RefitSpotRow(const RateTradeDefinition_& trade, const RatePricingMarket_& base, const SpotRefit_& up, const SpotRefit_& down, double step) {
+            XccyFxSpotRefitDeltaResult_ row;
+            row.fixed_ = XccyFxSpotDeltaOnTape(trade, base);
+            row.up_ = up.Price(trade, row.fixed_.delta_.has_value());
+            row.down_ = down.Price(trade, row.fixed_.delta_.has_value());
+            if (!row.fixed_.delta_)
+                row.status_ = row.fixed_.status_;
+            else if (!row.up_.pv_ || !row.down_.pv_)
+                row.status_ = "REFIT_FAILED";
+            else {
+                const double delta = (*row.up_.pv_ - *row.down_.pv_) / (2.0 * step);
+                const double difference = delta - *row.fixed_.delta_;
+                if (std::isfinite(delta) && std::isfinite(difference)) {
+                    row.refitDelta_ = delta;
+                    row.difference_ = difference;
+                    row.status_ = "OK";
+                } else {
+                    row.status_ = "NON_FINITE_DELTA";
+                }
+            }
+            return row;
+        }
+    } // namespace
+
+    Vector_<XccyFxSpotRefitDeltaResult_>
+    XccyFxSpotRefitDeltaBatch(const Vector_<RateTradeDefinition_>& trades, const CrossCurrencyCalibrationResult_& base, double step) {
+        const auto& inputs = base.RefitInputs();
+        const double spot = inputs.spec_.fxSpot_;
+        REQUIRE(std::isfinite(spot + step) && spot + step > spot && spot - step > 0.0 && spot - step < spot,
+                "FX spot step must produce distinct positive finite spots");
+        if (trades.empty())
+            return {};
+        return RunXccyFxSpotRisk([&] {
+            const auto fixed = SpotPricingMarket(inputs.market_);
+            const auto up = RefitSpot(inputs, spot + step);
+            const auto down = RefitSpot(inputs, spot - step);
+            Vector_<XccyFxSpotRefitDeltaResult_> rows;
+            rows.reserve(trades.size());
+            for (const auto& trade : trades)
+                rows.push_back(RefitSpotRow(trade, fixed, up, down, step));
+            return rows;
         });
     }
 

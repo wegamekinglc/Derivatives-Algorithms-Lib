@@ -163,6 +163,77 @@ def test_xccy_fx_spot_delta_single_and_batch_contract():
         dal.XccyFxSpotDeltaBatch([trade, "not a trade"], market)
 
 
+def _refit_trade():
+    from test_xccy_calibration import _spot, _today
+
+    convention = dal.CrossCurrencyConvention_()
+    basis = dal.DayBasis_New("ACT_365F")
+    convention.domestic_index = convention.foreign_index = dal.RateIndexConvention_New(
+        dal.PeriodLength_New("3M"), basis, dal.CollateralType_OIS()
+    )
+    convention.domestic_leg = convention.foreign_leg = dal.RateLegConvention_New(dal.PeriodLength_New("6M"), basis)
+    convention.final_notional_exchange = True
+    config = dal.CrossCurrencySwapConfig_()
+    config.pair = dal.CurrencyPair_New("USD", "EUR")
+    config.convention = convention
+    terms = dal.XccyTradeTerms_(
+        position_count=1.0, contract_spread=0.001, spread_on_foreign_leg=True, receive_non_spread_pay_spread=True, config=config,
+    )
+    trade = dal.RateTradeDefinition_(
+        instrument_id="xccy", instrument_type=dal.RateInstrumentType.XCCY, trade_date=_today(), start_date=_spot(),
+        maturity_date=_spot().AddDays(730), currency="USD", terms=terms,
+    )
+    return trade, config
+
+
+def test_xccy_fx_spot_refit_delta_batch():
+    from test_xccy_calibration import _make_xccy_spec
+
+    spec, _ = _make_xccy_spec(dal.CurveSolveMode.EXACT, years=(2,))
+    base = dal.CalibrateXccyMarket(spec)
+    trade, _ = _refit_trade()
+    deposit, _ = _deposit_inputs()
+    rows = dal.XccyFxSpotRefitDeltaBatch(trades=[trade, deposit, trade], base=base, step=1e-4)
+    assert [row.status for row in rows] == ["OK", "UNSUPPORTED_TRADE_TYPE", "OK"]  # nosec B101
+    row = rows[0]
+    assert row.fixed.instrument_id == "xccy"  # nosec B101
+    assert (row.fixed.spot_unit, row.fixed.delta_unit) == ("USD/EUR", "EUR")  # nosec B101
+    assert row.up.status == row.down.status == "OK"  # nosec B101
+    assert max(row.up.max_abs_residual, row.down.max_abs_residual) <= 1e-8  # nosec B101
+    assert row.refit_delta == pytest.approx((row.up.pv - row.down.pv) / 2e-4)  # nosec B101
+    assert row.difference == pytest.approx(row.refit_delta - row.fixed.delta)  # nosec B101
+    assert rows[1].refit_delta is None and rows[1].difference is None  # nosec B101
+    assert rows[2].refit_delta == row.refit_delta  # nosec B101
+    with pytest.raises(AttributeError):
+        row.up.pv = 0.0
+    with pytest.raises(RuntimeError, match="step"):
+        dal.XccyFxSpotRefitDeltaBatch([trade], base, 1.1)
+    approximate, _ = _make_xccy_spec(dal.CurveSolveMode.APPROXIMATE)
+    with pytest.raises(RuntimeError, match="EXACT"):
+        dal.XccyFxSpotRefitDeltaBatch([trade], dal.CalibrateXccyMarket(approximate), 1e-4)
+
+
+def test_xccy_fx_spot_refit_missing_side_is_none():
+    from test_xccy_calibration import _make_baseline_curves, _spot, _today
+
+    trade, config = _refit_trade()
+    config.domestic_notional = 110.0
+    maturity = _spot().AddDays(730)
+    builder = dal.CrossCurrencyCalibrationSpecBuilder_()
+    builder.today, builder.basis_pair, builder.fx_spot = _today(), config.pair, 1.1
+    builder.domestic_curve_block, builder.foreign_curve_block = _make_baseline_curves()
+    builder.instruments = [dal.CrossCurrencySwap_New(_today(), _spot(), maturity, -0.01, config)]
+    builder.knot_dates = [maturity]
+    builder.tolerance, builder.max_evaluations = 0.015, 1
+    base = dal.CalibrateXccyMarket(builder.Build())
+    row, = dal.XccyFxSpotRefitDeltaBatch([trade], base, 0.02)
+    assert row.status == "REFIT_FAILED" and row.fixed.delta is not None  # nosec B101
+    assert row.up.status == "OK" and row.up.pv is not None  # nosec B101
+    assert row.down.status == "NOT_CONVERGED" and row.down.error  # nosec B101
+    assert row.down.pv is None and row.down.max_abs_residual is None  # nosec B101
+    assert row.refit_delta is None and row.difference is None  # nosec B101
+
+
 def test_prepared_pricing_owns_inputs_and_preserves_price_risk_failures():
     valid, market = _deposit_inputs()
     invalid, _ = _deposit_inputs(notional=float("nan"))

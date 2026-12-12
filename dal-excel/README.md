@@ -202,6 +202,20 @@ Its optional settings range accepts `jacobianMode` (`ANALYTIC` or `BUMPED`),
 `computeForwardJacobian`, and `computeEffJacobianInverse`. Omitting these keys
 selects `ANALYTIC`, `TRUE`, and `TRUE`.
 
+After `settings`, optional `valuationTime` and `fixings` arguments set the
+timestamp on `today` and a `MARKETFIXINGSNAPSHOT.NEW` handle. The defaults
+are midnight and automatic capture of required historical calibration
+fixings. Include all trade fixings when supplying a snapshot.
+
+`XCCYFXSPOTREFITDELTABATCH.SPILL(trades,base,step)` accepts a row or column
+of rate trade handles, a staged `EXACT` result from `CALIBRATE.XCCYMARKET`,
+and an absolute domestic-per-foreign spot step. The spill gives the pair,
+base PV, spot and Delta units, `FixedDelta`, `RefitDelta`, `Difference`
+(refitted minus fixed), and statuses. Each side includes PV, maximum
+absolute residual and error. If either side fails, `RefitDelta` and
+`Difference` are blank. See the
+[calculation and status definitions](../docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration).
+
 `XCCYCALIBRATIONRESULT.GET` exposes `marketRates`, `modelRates`, `residuals`,
 `maxAbsResidual`, `rmsResidual`, `instrumentNames`, `parameterKnotDates`,
 `jacobian`, `effJacobianInverse`, `residualTolerance`, `jacobianScaling`,

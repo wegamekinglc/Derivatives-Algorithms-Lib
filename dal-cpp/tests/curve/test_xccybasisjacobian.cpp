@@ -7,6 +7,8 @@
 #include <dal/curve/piecewiseconstant.hpp>
 #include <dal/curve/piecewiselinear.hpp>
 #include <dal/curve/xccycalibration.hpp>
+#include <dal/curve/xccyfxspotrefit.hpp>
+#include <dal/curve/xccypricing.hpp>
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/ycimp.hpp>
 #include <dal/platform/platform.hpp>
@@ -283,7 +285,148 @@ namespace {
             ASSERT_NE(std::string(exception.what()).find(expected), std::string::npos) << exception.what();
         }
     }
+
+    RateTradeDefinition_ RefitTrade(const CrossCurrencyCalibrationSpec_& spec, XccyNotionalMode_ mode) {
+        const auto& instrument = *spec.instruments_.front();
+        auto config = instrument.Config();
+        config.notionalMode_ = mode;
+        const auto [start, end] = instrument.TimeSpan();
+        return {"swap",
+                RateInstrumentType_("XCCY"),
+                instrument.TradeDate(),
+                start,
+                end,
+                config.pair_.domestic_,
+                XccyTradeTerms_{2.0, 0.002, true, false, config}};
+    }
+
+    RatePricingMarket_ PricingMarket(const CrossCurrencyCalibrationResult_& result) {
+        const auto& market = result.market_;
+        return {market.ValuationTime(), market.DomesticCcy(), {}, std::make_shared<CrossCurrencyMarket_>(market), market.Fixings()};
+    }
 } // namespace
+
+TEST(XccyFxSpotRefitTest, TestTwoCalibrationsMatchIndependentRepricing) {
+    const auto spec = MakeFixture().spec_;
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const Vector_<RateTradeDefinition_> trades = {RefitTrade(spec, XccyNotionalMode_::Value_::FIXED),
+                                                  RefitTrade(spec, XccyNotionalMode_::Value_::RESETTABLE),
+                                                  RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET)};
+    constexpr double H = 1e-4;
+    const int before = CurveCalibrationInvocationCount();
+    const auto rows = XccyFxSpotRefitDeltaBatch(trades, base, H);
+    ASSERT_EQ(CurveCalibrationInvocationCount() - before, 2);
+    ASSERT_EQ(rows.size(), trades.size());
+    const auto half = XccyFxSpotRefitDeltaBatch(trades, base, H / 2);
+    ASSERT_EQ(half.size(), trades.size());
+    auto bumped = spec;
+    bumped.fxSpot_ += H;
+    const auto up = CalibrateCrossCurrencyMarket(bumped);
+    bumped.fxSpot_ = spec.fxSpot_ - H;
+    const auto down = CalibrateCrossCurrencyMarket(bumped);
+    for (size_t i = 0; i < trades.size(); ++i) {
+        const auto& row = rows[i];
+        const auto fixed = XccyFxSpotDelta(trades[i], PricingMarket(base));
+        ASSERT_TRUE(fixed.delta_) << fixed.error_;
+        ASSERT_EQ(row.fixed_.delta_, fixed.delta_);
+        ASSERT_EQ(row.up_.status_, "OK") << row.up_.error_;
+        ASSERT_EQ(row.down_.status_, "OK") << row.down_.error_;
+        ASSERT_EQ(row.up_.maxAbsResidual_, up.diagnostics_.maxAbsResidual_);
+        ASSERT_EQ(row.down_.maxAbsResidual_, down.diagnostics_.maxAbsResidual_);
+        ASSERT_LE(*row.up_.maxAbsResidual_, spec.tolerance_);
+        ASSERT_LE(*row.down_.maxAbsResidual_, spec.tolerance_);
+        const auto high = PriceRateTrade(trades[i], PricingMarket(up));
+        const auto low = PriceRateTrade(trades[i], PricingMarket(down));
+        ASSERT_TRUE(high.succeeded_) << high.error_;
+        ASSERT_TRUE(low.succeeded_) << low.error_;
+        const double expected = (high.pv_ - low.pv_) / (2 * H);
+        ASSERT_TRUE(row.refitDelta_);
+        ASSERT_TRUE(row.difference_);
+        ASSERT_NEAR(*row.refitDelta_, expected, 1e-9);
+        ASSERT_NEAR(*row.difference_, expected - *fixed.delta_, 1e-9);
+        ASSERT_TRUE(half[i].refitDelta_);
+        ASSERT_NEAR(*row.refitDelta_, *half[i].refitDelta_, 2e-6);
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestOneSideExhaustsEvaluationBudget) {
+    auto fixture = MakeFixture();
+    auto& spec = fixture.spec_;
+    constexpr double H = 1e-4;
+    // The down shock returns to the quoted market. Only the up shock needs a second evaluation.
+    spec.initialGuessPerNode_ = fixture.trueParameters_;
+    spec.maxEvaluations_ = 1;
+    spec.fxSpot_ += H;
+    spec.tolerance_ = 1.1 * ResidualStats(Residuals(spec, fixture.trueParameters_)).maxAbsResidual_;
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    const int before = CurveCalibrationInvocationCount();
+    const auto rows = XccyFxSpotRefitDeltaBatch({trade, trade}, base, H);
+    ASSERT_EQ(CurveCalibrationInvocationCount() - before, 2);
+    ASSERT_EQ(rows.size(), 2u);
+    for (const auto& row : rows) {
+        ASSERT_EQ(row.status_, "REFIT_FAILED");
+        ASSERT_TRUE(row.fixed_.delta_);
+        ASSERT_EQ(row.fixed_.delta_, XccyFxSpotDelta(trade, PricingMarket(base)).delta_);
+        ASSERT_EQ(row.up_.status_, "NOT_CONVERGED");
+        ASSERT_FALSE(row.up_.error_.empty());
+        ASSERT_FALSE(row.up_.pv_);
+        ASSERT_FALSE(row.up_.maxAbsResidual_);
+        ASSERT_EQ(row.down_.status_, "OK");
+        ASSERT_TRUE(row.down_.pv_);
+        ASSERT_TRUE(row.down_.maxAbsResidual_);
+        ASSERT_LE(*row.down_.maxAbsResidual_, spec.tolerance_);
+        ASSERT_FALSE(row.refitDelta_);
+        ASSERT_FALSE(row.difference_);
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestResetAtValuationUsesCapturedSnapshotOnBothSides) {
+    const auto fixture = MakeFixture();
+    auto spec = fixture.spec_;
+    auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    trade.tradeDate_ = trade.startDate_ = Date_(2024, 10, 16);
+    auto& config = std::get<XccyTradeTerms_>(trade.terms_).config_;
+    config.fxReset_.fixingHour_ = 9;
+    const auto plan = BuildXccyCashflowPlan(trade.startDate_, trade.maturityDate_, config);
+    ASSERT_EQ(plan.resets_.front().fxFixingTime_, spec.valuationTime_);
+    auto history = fixture.fixingValues_;
+    for (const auto& fixing : RequiredHistoricalFixings(plan, spec.valuationTime_))
+        history[fixing.indexName_][fixing.fixingTime_] = 0.03;
+    Vector_<> deltas;
+    for (bool known : {false, true}) {
+        if (known)
+            history[FxIndexName(config.pair_)][spec.valuationTime_] = 1.35;
+        spec.fixings_ = Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_(history));
+        const auto base = CalibrateCrossCurrencyMarket(spec);
+        constexpr double H = 1e-4;
+        const auto rows = XccyFxSpotRefitDeltaBatch({trade}, base, H);
+        ASSERT_EQ(rows.size(), 1u);
+        const auto& row = rows.front();
+        ASSERT_EQ(row.status_, "OK") << row.fixed_.error_ << row.up_.error_ << row.down_.error_;
+        for (double bump : {H, -H}) {
+            auto shifted = spec;
+            shifted.fxSpot_ += bump;
+            const auto expected = PriceRateTrade(trade, PricingMarket(CalibrateCrossCurrencyMarket(shifted)));
+            ASSERT_TRUE(expected.succeeded_) << expected.error_;
+            ASSERT_EQ((bump > 0 ? row.up_ : row.down_).pv_, expected.pv_);
+        }
+        ASSERT_TRUE(row.refitDelta_);
+        deltas.push_back(*row.refitDelta_);
+    }
+    ASSERT_GT(std::abs(deltas[0] - deltas[1]), 1.);
+}
+
+TEST(XccyFxSpotRefitTest, TestInvalidStepsAndEmptyBatchDoNotRefit) {
+    const auto spec = MakeFixture().spec_;
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::FIXED);
+    const int before = CurveCalibrationInvocationCount();
+    ASSERT_TRUE(XccyFxSpotRefitDeltaBatch({}, base, 1e-4).empty());
+    for (double step : {0., -1e-4, spec.fxSpot_, 1e-30, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
+        ASSERT_THROW(XccyFxSpotRefitDeltaBatch({trade}, base, step), Exception_);
+    ASSERT_EQ(CurveCalibrationInvocationCount(), before);
+}
 
 TEST(XccyBasisJacobianTest, TestAnalyticMatchesCentralDifferenceIncludingHistoricalResetRow) {
     const auto fixture = MakeFixture();
@@ -434,6 +577,13 @@ TEST(XccyBasisJacobianTest, TestOmittedSnapshotCapturesRequiredGlobalFixingsOnce
     ASSERT_TRUE(capturedResult.market_.Fixings());
     ASSERT_NO_FATAL_FAILURE(AssertCapturedFixingsAndReplaceGlobals(capturedResult.market_.Fixings(), fixture.fixingValues_));
     ASSERT_NO_FATAL_FAILURE(AssertSnapshotFixings(capturedResult.market_.Fixings(), fixture.fixingValues_));
+
+    const auto trade = RefitTrade(fixture.spec_, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    const auto captured = XccyFxSpotRefitDeltaBatch({trade}, capturedResult, 1e-4);
+    const auto supplied = XccyFxSpotRefitDeltaBatch({trade}, explicitResult, 1e-4);
+    ASSERT_EQ(captured.front().status_, "OK");
+    ASSERT_EQ(captured.front().up_.pv_, supplied.front().up_.pv_);
+    ASSERT_EQ(captured.front().down_.pv_, supplied.front().down_.pv_);
 
     const auto* explicitBasis = dynamic_cast<const Tape::DiscountPWC_<double>*>(explicitResult.basisCurves_.at(fixture.spec_.basisPair_).get());
     const auto* capturedBasis = dynamic_cast<const Tape::DiscountPWC_<double>*>(capturedResult.basisCurves_.at(fixture.spec_.basisPair_).get());

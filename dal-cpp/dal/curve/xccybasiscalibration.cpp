@@ -1186,6 +1186,8 @@ namespace Dal {
                                     NonConvergenceStats(result.diagnostics_.residuals_, evaluationCount, false);
             THROW2(message, Underdetermined::ConvergenceError_);
         }
+        if (spec.solveMode_ == CurveSolveMode_::Value_::EXACT)
+            result.refitInputs_ = std::make_shared<const XccyBasisRefitInputs_>(spec, options.jacobianMode_, result.market_);
         return result;
     }
 } // namespace Dal

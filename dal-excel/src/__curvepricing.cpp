@@ -267,6 +267,21 @@ spill is cell[][]
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
+public XccyFxSpotRefitDeltaBatch_Spill
+    Fixed-curve and staged EXACT basis-refitted FX spot deltas in input order
+&inputs
+trades is handle[] or XccyFxSpotDelta->true
+    Row or column of rate trade handles with optional trailing blanks
+base is handle StorableCrossCurrencyCalibrationResult
+    Staged EXACT result from CALIBRATE.XCCYMARKET
+step is number
+    Positive absolute domestic-per-foreign spot step smaller than spot
+&outputs
+spill is cell[][]
+    Fixed and refitted deltas, refitted minus fixed, and both sides' PVs, residuals and statuses
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
 public RateTradeNodeSensitivitiesBatch_Spill
     Node sensitivities of a trade batch as a long-form spill
 &inputs
@@ -562,31 +577,45 @@ namespace Dal {
             return result;
         }
 
-        void WriteXccyFxSpotDeltaSpill(const Vector_<XccyFxSpotDeltaResult_>& rows, Matrix_<Cell_>* spill) {
-            static constexpr std::array HEADERS{"InstrumentId", "Domestic", "Foreign",   "Pv",     "PvCurrency",
-                                                "SpotUnit",     "Delta",    "DeltaUnit", "Status", "Error"};
+        Cell_ SpotNumber(const std::optional<double>& value) { return value ? Cell_(*value) : Cell_(""); }
+
+        void WriteSpotRow(const XccyFxSpotDeltaResult_& row, int index, Matrix_<Cell_>* spill) {
             const auto currencyCell = [](const Ccy_& ccy) {
                 const char* name = ccy.String();
                 return Cell_(name ? name : "");
             };
-            const auto numberCell = [](const std::optional<double>& value) { return value ? Cell_(*value) : Cell_(""); };
-            spill->Resize(static_cast<int>(rows.size()) + 1, static_cast<int>(HEADERS.size()));
-            for (int col = 0; col < static_cast<int>(HEADERS.size()); ++col)
-                (*spill)(0, col) = Cell_(HEADERS[col]);
+            (*spill)(index, 0) = Cell_(row.instrumentId_);
+            (*spill)(index, 1) = row.pair_ ? currencyCell(row.pair_->domestic_) : Cell_("");
+            (*spill)(index, 2) = row.pair_ ? currencyCell(row.pair_->foreign_) : Cell_("");
+            (*spill)(index, 3) = SpotNumber(row.pv_);
+            (*spill)(index, 4) = currencyCell(row.pvCurrency_);
+            (*spill)(index, 5) = Cell_(row.spotUnit_);
+            (*spill)(index, 6) = SpotNumber(row.delta_);
+            (*spill)(index, 7) = currencyCell(row.deltaUnit_);
+            (*spill)(index, 8) = Cell_(row.status_);
+            (*spill)(index, 9) = Cell_(row.error_);
+        }
+
+        template <size_t N> void SpotHeaders(const std::array<const char*, N>& headers, size_t rows, Matrix_<Cell_>* spill) {
+            spill->Resize(static_cast<int>(rows) + 1, static_cast<int>(N));
+            for (int col = 0; col < static_cast<int>(N); ++col)
+                (*spill)(0, col) = Cell_(headers[col]);
+        }
+
+        void WriteXccyFxSpotDeltaSpill(const Vector_<XccyFxSpotDeltaResult_>& rows, Matrix_<Cell_>* spill) {
+            static constexpr std::array HEADERS{"InstrumentId", "Domestic", "Foreign",   "Pv",     "PvCurrency",
+                                                "SpotUnit",     "Delta",    "DeltaUnit", "Status", "Error"};
+            SpotHeaders(HEADERS, rows.size(), spill);
             int index = 1;
-            for (const auto& row : rows) {
-                (*spill)(index, 0) = Cell_(row.instrumentId_);
-                (*spill)(index, 1) = row.pair_ ? currencyCell(row.pair_->domestic_) : Cell_("");
-                (*spill)(index, 2) = row.pair_ ? currencyCell(row.pair_->foreign_) : Cell_("");
-                (*spill)(index, 3) = numberCell(row.pv_);
-                (*spill)(index, 4) = currencyCell(row.pvCurrency_);
-                (*spill)(index, 5) = Cell_(row.spotUnit_);
-                (*spill)(index, 6) = numberCell(row.delta_);
-                (*spill)(index, 7) = currencyCell(row.deltaUnit_);
-                (*spill)(index, 8) = Cell_(row.status_);
-                (*spill)(index, 9) = Cell_(row.error_);
-                ++index;
-            }
+            for (const auto& row : rows)
+                WriteSpotRow(row, index++, spill);
+        }
+
+        void WriteRefitSide(const XccyFxSpotRefitSide_& side, int row, int col, Matrix_<Cell_>* spill) {
+            (*spill)(row, col) = Cell_(side.status_);
+            (*spill)(row, col + 1) = SpotNumber(side.pv_);
+            (*spill)(row, col + 2) = SpotNumber(side.maxAbsResidual_);
+            (*spill)(row, col + 3) = Cell_(side.error_);
         }
 
         RateQuoteRiskProvenanceConfig_
@@ -1092,6 +1121,29 @@ namespace Dal {
         WriteXccyFxSpotDeltaSpill(XccyFxSpotDeltaBatch(TradesFromHandles(trades), market->val_), spill);
     }
 
+    void XccyFxSpotRefitDeltaBatch_Spill(const Vector_<Handle_<Storable_>>& trades,
+                                         const Handle_<StorableCrossCurrencyCalibrationResult_>& base,
+                                         double step,
+                                         Matrix_<Cell_>* spill) {
+        REQUIRE(base, "Invalid staged XCCY calibration result handle");
+        const auto rows = XccyFxSpotRefitDeltaBatch(TradesFromHandles(trades), base->val_, step);
+        static constexpr std::array HEADERS{
+            "InstrumentId", "Domestic",           "Foreign",    "Pv",     "PvCurrency", "SpotUnit", "FixedDelta",       "DeltaUnit", "FixedStatus",
+            "FixedError",   "RefitDelta",         "Difference", "Status", "UpStatus",   "UpPv",     "UpMaxAbsResidual", "UpError",   "DownStatus",
+            "DownPv",       "DownMaxAbsResidual", "DownError"};
+        SpotHeaders(HEADERS, rows.size(), spill);
+        int index = 1;
+        for (const auto& row : rows) {
+            WriteSpotRow(row.fixed_, index, spill);
+            (*spill)(index, 10) = SpotNumber(row.refitDelta_);
+            (*spill)(index, 11) = SpotNumber(row.difference_);
+            (*spill)(index, 12) = Cell_(row.status_);
+            WriteRefitSide(row.up_, index, 13, spill);
+            WriteRefitSide(row.down_, index, 17, spill);
+            ++index;
+        }
+    }
+
     void RateTradeNodeSensitivitiesBatch_Spill(const Vector_<Handle_<Storable_>>& trades,
                                                const Vector_<String_>& componentKeys,
                                                const Handle_<StorableRatePricingMarket_>& market,
@@ -1297,6 +1349,7 @@ namespace Dal {
 #include <dal-excel/auto/MG_RatePricingMarket_New_public.inc>
 #include <dal-excel/auto/MG_XccyFxSpotDelta_Spill_public.inc>
 #include <dal-excel/auto/MG_XccyFxSpotDeltaBatch_Spill_public.inc>
+#include <dal-excel/auto/MG_XccyFxSpotRefitDeltaBatch_Spill_public.inc>
 #include <dal-excel/auto/MG_RateTradeNodeSensitivitiesBatch_Spill_public.inc>
 #include <dal-excel/auto/MG_RatePortfolioNodeRisk_Spill_public.inc>
 #include <dal-excel/auto/MG_SingleCurveQuoteRiskProvenance_New_public.inc>

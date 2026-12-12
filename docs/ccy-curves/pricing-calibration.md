@@ -159,6 +159,55 @@ the header and requires a valid market handle. Failed rows leave PV and Delta
 blank. A blank cell followed by a nonblank cell, an invalid handle, or an
 invalid range shape returns a single Excel diagnostic.
 
+## FX Spot Delta with Basis Recalibration
+
+Use `XccyFxSpotRefitDeltaBatch(trades, base, step)` in C++ or Python to
+hold the quoted basis spreads fixed. Pass the result of a staged
+`CalibrateXccyMarket` solve in `EXACT` mode. The result retains the two
+curve blocks, calibration instruments and quotes, knot dates, solver
+settings, resolved valuation time, collateral and fixing snapshot. Supply
+all trade fixings in that snapshot when calibrating the base. Automatic
+capture only requests historical observations needed by the calibration
+instruments. The batch never reads subsequent changes to global fixings.
+
+For spot $S$, choose an absolute step $h$ such that $0<h<S$ and both
+shocked spots are finite and numerically distinct from $S$. Each nonempty
+batch fits one basis curve at $S+h$ and another at $S-h$, keeping the
+original contractual notionals and spreads. All trades share these fits.
+If $V_i$ denotes domestic PV and $b_{+}, b_{-}$ are the two fitted curves,
+
+$$
+\Delta_i^{\mathrm{refit}} =
+\frac{V_i(S+h,b_{+}) - V_i(S-h,b_{-})}{2h},
+\qquad
+\mathrm{Difference}_i =
+\Delta_i^{\mathrm{refit}} - \Delta_i^{\mathrm{fixed}}.
+$$
+
+For USD domestic and EUR foreign, `step=0.0001` is in USD/EUR. Both
+Deltas and their difference are in EUR per unit move in the raw quote.
+Use a smaller step to check stability against the chosen fit tolerance.
+The fixed result uses the original basis and the same AAD calculation as
+[`XccyFxSpotDelta`](#fixed-curve-fx-spot-delta).
+
+Each `XccyFxSpotRefitDeltaResult_` contains `fixed_`, `up_`, `down_`,
+`refitDelta_`, `difference_` and `status_`. Each side reports PV, maximum
+absolute par-spread residual in decimal units, status and error. Python
+uses the corresponding read-only snake-case names. Input order and
+duplicate identifiers are preserved.
+
+- `OK` means both prices and both Deltas are available.
+- `REFIT_FAILED` preserves the fixed result and the successful side.
+  A side reports `NOT_CONVERGED` or `CALIBRATION_FAILED` for a shared
+  solve failure, or `PRICING_FAILED` for a trade-specific error.
+- A fixed-curve failure retains its original status. Successfully fitted
+  sides report `NOT_PRICED` for that trade. A non-finite central difference
+  or subtraction reports `NON_FINITE_DELTA`.
+
+Unavailable numbers use `std::nullopt`, Python `None`, or blank Excel
+cells. No one-sided estimate replaces the central difference. Excel
+exposes [the same batch as a spill](../../dal-excel/README.md#resettable-and-joint-xccy-functions).
+
 ## Staged Basis Calibration
 
 `CalibrateCrossCurrencyMarket` takes pre-calibrated domestic and foreign
