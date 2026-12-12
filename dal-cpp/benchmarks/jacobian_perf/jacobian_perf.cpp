@@ -12,14 +12,17 @@
 //
 // N = 24 (curve free nodes), M = 23 (calibration instruments).
 
+#include <optional>
+#include <vector>
+
 #include <dal/benchmarks/aad.hpp>
 #include <dal/benchmarks/bench.hpp>
 #include <dal/curve/aadjacobian.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/structuraljacobiannative.hpp>
 #include <dal/math/matrix/matrixs.hpp>
 #include <dal/math/vectors.hpp>
 #include <dal/platform/platform.hpp>
-#include <vector>
 
 using namespace Dal;
 using namespace Dal::AAD;
@@ -62,6 +65,20 @@ namespace {
         Vector_<int> widths_;
     };
 
+    void RecordRows(int parameters, int rows, ProductionGraph_* graph) {
+        graph->outputs_.Resize(static_cast<size_t>(rows));
+        graph->widths_.Resize(static_cast<size_t>(rows));
+        for (int row = 0; row < rows; ++row) {
+            Number_ residual(0.0);
+            const double weight = 0.01 + 0.001 * row;
+            const int end = std::min(parameters, row + 3);
+            for (int i = std::max(0, row - 1); i < end; ++i)
+                residual += weight * graph->inputs_[i];
+            graph->outputs_[row] = residual;
+            graph->widths_[row] = end;
+        }
+    }
+
     ProductionGraph_ RecordProductionGraph(int parameters, int rows) {
         Clear(*Tape());
         ProductionGraph_ graph;
@@ -69,17 +86,7 @@ namespace {
         for (int i = 0; i < parameters; ++i)
             RegisterIndependent(graph.inputs_[i], -0.001 * i);
         NewRecording(*Tape());
-        graph.outputs_.Resize(static_cast<size_t>(rows));
-        graph.widths_.Resize(static_cast<size_t>(rows));
-        for (int row = 0; row < rows; ++row) {
-            Number_ residual(0.0);
-            const double weight = 0.01 + 0.001 * row;
-            const int end = std::min(parameters, row + 3);
-            for (int i = std::max(0, row - 1); i < end; ++i)
-                residual += weight * graph.inputs_[i];
-            graph.outputs_[row] = residual;
-            graph.widths_[row] = end;
-        }
+        RecordRows(parameters, rows, &graph);
         return graph;
     }
 
@@ -104,6 +111,62 @@ namespace {
             VerifyJacobian(result, parameters, rows);
         }
         Clear(*Tape());
+    }
+
+    StructuralJacobianPlan_ MakePlan(int parameters, int rows) {
+        Vector_<Vector_<size_t>> supports(rows);
+        for (int row = 0; row < rows; ++row)
+            for (int col = std::max(0, row - 1); col < std::min(parameters, row + 3); ++col)
+                supports[row].push_back(static_cast<size_t>(col));
+        auto plan = PlanStructuralJacobian(parameters, supports);
+        REQUIRE(plan.ColorCount() == 4, "Expected four colors for the synthetic residuals");
+        return plan;
+    }
+
+    template <class F_> void WithGraph(int parameters, int rows, bool colored, const F_& evaluate) {
+        RecordingScope_ recording;
+        ProductionGraph_ graph;
+        graph.inputs_.Resize(parameters);
+        for (int col = 0; col < parameters; ++col)
+            recording.RegisterInput(graph.inputs_[col], -0.001 * col);
+        recording.StartRecording();
+        std::optional<NativeStructuralInputs_> binding;
+        std::optional<StructuralJacobianPlan_> plan;
+        if (colored) {
+            binding.emplace(BindStructuralJacobianInputs(&recording, graph.inputs_));
+            plan.emplace(MakePlan(parameters, rows));
+        }
+        RecordRows(parameters, rows, &graph);
+        recording.FinishRecording();
+        evaluate([&] {
+            if (colored)
+                return ExecuteStructuralJacobian(&recording, *binding, *plan, graph.inputs_, graph.outputs_);
+            return HarvestCurveJacobian(*Tape(), graph.inputs_, graph.outputs_, {});
+        });
+    }
+
+    void RunStructuralCases(int parameters, int rows, int repeats) {
+        for (size_t width : {1U, 4U, 8U, 16U}) {
+            auto mode = SetNumResultsForAAD(width > 1, width);
+            for (bool colored : {false, true}) {
+                if (colored && width > 4)
+                    continue;
+                const auto name = std::string(colored ? "Colored" : "Dense") + " " + std::to_string(rows) + "x" + std::to_string(parameters)
+                                + " width " + std::to_string(width);
+                const int loops = parameters <= 24 ? 100 : 20;
+                Matrix_<> result;
+                const auto harvest = [&](const auto& run) {
+                    result = run();
+                    Bench::DoNotOptimize(&result);
+                };
+                WithGraph(parameters, rows, colored, [&](const auto& run) {
+                    Bench::Print(Bench::Run(name + " harvest", [&] { harvest(run); }, 3, repeats, loops));
+                });
+                VerifyJacobian(result, parameters, rows);
+                Bench::Print(Bench::Run(name + " full", [&] { WithGraph(parameters, rows, colored, harvest); }, 3, repeats, loops));
+                VerifyJacobian(result, parameters, rows);
+            }
+        }
     }
 
     // Isolate the established timed fixture from command parsing and additional coverage.
@@ -174,10 +237,16 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
+    constexpr int kRepeats = 100;
+    if (argc == 2 && std::string(argv[1]) == "--structural") {
+        Bench::PrintHeader();
+        RunStructuralCases(24, 23, kRepeats);
+        RunStructuralCases(96, 95, kRepeats);
+        return 0;
+    }
     const bool diagnostics = argc == 2 && std::string(argv[1]) == "--diagnostics";
     if (argc > 1 && !diagnostics)
         return 2;
-    constexpr int kRepeats = 100;
     Bench::PrintHeader();
     RunReferenceCases(kRepeats);
     RunProductionCase(24, 23, kRepeats, diagnostics);

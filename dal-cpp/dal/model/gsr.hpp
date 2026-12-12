@@ -239,21 +239,66 @@ namespace Dal::AAD {
             return {std::move(loading), intercept};
         }
 
-        template <size_t N_, class F_, class G_> static auto WithSmallFactorCount(size_t factors, const F_& fixed, const G_& general) {
+        template <size_t N_, size_t Max_ = 3, class F_, class G_>
+        static auto WithSmallFactorCount(size_t factors, const F_& fixed, const G_& general) {
             if (factors == N_)
                 return fixed(std::integral_constant<size_t, N_>{});
-            if constexpr (N_ < 3)
-                return WithSmallFactorCount<N_ + 1>(factors, fixed, general);
+            if constexpr (N_ < Max_)
+                return WithSmallFactorCount<N_ + 1, Max_>(factors, fixed, general);
             else
                 return general();
         }
 
+        // Bond and coupon inputs stay alive until the local expression is converted to a Number_.
+        template <size_t N_> struct LocalValue_ : Expression_<LocalValue_<N_>> {
+            struct Input_ {
+                const Number_* number_;
+                double weight_;
+            };
+            static constexpr int numNumbers_ = N_;
+            double value_;
+            std::array<Input_, N_> inputs_;
+
+            friend double Value(const LocalValue_& term) { return term.value_; }
+
+#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
+            void ValidateOperands(Tape_* tape, const char* operation) const {
+                for (const auto& input : inputs_)
+                    input.number_->ValidateOperands(tape, operation);
+            }
+#endif
+
+            template <size_t M_, size_t I_, size_t... J_>
+            void Push(TapNode_& node, double adjoint, Tape_* tape, std::index_sequence<J_...>) const {
+                (inputs_[J_].number_->template PushAdjoint<M_, I_ + J_>(node, adjoint * inputs_[J_].weight_, tape), ...);
+            }
+
+            template <size_t M_, size_t I_> void PushAdjoint(TapNode_& node, double adjoint, Tape_* tape) const {
+                Push<M_, I_>(node, adjoint, tape, std::make_index_sequence<N_>{});
+            }
+        };
+
+        template <size_t N_> [[nodiscard]] static T_ SmallBond(const Bond_& bond, const T_* state) {
+            if constexpr (std::is_same_v<T_, Number_>) {
+                double exponent = Value(bond.intercept_);
+                for (size_t i = 0; i < N_; ++i)
+                    exponent -= Value(bond.loading_[i]) * Value(state[i]);
+                LocalValue_<1 + 2 * N_> result;
+                result.value_ = std::exp(exponent);
+                result.inputs_[0] = {&bond.intercept_, result.value_};
+                for (size_t i = 0; i < N_; ++i) {
+                    result.inputs_[1 + 2 * i] = {&bond.loading_[i], -result.value_ * Value(state[i])};
+                    result.inputs_[2 + 2 * i] = {&state[i], -result.value_ * Value(bond.loading_[i])};
+                }
+                return Number_(result);
+            } else
+                return Dal::exp(Accumulate<N_>(bond.intercept_, [&](size_t i) { return -(bond.loading_[i] * state[i]); }));
+        }
+
         [[nodiscard]] static T_ Bond(const Bond_& bond, const T_* state) {
-            return WithSmallFactorCount<1>(
+            return WithSmallFactorCount<1, 4>(
                 bond.loading_.size(),
-                [&](auto count) -> T_ {
-                    return Dal::exp(Accumulate<decltype(count)::value>(bond.intercept_, [&](size_t i) { return -(bond.loading_[i] * state[i]); }));
-                },
+                [&](auto count) { return SmallBond<decltype(count)::value>(bond, state); },
                 [&]() -> T_ {
                     T_ exponent = bond.intercept_;
                     for (size_t i = 0; i < bond.loading_.size(); ++i)
@@ -272,8 +317,25 @@ namespace Dal::AAD {
             return {prepareBond(start), prepareBond(maturity), scale, accrual};
         }
 
-        template <class F_> [[nodiscard]] static T_ Libor(const LiborObservation_& request, const F_& price) {
-            return (request.scale_ * price(request.start_) / price(request.end_) - 1.0) / request.accrual_;
+        [[nodiscard]] static T_ AddCoupon(const T_& previous, const FloatCoupon_& coupon, const T_& start, const T_& end, const T_& payment) {
+            const auto& fixing = coupon.fixing_;
+            if constexpr (std::is_same_v<T_, Number_>) {
+                const double numerator = Value(fixing.scale_) * Value(start);
+                const double amount = coupon.accrual_ * ((numerator / Value(end) - 1.0) / fixing.accrual_);
+                const double rateWeight = Value(payment) * coupon.accrual_ * (1.0 / fixing.accrual_);
+                const double numeratorWeight = rateWeight * (1.0 / Value(end));
+                LocalValue_<5> result;
+                result.value_ = Value(previous) + amount * Value(payment);
+                result.inputs_[0] = {&previous, 1.0};
+                result.inputs_[1] = {&fixing.scale_, numeratorWeight * Value(start)};
+                result.inputs_[2] = {&start, numeratorWeight * Value(fixing.scale_)};
+                result.inputs_[3] = {&end, rateWeight * (-numerator / Value(end) / Value(end))};
+                result.inputs_[4] = {&payment, amount};
+                return Number_(result);
+            } else {
+                const T_ libor = (fixing.scale_ * start / end - 1.0) / fixing.accrual_;
+                return previous + coupon.accrual_ * libor * payment;
+            }
         }
 
         template <class F_> [[nodiscard]] Observation_ PrepareObservation(const String_& name, const Date_& sampleDate, const F_& prepareBond) const {
@@ -592,14 +654,14 @@ namespace Dal::AAD {
                     if constexpr (std::is_same_v<O_, DiscountObservation_>)
                         return price(observation.end_) / price(observation.start_);
                     else if constexpr (std::is_same_v<O_, LiborObservation_>)
-                        return Libor(observation, price);
+                        return (observation.scale_ * price(observation.start_) / price(observation.end_) - 1.0) / observation.accrual_;
                     else {
                         T_ annuity(0.0), floating(0.0);
                         for (const auto& coupon : observation.fixed_)
                             annuity += coupon.accrual_ * price(coupon.payment_);
                         REQUIRE(Value(annuity) > 0.0, "InvalidGSRObservation: non-positive swap annuity");
                         for (const auto& coupon : observation.floating_)
-                            floating += coupon.accrual_ * Libor(coupon.fixing_, price) * price(coupon.payment_);
+                            floating = AddCoupon(floating, coupon, price(coupon.fixing_.start_), price(coupon.fixing_.end_), price(coupon.payment_));
                         return floating / annuity;
                     }
                 },
@@ -676,10 +738,9 @@ namespace Dal::AAD {
                 if (reuseBonds_[i]) {
                     auto& prices = sample.modelScratch_;
                     const size_t prefix = i == 0 ? statePrefix : 0;
-                    prices.Resize(prefix);
-                    prices.reserve(prefix + bonds_[i].size());
+                    prices.Resize(prefix + bonds_[i].size());
                     for (const auto& bond : bonds_[i])
-                        prices.push_back(Bond(bond, state));
+                        prices[prefix + bond.index_] = Bond(bond, state);
                     WriteObservations(i, [&](const Bond_& bond) -> const T_& { return prices[prefix + bond.index_]; }, &sample);
                 } else
                     WriteObservations(i, [&](const Bond_& bond) { return Bond(bond, state); }, &sample);

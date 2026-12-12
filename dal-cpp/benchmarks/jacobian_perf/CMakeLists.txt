@@ -17,3 +17,5 @@ install(TARGETS jacobian_perf
 
 add_test(NAME jacobian_perf COMMAND jacobian_perf)
 set_tests_properties(jacobian_perf PROPERTIES LABELS "benchmark")
+add_test(NAME jacobian_perf_structural COMMAND jacobian_perf --structural)
+set_tests_properties(jacobian_perf_structural PROPERTIES LABELS "benchmark")

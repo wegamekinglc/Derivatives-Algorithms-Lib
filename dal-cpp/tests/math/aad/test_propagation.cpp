@@ -201,6 +201,38 @@ TEST(AADPropagationTest, TestVectorNaNSeedIsNotDiscarded) {
     Clear(*Tape());
 }
 
+TEST(AADPropagationTest, TestWideSparseSeedsMoveBetweenSweepsAndAccumulate) {
+    using namespace Dal::AAD;
+    for (size_t width : {32U, 64U}) {
+        Clear(*Tape());
+        {
+            auto mode = SetNumResultsForAAD(true, width);
+            Number_ x = 2.0;
+            auto* input = &*std::prev(Tape()->nodes_.End());
+            Number_ y = x * x;
+            auto* output = &*std::prev(Tape()->nodes_.End());
+            for (size_t lane : {size_t{0}, width / 2, width - 1}) {
+                output->Adjoint(lane) = 2.0;
+                PropagateToStart(*Tape());
+                ASSERT_DOUBLE_EQ(input->Adjoint(lane), 8.0);
+                ASSERT_DOUBLE_EQ(output->Adjoint(lane), 0.0);
+            }
+            output->Adjoint(0) = 1.0;
+            output->Adjoint(width / 2) = -1.0;
+            PropagateToStart(*Tape());
+            ASSERT_DOUBLE_EQ(input->Adjoint(0), 12.0);
+            ASSERT_DOUBLE_EQ(input->Adjoint(width / 2), 4.0);
+            ASSERT_DOUBLE_EQ(input->Adjoint(width - 1), 8.0);
+            output->Adjoint(0) = -0.0;
+            output->Adjoint(width - 1) = 1.0;
+            PropagateToStart(*Tape());
+            ASSERT_FALSE(std::signbit(output->Adjoint(0)));
+            ASSERT_DOUBLE_EQ(input->Adjoint(width - 1), 12.0);
+        }
+        Clear(*Tape());
+    }
+}
+
 TEST(AADPropagationTest, TestWideSparseSeedsPreserveEveryChannel) {
     using namespace Dal::AAD;
     for (size_t width : {32U, 64U}) {
