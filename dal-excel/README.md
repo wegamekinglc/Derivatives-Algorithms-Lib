@@ -186,7 +186,9 @@ domestic and foreign rate-fixing identities. Pass that handle to
 ranges and returns one immutable snapshot handle. The arrays must have equal
 length, timestamps must be valid, and observations must be finite. Canonical FX
 observations must also be positive; rate and ordinary equity fixings may be zero
-or negative. Fractional Excel serials retain their exact intraday timestamp.
+or negative. The snapshot and XCCY calibration functions recover the exact
+contract minute when its Excel serial matches the input. Adjacent serials
+remain distinct, preserving the time order around a fixing.
 Omitting all three arrays with `MARKETFIXINGSNAPSHOT.NEW(,,)` constructs a
 non-null empty snapshot; script valuation treats it as authoritative, with no
 global-history fallback. The parallel arrays stop at their first blank cell.

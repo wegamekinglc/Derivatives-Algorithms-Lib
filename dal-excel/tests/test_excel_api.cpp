@@ -123,6 +123,49 @@ namespace {
         return {Handle_<Storable_>(trade), Handle_<Storable_>(trade)};
     }
 
+    Matrix_<Cell_> IntradayRefit(int hour, const Cell_& valuationTime, const Cell_& fxFixing = {}) {
+        const Date_ start(2024, 7, 16);
+        Handle_<StorableFxResetConvention_> reset;
+        XccyResetConvention_New(0, "", "Preceding", hour, 0, &reset);
+        Handle_<StorableCrossCurrencySwapConfig_> config;
+        CrossCurrencySwapConfig_New(Pair(), Leg("ACT_365F"), Index("ACT_365F"), Leg("ACT_360"), Index("ACT_365F"), reset, "MARK_TO_MARKET",
+                                    "USD-SOFR-3M", 12, 0, "EUR-ESTR-3M", 12, 0, 110.0, 100.0, &config);
+        Handle_<StorableRateTradeDefinition_> header, trade;
+        RateTradeHeader_New("intraday", start, start, Date_(2026, 1, 16), "USD", &header);
+        RateXccyTrade_New(header, 1., 0.001, true, true, config, &trade);
+
+        Vector_<String_> indices{"USD-SOFR-3M", "EUR-ESTR-3M"};
+        Vector_<Cell_> times(2, Cell_(Date::ToExcel(start) + 0.5));
+        Vector_<> values{0.03, 0.03};
+        if (!Cell::IsEmpty(fxFixing)) {
+            indices.push_back("FX[EUR/USD]");
+            times.push_back(fxFixing);
+            values.push_back(1.35);
+        }
+        Handle_<StorableMarketFixingSnapshot_> snapshot;
+        MarketFixingSnapshot_New(indices, times, values, &snapshot);
+        const auto base = StagedResult(StagedSettings(), valuationTime, snapshot);
+        Matrix_<Cell_> spill;
+        XccyFxSpotRefitDeltaBatch_Spill({Handle_<Storable_>(trade)}, base, 1e-4, &spill);
+        return spill;
+    }
+
+    void AssertSameIntradayRisk(const Matrix_<Cell_>& actual, const Matrix_<Cell_>& expected) {
+        for (int col : {8, 12, 13, 17})
+            ASSERT_EQ(Cell::ToString(actual(1, col)), "OK") << Cell::ToString(actual(1, 9));
+        for (int col : {3, 6, 10, 11, 14, 18})
+            ASSERT_EQ(Cell::ToDouble(actual(1, col)), Cell::ToDouble(expected(1, col)));
+    }
+
+    void AssertMissingIntradayFixing(const Matrix_<Cell_>& spill) {
+        for (int col : {8, 12})
+            ASSERT_EQ(Cell::ToString(spill(1, col)), "MISSING_HISTORICAL_FIXING");
+        for (int col : {13, 17})
+            ASSERT_EQ(Cell::ToString(spill(1, col)), "NOT_PRICED");
+        for (int col : {6, 10, 11, 14, 18})
+            ASSERT_TRUE(Cell::IsEmpty(spill(1, col)));
+    }
+
     Handle_<StorableRatePricingMarket_>
     JointPricingMarket(const Handle_<StorableJointXccyCalibrationResult_>& result, Vector_<String_>* blockKeys, Vector_<String_>* componentKeys) {
         const CollateralType_ ois(CollateralType_::Value_::OIS);
@@ -331,6 +374,43 @@ TEST(ExcelApiTest, TestXccyFxSpotRefitDeltaBatchSpill) {
     XccyFxSpotRefitDeltaBatch_Spill({}, base, 1e-4, &spill);
     ASSERT_EQ(spill.Rows(), 1);
     ASSERT_THROW(XccyFxSpotRefitDeltaBatch_Spill({}, {}, 1e-4, &spill), Exception_);
+}
+
+TEST(ExcelApiTest, TestXccyFxSpotRefitMinuteSerialMatchesNativeFixing) {
+    for (int hour : {10, 11}) {
+        SCOPED_TRACE(hour);
+        const Cell_ native(DateTime_(Today(), hour, 0));
+        const Cell_ serial(Date::ToExcel(Today()) + hour / 24.0);
+        const auto known = IntradayRefit(hour, native, native);
+        const auto projected = IntradayRefit(hour, native);
+        ASSERT_EQ(Cell::ToString(known(1, 12)), "OK") << Cell::ToString(known(1, 9));
+        ASSERT_EQ(Cell::ToString(projected(1, 12)), "OK") << Cell::ToString(projected(1, 9));
+        ASSERT_GT(std::abs(Cell::ToDouble(known(1, 10)) - Cell::ToDouble(projected(1, 10))), 1.);
+        AssertSameIntradayRisk(IntradayRefit(hour, serial, serial), known);
+        AssertSameIntradayRisk(IntradayRefit(hour, serial), projected);
+        const Cell_ noon(Date::ToExcel(Today()) + 0.5);
+        AssertSameIntradayRisk(IntradayRefit(hour, noon, serial), known);
+        AssertMissingIntradayFixing(IntradayRefit(hour, noon));
+    }
+}
+
+TEST(ExcelApiTest, TestXccyFxSpotRefitAdjacentSerialsStayDistinct) {
+    for (int hour : {10, 11}) {
+        SCOPED_TRACE(hour);
+        const double serial = Date::ToExcel(Today()) + hour / 24.0;
+        const Cell_ before(std::nextafter(serial, 0.0)), after(std::nextafter(serial, serial + 1.0));
+        const Cell_ native(DateTime_(Today(), hour, 0));
+        const auto projected = IntradayRefit(hour, native);
+        const auto known = IntradayRefit(hour, native, native);
+        AssertSameIntradayRisk(IntradayRefit(hour, before), projected);
+        AssertSameIntradayRisk(IntradayRefit(hour, before, Cell_(serial)), projected);
+        AssertSameIntradayRisk(IntradayRefit(hour, after, Cell_(serial)), known);
+        AssertMissingIntradayFixing(IntradayRefit(hour, after));
+        for (const auto& adjacent : {before, after}) {
+            AssertSameIntradayRisk(IntradayRefit(hour, Cell_(serial), adjacent), projected);
+            AssertMissingIntradayFixing(IntradayRefit(hour, Cell_(Date::ToExcel(Today()) + 0.5), adjacent));
+        }
+    }
 }
 
 TEST(ExcelApiTest, TestXccyFxSpotRefitDeltaMissingSideIsBlank) {
