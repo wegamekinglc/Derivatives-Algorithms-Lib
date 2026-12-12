@@ -55,31 +55,46 @@ on other toolchains.
 
 ### Public facade headers
 
-| Header                                     | Main entry points                                                                                                     |
-|--------------------------------------------|-----------------------------------------------------------------------------------------------------------------------|
-| `<dal-public/src/global.hpp>`              | `InitGlobalData`, `SetEvaluationDate`, `GetEvaluationDate`                                                            |
-| `<dal-public/src/script.hpp>`              | `NewScriptProduct`, `DescribeScriptProduct`, `DebugScriptProduct`, `DebugScriptProductJson`, `DebugScriptProductTree` |
-| `<dal-public/src/models.hpp>`              | `NewBSModelData`, `NewLocalVolSurfaceDataFromIVS`, `NewBSLocalVolModelData`                                           |
-| `<dal-public/src/value.hpp>`               | Monte Carlo value, named second-order selection, scalar/weighted/blocked risk, and script diagnostics                 |
-| `<dal-public/src/portfoliorisk.hpp>`       | Ordered portfolio axes and owning weighted/Jacobian results                                                           |
-| `<dal-public/src/calibrationrisk.hpp>`     | Owning common calibration pullback and quote-risk results                                                             |
-| `<dal-public/src/dupireriskrequest.hpp>`   | Sealed financial Dupire-to-quote risk requests and direct bindings                                                    |
-| `<dal-public/src/dupirequotesecondorder.hpp>` | Fixed-plan Dupire quote Vega, Volga and Hessian-vector products                                                  |
-| `<dal-public/src/europeanpderisk.hpp>`     | `EuropeanPdeRiskRequest_`, `EvaluateEuropeanPdeRisk`                                                                  |
-| `<dal-public/src/earlyexercisepde.hpp>`    | `EarlyExercisePdeRequest_`, `EvaluateEarlyExercisePde`, owning prices and exercise diagnostics                        |
-| `<dal-public/src/random.hpp>`              | Pseudo/Sobol constructors and uniform/normal matrix fills                                                             |
-| `<dal-public/src/curveprotocol.hpp>`       | Day-basis, tenor, collateral, rate-leg/index, currency-pair, FX-reset, and fixing-snapshot builders                   |
-| `<dal-public/src/curveinstrument.hpp>`     | Deposit, FRA, future, swap, OIS, basis-swap, and fixed/resettable/MTM cross-currency-swap builders                    |
-| `<dal-public/src/curvedata.hpp>`           | Piecewise-linear-forward, zero-rate, and curve-block builders                                                         |
-| `<dal-public/src/curvespec.hpp>`           | `CurveCalibrationSpecBuilder_`, `CalibrateSingleCurve`, `CalibrateMultiCurveBundle`                                   |
-| `<dal-public/src/xccycalibration.hpp>`     | Staged and joint XCCY spec builders, calibration, and joint-result accessors                                          |
-| `<dal-public/src/curvepricing.hpp>`        | Typed rate-cashflow planning, batch pricing, node sensitivity, and family registry                                    |
-| `<dal-public/src/interp.hpp>`              | Linear, smoothed-linear, cubic, and bilinear factories; batched evaluation                                            |
-| `<dal-public/src/calendar.hpp>`            | Business-day checks, stepping, adjustment, and counting                                                               |
-| `<dal-public/src/storage.hpp>`             | JSON serialization/deserialization and bag construction                                                               |
-| `<dal-public/src/repository.hpp>`          | Repository store, fetch, find, erase, and size helpers                                                                |
-| `<dal-public/src/types.hpp>`               | Shared scalar, container, dictionary, and storable types                                                              |
-| `<dal-public/src/host.hpp>`                | Environment, row-reader, and host-conversion contracts                                                                |
+These headers provide the supported entry points. Installation also includes
+implementation headers for transitive dependencies. Files named `*internal.hpp`
+do not define a public calling contract.
+
+| Header                                          | Main entry points                                                                                                                                  |
+|-------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
+| `<dal-public/src/global.hpp>`                   | `InitGlobalData`, `SetEvaluationDate`, `GetEvaluationDate`                                                                                         |
+| `<dal-public/src/script.hpp>`                   | `NewScriptProduct`, `DescribeScriptProduct`, `DebugScriptProduct`, `DebugScriptProductJson`, `DebugScriptProductTree`                              |
+| `<dal-public/src/models.hpp>`                   | `NewBSModelData`, `NewLocalVolSurfaceDataFromIVS`, `NewBSLocalVolModelData`                                                                        |
+| `<dal-public/src/gsr.hpp>`                      | [Gaussian short-rate model](models/gaussian-short-rate.md) and `CalibrateGSRInstruments`                                                           |
+| `<dal-public/src/marketivsurface.hpp>`          | Market implied-volatility surface types and `MarketIvSettings` field descriptors                                                                   |
+| `<dal-public/src/marketivlocalvol.hpp>`         | Market local volatility and single-script or portfolio refit risk                                                                                  |
+| `<dal-public/src/marketivearlyexercisepde.hpp>` | `EvaluateMarketIvEarlyExercisePde`, `EvaluateMarketIvEarlyExercisePdeQuoteRisk`                                                                    |
+| `<dal-public/src/value.hpp>`                    | Monte Carlo value, named second-order selection, scalar/weighted/blocked risk, and script diagnostics                                              |
+| `<dal-public/src/portfoliorisk.hpp>`            | Ordered portfolio axes and owning weighted/Jacobian results                                                                                        |
+| `<dal-public/src/calibrationrisk.hpp>`          | Owning common calibration pullback and quote-risk results                                                                                          |
+| `<dal-public/src/calibrationinstrument.hpp>`    | Calibration instrument construction, script contracts and fitting                                                                                  |
+| `<dal-public/src/calibrationriskrequest.hpp>`   | `CalibrationRiskRequest_` and request validation                                                                                                   |
+| `<dal-public/src/scriptcurvequoterisk.hpp>`     | [Same-source script curve quote risk](#same-source-script-curve-quote-risk)                                                                        |
+| `<dal-public/src/dupirerisk.hpp>`               | Dupire calibration snapshots and risk                                                                                                              |
+| `<dal-public/src/dupireriskrequest.hpp>`        | Sealed financial Dupire-to-quote risk requests and direct bindings                                                                                 |
+| `<dal-public/src/dupirequotesecondorder.hpp>`   | Fixed-plan Dupire quote Vega, Volga and Hessian-vector products                                                                                    |
+| `<dal-public/src/europeanpderisk.hpp>`          | `EuropeanPdeRiskRequest_`, `EvaluateEuropeanPdeRisk`                                                                                               |
+| `<dal-public/src/earlyexercisepde.hpp>`         | `EarlyExercisePdeRequest_`, `EvaluateEarlyExercisePde`, owning prices and exercise diagnostics                                                     |
+| `<dal-public/src/earlyexercisepderisk.hpp>`     | `EarlyExercisePdeRiskRequest_`, `EvaluateEarlyExercisePdeRisk`                                                                                     |
+| `<dal-public/src/random.hpp>`                   | Pseudo/Sobol constructors and uniform/normal matrix fills                                                                                          |
+| `<dal-public/src/curveprotocol.hpp>`            | Day-basis, tenor, collateral, rate-leg/index, currency-pair, FX-reset, and fixing-snapshot builders                                                |
+| `<dal-public/src/curveinstrument.hpp>`          | Deposit, FRA, future, swap, OIS, basis-swap, and fixed/resettable/MTM cross-currency-swap builders                                                 |
+| `<dal-public/src/curvedata.hpp>`                | Piecewise-linear-forward, zero-rate, and curve-block builders                                                                                      |
+| `<dal-public/src/curvespec.hpp>`                | `CurveCalibrationSpecBuilder_`, `CalibrateSingleCurve`, `CalibrateMultiCurveBundle`                                                                |
+| `<dal-public/src/xccycalibration.hpp>`          | Staged and joint XCCY spec builders, calibration, and joint-result accessors                                                                       |
+| `<dal-public/src/xccymontecarlo.hpp>`           | [XCCY instrument valuation](methodology/script_calibration_contract.md#stochastic-xccy-model-and-phased-mc) by Monte Carlo or Gaussian integration |
+| `<dal-public/src/xccymontecarlobasket.hpp>`     | [Prepared XCCY baskets](methodology/script_calibration_contract.md#calling-prepared-xccy-mc-baskets) and `PrepareXccyBasketMonteCarlo`             |
+| `<dal-public/src/curvepricing.hpp>`             | Typed rate-cashflow planning, batch pricing, node sensitivity, and family registry                                                                 |
+| `<dal-public/src/interp.hpp>`                   | Linear, smoothed-linear, cubic, and bilinear factories; batched evaluation                                                                         |
+| `<dal-public/src/calendar.hpp>`                 | Business-day checks, stepping, adjustment, and counting                                                                                            |
+| `<dal-public/src/storage.hpp>`                  | JSON serialization/deserialization and bag construction                                                                                            |
+| `<dal-public/src/repository.hpp>`               | Repository store, fetch, find, erase, and size helpers                                                                                             |
+| `<dal-public/src/types.hpp>`                    | Shared scalar, container, dictionary, and storable types                                                                                           |
+| `<dal-public/src/host.hpp>`                     | Environment, row-reader, and host-conversion contracts                                                                                             |
 
 The installed include path intentionally retains `dal-public/src/`. Python and
 Excel adapters include DAL headers through this facade and link `DAL::public`;
@@ -97,6 +112,9 @@ a bilinear two-dimensional factory, and batched `Interp1Get` / `Interp2Get`
 evaluation. Output-pointer overloads reuse caller storage. Cubic boundaries
 default to third derivative zero on both ends; one supplied order or value
 applies to both ends. Smoothing weights default to one per knot.
+`Interp1NewLinearSmoothedAdjacent` uses the width of each adjacent interval.
+`Interp1NewLinearSmoothed` preserves the legacy penalty and checks for
+singular fits. See [smoothed linear fits](methodology/interpolation.md#smoothed-linear-fits).
 
 `storage.hpp` exposes `WriteObjectJson`, length-aware `ReadObjectJson`, and
 `NewBag`. `types.hpp` exposes shared value/container types, and `host.hpp` exposes

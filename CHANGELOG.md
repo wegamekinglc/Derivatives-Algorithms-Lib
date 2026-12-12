@@ -16,6 +16,16 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-12
+
+- Generate monthly coupon dates from the original schedule anchor. A short
+  month can change subsequent dates, stub flags and valuations relative to
+  schedules built by iterating from the previous coupon.
+  [Schedules and day counts](docs/methodology/dates.md#schedules-and-day-counts)
+- Add `Interp1NewLinearSmoothedAdjacent` for fits penalized over each adjacent
+  interval, retaining the existing smoothing convention for existing callers.
+  [Smoothed linear fits](docs/methodology/interpolation.md#smoothed-linear-fits)
+
 ## 2026-12-05
 
 - Compute Bermudan and American market local-volatility PDE risk per IV or
