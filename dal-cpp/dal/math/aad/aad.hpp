@@ -65,16 +65,14 @@ namespace Dal::AAD {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
         tape.RequireLiveGraph("Tape.ZeroAdjoints");
 #endif
-        const auto zeroNodes = [&tape](const auto& zero) {
-            tape.nodes_.ForEachReverse(tape.nodes_.Begin(), tape.nodes_.End(), zero);
-        };
+        // Clear toward the tail where the next reverse sweep starts.
         if (tape.multi_)
-            zeroNodes([width = tape.numAdj_](TapNode_& node) {
+            tape.nodes_.ForEachForward([width = tape.numAdj_](TapNode_& node) {
                 node.Adjoint() = 0.0;
                 std::fill_n(&node.Adjoint(0), width, 0.0);
             });
         else
-            zeroNodes([](TapNode_& node) { node.Adjoint() = 0.0; });
+            tape.nodes_.ForEachForward([](TapNode_& node) { node.Adjoint() = 0.0; });
     }
 
 } // namespace Dal::AAD

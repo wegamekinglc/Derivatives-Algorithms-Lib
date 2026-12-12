@@ -20,7 +20,7 @@ A mark or reverse event at a full block boundary can allocate an empty block
 in advance. Rewind can retain additional blocks for reuse.
 Derivatives and operand pointers each use blocks of 65,536
 entries, and vector adjoints use blocks of 32,768 doubles. `ZeroAdjoints`
-walks the live part of each node block in reverse order, clearing the scalar
+walks the live part of each node block in recording order, clearing the scalar
 slot and, in multi-result mode, all vector lanes.
 
 All arities share the same allocator. The three-input specialization uses
