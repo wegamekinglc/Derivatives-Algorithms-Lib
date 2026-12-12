@@ -258,6 +258,37 @@ namespace Dal::DupireSecondOrderDetail {
         }
     } // namespace
 
+    std::array<AAD::SharedSecondOrderNumber_, 3> Kernel_::MatrixRow(const AAD::SharedSecondOrderNumber_& vol) const {
+        auto& tape = AAD::SharedSecondOrderDetail::Current();
+        const auto input = tape.Read(vol);
+        const auto values = MatrixRow(input.value_);
+        const auto curvature = RowCurvatures();
+        std::array<AAD::SharedSecondOrderNumber_, 3> row;
+        for (size_t i = 0; i < row.size(); ++i)
+            row[i] = tape.Append(values[i], {input.slot_, 0, curvature[i] * input.value_, 0.0, curvature[i], 0.0, 0.0});
+        return row;
+    }
+
+    namespace {
+        struct Coefficient_ {
+            double value_, curvature_;
+
+            template <class T_> auto Apply(Thomas::Tape::Dual_<T_> vol) const {
+                const T_ scale(curvature_);
+                return Thomas::Tape::Local(value_, scale * T_(vol.value_), scale * vol.tangent_, vol.tangent_);
+            }
+        };
+    } // namespace
+
+    std::array<AAD::SecondOrderNumber_, 3> Kernel_::ThomasRow(const AAD::SecondOrderNumber_& vol) const {
+        const auto values = MatrixRow(Thomas::Tape::Access_::Value(vol));
+        const auto curvature = RowCurvatures();
+        std::array<AAD::SecondOrderNumber_, 3> row;
+        for (size_t i = 0; i < row.size(); ++i)
+            row[i] = Thomas::Tape::Unary(Coefficient_{values[i], curvature[i]}, vol);
+        return row;
+    }
+
     AAD::SecondOrderNumber_ Kernel_::RollbackSingleDirection(const Vector_<AAD::SecondOrderNumber_>& quotes, PrimalTrace_* trace) const {
         using namespace Thomas;
         auto& arena = *Tape::activeArena;
@@ -277,12 +308,14 @@ namespace Dal::DupireSecondOrderDetail {
         const auto work = std::unique_ptr<Work>(new Work);
         const auto coefficients = [&](size_t step, const auto& makeFactor) {
             const auto& t = time_[step];
-            if (ChangesFactor(step))
-                makeFactor([&](size_t i) {
-                    const Number vol = t.left_ == t.right_ ? slices[t.left_][i]
-                                                           : Number(slices[t.left_][i] + (slices[t.right_][i] - slices[t.left_][i]) * t.weight_);
-                    return MatrixRow(vol);
+            if (ChangesFactor(step)) {
+                std::array<Number, 3> row;
+                makeFactor([&](size_t i) -> const auto& {
+                    if (!RepeatsBoundary(i))
+                        row = ThomasRow(LocalVolAt(slices, t, i));
+                    return row;
                 });
+            }
         };
         return work->Evaluate(arena, payoff_, rightBoundary_, INTERIOR / 2, coefficients, trace);
     }
