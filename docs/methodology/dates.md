@@ -40,8 +40,14 @@ would leave that range.
 `min(86399, round(86400 * fraction))`, with half seconds rounded upward. The
 date stays fixed, including at `Date::Maximum()`; the last displayed time is
 `23:59:59`. This uses the computed binary64 product without an epsilon, so a
-fraction just below a half-second boundary still rounds downward. `Hour`,
-`Minute`, `MSec` and the native stored value retain their existing semantics.
+fraction just below a half-second boundary still rounds downward.
+
+`Hour` and `Minute` return the time of the last completed minute. Minute
+number $m$ starts at the binary64 value of $m/1440$. For example, constructing
+00:13:00 and reading the minutes returns 13. The immediately preceding
+representable fraction still belongs to 00:12, even if its display rounds to
+00:13:00. `MSec` truncates the product of the fraction and 86,400,000 to
+whole milliseconds. None of these conversions modifies the stored fraction.
 
 JSON archives encode every DateTime value, including values in Cell arrays and
 matrices, as `{"~datetime":"dal.datetime/1","date":"2026-02-14","fraction":0.5}`.
@@ -109,6 +115,8 @@ interface: `FwdFrom` and `BackFrom` move a date forward or backward.
 September or December: the third Wednesday for IMM, the twentieth for CDS.
 An input already on the target day advances to the next or previous quarter.
 `IMM1` applies the same strict rule to the third Wednesday of every month.
+Forward `EOM` selects the end of the current month, including the input date
+when it is already month-end. Backward `EOM` selects the previous month-end.
 
 `Date::NBusDays` and `Date::ToIMM` are factory shortcuts for business-day
 steps and IMM rolls. `IsLiborTenor` / `IsSwapTenor` classify tenor strings: a
@@ -124,6 +132,26 @@ the start or backward from the maturity (`DateGeneration_`), and
 returns `SchedulePeriod_` records carrying unadjusted and accrual dates,
 fixing and payment dates with independent lags and calendars, a stub flag,
 and a `DayBasis::Context_` for coupon-aware day counts.
+
+Both endpoints must be valid and the start must precede the maturity.
+Month and year schedules use the original start as the forward anchor and
+the original maturity as the backward anchor. For example, a forward 1M
+schedule from 2025-01-30 to 2025-04-30 rolls on February 28, March 30 and
+April 30. A short month clips only that month's date. With `preserveEom`
+enabled on the period-length overloads, a month-end anchor selects month-end
+throughout. Other anchors keep their original day.
+
+The endpoint opposite the anchor may cut a period short. Only this final
+forward interval or first backward interval is a stub. A calendar-clipped
+regular roll retains the full tenor for its day-count context. Stubs use
+`CouponMonths` for that context, even when a few days round up to one month.
+
+For increment handles the anchor rule applies to plain month and year steps.
+Other increments, including composites and steps with a holiday center, apply
+successively. Each step must move strictly toward the opposite endpoint.
+For example, `0M` cannot be a frequency and a repeated `EOM` step that stalls
+at month-end raises an error. For a monthly month-end schedule starting at
+month-end, use a 1M period with `preserveEom` enabled.
 
 Day-count contexts share one contiguous storage block per schedule. Each period
 holds an owning alias to its context, so copying a period or context handle

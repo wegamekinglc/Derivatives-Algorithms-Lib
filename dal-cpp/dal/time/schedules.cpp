@@ -2,6 +2,9 @@
 // Created by wegam on 2022/10/2.
 //
 
+#include <algorithm>
+#include <limits>
+
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
 #include <dal/time/schedules.hpp>
@@ -10,58 +13,71 @@
 #include <dal/math/cellutils.hpp>
 #include <dal/time/holidays.hpp>
 #include <dal/time/dateincrement.hpp>
-
+#include <dal/time/dateincrement_internal.hpp>
 
 namespace Dal {
 #include <dal/auto/MG_DateGeneration_enum.inc>
 #include <dal/auto/MG_BizDayConvention_enum.inc>
 
     namespace {
-        Schedule_ GenerateForward(const Date_& start, const Date_& maturity, int tenorMonths, bool preserveEom) {
-            Vector_<Date_> retVal;
-            retVal.push_back(start);
-            for (;;) {
-                const Date_ next = Date::AddMonths(retVal.back(), tenorMonths, preserveEom);
-                if (next > maturity)
-                    break;
-                retVal.push_back(next);
-            }
-            if (retVal.back() != maturity)
-                retVal.push_back(maturity);
-            return retVal;
+        bool IsForward(const Date_& start, const Date_& maturity, DateGeneration_ method) {
+            REQUIRE(start.IsValid() && maturity.IsValid() && start < maturity, "Schedule requires valid start and end dates with start before end");
+            REQUIRE(method == DateGeneration_::Value_::Forward || method == DateGeneration_::Value_::Backward, "Unknown date generation rule");
+            return method == DateGeneration_::Value_::Forward;
         }
 
-        Schedule_ GenerateBackward(const Date_& start, const Date_& maturity, int tenorMonths, bool preserveEom) {
-            Vector_<Date_> retVal;
-            retVal.push_back(maturity);
-            for (;;) {
-                const Date_ prev = Date::AddMonths(retVal.back(), -tenorMonths, preserveEom);
-                if (prev < start)
-                    break;
-                retVal.push_back(prev);
-            }
-            if (retVal.back() != start)
-                retVal.push_back(start);
-            return Reverse(retVal);
-        }
+        int MonthIndex(const Date_& date) { return 12 * Date::Year(date) + Date::Month(date) - 1; }
 
-        Schedule_ DateGenerateByPeriod(const Date_& start,
-                                       const Date_& maturity,
-                                       const PeriodLength_& tenor,
-                                       DateGeneration_ method,
-                                       bool preserveEom) {
-            const int tenorMonths = tenor.Months();
+        bool IsMonthEnd(const Date_& date) { return Date::Day(date) == Date::DaysInMonth(Date::Year(date), Date::Month(date)); }
+
+        struct MonthSchedule_ {
+            Schedule_ dates_;
+            size_t stubEnd_ = 0;
+        };
+
+        MonthSchedule_ GenerateMonths(const Date_& start, const Date_& maturity, int tenorMonths, bool forward, bool preserveEom) {
             REQUIRE(tenorMonths > 0, "Schedule tenor must be positive");
-            if (method == DateGeneration_("Forward"))
-                return GenerateForward(start, maturity, tenorMonths, preserveEom);
-            if (method == DateGeneration_("Backward"))
-                return GenerateBackward(start, maturity, tenorMonths, preserveEom);
-            THROW("date generation rule is not recognized");
+            const auto anchor = forward ? start : maturity;
+            const auto limit = forward ? maturity : start;
+            const int first = MonthIndex(anchor);
+            const int span = std::abs(MonthIndex(limit) - first);
+            const int rollDay = preserveEom && IsMonthEnd(anchor) ? 31 : Date::Day(anchor);
+
+            MonthSchedule_ result;
+            auto& dates = result.dates_;
+            dates.reserve(span / tenorMonths + 2);
+            dates.push_back(anchor);
+            for (int offset = tenorMonths; offset <= span; offset += tenorMonths) {
+                const int index = first + (forward ? offset : -offset);
+                const int year = index / 12;
+                const int month = index % 12 + 1;
+                const int day = std::min<int>(rollDay, Date::DaysInMonth(year, month));
+                // A roll beyond the limit may also be beyond the representable date range.
+                if (offset == span && (forward ? day > Date::Day(limit) : day < Date::Day(limit)))
+                    break;
+                dates.emplace_back(year, month, day);
+            }
+            if (dates.back() != limit) {
+                result.stubEnd_ = forward ? dates.size() : 1;
+                dates.push_back(limit);
+            }
+            if (!forward)
+                std::reverse(dates.begin(), dates.end());
+            return result;
+        }
+
+        Schedule_ AdjustSchedule(Schedule_ dates, const Holidays_& holidays, BizDayConvention_ convention) {
+            if (convention == BizDayConvention_::Value_::Unadjusted)
+                return dates;
+            for (auto& date : dates)
+                date = Holidays::Adjust(holidays, date, convention);
+            return Unique(dates);
         }
 
         Date_ ApplyLag(const Date_& date, int lag, const Holidays_& hols, bool forward) {
             if (lag == 0)
                 return date;
+            REQUIRE(lag != std::numeric_limits<int>::min(), "Schedule lag exceeds the supported range");
             const int steps = std::abs(lag);
             const bool moveForward = lag > 0 ? forward : !forward;
             return moveForward ? Date::NBusDays(steps, hols)->FwdFrom(date) : Date::NBusDays(steps, hols)->BackFrom(date);
@@ -69,10 +85,8 @@ namespace Dal {
     } // namespace
 
     int CouponMonths(const Date_& start, const Date_& maturity) {
-        int months = 12 * (Date::Year(maturity) - Date::Year(start)) + Date::Month(maturity) - Date::Month(start);
-        const bool startIsEom = start == Date::EndOfMonth(start);
-        const bool maturityIsEom = maturity == Date::EndOfMonth(maturity);
-        if (Date::Day(maturity) < Date::Day(start) && !(startIsEom && maturityIsEom))
+        int months = MonthIndex(maturity) - MonthIndex(start);
+        if (Date::Day(maturity) < Date::Day(start) && !(IsMonthEnd(start) && IsMonthEnd(maturity)))
             --months;
         return std::max(months, 1);
     }
@@ -80,31 +94,32 @@ namespace Dal {
     Schedule_ DateGenerate(const Date_& start,
                            const Date_& maturity,
                            const Handle_<Date::Increment_>& tenor, DateGeneration_ method) {
-        Vector_<Date_> ret_val;
-        if (method == DateGeneration_("Forward")) {
-            ret_val.push_back(start);
-            for (int ip = 1;; ++ip) {
-                const Date_ pin_date = tenor->FwdFrom(ret_val[ip - 1]);
-                if (pin_date > maturity)
-                    break;
-                ret_val.push_back(pin_date);
+        const bool forward = IsForward(start, maturity, method);
+        REQUIRE(tenor, "Schedule requires a frequency");
+        const auto step = Date::FixedScheduleStep(*tenor);
+        if (step.months_ > 0)
+            return GenerateMonths(start, maturity, step.months_, forward, false).dates_;
+        const auto anchor = forward ? start : maturity;
+        const auto limit = forward ? maturity : start;
+        Schedule_ dates;
+        if (step.days_ > 0) {
+            const int span = maturity - start;
+            dates.reserve(span / step.days_ + 2);
+            for (int offset = 0; offset < span; offset += step.days_)
+                dates.push_back(anchor.AddDays(forward ? offset : -offset));
+            dates.push_back(limit);
+        } else {
+            dates.push_back(anchor);
+            while (dates.back() != limit) {
+                const auto last = dates.back();
+                const auto next = forward ? tenor->FwdFrom(last) : tenor->BackFrom(last);
+                REQUIRE(next.IsValid() && (forward ? next > last : next < last), "Schedule frequency must advance toward the end date");
+                dates.push_back(forward ? std::min(next, limit) : std::max(next, limit));
             }
-            if (maturity != ret_val.back())
-                ret_val.push_back(maturity);
-        } else if (method == DateGeneration_("Backward")) {
-            ret_val.push_back(maturity);
-            for (int ip = 1;; ++ip) {
-                const Date_ pin_date = tenor->BackFrom(ret_val[ip - 1]);
-                if (pin_date < start)
-                    break;
-                ret_val.push_back(pin_date);
-            }
-            if (start != ret_val.back())
-                ret_val.push_back(start);
-            ret_val = Reverse(ret_val);
-        } else
-            THROW("date generation rule is not recognized");
-        return ret_val;
+        }
+        if (!forward)
+            std::reverse(dates.begin(), dates.end());
+        return dates;
     }
 
     Schedule_ MakeSchedule(const Date_& start,
@@ -114,13 +129,7 @@ namespace Dal {
                            DateGeneration_ method,
                            BizDayConvention_ convention) {
         REQUIRE(Cell::TypeCheck_<Date_>()(maturity), "currently `end` must be a date");
-        Date_ end = Cell::ToDate(maturity);
-        Vector_<Date_> ret_val;
-        Vector_<Date_> pin_dates = DateGenerate(start, end, tenor, method);
-        for (const auto& pin_date : pin_dates) {
-            ret_val.push_back(Holidays::Adjust(hols, pin_date, convention));
-        }
-        return Unique(ret_val);
+        return AdjustSchedule(DateGenerate(start, Cell::ToDate(maturity), tenor, method), hols, convention);
     }
 
     Schedule_ MakeSchedule(const Date_& start,
@@ -130,10 +139,8 @@ namespace Dal {
                            DateGeneration_ method,
                            BizDayConvention_ convention,
                            bool preserveEom) {
-        Vector_<Date_> retVal;
-        for (const auto& pinDate : DateGenerateByPeriod(start, maturity, tenor, method, preserveEom))
-            retVal.push_back(Holidays::Adjust(hols, pinDate, convention));
-        return Unique(retVal);
+        const bool forward = IsForward(start, maturity, method);
+        return AdjustSchedule(GenerateMonths(start, maturity, tenor.Months(), forward, preserveEom).dates_, hols, convention);
     }
 
     Vector_<SchedulePeriod_> MakeSchedulePeriods(const Date_& start,
@@ -148,14 +155,16 @@ namespace Dal {
                                                  BizDayConvention_ accrualConvention,
                                                  BizDayConvention_ paymentConvention,
                                                  bool preserveEom) {
-        const Vector_<Date_> unadjusted = DateGenerateByPeriod(start, maturity, tenor, method, preserveEom);
+        const int tenorMonths = tenor.Months();
+        const auto schedule = GenerateMonths(start, maturity, tenorMonths, IsForward(start, maturity, method), preserveEom);
+        const auto& unadjusted = schedule.dates_;
         REQUIRE(unadjusted.size() >= 2, "Schedule periods require at least one accrual interval");
 
         Vector_<SchedulePeriod_> retVal;
         retVal.reserve(unadjusted.size() - 1);
         const auto contexts = std::make_shared<std::vector<DayBasis::Context_>>();
         contexts->reserve(unadjusted.size() - 1);
-        for (int i = 1; i < static_cast<int>(unadjusted.size()); ++i) {
+        for (size_t i = 1; i < unadjusted.size(); ++i) {
             SchedulePeriod_ period;
             period.unadjustedStart_ = unadjusted[i - 1];
             period.unadjustedEnd_ = unadjusted[i];
@@ -165,9 +174,9 @@ namespace Dal {
             period.paymentDate_ = Holidays::Adjust(paymentHolidays,
                                                    ApplyLag(period.accrualEnd_, paymentLag, paymentHolidays, true),
                                                    paymentConvention);
-            const int couponMonths = CouponMonths(period.unadjustedStart_, period.unadjustedEnd_);
-            period.isStub_ = couponMonths != tenor.Months();
-            contexts->emplace_back(i == static_cast<int>(unadjusted.size()) - 1, period.unadjustedStart_, period.unadjustedEnd_, couponMonths);
+            period.isStub_ = i == schedule.stubEnd_;
+            const int couponMonths = period.isStub_ ? CouponMonths(period.unadjustedStart_, period.unadjustedEnd_) : tenorMonths;
+            contexts->emplace_back(i + 1 == unadjusted.size(), period.unadjustedStart_, period.unadjustedEnd_, couponMonths);
             period.dayCountContext_ = Handle_<DayBasis::Context_>(std::shared_ptr<const DayBasis::Context_>(contexts, &contexts->back()));
             retVal.push_back(period);
         }

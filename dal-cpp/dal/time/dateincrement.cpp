@@ -2,9 +2,13 @@
 // Created by Cheng Li on 2018/2/4.
 //
 
+#include <charconv>
+#include <limits>
+
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
 #include <dal/time/dateincrement.hpp>
+#include <dal/time/dateincrement_internal.hpp>
 #include <dal/time/holidays.hpp>
 #include <dal/utilities/composite.hpp>
 #include <dal/utilities/exceptions.hpp>
@@ -152,6 +156,17 @@ namespace {
 
     public:
         IncrementMultistep_(int n, const DateStepSize_& d, const Holidays_& h) : nSteps_(n), stepBy_(d), hols_(h) {}
+
+        Date::FixedStep_ FixedStep() const {
+            if (hols_ != Holidays::None())
+                return {};
+            static const DateStepSize_ MONTH("M"), YEAR("Y"), WEEK("W"), DAY("CD");
+            if (stepBy_ == MONTH || stepBy_ == YEAR)
+                return {stepBy_ == MONTH ? nSteps_ : 12 * nSteps_, 0};
+            if (stepBy_ == DAY || stepBy_ == WEEK)
+                return {0, stepBy_ == DAY ? nSteps_ : 7 * nSteps_};
+            return {};
+        }
     };
 
     class IncrementCompound_ : public Composite_<const Date::Increment_> {
@@ -170,6 +185,11 @@ namespace {
 } // namespace
 
 namespace Dal {
+    Date::FixedStep_ Date::FixedScheduleStep(const Increment_& increment) {
+        const auto* fixed = dynamic_cast<const IncrementMultistep_*>(&increment);
+        return fixed ? fixed->FixedStep() : FixedStep_{};
+    }
+
     Handle_<Date::Increment_> Date::NBusDays(int n, const Holidays_& hols) {
         static const DateStepSize_ BD("BD");
         return Handle_<Date::Increment_>(new IncrementMultistep_(n, BD, hols));
@@ -193,16 +213,22 @@ namespace Dal {
 
         // Ok, it's a single increment
         REQUIRE(!src.empty(), "Increment should not be empty");
-        auto nonNumeric = src.find_first_not_of("0123456789");
+        const auto nonNumeric = src.find_first_not_of("0123456789");
         if (nonNumeric == 0)
             return Handle_<Date::Increment_>(new IncrementNextSpecial_(SpecialDay_(src)));
 
-        auto sc = src.find(';');
+        const auto sc = src.find(';');
+        REQUIRE(nonNumeric < sc, "Numeric increment requires a unit");
+        int n = 0;
+        const auto count = std::from_chars(src.data(), src.data() + nonNumeric, n);
+        REQUIRE(count.ec == std::errc(), "Increment count is out of range");
+        const DateStepSize_ step(src.substr(nonNumeric, sc - nonNumeric));
+        static const DateStepSize_ YEAR("Y"), WEEK("W");
+        const int scale = step == YEAR ? 12 : step == WEEK ? 7 : 1;
+        REQUIRE(n <= std::numeric_limits<int>::max() / scale, "Scaled increment count is out of range");
         Holidays_ hols(Holidays::None());
         if (sc != String_::npos)
             hols = Holidays_(src.substr(sc + 1));
-        const auto n = String::ToInt(src.substr(0, nonNumeric));
-        DateStepSize_ step(src.substr(nonNumeric, sc - nonNumeric));
         return Handle_<Date::Increment_>(new IncrementMultistep_(n, step, hols));
     }
 
