@@ -54,9 +54,19 @@ are stopped. It maintains no per-node counters in normal execution.
 The native `tape_perf` and `jacobian_perf` executables accept `--diagnostics` to
 print these snapshots outside timed loops. Use their default invocation for
 throughput comparisons. Tape cases include active/passive constants and vector
-widths 1, 4, 10, 16, and 64, with analytic value/gradient checks. The historical
+widths 1, 4, 10, 16, 32 and 64, with analytic value/gradient checks. The historical
 `100K nodes` case labels remain for regression continuity; the diagnostic node
 count describes the actual fused graph, including active constants.
 Jacobian cases retain the synthetic full-clearing reference and additionally
 call `HarvestCurveJacobian` for 23-by-24 and 95-by-96 Jacobians. Proven-prefix
 harvesting uses a dependency range established by the fixture itself.
+
+`jacobian_perf --structural` compares scalar and vector harvesting on these same
+graphs. Each residual uses at most four consecutive columns, so four colors
+suffice. The dense cases use widths 1, 4, 8 and 16. The colored cases use
+one or four lanes. Width 1 uses scalar storage. The harvest timer reuses a
+recorded graph and includes matrix recovery. The full timer also registers
+inputs, records the graph and closes the scope. Colored full requests build
+the supports, plan the coloring and bind the inputs inside that timer.
+Both paths verify every matrix entry against the formula. Production curves
+require their own dependency proof before they can use this compression.

@@ -170,6 +170,11 @@ namespace Dal::DupireSecondOrderDetail {
             return {lower, diagonal, upper};
         }
 
+        // Each coefficient is affine in half the squared local volatility.
+        [[nodiscard]] std::array<double, 3> RowCurvatures() const { return {-drift_ - diffusion_, 2.0 * diffusion_, drift_ - diffusion_}; }
+        [[nodiscard]] std::array<AAD::SharedSecondOrderNumber_, 3> MatrixRow(const AAD::SharedSecondOrderNumber_& vol) const;
+        [[nodiscard]] std::array<AAD::SecondOrderNumber_, 3> ThomasRow(const AAD::SecondOrderNumber_& vol) const;
+
     public:
         explicit Kernel_(double strike = STRIKE, double halfWidth = HALF_WIDTH);
         [[nodiscard]] Margins_ Certify(const Vector_<>& quotes) const;
@@ -199,6 +204,15 @@ namespace Dal::DupireSecondOrderDetail {
 
         template <class T_> using Slices_ = std::array<std::array<T_, INTERIOR>, LOCAL_TIMES.size()>;
 
+        bool RepeatsBoundary(size_t i) const {
+            return i > 0 && space_[i].left_ == space_[i].right_ && space_[i].SameCell(space_[i - 1]);
+        }
+
+        template <class T_> static T_ LocalVolAt(const Slices_<T_>& slices, const Bracket_& t, size_t i) {
+            const auto& left = slices[t.left_][i];
+            return t.left_ == t.right_ ? left : T_(left + (slices[t.right_][i] - left) * t.weight_);
+        }
+
         template <class T_> FORCE_INLINE void CheckPivot(const T_& pivot, int step, int i, Margins_* margins) const {
             if constexpr (std::is_same_v<T_, Bound_>)
                 CertifyActualPivot(pivot.value_, step, i, margins->pivot_);
@@ -219,14 +233,13 @@ namespace Dal::DupireSecondOrderDetail {
                                      std::array<T_, INTERIOR>& invPivot,
                                      std::array<T_, INTERIOR - 1>& scaledUpper,
                                      T_& boundaryUpper) const {
+            std::array<T_, 3> row;
             for (int i = 0; i < INTERIOR; ++i) {
-                const T_ vol =
-                    t.left_ == t.right_ ? slices[t.left_][i] : T_(slices[t.left_][i] + (slices[t.right_][i] - slices[t.left_][i]) * t.weight_);
-                const T_ diffusion = 0.5 * vol * vol;
-                const T_ drift = RATE - DIVIDEND - diffusion;
-                lower[i] = drift_ * drift - diffusion_ * diffusion;
-                T_ upper = -drift_ * drift - diffusion_ * diffusion;
-                T_ pivot = 1.0 + RATE * DT + (2.0 * diffusion_) * diffusion;
+                if (!RepeatsBoundary(i))
+                    row = MatrixRow(LocalVolAt(slices, t, i));
+                lower[i] = row[0];
+                T_ pivot = row[1];
+                const auto& upper = row[2];
                 if constexpr (std::is_same_v<T_, Bound_>)
                     CertifyRow(lower[i], pivot, upper, step, i, *margins);
                 if (i != 0)
@@ -236,7 +249,7 @@ namespace Dal::DupireSecondOrderDetail {
                 if (i + 1 != INTERIOR)
                     scaledUpper[i] = upper * invPivot[i];
                 else
-                    boundaryUpper = std::move(upper);
+                    boundaryUpper = upper;
             }
         }
 

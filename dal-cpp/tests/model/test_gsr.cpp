@@ -240,7 +240,7 @@ TEST(ModelTest, TestGsrSwapObservationsFitNodeBudget) {
 }
 
 TEST(ModelTest, TestGsrFusedRecursionFitsNodeBudget) {
-    for (const auto& test : {std::pair<size_t, size_t>{1, 1600}, {3, 1900}})
+    for (const auto& test : {std::pair<size_t, size_t>{1, 1150}, {3, 1200}, {4, 1500}})
         ASSERT_NO_FATAL_FAILURE(CheckGsrSwapNodeBudget(test.first, test.second));
 }
 
@@ -250,7 +250,7 @@ TEST(ModelTest, TestGsrStateEvolutionFitsNodeBudget) {
 }
 
 TEST(ModelTest, TestGsrSharedBondsPreserveAllRisksAndRecordingReplay) {
-    for (const size_t factors : {size_t{1}, size_t{2}, size_t{3}, size_t{4}}) {
+    for (const size_t factors : {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}}) {
         const TapeGuard_ guard(AAD::Tape());
         auto model = CreateModel<AAD::Number_>(ObservationModelData(factors, true));
         const Vector_<> timeline{0.0, 146.0 / DAYS_PER_YEAR, 292.0 / DAYS_PER_YEAR};

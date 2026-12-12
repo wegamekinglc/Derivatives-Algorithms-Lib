@@ -312,6 +312,21 @@ namespace Dal::AAD {
         using Iterator_ = IteratorImpl_<false>;
         using ConstIterator_ = IteratorImpl_<true>;
 
+        // Visit [first, last) backwards, testing the block boundary only once per contiguous range.
+        template <class F_> static void ForEachReverse(Iterator_ first, Iterator_ last, const F_& visit) {
+            auto block = last.currBlock_;
+            auto end = last.currSpace_;
+            for (;;) {
+                const bool final = block == first.currBlock_;
+                const auto begin = final ? first.currSpace_ : block->begin();
+                while (end != begin)
+                    visit(*--end);
+                if (final)
+                    return;
+                end = (--block)->end();
+            }
+        }
+
         Iterator_ Begin() {
             return Iterator_(data_.begin(), data_.begin()->begin(), data_.begin()->begin(), data_.begin()->end());
         }
