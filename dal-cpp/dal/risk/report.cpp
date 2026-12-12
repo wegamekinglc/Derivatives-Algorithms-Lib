@@ -9,6 +9,8 @@
 #include <dal/utilities/exceptions.hpp>
 #include <dal/utilities/numerics.hpp>
 
+#include <limits>
+
 /*IF--------------------------------------------------------------------------
 storable Report
 version 1
@@ -34,6 +36,9 @@ namespace Dal {
 
         Storable_* Report_v1::Reader_::Build() const {
             const auto n = sizes_.size();
+            REQUIRE(axis_names_.size() == n, "Each report axis must have a name");
+            REQUIRE(header_labels_.size() == n, "Each report axis must have header labels");
+            REQUIRE(header_values_.size() == n, "Each report axis must have header values");
             Vector_<Report::Axis_> axes(n);
             for (auto ii = 0; ii < n; ++ii) {
                 axes[ii].size_ = sizes_[ii];
@@ -59,19 +64,27 @@ namespace Dal {
     Report_::Report_(const String_& name, const Vector_<Report::Axis_>& axes)
         : Storable_("Report", name), headers_(axes.size()) {
         REQUIRE(!axes.empty(), "Report has no axes");
+        constexpr int limit = std::numeric_limits<int>::max();
+        int count = 1;
+        strides_.Resize(axes.size());
+        for (size_t i = axes.size(); i-- > 0;) {
+            const int size = axes[i].size_;
+            REQUIRE(size > 0 || (size == 0 && i == 0), "Only the first report axis can have zero size");
+            REQUIRE(size <= limit / count, "Report dimensions exceed the index range");
+            strides_[i] = count;
+            count *= size;
+        }
         for (const auto& a : axes) {
             NOTICE(a.name_);
-            const int which = static_cast<int>(axes_.size()); // number which preceded it
-            REQUIRE(a.size_ >= 0, "Negative size is not allowed");
-            REQUIRE(a.size_ > 0 || which == 0, "Zero size is not allowed");
-            axes_[a.name_] = which;
-            strides_ *= a.size_;
-            strides_.push_back(1);
+            const int which = static_cast<int>(axes_.size());
+            const auto inserted = axes_.emplace(a.name_, which);
+            REQUIRE(inserted.second, "Duplicate report axis '" + a.name_ + "'");
+            REQUIRE(a.labels_.size() <= limit / std::max(1, a.size_), "Report header exceeds the index range");
             headers_[which].labels_ = a.labels_;
             if (a.size_ > 0)
                 headers_[which].values_.Resize(a.size_, a.labels_.size()); // grab the space now
         }
-        vals_.resize(axes[0].size_ * strides_[0]);
+        vals_.resize(count);
     }
 
     void Report_::Write(Archive::Store_& dst) const {
@@ -95,24 +108,34 @@ namespace Dal {
         return static_cast<int>(which > 0 ? strides_[which - 1] : vals_.size()) / strides_[which];
     }
 
-    double& Report_::operator[](const Report::Address_& loc) {
-        REQUIRE(*MinElement(loc.locs_) >= 0, "Negative index into report");
-        const int which = InnerProduct(loc.locs_, strides_);
-        if (which >= vals_.size()) {
-            vals_.resize((loc.locs_[0] + 1) * strides_[0]); // make it big enough by extending the first axis only
-            REQUIRE(which < vals_.size(), "Invalid index into report");
+    int Report_::CheckedOffset(const Report::Address_& loc) const {
+        REQUIRE(loc.axes_ == axes_ && loc.locs_.size() == strides_.size(), "Mismatched report address");
+        const int row = loc.locs_[0];
+        REQUIRE(row >= 0 && row < std::numeric_limits<int>::max() / strides_[0], "Invalid report row");
+        int offset = row * strides_[0];
+        for (size_t i = 1; i < strides_.size(); ++i) {
+            const int index = loc.locs_[i];
+            REQUIRE(index >= 0 && index < strides_[i - 1] / strides_[i], "Invalid report axis index");
+            offset += index * strides_[i];
         }
+        return offset;
+    }
+
+    double& Report_::operator[](const Report::Address_& loc) {
+        const int which = CheckedOffset(loc);
+        if (which >= vals_.size())
+            vals_.resize((loc.locs_[0] + 1) * strides_[0]);
         return vals_[which];
     }
 
     const double& Report_::operator[](const Report::Address_& loc) const {
-        REQUIRE(*MinElement(loc.locs_) >= 0, "Negative index into report");
-        const int which = InnerProduct(loc.locs_, strides_);
+        const int which = CheckedOffset(loc);
         REQUIRE(which < vals_.size(), "Invalid index into const report");
         return vals_[which];
     }
 
     void Report_::SetAll(const Vector_<>& vals) {
+        REQUIRE(vals.size() <= std::numeric_limits<int>::max(), "Report values exceed the index range");
         REQUIRE(!strides_.empty(), "Can't set values -- they have no meaning");
         REQUIRE(!(vals.size() % strides_[0]), "Values size is not a multiple of first stride");
         REQUIRE(vals.size() >= vals_.size(), "Value setting loses information");
@@ -128,7 +151,11 @@ namespace Dal {
         }
     } // namespace
 
-    int& Report::Address_::operator[](const String_& axis) { return locs_[FindAxis(axes_, axis)]; }
+    int& Report::Address_::operator[](const String_& axis) {
+        const int index = FindAxis(axes_, axis);
+        REQUIRE(index >= 0 && static_cast<size_t>(index) < locs_.size(), "Invalid report address axis");
+        return locs_[index];
+    }
 
     Report::Address_ Report_::MakeAddress() const { return Report::Address_(axes_); }
 
@@ -136,6 +163,7 @@ namespace Dal {
         REQUIRE(offset >= 0, "Negative header row offset");
         auto& [labels_, values_] = headers_[FindAxis(axes_, axes)];
         const int nLabels = static_cast<int>(labels_.size());
+        REQUIRE(offset < std::numeric_limits<int>::max() / std::max(1, nLabels), "Report header exceeds the index range");
         const int nValues = static_cast<int>(values.size());
         NOTICE(nLabels);
         REQUIRE(nValues == nLabels, "Wrong number (= " + ToString(nValues) + ") of labels (= " + ToString(nLabels) + ")");
