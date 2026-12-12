@@ -73,6 +73,13 @@ the local derivatives $b\sigma$ and $b$ directly. Adjacent rows clamped to
 the same endpoint of the local-volatility surface share the three coefficients.
 Each row still has its own pivot and elimination step.
 
+For shared AAD, an elimination or substitution of the form $a - bc$ with
+three active operands takes one graph node. The product and the subtraction
+still round separately, and both pass the usual range checks. The tangent
+sweep computes the product tangent before subtracting it. The reverse sweep
+updates $a$, then $b$ and $c$ in order, even when operands share a slot.
+Passive operands use the ordinary multiplication and subtraction operators.
+
 The narrow Thomas path admits nonzero seeds with maximum absolute component
 in $[2^{-20}, 2^{20}]$ and minimum nonzero absolute component at least
 $2^{-20}$ times that maximum. It checks derivative range and guards the
