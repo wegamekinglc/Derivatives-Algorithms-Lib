@@ -410,18 +410,26 @@ namespace {
             return PrepareDupireEuropeanCallQuoteRisk(snapshot, {STRIKE, 1.0, "EQ", Ccy_("USD")}, {HALF_WIDTH, SPACE_NODES, TIME_STEPS});
         }
 
-        Case_ Workload(const DupireQuoteSecondOrderPlan_& plan) {
-            Matrix_<> directions(3, 6, 0.0);
-            directions(0, 3) = directions(1, 2) = 1.0;
+        Case_ Workload(const DupireQuoteSecondOrderPlan_& plan, const char* name, int rows) {
+            Matrix_<> directions(rows, 6, 0.0);
+            directions(0, 3) = 1.0;
+            if (rows > 1)
+                directions(1, 2) = 1.0;
             constexpr std::array<double, 6> mixed{0.5, -0.25, -0.5, 1.0, 0.25, -0.5};
-            std::copy(mixed.begin(), mixed.end(), directions.Row(2).begin());
-            return {"dupire_quotes_3d", PlanAccess_::Point(plan), std::move(directions)};
+            if (rows > 2)
+                std::copy(mixed.begin(), mixed.end(), directions.Row(2).begin());
+            for (int row = 3; row < rows; ++row)
+                for (int col = 0; col < directions.Cols(); ++col)
+                    directions(row, col) = -directions(row - 3, col);
+            return {name, PlanAccess_::Point(plan), std::move(directions)};
         }
 
         Reference_ Expected(const Case_& workload) {
             Matrix_<> products(workload.directions_.Rows(), workload.directions_.Cols());
-            for (int row = 0; row < products.Rows(); ++row)
-                std::copy(Reference::PRODUCTS[row].begin(), Reference::PRODUCTS[row].end(), products.Row(row).begin());
+            for (int row = 0; row < products.Rows(); ++row) {
+                const auto& source = Reference::PRODUCTS[row % 3];
+                std::transform(source.begin(), source.end(), products.Row(row).begin(), [row](double value) { return row < 3 ? value : -value; });
+            }
             return {Reference::PRICE, {Reference::VEGA.begin(), Reference::VEGA.end()}, std::move(products), {2e-7, 2e-6, 2e-6, 1e-5, 0.0}};
         }
 
@@ -441,8 +449,9 @@ namespace {
             const auto plan = MakePlan();
             const auto& axis = plan.InputAxis();
             const auto scalar = [kernel = &PlanAccess_::Kernel(plan)](const auto& quotes) { return (*kernel)(nullptr, quotes); };
-            const auto multiple = Workload(plan);
-            for (const auto& workload : {FirstDirection(multiple, "dupire_quotes_1d"), multiple}) {
+            for (const auto& workload : {Workload(plan, "dupire_quotes_1d", 1), Workload(plan, "dupire_quotes_3d", 3),
+                                         Workload(plan, "dupire_quotes_2d", 2), Workload(plan, "dupire_quotes_4d", 4),
+                                         Workload(plan, "dupire_quotes_5d", 5)}) {
                 const auto evaluate = [&] { return EvaluateDupireQuoteSecondOrder(plan, axis, workload.directions_); };
                 const auto reference = Expected(workload);
                 const auto method = VerifyResult(evaluate(), workload, reference);

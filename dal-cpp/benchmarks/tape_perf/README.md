@@ -28,7 +28,10 @@ direction and multiple directions on each fixed pricing kernel.
 | `conditional_basket_1d` | First spot basis | `NativeBasketComposedAAD` |
 | `conditional_basket` | Five bases and a signed mixed row | `NativeSharedPrimalSecondOrderAAD` |
 | `dupire_quotes_1d` | `quote:3` basis | `NativePointwiseSecondOrderAAD` with the fixed Thomas rollback |
+| `dupire_quotes_2d` | `quote:3` and `quote:2` bases | `NativeSharedPrimalSecondOrderAAD` |
 | `dupire_quotes_3d` | `quote:3`, `quote:2` and a signed mixed row | `NativeSharedPrimalSecondOrderAAD` |
+| `dupire_quotes_4d` | Three-direction case plus negative `quote:3` | `NativeSharedPrimalSecondOrderAAD` |
+| `dupire_quotes_5d` | Four-direction case plus negative `quote:2` | `NativeSharedPrimalSecondOrderAAD` |
 
 The arithmetic basket uses 48 fixed conditional Black quadrature nodes
 and five inputs in order, spot A, spot B, vol A, vol B and correlation.
@@ -95,8 +98,9 @@ then clears and deactivates the tape within the request.
 Preflight checks the observed method and work counts. Spot, composed
 basket, generic pointwise, fixed Thomas and XAD record and reverse one
 time per direction. The six-direction shared basket records once and
-sweeps two three-direction blocks. The three-direction shared Dupire
-request records once and sweeps one block. Both shared calls check for
+sweeps two three-direction blocks. Shared Dupire records once per request.
+Each complete group of three and each remaining direction uses one
+tangent and one reverse sweep. All shared calls check for
 zero pointwise replay. The `work` rows count separate tangent sweeps.
 XAD work counts come from its pricing callback count during preflight,
 outside timing.
