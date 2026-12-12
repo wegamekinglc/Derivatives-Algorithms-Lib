@@ -66,13 +66,7 @@ namespace Dal::AAD {
         tape.RequireLiveGraph("Tape.ZeroAdjoints");
 #endif
         const auto zeroNodes = [&tape](const auto& zero) {
-            size_t remaining = tape.nodes_.OccupiedSlots();
-            auto it = tape.nodes_.Begin();
-            while (remaining != 0) {
-                zero(*it);
-                if (--remaining != 0)
-                    ++it;
-            }
+            tape.nodes_.ForEachReverse(tape.nodes_.Begin(), tape.nodes_.End(), zero);
         };
         if (tape.multi_)
             zeroNodes([width = tape.numAdj_](TapNode_& node) {
