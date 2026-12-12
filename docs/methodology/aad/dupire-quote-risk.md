@@ -38,6 +38,9 @@ const auto risk = PullbackDupireCalibration(calibration, seeds);
 sampling. Its immutable snapshot owns the base IVS samples needed by the
 existing central-difference stencil and ATM band selection, deterministic
 carry, complete quote/grid definition and numeric calibrated surface.
+The snapshot and direct `DupireCalib<double>` use one compiled scalar
+stencil so that callers with different floating-point contraction settings
+obtain the same node values for the same base samples and quotes.
 Subsequent pullbacks use those samples after the original IVS changes or is
 destroyed. The derivative holds these inputs fixed and follows the discrete
 `1e-4` relative strike/time stencil with the original base-band boundary copies.

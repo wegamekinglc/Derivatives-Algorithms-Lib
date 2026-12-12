@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <string>
 
 #include <dal/risk/report.hpp>
@@ -128,6 +129,47 @@ TEST(RiskTest, TestReportAccessRejectsNegativeAddress) {
     ASSERT_THROW((void)constReport[address], Dal::Exception_);
 }
 
+TEST(RiskTest, TestReportRejectsInnerAxisOverflowBeforeGrowth) {
+    Report_ report("cube", {{"trade", 2, {}}, {"bucket", 3, {}}, {"side", 2, {}}});
+    const Report_& view = report;
+    auto valid = report.MakeAddress();
+    valid["trade"] = 1;
+    report[valid] = 20.0;
+    auto bad = report.MakeAddress();
+    bad["bucket"] = 3;
+    ASSERT_THROW((void)view[bad], Exception_);
+    ASSERT_THROW(report[bad] = 99.0, Exception_);
+    ASSERT_DOUBLE_EQ(view[valid], 20.0);
+    bad["trade"] = 4;
+    bad["bucket"] = 0;
+    bad["side"] = 2;
+    ASSERT_THROW(report[bad] = 99.0, Exception_);
+    ASSERT_EQ(report.Size("trade"), 2);
+}
+
+TEST(RiskTest, TestReportRejectsAmbiguousAxesAndMismatchedAddresses) {
+    ASSERT_THROW(Report_("duplicate", {{"a", 1, {}}, {"A", 1, {}}}), Exception_);
+    Report_ report("report", {{"trade", 1, {}}, {"bucket", 3, {}}});
+    auto address = report.MakeAddress();
+    address.locs_.pop_back();
+    ASSERT_THROW((void)address["bucket"], Exception_);
+    ASSERT_THROW((void)report[address], Exception_);
+    Report_ other("other", {{"bucket", 1, {}}, {"trade", 3, {}}});
+    ASSERT_THROW((void)report[other.MakeAddress()], Exception_);
+}
+
+TEST(RiskTest, TestReportRejectsUnrepresentableDimensions) {
+    const int limit = std::numeric_limits<int>::max();
+    ASSERT_THROW(Report_("strides", {{"row", 0, {}}, {"a", 50000, {}}, {"b", 50000, {}}}), Exception_);
+    ASSERT_THROW(Report_("size", {{"row", 50000, {}}, {"col", 50000, {}}}), Exception_);
+    Report_ report("report", {{"row", 0, {"id"}}, {"col", 2, {}}});
+    auto address = report.MakeAddress();
+    address["row"] = limit;
+    ASSERT_THROW((void)report[address], Exception_);
+    ASSERT_THROW(report.AddHeaderRow("row", limit, {Cell_(0.0)}), Exception_);
+    ASSERT_EQ(report.Size("row"), 0);
+}
+
 TEST(RiskTest, TestReportFirstAxisGrowsOnWrite) {
     const Vector_<Report::Axis_> axes = {{"trade", 0, {}},
                                          {"view", 2, {"x", "y"}}};
@@ -201,6 +243,23 @@ TEST(RiskTest, TestReportAddHeaderRowRejectsNegativeOffset) {
     const Vector_<Report::Axis_> axes = {{"header", 1, {"a"}}};
     Report_ report("test_report", axes);
     ASSERT_THROW(report.AddHeaderRow("header", -1, {Cell_(42.0)}), Dal::Exception_);
+}
+
+TEST(RiskTest, TestReportRejectsIncompleteAxisMetadata) {
+    const Report_ report("test_report", {{"row", 1, {"a"}}, {"column", 1, {"b"}}});
+    const String_ json = JSON::WriteString(report);
+    String_ missingName = json;
+    const auto name = missingName.find("\"column\"");
+    ASSERT_NE(name, String_::npos);
+    const auto comma = missingName.rfind(',', name);
+    ASSERT_NE(comma, String_::npos);
+    missingName.erase(comma, name + 8 - comma);
+    ASSERT_THROW((void)JSON::ReadString(missingName, true), Exception_);
+    String_ missingLabels = json;
+    const auto labels = missingLabels.find("header_labels1");
+    ASSERT_NE(labels, String_::npos);
+    missingLabels[labels] = 'x';
+    ASSERT_THROW((void)JSON::ReadString(missingLabels, true), Exception_);
 }
 
 TEST(RiskTest, TestReportRoundTripsThroughJSON) {

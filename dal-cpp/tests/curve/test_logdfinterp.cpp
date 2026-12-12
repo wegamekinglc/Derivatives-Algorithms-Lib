@@ -76,6 +76,56 @@ TEST(LogDfInterpolationTest, TestDoubleKnotQueriesNeedNoScratchCapacity) {
     }
 }
 
+TEST(LogDfInterpolationTest, TestOffKnotValuesMatchExplicitWeightsWithoutScratch) {
+    const Vector_<> yf{0.0, 0.2, 0.75, 1.5, 3.0, 5.0, 8.0};
+    Vector_<> values{0.0, -0.004, -0.013, -0.03, -0.075, -0.14, -0.23};
+    for (const LogDfScheme_ scheme : {LogDfScheme_::Value_::LOG_CUBIC_NATURAL, LogDfScheme_::Value_::MIXED}) {
+        const LogDfInterpolation_ interpolation(yf, scheme);
+        for (const double query : {-0.5, 0.1, 0.75, 0.8, 2.0, 7.5, 8.5}) {
+            values[3] += 0.001;
+            const double expected = Interp::ApplyInterpWeights(values, interpolation.WeightsAt(query));
+            BufferCapacityBudget_ budget(0);
+            const BufferCapacityScope_ scope(&budget);
+            ASSERT_DOUBLE_EQ(interpolation.Evaluate(values, query), expected);
+            ASSERT_EQ(budget.PeakCapacityBytes(), 0);
+        }
+    }
+}
+
+TEST(LogDfInterpolationTest, TestCurvesRefreshCubicCoefficientsWithoutScratchAndKeepClonesIndependent) {
+    const Date_ anchor(2022, 1, 1);
+    const DayBasis_ dayCount("ACT_365F");
+    const Vector_<Date_> nodes{anchor, anchor.AddDays(17), anchor.AddDays(65), anchor.AddDays(78),
+                               anchor.AddDays(250), anchor.AddDays(400), anchor.AddDays(720)};
+    Vector_<> yf;
+    for (const auto& node : nodes)
+        yf.push_back(dayCount(anchor, node, nullptr));
+    const Vector_<> logDf{0., -0.002, -0.004, -0.006, -0.03, -0.05, -0.06};
+    const Vector_<> dx{0.001, -0.002, 0.003, -0.004, 0.005, -0.006};
+    for (const LogDfScheme_ scheme : {LogDfScheme_::Value_::LOG_CUBIC_NATURAL, LogDfScheme_::Value_::MIXED}) {
+        DiscountLogDF_ curve("bumped", "USD", nodes, logDf, dayCount, scheme);
+        const auto copy = curve.Clone("copy", {});
+        const auto* original = dynamic_cast<const DiscountLogDF_*>(copy.get());
+        ASSERT_NE(original, nullptr);
+        const LogDfInterpolation_ reference(yf, scheme);
+        auto bumped = logDf;
+        for (const double leverage : {1., -0.5}) {
+            for (size_t i = 1; i < bumped.size(); ++i)
+                bumped[i] += dx[i - 1] * leverage;
+            BufferCapacityBudget_ budget(0);
+            const BufferCapacityScope_ scope(&budget);
+            curve.ApplyDX(dx.begin(), leverage);
+            for (const int day : {-20, 0, 15, 65, 77, 355, 671, 720, 810}) {
+                const auto date = anchor.AddDays(day);
+                const double time = dayCount(anchor, date, nullptr);
+                ASSERT_NEAR(curve(anchor, date), std::exp(reference.Evaluate(bumped, time)), 1.e-13);
+                ASSERT_NEAR((*original)(anchor, date), std::exp(reference.Evaluate(logDf, time)), 1.e-13);
+            }
+            ASSERT_EQ(budget.PeakCapacityBytes(), 0);
+        }
+    }
+}
+
 TEST(LogDfInterpolationTest, TestNaturalCubicAadCurveMatchesPrimalBeforeAnchor) {
     auto* tape = AAD::Tape();
     AAD::Clear(*tape);

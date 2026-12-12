@@ -881,11 +881,33 @@ Python exports the seven-family enum, all family-specific terms classes,
 `RateTradeNodeSensitivities`, `RateTradeNodeSensitivitiesBatch`, and
 `AggregateRatePortfolioNodeRisk`. The pricing and sensitivity functions use
 keyword-only arguments and release the GIL around native work.
+Market component names are case-insensitive. A `curve_components` dictionary
+containing both `"USD"` and `"usd"` raises `ValueError` with both names.
+This check also covers byte strings that map to the same name.
+For historical fixings, `MarketFixingSnapshot_New` combines histories with
+matching index names. Two values for the same fixing time must agree.
+Repeating a component in a risk request still returns one row per occurrence.
+
 Repeated pricing also exposes `PreparedRateTrades_New`,
 `PreparedRateTrades_Get_Prices` and `PreparedRateTrades_Get_NodeSensitivities`
 with keyword-only inputs and a read-only prepared `size` property.
 `component_keys` must be a Python `list` — a tuple is rejected with `TypeError`
-before any native work starts. The minimal single-trade call:
+before any native work starts. To reprice a fixed portfolio across several
+markets, prepare it once outside the scenario loop.
+
+```python
+prepared = dal.PreparedRateTrades_New(trades=trades)
+for market in markets:
+    rows = dal.PreparedRateTrades_Get_Prices(prepared=prepared, market=market)
+    for row in rows:
+        if not row.succeeded:
+            raise RuntimeError(row.error)
+        print(row.instrument_id, row.pv)
+```
+
+Rebuild the snapshot after trade terms change. See the
+[complete IRS example](../../dal-python/examples/011.prepared_rate_pricing.py)
+for changing markets and node sensitivities. A single trade can request risk directly.
 
 ```python
 r = dal.RateTradeNodeSensitivities(trade=trade, market=market, component_key="discount")

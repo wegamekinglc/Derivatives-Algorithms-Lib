@@ -314,6 +314,18 @@ namespace Dal::AAD::SharedSecondOrderDetail {
 
     template <size_t L_>
     FORCE_INLINE void ReverseBinary(const Node_& node, size_t out, size_t left, size_t right, Lanes_ tangent, Lanes_ product, Twofold_ bar) {
+        // Addition and subtraction have no curvature. Their unit weights are exact for both limbs.
+        if (node.dlr_ == 0.0) {
+            for (size_t lane = 0; lane < L_; ++lane) {
+                const auto dot = product.Read(out * L_ + lane);
+                if (dot.high_ == 0.0)
+                    continue;
+                const auto signedDot = node.rightWeightOrCurvature_ < 0.0 ? Twofold_{-dot.high_, -dot.low_} : dot;
+                product.Write(left + lane, NormalizeReverse(Add(product.Read(left + lane), dot)));
+                product.Write(right + lane, NormalizeReverse(Add(product.Read(right + lane), signedDot)));
+            }
+            return;
+        }
         const double drr = node.RightCurvature();
         // Keep occurrence order for repeated operands, including x*x.
         for (size_t lane = 0; lane < L_; ++lane) {
@@ -333,7 +345,14 @@ namespace Dal::AAD::SharedSecondOrderDetail {
             const auto& node = nodes[i];
             const auto left = static_cast<size_t>(node.left_) * L_, right = static_cast<size_t>(node.right_) * L_;
             const auto out = (1 + tape.inputs_ + i) * L_;
-            if (node.right_) {
+            if (node.right_ && node.dlr_ == 0.0) {
+                for (size_t lane = 0; lane < L_; ++lane) {
+                    auto b = tangent.Read(right + lane);
+                    if (node.rightWeightOrCurvature_ < 0.0)
+                        b = {-b.high_, -b.low_};
+                    tangent.Write(out + lane, SumTangents(tangent.Read(left + lane), b));
+                }
+            } else if (node.right_) {
                 for (size_t lane = 0; lane < L_; ++lane) {
                     const auto a = Multiply<true>(node.dl_, tangent.Read(left + lane));
                     const auto b = Multiply<true>(node.rightWeightOrCurvature_, tangent.Read(right + lane));

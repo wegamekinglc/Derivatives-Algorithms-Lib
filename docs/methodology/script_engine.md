@@ -948,6 +948,15 @@ The default implementation recognises simple textual macros and period-based
 schedule expansion; a derived preprocessor can override any of these to support
 domain-specific directive syntax without touching the orchestration logic.
 
+Each schedule directive needs one `START`, `END` and `FREQ`. Optional fields
+are `CALENDAR`, `BIZRULE` (default `Unadjusted`) and `FIXING` (`BEGIN` or
+`END`, default `END`). Use `field: value` in any order, once per field.
+For example, `START: 2025-01-30 END: 2025-04-30 FIXING: BEGIN FREQ: 1M`
+emits events on January 30, February 28 and March 30. The
+[schedule rules](dates.md#schedules-and-day-counts) govern the roll day.
+Missing values, duplicate fields and frequencies that fail to advance raise
+a script error with the input row.
+
 Macro and schedule-placeholder substitutions protect complete index literals,
 including delivery suffixes. For `FIX(EQ[PeriodBegin], PeriodBegin)`, only the
 second argument expands to a date. A macro may expand into a complete index

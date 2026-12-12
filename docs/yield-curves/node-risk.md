@@ -131,6 +131,14 @@ provenance APIs.
 
 ## Aggregation and Currency
 
+Use `AggregateRatePortfolioNodeRisk` when only the totals and per-cell
+diagnostics are needed. It accumulates each gradient in trade order and
+releases it before the next sweep. For a portfolio of T trades, K distinct
+components and N parameters per component, the gradient sums require O(KN)
+storage. Metadata still has one row per requested cell. Both the batch and
+aggregate calls reuse the first sweep for a repeated key within a trade and
+preserve the caller's spelling on every output row.
+
 The aggregate retains one dense `Report_` per successfully prepared component,
 with one `node` axis. Each node header contains its date and parameter-component
 label. There is no padding across components with different node counts.

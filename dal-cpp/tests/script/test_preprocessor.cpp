@@ -116,6 +116,42 @@ TEST(ScriptPreprocessorTest, TestScheduleExpansion) {
     ASSERT_EQ(result.events_.size(), 12);
 }
 
+TEST(ScriptPreprocessorTest, TestScheduleAcceptsFixingBeforeFrequency) {
+    const Preprocessor_ preprocessor;
+    const Cell_ schedule("FIXING: BEGIN START: 2025-01-30 END: 2025-04-30 FREQ: 1M CALENDAR: CN.SSE BIZRULE: Unadjusted");
+    const auto result = preprocessor.Process({{schedule, "x = DCF(ACT365F, PeriodBegin, PeriodEnd)"}});
+    ASSERT_EQ(result.events_.size(), 3U);
+    ASSERT_EQ(result.events_.at(Date_(2025, 1, 30)), "x = DCF(ACT365F, 2025-01-30, 2025-02-28)");
+    ASSERT_EQ(result.events_.at(Date_(2025, 2, 28)), "x = DCF(ACT365F, 2025-02-28, 2025-03-30)");
+}
+
+TEST(ScriptPreprocessorTest, TestScheduleRejectsMalformedFieldsWithRow) {
+    const Preprocessor_ preprocessor;
+    for (const char* text : {"START: 2025-01-01 END: 2025-03-01 FREQ: 1M FREQ: 1M",
+                             "START: 2025-01-01 END: 2025-03-01 FREQ: 1M FIXING:",
+                             "START: 2025-01-01 END: 2025-03-01 FREQ: 1M FIXING: UNKNOWN",
+                             "START: 2025-01-01 END: 2025-03-01 FREQ: 1M BAD: X",
+                             "START: 2025-01-01 END: 2025-03-01 FREQ: 0M",
+                             "START: 2025-01-01 END: 2025-03-01 FREQ: EOM",
+                             "START: 2025-01-01 END: 2025-03-01 FREQ: 1",
+                             "START: 2025-01-01 END: 2025-03-01 FREQ: 999999999999Y",
+                             "START: 2025-01-01 END: 2025-03-01",
+                             "END: 2025-03-01 FREQ: 1M",
+                             "START: 2025-03-01 FREQ: 1M",
+                             "START: 2025-03-01 END: 2025-01-01 FREQ: 1M",
+                             "START: 2025-01-01 END: 2025-02",
+                             "START: 2025-01-",
+                             "START:",
+                             ":"}) {
+        try {
+            (void)preprocessor.Process({{Cell_("STRIKE"), "100"}, {Cell_(text), "x = 1"}});
+            FAIL() << text;
+        } catch (const ScriptError_& error) {
+            ASSERT_NE(String_(error.what()).find("row=2"), String_::npos) << text;
+        }
+    }
+}
+
 TEST(ScriptPreprocessorTest, TestSchedulePlaceholderReplacement) {
     Vector_<Cell_> dates = {Cell_("START: 2022-05-07 END: 2023-05-07 FREQ: 1m CALENDAR: CN.SSE")};
     Vector_<String_> events = {"acc = DCF(ACT365F, PeriodBegin, PeriodEnd)"};

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <dal/benchmarks/bench.hpp>
@@ -286,8 +287,14 @@ namespace {
     }
 } // namespace
 
-int main() {
+void RunCurveSurfaceProfile();
+
+int main(int argc, char** argv) {
     RegisterAll_::Init();
+    if (argc == 2 && std::string_view(argv[1]) == "--surface-profile") {
+        RunCurveSurfaceProfile();
+        return 0;
+    }
     const Date_ today(2024, 1, 15);
     const DayBasis_ basis("ACT_365F");
     const Handle_<YieldCurve_> market = BuildMarket(today, basis);

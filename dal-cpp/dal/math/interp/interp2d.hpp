@@ -28,26 +28,28 @@ namespace Dal {
 
     template <class T_ = double>
     inline T_ Interp2DLinearImplX(const Vector_<>& x, const Vector_<>& y, const Matrix_<T_>& f, double x0, double y0) {
-        const size_t n = x.size();
+        ASSERT(!x.empty() && !y.empty() && x.size() == f.Rows() && y.size() == f.Cols(), "Bilinear grid shape mismatch");
+        // At repeated knots use the last matching row and the first matching column.
+        const auto upper = LowerBound(y, y0);
+        const int col = upper == y.end() ? f.Cols() - 1 : static_cast<int>(upper - y.begin());
+        const bool single = upper == y.end() || col == 0 || IsZero(y0 - *upper);
+        const double fraction = single ? 0.0 : (y0 - y[col - 1]) / (y[col] - y[col - 1]);
+        const auto atRow = [&](int row) -> T_ {
+            if (single)
+                return f(row, col);
+            const auto& left = f(row, col - 1);
+            return left + fraction * (f(row, col) - left);
+        };
 
-        auto it = UpperBound(x, x0);
-        const size_t n2 = std::distance(x.begin(), it);
-
-        // extrapolation
-        if (n2 == n)
-            return InterpLinearImplX<T_>(y, f.Row(n2 - 1), y0);
-        if (n2 == 0)
-            return InterpLinearImplX<T_>(y, f.Row(0), y0);
-
-        // interpolation
-        const size_t n1 = n2 - 1;
-        auto x1 = x[n1];
-        auto x2 = x[n2];
-        auto z1 = InterpLinearImplX<T_>(y, f.Row(n1), y0);
-        auto z2 = InterpLinearImplX<T_>(y, f.Row(n2), y0);
-
-        auto t = (x0 - x1) / (x2 - x1);
-        return z1 + (z2 - z1) * t;
+        const int row = static_cast<int>(UpperBound(x, x0) - x.begin());
+        if (row == 0)
+            return atRow(0);
+        if (row == f.Rows())
+            return atRow(row - 1);
+        const auto lower = atRow(row - 1);
+        const auto higher = atRow(row);
+        const double t = (x0 - x[row - 1]) / (x[row] - x[row - 1]);
+        return lower + (higher - lower) * t;
     }
 
     class BASE_EXPORT Interp2Linear_ : public Interp2_ {

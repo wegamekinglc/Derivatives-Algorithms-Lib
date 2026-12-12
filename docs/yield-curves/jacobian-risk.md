@@ -296,9 +296,9 @@ integral. Segment selection and elapsed-day factors are passive; integration and
 final exponential remain on `T_`. Its passive specialization delegates to the existing
 `PiecewiseConstant_` arithmetic so public pricing and `ApplyDX` behavior are preserved.
 
-`Tape::DiscountLogDF_<T_, B_>` delegates every scheme to `LogDfInterpolation_`. The
-interpolation object holds passive geometry and applies its weights to typed log-DF
-ordinates, making the passive and AAD evaluation definitions identical. Natural-cubic
+The active `Tape::DiscountLogDF_<T_, B_>` applies `LogDfInterpolation_` weights
+to typed log-DF ordinates. Its passive specialization prepares cubic curvatures
+for the same spline and uses the same boundary conventions. Natural-cubic
 weights can touch all storage nodes, while mixed weights are local in the linear head and
 global over the cubic tail. See [Log-discount curve](log-discount.md).
 

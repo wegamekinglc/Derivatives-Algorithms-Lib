@@ -61,7 +61,9 @@ namespace Dal {
             for (int i = 0; i < static_cast<int>(nodeDates_.size()); ++i)
                 yf_[i] = dayCount_(anchor, nodeDates_[i], nullptr);
             REQUIRE(IsMonotonic(yf_), "log-DF discount curve: year-fractions must be strictly increasing");
-            interpolation_ = std::make_unique<LogDfInterpolation_>(yf_, scheme_);
+            interpolation_ = std::make_unique<Interpolation_>(yf_, scheme_);
+            if constexpr (std::is_same_v<T_, double>)
+                interpolation_->Update(yf_, logDF_);
         }
 
         template <class T_, class B_> T_ DiscountLogDF_<T_, B_>::operator()(const Date_& from, const Date_& to) const {
@@ -73,7 +75,12 @@ namespace Dal {
             return DiscountFromLogDf(logDf, this->base_, from, to);
         }
 
-        template <class T_, class B_> T_ DiscountLogDF_<T_, B_>::LogDfAt(double yf) const { return interpolation_->Evaluate(logDF_, yf); }
+        template <class T_, class B_> T_ DiscountLogDF_<T_, B_>::LogDfAt(double yf) const {
+            if constexpr (std::is_same_v<T_, double>)
+                return interpolation_->Evaluate(yf_, logDF_, yf);
+            else
+                return interpolation_->Evaluate(logDF_, yf);
+        }
 
         // Free-node count: anchor (node 0) is pinned, so solver dimension = n-1.
         template <class T_, class B_> int DiscountLogDF_<T_, B_>::NX() const { return static_cast<int>(logDF_.size()) - 1; }
@@ -81,6 +88,8 @@ namespace Dal {
         template <class T_, class B_> void DiscountLogDF_<T_, B_>::ApplyDX(Vector_<>::const_iterator dx, double leverage) {
             for (int i = 1; i < static_cast<int>(logDF_.size()); ++i)
                 logDF_[i] += leverage * *dx++;
+            if constexpr (std::is_same_v<T_, double>)
+                interpolation_->Update(yf_, logDF_);
         }
 
         template <class T_, class B_> void DiscountLogDF_<T_, B_>::Write(Archive::Store_& dst) const {

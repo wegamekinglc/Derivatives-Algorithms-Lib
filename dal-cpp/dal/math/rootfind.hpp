@@ -52,6 +52,11 @@ namespace Dal {
 
     public:
         BracketedBrent_(const std::pair<double, double>& low, const std::pair<double, double>& high, double tol);
+        static BracketedBrent_ WithSafeResiduals(const std::pair<double, double>& low, const std::pair<double, double>& high, double tol) {
+            BracketedBrent_ result(tol, true);
+            result.Initialize(low, high);
+            return result;
+        }
 
         double NextX() override;
         void PutY(double y) override;

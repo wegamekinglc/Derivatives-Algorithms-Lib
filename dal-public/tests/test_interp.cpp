@@ -4,7 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include <dal-public/src/interp.hpp>
+#include <dal/math/buffercapacity.hpp>
 
 using Dal::String_;
 using Dal::Vector_;
@@ -62,6 +65,47 @@ TEST(InterpTest, TestPositiveSmoothingUsesLegacyFirstDifferencePenalty) {
     ASSERT_NEAR(13.0 / 3.0, values[2], 1e-10);
 }
 
+TEST(InterpTest, TestSmoothedCurveRejectsSingularAndNonfiniteFits) {
+    const Vector_<> x{0.0, 1.0, 2.0};
+    const Vector_<> y{1.0, 3.0, 5.0};
+    const double inf = std::numeric_limits<double>::infinity();
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", x, y, 1.0, {0., 1., 1.}), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", x, y, 1.0, {1., 0., 0.}), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", x, y, 0.0, {1., 0., 1.}), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", x, y, 1.0, {1., -1., 1.}), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", x, y, 1.0, {1., inf, 1.}), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", x, y, inf), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", {0., 1., inf}, y, 1.0), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", x, {1., inf, 5.}, 1.0), Dal::Exception_);
+    const auto valid = Dal::Interp1NewLinearSmoothed("valid", x, y, 1.0, {1., 0., 1.});
+    ASSERT_DOUBLE_EQ((*valid)(1.0), 5.0);
+}
+
+TEST(InterpTest, TestAdjacentSmoothingUsesBothIntervalsAndActualWidths) {
+    const Vector_<> x{0.0, 1.0, 3.0};
+    const Vector_<> y{1.0, 3.0, 5.0};
+    const auto fit = Dal::Interp1NewLinearSmoothedAdjacent("irregular", x, y, 1.0);
+    ASSERT_NEAR((*fit)(0.), 21.0 / 11.0, 1.e-13);
+    ASSERT_NEAR((*fit)(1.), 31.0 / 11.0, 1.e-13);
+    ASSERT_NEAR((*fit)(3.), 47.0 / 11.0, 1.e-13);
+    const auto tiny = Dal::Interp1NewLinearSmoothedAdjacent("tiny", {0., 1.e-12}, {0., 1.}, 1.e-12);
+    ASSERT_NEAR((*tiny)(0.), 1.0 / 3.0, 1.e-13);
+    ASSERT_NEAR((*tiny)(1.e-12), 2.0 / 3.0, 1.e-13);
+}
+
+TEST(InterpTest, TestAdjacentSmoothingAcceptsConstrainedZeroWeights) {
+    const Vector_<> x{0., 1., 2.};
+    const Vector_<> y{1., 3., 5.};
+    const auto fit = Dal::Interp1NewLinearSmoothedAdjacent("partial", x, y, 1.0, {0., 1., 1.});
+    ASSERT_NEAR((*fit)(0.), 11.0 / 3.0, 1.e-13);
+    ASSERT_NEAR((*fit)(1.), 11.0 / 3.0, 1.e-13);
+    ASSERT_NEAR((*fit)(2.), 13.0 / 3.0, 1.e-13);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothedAdjacent("bad", x, y, 1.0, {0., 0., 0.}), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothedAdjacent("bad", x, y, 0.0, {0., 1., 1.}), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothedAdjacent("bad", {0., 1., 1.}, y, 1.0), Dal::Exception_);
+    ASSERT_THROW(Dal::Interp1NewLinearSmoothedAdjacent("bad", x, y, 1.0, {0., 1.}), Dal::Exception_);
+}
+
 TEST(InterpTest, TestBilinearCartesianEvaluation) {
     Dal::Matrix_<> values(2, 2);
     values(0, 0) = 1.0;
@@ -75,6 +119,25 @@ TEST(InterpTest, TestBilinearCartesianEvaluation) {
     ASSERT_DOUBLE_EQ(1.5, result(0, 0));
     ASSERT_DOUBLE_EQ(3.0, result(0, 1));
     ASSERT_DOUBLE_EQ(5.5, result(1, 2));
+}
+
+TEST(InterpTest, TestBilinearCartesianEvaluationReusesOutputWithoutScratch) {
+    Dal::Matrix_<> values(2, 3);
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 3; ++j)
+            values(i, j) = 2.0 * i + j;
+    const auto interpolator = Dal::Interp2NewLinear("plane", {0., 1.}, {0., 1., 2.}, values);
+    const Vector_<> x{-1., 0.25, 2.};
+    const Vector_<> y{0.5, 1., 1.5, 3.};
+    Dal::Matrix_<> result(3, 4);
+    Dal::BufferCapacityBudget_ budget(0);
+    const Dal::BufferCapacityScope_ scope(&budget);
+    Dal::Interp2Get(interpolator, x, y, &result);
+    ASSERT_DOUBLE_EQ(0.5, result(0, 0));
+    ASSERT_DOUBLE_EQ(1.5, result(1, 1));
+    ASSERT_DOUBLE_EQ(2.0, result(1, 2));
+    ASSERT_DOUBLE_EQ(4.0, result(2, 3));
+    ASSERT_EQ(budget.PeakCapacityBytes(), 0);
 }
 
 TEST(InterpTest, TestRejectsInvalidHandlesAndSplineSettings) {

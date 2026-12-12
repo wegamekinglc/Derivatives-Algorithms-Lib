@@ -13,10 +13,10 @@
 namespace Dal {
 
     namespace {
-        void FracToHMS(double frac, int* h, int* m, int* s) {
-            ASSIGN(h, static_cast<int>(24 * frac));
-            ASSIGN(m, static_cast<int>(1440 * frac) % 60);
-            ASSIGN(s, static_cast<int>(86400 * frac) % 60);
+        int CompletedMinutes(double frac) {
+            // Compare against the stored minute boundary to distinguish adjacent binary64 fractions.
+            const int nearest = static_cast<int>(std::round(1440 * frac));
+            return frac < nearest / 1440.0 ? nearest - 1 : nearest;
         }
 
         String_ FormatHMS(int h, int m, int s) {
@@ -72,17 +72,9 @@ namespace Dal {
     }
 
     namespace DateTime {
-        int Hour(const DateTime_& dt) {
-            int h;
-            FracToHMS(dt.Frac(), &h, nullptr, nullptr);
-            return h;
-        }
+        int Hour(const DateTime_& dt) { return CompletedMinutes(dt.Frac()) / 60; }
 
-        int Minute(const DateTime_& dt) {
-            int m;
-            FracToHMS(dt.Frac(), nullptr, &m, nullptr);
-            return m;
-        }
+        int Minute(const DateTime_& dt) { return CompletedMinutes(dt.Frac()) % 60; }
 
         String_ TimeString(const DateTime_& dt) {
             const int seconds = std::min(86399, static_cast<int>(std::round(86400 * dt.Frac())));
@@ -98,8 +90,9 @@ namespace Dal {
     } // namespace DateTime
 
     String_ LegacyIdentity::DateTimeString(const DateTime_& value) {
-        int h, m, s;
-        FracToHMS(value.Frac(), &h, &m, &s);
+        const int h = static_cast<int>(24 * value.Frac());
+        const int m = static_cast<int>(1440 * value.Frac()) % 60;
+        const int s = static_cast<int>(86400 * value.Frac()) % 60;
         return Date::ToString(value.Date()) + " " + FormatHMS(h, m, s);
     }
 } // namespace Dal

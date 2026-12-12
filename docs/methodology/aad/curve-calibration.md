@@ -52,10 +52,10 @@ change.
 dal-cpp/dal/curve/yclogdf.hpp
 ```
 
-The curve stores typed node log DFs but passive year fractions. `LogDfInterpolation_`
-selects log-linear, natural-cubic, or mixed geometry and applies the resulting passive
-weights to the typed ordinates. Passive pricing, AAD pricing, pre-anchor behavior, and
-right-tail secant extrapolation therefore share one evaluation definition. Natural-cubic
+The curve stores typed node log DFs and passive year fractions. The active
+curve applies `LogDfInterpolation_` weights to typed ordinates. The passive
+curve prepares cubic curvatures for the same spline. Both share pre-anchor
+behavior and right-tail secant extrapolation. Natural-cubic
 weights are globally supported; the mixed scheme is local in its linear head and global
 within its cubic tail.
 
