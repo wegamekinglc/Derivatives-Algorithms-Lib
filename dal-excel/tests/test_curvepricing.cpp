@@ -235,6 +235,72 @@ namespace {
     }
 } // namespace
 
+TEST(ExcelCurvePricingTest, TestExplainIrsCashflowsSpill) {
+    const Date_ today(2025, 1, 15);
+    const Date_ start(2025, 1, 30);
+    const Date_ end(2025, 4, 30);
+    auto monthly = RateLegConvention_New(PeriodLength_New("1M"), DayBasis_New("ACT_365F"));
+    monthly.businessDayConvention_ = monthly.paymentConvention_ = BizDayConvention_("Unadjusted");
+    const Handle_<StorableRateLegConvention_> leg(new StorableRateLegConvention_(monthly));
+    const Handle_<StorableRateIndexConvention_> index(
+        new StorableRateIndexConvention_(RateIndexConvention_New(monthly.paymentFrequency_, monthly.dayBasis_, CollateralType_OIS())));
+    Handle_<StorableRateTradeDefinition_> header, trade;
+    RateTradeHeader_New("monthly", today, start, end, "USD", &header);
+    RateFixedFloatTrade_New(header, "IRS", 100'000'000.0, 0.05, true, leg, leg, index, SofrFixing(), "usd", "usd", &trade);
+    const auto curve = DiscountLogDFNew("usd", "USD", {today, today.AddDays(365)}, {0.0, -0.0205});
+    const auto market = [&](const Date_& date) {
+        Handle_<StorableRatePricingMarket_> result;
+        RatePricingMarket_New(Cell_(DateTime_(date, 12)), "EUR", {"usd"}, {Handle_<Storable_>(new StorableDiscountCurve_(curve))}, {}, {}, {}, 0.0,
+                              {}, {}, &result);
+        return result;
+    };
+    Matrix_<Cell_> spill;
+    ExplainIrsCashflows_Spill(trade, market(today), &spill);
+    const Vector_<String_> headers{"InstrumentId", "Currency",   "Leg",         "Period", "UnadjustedStart", "UnadjustedEnd",
+                                   "AccrualStart", "AccrualEnd", "PaymentDate", "IsStub", "AccrualFactor",   "IndexName",
+                                   "FixingTime",   "RateSource", "Rate",        "Amount", "DiscountFactor",  "Pv"};
+    ASSERT_EQ(spill.Rows(), 7);
+    ASSERT_EQ(spill.Cols(), headers.size());
+    for (int i = 0; i < spill.Cols(); ++i)
+        ASSERT_EQ(Cell::ToString(spill(0, i)), headers[i]);
+    const Date_ dates[] = {start, Date_(2025, 2, 28), Date_(2025, 3, 30), end};
+    double total = 0.0;
+    for (int i = 1; i <= 6; ++i) {
+        const int k = (i - 1) % 3;
+        const bool fixed = i <= 3;
+        ASSERT_EQ(Cell::ToString(spill(i, 0)), "monthly");
+        ASSERT_EQ(Cell::ToString(spill(i, 1)), "USD");
+        ASSERT_EQ(Cell::ToString(spill(i, 2)), fixed ? "FIXED" : "FLOAT");
+        ASSERT_EQ(Cell::ToInt(spill(i, 3)), k + 1);
+        ASSERT_EQ(Cell::ToDate(spill(i, 6)), dates[k]);
+        ASSERT_EQ(Cell::ToDate(spill(i, 8)), dates[k + 1]);
+        ASSERT_FALSE(Cell::ToBool(spill(i, 9)));
+        ASSERT_EQ(Cell::IsEmpty(spill(i, 12)), fixed);
+        if (!fixed)
+            ASSERT_EQ(Cell::ToDateTime(spill(i, 12)), DateTime_(dates[k], 11));
+        ASSERT_EQ(Cell::ToString(spill(i, 13)), fixed ? "CONTRACT" : "PROJECTED");
+        ASSERT_EQ(Cell::ToDouble(spill(i, 15)) < 0.0, fixed);
+        total += Cell::ToDouble(spill(i, 17));
+    }
+    ASSERT_NEAR(total, -723915.33, 0.005);
+    ExplainIrsCashflows_Spill(trade, market(Date_(2025, 3, 1)), &spill);
+    ASSERT_EQ(spill.Rows(), 5);
+    ASSERT_EQ(Cell::ToInt(spill(3, 3)), 2);
+    ASSERT_EQ(Cell::ToString(spill(3, 13)), "MISSING_HISTORICAL_FIXING");
+    for (const int col : {14, 15, 17})
+        ASSERT_TRUE(Cell::IsString(spill(3, col)) && Cell::IsEmpty(spill(3, col)));
+    ASSERT_TRUE(Cell::IsDouble(spill(3, 16)));
+    ExplainIrsCashflows_Spill(trade, market(end.AddDays(1)), &spill);
+    ASSERT_EQ(spill.Rows(), 1);
+    Handle_<StorableRateTradeDefinition_> backward;
+    RateIrsTrade_WithSchedule(trade, "Backward", true, 1, &backward);
+    ExplainIrsCashflows_Spill(backward, market(today), &spill);
+    ASSERT_TRUE(Cell::ToBool(spill(1, 9)));
+    ASSERT_EQ(Cell::ToDate(spill(1, 5)), Date_(2025, 1, 31));
+    ASSERT_EQ(Cell::ToDate(spill(1, 8)), Date_(2025, 2, 3));
+    ASSERT_THROW(ExplainIrsCashflows_Spill({}, market(today), &spill), Exception_);
+}
+
 TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaSpillContract) {
     const Date_ today = Today();
     const Date_ start(2026, 4, 15);

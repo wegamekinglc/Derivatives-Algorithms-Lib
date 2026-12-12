@@ -155,6 +155,23 @@ trade is handle StorableRateTradeDefinition
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
+public RateIrsTrade_WithSchedule
+    Copy an IRS trade with explicit schedule settings on both legs
+&inputs
+trade is handle StorableRateTradeDefinition
+    IRS handle from RATEFIXEDFLOATTRADE.NEW
+generation is string
+    Forward from start or Backward from maturity
+endOfMonth is boolean
+    Preserve a month-end anchor
+paymentLag is integer
+    Payment lag in business days
+&outputs
+scheduled is handle StorableRateTradeDefinition
+    IRS trade with the requested schedule
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
 public RateBasisTrade_New
     Create a basis swap rate trade for node-sensitivity pricing
 &inputs
@@ -238,6 +255,19 @@ basisCurve is handle StorableDiscountCurve
 &outputs
 market is handle StorableRatePricingMarket
     The rate pricing market
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public ExplainIrsCashflows_Spill
+    Explain signed IRS cash flows and present values by coupon in trade currency
+&inputs
+trade is handle StorableRateTradeDefinition
+    IRS handle from RATEFIXEDFLOATTRADE.NEW or RATEIRSTRADE.WITHSCHEDULE
+market is handle StorableRatePricingMarket
+    Pricing market from RATEPRICINGMARKET.NEW
+&outputs
+spill is cell[][]
+    One row per unsettled coupon with dates, rate source, amount, discount factor and PV
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
@@ -1007,6 +1037,24 @@ namespace Dal {
         trade->reset(new StorableRateTradeDefinition_(TradeFromHeader(header, wrapped)));
     }
 
+    void RateIrsTrade_WithSchedule(const Handle_<StorableRateTradeDefinition_>& trade,
+                                   const String_& generation,
+                                   bool endOfMonth,
+                                   int paymentLag,
+                                   Handle_<StorableRateTradeDefinition_>* scheduled) {
+        REQUIRE(trade && trade->val_.instrumentType_ == RateInstrumentType_::Value_::IRS &&
+                    std::holds_alternative<IrsTradeTerms_>(trade->val_.terms_),
+                "RateIrsTrade_WithSchedule requires an IRS trade");
+        auto definition = trade->val_;
+        auto& terms = std::get<IrsTradeTerms_>(definition.terms_);
+        terms.generation_ = DateGeneration_(generation);
+        for (auto* leg : {&terms.value_.fixedLeg_, &terms.value_.floatLeg_}) {
+            leg->endOfMonth_ = endOfMonth;
+            leg->paymentLag_ = paymentLag;
+        }
+        scheduled->reset(new StorableRateTradeDefinition_(definition));
+    }
+
     void RateBasisTrade_New(const Handle_<StorableRateTradeDefinition_>& header,
                             double notional,
                             double contractSpread,
@@ -1076,6 +1124,43 @@ namespace Dal {
             result.fixings_ = fixings->val_;
         AddXccyMarket(domesticBlock, foreignBlock, fxSpot, collateralCurrency, basisCurve, result, &result);
         market->reset(new StorableRatePricingMarket_(result));
+    }
+
+    void ExplainIrsCashflows_Spill(const Handle_<StorableRateTradeDefinition_>& trade,
+                                   const Handle_<StorableRatePricingMarket_>& market,
+                                   Matrix_<Cell_>* spill) {
+        REQUIRE(trade, "Invalid rate trade definition handle");
+        REQUIRE(market, "Invalid rate pricing market handle");
+        const auto rows = ExplainIrsCashflows(trade->val_, market->val_);
+        static constexpr std::array HEADERS{"InstrumentId", "Currency",   "Leg",         "Period", "UnadjustedStart", "UnadjustedEnd",
+                                            "AccrualStart", "AccrualEnd", "PaymentDate", "IsStub", "AccrualFactor",   "IndexName",
+                                            "FixingTime",   "RateSource", "Rate",        "Amount", "DiscountFactor",  "Pv"};
+        const auto optionalCell = [](const auto& value) { return value ? Cell_(*value) : Cell_(""); };
+        spill->Resize(static_cast<int>(rows.size()) + 1, static_cast<int>(HEADERS.size()));
+        for (int col = 0; col < static_cast<int>(HEADERS.size()); ++col)
+            (*spill)(0, col) = Cell_(HEADERS[col]);
+        int i = 1;
+        for (const auto& row : rows) {
+            (*spill)(i, 0) = row.instrumentId_;
+            (*spill)(i, 1) = row.currency_.String();
+            (*spill)(i, 2) = row.leg_;
+            (*spill)(i, 3) = row.period_;
+            (*spill)(i, 4) = row.unadjustedStart_;
+            (*spill)(i, 5) = row.unadjustedEnd_;
+            (*spill)(i, 6) = row.accrualStart_;
+            (*spill)(i, 7) = row.accrualEnd_;
+            (*spill)(i, 8) = row.paymentDate_;
+            (*spill)(i, 9) = row.isStub_;
+            (*spill)(i, 10) = row.accrualFactor_;
+            (*spill)(i, 11) = row.indexName_;
+            (*spill)(i, 12) = optionalCell(row.fixingTime_);
+            (*spill)(i, 13) = row.rateSource_;
+            (*spill)(i, 14) = optionalCell(row.rate_);
+            (*spill)(i, 15) = optionalCell(row.amount_);
+            (*spill)(i, 16) = row.discountFactor_;
+            (*spill)(i, 17) = optionalCell(row.pv_);
+            ++i;
+        }
     }
 
     void XccyFxSpotDelta_Spill(const Handle_<StorableRateTradeDefinition_>& trade,
@@ -1292,9 +1377,11 @@ namespace Dal {
 #include <dal-excel/auto/MG_RateFraTrade_New_public.inc>
 #include <dal-excel/auto/MG_RateFutureTrade_New_public.inc>
 #include <dal-excel/auto/MG_RateFixedFloatTrade_New_public.inc>
+#include <dal-excel/auto/MG_RateIrsTrade_WithSchedule_public.inc>
 #include <dal-excel/auto/MG_RateBasisTrade_New_public.inc>
 #include <dal-excel/auto/MG_RateXccyTrade_New_public.inc>
 #include <dal-excel/auto/MG_RatePricingMarket_New_public.inc>
+#include <dal-excel/auto/MG_ExplainIrsCashflows_Spill_public.inc>
 #include <dal-excel/auto/MG_XccyFxSpotDelta_Spill_public.inc>
 #include <dal-excel/auto/MG_XccyFxSpotDeltaBatch_Spill_public.inc>
 #include <dal-excel/auto/MG_RateTradeNodeSensitivitiesBatch_Spill_public.inc>

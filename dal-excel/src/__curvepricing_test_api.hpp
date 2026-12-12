@@ -96,6 +96,12 @@ namespace Dal {
                                                     const String_& discountComponentKey,
                                                     Handle_<StorableRateTradeDefinition_>* trade);
 
+    DAL_EXCEL_TEST_API void RateIrsTrade_WithSchedule(const Handle_<StorableRateTradeDefinition_>& trade,
+                                                      const String_& generation,
+                                                      bool endOfMonth,
+                                                      int paymentLag,
+                                                      Handle_<StorableRateTradeDefinition_>* scheduled);
+
     DAL_EXCEL_TEST_API void RateBasisTrade_New(const Handle_<StorableRateTradeDefinition_>& header,
                                                double notional,
                                                double contractSpread,
@@ -130,6 +136,10 @@ namespace Dal {
                                                   const String_& collateralCurrency,
                                                   const Handle_<StorableDiscountCurve_>& basisCurve,
                                                   Handle_<StorableRatePricingMarket_>* market);
+
+    DAL_EXCEL_TEST_API void ExplainIrsCashflows_Spill(const Handle_<StorableRateTradeDefinition_>& trade,
+                                                      const Handle_<StorableRatePricingMarket_>& market,
+                                                      Matrix_<Cell_>* spill);
 
     DAL_EXCEL_TEST_API void XccyFxSpotDelta_Spill(const Handle_<StorableRateTradeDefinition_>& trade,
                                                   const Handle_<StorableRatePricingMarket_>& market,

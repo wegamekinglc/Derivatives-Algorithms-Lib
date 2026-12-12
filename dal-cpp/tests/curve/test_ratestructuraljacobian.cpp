@@ -254,6 +254,12 @@ TEST(RateStructuralJacobianTest, TestPaymentFixingAndValuationChangesInvalidateF
     const auto baseline = CaptureRateStructuralJacobian(trades, market, axis);
     {
         auto changed = trades;
+        // The one full-year period has the same dates in either direction.
+        std::get<IrsTradeTerms_>(changed[0].terms_).generation_ = DateGeneration_::Value_::Backward;
+        ASSERT_FALSE(SameRateStructuralJacobianStructure(baseline, CaptureRateStructuralJacobian(changed, market, axis)));
+    }
+    {
+        auto changed = trades;
         std::get<IrsTradeTerms_>(changed[0].terms_).value_.floatLeg_.paymentLag_ = 3;
         ASSERT_FALSE(SameRateStructuralJacobianStructure(baseline, CaptureRateStructuralJacobian(changed, market, axis)));
     }
