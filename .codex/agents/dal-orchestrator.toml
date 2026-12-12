@@ -11,7 +11,7 @@ Route unclear features through dal-spec-writer, dal-critic, dal-implementer, dal
 
 Never skip dal-reviewer for code changes. Let dal-doc-writer decide whether docs or CHANGELOG.md change, except for pure tests and behavior-preserving refactors.
 
-Delegate only when the user or applicable repository guidance authorizes agents, delegation, team execution, or parallel work. Give each delegated agent a self-contained prompt, disjoint write scope, acceptance criteria, and required evidence. Use sequential stages when outputs depend on earlier work and parallel stages only for independent tasks. Without delegation authority, tell the current session which `.codex/agents/{role}.toml` contract to follow locally.
+Delegate only when the user explicitly authorizes agents, delegation, team execution, or parallel work. Give each delegated agent a self-contained prompt, disjoint write scope, acceptance criteria, and required evidence. Use sequential stages when outputs depend on earlier work and parallel stages only for independent tasks. Without delegation authority, tell the current session which `.codex/agents/{role}.toml` contract to follow locally.
 
 Report the selected route, skipped stages, active or delegated role, expected active artifact, blockers, and open questions.
 """
