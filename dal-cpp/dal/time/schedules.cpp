@@ -35,16 +35,10 @@ namespace Dal {
             size_t stubEnd_ = 0;
         };
 
-        MonthSchedule_ GenerateMonths(const Date_& start, const Date_& maturity, int tenorMonths, bool forward, bool preserveEom) {
-            REQUIRE(tenorMonths > 0, "Schedule tenor must be positive");
-            const auto anchor = forward ? start : maturity;
-            const auto limit = forward ? maturity : start;
+        Schedule_ RegularRolls(const Date_& anchor, const Date_& limit, int tenorMonths, int rollDay, bool forward) {
             const int first = MonthIndex(anchor);
             const int span = std::abs(MonthIndex(limit) - first);
-            const int rollDay = preserveEom && IsMonthEnd(anchor) ? 31 : Date::Day(anchor);
-
-            MonthSchedule_ result;
-            auto& dates = result.dates_;
+            Schedule_ dates;
             dates.reserve(span / tenorMonths + 2);
             dates.push_back(anchor);
             for (int offset = tenorMonths; offset <= span; offset += tenorMonths) {
@@ -57,6 +51,16 @@ namespace Dal {
                     break;
                 dates.emplace_back(year, month, day);
             }
+            return dates;
+        }
+
+        MonthSchedule_ GenerateMonths(const Date_& start, const Date_& maturity, int tenorMonths, bool forward, bool preserveEom) {
+            REQUIRE(tenorMonths > 0, "Schedule tenor must be positive");
+            const auto anchor = forward ? start : maturity;
+            const auto limit = forward ? maturity : start;
+            const int rollDay = preserveEom && IsMonthEnd(anchor) ? 31 : Date::Day(anchor);
+            MonthSchedule_ result{RegularRolls(anchor, limit, tenorMonths, rollDay, forward)};
+            auto& dates = result.dates_;
             if (dates.back() != limit) {
                 result.stubEnd_ = forward ? dates.size() : 1;
                 dates.push_back(limit);
@@ -64,6 +68,18 @@ namespace Dal {
             if (!forward)
                 std::reverse(dates.begin(), dates.end());
             return result;
+        }
+
+        Schedule_ IncrementRolls(const Date_& anchor, const Date_& limit, const Date::Increment_& tenor, bool forward) {
+            Schedule_ dates;
+            dates.push_back(anchor);
+            while (dates.back() != limit) {
+                const auto last = dates.back();
+                const auto next = forward ? tenor.FwdFrom(last) : tenor.BackFrom(last);
+                REQUIRE(next.IsValid() && (forward ? next > last : next < last), "Schedule frequency must advance toward the end date");
+                dates.push_back(forward ? std::min(next, limit) : std::max(next, limit));
+            }
+            return dates;
         }
 
         Schedule_ AdjustSchedule(Schedule_ dates, const Holidays_& holidays, BizDayConvention_ convention) {
@@ -108,15 +124,8 @@ namespace Dal {
             for (int offset = 0; offset < span; offset += step.days_)
                 dates.push_back(anchor.AddDays(forward ? offset : -offset));
             dates.push_back(limit);
-        } else {
-            dates.push_back(anchor);
-            while (dates.back() != limit) {
-                const auto last = dates.back();
-                const auto next = forward ? tenor->FwdFrom(last) : tenor->BackFrom(last);
-                REQUIRE(next.IsValid() && (forward ? next > last : next < last), "Schedule frequency must advance toward the end date");
-                dates.push_back(forward ? std::min(next, limit) : std::max(next, limit));
-            }
-        }
+        } else
+            dates = IncrementRolls(anchor, limit, *tenor, forward);
         if (!forward)
             std::reverse(dates.begin(), dates.end());
         return dates;
