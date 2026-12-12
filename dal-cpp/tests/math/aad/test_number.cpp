@@ -245,6 +245,70 @@ TEST(AADTest, TestNumberPow) {
     }
 }
 
+TEST(AADTest, TestNumberPowSmoothIntegerPowersAtZero) {
+    for (const double exponent : {0.0, 1.0, 2.0, 3.0}) {
+        Clear(*Tape());
+        Number_ base(0.0);
+        PutOnTape(base);
+        NewRecording(*Tape());
+
+        Number_ value = pow(base, exponent);
+        Adjoint(value) = 1.0;
+        PropagateToStart(*Tape());
+
+        ASSERT_DOUBLE_EQ(Value(value), exponent == 0.0 ? 1.0 : 0.0);
+        ASSERT_DOUBLE_EQ(Adjoint(base), exponent == 1.0 ? 1.0 : 0.0);
+    }
+}
+
+TEST(AADTest, TestNumberPowZeroBaseWithPositiveActiveExponent) {
+    for (const double power : {1.0, 2.0, 3.0}) {
+        Clear(*Tape());
+        Number_ base(0.0), exponent(power);
+        PutOnTape(base);
+        PutOnTape(exponent);
+        NewRecording(*Tape());
+
+        Number_ value = pow(base, exponent) + pow(0.0, exponent);
+        Adjoint(value) = 1.0;
+        PropagateToStart(*Tape());
+
+        ASSERT_DOUBLE_EQ(Value(value), 0.0);
+        ASSERT_DOUBLE_EQ(Adjoint(base), power == 1.0 ? 1.0 : 0.0);
+        ASSERT_DOUBLE_EQ(Adjoint(exponent), 0.0);
+    }
+}
+
+TEST(AADTest, TestNumberPowPreservesRealDomainBoundaries) {
+    {
+        Clear(*Tape());
+        Number_ base(-2.0);
+        PutOnTape(base);
+        NewRecording(*Tape());
+
+        Number_ value = pow(base, 3.0);
+        Adjoint(value) = 1.0;
+        PropagateToStart(*Tape());
+
+        ASSERT_DOUBLE_EQ(Value(value), -8.0);
+        ASSERT_DOUBLE_EQ(Adjoint(base), 12.0);
+    }
+    {
+        Clear(*Tape());
+        Number_ base(0.0), exponent(0.0);
+        PutOnTape(base);
+        PutOnTape(exponent);
+        NewRecording(*Tape());
+
+        Number_ value = pow(base, 0.5) + pow(0.0, exponent);
+        Adjoint(value) = 1.0;
+        PropagateToStart(*Tape());
+
+        ASSERT_FALSE(std::isfinite(Adjoint(base)));
+        ASSERT_FALSE(std::isfinite(Adjoint(exponent)));
+    }
+}
+
 TEST(AADTest, TestNumberMax) {
 
     {
