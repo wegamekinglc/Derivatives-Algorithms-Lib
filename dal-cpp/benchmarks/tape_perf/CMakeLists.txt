@@ -22,6 +22,8 @@ if(DAL_CPP_XAD_BENCHMARK_SOURCE)
     add_subdirectory("${DAL_CPP_XAD_BENCHMARK_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/xad" EXCLUDE_FROM_ALL)
     target_compile_definitions(tape_perf PRIVATE DAL_TAPE_PERF_WITH_XAD)
     target_link_libraries(tape_perf xad)
+    add_test(NAME tape_perf_first_order COMMAND tape_perf --first-order)
+    set_tests_properties(tape_perf_first_order PROPERTIES LABELS "benchmark")
 endif()
 
 if(MSVC)

@@ -67,6 +67,12 @@ operation order and use an analytic tangent solve and two transposed solves
 per rollback step to propagate the ordinary and directional adjoints into the
 calibration graph.
 
+The narrow Thomas and shared recordings use the same primal formula for each
+matrix entry. For a coefficient of the form $a + b\sigma^2/2$, they record
+the local derivatives $b\sigma$ and $b$ directly. Adjacent rows clamped to
+the same endpoint of the local-volatility surface share the three coefficients.
+Each row still has its own pivot and elimination step.
+
 The narrow Thomas path admits nonzero seeds with maximum absolute component
 in $[2^{-20}, 2^{20}]$ and minimum nonzero absolute component at least
 $2^{-20}$ times that maximum. It checks derivative range and guards the

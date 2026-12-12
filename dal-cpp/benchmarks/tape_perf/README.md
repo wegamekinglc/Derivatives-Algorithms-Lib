@@ -1,4 +1,22 @@
-# Native second-order Greeks benchmarks
+# Native AAD benchmarks
+
+## First-order comparison
+
+The optional XAD build below also enables `tape_perf --first-order`.
+Use `--first-order --xad-first` on alternate runs to balance execution order.
+Both libraries register one independent input at 1 and apply
+$x \leftarrow 1.0001x + 0.0001$ for 50,000 steps with passive coefficients.
+The recording timer includes resetting the previous recording and registering
+the input. The two replay timers measure clearing and seeding alone, then
+clearing, seeding, one reverse sweep and reading the input gradient together.
+Each library's storage policy can defer work between phases. Both the value
+and the repeated gradient are checked against the closed form.
+
+DAL reports logical and allocated storage. XAD reports `Tape::getMemory()`
+for the recorded graph after replay. These counters use different accounting
+rules and neither measures peak process memory.
+
+## Second-order Greeks
 
 `tape_perf --second-order-greeks` measures owning requests with one
 direction and multiple directions on each fixed pricing kernel.
@@ -10,7 +28,10 @@ direction and multiple directions on each fixed pricing kernel.
 | `conditional_basket_1d` | First spot basis | `NativeBasketComposedAAD` |
 | `conditional_basket` | Five bases and a signed mixed row | `NativeSharedPrimalSecondOrderAAD` |
 | `dupire_quotes_1d` | `quote:3` basis | `NativePointwiseSecondOrderAAD` with the fixed Thomas rollback |
+| `dupire_quotes_2d` | `quote:3` and `quote:2` bases | `NativeSharedPrimalSecondOrderAAD` |
 | `dupire_quotes_3d` | `quote:3`, `quote:2` and a signed mixed row | `NativeSharedPrimalSecondOrderAAD` |
+| `dupire_quotes_4d` | Three-direction case plus negative `quote:3` | `NativeSharedPrimalSecondOrderAAD` |
+| `dupire_quotes_5d` | Four-direction case plus negative `quote:2` | `NativeSharedPrimalSecondOrderAAD` |
 
 The arithmetic basket uses 48 fixed conditional Black quadrature nodes
 and five inputs in order, spot A, spot B, vol A, vol B and correlation.
@@ -77,8 +98,9 @@ then clears and deactivates the tape within the request.
 Preflight checks the observed method and work counts. Spot, composed
 basket, generic pointwise, fixed Thomas and XAD record and reverse one
 time per direction. The six-direction shared basket records once and
-sweeps two three-direction blocks. The three-direction shared Dupire
-request records once and sweeps one block. Both shared calls check for
+sweeps two three-direction blocks. Shared Dupire records once per request.
+Each complete group of three and each remaining direction uses one
+tangent and one reverse sweep. All shared calls check for
 zero pointwise replay. The `work` rows count separate tangent sweeps.
 XAD work counts come from its pricing callback count during preflight,
 outside timing.

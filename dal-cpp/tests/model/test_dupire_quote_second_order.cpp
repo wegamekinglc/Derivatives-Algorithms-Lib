@@ -244,11 +244,33 @@ TEST(DupireQuoteSecondOrderTest, FixedSingleDirectionFitsReducedTapeBudget) {
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     Matrix_<> direction(1, 6, 0.0);
     direction(0, 3) = 1.0;
-    const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), direction, {{}, 2'800'000});
+    const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), direction, {{}, 1'400'000});
     const auto* pointwise = result.Risk().Pointwise();
     ASSERT_TRUE(pointwise);
     EXPECT_NEAR(pointwise->HessianProducts()(0, 3), Reference::PRODUCTS[0][3], 1e-5);
     EXPECT_EQ(pointwise->Execution().safePathActivations_, 0U);
+}
+
+TEST(DupireQuoteSecondOrderTest, TestSharedRowsFitReducedGraphAcrossBlockAndTail) {
+    const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
+    Matrix_<> directions(4, 6, 0.0);
+    directions(0, 3) = 1.0;
+    directions(1, 2) = 1.0;
+    directions(3, 3) = -1.0;
+    const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), directions);
+    const auto* shared = result.Risk().Shared();
+    ASSERT_TRUE(shared);
+    ASSERT_EQ(shared->Execution().sharedRecordings_, 1U);
+    ASSERT_EQ(shared->Execution().sharedReverseSweeps_, 2U);
+    ASSERT_EQ(shared->Execution().replayDirections_, 0U);
+    ASSERT_LE(SharedSecondOrderDetail::LastLogicalPeak(), 7'500'000U);
+    for (int col = 0; col < 6; ++col) {
+        ASSERT_NEAR(shared->Gradient()[col], Reference::VEGA[col], 2e-6);
+        ASSERT_NEAR(shared->HessianProducts()(0, col), Reference::PRODUCTS[0][col], 1e-5);
+        ASSERT_NEAR(shared->HessianProducts()(1, col), Reference::PRODUCTS[1][col], 1e-5);
+        ASSERT_DOUBLE_EQ(shared->HessianProducts()(2, col), 0.0);
+        ASSERT_NEAR(shared->HessianProducts()(3, col), -Reference::PRODUCTS[0][col], 1e-5);
+    }
 }
 
 TEST(DupireQuoteSecondOrderTest, ThomasRepeatsFactorsWithAnActiveBoundary) {
@@ -504,6 +526,8 @@ TEST(DupireQuoteSecondOrderTest, ThomasMatchesAllPrimalStepsAndPointwiseWork) {
         }
         EXPECT_LT(thomasWork.first, scalarWork.first);
         EXPECT_LT(thomasWork.second, scalarWork.second);
+        ASSERT_LE(thomasWork.first, 9'000U);
+        ASSERT_LE(thomasWork.second, 16'000U);
         std::cout << "thomas_work," << scalarWork.first << ',' << scalarWork.second << ',' << thomasWork.first << ',' << thomasWork.second << '\n';
         double directionalReference = 0.0;
         double gradientError = 0.0, hvpError = 0.0;
