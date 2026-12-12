@@ -211,38 +211,29 @@ namespace Dal::AAD {
 #elif defined(_MSC_VER)
         __declspec(noinline)
 #endif
-        void PropagateAdjoints(Tape_& tape, Tape_::Iterator_ propagateFrom, Tape_::Iterator_ propagateTo) {
-            const auto sweep = [propagateFrom, propagateTo](const auto& propagateNode) {
-                auto it = propagateFrom;
-                while (it != propagateTo) {
-                    propagateNode(*it);
-                    --it;
-                }
-                propagateNode(*it);
-            };
+        void PropagateAdjoints(Tape_& tape, Tape_::Iterator_ end, Tape_::Iterator_ begin) {
             if constexpr (M_)
-                sweep([numAdj = tape.numAdj_](TapNode_& node) { node.PropagateAll<R_>(numAdj); });
+                tape.nodes_.ForEachReverse(begin, end, [numAdj = tape.numAdj_](TapNode_& node) { node.PropagateAll<R_>(numAdj); });
             else
-                sweep([](TapNode_& node) { node.PropagateOne(); });
+                tape.nodes_.ForEachReverse(begin, end, [](TapNode_& node) { node.PropagateOne(); });
         }
 
-        template <size_t R_, size_t... S_> void PropagateMulti(Tape_& tape, Tape_::Iterator_ propagateFrom, Tape_::Iterator_ propagateTo) {
+        template <size_t R_, size_t... S_> void PropagateMulti(Tape_& tape, Tape_::Iterator_ end, Tape_::Iterator_ begin) {
             if (tape.numAdj_ == R_)
-                PropagateAdjoints<true, R_>(tape, propagateFrom, propagateTo);
+                PropagateAdjoints<true, R_>(tape, end, begin);
             else if constexpr (sizeof...(S_) != 0)
-                PropagateMulti<S_...>(tape, propagateFrom, propagateTo);
+                PropagateMulti<S_...>(tape, end, begin);
             else
-                PropagateAdjoints<true>(tape, propagateFrom, propagateTo);
+                PropagateAdjoints<true>(tape, end, begin);
         }
 
         // Select the mode and width once per sweep; keep the empty-window guard outside the hot loops.
         FORCE_INLINE void PropagateWindow(Tape_& tape, Tape_::Iterator_ propagateEnd, Tape_::Iterator_ propagateTo) {
             if (propagateEnd != propagateTo) {
-                const auto propagateFrom = std::prev(propagateEnd);
                 if (tape.multi_)
-                    PropagateMulti<1, 2, 4, 8, 10, 16, 32>(tape, propagateFrom, propagateTo);
+                    PropagateMulti<1, 2, 4, 8, 10, 16, 32>(tape, propagateEnd, propagateTo);
                 else
-                    PropagateAdjoints<false>(tape, propagateFrom, propagateTo);
+                    PropagateAdjoints<false>(tape, propagateEnd, propagateTo);
             }
         }
 

@@ -45,16 +45,18 @@ namespace Dal::AAD {
         friend auto SetNumResultsForAAD(bool, size_t);
         friend struct NumResultsResetterForAAD_;
 
-        static bool IsNonZero(double value) {
+        template <bool IgnoreSign_> static bool HasBits(double value) {
             if constexpr (sizeof(double) == sizeof(std::uint64_t) && std::numeric_limits<double>::is_iec559) {
                 // Inspect magnitude bits to retain NaN/Inf without an unordered floating-point comparison.
                 std::uint64_t bits;
                 std::memcpy(&bits, &value, sizeof(value));
-                return (bits << 1) != 0;
+                return IgnoreSign_ ? (bits << 1) != 0 : bits != 0;
             } else {
-                return value != 0.0;
+                return value != 0.0 || (!IgnoreSign_ && std::signbit(value));
             }
         }
+
+        static bool IsNonZero(double value) { return HasBits<true>(value); }
 
         // A recorded edge targets an earlier node, whose result slots cannot overlap this node's slots.
         template <bool Z_>
@@ -121,6 +123,20 @@ namespace Dal::AAD {
                 numAdj = R_;
             if (!n_)
                 return;
+            if (numAdj >= 32 && !(IsNonZero(pAdjoints_[0]) && IsNonZero(pAdjoints_[1]))) {
+                // Only positive zeros can be left untouched when consuming a sparse seed.
+                auto* end = pAdjoints_ + numAdj;
+                auto* first = std::find_if(pAdjoints_, end, HasBits<false>);
+                if (first == end)
+                    return;
+                if (IsNonZero(*first) && std::none_of(first + 1, end, HasBits<false>)) {
+                    const auto lane = first - pAdjoints_;
+                    for (size_t i = 0; i < n_; ++i)
+                        pAdjPtrs_[i][lane] += pDerivatives_[i] * *first;
+                    *first = 0.0;
+                    return;
+                }
+            }
             if (std::any_of(pAdjoints_, pAdjoints_ + numAdj, IsNonZero)) {
                 double** destinations = pAdjPtrs_;
                 const double* derivatives = pDerivatives_;
