@@ -16,7 +16,18 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         Slot_ left_, right_;
         // Binary operators have zero left-left curvature. A unary node
         // uses the otherwise unused right weight for its curvature.
-        double dl_, rightWeightOrCurvature_, dlr_;
+        double dl_, rightWeightOrCurvature_;
+        // For a - b*c, right_ holds a and the mixed curvature is fixed.
+        // Store b and c in its place without growing ordinary nodes.
+        struct Factors_ {
+            Slot_ left_, right_;
+        };
+        union {
+            double dlr_;
+            Factors_ factors_;
+        };
+
+        [[nodiscard]] bool IsSubtractProduct() const { return left_ == 0; }
 
         // Only division has negative mixed curvature, and it is the only
         // binary primitive with nonzero right-right curvature.
@@ -63,6 +74,7 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         [[nodiscard]] Number_ Bind(double value, Slot_ slot) const { return {value, slot, identity_}; }
         [[nodiscard]] Operand_ Read(const Number_& number);
         Number_ Append(double value, Local_ local);
+        Number_ Store(double value, const Node_& node);
         void CheckWeights(const Local_& node);
 
         static FORCE_INLINE bool IsNarrow(double value) {
@@ -133,13 +145,17 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         if (!node.left_)
             return Number_(value);
         CheckWeights(node);
+        const Node_ stored{node.left_, node.right_, node.dl_, node.right_ ? node.dr_ : node.dll_, {node.dlr_}};
+        assert(!node.right_ || (node.dll_ == 0.0 && node.drr_ == stored.RightCurvature()));
+        return Store(value, stored);
+    }
+
+    FORCE_INLINE Number_ Tape_::Store(double value, const Node_& node) {
         if (inputs_ + size_ >= std::numeric_limits<Slot_>::max() - 1)
             RecordingError(Reason::CAPACITY_EXCEEDED, "shared graph slot limit exceeded");
         if (size_ == nodes_.capacity_)
             GrowNodes();
-        const Node_ stored{node.left_, node.right_, node.dl_, node.right_ ? node.dr_ : node.dll_, node.dlr_};
-        assert(!node.right_ || (node.dll_ == 0.0 && node.drr_ == stored.RightCurvature()));
-        nodes_.values_[size_++] = stored;
+        nodes_.values_[size_++] = node;
         return Bind(value, static_cast<Slot_>(inputs_ + size_));
     }
 
@@ -176,6 +192,23 @@ namespace Dal::AAD {
         const auto left = tape.Read(a), right = tape.Read(b);
         return tape.Append(left.value_ * right.value_, {left.slot_, right.slot_, right.value_, left.value_, 0.0, 1.0, 0.0});
     }
+
+    namespace SharedSecondOrderDetail {
+        FORCE_INLINE Number_ SubtractProduct(const Number_& a, const Number_& b, const Number_& c) {
+            auto& tape = Current();
+            const auto left = tape.Read(b), right = tape.Read(c);
+            const auto base = tape.Read(a);
+            if (!left.slot_ || !right.slot_ || !base.slot_)
+                return a - b * c;
+            const double product = left.value_ * right.value_;
+            tape.CheckNarrow(product);
+            const double result = tape.Add(base.value_, -product);
+            tape.CheckNarrow(result);
+            Node_ node{0, base.slot_, right.value_, left.value_, {}};
+            node.factors_ = {left.slot_, right.slot_};
+            return tape.Store(result, node);
+        }
+    } // namespace SharedSecondOrderDetail
 
     FORCE_INLINE SharedSecondOrderNumber_ operator/(const SharedSecondOrderNumber_& a, const SharedSecondOrderNumber_& b) {
         using SharedSecondOrderDetail::Reason;

@@ -29,6 +29,13 @@ namespace {
     }
 
     const auto square = [](const auto& x) { return x[0] * x[0]; };
+    template <class T_> T_ RecordSubtractProduct(const T_& base, const T_& left, const T_& right) {
+        if constexpr (std::is_same_v<T_, SharedSecondOrderNumber_>)
+            return SharedSecondOrderDetail::SubtractProduct(base, left, right);
+        else
+            return base - left * right;
+    }
+
     const auto largeGraph = [](const auto& x) {
         using Number = std::decay_t<decltype(x[0])>;
         Number sum = x[0];
@@ -138,6 +145,38 @@ TEST(AADSharedSecondOrderTest, TestLinearEdgesPreserveRepeatedOperandOrderAcross
         ASSERT_DOUBLE_EQ(risk.HessianProducts()(i, 1), -2.0 * seeds(i, 1));
     }
     ASSERT_EQ(risk.Execution().replayDirections_, 0u);
+}
+
+TEST(AADSharedSecondOrderTest, TestSubtractProductMatchesSeparateOperationsForAliasedAndPassiveInputs) {
+    const Vector_<> point{2.25, -0.875};
+    Matrix_<> seeds(5, 2, 0.0);
+    seeds(0, 0) = 1.0;
+    seeds(1, 1) = 1.0;
+    seeds(3, 0) = -0.75;
+    seeds(4, 0) = -1.5;
+    seeds(4, 1) = 0.875;
+    const auto kernel = [](const auto& x) {
+        using Number = std::decay_t<decltype(x[0])>;
+        const auto a = RecordSubtractProduct(x[0], x[0], x[1]);
+        const auto b = RecordSubtractProduct(x[1], x[0], x[0]);
+        return RecordSubtractProduct(Number(2.0), a, b) * RecordSubtractProduct(a, Number(0.5), x[1]) +
+               RecordSubtractProduct(b, x[1], Number(0.125));
+    };
+    const auto risk = EvaluateSharedSecondOrder(kernel, point, seeds);
+    SameRisk(risk, EvaluateSecondOrder(kernel, point, seeds));
+    ASSERT_EQ(risk.Execution().sharedReverseSweeps_, 3U);
+    ASSERT_EQ(risk.Execution().replayDirections_, 0U);
+}
+
+TEST(AADSharedSecondOrderTest, TestSubtractProductChecksIntermediateBeforeCancellation) {
+    const Vector_<> point{0x1p48, 0x1p25, 0x1p24};
+    const Matrix_<> seeds(2, 3, 1.0);
+    const auto kernel = [](const auto& x) { return RecordSubtractProduct(x[0], x[1], x[2]); };
+    const auto risk = EvaluateSharedSecondOrder(kernel, point, seeds);
+    SameRisk(risk, EvaluateSecondOrder(kernel, point, seeds));
+    ASSERT_EQ(risk.Execution().sharedTangentSweeps_, 0U);
+    ASSERT_EQ(risk.Execution().replayDirections_, 2U);
+    ASSERT_EQ(risk.Execution().pointwiseSafePathActivations_, 2U);
 }
 
 TEST(AADSharedSecondOrderTest, TestReplayStartsOnlyForProtectionAndPreservesPointwiseRetention) {
