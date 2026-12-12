@@ -3421,6 +3421,25 @@ TEST(RateCashflowPricingTest, TestCashflowLegObservationIsScopedAndConcurrent) {
     ASSERT_FALSE(internal::g_observeRateCashflowLegBuilds.load());
 }
 
+TEST(RateCashflowPricingTest, TestIrsExplanationUsesEachLegOnceAndSeparateCurveAndDayCounts) {
+    using namespace Dal;
+    const Date_ today(2026, 1, 15), start(2026, 4, 15), maturity(2026, 7, 15);
+    const auto market = ComponentMarket(today, FlatCurve(maturity, 0.04), FlatCurve(maturity, 0.03));
+    auto terms = FixedFloatTerms();
+    terms.floatIndex_.dayBasis_ = DayBasis_("ACT_360");
+    const auto trade = Trade(RateInstrumentType_("IRS"), today, start, maturity, IrsTradeTerms_{terms});
+    RateCashflowPricingInternal::CashflowLegBuildObservation_ observation;
+    RateCashflowPricingInternal::g_rateCashflowLegBuildCount = 0;
+    const auto rows = ExplainIrsCashflows(trade, market);
+    ASSERT_EQ(RateCashflowPricingInternal::g_rateCashflowLegBuildCount.load(), 2);
+    ASSERT_EQ(rows.size(), 2u);
+    const double forward = std::expm1(0.04 * 91.0 / 365.0) / (91.0 / 360.0);
+    const double df = std::exp(-0.03 * 181.0 / 365.0);
+    ASSERT_NEAR(rows[1].rate_.value(), forward, 1e-12);
+    ASSERT_NEAR(rows[1].amount_.value(), 1'000'000.0 * forward * 91.0 / 365.0, 1e-8);
+    ASSERT_NEAR(rows[1].discountFactor_, df, 1e-14);
+}
+
 TEST(RateCashflowPricingTest, TestPricingAndNodeRiskPrepareEachSwapLegOncePerRequest) {
     Dal::RateCashflowPricingInternal::CashflowLegBuildObservation_ observation;
     const Dal::Date_ today(2026, 1, 15);

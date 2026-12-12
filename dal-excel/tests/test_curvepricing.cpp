@@ -2,12 +2,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <map>
 #include <set>
 #include <string>
 
 #include <dal-excel/src/__curve_storable.hpp>
 #include <dal-excel/src/__curvepricing_test_api.hpp>
+#include <dal-excel/src/__xccy_test_api.hpp>
 #include <dal-public/src/curvedata.hpp>
 #include <dal-public/src/curveinstrument.hpp>
 #include <dal-public/src/curveprotocol.hpp>
@@ -234,6 +236,127 @@ namespace {
         return component == "RIGHT_FORWARD" || component == "LEFT_FORWARD" || component == "ZERO_RATE" || component == "LOG_DISCOUNT_FACTOR";
     }
 } // namespace
+
+TEST(ExcelCurvePricingTest, TestExplainIrsCashflowsSpill) {
+    const Date_ today(2025, 1, 15);
+    const Date_ start(2025, 1, 30);
+    const Date_ end(2025, 4, 30);
+    auto monthly = RateLegConvention_New(PeriodLength_New("1M"), DayBasis_New("ACT_365F"));
+    monthly.businessDayConvention_ = monthly.paymentConvention_ = BizDayConvention_("Unadjusted");
+    const Handle_<StorableRateLegConvention_> leg(new StorableRateLegConvention_(monthly));
+    const Handle_<StorableRateIndexConvention_> index(
+        new StorableRateIndexConvention_(RateIndexConvention_New(monthly.paymentFrequency_, monthly.dayBasis_, CollateralType_OIS())));
+    Handle_<StorableRateTradeDefinition_> header, trade;
+    RateTradeHeader_New("monthly", today, start, end, "USD", &header);
+    RateFixedFloatTrade_New(header, "IRS", 100'000'000.0, 0.05, true, leg, leg, index, SofrFixing(), "usd", "usd", &trade);
+    const auto curve = DiscountLogDFNew("usd", "USD", {today, today.AddDays(365)}, {0.0, -0.0205});
+    const auto market = [&](const Date_& date) {
+        Handle_<StorableRatePricingMarket_> result;
+        RatePricingMarket_New(Cell_(DateTime_(date, 12)), "EUR", {"usd"}, {Handle_<Storable_>(new StorableDiscountCurve_(curve))}, {}, {}, {}, 0.0,
+                              {}, {}, &result);
+        return result;
+    };
+    Matrix_<Cell_> spill;
+    ExplainIrsCashflows_Spill(trade, market(today), &spill);
+    const Vector_<String_> headers{"InstrumentId", "Currency",   "Leg",         "Period", "UnadjustedStart", "UnadjustedEnd",
+                                   "AccrualStart", "AccrualEnd", "PaymentDate", "IsStub", "AccrualFactor",   "IndexName",
+                                   "FixingTime",   "RateSource", "Rate",        "Amount", "DiscountFactor",  "Pv"};
+    ASSERT_EQ(spill.Rows(), 7);
+    ASSERT_EQ(spill.Cols(), headers.size());
+    for (int i = 0; i < spill.Cols(); ++i)
+        ASSERT_EQ(Cell::ToString(spill(0, i)), headers[i]);
+    const Date_ dates[] = {start, Date_(2025, 2, 28), Date_(2025, 3, 30), end};
+    double total = 0.0;
+    for (int i = 1; i <= 6; ++i) {
+        const int k = (i - 1) % 3;
+        const bool fixed = i <= 3;
+        ASSERT_EQ(Cell::ToString(spill(i, 0)), "monthly");
+        ASSERT_EQ(Cell::ToString(spill(i, 1)), "USD");
+        ASSERT_EQ(Cell::ToString(spill(i, 2)), fixed ? "FIXED" : "FLOAT");
+        ASSERT_EQ(Cell::ToInt(spill(i, 3)), k + 1);
+        ASSERT_EQ(Cell::ToDate(spill(i, 6)), dates[k]);
+        ASSERT_EQ(Cell::ToDate(spill(i, 8)), dates[k + 1]);
+        ASSERT_FALSE(Cell::ToBool(spill(i, 9)));
+        ASSERT_EQ(Cell::IsEmpty(spill(i, 12)), fixed);
+        if (!fixed)
+            ASSERT_EQ(Cell::ToDateTime(spill(i, 12)), DateTime_(dates[k], 11));
+        ASSERT_EQ(Cell::ToString(spill(i, 13)), fixed ? "CONTRACT" : "PROJECTED");
+        ASSERT_EQ(Cell::ToDouble(spill(i, 15)) < 0.0, fixed);
+        total += Cell::ToDouble(spill(i, 17));
+    }
+    ASSERT_NEAR(total, -723915.33, 0.005);
+    ExplainIrsCashflows_Spill(trade, market(Date_(2025, 3, 1)), &spill);
+    ASSERT_EQ(spill.Rows(), 5);
+    ASSERT_EQ(Cell::ToInt(spill(3, 3)), 2);
+    ASSERT_EQ(Cell::ToString(spill(3, 13)), "MISSING_HISTORICAL_FIXING");
+    for (const int col : {14, 15, 17})
+        ASSERT_TRUE(Cell::IsString(spill(3, col)) && Cell::IsEmpty(spill(3, col)));
+    ASSERT_TRUE(Cell::IsDouble(spill(3, 16)));
+    ExplainIrsCashflows_Spill(trade, market(end.AddDays(1)), &spill);
+    ASSERT_EQ(spill.Rows(), 1);
+    Handle_<StorableRateTradeDefinition_> backward;
+    RateIrsTrade_WithSchedule(trade, "Backward", true, 1, &backward);
+    ExplainIrsCashflows_Spill(backward, market(today), &spill);
+    ASSERT_TRUE(Cell::ToBool(spill(1, 9)));
+    ASSERT_EQ(Cell::ToDate(spill(1, 5)), Date_(2025, 1, 31));
+    ASSERT_EQ(Cell::ToDate(spill(1, 8)), Date_(2025, 2, 3));
+    ASSERT_THROW(ExplainIrsCashflows_Spill({}, market(today), &spill), Exception_);
+}
+
+TEST(ExcelCurvePricingTest, TestExplainIrsFixingSerialRoundTrip) {
+    const Date_ today(2025, 1, 15), start(2025, 1, 30);
+    const auto trade = IrsTrade(today, start, Date_(2025, 4, 30));
+    const auto curve = DiscountLogDFNew("usd", "USD", {today, today.AddDays(365)}, {0.0, -0.0205});
+    const Handle_<Storable_> component(new StorableDiscountCurve_(curve));
+    Matrix_<Cell_> spill;
+    const auto explain = [&](double valuation, const Handle_<StorableMarketFixingSnapshot_>& snapshot) {
+        Handle_<StorableRatePricingMarket_> market;
+        RatePricingMarket_New(Cell_(valuation), "USD", {"discount", "forecast"}, {component, component}, snapshot, {}, {}, 0.0, {}, {}, &market);
+        ExplainIrsCashflows_Spill(trade, market, &spill);
+    };
+    Handle_<StorableMarketFixingSnapshot_> empty, zero;
+    MarketFixingSnapshot_New({}, {}, {}, &empty);
+    explain(Date::ToExcel(today), empty);
+    ASSERT_EQ(spill.Rows(), 3);
+    ASSERT_EQ(Cell::ToString(spill(2, 2)), "FLOAT");
+    const auto fixing = Cell::ToDateTime(spill(2, 12));
+    ASSERT_EQ(fixing, DateTime_(start, 11));
+    const double serial = Date::ToExcel(fixing.Date()) + fixing.Frac();
+    const double noon = Date::ToExcel(start) + 0.5;
+    MarketFixingSnapshot_New({"USD-SOFR"}, {Cell_(serial)}, {0.0}, &zero);
+    const auto check = [&](double valuation, const Handle_<StorableMarketFixingSnapshot_>& snapshot, const String_& source) {
+        SCOPED_TRACE(valuation);
+        SCOPED_TRACE(source);
+        explain(valuation, snapshot);
+        ASSERT_EQ(spill.Rows(), 3);
+        ASSERT_EQ(Cell::ToString(spill(2, 13)), source);
+        for (const int col : {14, 15, 17}) {
+            if (source == "MISSING_HISTORICAL_FIXING") {
+                ASSERT_TRUE(Cell::IsEmpty(spill(2, col)));
+                continue;
+            }
+            ASSERT_TRUE(Cell::IsDouble(spill(2, col)));
+            if (source == "FIXING")
+                ASSERT_EQ(Cell::ToDouble(spill(2, col)), 0.0);
+            else
+                ASSERT_GT(Cell::ToDouble(spill(2, col)), 0.0);
+        }
+    };
+    check(serial, zero, "FIXING");
+    check(serial, empty, "PROJECTED");
+    check(noon, zero, "FIXING");
+    check(noon, empty, "MISSING_HISTORICAL_FIXING");
+
+    const double before = std::nextafter(serial, serial - 1.0);
+    const double after = std::nextafter(serial, serial + 1.0);
+    check(before, zero, "PROJECTED");
+    check(after, empty, "MISSING_HISTORICAL_FIXING");
+    Handle_<StorableMarketFixingSnapshot_> neighbors;
+    MarketFixingSnapshot_New({"USD-SOFR", "USD-SOFR"}, {Cell_(before), Cell_(after)}, {0.01, 0.02}, &neighbors);
+    ASSERT_EQ(neighbors->val_->Find("USD-SOFR", DateTime_(start, before - Date::ToExcel(start))), 0.01);
+    ASSERT_EQ(neighbors->val_->Find("USD-SOFR", DateTime_(start, after - Date::ToExcel(start))), 0.02);
+    check(noon, neighbors, "MISSING_HISTORICAL_FIXING");
+}
 
 TEST(ExcelCurvePricingTest, TestXccyFxSpotDeltaSpillContract) {
     const Date_ today = Today();

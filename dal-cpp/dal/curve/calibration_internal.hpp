@@ -139,12 +139,15 @@ namespace Dal {
     // Build a leg's coupon periods. PeriodT must be an aggregate initializable as
     // {SchedulePeriod_, AccrualPeriod_} (e.g. CouponPeriod_, XccyCouponPeriod_).
     template <class PeriodT_>
-    Vector_<PeriodT_> BuildLegPeriods(
-        const Date_& start, const Date_& maturity, const RateLegConvention_& legConvention, int fixingLag, const Holidays_& fixingHolidays) {
-        const auto periods =
-            MakeSchedulePeriods(start, maturity, legConvention.paymentFrequency_, legConvention.accrualHolidays_, fixingLag, fixingHolidays,
-                                legConvention.paymentLag_, legConvention.paymentHolidays_, DateGeneration_("Forward"),
-                                legConvention.businessDayConvention_, legConvention.paymentConvention_, legConvention.endOfMonth_);
+    Vector_<PeriodT_> BuildLegPeriods(const Date_& start,
+                                      const Date_& maturity,
+                                      const RateLegConvention_& legConvention,
+                                      int fixingLag,
+                                      const Holidays_& fixingHolidays,
+                                      DateGeneration_ generation = DateGeneration_::Value_::Forward) {
+        const auto periods = MakeSchedulePeriods(start, maturity, legConvention.paymentFrequency_, legConvention.accrualHolidays_, fixingLag,
+                                                 fixingHolidays, legConvention.paymentLag_, legConvention.paymentHolidays_, generation,
+                                                 legConvention.businessDayConvention_, legConvention.paymentConvention_, legConvention.endOfMonth_);
         Vector_<PeriodT_> retval;
         retval.reserve(periods.size());
         for (const auto& period : periods) {

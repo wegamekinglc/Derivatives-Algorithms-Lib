@@ -28,22 +28,26 @@ def _cashflows(zero_rate):
     return discounts[0] - discounts[-1], annuity, discounts[-1]
 
 
-def test_monthly_irs_recovers_roll_day_after_february():
-    today, start, end, basis, leg, index = _monthly_terms()
+def _monthly_irs(today, start, end, leg, index, notional, rate, **schedule):
     identity = dal.FixingIdentity_()
     identity.index_name = "USD-1M"
     identity.fixing_hour, identity.fixing_minute = 11, 0
-    notional, rate = 100_000_000.0, 0.05
     terms = dal.FixedFloatTradeTerms_(
         notional=notional, contract_rate=rate, pay_fixed=True,
         fixed_leg=leg, float_leg=leg, float_index=index, fixing_identity=identity,
         forecast_component_key="curve", discount_component_key="curve",
     )
-    trade = dal.RateTradeDefinition_(
+    return dal.RateTradeDefinition_(
         instrument_id="monthly", instrument_type=dal.RateInstrumentType.IRS,
         trade_date=today, start_date=start, maturity_date=end, currency="USD",
-        terms=dal.IrsTradeTerms_(value=terms),
+        terms=dal.IrsTradeTerms_(value=terms, **schedule),
     )
+
+
+def test_monthly_irs_recovers_roll_day_after_february():
+    today, start, end, basis, leg, index = _monthly_terms()
+    notional, rate = 100_000_000.0, 0.05
+    trade = _monthly_irs(today, start, end, leg, index, notional, rate)
     prepared = dal.PreparedRateTrades_New(trades=[trade])
     for zero_rate in (0.0205, 0.0305):
         curve = dal.DiscountLogDF_New(
@@ -57,12 +61,49 @@ def test_monthly_irs_recovers_roll_day_after_february():
 
         floating, annuity, _ = _cashflows(zero_rate)
         expected = notional * (floating - rate * annuity)
+        coupons = dal.ExplainIrsCashflows(trade=trade, market=market)
+        assert isinstance(coupons, tuple) and len(coupons) == 6  # nosec B101
+        ends = [dal.Date_(2025, 2, 28), dal.Date_(2025, 3, 30), end]
+        assert [c.payment_date for c in coupons] == ends * 2  # nosec B101
+        assert all(c.currency == "USD" and not c.is_stub for c in coupons)  # nosec B101
+        assert all(c.leg == "FIXED" and c.amount < 0 and c.fixing_time is None for c in coupons[:3])  # nosec B101
+        assert all(c.leg == "FLOAT" and c.amount > 0 and c.rate_source == "PROJECTED" for c in coupons[3:])  # nosec B101
+        assert math.fsum(c.pv for c in coupons[:3]) == pytest.approx(-notional * rate * annuity, abs=1e-7)  # nosec B101
+        assert math.fsum(c.pv for c in coupons[3:]) == pytest.approx(notional * floating, abs=1e-7)  # nosec B101
+        with pytest.raises(AttributeError):
+            coupons[0].amount = 0
         for row in (
             dal.PriceRateTrades(trades=[trade], market=market)[0],
             dal.PreparedRateTrades_Get_Prices(prepared=prepared, market=market)[0],
         ):
             assert row.succeeded, row.error  # nosec B101
             assert row.pv == pytest.approx(expected, abs=1e-6)  # nosec B101
+            assert math.fsum(c.pv for c in coupons) == pytest.approx(row.pv, abs=1e-8)  # nosec B101
+
+
+def test_irs_front_stub_and_missing_fixing_are_distinct_from_zero():
+    today, start, _, _, leg, index = _monthly_terms()
+    end = dal.Date_(2025, 4, 17)
+    trade = _monthly_irs(today, start, end, leg, index, 100_000_000, 0.05, generation="Backward")
+    curve = dal.DiscountPWC_New("usd", "USD", [end], [0.0205])
+    for observed in (None, 0.0, -0.01):
+        snapshot = {} if observed is None else {"USD-1M": {dal.DateTime_(start, 11): observed}}
+        market = dal.RatePricingMarket_(
+            valuation_time=dal.DateTime_(start, 12), result_currency="EUR",
+            curve_components={"curve": curve}, fixings=dal.MarketFixingSnapshot_New(snapshot),
+        )
+        coupon = dal.ExplainIrsCashflows(trade, market)[3]
+        assert coupon.is_stub and coupon.unadjusted_end == dal.Date_(2025, 2, 17)  # nosec B101
+        assert coupon.period == 1 and coupon.index_name == "USD-1M" and coupon.currency == "USD"  # nosec B101
+        assert coupon.fixing_time.date == start and coupon.fixing_time.fraction == pytest.approx(11 / 24)  # nosec B101
+        assert coupon.rate == observed  # nosec B101
+        if observed is None:
+            assert coupon.rate_source == "MISSING_HISTORICAL_FIXING"  # nosec B101
+            assert coupon.amount is None and coupon.pv is None  # nosec B101
+        else:
+            assert coupon.rate_source == "FIXING"  # nosec B101
+            assert coupon.amount == pytest.approx(100_000_000 * observed * 18 / 365)  # nosec B101
+            assert coupon.pv == pytest.approx(coupon.amount * coupon.discount_factor)  # nosec B101
 
 
 def test_monthly_irs_par_quote_recovers_discount_factor_after_february():

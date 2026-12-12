@@ -888,6 +888,22 @@ For historical fixings, `MarketFixingSnapshot_New` combines histories with
 matching index names. Two values for the same fixing time must agree.
 Repeating a component in a risk request still returns one row per occurrence.
 
+For a fixed-for-floating IRS, `dal.ExplainIrsCashflows(trade, market)`
+returns a tuple of read-only `IrsCashflow_` rows. The two legs use forward
+generation by default. To anchor both at maturity, construct
+`dal.IrsTradeTerms_(value=terms, generation="Backward")`. See
+[reconciling IRS coupons](../public-api.md#reconciling-irs-coupons) for
+dates, signs, units and fixing rules.
+
+```python
+coupons = dal.ExplainIrsCashflows(trade=trade, market=market)
+for row in coupons:
+    if row.pv is None:
+        raise ValueError((row.leg, row.period, row.index_name, row.fixing_time))
+    print(row.payment_date, row.rate_source, row.amount, row.discount_factor, row.pv, row.currency)
+pv = sum(row.pv for row in coupons)
+```
+
 Repeated pricing also exposes `PreparedRateTrades_New`,
 `PreparedRateTrades_Get_Prices` and `PreparedRateTrades_Get_NodeSensitivities`
 with keyword-only inputs and a read-only prepared `size` property.
