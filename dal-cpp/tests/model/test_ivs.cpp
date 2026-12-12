@@ -6,6 +6,7 @@
 
 #include <cmath>
 
+#include <dal/math/buffercapacity.hpp>
 #include <dal/model/ivs.hpp>
 #include <dal/platform/platform.hpp>
 
@@ -87,6 +88,18 @@ TEST(ModelTest, TestRiskViewSpreadInterpolatesBilinearly) {
     // halfway in both coordinates picks up one quarter of the bumped knot
     ASSERT_NEAR(risk_view.Spread(95.0, 1.5), 0.005, 1e-10);
     ASSERT_NEAR(risk_view.Spread(105.0, 1.5), 0.005, 1e-10);
+}
+
+TEST(ModelTest, TestRiskViewSpreadUsesNoScratchAfterBumps) {
+    AAD::RiskView_<double> view({90., 100., 110.}, {0.5, 1., 2.});
+    view.Bump(1, 1, 0.08);
+    view.Bump(2, 2, -0.04);
+    BufferCapacityBudget_ budget(0);
+    const BufferCapacityScope_ scope(&budget);
+    ASSERT_NEAR(view.Spread(105., 1.5), 0.01, 1.e-15);
+    ASSERT_DOUBLE_EQ(view.Spread(100., 1.), 0.08);
+    ASSERT_DOUBLE_EQ(view.Spread(120., 3.), -0.04);
+    ASSERT_EQ(budget.PeakCapacityBytes(), 0);
 }
 
 TEST(ModelTest, TestFlatIVSCallMatchesBlackClosedForm) {

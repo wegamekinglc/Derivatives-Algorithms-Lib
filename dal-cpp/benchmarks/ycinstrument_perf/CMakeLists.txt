@@ -17,3 +17,6 @@ install(TARGETS ycinstrument_perf
 
 add_test(NAME ycinstrument_perf COMMAND ycinstrument_perf)
 set_tests_properties(ycinstrument_perf PROPERTIES LABELS "benchmark")
+
+add_test(NAME interp_surface_profile COMMAND ycinstrument_perf --surface-profile)
+set_tests_properties(interp_surface_profile PROPERTIES LABELS "benchmark")

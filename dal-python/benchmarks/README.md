@@ -2,7 +2,9 @@
 
 This suite runs 116 workloads through `import dal`, with a coverage entry for every
 target in [the C++ benchmark inventory](../../dal-cpp/benchmarks/CMakeLists.txt).
-It requires a current DAL Python build and Python 3.9–3.13. The runner uses the
+Use a current DAL Python build on a [supported CPython version](../../docs/installation.md)
+(3.9–3.14). The third-party comparison lock targets Python 3.13. A package
+wheel alone does not establish comparison-backend compatibility. The runner uses the
 standard library and NumPy for the independent option integration and tree oracles;
 pytest is needed only for its correctness tests.
 
@@ -157,6 +159,20 @@ Appended 32/256-IRS cases measure prepared PV, prepared AAD and geometry
 construction separately, with complete ordinary/prepared PV and gradient
 equality checked before timing. These new native rows are informational when
 the base revision lacks them; existing base rows remain gated.
+
+To measure when preparation pays off for Python callers, use the diagnostic
+below with a Release package. It checks each price against the comparison
+fixture and records raw nanoseconds and binary identity in `results.json`.
+The `prepare` row measures creation alone. For 1, 2, 10 and 100 calls, the
+`prepared` total includes one fresh preparation and all calls. The `ordinary`
+total prices the same trades directly. Each size uses two rounds of ten
+samples with alternating order. Use `--size 32` or `--size 256` for a single
+portfolio, or `--verify-only` for correctness checks.
+
+```bash
+python dal-python/benchmarks/measure_irs_preparation.py \
+  --dal-package build/Release-linux/dal-python --output-dir build/irs-preparation
+```
 
 The single-curve quote portfolios retain the native N=2/5/16 and 1/120-trade
 shapes. Joint XCCY uses five calibrated blocks (domestic discount/forward, foreign

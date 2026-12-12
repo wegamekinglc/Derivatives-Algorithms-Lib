@@ -40,6 +40,8 @@ namespace Dal {
         std::deque<double> vals_;
         Vector_<Report::Header_> headers_;
 
+        [[nodiscard]] int CheckedOffset(const Report::Address_& loc) const;
+
     public:
         Report_(const String_& name, const Vector_<Report::Axis_>& axes);
 

@@ -20,9 +20,12 @@ namespace Dal {
 
     Handle_<Interp1_>
     Interp1NewLinearSmoothed(const String_& name, const Vector_<>& x, const Vector_<>& y, double smoothing, const Vector_<>& fitWeights) {
-        REQUIRE(smoothing >= 0.0, "smoothing must be non-negative");
-        REQUIRE(fitWeights.empty() || fitWeights.size() == x.size(), "fitWeights must be empty or have one weight per x value");
         return Interp1NewLinear(name, x, SmoothedVals(x, y, fitWeights, smoothing));
+    }
+
+    Handle_<Interp1_>
+    Interp1NewLinearSmoothedAdjacent(const String_& name, const Vector_<>& x, const Vector_<>& y, double smoothing, const Vector_<>& fitWeights) {
+        return Interp1NewLinear(name, x, SmoothedAdjacentVals(x, y, fitWeights, smoothing));
     }
 
     Handle_<Interp1_>

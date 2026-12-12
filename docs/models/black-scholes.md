@@ -95,8 +95,13 @@ $$
 
 These are evaluated by `Distribution::BachelierOpt(F, \nu, K, type)`, with the same
 `OptionType_` dispatch. The normal model is well defined for every real $F$ and $K$,
-including zero, negative, and opposite-sign pairs. Its only degenerate branch is
-$\nu=0$, which returns intrinsic value.
+including zero, negative, and opposite-sign pairs. An exactly zero $\nu$
+returns intrinsic value. For positive $\nu$, the kernel first evaluates the
+out-of-the-money leg with the Gaussian density and complementary error function.
+It adds intrinsic value for the opposite leg, or adds intrinsic value to twice
+the smaller leg for a straddle. This keeps even a rounded premium at or above
+intrinsic. The price, analytical vega and AAD path retain the Gaussian tail
+beyond ten standard deviations, subject to floating-point underflow.
 
 ### Black vs. Bachelier: When to Use Which
 
@@ -146,7 +151,7 @@ exposed through
 
 Asking `ParameterDerivatives` for any other name throws.
 
-## Implied Volatility by Brent Inversion
+## Implied Volatility Inversion
 
 `Distribution::BlackIV(F, K, type, price, guess)` and
 `Distribution::BachelierIV(...)` invert their respective pricers to recover the
@@ -188,35 +193,40 @@ checks.
 
 ### Bachelier inversion
 
-Bachelier solves directly in the price-unit volatility $\nu$ on an explicit
-finite nonnegative bracket. `BachelierIV` first requires finite forward, strike,
+`BachelierIV` requires finite forward, strike,
 price, guess, represented moneyness $F-K$, and intrinsic value. A price below
-intrinsic is rejected; a price exactly at intrinsic returns $\nu=0$.
+intrinsic is rejected. A price exactly at intrinsic returns $\nu=0$.
 
-The lower endpoint is $\nu=0$. The initial positive upper endpoint is
+For ordinary quotes, the solver uses a near-the-money approximation to
+start up to six Newton trials with analytic vega. Each trial is checked
+against the original pricing function. Deep tails, large inputs and
+unsuccessful trials fall back to a finite bracket for $\nu$.
 
-$$
-\max\left(0.01,\,|F-K|,\,\text{price},\,g\;\text{when }g>0\right).
-$$
+The bracket starts at $\nu=0$. For $S=\max(|F-K|,p)$, the initial upper
+endpoint is $S$ unless the supplied guess lies in $(S,4S]$, in which case
+the solver uses the guess. At $\nu=4S$ even the out-of-the-money leg is
+worth at least $S$ since $4\varphi(1/4)-1/2 > 1$. The solver therefore
+needs at most two doublings. It caps the last endpoint at the largest
+finite double and raises a DAL exception if the interval still fails to
+bracket the price or if a price or residual is non-finite.
 
-If this endpoint does not bracket the root, the implementation doubles it for at
-most 1024 expansions while checking the endpoint, option price, and residual for
-finiteness. Expansion stops when the residual changes sign or when a finite
-bracket cannot be formed; overflow or bracket exhaustion raises a DAL exception.
-`BracketedBrent_` then performs at most 100 solve iterations without evaluating a
-negative volatility.
+For upper endpoint $U$, `BracketedBrent_` works on $\nu/U$ with residual
+$(V(\nu)-p)/U$. Direct sign comparisons keep tiny residuals from losing
+their sign through multiplication. Non-finite interpolation trials fall
+back to bisection.
 
-The Bachelier volatility-coordinate tolerance is
+Every accepted endpoint or trial must reproduce the quoted premium $p$ in
+the original price units. The absolute error limit is
+$\min(q/4,\max(10^{-10}q,\epsilon p))$ with $q=p-\text{intrinsic}$ and
+double-precision machine epsilon $\epsilon$. After 100 unsuccessful Brent trials
+the solve raises a DAL exception. The result is invariant under common
+shifts of forward and strike that preserve the represented difference $F-K$.
 
-$$
-10^{-10}\max(1,|F-K|,\text{price}),
-$$
-
-and the price-residual tolerance is
-$10^{-10}\max(1,\text{price})$. These scales depend on represented moneyness and
-price, not on the absolute level of $F$ or $K$. Consequently a common shift of
-forward and strike leaves the inversion unchanged whenever floating-point
-representation preserves $F-K$.
+For example, a call with $F=0$, $K=0.06$ and $\nu=0.01$ has a premium of
+approximately $1.56357\times10^{-12}$. A zero reprice would lose the entire
+time value and fails the acceptance check. If an in-the-money premium rounds
+to intrinsic, the zero-volatility convention applies because the quote no
+longer encodes a positive time value.
 
 The annualized implied-volatility helpers in `vanilla.hpp`,
 `Dal::AAD::BlackScholesIVol(spot, K, prem, T)` and `Dal::AAD::BachelierIVol(...)`, hard-code

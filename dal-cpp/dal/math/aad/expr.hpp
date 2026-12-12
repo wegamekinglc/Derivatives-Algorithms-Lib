@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #include <dal/math/specialfunctions.hpp>
 #include <dal/platform/host.hpp>
@@ -97,9 +98,20 @@ namespace Dal::AAD {
     struct OPPow_ {
         FORCE_INLINE static double Eval(double l, double r) { return std::pow(l, r); }
 
-        FORCE_INLINE static double LeftDerivative(double l, double r, double v) { return r * v / l; }
+        FORCE_INLINE static double LeftDerivative(double l, double r, double v) {
+            if (l != 0.0)
+                return r * v / l;
+            // At zero only nonnegative integer powers have a two-sided real base derivative.
+            if (!std::isfinite(r) || r < 0.0 || std::trunc(r) != r)
+                return std::numeric_limits<double>::quiet_NaN();
+            return r == 1.0 ? 1.0 : 0.0;
+        }
 
-        FORCE_INLINE static double RightDerivative(double l, double r, double v) { return std::log(l) * v; }
+        FORCE_INLINE static double RightDerivative(double l, double r, double v) {
+            if (l == 0.0)
+                return r > 0.0 && std::isfinite(r) ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+            return std::log(l) * v;
+        }
     };
 
     struct OPMax_ {
@@ -262,13 +274,13 @@ namespace Dal::AAD {
     struct OPPowDL_ {
         FORCE_INLINE static double Eval(double r, double d) { return std::pow(d, r); }
 
-        FORCE_INLINE static double Derivative(double r, double v, double d) { return std::log(d) * v; }
+        FORCE_INLINE static double Derivative(double r, double v, double d) { return OPPow_::RightDerivative(d, r, v); }
     };
 
     struct OPPowDR_ {
         FORCE_INLINE static double Eval(double r, double d) { return std::pow(r, d); }
 
-        FORCE_INLINE static double Derivative(double r, double v, double d) { return d * v / r; }
+        FORCE_INLINE static double Derivative(double r, double v, double d) { return OPPow_::LeftDerivative(r, d, v); }
     };
 
     struct OPMaxD_ {

@@ -107,8 +107,9 @@ $$
 \tau_i=\mathrm{YearFrac}(t_0,t_i), \qquad \ell_i=-z_i\tau_i,
 $$
 
-with the implicit anchor ordinate $\ell_0=0$. The mapped ordinates are evaluated by the
-same `LogDfInterpolation_` implementation as `LOG_DISCOUNT`:
+with the implicit anchor ordinate $\ell_0=0$. The mapped ordinates follow the
+same interpolation and boundary rules as `LOG_DISCOUNT`. Zero-rate curves
+evaluate the weights against the mapped node values on each query.
 
 | `LogDfScheme_`      | Mapped log-DF shape                        | Minimum future zero-rate nodes |
 |---------------------|--------------------------------------------|--------------------------------|

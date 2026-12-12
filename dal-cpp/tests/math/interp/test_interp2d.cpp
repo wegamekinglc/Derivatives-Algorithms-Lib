@@ -3,6 +3,8 @@
 //
 
 #include <gtest/gtest.h>
+#include <dal/math/aad/aad.hpp>
+#include <dal/math/buffercapacity.hpp>
 #include <dal/math/interp/interp2d.hpp>
 #include <dal/platform/platform.hpp>
 
@@ -12,6 +14,44 @@ using Dal::Vector_;
 using Dal::Interp2_;
 using Dal::Handle_;
 using Dal::Interp::NewLinear2;
+
+TEST(InterpTest, TestBilinearReadsOnlyTheBracketingRowsWithoutScratch) {
+    const Vector_<> x{0., 1., 1., 3.};
+    const Vector_<> y{0., 1., 1., 5.};
+    Matrix_<> f(4, 4);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            f(i, j) = 10. * i + j;
+    const auto interp = NewLinear2("repeated", x, y, f);
+    Dal::BufferCapacityBudget_ budget(0);
+    const Dal::BufferCapacityScope_ scope(&budget);
+    ASSERT_DOUBLE_EQ((*interp)(2., 3.), 27.5);
+    ASSERT_DOUBLE_EQ((*interp)(1., 1.), 21.);
+    ASSERT_DOUBLE_EQ((*interp)(-2., 3.), 2.5);
+    ASSERT_DOUBLE_EQ((*interp)(4., -1.), 30.);
+    ASSERT_DOUBLE_EQ((*interp)(0.5, 6.), 8.);
+    ASSERT_EQ(budget.PeakCapacityBytes(), 0);
+}
+
+TEST(InterpTest, TestBilinearActiveOrdinateWeights) {
+    using namespace Dal::AAD;
+    auto* tape = Tape();
+    Clear(*tape);
+    Matrix_<Number_> f(2, 2);
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j)
+            RegisterIndependent(f(i, j), 2. * i + j);
+    NewRecording(*tape);
+    Number_ result = Dal::Interp2DLinearImplX({0., 2.}, {0., 1.}, f, 0.5, 0.75);
+    Adjoint(result) = 1.;
+    PropagateToStart(*tape);
+    ASSERT_DOUBLE_EQ(Value(result), 1.25);
+    ASSERT_DOUBLE_EQ(AdjointValue(f(0, 0)), 0.1875);
+    ASSERT_DOUBLE_EQ(AdjointValue(f(0, 1)), 0.5625);
+    ASSERT_DOUBLE_EQ(AdjointValue(f(1, 0)), 0.0625);
+    ASSERT_DOUBLE_EQ(AdjointValue(f(1, 1)), 0.1875);
+    Clear(*tape);
+}
 
 TEST(InterpTest, TestInterp2LinearRejectsEmptyAxes) {
     ASSERT_THROW(NewLinear2("empty", {}, {}, Matrix_<>()), Dal::Exception_);

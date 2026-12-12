@@ -4,9 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 
 #include <dal/platform/platform.hpp>
+#include <dal/storage/legacyidentity_internal.hpp>
 #include <dal/time/datetime.hpp>
 #include <dal/utilities/exceptions.hpp>
 
@@ -125,6 +127,21 @@ TEST(DateTimeTest, TestDateTimeHour) {
 TEST(DateTimeTest, TestDateTimeMinute) {
     DateTime_ src(Date_(2017, 1, 1), 0.5);
     ASSERT_EQ(Minute(src), 0);
+}
+
+TEST(DateTimeTest, TestWholeMinutesAndAdjacentFractions) {
+    const Date_ date(2025, 1, 1);
+    const auto minuteOfDay = [](const DateTime_& dt) { return 60 * Hour(dt) + Minute(dt); };
+    for (int minute = 0; minute < 1440; ++minute) {
+        const DateTime_ time(date, minute / 60, minute % 60);
+        ASSERT_EQ(minuteOfDay(time), minute);
+        ASSERT_EQ(minuteOfDay(DateTime_(date, std::nextafter(time.Frac(), 1.0))), minute);
+        if (minute > 0)
+            ASSERT_EQ(minuteOfDay(DateTime_(date, std::nextafter(time.Frac(), 0.0))), minute - 1);
+    }
+    const DateTime_ time(date, 0, 13);
+    ASSERT_EQ(TimeString(time), "00:13:00");
+    ASSERT_EQ(LegacyIdentity::DateTimeString(time), "2025-01-01 00:12:59");
 }
 
 TEST(DateTimeTest, TestDateTimeToString) {

@@ -110,6 +110,17 @@ $v$:
 | $\max(l,r)$ | $\mathbb{1}_{l>r}$      | $\mathbb{1}_{r>l}$      |
 | $\min(l,r)$ | $\mathbb{1}_{l<r}$      | $\mathbb{1}_{r<l}$      |
 
+The power row applies to positive bases. With a fixed integer exponent the
+base derivative also applies at negative nonzero bases. At a zero base,
+native first-order `pow` records a base partial of one for exponent one
+and zero for exponent zero or any integer greater than one. The exponent
+partial at a fixed zero base is zero for finite positive exponents. These
+are separate coordinate derivatives. For example, a fractional exponent
+at zero has no two-sided real base derivative, and zero raised to an active
+zero exponent has no exponent derivative. Such partials are non-finite.
+[Forward over reverse](forward-over-reverse.md) requires a smooth domain
+for higher derivatives.
+
 For unary functions with result $v = g(r)$:
 
 | Function               | $g'(r)$                           |

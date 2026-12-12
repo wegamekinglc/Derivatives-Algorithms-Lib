@@ -94,10 +94,9 @@ endif()
 # ---------------------------------------------------------------------------
 # Dependencies: pybind11, Python3, and dal-public
 # ---------------------------------------------------------------------------
-# Find Python3 FIRST so pybind11's internal FindPythonLibsNew reuses the
-# same interpreter and include paths (avoids picking up a system Python
-# without dev headers).
+# Keep pybind11 on the selected interpreter even across vendored/package switches.
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
+set(PYBIND11_FINDPYTHON ON)
 message(STATUS "-- Python3: ${Python3_EXECUTABLE} (version ${Python3_VERSION})")
 
 # Find the package from the selected interpreter first. Python 3.14 needs
