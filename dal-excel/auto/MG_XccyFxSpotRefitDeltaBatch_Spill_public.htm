@@ -1,0 +1,39 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>XccyFxSpotRefitDeltaBatch_Spill</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>XccyFxSpotRefitDeltaBatch_Spill (in Excel: XCCYFXSPOTREFITDELTABATCH.SPILL)</h1>
+Fixed-curve and staged EXACT basis-refitted FX spot deltas in input order
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>trades</td><td>vector of handles</td><td></td><td>Row or column of rate trade handles with optional trailing blanks</td></tr>
+<tr><td>base</td><td>handle of type StorableCrossCurrencyCalibrationResult</td><td></td><td>Staged EXACT result from CALIBRATE.XCCYMARKET</td></tr>
+<tr><td>step</td><td>number</td><td></td><td>Positive absolute domestic-per-foreign spot step smaller than spot</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>spill</td><td>matrix of cells</td><td>Fixed and refitted deltas, refitted minus fixed, and both sides' PVs, residuals and statuses</td></tr>
+</table>
+
+
+
+
+
+

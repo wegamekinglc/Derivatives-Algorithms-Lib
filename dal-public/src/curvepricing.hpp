@@ -4,6 +4,7 @@
 #include <dal/curve/quoteriskprovenance.hpp>
 #include <dal/curve/ratecashflowpricing.hpp>
 #include <dal/curve/xccycalibration.hpp>
+#include <dal/curve/xccyfxspotrefit.hpp>
 #include <dal/curve/xccypricing.hpp>
 
 #include <dal-public/src/curvespec.hpp>

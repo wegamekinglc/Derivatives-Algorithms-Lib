@@ -648,6 +648,12 @@ any consumed curve registered under a component key. XCCY node risk holds
 FX spot fixed. Use `XccyFxSpotDelta` or `XccyFxSpotDeltaBatch` to differentiate
 spot with the curves fixed. [Fixed-curve FX spot Delta](ccy-curves/pricing-calibration.md#fixed-curve-fx-spot-delta)
 
+For fixed basis quotes, `XccyFxSpotRefitDeltaBatch(trades, base, step)`
+accepts a staged `EXACT` XCCY calibration result and an absolute spot
+step. It returns the fixed Delta, the central difference after refitting,
+and refitted minus fixed Delta with both side diagnostics. See
+[FX spot Delta with basis recalibration](ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration).
+
 The first failing gate selects the reason in this order: family (`TRADE_FAMILY_NOT_AAD_ENABLED`),
 requested dependency (`TRADE_DOES_NOT_DEPEND_ON_COMPONENT`), component
 availability (`CURVE_COMPONENT_UNAVAILABLE`), curve representation

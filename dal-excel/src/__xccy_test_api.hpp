@@ -55,6 +55,8 @@ namespace Dal {
                                                  const Vector_<Handle_<Storable_>>& instrumentWrappers,
                                                  const Vector_<Date_>& knotDates,
                                                  const Matrix_<Cell_>& settings,
+                                                 const Cell_& valuationTime,
+                                                 const Handle_<StorableMarketFixingSnapshot_>& fixings,
                                                  Handle_<StorableCrossCurrencyCalibrationResult_>* result);
 
     DAL_EXCEL_TEST_API void XccyCalibrationResult_Get_BasisCurve(const Handle_<StorableCrossCurrencyCalibrationResult_>& result,

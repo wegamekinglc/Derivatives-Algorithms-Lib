@@ -1,5 +1,8 @@
 #pragma once
 
+#include <map>
+#include <memory>
+
 #include <dal/curve/calibration.hpp>
 #include <dal/curve/curveblock.hpp>
 #include <dal/curve/xccyinstrument.hpp>
@@ -8,7 +11,6 @@
 #include <dal/math/vectors.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/time/datetime.hpp>
-#include <map>
 
 namespace Dal {
     namespace Tape {
@@ -108,6 +110,19 @@ namespace Dal {
         bool computeForwardJacobian_ = true;
     };
 
+    struct XccyBasisRefitInputs_ {
+        CrossCurrencyCalibrationSpec_ spec_;
+        CurveJacobianMode_ jacobianMode_;
+        CrossCurrencyMarket_ market_;
+
+        XccyBasisRefitInputs_(const CrossCurrencyCalibrationSpec_& spec, CurveJacobianMode_ mode, const CrossCurrencyMarket_& market)
+            : spec_(spec), jacobianMode_(mode), market_(market) {
+            spec_.valuationTime_ = market.ValuationTime();
+            spec_.collateralCurrency_ = market.CollateralCurrency();
+            spec_.fixings_ = market.Fixings();
+        }
+    };
+
     struct CrossCurrencyCalibrationResult_ {
         CrossCurrencyMarket_ market_;
         std::map<CurrencyPair_, Handle_<DiscountCurve_>> basisCurves_;
@@ -119,6 +134,16 @@ namespace Dal {
                                         const CrossCurrencyFxForwardCurve_& fxForwardCurve,
                                         const CrossCurrencyCalibrationDiagnostics_& diagnostics)
             : market_(market), basisCurves_(basisCurves), fxForwardCurve_(fxForwardCurve), diagnostics_(diagnostics) {}
+
+        [[nodiscard]] const XccyBasisRefitInputs_& RefitInputs() const {
+            REQUIRE(refitInputs_, "FX spot refit requires a staged EXACT calibration result");
+            return *refitInputs_;
+        }
+
+    private:
+        std::shared_ptr<const XccyBasisRefitInputs_> refitInputs_;
+        friend CrossCurrencyCalibrationResult_ CalibrateCrossCurrencyMarket(const CrossCurrencyCalibrationSpec_&,
+                                                                            const CrossCurrencyCalibrationOptions_&);
     };
 
     CrossCurrencyCalibrationResult_ CalibrateCrossCurrencyMarket(const CrossCurrencyCalibrationSpec_& spec);

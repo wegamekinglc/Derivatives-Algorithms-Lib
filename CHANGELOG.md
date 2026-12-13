@@ -18,6 +18,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-13
 
+- Add [batch XCCY spot Delta with basis recalibration](docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration)
+  to C++, Python and Excel. Staged EXACT results now retain their calibration
+  inputs. Rebuild C++ clients for the changed result layout.
 - Share market IV refits across Bermudan and American PDE trades and report
   individual and [weighted portfolio quote risk](docs/methodology/pde/early-exercise.md#portfolio-market-quote-risk)
   in C++, Python and Excel.

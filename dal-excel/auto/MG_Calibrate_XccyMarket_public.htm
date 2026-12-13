@@ -23,6 +23,8 @@ Calibrate a cross-currency basis market from instruments and settings. Returns a
 <tr><td>instruments</td><td>vector of handles</td><td></td><td>Array of cross-currency swap instrument handles (created with CROSSCURRENCYSWAP.NEW)</td></tr>
 <tr><td>knotDates</td><td>vector of dates</td><td></td><td>Knot dates for the basis curve</td></tr>
 <tr><td>settings</td><td>matrix of cells</td><td>yes</td><td>Optional two-column (key,value) settings. Keys: fxSpot, fxForwardCollateral, smoothingWeight, tolerance, fitTolerance, initialGuess, maxEvaluations, maxRestarts, solveMode (EXACT|APPROXIMATE), jacobianMode (ANALYTIC|BUMPED), computeEffJacobianInverse, computeForwardJacobian</td></tr>
+<tr><td>valuationTime</td><td>cell</td><td>yes</td><td>Optional valuation timestamp on today, default midnight</td></tr>
+<tr><td>fixings</td><td>handle of type StorableMarketFixingSnapshot</td><td>yes</td><td>Immutable observations for calibration and spot refits, including trade fixings</td></tr>
 
 </table>
 

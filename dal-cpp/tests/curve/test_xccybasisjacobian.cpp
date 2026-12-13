@@ -1,14 +1,20 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveblock.hpp>
 #include <dal/curve/piecewiseconstant.hpp>
 #include <dal/curve/piecewiselinear.hpp>
+#include <dal/curve/ratecashflowpricing_internal.hpp>
+#include <dal/curve/rateparameterjacobian.hpp>
 #include <dal/curve/xccycalibration.hpp>
+#include <dal/curve/xccyfxspotrefit.hpp>
+#include <dal/curve/xccypricing.hpp>
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/ycimp.hpp>
+#include <dal/curve/ycpwlf.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/storage/_repository.hpp>
@@ -283,7 +289,411 @@ namespace {
             ASSERT_NE(std::string(exception.what()).find(expected), std::string::npos) << exception.what();
         }
     }
+
+    RateTradeDefinition_ RefitTrade(const CrossCurrencyCalibrationSpec_& spec, XccyNotionalMode_ mode) {
+        const auto& instrument = *spec.instruments_.front();
+        auto config = instrument.Config();
+        config.notionalMode_ = mode;
+        const auto [start, end] = instrument.TimeSpan();
+        return {"swap",
+                RateInstrumentType_("XCCY"),
+                instrument.TradeDate(),
+                start,
+                end,
+                config.pair_.domestic_,
+                XccyTradeTerms_{2.0, 0.002, true, false, config}};
+    }
+
+    RatePricingMarket_ PricingMarket(const CrossCurrencyCalibrationResult_& result) {
+        const auto& market = result.market_;
+        return {market.ValuationTime(), market.DomesticCcy(), {}, std::make_shared<CrossCurrencyMarket_>(market), market.Fixings()};
+    }
+
+    void AssertUnchangedSpotRisk(const CrossCurrencyCalibrationResult_& base,
+                                 const RateTradeDefinition_& trade,
+                                 const XccyFxSpotRefitDeltaResult_& before) {
+        const auto rows = XccyFxSpotRefitDeltaBatch({trade}, base, 1e-4);
+        ASSERT_EQ(rows.size(), 1u);
+        const auto& after = rows.front();
+        ASSERT_EQ(before.status_, "OK");
+        ASSERT_EQ(after.status_, "OK");
+        ASSERT_EQ(after.fixed_.delta_, before.fixed_.delta_);
+        ASSERT_EQ(after.refitDelta_, before.refitDelta_);
+        ASSERT_EQ(after.difference_, before.difference_);
+        ASSERT_EQ(after.fixed_.pv_, before.fixed_.pv_);
+        ASSERT_EQ(after.up_.pv_, before.up_.pv_);
+        ASSERT_EQ(after.down_.pv_, before.down_.pv_);
+        ASSERT_EQ(XccyFxSpotDelta(trade, PricingMarket(base)).delta_, before.fixed_.delta_);
+    }
+
+    struct StagedNodeMarket_ {
+        RateTradeDefinition_ trade_;
+        RatePricingMarket_ market_, reference_;
+        std::array<std::shared_ptr<Tape::DiscountPWC_<double>>, 5> curves_;
+    };
+
+    StagedNodeMarket_ MakeStagedNodeMarket() {
+        auto config = MtmConfig();
+        config.notionalMode_ = XccyNotionalMode_::Value_::FIXED;
+        const Date_ today(2025, 1, 16), start(2025, 4, 16), end(2027, 4, 16);
+        const auto curve = [&](const String_& ccy, double rate) {
+            return std::make_shared<Tape::DiscountPWC_<double>>(ccy, ccy, Vector_<Date_>{end}, Vector_<>{rate});
+        };
+        const auto usd = curve("USD", 0.04), usd3m = curve("USD", 0.04), eur = curve("EUR", 0.03), eur3m = curve("EUR", 0.03);
+        const CollateralType_ ois("OIS");
+        const PeriodLength_ tenor("3M");
+        const auto block = [&](const String_& ccy, const auto& discount, const auto& forecast) {
+            return Handle_<CurveBlock_>(
+                new CurveBlock_(ccy, ccy, {{ois, Handle_<DiscountCurve_>(discount)}}, {{tenor, Handle_<DiscountCurve_>(forecast)}}));
+        };
+        CrossCurrencyCalibrationSpec_ spec;
+        spec.today_ = today;
+        spec.basisPair_ = config.pair_;
+        spec.fxSpot_ = 1.10;
+        spec.domesticCurveBlock_ = block("USD", usd, usd3m);
+        spec.foreignCurveBlock_ = block("EUR", eur, eur3m);
+        spec.instruments_ = {Handle_<CrossCurrencySwap_>(new CrossCurrencySwap_(today, start, end, 0.001, config))};
+        spec.knotDates_ = {end};
+        const auto base = CalibrateCrossCurrencyMarket(spec);
+        const auto trade = RefitTrade(spec, config.notionalMode_);
+        auto market = PricingMarket(base);
+        market.curveComponents_ = {{"usd", Handle_<DiscountCurve_>(usd)},         {"usd3m", Handle_<DiscountCurve_>(usd3m)},
+                                   {"eur", Handle_<DiscountCurve_>(eur)},         {"eur3m", Handle_<DiscountCurve_>(eur3m)},
+                                   {"basis", base.basisCurves_.at(config.pair_)}, {"unused", Handle_<DiscountCurve_>(curve("USD", 0.04))}};
+        // Bump the original curves in a separate live market, leaving the calibrated market untouched.
+        const auto basis = curve("USD", Parameters(base, config.pair_).front());
+        auto live = std::make_shared<CrossCurrencyMarket_>(spec.domesticCurveBlock_, spec.foreignCurveBlock_, spec.fxSpot_, DateTime_(today),
+                                                           config.pair_.domestic_);
+        live->SetBasisCurve(Handle_<DiscountCurve_>(basis));
+        auto reference = market;
+        reference.xccyMarket_ = live;
+        return {trade, market, reference, {usd, usd3m, eur, eur3m, basis}};
+    }
+
+    RatePricingMarket_ FrozenComponents(const RatePricingMarket_& market) {
+        auto result = market;
+        const auto& domestic = market.xccyMarket_->DomesticBlock();
+        const auto& foreign = market.xccyMarket_->ForeignBlock();
+        result.curveComponents_["usd"] = domestic.DiscountCurves().at(CollateralType_("OIS"));
+        result.curveComponents_["usd3m"] = domestic.ForwardCurves().at(PeriodLength_("3M"));
+        result.curveComponents_["eur"] = foreign.DiscountCurves().at(CollateralType_("OIS"));
+        result.curveComponents_["eur3m"] = foreign.ForwardCurves().at(PeriodLength_("3M"));
+        return result;
+    }
+
+    void AssertUsdJacobian(const RateTradeDefinition_& trade, const RatePricingMarket_& market, double expected) {
+        const Vector_<RateCurveParameterCoordinate_> axis{{"usd", 0}};
+        const auto risk = RateTradeNodeSensitivities(trade, market, "usd");
+        ASSERT_TRUE(risk.eligible_) << risk.reason_;
+        ASSERT_EQ(risk.gradient_.size(), 1u);
+        ASSERT_NEAR(risk.gradient_[0], expected, 1e-7);
+        const auto descriptor = CaptureRateStructuralJacobian({trade}, market, axis);
+        ASSERT_TRUE(descriptor.Available()) << descriptor.Reason();
+        ASSERT_EQ(descriptor.RowSupport(0), (Vector_<size_t>{0}));
+        const auto dense = RateTradeParameterJacobian({trade}, market, axis);
+        const auto compressed = ExecuteRateStructuralJacobian({trade}, market, PlanRateStructuralJacobian(descriptor));
+        for (const auto* result : {&dense, &compressed}) {
+            ASSERT_NEAR(result->prices_.front().pv_, risk.pv_, 1e-10);
+            ASSERT_NEAR(result->jacobian_(0, 0), risk.gradient_[0], 1e-10);
+            ASSERT_NEAR(result->jacobian_(0, 0), expected, 1e-7);
+        }
+    }
 } // namespace
+
+TEST(XccyFxSpotRefitTest, TestInputComponentsAddressFrozenNodeRisk) {
+    const auto [trade, market, reference, curves] = MakeStagedNodeMarket();
+    const Vector_<String_> keys{"usd", "usd3m", "eur", "eur3m", "basis"};
+    const auto price = PriceRateTrade(trade, market);
+    ASSERT_TRUE(price.succeeded_) << price.error_;
+    ASSERT_EQ(price.dependencyComponentKeys_, keys);
+    ASSERT_EQ(BuildRateCashflowPlan(trade, market).dependencyComponentKeys_, keys);
+    const auto unrelated = RateTradeNodeSensitivities(trade, market, "unused");
+    ASSERT_FALSE(unrelated.eligible_);
+    ASSERT_EQ(unrelated.reason_, "TRADE_DOES_NOT_DEPEND_ON_COMPONENT");
+    const auto cells = RateTradeNodeSensitivitiesBatch({trade}, market, keys);
+    ASSERT_EQ(cells.size(), keys.size());
+    auto direct = market;
+    direct.curveComponents_["usd"] = market.xccyMarket_->DomesticBlock().DiscountCurves().at(CollateralType_("OIS"));
+    ASSERT_EQ(BuildRateCashflowPlan(trade, direct).dependencyComponentKeys_, keys);
+    ASSERT_EQ(RateTradeNodeSensitivities(trade, direct, "usd").gradient_, cells.front().result_.gradient_);
+    size_t i = 0;
+    for (const auto& target : curves) {
+        SCOPED_TRACE(keys[i]);
+        const auto& risk = cells[i].result_;
+        ASSERT_TRUE(risk.eligible_) << risk.reason_;
+        ASSERT_EQ(risk.gradient_.size(), 1u);
+        ASSERT_NEAR(risk.pv_, price.pv_, 1e-10);
+        const Vector_<> bump{1e-6};
+        target->ApplyDX(bump.begin(), 1.);
+        const auto high = PriceRateTrade(trade, reference);
+        ASSERT_EQ(PriceRateTrade(trade, market).pv_, price.pv_);
+        ASSERT_EQ(RateTradeNodeSensitivities(trade, market, keys[i]).gradient_, risk.gradient_);
+        target->ApplyDX(bump.begin(), -2.);
+        const auto low = PriceRateTrade(trade, reference);
+        target->ApplyDX(bump.begin(), 1.);
+        ASSERT_TRUE(high.succeeded_ && low.succeeded_);
+        ASSERT_GT(std::abs(risk.gradient_[0]), 1e-6);
+        ASSERT_NEAR(risk.gradient_[0], (high.pv_ - low.pv_) / (2 * bump[0]), 1e-7);
+        ++i;
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestUsdParameterJacobianWithOriginalAndFrozenHandles) {
+    const auto [trade, market, reference, curves] = MakeStagedNodeMarket();
+    const auto& usd = curves.front();
+    const Vector_<> bump{1e-6};
+    usd->ApplyDX(bump.begin(), 1.);
+    const auto high = PriceRateTrade(trade, reference);
+    usd->ApplyDX(bump.begin(), -2.);
+    const auto low = PriceRateTrade(trade, reference);
+    usd->ApplyDX(bump.begin(), 1.);
+    ASSERT_TRUE(high.succeeded_ && low.succeeded_);
+    const double expected = (high.pv_ - low.pv_) / (2. * bump[0]);
+    ASSERT_GT(std::abs(expected), 1.);
+    const auto frozen = FrozenComponents(market);
+    auto both = frozen;
+    both.curveComponents_["frozen_usd"] = frozen.curveComponents_.at("usd");
+    both.curveComponents_["usd"] = market.curveComponents_.at("usd");
+    AssertUsdJacobian(trade, market, expected);
+    AssertUsdJacobian(trade, both, expected);
+    AssertUsdJacobian(trade, frozen, expected);
+    const Vector_<RateCurveParameterCoordinate_> axis{{"usd", 0}};
+    const auto original = CaptureRateStructuralJacobian({trade}, market, axis);
+    ASSERT_TRUE(SameRateStructuralJacobianStructure(original, CaptureRateStructuralJacobian({trade}, frozen, axis)));
+    ASSERT_FALSE(SameRateStructuralJacobianStructure(original, CaptureRateStructuralJacobian({trade}, both, axis)));
+    auto unrelated = market;
+    unrelated.curveComponents_["usd"] = market.curveComponents_.at("unused");
+    ASSERT_EQ(CaptureRateStructuralJacobian({trade}, unrelated, axis).Reason(), "RATE_STRUCTURAL_UNREGISTERED_CONSUMED_CURVE");
+    ASSERT_THROW(static_cast<void>(RateTradeParameterJacobian({trade}, unrelated, axis)), Exception_);
+    const Vector_<RateCurveParameterCoordinate_> duplicate{{"usd", 0}, {"frozen_usd", 0}};
+    ASSERT_THROW(static_cast<void>(CaptureRateStructuralJacobian({trade}, both, duplicate)), Exception_);
+    ASSERT_THROW(static_cast<void>(RateTradeParameterJacobian({trade}, both, duplicate)), Exception_);
+}
+
+TEST(XccyFxSpotRefitTest, TestUsdParameterJacobianKeepsSingleCurrencyRoute) {
+    auto fixture = MakeStagedNodeMarket();
+    const auto& swap = fixture.trade_;
+    auto& market = fixture.market_;
+    market.curveComponents_["frozen_usd"] = FrozenComponents(market).curveComponents_.at("usd");
+    const auto deposit = [&](const String_& key) {
+        const DepositTradeTerms_ terms{100., 0.05, true, MtmConfig().convention_.domesticIndex_, key};
+        return RateTradeDefinition_{key, RateInstrumentType_("DEPOSIT"), swap.tradeDate_, swap.startDate_, swap.maturityDate_, Ccy_("USD"), terms};
+    };
+    const Vector_<RateTradeDefinition_> trades{swap, deposit("usd"), deposit("frozen_usd")};
+    const Vector_<RateCurveParameterCoordinate_> axis{{"usd", 0}};
+    const auto plan = PlanRateStructuralJacobian(CaptureRateStructuralJacobian(trades, market, axis));
+    const Vector_<> shift{0.01};
+    fixture.curves_.front()->ApplyDX(shift.begin(), 1.);
+    const auto xccy = RateTradeNodeSensitivities(swap, market, "usd");
+    const auto live = RateTradeNodeSensitivities(trades[1], market, "usd");
+    const auto frozen = RateTradeNodeSensitivities(trades[2], market, "frozen_usd");
+    ASSERT_TRUE(xccy.eligible_ && live.eligible_ && frozen.eligible_);
+    ASSERT_NE(live.pv_, frozen.pv_);
+    const auto dense = RateTradeParameterJacobian(trades, market, axis);
+    const auto compressed = ExecuteRateStructuralJacobian(trades, market, plan);
+    const auto single = RateTradeParameterJacobian({trades[1]}, market, axis);
+    ASSERT_NEAR(single.jacobian_(0, 0), live.gradient_.front(), 1e-10);
+    ASSERT_EQ(plan.Descriptor().RowSupport(0), (Vector_<size_t>{0}));
+    ASSERT_EQ(plan.Descriptor().RowSupport(1), (Vector_<size_t>{0}));
+    ASSERT_TRUE(plan.Descriptor().RowSupport(2).empty());
+    for (const auto* result : {&dense, &compressed}) {
+        ASSERT_NEAR(result->prices_[0].pv_, xccy.pv_, 1e-10);
+        ASSERT_NEAR(result->prices_[1].pv_, live.pv_, 1e-10);
+        ASSERT_NEAR(result->prices_[2].pv_, frozen.pv_, 1e-10);
+        ASSERT_NEAR(result->jacobian_(0, 0), xccy.gradient_.front(), 1e-10);
+        ASSERT_NEAR(result->jacobian_(1, 0), live.gradient_.front(), 1e-10);
+        ASSERT_EQ(result->jacobian_(2, 0), 0.);
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestQuoteMutationDoesNotChangeCalibratedRisk) {
+    auto spec = MakeFixture().spec_;
+    const auto swap = std::make_shared<CrossCurrencySwap_>(*spec.instruments_.front());
+    spec.instruments_.front() = Handle_<CrossCurrencySwap_>(swap);
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::FIXED);
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const auto before = XccyFxSpotRefitDeltaBatch({trade}, base, 1e-4);
+    ASSERT_EQ(before.size(), 1u);
+    const auto [start, end] = swap->TimeSpan();
+    *swap = CrossCurrencySwap_(swap->TradeDate(), start, end, swap->MarketRate() + 1e-4, swap->Config());
+    ASSERT_NE(swap->MarketRate(), base.diagnostics_.marketRates_.front());
+    AssertUnchangedSpotRisk(base, trade, before.front());
+}
+
+TEST(XccyFxSpotRefitTest, TestNestedCurveMutationsDoNotChangeCalibratedRisk) {
+    auto spec = MakeFixture().spec_;
+    const auto& knots = spec.knotDates_;
+    const Vector_<> usdRates(knots.size(), 0.02), eurRates(knots.size(), 0.01);
+    const auto usd = std::make_shared<Tape::DiscountPWLF_<double>>("usd", "USD", knots, usdRates, usdRates);
+    const auto eur = std::make_shared<Tape::DiscountPWLF_<double>>("eur", "EUR", knots, eurRates, eurRates);
+    const PiecewiseConstant_ zeroSpread(knots, Vector_<>(knots.size(), 0.0));
+    const Handle_<DiscountCurve_> discount(NewDiscountPWC("usd_ois", "USD", zeroSpread, Handle_<DiscountCurve_>(usd)));
+    const Handle_<DiscountCurve_> forecast(NewDiscountPWC("eur_3m", "EUR", zeroSpread, Handle_<DiscountCurve_>(eur)));
+    spec.domesticCurveBlock_.reset(new CurveBlock_(discount));
+    spec.foreignCurveBlock_.reset(
+        new CurveBlock_("eur", "EUR", spec.foreignCurveBlock_->DiscountCurves(), {{PeriodLength_("3M"), forecast}}, DayBasis_("ACT_360")));
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    ASSERT_EQ(base.market_.ForeignBlock().LiborBasis(), DayBasis_("ACT_360"));
+    auto market = PricingMarket(base);
+    market.curveComponents_ = {{"usd", Handle_<DiscountCurve_>(usd)}, {"eur", Handle_<DiscountCurve_>(eur)}};
+    ASSERT_TRUE(BuildRateCashflowPlan(trade, market).dependencyComponentKeys_.empty());
+    const Vector_<String_> keys{"usd", "eur"};
+    const auto joint = RateCashflowPricingInternal::JointNodeSensitivitiesBatch({trade}, market, keys);
+    ASSERT_EQ(joint.size(), keys.size());
+    for (const auto& cell : joint) {
+        ASSERT_TRUE(cell.result_.eligible_) << cell.result_.reason_;
+        ASSERT_TRUE(std::any_of(cell.result_.gradient_.begin(), cell.result_.gradient_.end(), [](double g) { return std::abs(g) > 1e-6; }));
+    }
+    const auto before = XccyFxSpotRefitDeltaBatch({trade}, base, 1e-4);
+    ASSERT_EQ(before.size(), 1u);
+    for (const auto& curve : {usd, eur}) {
+        const Vector_<> bump(curve->NX(), 1e-4);
+        curve->ApplyDX(bump.begin(), 1.0);
+        AssertUnchangedSpotRisk(base, trade, before.front());
+        const auto after = RateCashflowPricingInternal::JointNodeSensitivitiesBatch({trade}, market, keys);
+        ASSERT_EQ(after.size(), joint.size());
+        for (size_t i = 0; i < joint.size(); ++i)
+            ASSERT_EQ(after[i].result_.gradient_, joint[i].result_.gradient_);
+        curve->ApplyDX(bump.begin(), -1.0);
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestReferenceBackedBlockRetainsCurveAndDayBasis) {
+    auto spec = MakeFixture().spec_;
+    const auto usd = MakeFlatCurve("usd", "USD", spec.today_, 0.02);
+    spec.domesticCurveBlock_.reset(new CurveBlock_(*usd, DayBasis_("ACT_360")));
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    ASSERT_EQ(base.market_.DomesticBlock().LiborBasis(), DayBasis_("ACT_360"));
+    const auto& curve = base.market_.DomesticDiscountCurve(CollateralType_(CollateralType_::Value_::OIS));
+    ASSERT_NE(&curve, usd.get());
+    ASSERT_EQ(curve(spec.today_, spec.knotDates_.back()), (*usd)(spec.today_, spec.knotDates_.back()));
+    const auto rows = XccyFxSpotRefitDeltaBatch({RefitTrade(spec, XccyNotionalMode_::Value_::FIXED)}, base, 1e-4);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows.front().status_, "OK") << rows.front().fixed_.error_;
+}
+
+TEST(XccyFxSpotRefitTest, TestTwoCalibrationsMatchIndependentRepricing) {
+    const auto spec = MakeFixture().spec_;
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const Vector_<RateTradeDefinition_> trades = {RefitTrade(spec, XccyNotionalMode_::Value_::FIXED),
+                                                  RefitTrade(spec, XccyNotionalMode_::Value_::RESETTABLE),
+                                                  RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET)};
+    constexpr double H = 1e-4;
+    const int before = CurveCalibrationInvocationCount();
+    const auto rows = XccyFxSpotRefitDeltaBatch(trades, base, H);
+    ASSERT_EQ(CurveCalibrationInvocationCount() - before, 2);
+    ASSERT_EQ(rows.size(), trades.size());
+    const auto half = XccyFxSpotRefitDeltaBatch(trades, base, H / 2);
+    ASSERT_EQ(half.size(), trades.size());
+    auto bumped = spec;
+    bumped.fxSpot_ += H;
+    const auto up = CalibrateCrossCurrencyMarket(bumped);
+    bumped.fxSpot_ = spec.fxSpot_ - H;
+    const auto down = CalibrateCrossCurrencyMarket(bumped);
+    for (size_t i = 0; i < trades.size(); ++i) {
+        const auto& row = rows[i];
+        const auto fixed = XccyFxSpotDelta(trades[i], PricingMarket(base));
+        ASSERT_TRUE(fixed.delta_) << fixed.error_;
+        ASSERT_EQ(row.fixed_.delta_, fixed.delta_);
+        ASSERT_EQ(row.up_.status_, "OK") << row.up_.error_;
+        ASSERT_EQ(row.down_.status_, "OK") << row.down_.error_;
+        ASSERT_EQ(row.up_.maxAbsResidual_, up.diagnostics_.maxAbsResidual_);
+        ASSERT_EQ(row.down_.maxAbsResidual_, down.diagnostics_.maxAbsResidual_);
+        ASSERT_LE(*row.up_.maxAbsResidual_, spec.tolerance_);
+        ASSERT_LE(*row.down_.maxAbsResidual_, spec.tolerance_);
+        const auto high = PriceRateTrade(trades[i], PricingMarket(up));
+        const auto low = PriceRateTrade(trades[i], PricingMarket(down));
+        ASSERT_TRUE(high.succeeded_) << high.error_;
+        ASSERT_TRUE(low.succeeded_) << low.error_;
+        const double expected = (high.pv_ - low.pv_) / (2 * H);
+        ASSERT_TRUE(row.refitDelta_);
+        ASSERT_TRUE(row.difference_);
+        ASSERT_NEAR(*row.refitDelta_, expected, 1e-9);
+        ASSERT_NEAR(*row.difference_, expected - *fixed.delta_, 1e-9);
+        ASSERT_TRUE(half[i].refitDelta_);
+        ASSERT_NEAR(*row.refitDelta_, *half[i].refitDelta_, 2e-6);
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestOneSideExhaustsEvaluationBudget) {
+    auto fixture = MakeFixture();
+    auto& spec = fixture.spec_;
+    constexpr double H = 1e-4;
+    // The down shock returns to the quoted market. Only the up shock needs a second evaluation.
+    spec.initialGuessPerNode_ = fixture.trueParameters_;
+    spec.maxEvaluations_ = 1;
+    spec.fxSpot_ += H;
+    spec.tolerance_ = 1.1 * ResidualStats(Residuals(spec, fixture.trueParameters_)).maxAbsResidual_;
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    const int before = CurveCalibrationInvocationCount();
+    const auto rows = XccyFxSpotRefitDeltaBatch({trade, trade}, base, H);
+    ASSERT_EQ(CurveCalibrationInvocationCount() - before, 2);
+    ASSERT_EQ(rows.size(), 2u);
+    for (const auto& row : rows) {
+        ASSERT_EQ(row.status_, "REFIT_FAILED");
+        ASSERT_TRUE(row.fixed_.delta_);
+        ASSERT_EQ(row.fixed_.delta_, XccyFxSpotDelta(trade, PricingMarket(base)).delta_);
+        ASSERT_EQ(row.up_.status_, "NOT_CONVERGED");
+        ASSERT_FALSE(row.up_.error_.empty());
+        ASSERT_FALSE(row.up_.pv_);
+        ASSERT_FALSE(row.up_.maxAbsResidual_);
+        ASSERT_EQ(row.down_.status_, "OK");
+        ASSERT_TRUE(row.down_.pv_);
+        ASSERT_TRUE(row.down_.maxAbsResidual_);
+        ASSERT_LE(*row.down_.maxAbsResidual_, spec.tolerance_);
+        ASSERT_FALSE(row.refitDelta_);
+        ASSERT_FALSE(row.difference_);
+    }
+}
+
+TEST(XccyFxSpotRefitTest, TestResetAtValuationUsesCapturedSnapshotOnBothSides) {
+    const auto fixture = MakeFixture();
+    auto spec = fixture.spec_;
+    auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    trade.tradeDate_ = trade.startDate_ = Date_(2024, 10, 16);
+    auto& config = std::get<XccyTradeTerms_>(trade.terms_).config_;
+    config.fxReset_.fixingHour_ = 9;
+    const auto plan = BuildXccyCashflowPlan(trade.startDate_, trade.maturityDate_, config);
+    ASSERT_EQ(plan.resets_.front().fxFixingTime_, spec.valuationTime_);
+    auto history = fixture.fixingValues_;
+    for (const auto& fixing : RequiredHistoricalFixings(plan, spec.valuationTime_))
+        history[fixing.indexName_][fixing.fixingTime_] = 0.03;
+    Vector_<> deltas;
+    for (bool known : {false, true}) {
+        if (known)
+            history[FxIndexName(config.pair_)][spec.valuationTime_] = 1.35;
+        spec.fixings_ = Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_(history));
+        const auto base = CalibrateCrossCurrencyMarket(spec);
+        constexpr double H = 1e-4;
+        const auto rows = XccyFxSpotRefitDeltaBatch({trade}, base, H);
+        ASSERT_EQ(rows.size(), 1u);
+        const auto& row = rows.front();
+        ASSERT_EQ(row.status_, "OK") << row.fixed_.error_ << row.up_.error_ << row.down_.error_;
+        for (double bump : {H, -H}) {
+            auto shifted = spec;
+            shifted.fxSpot_ += bump;
+            const auto expected = PriceRateTrade(trade, PricingMarket(CalibrateCrossCurrencyMarket(shifted)));
+            ASSERT_TRUE(expected.succeeded_) << expected.error_;
+            ASSERT_EQ((bump > 0 ? row.up_ : row.down_).pv_, expected.pv_);
+        }
+        ASSERT_TRUE(row.refitDelta_);
+        deltas.push_back(*row.refitDelta_);
+    }
+    ASSERT_GT(std::abs(deltas[0] - deltas[1]), 1.);
+}
+
+TEST(XccyFxSpotRefitTest, TestInvalidStepsAndEmptyBatchDoNotRefit) {
+    const auto spec = MakeFixture().spec_;
+    const auto base = CalibrateCrossCurrencyMarket(spec);
+    const auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::FIXED);
+    const int before = CurveCalibrationInvocationCount();
+    ASSERT_TRUE(XccyFxSpotRefitDeltaBatch({}, base, 1e-4).empty());
+    for (double step : {0., -1e-4, spec.fxSpot_, 1e-30, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
+        ASSERT_THROW(XccyFxSpotRefitDeltaBatch({trade}, base, step), Exception_);
+    ASSERT_EQ(CurveCalibrationInvocationCount(), before);
+}
 
 TEST(XccyBasisJacobianTest, TestAnalyticMatchesCentralDifferenceIncludingHistoricalResetRow) {
     const auto fixture = MakeFixture();
@@ -434,6 +844,13 @@ TEST(XccyBasisJacobianTest, TestOmittedSnapshotCapturesRequiredGlobalFixingsOnce
     ASSERT_TRUE(capturedResult.market_.Fixings());
     ASSERT_NO_FATAL_FAILURE(AssertCapturedFixingsAndReplaceGlobals(capturedResult.market_.Fixings(), fixture.fixingValues_));
     ASSERT_NO_FATAL_FAILURE(AssertSnapshotFixings(capturedResult.market_.Fixings(), fixture.fixingValues_));
+
+    const auto trade = RefitTrade(fixture.spec_, XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    const auto captured = XccyFxSpotRefitDeltaBatch({trade}, capturedResult, 1e-4);
+    const auto supplied = XccyFxSpotRefitDeltaBatch({trade}, explicitResult, 1e-4);
+    ASSERT_EQ(captured.front().status_, "OK");
+    ASSERT_EQ(captured.front().up_.pv_, supplied.front().up_.pv_);
+    ASSERT_EQ(captured.front().down_.pv_, supplied.front().down_.pv_);
 
     const auto* explicitBasis = dynamic_cast<const Tape::DiscountPWC_<double>*>(explicitResult.basisCurves_.at(fixture.spec_.basisPair_).get());
     const auto* capturedBasis = dynamic_cast<const Tape::DiscountPWC_<double>*>(capturedResult.basisCurves_.at(fixture.spec_.basisPair_).get());
