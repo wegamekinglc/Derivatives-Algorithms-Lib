@@ -58,15 +58,15 @@ The runner reports missing APIs as errors.
 
 ## Workload alignment
 
-| Native target            | Python cases | Full workload and timing boundary                                                                                                                                               |
-|--------------------------|--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `rng_perf`               | 4            | 100,000 paths × 10 dimensions; Sobol normal fast, normal precise with polish, uniform, and MRG32 normal; fresh generator and output matrix each invocation                      |
-| `script_perf`            | 1            | Same three-year weekly barrier event table; `Product_New` + `Product_DebugJson`, including frontend construction, indexing and JSON serialization                               |
-| `script_mc_perf`         | 36           | Twelve native-aligned double/AAD cases, sixteen MC comparisons, six market-grid cases and two Frozen LSMC second-order cases |
-| `curve_calibration_perf` | 33           | 21 native-aligned representation/Jacobian/diagnostic cases, existing multi-curve comparisons/audits, plus actual generic joint calibration at N5/N16                           |
-| `xccy_perf`              | 12           | Eight native-aligned joint/staged/Jacobian/diagnostic cases plus staged and joint XCCY comparisons at 5/15 quotes per block                                                     |
-| `rate_risk_perf`         | 21           | 120-IRS batch and 240 single-component calls; five-year OIS; 24-XCCY batch; nine quote portfolios; six generic-joint portfolios; 32/256-IRS AAD node DV01                       |
-| `quote_risk_perf`        | 9            | Single, joint XCCY and staged provenance at N=8/16; additional generic joint provenance at total N=5/10/16                                                                      |
+| Native target            | Python cases | Full workload and timing boundary                                                                                                                          |
+|--------------------------|--------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `rng_perf`               | 4            | 100,000 paths × 10 dimensions; Sobol normal fast, normal precise with polish, uniform, and MRG32 normal; fresh generator and output matrix each invocation |
+| `script_perf`            | 1            | Same three-year weekly barrier event table; `Product_New` + `Product_DebugJson`, including frontend construction, indexing and JSON serialization          |
+| `script_mc_perf`         | 36           | Twelve native-aligned double/AAD cases, sixteen MC comparisons, six market-grid cases and two Frozen LSMC second-order cases                               |
+| `curve_calibration_perf` | 33           | 21 native-aligned representation/Jacobian/diagnostic cases, existing multi-curve comparisons/audits, plus actual generic joint calibration at N5/N16       |
+| `xccy_perf`              | 12           | Eight native-aligned joint/staged/Jacobian/diagnostic cases plus staged and joint XCCY comparisons at 5/15 quotes per block                                |
+| `rate_risk_perf`         | 21           | 120-IRS batch and 240 single-component calls; five-year OIS; 24-XCCY batch; nine quote portfolios; six generic-joint portfolios; 32/256-IRS AAD node DV01  |
+| `quote_risk_perf`        | 9            | Single, joint XCCY and staged provenance at N=8/16; additional generic joint provenance at total N=5/10/16                                                 |
 
 All these target mappings are marked `partial`: the timed boundary is the Python
 interface, and some native-only subcases remain inaccessible. This is not a claim
@@ -130,7 +130,8 @@ outside timing and result destruction after each timer. They are not directly
 comparable with `timeit` measurements that include destruction and calibrated
 inner loops. Sample two rounds of ten alternating fresh processes per side with
 distinct output directories, record module/harness hashes, and report noise and
-paired support. New rows remain informational. Python traced bytes, native
+paired support. These focused runs are informational. The scheduled comparison
+includes these cases in the full suite. Python traced bytes, native
 tracked capacity and whole-process RSS describe separate allocation scopes;
 none establishes real Excel OPER/Office conversion cost.
 
@@ -202,7 +203,7 @@ Native targets without direct Python kernel timing are listed individually by
 | Coverage                          | Native targets                                                                                                                             |
 |-----------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------|
 | Indirect through another workload | `tape_perf`, `jacobian_perf`, `interp_perf`, `krylov_perf`, `specialfunctions_perf`, `ycinstrument_perf`, `threadpool_perf`, `stacks_perf` |
-| No corresponding bound operation  | `matrix_perf`, `pde_perf`, `banded_perf`, `cholesky_perf`, `black_perf`, `iv_brent_perf`                                                   |
+| No corresponding bound operation  | `matrix_perf`, `pde_perf`, `json_perf`, `banded_perf`, `cholesky_perf`, `black_perf`, `iv_brent_perf`                                      |
 
 Additional gaps within covered families include isolated script preprocessing and
 parsing, direct BrownianBridge/IRN RNG fills, XCCY precompute/price/reset-aware and
@@ -247,7 +248,7 @@ runner exits nonzero. Reusing an output directory replaces its previous report.
 
 Standalone runner measurements are informational. Python and C++ results have
 different boundaries and must not be divided into a claimed language overhead
-ratio. The Python CI gate below compares Python base/head runs separately from
+ratio. The scheduled Python gate below compares Python base/head runs separately from
 the native nine-target gate. For manual comparisons,
 retain separate output directories, use equivalent Release builds and workloads,
 record both module hashes, fix thread settings, and interleave repeated processes
@@ -261,12 +262,18 @@ repository's Python 3.9 syntax gate includes benchmark sources.
 
 ## CI regression gate
 
-The Linux `Benchmarks` job builds both the PR base (or pre-push commit on `master`)
-and the tested revision as independent Release builds with Python bindings enabled.
-Both use the same CPython 3.13 interpreter, compiler, AAD backend, native architecture
-flags and `DAL_NUM_THREADS=4`. The job verifies each revision's correctness tests
-against its own native module, then the shared head benchmark workloads against
-both modules before measuring performance.
+The [Scheduled Benchmarks workflow](../../.github/workflows/benchmarks.yml)
+runs on `master` at 06:00 and 18:00 Asia/Shanghai. A manual dispatch with
+`mode=scheduled` runs the same suite on the selected revision. The
+`Linux benchmarks` job compares that revision (`HEAD`) with its first parent
+(`HEAD^1`) independently of push and pull request CI.
+
+Both Release builds use the same CPython 3.13 interpreter, compiler, AAD backend,
+native architecture flags and `DAL_NUM_THREADS=4`. The head Python test suite
+must pass on the head module. Both modules must pass the head revision's
+[benchmark tests](../tests/test_benchmarks.py) before timing. Failures in
+the baseline's own historical test suite produce a warning. Its output and
+exit status are retained in `python-baseline-tests/`.
 
 The [paired Python gate](../../.github/scripts/check_python_benchmark_regressions.py)
 runs the complete head workload suite on **both** native modules. Each fresh process
@@ -293,8 +300,9 @@ A/B gate retains its own verdict and eligible byte-identical native-module retry
 For build isolation, identity checks and report fields, see the
 [Python A/A timing controls](../../.codex/references/benchmark-workflow.md#python-aa-timing-controls).
 
-The artifact also retains both built `dal` packages under `python-reproduction`
-for reproduction with the recorded CI interpreter, platform and native CPU flags.
+On a Python A/B failure the job also saves both built `dal` packages under
+`python-reproduction/` for use with the recorded interpreter, platform and
+native CPU flags.
 
 The same head benchmark code and workload metadata must be used for both sides,
 including when the base predates this benchmark suite. Every case in the complete
@@ -305,13 +313,10 @@ incorrect/ineligible result, unexpected package path, changed binary or suite ha
 different workload/configuration, timeout, or incomplete sample set fails the gate.
 There is no smoke-mode or case-filter option in the gate.
 
-Because the gate fails closed on a missing base API, a pull request cannot add a
-Python API and its benchmark case together: the base library predates the API, so
-the head suite's worker exits non-zero against it. Land the API first (without the
-benchmark), then add the benchmark case in a follow-up pull request. The failure
-names the missing API: the retained `worker.log` shows the worker's
-`AttributeError: module 'dal' has no attribute '<name>'` alongside the
-`Python benchmark worker exited` message.
+If a case needs a new API, make the API available in the comparison baseline
+before adding the case to the timed inventory. Otherwise the head suite can
+fail against the first parent before collecting samples. Check `worker.log`
+for the missing attribute when the report says `Python benchmark worker exited`.
 
 To reproduce it after creating two independent, equivalently configured workspace
 Release builds with `DAL_BUILD_PYTHON=ON` and the same `Python3_EXECUTABLE`, run from
@@ -324,7 +329,7 @@ DAL_NUM_THREADS=4 python3 .github/scripts/check_python_benchmark_regressions.py 
   --base-root /path/to/base-build \
   --head-root /path/to/head-build \
   --output-dir benchmark-results/python-paired \
-  --samples 10 --confirmation-rounds 2 --threshold-percent 4
+  --samples 10 --confirmation-rounds 2 --threshold-percent 4 --retry-identical-binaries
 ```
 
 The build-root arguments identify the CMake workspace roots, whose Python packages
@@ -338,13 +343,12 @@ produce a failing gate report; interrupted runs retain `status: running`.
 
 The job appends the comparison to the GitHub Actions summary and uploads all Python
 evidence inside the existing `benchmark-linux-*` artifact for 30 days, including on
-failure. Python and native comparison steps can both report failures, and either
-failure blocks the existing `Linux CI gate`. Windows continues to run the Python
-correctness/smoke workloads through pytest; the paired performance gate is Linux-only.
+failure. The scheduled Linux job requires both comparisons to pass.
+Only Linux runs the paired Python performance gate.
 
 ## Third-party comparison
 
-The Linux `Benchmarks` job also runs 43 workloads against DAL,
+The `Linux benchmarks` job also runs 43 workloads against DAL,
 QuantLib-Python and rateslib. Every supported backend/case pair must execute and pass
 its independent oracle. Only declared unsupported capabilities are reported as
 `unsupported` with a reason and no timings: rateslib equity MC and GSR
@@ -834,8 +838,12 @@ optional final Jacobian and inverse retention is disabled; rateslib retains its
 public solver AD state and status output. These comparisons include differences
 between the available numerical methods. Supported solver failures remain errors.
 
-For the thirteen discount/IRS cases, DAL uses `PriceRateTrades` batches; QuantLib
-and rateslib price instrument lists. All adapters return floats in input order,
+For discount queries, DAL evaluates the curve directly. The
+[DAL adapter](dal_comparisons/dal_adapter.py) uses `PriceRateTrades` for ordinary
+and cold IRS pricing and parallel DV01, `PreparedRateTrades_Get_Prices` for
+prepared and market-update pricing, and `RateTradeNodeSensitivitiesBatch` for
+node DV01. QuantLib and rateslib price instrument lists.
+All adapters return floats in input order,
 including conversion cost. QuantLib's
 `recalculate()` forces every NPV invocation to run its pricing engine. Rateslib's
 public `curve_caching` setting is disabled, so discount queries measure interpolation
