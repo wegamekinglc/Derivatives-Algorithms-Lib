@@ -197,7 +197,7 @@ TEST(AADSharedSecondOrderTest, TestSubtractProductChecksIntermediateBeforeCancel
 }
 
 TEST(AADSharedSecondOrderTest, TestReplayStartsOnlyForProtectionAndPreservesPointwiseRetention) {
-    std::async(std::launch::async, [] {
+    TestSupport::RunOnFreshThread([] {
         const Vector_<> point{2.0};
         const Matrix_<> regular(6, 1, 1.0);
         const auto nativeCold = EvaluateSecondOrder(largeGraph, point, regular).Execution();
@@ -233,11 +233,11 @@ TEST(AADSharedSecondOrderTest, TestReplayStartsOnlyForProtectionAndPreservesPoin
         CheckError([&] { (void)EvaluateSharedSecondOrder(forceRecording, point, regular, {{}, 512}); },
                    Reason::BUDGET_EXCEEDED, Stage::RECORDING, 0);
         EXPECT_EQ(EvaluateSecondOrder(largeGraph, point, regular).Execution().peakTapeBytes_, nativeHot.peakTapeBytes_);
-    }).get();
+    });
 }
 
 TEST(AADSharedSecondOrderTest, TestHotInputAdmissionAndExactColdAndHotCaps) {
-    std::async(std::launch::async, [] {
+    TestSupport::RunOnFreshThread([] {
         const Vector_<> point{2.0};
         const Matrix_<> seed(3, 1, 1.0);
         const auto payload = SecondOrderPayloadBytes(point.size(), seed.Rows());
@@ -253,11 +253,11 @@ TEST(AADSharedSecondOrderTest, TestHotInputAdmissionAndExactColdAndHotCaps) {
                    Reason::BUDGET_EXCEEDED, Stage::VALIDATION);
         CheckError([&] { (void)EvaluateSharedSecondOrder(square, point, Matrix_<>(1, 1, 1.0)); },
                    Reason::INVALID_INPUT, Stage::VALIDATION);
-    }).get();
+    });
 }
 
 TEST(AADSharedSecondOrderTest, TestTwoDirectionsKeepSingleLaneBudgetAndReportActualSweeps) {
-    std::async(std::launch::async, [] {
+    TestSupport::RunOnFreshThread([] {
         const Vector_<> point(15, 2.0);
         Matrix_<> seeds(2, 15, 0.0);
         seeds(0, 0) = 1.0;
@@ -276,12 +276,12 @@ TEST(AADSharedSecondOrderTest, TestTwoDirectionsKeepSingleLaneBudgetAndReportAct
         ASSERT_EQ(single.Execution().peakTapeBytes_, 6 * slotBytes);
         ASSERT_EQ(single.Execution().replayDirections_, 0U);
         CheckError([&] { (void)evaluate(6 * slotBytes - 1); }, Reason::BUDGET_EXCEEDED, Stage::REVERSE);
-    }).get();
+    });
 }
 
 TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsLargerPropagationWithinCap) {
     const auto check = [](int inputs, int rows, size_t cap, size_t width, size_t sweeps) {
-        std::async(std::launch::async, [=] {
+        TestSupport::RunOnFreshThread([=] {
             SCOPED_TRACE(cap);
             SCOPED_TRACE(rows);
             const SecondOrderOptions_ options{{}, cap};
@@ -297,7 +297,7 @@ TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsLargerPropagationWithinCap)
             ASSERT_EQ(work.peakTapeBytes_, std::max(recording, propagation));
             ASSERT_EQ(work.retainedTapeBytes_, propagation);
             ASSERT_EQ(next.DirectionalDerivatives(), Vector_<>(rows, 1.0));
-        }).get();
+        });
     };
     check(27, 2, 2200, 6, 2);
     check(27, 2, 2240, 10, 1);
@@ -307,7 +307,7 @@ TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsLargerPropagationWithinCap)
 
 TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsNodeGrowthWithinCap) {
     for (int rows : {2, 3, 5}) {
-        std::async(std::launch::async, [rows] {
+        TestSupport::RunOnFreshThread([rows] {
             SCOPED_TRACE(rows);
             const SecondOrderOptions_ options{{}, 3000};
             const auto first = EvaluateSharedSecondOrder(identity, Vector_<>(15, 2.0), Matrix_<>(2, 15, 1.0), options);
@@ -322,13 +322,13 @@ TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsNodeGrowthWithinCap) {
             ASSERT_EQ(work.retainedTapeBytes_, work.peakTapeBytes_);
             ASSERT_DOUBLE_EQ(next.Gradient()[0], 4.0);
             ASSERT_DOUBLE_EQ(next.HessianProducts()(rows - 1, 0), 2.0);
-        }).get();
+        });
     }
 }
 
 TEST(AADSharedSecondOrderTest, TestSmallerGraphLeavesRoomForMoreInputsWithinCap) {
     const auto check = [](size_t cap, int initial, int previousNodes, int inputs, int nodes, int rows) {
-        std::async(std::launch::async, [=] {
+        TestSupport::RunOnFreshThread([=] {
             SCOPED_TRACE(cap);
             const auto evaluate = [cap](int width, int count, int directions) {
                 const auto sum = [count](const auto& x) {
@@ -347,7 +347,7 @@ TEST(AADSharedSecondOrderTest, TestSmallerGraphLeavesRoomForMoreInputsWithinCap)
             ASSERT_EQ(result.DirectionalDerivatives(), Vector_<>(rows, nodes + 1.0));
             ASSERT_DOUBLE_EQ(result.Gradient()[0], nodes + 1.0);
             ASSERT_DOUBLE_EQ(result.HessianProducts()(rows - 1, 0), 0.0);
-        }).get();
+        });
     };
     check(3000, 15, 1, 15, 0, 3);
     check(12000, 130, 65, 150, 50, 2);
