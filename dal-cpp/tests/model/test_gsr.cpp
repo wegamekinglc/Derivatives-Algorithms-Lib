@@ -240,12 +240,12 @@ TEST(ModelTest, TestGsrSwapObservationsFitNodeBudget) {
 }
 
 TEST(ModelTest, TestGsrFusedRecursionFitsNodeBudget) {
-    for (const auto& test : {std::pair<size_t, size_t>{1, 1150}, {3, 1200}, {4, 1500}})
+    for (const auto& test : {std::pair<size_t, size_t>{1, 950}, {2, 970}, {3, 990}, {4, 1010}})
         ASSERT_NO_FATAL_FAILURE(CheckGsrSwapNodeBudget(test.first, test.second));
 }
 
 TEST(ModelTest, TestGsrStateEvolutionFitsNodeBudget) {
-    for (const auto& test : {std::pair<size_t, size_t>{1, 60}, {3, 100}})
+    for (const auto& test : {std::pair<size_t, size_t>{1, 60}, {3, 100}, {4, 110}})
         ASSERT_NO_FATAL_FAILURE(CheckGsrSwapNodeBudget(test.first, test.second, false));
 }
 

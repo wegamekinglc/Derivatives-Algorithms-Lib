@@ -626,7 +626,7 @@ namespace Dal::AAD {
         }
 
         void AdvancePath(const Step_& step, const double* gaussian, T_* state, T_* logNumeraire) const {
-            WithSmallFactorCount<1>(
+            WithSmallFactorCount<1, 4>(
                 NumFactors(),
                 [&](auto count) {
                     *logNumeraire -= Accumulate<decltype(count)::value>(
@@ -657,8 +657,18 @@ namespace Dal::AAD {
                         return (observation.scale_ * price(observation.start_) / price(observation.end_) - 1.0) / observation.accrual_;
                     else {
                         T_ annuity(0.0), floating(0.0);
-                        for (const auto& coupon : observation.fixed_)
-                            annuity += coupon.accrual_ * price(coupon.payment_);
+                        const auto fixedAmount = [&](size_t i) {
+                            const auto& coupon = observation.fixed_[i];
+                            return coupon.accrual_ * price(coupon.payment_);
+                        };
+                        size_t first = 0;
+                        if constexpr (std::is_same_v<T_, Number_>) {
+                            constexpr size_t BLOCK = 4;
+                            for (; observation.fixed_.size() - first >= BLOCK; first += BLOCK)
+                                annuity = Accumulate<BLOCK>(annuity, [&](size_t i) { return fixedAmount(first + i); });
+                        }
+                        for (; first < observation.fixed_.size(); ++first)
+                            annuity += fixedAmount(first);
                         REQUIRE(Value(annuity) > 0.0, "InvalidGSRObservation: non-positive swap annuity");
                         for (const auto& coupon : observation.floating_)
                             floating = AddCoupon(floating, coupon, price(coupon.fixing_.start_), price(coupon.fixing_.end_), price(coupon.payment_));
