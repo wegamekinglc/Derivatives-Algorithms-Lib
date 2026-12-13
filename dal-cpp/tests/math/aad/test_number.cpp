@@ -3,10 +3,50 @@
 //
 
 #include <gtest/gtest.h>
-#include <dal/platform/platform.hpp>
+
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/statistics.hpp>
+#include <dal/math/aad/tapecapacity.hpp>
+#include <dal/platform/platform.hpp>
 
 using namespace Dal::AAD;
+
+namespace {
+    template <class F_> void CheckRejectedAssignment(const F_& assign) {
+        Clear(*Tape());
+        TapeCapacityBudget_ budget(MeasureTape(*Tape()).capacityBytes_);
+        TapeCapacityScope_ capacity(&budget);
+        Number_ input(1.0);
+        NewRecording(*Tape());
+        Number_ value = input;
+        for (size_t i = 1; i < BLOCK_SIZE; ++i)
+            value = value + 1.0;
+        ASSERT_DOUBLE_EQ(Value(value), static_cast<double>(BLOCK_SIZE));
+#if !defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
+        const auto* binding = &Adjoint(value);
+#endif
+        ASSERT_THROW(assign(&value), Dal::Exception_);
+        ASSERT_DOUBLE_EQ(Value(value), static_cast<double>(BLOCK_SIZE));
+#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
+        ASSERT_THROW(Adjoint(value), Dal::Exception_);
+#else
+        ASSERT_EQ(&Adjoint(value), binding);
+#endif
+        Rewind(*Tape());
+    }
+} // namespace
+
+TEST(AADTest, TestNumberExpressionAssignmentPreservesValueOnCapacityFailure) {
+    CheckRejectedAssignment([](Number_* value) { *value = *value * 2.0 + 1.0; });
+}
+
+TEST(AADTest, TestNumberDoubleAssignmentPreservesValueOnCapacityFailure) {
+    CheckRejectedAssignment([](Number_* value) { *value = 2.0; });
+}
+
+TEST(AADTest, TestNumberRegistrationPreservesValueOnCapacityFailure) {
+    CheckRejectedAssignment([](Number_* value) { RegisterIndependent(*value, 3.0); });
+}
 
 TEST(AADTest, TestNumberAdd) {
 
