@@ -14,6 +14,15 @@ derivative and pointer entries. Multi-result mode also reserves and zeroes the
 node's result-adjoint slots. These allocations use the receiving tape object,
 including for a caller-owned tape.
 
+Each node block holds 4,096 nodes. Appending nodes with `RecordNode` alone
+leaves at most 4,095 unused slots in the last block of a fresh nonempty tape.
+A mark or reverse event at a full block boundary can allocate an empty block
+in advance. Rewind can retain additional blocks for reuse.
+Derivatives and operand pointers each use blocks of 65,536
+entries, and vector adjoints use blocks of 32,768 doubles. `ZeroAdjoints`
+walks the live part of each node block in recording order, clearing the scalar
+slot and, in multi-result mode, all vector lanes.
+
 All arities share the same allocator. The three-input specialization uses
 compiler-specific attributes to prevent inlining the allocation call; it
 does not change the storage or recording rules. A block list
