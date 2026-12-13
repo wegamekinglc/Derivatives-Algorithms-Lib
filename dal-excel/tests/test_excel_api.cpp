@@ -90,7 +90,8 @@ namespace {
         return settings;
     }
 
-    Handle_<StorableCrossCurrencyCalibrationResult_> StagedResult(const Matrix_<Cell_>& settings) {
+    Handle_<StorableCrossCurrencyCalibrationResult_>
+    StagedResult(const Matrix_<Cell_>& settings, const Cell_& time = {}, const Handle_<StorableMarketFixingSnapshot_>& fixings = {}) {
         const Date_ maturity = Today().AddDays(2 * 365);
         const Vector_<Date_> curveKnots{Today(), maturity};
         const Vector_<> flatRates{0.04, 0.04};
@@ -109,11 +110,107 @@ namespace {
         };
 
         Handle_<StorableCrossCurrencyCalibrationResult_> result;
-        Calibrate_XccyMarket(Today(), "USD", "EUR", domestic, foreign, instruments, {maturity}, settings, &result);
+        Calibrate_XccyMarket(Today(), "USD", "EUR", domestic, foreign, instruments, {maturity}, settings, time, fixings, &result);
         return result;
     }
 
     Handle_<StorableCrossCurrencyCalibrationResult_> StagedResult() { return StagedResult(StagedSettings()); }
+
+    Vector_<Handle_<Storable_>> RefitTrades() {
+        Handle_<StorableRateTradeDefinition_> header, trade;
+        RateTradeHeader_New("refit", Today(), Today(), Today().AddDays(730), "USD", &header);
+        RateXccyTrade_New(header, 1., 0.001, true, true, ResettableConfig(), &trade);
+        return {Handle_<Storable_>(trade), Handle_<Storable_>(trade)};
+    }
+
+    void AssertFixedSpillMatchesRefit(const Handle_<StorableRateTradeDefinition_>& trade,
+                                      const Handle_<StorableCrossCurrencyCalibrationResult_>& base,
+                                      const Cell_& valuationTime,
+                                      const Handle_<StorableMarketFixingSnapshot_>& snapshot,
+                                      const Matrix_<Cell_>& refit) {
+        const Handle_<StorableCurveBlock_> domestic(new StorableCurveBlock_(base->spec_.domesticCurveBlock_));
+        const Handle_<StorableCurveBlock_> foreign(new StorableCurveBlock_(base->spec_.foreignCurveBlock_));
+        Handle_<StorableDiscountCurve_> basis;
+        XccyCalibrationResult_Get_BasisCurve(base, &basis);
+        Handle_<StorableRatePricingMarket_> market;
+        RatePricingMarket_New(valuationTime, "USD", {}, {}, snapshot, domestic, foreign, base->spec_.fxSpot_, "USD", basis, &market);
+        Matrix_<Cell_> fixed;
+        XccyFxSpotDelta_Spill(trade, market, &fixed);
+        ASSERT_EQ(fixed.Rows(), 2);
+        ASSERT_EQ(fixed.Cols(), 10);
+        for (int col = 0; col < fixed.Cols(); ++col)
+            ASSERT_EQ(fixed(1, col), refit(1, col)) << col;
+    }
+
+    Matrix_<Cell_> IntradayRefit(int hour, const Cell_& valuationTime, const Cell_& fxFixing = {}) {
+        const Date_ start(2024, 7, 16);
+        Handle_<StorableFxResetConvention_> reset;
+        XccyResetConvention_New(0, "", "Preceding", hour, 0, &reset);
+        Handle_<StorableCrossCurrencySwapConfig_> config;
+        CrossCurrencySwapConfig_New(Pair(), Leg("ACT_365F"), Index("ACT_365F"), Leg("ACT_360"), Index("ACT_365F"), reset, "MARK_TO_MARKET",
+                                    "USD-SOFR-3M", 12, 0, "EUR-ESTR-3M", 12, 0, 110.0, 100.0, &config);
+        Handle_<StorableRateTradeDefinition_> header, trade;
+        RateTradeHeader_New("intraday", start, start, Date_(2026, 1, 16), "USD", &header);
+        RateXccyTrade_New(header, 1., 0.001, true, true, config, &trade);
+
+        Vector_<String_> indices{"USD-SOFR-3M", "EUR-ESTR-3M"};
+        Vector_<Cell_> times(2, Cell_(Date::ToExcel(start) + 0.5));
+        Vector_<> values{0.03, 0.03};
+        if (!Cell::IsEmpty(fxFixing)) {
+            indices.push_back("FX[EUR/USD]");
+            times.push_back(fxFixing);
+            values.push_back(1.35);
+        }
+        Handle_<StorableMarketFixingSnapshot_> snapshot;
+        MarketFixingSnapshot_New(indices, times, values, &snapshot);
+        const auto base = StagedResult(StagedSettings(), valuationTime, snapshot);
+        Matrix_<Cell_> spill;
+        XccyFxSpotRefitDeltaBatch_Spill({Handle_<Storable_>(trade)}, base, 1e-4, &spill);
+        AssertFixedSpillMatchesRefit(trade, base, valuationTime, snapshot, spill);
+        return spill;
+    }
+
+    void AssertSameIntradayRisk(const Matrix_<Cell_>& actual, const Matrix_<Cell_>& expected) {
+        for (int col : {8, 12, 13, 17})
+            ASSERT_EQ(Cell::ToString(actual(1, col)), "OK") << Cell::ToString(actual(1, 9));
+        for (int col : {3, 6, 10, 11, 14, 18})
+            ASSERT_EQ(Cell::ToDouble(actual(1, col)), Cell::ToDouble(expected(1, col)));
+    }
+
+    void AssertMissingIntradayFixing(const Matrix_<Cell_>& spill) {
+        for (int col : {8, 12})
+            ASSERT_EQ(Cell::ToString(spill(1, col)), "MISSING_HISTORICAL_FIXING");
+        for (int col : {13, 17})
+            ASSERT_EQ(Cell::ToString(spill(1, col)), "NOT_PRICED");
+        for (int col : {6, 10, 11, 14, 18})
+            ASSERT_TRUE(Cell::IsEmpty(spill(1, col)));
+    }
+
+    void AssertFraFixingResult(const Handle_<StorableRateTradeDefinition_>& trade,
+                               const Handle_<StorableRatePricingMarket_>& market,
+                               double time,
+                               double serial,
+                               bool fixed) {
+        const auto price = PriceRateTrade(trade->val_, market->val_);
+        Matrix_<Cell_> spill;
+        RateTradeNodeSensitivitiesBatch_Spill({Handle_<Storable_>(trade)}, {"forecast"}, market, &spill);
+        ASSERT_EQ(spill.Rows(), 1);
+        if (time > serial && !fixed) {
+            ASSERT_FALSE(price.succeeded_);
+            ASSERT_EQ(price.missingHistoricalFixings_.size(), 1u);
+            ASSERT_EQ(Cell::ToString(spill(0, 2)), "TRADE_VALIDATION_FAILED");
+            ASSERT_TRUE(Cell::IsEmpty(spill(0, 5)));
+            return;
+        }
+        const double tenor = 90.0 / 365.0;
+        const double df = std::exp(-0.04 * tenor);
+        const bool projected = time < serial || !fixed;
+        ASSERT_TRUE(price.succeeded_) << price.error_;
+        ASSERT_NEAR(price.pv_, projected ? 1e6 * (1. - df) : 0., 1e-8);
+        ASSERT_TRUE(Cell::IsEmpty(spill(0, 2)));
+        ASSERT_NEAR(Cell::ToDouble(spill(0, 3)), price.pv_, 1e-8);
+        ASSERT_NEAR(Cell::ToDouble(spill(0, 5)), projected ? 1e6 * tenor * df : 0., 1e-8);
+    }
 
     Handle_<StorableRateQuoteRiskProvenance_> JointProvenance(const Handle_<StorableJointXccyCalibrationResult_>& result,
                                                               const Cell_& valuationTime) {
@@ -294,6 +391,138 @@ TEST(ExcelApiTest, TestUnknownJointSettingsKeyListsEveryAcceptedKey) {
         for (const char* key : {"domesticCurveName", "basisSmoothingWeight", "solveMode", "jacobianMode", "computeForwardJacobian"})
             ASSERT_NE(message.find(key), std::string::npos) << key << ": " << message;
     }
+}
+
+TEST(ExcelApiTest, TestXccyFxSpotRefitDeltaBatchSpill) {
+    const DateTime_ time(Today(), 11, 0);
+    Handle_<StorableMarketFixingSnapshot_> snapshot;
+    MarketFixingSnapshot_New({"USD-SOFR-3M"}, {Cell_(time)}, {0.0}, &snapshot);
+    const auto base = StagedResult(StagedSettings(), Cell_(time), snapshot);
+    ASSERT_EQ(base->val_.market_.ValuationTime(), time);
+    ASSERT_EQ(base->val_.market_.Fixings(), snapshot->val_);
+    Matrix_<Cell_> spill;
+    XccyFxSpotRefitDeltaBatch_Spill(RefitTrades(), base, 1e-4, &spill);
+    const Vector_<String_> headers{
+        "InstrumentId", "Domestic",           "Foreign",    "Pv",     "PvCurrency", "SpotUnit", "FixedDelta",       "DeltaUnit", "FixedStatus",
+        "FixedError",   "RefitDelta",         "Difference", "Status", "UpStatus",   "UpPv",     "UpMaxAbsResidual", "UpError",   "DownStatus",
+        "DownPv",       "DownMaxAbsResidual", "DownError"};
+    ASSERT_EQ(spill.Rows(), 3);
+    ASSERT_EQ(spill.Cols(), headers.size());
+    for (int col = 0; col < spill.Cols(); ++col) {
+        ASSERT_EQ(Cell::ToString(spill(0, col)), headers[col]);
+        ASSERT_EQ(spill(1, col), spill(2, col));
+    }
+    ASSERT_EQ(Cell::ToString(spill(1, 5)), "USD/EUR");
+    ASSERT_EQ(Cell::ToString(spill(1, 7)), "EUR");
+    for (int col : {8, 12, 13, 17})
+        ASSERT_EQ(Cell::ToString(spill(1, col)), "OK");
+    const double expected = (Cell::ToDouble(spill(1, 14)) - Cell::ToDouble(spill(1, 18))) / 2e-4;
+    ASSERT_NEAR(Cell::ToDouble(spill(1, 10)), expected, 1e-9);
+    ASSERT_NEAR(Cell::ToDouble(spill(1, 11)), expected - Cell::ToDouble(spill(1, 6)), 1e-9);
+    XccyFxSpotRefitDeltaBatch_Spill({}, base, 1e-4, &spill);
+    ASSERT_EQ(spill.Rows(), 1);
+    ASSERT_THROW(XccyFxSpotRefitDeltaBatch_Spill({}, {}, 1e-4, &spill), Exception_);
+}
+
+TEST(ExcelApiTest, TestFraFixingSerialIndependentOfXccyBlocks) {
+    const Date_ end = Today().AddDays(90);
+    const auto usd = DiscountPWCNew("usd", "USD", {end}, {0.04});
+    const Handle_<Storable_> component(new StorableDiscountCurve_(usd));
+    const Handle_<StorableCurveBlock_> domestic(new StorableCurveBlock_(CurveBlockNew(usd)));
+    const Handle_<StorableCurveBlock_> foreign(new StorableCurveBlock_(CurveBlockNew(DiscountPWCNew("eur", "EUR", {end}, {0.03}))));
+    Handle_<StorableRateTradeDefinition_> header, trade;
+    RateTradeHeader_New("fra", Today(), Today(), end, "USD", &header);
+    Handle_<StorableMarketFixingSnapshot_> empty;
+    MarketFixingSnapshot_New({}, {}, {}, &empty);
+    struct MarketInputs_ {
+        Handle_<StorableCurveBlock_> domestic_, foreign_;
+        double fxSpot_;
+        String_ collateral_;
+    };
+    const MarketInputs_ markets[] = {{{}, {}, 0., ""}, {domestic, foreign, 1.10, "USD"}};
+    for (int hour : {10, 11}) {
+        SCOPED_TRACE(hour);
+        Handle_<StorableFixingIdentity_> identity;
+        RateFixingIdentity_New("USD-SOFR", hour, 0, &identity);
+        RateFraTrade_New(header, 1'000'000., 0., true, true, ::Index("ACT_365F"), identity, "forecast", "discount", &trade);
+        const double serial = Date::ToExcel(Today()) + hour / 24.0;
+        Handle_<StorableMarketFixingSnapshot_> zero;
+        MarketFixingSnapshot_New({"USD-SOFR"}, {Cell_(serial)}, {0.0}, &zero);
+        for (double time : {std::nextafter(serial, 0.), serial, std::nextafter(serial, serial + 1.), Date::ToExcel(Today()) + 0.5}) {
+            SCOPED_TRACE(time);
+            for (bool fixed : {false, true}) {
+                SCOPED_TRACE(fixed);
+                for (const auto& inputs : markets) {
+                    SCOPED_TRACE(bool(inputs.domestic_));
+                    Handle_<StorableRatePricingMarket_> market;
+                    RatePricingMarket_New(Cell_(time), "USD", {"forecast", "discount"}, {component, component}, fixed ? zero : empty,
+                                          inputs.domestic_, inputs.foreign_, inputs.fxSpot_, inputs.collateral_, {}, &market);
+                    AssertFraFixingResult(trade, market, time, serial, fixed);
+                }
+            }
+        }
+    }
+}
+
+TEST(ExcelApiTest, TestXccyFxSpotRefitMinuteSerialMatchesNativeFixing) {
+    for (int hour : {10, 11}) {
+        SCOPED_TRACE(hour);
+        const Cell_ native(DateTime_(Today(), hour, 0));
+        const Cell_ serial(Date::ToExcel(Today()) + hour / 24.0);
+        const auto known = IntradayRefit(hour, native, native);
+        const auto projected = IntradayRefit(hour, native);
+        ASSERT_EQ(Cell::ToString(known(1, 12)), "OK") << Cell::ToString(known(1, 9));
+        ASSERT_EQ(Cell::ToString(projected(1, 12)), "OK") << Cell::ToString(projected(1, 9));
+        ASSERT_GT(std::abs(Cell::ToDouble(known(1, 10)) - Cell::ToDouble(projected(1, 10))), 1.);
+        AssertSameIntradayRisk(IntradayRefit(hour, serial, serial), known);
+        AssertSameIntradayRisk(IntradayRefit(hour, serial), projected);
+        const Cell_ noon(Date::ToExcel(Today()) + 0.5);
+        AssertSameIntradayRisk(IntradayRefit(hour, noon, serial), known);
+        AssertMissingIntradayFixing(IntradayRefit(hour, noon));
+    }
+}
+
+TEST(ExcelApiTest, TestXccyFxSpotRefitAdjacentSerialsStayDistinct) {
+    for (int hour : {10, 11}) {
+        SCOPED_TRACE(hour);
+        const double serial = Date::ToExcel(Today()) + hour / 24.0;
+        const Cell_ before(std::nextafter(serial, 0.0)), after(std::nextafter(serial, serial + 1.0));
+        const Cell_ native(DateTime_(Today(), hour, 0));
+        const auto projected = IntradayRefit(hour, native);
+        const auto known = IntradayRefit(hour, native, native);
+        AssertSameIntradayRisk(IntradayRefit(hour, before), projected);
+        AssertSameIntradayRisk(IntradayRefit(hour, before, Cell_(serial)), projected);
+        AssertSameIntradayRisk(IntradayRefit(hour, after, Cell_(serial)), known);
+        AssertMissingIntradayFixing(IntradayRefit(hour, after));
+        for (const auto& adjacent : {before, after}) {
+            AssertSameIntradayRisk(IntradayRefit(hour, Cell_(serial), adjacent), projected);
+            AssertMissingIntradayFixing(IntradayRefit(hour, Cell_(Date::ToExcel(Today()) + 0.5), adjacent));
+        }
+    }
+}
+
+TEST(ExcelApiTest, TestXccyFxSpotRefitDeltaMissingSideIsBlank) {
+    auto spec = StagedResult()->spec_;
+    auto config = spec.instruments_.front()->Config();
+    config.convention_.initialNotionalExchange_ = false;
+    spec.instruments_ = {CrossCurrencySwapNew(Today(), Today(), spec.knotDates_.front(), -0.01, config)};
+    spec.initialGuess_ = 0.0;
+    spec.tolerance_ = 0.015;
+    spec.maxEvaluations_ = 1;
+    const CrossCurrencyCalibrationOptions_ options;
+    const auto fit = CalibrateXccyMarket(spec, options);
+    const Handle_<StorableCrossCurrencyCalibrationResult_> base(
+        new StorableCrossCurrencyCalibrationResult_(fit, spec, options, XccyResultBasisCurve(fit)));
+    Matrix_<Cell_> spill;
+    XccyFxSpotRefitDeltaBatch_Spill(RefitTrades(), base, 0.02, &spill);
+    ASSERT_TRUE(Cell::IsDouble(spill(1, 6)));
+    ASSERT_EQ(Cell::ToString(spill(1, 12)), "REFIT_FAILED");
+    ASSERT_EQ(Cell::ToString(spill(1, 13)), "OK");
+    ASSERT_TRUE(Cell::IsDouble(spill(1, 14)));
+    ASSERT_EQ(Cell::ToString(spill(1, 17)), "NOT_CONVERGED");
+    ASSERT_FALSE(Cell::IsEmpty(spill(1, 20)));
+    for (int col : {10, 11, 18, 19})
+        ASSERT_TRUE(Cell::IsEmpty(spill(1, col)));
 }
 
 TEST(ExcelApiTest, TestStagedCalibrationExposesFrozenSensitivityViews) {

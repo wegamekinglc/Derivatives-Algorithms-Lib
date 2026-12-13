@@ -1072,6 +1072,24 @@ installed in the active environment, run it from the repository root:
 python dal-python/examples/007.xccy_joint_calibration.py
 ```
 
+### XCCY spot Delta with fixed basis quotes
+
+Pass an `EXACT` staged calibration result and a batch of XCCY rate trades.
+Include the trades' observed fixings in the base specification.
+
+```python
+base = dal.CalibrateXccyMarket(spec)
+rows = dal.XccyFxSpotRefitDeltaBatch(trades, base, step=0.0001)
+for row in rows:
+    print(row.fixed.instrument_id, row.fixed.spot_unit, row.fixed.delta_unit,
+          row.fixed.delta, row.refit_delta, row.difference, row.up.status, row.down.status)
+```
+
+The batch shares two basis fits. The difference is refitted minus fixed
+Delta. If either side fails, both `refit_delta` and `difference` are
+`None`. Inspect each side's `error`, `pv` and `max_abs_residual`.
+See [spot units and fixing rules](../docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration).
+
 ## Rate Cashflow Pricing and Node Risk
 
 Typed rate trades price and produce AAD node sensitivities against a

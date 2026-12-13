@@ -38,6 +38,13 @@ consumed by the collateral and tenor configuration, then matches their object
 identity to `market.curveComponents_`. An unused member of a curve block is
 not a dependency. Matching a display name does not establish this identity.
 
+For staged `EXACT` XCCY results, register the original discount and forecast
+handles from the input blocks or their frozen counterparts in the returned
+market. Both address the same frozen nodes. Changing an input curve after
+calibration leaves the calibrated PV and gradients unchanged. For a C++
+block built from a bare curve reference, register the returned block's
+frozen OIS handle.
+
 All seven families require the matching terms alternative and supported curve
 representations. Historical fixings supplied in the immutable snapshot remain
 constants; projected future fixings can contribute curve risk. XCCY FX spot

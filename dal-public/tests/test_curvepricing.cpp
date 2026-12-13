@@ -3,8 +3,27 @@
 #include <type_traits>
 
 #include "jointquoteriskfixture.hpp"
+#include <dal-cpp/benchmarks/rate_risk_perf/quoteriskbenchfixtures.hpp>
 #include <dal-public/src/curvepricing.hpp>
 #include <jointxccyquoteriskfixtures.hpp>
+
+TEST(CurvePricingPublicTest, TestXccyFxSpotRefitDeltaFacade) {
+    using namespace Dal;
+    const auto inputs = RateRiskPerf::MakeStagedXccyProvenanceMaterials(2, CurveJacobianMode_::Value_::BUMPED);
+    const auto& swap = *inputs.spec_.instruments_.front();
+    const auto [start, maturity] = swap.TimeSpan();
+    const XccyTradeTerms_ terms{1., swap.MarketRate(), swap.Config().convention_.spreadOnForeignLeg_, true, swap.Config()};
+    const RateTradeDefinition_ trade{"par", RateInstrumentType_("XCCY"), swap.TradeDate(), start, maturity, Ccy_("USD"), terms};
+    const auto rows = XccyFxSpotRefitDeltaBatch({trade}, *inputs.calibration_, 1e-3);
+    ASSERT_EQ(rows.size(), 1u);
+    const auto& row = rows.front();
+    ASSERT_EQ(row.status_, "OK") << row.up_.error_ << row.down_.error_;
+    ASSERT_EQ(row.fixed_.delta_, XccyFxSpotDelta(trade, inputs.market_).delta_);
+    ASSERT_EQ(row.fixed_.spotUnit_, "USD/EUR");
+    ASSERT_EQ(row.fixed_.deltaUnit_, Ccy_("EUR"));
+    ASSERT_TRUE(row.refitDelta_);
+    ASSERT_NEAR(*row.refitDelta_, 0., 2e-5);
+}
 
 TEST(CurvePricingPublicTest, TestXccyFxSpotDeltaFacade) {
     const Dal::Date_ start(2026, 1, 15);

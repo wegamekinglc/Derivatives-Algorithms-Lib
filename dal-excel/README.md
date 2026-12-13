@@ -186,7 +186,9 @@ domestic and foreign rate-fixing identities. Pass that handle to
 ranges and returns one immutable snapshot handle. The arrays must have equal
 length, timestamps must be valid, and observations must be finite. Canonical FX
 observations must also be positive; rate and ordinary equity fixings may be zero
-or negative. Fractional Excel serials retain their exact intraday timestamp.
+or negative. The snapshot and XCCY calibration functions recover the exact
+contract minute when its Excel serial matches the input. Adjacent serials
+remain distinct, preserving the time order around a fixing.
 Omitting all three arrays with `MARKETFIXINGSNAPSHOT.NEW(,,)` constructs a
 non-null empty snapshot; script valuation treats it as authoritative, with no
 global-history fallback. The parallel arrays stop at their first blank cell.
@@ -201,6 +203,20 @@ Staged `CALIBRATE.XCCYMARKET` returns a basis-curve handle plus fit diagnostics.
 Its optional settings range accepts `jacobianMode` (`ANALYTIC` or `BUMPED`),
 `computeForwardJacobian`, and `computeEffJacobianInverse`. Omitting these keys
 selects `ANALYTIC`, `TRUE`, and `TRUE`.
+
+After `settings`, optional `valuationTime` and `fixings` arguments set the
+timestamp on `today` and a `MARKETFIXINGSNAPSHOT.NEW` handle. The defaults
+are midnight and automatic capture of required historical calibration
+fixings. Include all trade fixings when supplying a snapshot.
+
+`XCCYFXSPOTREFITDELTABATCH.SPILL(trades,base,step)` accepts a row or column
+of rate trade handles, a staged `EXACT` result from `CALIBRATE.XCCYMARKET`,
+and an absolute domestic-per-foreign spot step. The spill gives the pair,
+base PV, spot and Delta units, `FixedDelta`, `RefitDelta`, `Difference`
+(refitted minus fixed), and statuses. Each side includes PV, maximum
+absolute residual and error. If either side fails, `RefitDelta` and
+`Difference` are blank. See the
+[calculation and status definitions](../docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration).
 
 `XCCYCALIBRATIONRESULT.GET` exposes `marketRates`, `modelRates`, `residuals`,
 `maxAbsResidual`, `rmsResidual`, `instrumentNames`, `parameterKnotDates`,
