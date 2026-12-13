@@ -326,6 +326,33 @@ TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsNodeGrowthWithinCap) {
     }
 }
 
+TEST(AADSharedSecondOrderTest, TestSmallerGraphLeavesRoomForMoreInputsWithinCap) {
+    const auto check = [](size_t cap, int initial, int previousNodes, int inputs, int nodes, int rows) {
+        std::async(std::launch::async, [=] {
+            SCOPED_TRACE(cap);
+            const auto evaluate = [cap](int width, int count, int directions) {
+                const auto sum = [count](const auto& x) {
+                    auto value = x[0];
+                    for (int i = 0; i < count; ++i)
+                        value += x[0];
+                    return value;
+                };
+                return EvaluateSharedSecondOrder(sum, Vector_<>(width, 2.0), Matrix_<>(directions, width, 1.0), {{}, cap});
+            };
+            ASSERT_EQ(evaluate(initial, 0, 2).Execution().sharedReverseSweeps_, 1U);
+            ASSERT_EQ(evaluate(1, previousNodes, 2).Execution().sharedRecordings_, 1U);
+            const auto result = evaluate(inputs, nodes, rows);
+            ASSERT_EQ(result.Execution().callbackEvaluations_, 1U);
+            ASSERT_LE(result.Execution().peakTapeBytes_, cap);
+            ASSERT_EQ(result.DirectionalDerivatives(), Vector_<>(rows, nodes + 1.0));
+            ASSERT_DOUBLE_EQ(result.Gradient()[0], nodes + 1.0);
+            ASSERT_DOUBLE_EQ(result.HessianProducts()(rows - 1, 0), 0.0);
+        }).get();
+    };
+    check(3000, 15, 1, 15, 0, 3);
+    check(12000, 130, 65, 150, 50, 2);
+}
+
 TEST(AADSharedSecondOrderTest, TestStickyDomainAndHandleErrorsDoNotReplay) {
     const Matrix_<> seed(3, 1, 1.0);
     const auto caughtDomain = [](const auto& x) {
