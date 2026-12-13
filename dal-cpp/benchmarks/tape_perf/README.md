@@ -99,9 +99,10 @@ Preflight checks the observed method and work counts. Spot, composed
 basket, generic pointwise, fixed Thomas and XAD record and reverse one
 time per direction. The six-direction shared basket records once and
 sweeps two three-direction blocks. Shared Dupire records once per request.
-Each complete group of three and each remaining direction uses one
-tangent and one reverse sweep. All shared calls check for
-zero pointwise replay. The `work` rows count separate tangent sweeps.
+Preflight expects one tangent and one reverse sweep for two or three
+Dupire directions, and two of each for four or five directions. All shared
+calls check for zero pointwise replay. The `work` rows report callback
+evaluations, recordings, tangent sweeps and reverse sweeps in that order.
 XAD work counts come from its pricing callback count during preflight,
 outside timing.
 
