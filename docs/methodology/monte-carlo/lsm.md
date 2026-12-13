@@ -8,9 +8,11 @@ basis approximation or finite-training bias. The implementation prices
 `EXERCISE` statements in the C++ script engine; see
 [simulation](simulation.md) for ordinary non-exercise products.
 
-Physical `EXERCISE INTO` uses one-factor GSR and builds its own regression state
-from the factor and outstanding known coupons. Leave the product's regression
-features empty for this form. See [physical exercise into cash flows](../../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
+Physical `EXERCISE INTO` uses standalone GSR with one or two factors. The driver
+builds the regression state from the factors and relevant known but unpaid
+coupon amounts. Leave the product's regression features empty. With two
+factors, risk is limited to `Frozen` first-order AAD on full-rank,
+well-conditioned steps. See [physical exercise into cash flows](../../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
 
 Products containing scalar `EXERCISE <value>` divert from the plain double driver to the LSMC
 driver (`MCLsmcSimulation` in `dal-cpp/dal/script/lsmc.cpp`), in both tree and
@@ -83,8 +85,8 @@ All three blocks occupy distinct Sobol index ranges. With RQMC replicates,
   deterministic-rate models reuse one ratio per event interval. Thus the
   same LSM machinery handles rate-model exercise without a separate policy
   engine.
-  on each exercise date the driver regresses $H_k$ on the in-the-money
-  ($h_k > 0$) condition-true path subset over the z-normalized monomial basis
+  At each exercise date the scalar regression fits $H_k$ on paths where the
+  condition holds and $h_k > 0$. It uses the z-normalized monomial basis
   $z=(x-\hat\mu)/\hat\sigma$ of
   degree `simulation.lsmcBasisDegree_` (default 3). The normal equations carry
   an explicit relative ridge $A + \lambda\,\mathrm{diag}(A)$, $\lambda=10^{-12}$.
@@ -115,9 +117,11 @@ All three blocks occupy distinct Sobol index ranges. With RQMC replicates,
   phase once and claim chunks of each pass.
 - **Optional held-out selection** records the next `lsmcValidationPaths_` paths
   and applies already selected later-date policies during backward induction.
-  For each exercise date, candidate degrees 1 through `lsmcBasisDegree_` are
-  fitted on training paths from one shared statistics and moment pass. The smallest degree within one standard error of
-  the best held-out continuation mean-squared error is selected. This is a
+  At each exercise date the driver fits degrees 1 through `lsmcBasisDegree_`
+  on training paths. Scalar candidates share statistics and moments.
+  Multivariate candidates use separate QR fits. The driver chooses the smallest
+  degree within one standard error of the best held-out continuation
+  mean-squared error. This is a
   descriptive dispersion heuristic on deterministic QMC points, not a
   calibrated statistical confidence interval. Validation
   targets and final pricing payoffs never enter the training fit.
@@ -246,10 +250,8 @@ multi-asset exercise requires `defaultIndex_` and otherwise fails as ambiguous.
 Exercise dates must be strictly after the
 evaluation date (`UnsupportedExerciseDate`), and history-only preparation
 cannot value an exercise product (`UnsupportedExecutionMode`). Preparation
-allows only `rsg = "sobol"`
-for exercise products (`UnsupportedRsgForExercise`): the driver seeks each
-batch's first path with `SkipTo`, and only Sobol's `SkipTo` reconstructs it
-exactly — see
+allows only `rsg = "sobol"` for exercise products (`UnsupportedRsgForExercise`).
+The driver uses `SkipTo` to seek the absolute offset of each batch. See
 [Random and path generation](sampling.md#path-seeking).
 
 For two or three coordinates, the regression uses standardized total-degree

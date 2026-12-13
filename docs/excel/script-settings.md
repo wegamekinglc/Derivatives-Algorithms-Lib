@@ -168,28 +168,30 @@ Model-sourced FIX observations are bound by index name, so the valuation
 constructor takes no binding range: the engine binds each requested index to
 a supported equity or rate model output.
 
-| Settings handle | Key                         | Default                                         | Accepted value                                                               |
-|-----------------|-----------------------------|-------------------------------------------------|------------------------------------------------------------------------------|
-| Product         | `default_index`             | No default                                      | Nonempty index-name text                                                     |
-| Product         | `regression_features`       | No explicit states                              | Up to three semicolon-separated model-supported EQ/IR indices or `VAR[name]` |
-| Valuation       | `evaluation_date`           | Capture global date at each Value/Explain entry | Valid integral Excel date serial                                             |
-| Valuation       | `today_fixing`              | `Model`                                         | Exact text `Model` or `RequireHistorical`                                    |
-| Valuation       | `amc_exercise_history_through` | Omitted                                       | Integral Excel date serial covering processed physical exercise dates         |
-| Valuation       | `amc_exercised_stream`       | Omitted                                         | Name of the physically exercised stream                                     |
-| Simulation      | `method`                    | `sobol`                                         | Text `sobol`, `mrg32`, or `irn`                                              |
-| Simulation      | `normal_precision`          | `Default`                                       | Exact text `Default`, `Fast`, or `Precise`                                   |
-| Simulation      | `use_bb`                    | `FALSE`                                         | Excel boolean or numeric 0/1                                                 |
-| Simulation      | `enable_aad`                | `FALSE`                                         | Excel boolean or numeric 0/1                                                 |
-| Simulation      | `smooth`                    | `0.01`                                          | Finite, strictly positive number; not boolean                                |
-| Simulation      | `compiled`                  | `true`, selecting compiled execution            | Excel boolean or numeric 0/1                                                 |
-| Simulation      | `lsmc_basis_degree`         | `3`                                             | Integral number 1..8; not boolean                                            |
-| Simulation      | `lsmc_training_paths`       | Same as the pricing count                       | Integral number 1..2147483647; not boolean                                   |
-| Simulation      | `lsmc_validation_paths`     | Omitted (fixed degree)                          | Integral number 1..2147483647; not boolean                                   |
-| Simulation      | `lsmc_rqmc_replicates`      | Omitted (deterministic Sobol)                   | Integral number 2..2147483647; not boolean                                   |
-| Simulation      | `lsmc_training_seed`        | Omitted (effective 0 in RQMC mode)              | Integral number 0..2147483647; not boolean                                   |
-| Simulation      | `lsmc_pricing_seed`         | Omitted (effective 0 in RQMC mode)              | Integral number 0..2147483647; not boolean                                   |
-| Simulation      | `lsmc_policy_risk_mode`     | `Frozen`                                        | Exact text `Frozen` or `RetrainedBump`; the latter requires AAD              |
-| Simulation      | `lsmc_policy_bump_relative` | `0.001`                                         | Finite number in (0, 0.1]; not boolean                                       |
+| Settings handle | Key                            | Default                                         | Accepted value                                                                |
+|-----------------|--------------------------------|-------------------------------------------------|-------------------------------------------------------------------------------|
+| Product         | `default_index`                | No default                                      | Nonempty index-name text                                                      |
+| Product         | `regression_features`          | No explicit states                              | Up to three semicolon-separated model-supported EQ/IR indices or `VAR[name]`  |
+| Valuation       | `evaluation_date`              | Capture global date at each Value/Explain entry | Valid integral Excel date serial                                              |
+| Valuation       | `today_fixing`                 | `Model`                                         | Exact text `Model` or `RequireHistorical`                                     |
+| Valuation       | `amc_exercise_history_through` | Omitted                                         | Integral Excel date serial covering processed physical exercise dates         |
+| Valuation       | `amc_exercised_stream`         | Omitted                                         | Name of the physically exercised stream                                       |
+| Simulation      | `method`                       | `sobol`                                         | Text `sobol`, `mrg32`, or `irn`                                               |
+| Simulation      | `normal_precision`             | `Default`                                       | Exact text `Default`, `Fast`, or `Precise`                                    |
+| Simulation      | `use_bb`                       | `FALSE`                                         | Excel boolean or numeric 0/1                                                  |
+| Simulation      | `enable_aad`                   | `FALSE`                                         | Excel boolean or numeric 0/1                                                  |
+| Simulation      | `smooth`                       | `0.01`                                          | Finite, strictly positive number; not boolean                                 |
+| Simulation      | `compiled`                     | `true`, selecting compiled execution            | Excel boolean or numeric 0/1                                                  |
+| Simulation      | `lsmc_basis_degree`            | `3`                                             | Integer 1..8 for one coordinate or 1..3 for two or three, excluding booleans  |
+| Simulation      | `lsmc_training_paths`          | Same as the pricing count                       | Integral number 1..2147483647; not boolean                                    |
+| Simulation      | `lsmc_validation_paths`        | Omitted (fixed degree)                          | Integral number 1..2147483647; not boolean                                    |
+| Simulation      | `lsmc_checkpoint_block_events` | Omitted (full storage)                          | Integer 1..2147483647, excluding booleans. Requires `lsmc_training_memory_mb` |
+| Simulation      | `lsmc_training_memory_mb`      | Omitted (no training budget)                    | Integer 1..2147483647 in MiB, excluding booleans                              |
+| Simulation      | `lsmc_rqmc_replicates`         | Omitted (deterministic Sobol)                   | Integral number 2..2147483647; not boolean                                    |
+| Simulation      | `lsmc_training_seed`           | Omitted (effective 0 in RQMC mode)              | Integral number 0..2147483647; not boolean                                    |
+| Simulation      | `lsmc_pricing_seed`            | Omitted (effective 0 in RQMC mode)              | Integral number 0..2147483647; not boolean                                    |
+| Simulation      | `lsmc_policy_risk_mode`        | `Frozen`                                        | Exact text `Frozen` or `RetrainedBump`; the latter requires AAD               |
+| Simulation      | `lsmc_policy_bump_relative`    | `0.001`                                         | Finite number in (0, 0.1]; not boolean                                        |
 
 Settings keys and RNG names use DAL's case-insensitive
 comparison, with no whitespace trimming. Today-policy values are case-sensitive:
@@ -208,6 +210,13 @@ ignore the setting after validation.
 `lsmc_validation_paths` reserves a disjoint block between training and pricing
 for selecting a polynomial degree up to `lsmc_basis_degree`. Omitting it keeps
 the fixed-degree fast path. When present, all three Sobol blocks are disjoint.
+
+Set `lsmc_checkpoint_block_events` together with `lsmc_training_memory_mb`
+to request training checkpoints. A memory budget alone limits full storage.
+Both modes require compiled Sobol simulation with one worker and exact
+Black–Scholes dynamics. See [training checkpoints](../methodology/monte-carlo/lsm.md#opt-in-training-checkpoints)
+for the event and storage requirements.
+
 `lsmc_rqmc_replicates` enables independently digitally shifted Sobol pricing
 replicates for one frozen policy. `n_paths` then counts paths per replicate;
 the price averages replicate means and the `uncertainty` diagnostic reports
@@ -329,7 +338,10 @@ regression. A `VAR[...]` name must refer to a scalar script variable; the
 product may still need `default_index` if its script calls `SPOT()`.
 Rate-only GSR scalar exercise requires explicit features, such as `IR[USD,SWAP,5Y]`.
 For physical `EXERCISE INTO`, omit the `regression_features` row. The driver
-builds the regression state from the GSR factor and the coupons. See [GSR Bermudan products](../models/gaussian-short-rate.md#bermudan-products).
+builds the regression state from one or two standalone GSR factors and
+relevant known but unpaid coupon amounts. With two factors, risk is limited
+to `Frozen` first-order AAD on full-rank, well-conditioned steps.
+See [physical exercise into cash flows](../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
 
 A two-equity hybrid worksheet can create two components with
 `HYBRIDBSEQUITYDATA.NEW`, a domestic `HYBRIDDETERMINISTICRATEDATA.NEW`, and a
@@ -394,8 +406,10 @@ the delivery-value fit counts all training paths. The `exercise_rate` is the
 fraction of pricing paths exercising on that date. Physical streams also report
 their dated `PV(stream)` observations in `cashflow_pv_queries`. Products with
 no exercise events skip the simulation run and return an empty
-`exercise_events` array. `enable_aad` settings are rejected with
-`UnsupportedExecutionMode`; `compiled` selects the engine for the run.
+`exercise_events` array. With `enable_aad=TRUE`, the market-grid local
+volatility model reports `DerivativeUnavailable` before the general AAD
+check. Other supported models report `UnsupportedExecutionMode`.
+`compiled` selects the engine for the run.
 
 Both functions return one column of text, with no header or row-number column.
 Concatenate every row in order **without separators or added newlines**, then

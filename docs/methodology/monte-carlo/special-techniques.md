@@ -9,9 +9,12 @@ the standalone Sobol generator has additional options. See
 
 Sobol is the default generator. Its low-discrepancy coordinates are turned
 into normal draws by an inverse CDF. The standalone `NewSobolRSG` constructor
-accepts `precise` and `polish` flags for the CDF correction. Script Monte Carlo
-does not expose those flags through `MonteCarloSettings_`; its Sobol paths use
-the generator defaults (`false, false`).
+accepts independent `precise` and `polish` flags for the CDF correction.
+Script Monte Carlo sets both through
+[`MonteCarloSettings_::normalPrecision_`](sampling.md#monte-carlo-normal-precision).
+`Default` and `Fast` set both flags to `false`. `Precise` sets both to `true`
+for ordinary and digitally shifted Sobol paths.
+
 A Brownian bridge (`useBb_ = true`) assigns early Sobol dimensions to coarse
 time-scale variation and fills intermediate points conditionally. This may
 help a path-dependent payoff when its effective dimension is lower than the
@@ -58,7 +61,8 @@ not a calibrated QMC confidence interval.
 
 ## Held-Out Basis Selection
 
-`lsmcBasisDegree_` defaults to 3 and is bounded to 1..8. Without
+`lsmcBasisDegree_` defaults to 3. The allowed range is 1–8 for one regression
+coordinate and 1–3 for two or three coordinates. Without
 `lsmcValidationPaths_`, each exercise date uses that requested degree subject
 to the regression's rank and sample-size guards. Setting a positive held-out
 count makes the driver fit candidates of degree 1 through the maximum on
@@ -67,7 +71,7 @@ paths, and choose the smallest degree within one standard error of the best
 validation loss. That standard error is a descriptive heuristic over the
 validation values; it is not a QMC coverage guarantee. Final pricing paths
 are never included in either fit or selection. Higher degree cannot recover
-state variables omitted by the single-regressor basis. See the
+state variables omitted from the regression. See the
 [basis discussion](lsm.md#basis-and-regression-choice).
 
 ## Early-Exercise AAD
@@ -82,8 +86,9 @@ Compiled evaluation lowers script nodes to an opcode stream. For LSM training,
 `LsmcProcessor_` first removes dead assignments and unused future
 observations, while retaining model dates and both IF-arm dependencies. Hard
 pricing reuses a worker-local evaluator and stops script evaluation at the
-first exercised event. The fixed-degree moment solve is the fast regression
-path; rank loss invokes a pivoted QR fallback. The
+first exercised event. Scalar regression uses a fixed-degree moment solve
+with a pivoted QR fallback for poor conditioning. Multivariate regression
+uses pivoted QR directly. The
 [LSM guide](lsm.md#basis-and-regression-choice) gives its guards and memory
 cost. Use the runnable
 [American put comparison](../../../dal-cpp/examples/methods/american_put_mc) and the
