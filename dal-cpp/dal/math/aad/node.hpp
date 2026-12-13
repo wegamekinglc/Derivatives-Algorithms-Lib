@@ -78,6 +78,32 @@ namespace Dal::AAD {
 #endif
         static void PropagateNonFiniteResults(double* destination, const double* source, double derivative, size_t numAdj);
 
+        template <bool Vector_> void PropagateSingle(double* seed) {
+            if (IsNonZero(*seed)) {
+                double** destinations = pAdjPtrs_;
+                const double* derivatives = pDerivatives_;
+                const auto scatter = [&](size_t i) { *destinations[i] += Vector_ ? derivatives[i] * *seed : *seed * derivatives[i]; };
+                switch (n_) {
+                case 1:
+                    scatter(0);
+                    break;
+                case 2:
+                    scatter(0);
+                    scatter(1);
+                    break;
+                case 3:
+                    scatter(0);
+                    scatter(1);
+                    scatter(2);
+                    break;
+                default:
+                    for (size_t i = 0; i < n_; ++i)
+                        scatter(i);
+                }
+            }
+            *seed = 0.0;
+        }
+
     public:
         explicit TapNode_(size_t n = 0) : n_(n) {}
 
@@ -88,34 +114,8 @@ namespace Dal::AAD {
         double& Adjoint(size_t n) { return pAdjoints_[n]; }
 
         void PropagateOne() {
-            if (!n_)
-                return;
-            if (IsNonZero(adjoint_)) {
-                double** destinations = pAdjPtrs_;
-                const double* derivatives = pDerivatives_;
-                switch (n_) {
-                case 1:
-                    *destinations[0] += adjoint_ * derivatives[0];
-                    break;
-                case 2:
-                    *destinations[0] += adjoint_ * derivatives[0];
-                    *destinations[1] += adjoint_ * derivatives[1];
-                    break;
-                case 3:
-                    *destinations[0] += adjoint_ * derivatives[0];
-                    *destinations[1] += adjoint_ * derivatives[1];
-                    *destinations[2] += adjoint_ * derivatives[2];
-                    break;
-                default:
-                    for (size_t i = 0; i < n_; ++i)
-                        *destinations[i] += adjoint_ * derivatives[i];
-                }
-            }
-            // Zero the consumed adjoint inline so the next propagation sweep starts
-            // clean; this makes a separate ZeroAdjoints pass before each Jacobian
-            // row unnecessary. Leaf parameter nodes (n_ == 0) return early above and
-            // retain their accumulated adjoint for harvest.
-            adjoint_ = 0.0;
+            if (n_)
+                PropagateSingle<false>(&adjoint_);
         }
 
         template <size_t R_ = 0> void PropagateAll(size_t numAdj) {
@@ -123,6 +123,9 @@ namespace Dal::AAD {
                 numAdj = R_;
             if (!n_)
                 return;
+            // One seed needs just one zero check, including for non-finite derivatives.
+            if constexpr (R_ == 1)
+                return PropagateSingle<true>(pAdjoints_);
             if (numAdj >= 32 && !(IsNonZero(pAdjoints_[0]) && IsNonZero(pAdjoints_[1]))) {
                 // Only positive zeros can be left untouched when consuming a sparse seed.
                 auto* end = pAdjoints_ + numAdj;

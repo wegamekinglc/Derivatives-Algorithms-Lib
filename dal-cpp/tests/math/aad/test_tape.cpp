@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <dal/platform/platform.hpp>
 #include <dal/math/aad/aad.hpp>
 
@@ -264,6 +266,35 @@ TEST(AADTapeTest, TestCallerOwnedTapeRetainsGenericArities) {
     node->PropagateOne();
     for (int input = 0; input != 5; ++input)
         ASSERT_DOUBLE_EQ(gradients[input], 2.0 * (input + 1.0));
+}
+
+TEST(AADTapeTest, TestSingleVectorLanePreservesScalarAndSkipsZeroSeed) {
+    Tape_ tape;
+    tape.multi_ = true;
+    auto* input = tape.RecordNode<0>();
+    auto* result = tape.RecordNode<3>();
+    input->Adjoint() = 7.0;
+    result->Adjoint() = 9.0;
+    auto derivatives = tape.ders_.Begin();
+    for (auto& target : tape.argPtrs_)
+        target = &input->Adjoint(0);
+    *derivatives = 3.0;
+    *++derivatives = -1.0;
+    *++derivatives = 2.0;
+    result->Adjoint(0) = 2.0;
+    PropagateToStart(tape);
+    ASSERT_DOUBLE_EQ(input->Adjoint(0), 8.0);
+    ASSERT_DOUBLE_EQ(result->Adjoint(0), 0.0);
+    *derivatives = std::numeric_limits<double>::infinity();
+    result->Adjoint(0) = -0.0;
+    PropagateToStart(tape);
+    ASSERT_DOUBLE_EQ(input->Adjoint(0), 8.0);
+    ASSERT_FALSE(std::signbit(result->Adjoint(0)));
+    result->Adjoint(0) = 1.0;
+    PropagateToStart(tape);
+    ASSERT_EQ(input->Adjoint(0), std::numeric_limits<double>::infinity());
+    ASSERT_DOUBLE_EQ(input->Adjoint(), 7.0);
+    ASSERT_DOUBLE_EQ(result->Adjoint(), 9.0);
 }
 
 TEST(AADTapeTest, TestMultiModePropagateToStartFillsAllResultSlots) {
