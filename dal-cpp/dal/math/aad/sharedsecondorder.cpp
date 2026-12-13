@@ -142,9 +142,14 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         }
 
         template <class T_> void Grow(Tape_& tape, Buffer_<T_>& buffer, size_t used, size_t required, Stage stage) {
-            const auto capacity = AdditionalCapacity(buffer, required);
+            auto capacity = AdditionalCapacity(buffer, required);
             if (!capacity)
                 return;
+            // Retained scratch has no live values during recording or before propagation.
+            if (tape.scratch_.capacity_ && capacity > (tape.cap_ - tape.Retained() - tape.reservedInputs_) / sizeof(T_)) {
+                tape.scratch_ = {};
+                capacity = AdditionalCapacity(buffer, required);
+            }
             if (capacity > std::numeric_limits<size_t>::max() / sizeof(T_))
                 Fail(Reason::CAPACITY_EXCEEDED, stage, "shared tape byte count exceeds size_t");
             tape.Admit(capacity * sizeof(T_), stage);
@@ -161,11 +166,9 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         int BlockSize(const Tape_& tape, int rows, size_t slots) {
             if (rows >= 3)
                 return 3;
-            // Preserve the single-lane route when growing a two-row request would exceed its cap.
-            if (slots > std::numeric_limits<size_t>::max() / ScratchWidth(2))
-                return 1;
-            const auto growth = AdditionalCapacity(tape.scratch_, slots * ScratchWidth(2));
-            return growth <= (tape.cap_ - tape.Retained()) / sizeof(double) ? 2 : 1;
+            // Grow can reclaim idle scratch, but the recorded nodes must stay live.
+            const auto available = tape.cap_ - tape.nodes_.Bytes();
+            return slots <= available / (ScratchWidth(2) * sizeof(double)) ? 2 : 1;
         }
 
         class ActiveGraph_ {

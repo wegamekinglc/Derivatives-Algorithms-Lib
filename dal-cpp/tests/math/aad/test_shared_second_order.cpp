@@ -29,6 +29,7 @@ namespace {
     }
 
     const auto square = [](const auto& x) { return x[0] * x[0]; };
+    const auto identity = [](const auto& x) { return x[0]; };
     template <class T_> T_ RecordSubtractProduct(const T_& base, const T_& left, const T_& right) {
         if constexpr (std::is_same_v<T_, SharedSecondOrderNumber_>)
             return SharedSecondOrderDetail::SubtractProduct(base, left, right);
@@ -261,7 +262,6 @@ TEST(AADSharedSecondOrderTest, TestTwoDirectionsKeepSingleLaneBudgetAndReportAct
         Matrix_<> seeds(2, 15, 0.0);
         seeds(0, 0) = 1.0;
         seeds(1, 0) = -0.5;
-        const auto identity = [](const auto& x) { return x[0]; };
         const auto evaluate = [&](size_t cap) { return EvaluateSharedSecondOrder(identity, point, seeds, {{}, cap}); };
         const auto slotBytes = (point.size() + 1) * sizeof(double);
         const auto paired = evaluate(10 * slotBytes);
@@ -277,6 +277,53 @@ TEST(AADSharedSecondOrderTest, TestTwoDirectionsKeepSingleLaneBudgetAndReportAct
         ASSERT_EQ(single.Execution().replayDirections_, 0U);
         CheckError([&] { (void)evaluate(6 * slotBytes - 1); }, Reason::BUDGET_EXCEEDED, Stage::REVERSE);
     }).get();
+}
+
+TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsLargerPropagationWithinCap) {
+    const auto check = [](int inputs, int rows, size_t cap, size_t width, size_t sweeps) {
+        std::async(std::launch::async, [=] {
+            SCOPED_TRACE(cap);
+            SCOPED_TRACE(rows);
+            const SecondOrderOptions_ options{{}, cap};
+            const auto first = EvaluateSharedSecondOrder(identity, Vector_<>(15, 2.0), Matrix_<>(2, 15, 1.0), options);
+            ASSERT_EQ(first.Execution().retainedTapeBytes_, 16 * 10 * sizeof(double));
+            const auto next = EvaluateSharedSecondOrder(identity, Vector_<>(inputs, 2.0), Matrix_<>(rows, inputs, 1.0), options);
+            const auto& work = next.Execution();
+            const auto recording = first.Execution().retainedTapeBytes_ + inputs * sizeof(SharedSecondOrderNumber_);
+            const auto propagation = (inputs + 1) * width * sizeof(double);
+            ASSERT_EQ(work.callbackEvaluations_, 1U);
+            ASSERT_EQ(work.sharedTangentSweeps_, sweeps);
+            ASSERT_EQ(work.sharedReverseSweeps_, sweeps);
+            ASSERT_EQ(work.peakTapeBytes_, std::max(recording, propagation));
+            ASSERT_EQ(work.retainedTapeBytes_, propagation);
+            ASSERT_EQ(next.DirectionalDerivatives(), Vector_<>(rows, 1.0));
+        }).get();
+    };
+    check(27, 2, 2200, 6, 2);
+    check(27, 2, 2240, 10, 1);
+    check(18, 3, 2200, 14, 1);
+    check(18, 5, 2200, 14, 2);
+}
+
+TEST(AADSharedSecondOrderTest, TestRetainedPairAllowsNodeGrowthWithinCap) {
+    for (int rows : {2, 3, 5}) {
+        std::async(std::launch::async, [rows] {
+            SCOPED_TRACE(rows);
+            const SecondOrderOptions_ options{{}, 3000};
+            const auto first = EvaluateSharedSecondOrder(identity, Vector_<>(15, 2.0), Matrix_<>(2, 15, 1.0), options);
+            ASSERT_EQ(first.Execution().retainedTapeBytes_, 16 * 10 * sizeof(double));
+            const auto next = EvaluateSharedSecondOrder(square, {2.0}, Matrix_<>(rows, 1, 1.0), options);
+            const auto& work = next.Execution();
+            ASSERT_EQ(work.callbackEvaluations_, 1U);
+            ASSERT_EQ(work.sharedRecordings_, 1U);
+            ASSERT_EQ(work.sharedTangentSweeps_, rows == 5 ? 2U : 1U);
+            ASSERT_EQ(work.sharedReverseSweeps_, work.sharedTangentSweeps_);
+            ASSERT_EQ(work.peakTapeBytes_, 64 * (sizeof(SharedSecondOrderDetail::Node_) + sizeof(double)));
+            ASSERT_EQ(work.retainedTapeBytes_, work.peakTapeBytes_);
+            ASSERT_DOUBLE_EQ(next.Gradient()[0], 4.0);
+            ASSERT_DOUBLE_EQ(next.HessianProducts()(rows - 1, 0), 2.0);
+        }).get();
+    }
 }
 
 TEST(AADSharedSecondOrderTest, TestStickyDomainAndHandleErrorsDoNotReplay) {

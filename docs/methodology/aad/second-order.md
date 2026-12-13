@@ -52,7 +52,8 @@ the driver tries two single-row sweep pairs on the same graph, using six
 fails with `BUDGET_EXCEEDED` at the reverse stage. Requests with three or more
 rows use fourteen `double` values per slot and reuse that space for the final
 block. These counts describe the working space. The cap also covers retained
-buffers and temporary allocations during growth.
+buffers and temporary allocations during growth. The driver can release idle
+scratch before growing either buffer to stay within the cap.
 
 The requests require an empty ordinary tape and reject independent
 nesting. Their callbacks use the supported smooth arithmetic of their active
