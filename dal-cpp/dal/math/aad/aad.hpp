@@ -48,13 +48,8 @@ namespace Dal::AAD {
     FORCE_INLINE void Clear(Tape_* tape) { return Clear(*tape); }
 
     FORCE_INLINE void RegisterIndependent(Number_& n, double v) {
-#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
         n.node_ = n.CreateMultiNode<0>();
         n.value_ = v;
-#else
-        n.value_ = v;
-        n.node_ = n.CreateMultiNode<0>();
-#endif
     }
 
     FORCE_INLINE void ZeroAdjoints(Tape_& tape) {

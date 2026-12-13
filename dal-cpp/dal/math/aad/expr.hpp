@@ -541,13 +541,8 @@ namespace Dal::AAD {
         Number_(double val) : value_(val) { node_ = CreateConstantNode(); }
 
         FORCE_INLINE Number_& operator=(double val) {
-#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             node_ = CreateConstantNode();
             value_ = val;
-#else
-            value_ = val;
-            node_ = CreateConstantNode();
-#endif
             return *this;
         }
 
@@ -562,13 +557,8 @@ namespace Dal::AAD {
         FORCE_INLINE Number_& operator=(const Expression_<E_>& e) {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             static_cast<const E_&>(e).ValidateOperands(Tape(), "Number.Assign");
-            Number_ replacement(e);
-            *this = replacement;
-#else
-            value_ = Value(e);
-            FromExpr<E_>(static_cast<const E_&>(e));
 #endif
-            return *this;
+            return *this = Number_(e);
         }
 
         friend void PutOnTape(Number_&);
