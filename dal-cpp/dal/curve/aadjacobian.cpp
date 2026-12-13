@@ -1,14 +1,30 @@
 #include <dal/platform/strict.hpp>
 
 #include <algorithm>
+#include <limits>
 
 #include <dal/curve/aadjacobian.hpp>
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/jointrate.hpp>
 #include <dal/math/aad/native.hpp>
+#include <dal/math/bufferallocation.hpp>
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal {
+    namespace AAD {
+        struct CurveJacobianAccess_ {
+            static void CopyDenseRows(const Vector_<Number_>& inputs, size_t first, size_t count, Matrix_<>* result) {
+                for (int column = 0; column < result->Cols(); ++column) {
+                    // The last live channel bounds the contiguous prefix, including a partial batch.
+                    const auto last = count - 1;
+                    const double* values = &NativeOperations_::Channel(inputs[column], last, "NativeAAD.ReadAdjoint") - last;
+                    for (size_t lane = 0; lane < count; ++lane)
+                        (*result)(static_cast<int>(first + lane), column) = values[lane];
+                }
+            }
+        };
+    } // namespace AAD
+
     namespace {
         int RowWidth(const Vector_<int>& rowWidths, int row, int columns) {
             if (rowWidths.empty())
@@ -18,18 +34,25 @@ namespace Dal {
             return result;
         }
 
-        void ClearIndependentAdjoints(Vector_<AAD::Number_>& independents) {
-            for (auto& independent : independents)
-                AAD::Adjoint(independent) = 0.0;
+        void HarvestScalarRow(const Vector_<AAD::Number_>& inputs, int row, int width, Matrix_<>& result, Vector_<double*>& slots) {
+            // Repeated columns must all be read before a shared slot is cleared.
+            if (row && !slots.empty()) {
+                for (int column = 0; column < width; ++column)
+                    result(row, column) = *slots[column];
+                for (auto* slot : slots)
+                    *slot = 0.;
+                return;
+            }
+            for (int column = 0; column < width; ++column)
+                result(row, column) = AAD::AdjointValue(inputs[column]);
+            for (size_t column = 0; column < inputs.size(); ++column) {
+                auto& slot = AAD::Adjoint(inputs[column]);
+                slot = 0.;
+                if (!slots.empty())
+                    slots[column] = &slot;
+            }
         }
 
-        void HarvestRow(AAD::Tape_& tape, Vector_<AAD::Number_>& independents, AAD::Number_& residual, int row, int width, Matrix_<>& result) {
-            AAD::Adjoint(residual) = 1.0;
-            AAD::PropagateToStart(tape);
-            for (int column = 0; column < width; ++column)
-                result(row, column) = AAD::AdjointValue(independents[column]);
-            ClearIndependentAdjoints(independents);
-        }
         void ValidateVectorAxes(const Vector_<AAD::Number_>& inputs, const Vector_<AAD::Number_>& outputs, const Vector_<int>& widths) {
             for (int row = 0; row < static_cast<int>(outputs.size()); ++row) {
                 RowWidth(widths, row, static_cast<int>(inputs.size()));
@@ -40,9 +63,11 @@ namespace Dal {
         }
 
         void CopyVectorRows(const Vector_<AAD::Number_>& inputs, const Vector_<int>& widths, size_t first, size_t count, Matrix_<>* result) {
+            if (widths.empty())
+                return AAD::CurveJacobianAccess_::CopyDenseRows(inputs, first, count, result);
             for (size_t lane = 0; lane < count; ++lane) {
                 const int row = static_cast<int>(first + lane);
-                const int columns = widths.empty() ? result->Cols() : widths[row];
+                const int columns = widths[row];
                 for (int column = 0; column < columns; ++column)
                     (*result)(row, column) = AAD::NativeOperations_::ReadAdjoint(inputs[column], lane);
             }
@@ -104,17 +129,25 @@ namespace Dal {
 
     Matrix_<>
     HarvestCurveJacobian(AAD::Tape_& tape, Vector_<AAD::Number_>& independents, Vector_<AAD::Number_>& residuals, const Vector_<int>& rowWidths) {
+        REQUIRE(residuals.size() <= std::numeric_limits<int>::max() && independents.size() <= std::numeric_limits<int>::max(),
+                "HarvestCurveJacobian: dimensions exceed the matrix index range");
         const int rows = static_cast<int>(residuals.size());
         const int columns = static_cast<int>(independents.size());
-        REQUIRE(rowWidths.empty() || static_cast<int>(rowWidths.size()) == rows,
-                "HarvestCurveJacobian: row-width count must equal the residual count");
+        REQUIRE(rowWidths.empty() || rowWidths.size() == residuals.size(), "HarvestCurveJacobian: row-width count must equal the residual count");
 
         if (tape.multi_)
             return HarvestVectorRows(tape, independents, residuals, rowWidths);
         Matrix_<> result(rows, columns, 0.0);
+        // Callbacks can rebind inputs. Budgeted callers may have room only for the matrix.
+        Vector_<double*> slots;
+        if (rows > 1 && columns > 0 && !tape.HasReverseEventState() && &tape == AAD::Tape() &&
+            !AAD::NativeOperations_::Capabilities().numberLifetimeDiagnosticsEnabled_ && !Detail::CurrentBufferBudget())
+            slots.Resize(independents.size());
         for (int row = 0; row < rows; ++row) {
             const int width = RowWidth(rowWidths, row, columns);
-            HarvestRow(tape, independents, residuals[row], row, width, result);
+            AAD::Adjoint(residuals[row]) = 1.0;
+            AAD::PropagateToStart(tape);
+            HarvestScalarRow(independents, row, width, result, slots);
         }
         return result;
     }
