@@ -22,6 +22,12 @@ namespace Dal::PDE {
     inline const char* RiskValueType(const MarketIvEarlyExercisePdeResult_&) { return "MarketIvEarlyExercisePdeResult"; }
     inline const char* RiskValueType(const MarketIvEarlyExercisePdeQuoteRiskRequest_&) { return "MarketIvEarlyExercisePdeQuoteRiskRequest"; }
     inline const char* RiskValueType(const MarketIvEarlyExercisePdeQuoteRiskResult_&) { return "MarketIvEarlyExercisePdeQuoteRiskResult"; }
+    inline const char* RiskValueType(const MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_&) {
+        return "MarketIvEarlyExercisePdePortfolioQuoteRiskRequest";
+    }
+    inline const char* RiskValueType(const MarketIvEarlyExercisePdePortfolioQuoteRiskResult_&) {
+        return "MarketIvEarlyExercisePdePortfolioQuoteRiskResult";
+    }
 } // namespace Dal::PDE
 
 namespace Dal {
@@ -103,6 +109,29 @@ namespace Dal {
                                                                                 Matrix_<Cell_>*);
     DAL_EARLY_PDE_API void MarketIvEarlyExercisePdeQuoteRiskResult_Get_Rows(const Handle_<StorableMarketIvEarlyExercisePdeQuoteRiskResult_>&,
                                                                             Matrix_<Cell_>*);
+    using StorableMarketIvEarlyExercisePdePortfolioQuoteRiskRequest_ = Excel::StorableRiskValue_<MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_>;
+    using StorableMarketIvEarlyExercisePdePortfolioQuoteRiskResult_ = Excel::StorableRiskValue_<MarketIvEarlyExercisePdePortfolioQuoteRiskResult_>;
+    DAL_EARLY_PDE_API void
+    MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_New(const String_&,
+                                                          const Matrix_<Cell_>&,
+                                                          const Handle_<StorableMarketIvCalibrationSnapshot_>&,
+                                                          const Handle_<StorableMarketIvDupireRequest_>&,
+                                                          const Matrix_<Cell_>&,
+                                                          const Matrix_<Cell_>&,
+                                                          const Handle_<StorableEarlyExercisePdeSettings_>&,
+                                                          Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskRequest_>*);
+    DAL_EARLY_PDE_API void
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_New(const String_&,
+                                                         const Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskRequest_>&,
+                                                         Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskResult_>*);
+    DAL_EARLY_PDE_API void
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_Rows(const Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskResult_>&,
+                                                              Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_Execution(const Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskResult_>&,
+                                                                   Matrix_<Cell_>*);
+    DAL_EARLY_PDE_API void MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_TimeGrid(
+        const Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskResult_>&, const String_&, Matrix_<Cell_>*);
 } // namespace Dal
 
 #undef DAL_EARLY_PDE_API

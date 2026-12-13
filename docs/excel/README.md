@@ -278,6 +278,28 @@ slopes in PV per `decimal_iv` or `premium`. A failed side and its missing
 central slope spill as zero-length text. Its successful opposite side
 spills as a number. True zero prices and slopes also spill as numbers.
 
+### Portfolio market IV quote risk
+
+`MARKETIVEARLYEXERCISEPDEPORTFOLIOQUOTERISKREQUEST.NEW(name,trades,snapshot,grid,quote_steps,budget,[settings])`
+uses the same snapshot, grid request and two input tables as single-trade
+quote risk. Give `trades` one row per contract without a header. The columns
+are trade ID, weight, evaluation date, maturity date, strike, option type
+and exercise style. Append Bermudan exercise dates in increasing order
+through maturity, leaving only trailing cells blank. Use integer Excel
+serials for dates. American rows have no exercise dates.
+
+Call `MARKETIVEARLYEXERCISEPDEPORTFOLIOQUOTERISKRESULT.NEW(name,request)`.
+Use the same result prefix with these getters.
+
+- `GET.ROWS(result)` lists the unweighted trades followed by the weighted
+  portfolio. The first four columns are scope, trade ID, weight and status.
+  Single-trade quote columns follow, then the base diagnostics. A failed
+  base with no buckets has a diagnostic row with empty quote columns.
+  Missing sides and slopes spill as zero-length text.
+- `GET.TIMEGRID(result,trade_id)` gives one contract's common time grid.
+- `GET.EXECUTION(result)` reports total admitted and actual work, counting
+  [shared refits](../methodology/pde/early-exercise.md#portfolio-market-quote-risk) once.
+
 ## Owning early-exercise PDE risk
 
 `EARLYEXERCISEPDERISKREQUEST.NEW(name,valuation,risk)` copies a price-request

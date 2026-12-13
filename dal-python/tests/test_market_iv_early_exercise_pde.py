@@ -81,3 +81,56 @@ def test_quote_risk_owns_input_and_preserves_missing_sides():
         dal.MarketIvEarlyExercisePdeQuoteRiskRequest_(*args, ["unknown"], [.25], budget=budget)
     with pytest.raises(TypeError, match="steps"):
         dal.MarketIvEarlyExercisePdeQuoteRiskRequest_(*args, ["atm"], [True], budget=budget)
+
+
+@pytest.mark.parametrize("step", [.001, .25])
+def test_portfolio_quote_risk_owns_trades_and_aggregates_only_complete_sides(step):
+    data = request()
+    budget = dal.MarketIvEarlyExercisePdeQuoteRiskBudget_(
+        max_refits=4, max_rollbacks=10, max_model_row_evaluations=20_000_000,
+        max_grid_work_units=20_000_000, max_peak_numeric_bytes=100_000_000
+    )
+    today = data.contract.evaluation_date
+    expiry = today.AddDays(180)
+    short = dal.EarlyExercisePdeContract_(today, expiry, 95., "CALL", "BERMUDAN", exercise_dates=[today.AddDays(90), expiry])
+    trade = dal.MarketIvEarlyExercisePdeTrade_
+    trades = [trade("put", data.contract, 2.), trade("call", short, -.5)]
+    args = data.grid.snapshot, data.grid.request, ["atm"], [step]
+    options = dict(budget=budget, settings=data.settings)
+    ref = [dal.MarketIvEarlyExercisePdeQuoteRiskResult_New(
+        dal.MarketIvEarlyExercisePdeQuoteRiskRequest_(t.contract, *args, **options)
+    ) for t in trades]
+    portfolio = dal.MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_
+    with pytest.raises(TypeError, match="weight"):
+        trade("put", data.contract, True)
+    with pytest.raises(TypeError, match="trades"):
+        portfolio([None], *args, **options)
+    with pytest.raises(RuntimeError, match="max_rollbacks"):
+        portfolio(trades + [trade("third", short, 0.)], *args, **options)
+    with pytest.raises(RuntimeError, match=r"trades\.id"):
+        portfolio([trades[0], trade("PUT", short, -.5)], *args, **options)
+    owning = portfolio(trades, *args, **options)
+    trades.clear()
+    assert owning.trades[1].contract.exercise_dates == [today.AddDays(90), expiry]
+    result = dal.MarketIvEarlyExercisePdePortfolioQuoteRiskResult_New(copy.deepcopy(owning))
+    del data, owning
+    result.trades.clear()
+    assert [(t.id, t.weight) for t in result.trades] == [("put", 2.), ("call", -.5)]
+    assert result.base.pv == pytest.approx(2. * ref[0].base.pv - .5 * ref[1].base.pv)
+    bucket, = result.buckets
+    assert bucket.input_unit == "decimal_iv"
+    for t, single in zip(result.trades, ref):
+        assert t.risk.base.pv == single.base.pv
+        assert t.risk.status == single.status
+        assert t.risk.buckets[0].full_step.slope == single.buckets[0].full_step.slope
+    assert bucket.half_step.slope == pytest.approx(
+        2. * ref[0].buckets[0].half_step.slope - .5 * ref[1].buckets[0].half_step.slope)
+    if step == .25:
+        assert result.status == "PARTIAL"
+        assert bucket.full_step.plus.pv is not None
+        assert bucket.full_step.minus.failure_stage == "BUMP"
+        assert bucket.full_step.minus.pv is bucket.full_step.slope is None
+        assert (result.execution.actual.refits, result.execution.actual.rollbacks) == (3, 8)
+    else:
+        assert result.status == "COMPLETE"
+        assert (result.execution.actual.refits, result.execution.actual.rollbacks) == (4, 10)

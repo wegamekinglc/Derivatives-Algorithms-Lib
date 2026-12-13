@@ -100,4 +100,35 @@ namespace Dal::PDE {
     void ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(const MarketIvEarlyExercisePdeQuoteRiskRequest_&);
     [[nodiscard]] MarketIvEarlyExercisePdeQuoteRiskResult_
     EvaluateMarketIvEarlyExercisePdeQuoteRisk(const MarketIvEarlyExercisePdeQuoteRiskRequest_&);
+
+    struct MarketIvEarlyExercisePdeTrade_ {
+        String_ id_;
+        EarlyExercisePdeContract_ contract_;
+        double weight_ = std::numeric_limits<double>::quiet_NaN();
+    };
+    struct MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_ {
+        Vector_<MarketIvEarlyExercisePdeTrade_> trades_;
+        MarketIvCalibrationSnapshot_ snapshot_;
+        MarketIvDupireRequest_ grid_;
+        Vector_<String_> quoteIds_;
+        Vector_<> steps_;
+        MarketIvEarlyExercisePdeQuoteRiskBudget_ budget_;
+        EarlyExercisePdeSettings_ settings_;
+    };
+    struct MarketIvEarlyExercisePdeTradeQuoteRisk_ {
+        String_ id_;
+        double weight_ = 0.;
+        MarketIvEarlyExercisePdeQuoteRiskResult_ risk_;
+    };
+    struct MarketIvEarlyExercisePdePortfolioQuoteRiskResult_ {
+        String_ status_ = "BASE_FAILED";
+        MarketIvEarlyExercisePdeQuoteRiskSide_ base_;
+        Vector_<MarketIvEarlyExercisePdeQuoteRiskBucket_> buckets_;
+        Vector_<MarketIvEarlyExercisePdeTradeQuoteRisk_> trades_;
+        MarketIvEarlyExercisePdeQuoteRiskExecution_ execution_;
+    };
+
+    void ValidateMarketIvEarlyExercisePdePortfolioQuoteRiskRequest(const MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_&);
+    [[nodiscard]] MarketIvEarlyExercisePdePortfolioQuoteRiskResult_
+    EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk(const MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_&);
 } // namespace Dal::PDE
