@@ -532,7 +532,9 @@ namespace Dal::AAD {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             ValidateOperands(tape, "Number.PushAdjoint");
 #endif
-            exprNode.pAdjPtrs_[n_] = tape->multi_ ? node_->pAdjoints_ : &node_->adjoint_;
+            // For multiple inputs, reading the tape mode avoids reloading the vector pointer after each edge write.
+            const bool multi = N_ == 1 ? exprNode.pAdjoints_ != nullptr : tape->multi_;
+            exprNode.pAdjPtrs_[n_] = multi ? node_->pAdjoints_ : &node_->adjoint_;
             exprNode.pDerivatives_[n_] = adjoint;
         }
 
@@ -541,13 +543,8 @@ namespace Dal::AAD {
         Number_(double val) : value_(val) { node_ = CreateConstantNode(); }
 
         FORCE_INLINE Number_& operator=(double val) {
-#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             node_ = CreateConstantNode();
             value_ = val;
-#else
-            value_ = val;
-            node_ = CreateConstantNode();
-#endif
             return *this;
         }
 
@@ -562,13 +559,8 @@ namespace Dal::AAD {
         FORCE_INLINE Number_& operator=(const Expression_<E_>& e) {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             static_cast<const E_&>(e).ValidateOperands(Tape(), "Number.Assign");
-            Number_ replacement(e);
-            *this = replacement;
-#else
-            value_ = Value(e);
-            FromExpr<E_>(static_cast<const E_&>(e));
 #endif
-            return *this;
+            return *this = Number_(e);
         }
 
         friend void PutOnTape(Number_&);

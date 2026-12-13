@@ -205,20 +205,28 @@ namespace Dal::AAD {
 
         auto MarkIt(Tape_& tape) -> Tape_::Iterator_ { return tape.nodes_.Mark(); }
 
+        // Pass just the block and cursor across the out-of-line sweep boundary.
+        using Position_ = BlockList_<TapNode_, BLOCK_SIZE>::BlockPosition_;
+
+        Tape_::Iterator_ IteratorAt(Position_ pos) {
+            return {pos.currBlock_, pos.nextSpace_, pos.currBlock_->begin(), pos.currBlock_->end()};
+        }
+
         template <bool M_, size_t R_ = 0>
 #if defined(__GNUC__) || defined(__clang__)
         __attribute__((noinline))
 #elif defined(_MSC_VER)
         __declspec(noinline)
 #endif
-        void PropagateAdjoints(Tape_& tape, Tape_::Iterator_ end, Tape_::Iterator_ begin) {
+        void PropagateAdjoints(Tape_& tape, Position_ end, Position_ begin) {
             if constexpr (M_)
-                tape.nodes_.ForEachReverse(begin, end, [numAdj = tape.numAdj_](TapNode_& node) { node.PropagateAll<R_>(numAdj); });
+                tape.nodes_.ForEachReverse(IteratorAt(begin), IteratorAt(end),
+                                           [numAdj = tape.numAdj_](TapNode_& node) { node.PropagateAll<R_>(numAdj); });
             else
-                tape.nodes_.ForEachReverse(begin, end, [](TapNode_& node) { node.PropagateOne(); });
+                tape.nodes_.ForEachReverse(IteratorAt(begin), IteratorAt(end), [](TapNode_& node) { node.PropagateOne(); });
         }
 
-        template <size_t R_, size_t... S_> void PropagateMulti(Tape_& tape, Tape_::Iterator_ end, Tape_::Iterator_ begin) {
+        template <size_t R_, size_t... S_> void PropagateMulti(Tape_& tape, Position_ end, Position_ begin) {
             if (tape.numAdj_ == R_)
                 PropagateAdjoints<true, R_>(tape, end, begin);
             else if constexpr (sizeof...(S_) != 0)
@@ -227,14 +235,14 @@ namespace Dal::AAD {
                 PropagateAdjoints<true>(tape, end, begin);
         }
 
-        // Select the mode and width once per sweep; keep the empty-window guard outside the hot loops.
+        // ForEachReverse handles empty windows, including equivalent positions across a block boundary.
         FORCE_INLINE void PropagateWindow(Tape_& tape, Tape_::Iterator_ propagateEnd, Tape_::Iterator_ propagateTo) {
-            if (propagateEnd != propagateTo) {
-                if (tape.multi_)
-                    PropagateMulti<1, 2, 4, 8, 10, 16, 32>(tape, propagateEnd, propagateTo);
-                else
-                    PropagateAdjoints<false>(tape, propagateEnd, propagateTo);
-            }
+            const Position_ end(propagateEnd.currBlock_, propagateEnd.currSpace_);
+            const Position_ begin(propagateTo.currBlock_, propagateTo.currSpace_);
+            if (tape.multi_)
+                PropagateMulti<1, 2, 4, 8, 10, 16, 32>(tape, end, begin);
+            else
+                PropagateAdjoints<false>(tape, end, begin);
         }
 
         template <class F_> void ForEachBlock(Tape_& tape, F_&& fn) {

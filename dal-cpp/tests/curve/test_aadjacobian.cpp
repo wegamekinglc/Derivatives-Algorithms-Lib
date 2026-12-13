@@ -1,12 +1,30 @@
 #include <gtest/gtest.h>
 
+#include <utility>
+
 #include <dal/curve/aadjacobian.hpp>
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/tapeguard.hpp>
+#include <dal/math/aad/reverseevent.hpp>
 #include <dal/math/aad/statistics.hpp>
 #include <dal/math/aad/tapecapacity.hpp>
+#include <dal/math/buffercapacity.hpp>
 
 using namespace Dal;
+
+namespace {
+    class SwapInputsEvent_ final : public AAD::ReverseEvent_ {
+        Vector_<AAD::Number_>& inputs_;
+        int calls_ = 0;
+
+    public:
+        explicit SwapInputsEvent_(Vector_<AAD::Number_>& inputs) : inputs_(inputs) {}
+        void Reverse(bool, size_t) override {
+            if (++calls_ == 2)
+                std::swap(inputs_[0], inputs_[1]);
+        }
+    };
+} // namespace
 
 TEST(AadJacobianTest, TestHarvestsAsymmetricRowsAndCleansLeaves) {
     auto* tape = AAD::Tape();
@@ -80,6 +98,109 @@ TEST(AadJacobianTest, TestVectorHarvestHandlesAliasesShortRowsAndTail) {
     }
     ASSERT_DOUBLE_EQ(full(1, 0), 0.);
     ASSERT_DOUBLE_EQ(full(1, 1), 1.);
+    AAD::Clear(*tape);
+}
+
+TEST(AadJacobianTest, TestDenseVectorHarvestUsesOnlyLiveLanesInFinalBatch) {
+    auto* tape = AAD::Tape();
+    for (const size_t width : {1U, 3U, 4U, 8U, 16U}) {
+        AAD::Clear(*tape);
+        const auto mode = AAD::SetNumResultsForAAD(true, width);
+        auto inputs = RegisterCurveParameters({2., 3.});
+        AAD::NewRecording(*tape);
+        Vector_<AAD::Number_> outputs;
+        const size_t rows = width + (width == 4 ? 3 : 1);
+        for (size_t i = 0; i < rows; ++i)
+            outputs.push_back((1. + i) * inputs[0] - (2. + i) * inputs[1]);
+        const auto dense = HarvestCurveJacobian(*tape, inputs, outputs);
+        const auto reference = HarvestCurveJacobian(*tape, inputs, outputs, Vector_<int>(outputs.size(), 2));
+        ASSERT_EQ(dense.Rows(), static_cast<int>(rows));
+        ASSERT_EQ(dense.Cols(), 2);
+        ASSERT_EQ(reference.Rows(), dense.Rows());
+        ASSERT_EQ(reference.Cols(), dense.Cols());
+        for (int row = 0; row < dense.Rows(); ++row) {
+            ASSERT_DOUBLE_EQ(dense(row, 0), 1. + row);
+            ASSERT_DOUBLE_EQ(dense(row, 1), -2. - row);
+            ASSERT_DOUBLE_EQ(dense(row, 0), reference(row, 0));
+            ASSERT_DOUBLE_EQ(dense(row, 1), reference(row, 1));
+        }
+    }
+    AAD::Clear(*tape);
+}
+
+TEST(AadJacobianTest, TestScalarHarvestReadsAliasesBeforeClearingEveryColumn) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    auto inputs = RegisterCurveParameters({2., 3.});
+    AAD::NewRecording(*tape);
+    const AAD::Number_ product = inputs[0] * inputs[1];
+    Vector_<AAD::Number_> outputs{product, inputs[1], product};
+    Vector_<AAD::Number_> columns{inputs[0], inputs[1], inputs[0]};
+    const auto shortened = HarvestCurveJacobian(*tape, columns, outputs, {0, 2, 3});
+    ASSERT_DOUBLE_EQ(shortened(0, 0), 0.);
+    ASSERT_DOUBLE_EQ(shortened(1, 0), 0.);
+    ASSERT_DOUBLE_EQ(shortened(1, 1), 1.);
+    ASSERT_DOUBLE_EQ(shortened(2, 0), 3.);
+    ASSERT_DOUBLE_EQ(shortened(2, 1), 2.);
+    ASSERT_DOUBLE_EQ(shortened(2, 2), 3.);
+    ASSERT_DOUBLE_EQ(AAD::AdjointValue(inputs[0]), 0.);
+    ASSERT_DOUBLE_EQ(AAD::AdjointValue(inputs[1]), 0.);
+    const auto full = HarvestCurveJacobian(*tape, columns, outputs);
+    ASSERT_DOUBLE_EQ(full(0, 2), 3.);
+    ASSERT_DOUBLE_EQ(full(2, 2), 3.);
+    AAD::Clear(*tape);
+}
+
+TEST(AadJacobianTest, TestScalarHarvestRespectsRebindingDuringReverse) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    Vector_<AAD::Number_> inputs(2);
+    AAD::RecordingScope_ scope;
+    scope.RegisterInput(inputs[0], 2.);
+    scope.RegisterInput(inputs[1], 3.);
+    scope.StartRecording();
+    Vector_<AAD::Number_> outputs{2. * inputs[0] + 3. * inputs[1], 5. * inputs[0] + 7. * inputs[1]};
+    AAD::NativeRecordedOperation_::Commit(&scope, AAD::NativeRecordedOperation_::MakeEvent<SwapInputsEvent_>(tape, inputs));
+    scope.FinishRecording();
+    const auto result = HarvestCurveJacobian(*tape, inputs, outputs);
+    ASSERT_DOUBLE_EQ(result(0, 0), 2.);
+    ASSERT_DOUBLE_EQ(result(0, 1), 3.);
+    ASSERT_DOUBLE_EQ(result(1, 0), 7.);
+    ASSERT_DOUBLE_EQ(result(1, 1), 5.);
+    scope.Close();
+    AAD::Clear(*tape);
+}
+
+TEST(AadJacobianTest, TestScalarHarvestFitsExactResultBudget) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    auto inputs = RegisterCurveParameters({2., 3.});
+    AAD::NewRecording(*tape);
+    Vector_<AAD::Number_> outputs{inputs[0] * inputs[1], inputs[0] + inputs[1]};
+    BufferCapacityBudget_ budget(4 * sizeof(double));
+    {
+        BufferCapacityScope_ capacity(&budget);
+        const auto result = HarvestCurveJacobian(*tape, inputs, outputs);
+        ASSERT_DOUBLE_EQ(result(0, 0), 3.);
+        ASSERT_DOUBLE_EQ(result(1, 1), 1.);
+    }
+    ASSERT_EQ(budget.CapacityBytes(), 0U);
+    AAD::Clear(*tape);
+}
+
+TEST(AadJacobianTest, TestScalarHarvestValidatesInputsOnlyWhenVisitingRows) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    auto inputs = RegisterCurveParameters({2.});
+    AAD::NewRecording(*tape);
+    Vector_<AAD::Number_> empty, unbound(1);
+    Vector_<AAD::Number_> outputs{inputs[0], inputs[0]};
+    ASSERT_EQ(HarvestCurveJacobian(*tape, unbound, empty).Cols(), 1);
+    ASSERT_THROW(HarvestCurveJacobian(*tape, empty, unbound), Exception_);
+    ASSERT_THROW(HarvestCurveJacobian(*tape, inputs, outputs, {2, 1}), Exception_);
+    ASSERT_DOUBLE_EQ(AAD::AdjointValue(inputs[0]), 0.);
+    ASSERT_THROW(HarvestCurveJacobian(*tape, unbound, outputs, {0, 0}), Exception_);
+    ASSERT_DOUBLE_EQ(AAD::AdjointValue(inputs[0]), 1.);
     AAD::Clear(*tape);
 }
 

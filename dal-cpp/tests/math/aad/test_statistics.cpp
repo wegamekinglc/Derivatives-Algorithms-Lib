@@ -66,3 +66,24 @@ TEST(AADTapeStatisticsTest, TestFullNodeBlockWithoutAllocatingAnotherBlock) {
     ASSERT_EQ(rolled.blocks_, 5);
     ASSERT_EQ(rolled.liveBytes_, (BLOCK_SIZE + 1) * sizeof(TapNode_));
 }
+
+TEST(AADTapeStatisticsTest, TestMarkAtFullStreamsDefersGrowthUntilSuffixRecording) {
+    Tape_ tape(false);
+    tape.multi_ = true;
+    tape.numAdj_ = ADJ_SIZE / BLOCK_SIZE;
+    for (size_t i = 0; i < BLOCK_SIZE; ++i)
+        tape.RecordNode<DATA_SIZE / BLOCK_SIZE>();
+    const auto prefix = MeasureTape(tape);
+    ASSERT_EQ(prefix.blocks_, 4);
+    ASSERT_EQ(prefix.occupiedBytes_, prefix.capacityBytes_);
+    Mark(tape);
+    ASSERT_EQ(MeasureTape(tape).capacityBytes_, prefix.capacityBytes_);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        auto* suffix = tape.RecordNode<1>();
+        ASSERT_EQ(&*tape.nodes_.Mark(), suffix);
+        ASSERT_EQ(MeasureTape(tape).blocks_, 8);
+        RewindToMark(tape);
+        ASSERT_TRUE(tape.nodes_.Mark() == tape.nodes_.End());
+        ASSERT_EQ(MeasureTape(tape).occupiedBytes_, prefix.occupiedBytes_);
+    }
+}

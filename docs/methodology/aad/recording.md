@@ -52,6 +52,11 @@ recording.Close();
 
 ## Cleanup and Failure Recovery
 
+If tape capacity runs out during assignment from a `double` or an expression,
+or during `RegisterIndependent`, the destination `Number_` keeps its previous
+value and binding. The tape can contain a partial allocation. Close the scope
+or reset the raw tape before recording again.
+
 `Close()` reports cleanup errors and is idempotent. During exception unwinding,
 the destructor performs fallback cleanup without replacing the business
 exception. A backend or cleanup failure remains available through
@@ -108,9 +113,12 @@ seeds are skipped. Vector channels follow this rule independently, so a zero
 channel does not evaluate `0 * Inf` when another channel is active. NaN and
 nonzero infinite seeds remain observable.
 
-`PropagateOne` consumes each intermediate adjoint after propagating it to its
-parents. Leaf parameter nodes retain accumulated contributions. The curve
-Jacobian harvester clears each independent leaf after extraction, costing
+Scalar and single-channel vector sweeps each test the seed once per
+intermediate node and clear it after propagation. `PropagateOne` consumes
+the scalar adjoint. A vector sweep of width one consumes the vector slot
+and leaves the scalar field untouched. Leaf parameter nodes retain
+accumulated contributions. The curve Jacobian harvester clears each
+independent leaf after extraction, costing
 O(nParams) per row. General independent repeated VJPs use `ZeroAdjoints` or
 the scoped `ClearAdjoints`, which clear the actual scalar/vector storage.
 A suffix restore preserves the valid prefix and its accumulated adjoints;

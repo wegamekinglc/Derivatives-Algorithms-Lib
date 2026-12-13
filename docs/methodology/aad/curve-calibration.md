@@ -122,13 +122,20 @@ clear during native reverse. The harvested adjoints form a dense
 `XCurveJacobian_` (`dal-cpp/dal/curve/curvejacobian.hpp`) with exact structural
 zeros where an instrument has no parametric dependence on a given knot.
 
+For multiple scalar rows on the current tape, the harvester can reuse
+validated input slots within a single call. This takes one pointer per
+column. Reverse events can rebind inputs, so their recordings validate
+each row separately. Lifetime diagnostics and active buffer budgets also
+use the per-row path. Duplicate columns are read before any leaf is cleared.
+
 ## Vector Jacobian Harvesting
 
 Core C++ calibrators that use `HarvestCurveJacobian` can select a fixed vector
 width with `AAD::SetNumResultsForAAD(true, width)` before recording. The
-harvester seeds one output per channel, writes each block in row order and
-clears input channels before the next block. It also clears reused output
-roots before seeding. Short rows and a partial last block retain the same
+harvester seeds one output per channel and preserves output row order.
+For dense rows it copies the active channels of each input together.
+It clears the input channels and output roots before the next block.
+Short rows and a partial last block retain the same
 matrix dimensions as scalar harvesting. Scalar mode with width one is the
 default. A caller-owned `AAD::TapeCapacityScope_` can bound the retained tape
 capacity for the chosen width. The returned matrix uses separate storage.

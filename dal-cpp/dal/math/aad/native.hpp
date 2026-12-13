@@ -47,6 +47,8 @@ namespace Dal::AAD {
         }
 
     private:
+        friend struct CurveJacobianAccess_;
+
         [[noreturn]] static void Reject(const char* operation, const char* constraint) { THROW(String_(operation) + " [Native]: " + constraint); }
 
         static FORCE_INLINE void RequireMode(bool multi, size_t width, const char* operation) {

@@ -18,18 +18,15 @@ namespace Dal::AAD {
     // Explicit scalar scan; owned event storage is measured at allocation boundaries.
     inline TapeStatistics_ MeasureTape(const Tape_& tape) {
         TapeStatistics_ result;
-        result.nodes_ = tape.nodes_.OccupiedSlots();
-        auto node = tape.nodes_.Begin();
-        for (size_t remaining = result.nodes_; remaining > 0; --remaining) {
-            result.edges_ += node->NumArguments();
-            // A full final block has no successor block; do not advance beyond its final node.
-            if (remaining > 1)
-                ++node;
-        }
+        tape.nodes_.ForEachLiveRange([&](const TapNode_* first, const TapNode_* last) {
+            result.nodes_ += static_cast<size_t>(last - first);
+            for (auto node = first; node != last; ++node)
+                result.edges_ += node->NumArguments();
+        });
         const size_t width = tape.multi_ ? tape.numAdj_ : 0;
         result.liveBytes_ =
             result.nodes_ * sizeof(TapNode_) + result.edges_ * (sizeof(double) + sizeof(double*)) + result.nodes_ * width * sizeof(double);
-        result.occupiedBytes_ = tape.nodes_.OccupiedSlots() * sizeof(TapNode_) + tape.ders_.OccupiedSlots() * sizeof(double) +
+        result.occupiedBytes_ = result.nodes_ * sizeof(TapNode_) + tape.ders_.OccupiedSlots() * sizeof(double) +
                                 tape.argPtrs_.OccupiedSlots() * sizeof(double*) + tape.adjointsMulti_.OccupiedSlots() * sizeof(double);
         result.blocks_ =
             tape.nodes_.AllocatedBlocks() + tape.ders_.AllocatedBlocks() + tape.argPtrs_.AllocatedBlocks() + tape.adjointsMulti_.AllocatedBlocks();
