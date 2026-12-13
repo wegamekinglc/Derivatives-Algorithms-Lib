@@ -297,7 +297,7 @@ namespace Dal::AAD {
             reference operator*() const { return currSpace_ == lastSpace_ ? std::next(currBlock_)->front() : *currSpace_; }
             pointer operator->() const { return &operator*(); }
 
-            bool operator==(const IteratorImpl_& rhs) const {
+            bool operator==(const IteratorImpl_& rhs) {
                 if (currBlock_ == rhs.currBlock_)
                     return currSpace_ == rhs.currSpace_;
                 // The previous end and the next begin describe the same position.
@@ -305,7 +305,7 @@ namespace Dal::AAD {
                        (rhs.currSpace_ == rhs.lastSpace_ && currSpace_ == firstSpace_ && std::next(rhs.currBlock_) == currBlock_);
             }
 
-            bool operator!=(const IteratorImpl_& rhs) const { return !(*this == rhs); }
+            bool operator!=(const IteratorImpl_& rhs) { return !(*this == rhs); }
         };
 
         using Iterator_ = IteratorImpl_<false>;

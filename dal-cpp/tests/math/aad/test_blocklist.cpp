@@ -100,7 +100,7 @@ TEST(AADTest, TestBlockListForwardIteratorStopsAtFullMarkAndFollowsAppends) {
     ASSERT_TRUE(boundary == blocks.Mark());
     ASSERT_TRUE(boundary == blocks.End());
     ASSERT_EQ(blocks.AllocatedBlocks(), 2);
-    const auto event = blocks.GetPosition();
+    auto event = blocks.GetPosition();
     ASSERT_TRUE(event == boundary);
     ASSERT_TRUE(boundary == event);
     blocks.ForEachReverse(event, boundary, [](double&) { FAIL() << "Empty reverse window visited a slot"; });
@@ -122,7 +122,7 @@ TEST(AADTest, TestBlockListConstPositionAtFullTailNeedsNoSuccessor) {
     const auto& view = blocks;
     *blocks.EmplaceBack() = 1.0;
     *blocks.EmplaceBack() = 2.0;
-    const auto boundary = view.GetPosition();
+    auto boundary = view.GetPosition();
     ASSERT_EQ(view.AllocatedBlocks(), 1);
     ASSERT_TRUE(boundary == view.End());
     ASSERT_TRUE(boundary == std::next(view.GetZeroPosition(), 2));
