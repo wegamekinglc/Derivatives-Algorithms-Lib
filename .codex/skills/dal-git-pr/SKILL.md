@@ -1,6 +1,6 @@
 ---
 name: dal-git-pr
-description: Package DAL repository changes into commits and pull requests. Use when the user says to commit, push, open a PR, update a PR, ship it, send for review, or wrap up current work.
+description: Package DAL changes into commits, pull requests and releases. Use when the user asks to commit, push, open or update a PR, publish a version, ship it, send for review, or wrap up current work.
 ---
 
 # DAL Git PR
@@ -16,6 +16,10 @@ GitHub state.
 
 ## Workflow
 
+For a version release, [freeze the source](references/publish-workflow.md#release-source-freeze)
+at the user's request before choosing a branch. Never include changes merged after the
+request, even when retrying a release or updating its PR.
+
 1. Inspect state:
 
 ```bash
@@ -25,7 +29,7 @@ git diff --staged --stat
 git log --oneline -5
 ```
 
-2. Determine the branch. Use an existing feature/fix branch when appropriate; create a new branch from `master` if currently on `master`.
+2. Start a release branch at the recorded commit. For other work, use an appropriate existing feature/fix branch or create a new branch from `master`.
 3. Review the diff carefully. For example/build changes, verify the
    [component boundary contract](../../references/component-boundaries.md): core examples
    must build without the public component, and facade examples must live under

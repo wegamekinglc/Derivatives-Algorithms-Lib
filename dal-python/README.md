@@ -210,15 +210,25 @@ OIDC short-lived credentials; do not add a long-lived PyPI API token.
 
 ### Release procedure
 
-1. Choose a new PEP 440 version that does not exist on PyPI. Update both
-   `pyproject.toml` and `src/dal/__init__.py`.
-2. Review and merge the version and release-note changes to `master` after the
-   normal pull-request checks pass.
-3. Tag that reviewed `master` commit and push only the tag:
+**Freeze the source when the user requests a release.** For “latest”, record the
+full SHA of the remote `master` tip at the time of the request in the release PR.
+Exclude every later merge, including on retries. If branch protection or the tag
+check blocks the frozen revision, stop and report the conflict. Never update the
+release branch to include newer changes.
+
+1. Branch from the recorded commit. Choose an unused PEP 440 version on PyPI.
+   Update `pyproject.toml` and `src/dal/__init__.py`. Limit the diff to version
+   strings and release notes for that snapshot.
+2. Review the full diff against the recorded commit. After the normal PR checks
+   pass, confirm remote `master` still points to that commit and squash the PR.
+3. Verify that the squash commit has the recorded commit as its only parent,
+   matches the reviewed PR tree and is still the tip of remote `master`.
+   Set `version` to the package version and `merge_sha` to that verified commit.
+   Create and push only the annotated tag.
 
    ```bash
-   git tag -a dal-python-v<version> -m "Release dal-python <version>"
-   git push origin dal-python-v<version>
+   git tag -a "dal-python-v${version:?}" -m "Release dal-python $version" "${merge_sha:?}" &&
+       git push origin "refs/tags/dal-python-v$version"
    ```
 
 4. The tag run builds and unit-tests every wheel, validates the complete wheel

@@ -6,6 +6,7 @@ and opens or updates a pull request. Follow the
 
 ## Contents
 
+- [Release source freeze](#release-source-freeze)
 - [Assess repository state](#1-assess-the-current-state)
 - [Select or create a branch](#2-determine-the-branch)
 - [Handle read-only Git metadata](#read-only-git-metadata)
@@ -15,6 +16,45 @@ and opens or updates a pull request. Follow the
 - [Create or update the pull request](#6-create-or-update-the-pull-request)
 - [Completion gates](#7-completion-gates)
 - [Report](#8-report-back)
+
+## Release source freeze
+
+**Every release uses the source as it stood when the user requested publication.**
+Later merges belong to a future release. This rule takes precedence over the general
+branch selection and PR update steps below.
+
+1. Record the request time and the full commit SHA of the requested revision. For
+   “latest”, use the tip of remote `master` at that time. If work starts later, verify
+   that revision from repository history before proceeding. Record the SHA in the PR.
+2. Branch from that SHA. Review the full diff against it and allow only version
+   metadata and release notes for the frozen source. Never merge, rebase or cherry-pick
+   later changes into the release. Keep the same SHA across retries and handoffs.
+3. Run the normal [completion gates](#7-completion-gates) and confirm remote
+   `master` still equals the recorded SHA immediately before merging. Before tagging,
+   verify the squash commit has that SHA as its only parent and its tree matches
+   the reviewed PR head. Tag that commit explicitly. Build and publish only from that tag.
+4. If the source cannot be verified or the current branch or tag policy prevents
+   publishing that snapshot, stop and report the blocker. Never advance the release
+   base to satisfy CI. A different source revision requires a new release request.
+
+For version-only changes, reuse applicable merge results. Run the required CI and
+release checks once. Repeat a test only to investigate a failure or cover a new gap.
+
+Keep the recorded `release_base` and reviewed PR `head_sha` across both checks. Fetch
+the PR's actual `merge_sha` after the squash. Never infer it from the latest branch tip.
+
+```bash
+# Immediately before the guarded merge
+test "$(git ls-remote origin refs/heads/master | cut -f1)" = "${release_base:?}" || exit 1
+
+# After the merge, before tagging
+test "$(git show -s --format=%P "${merge_sha:?}")" = "$release_base" || exit 1
+test "$(git rev-parse "${head_sha:?}^{tree}")" = "$(git rev-parse "$merge_sha^{tree}")" || exit 1
+test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$merge_sha" || exit 1
+```
+
+Follow the [dal-python release procedure](../../../../dal-python/README.md#release-procedure)
+for the tag and wheel checks.
 
 ## Steps
 
@@ -29,10 +69,13 @@ git diff --staged --stat
 git log --oneline -5
 ```
 
-If there are no changes (staged or unstaged), tell the user and stop.
+For a release, prepare the version changes on the frozen base even if the initial
+working tree is clean. For a request to package existing edits, stop if there are none.
 
 ### 2. Determine the branch
 
+- For a release, branch from the [frozen source](#release-source-freeze). The following
+  branch choices apply only to other work.
 - If already on a feature/fix branch, use it.
 - If on `master`, create a new branch. Ask the user for a name, or suggest one based on the changes (e.g., `feature/add-interp-serialization-tests`).
 
