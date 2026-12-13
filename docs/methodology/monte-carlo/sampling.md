@@ -318,9 +318,16 @@ $x_{n+1}$ to uniforms using the generator's output rule.
 
 This is what makes the Sobol generator usable in parallel and resumable
 Monte Carlo: each worker calls `SkipTo` to land on its assigned substream
-without touching the skipped points. To resume a uniform stream, retain the
-dimension, current path index and, for shifted Sobol, the original key.
+without touching the skipped points. To resume an unsplit uniform stream,
+retain the dimension, current path index and, for shifted Sobol, the original key.
 To reproduce normal draws, also keep the precision and polish flags.
+
+`TakeAway(k)` returns the last `k` coordinates with their original direction
+numbers and any shift masks. To resume that stream, also record its coordinate
+range in the original sequence. Rebuild the full sequence at the saved index
+and repeat the split. For example, the next uniform from
+`NewSobol(2, 1)->TakeAway(1)` is 0.25 (second coordinate). The next uniform
+from `NewSobol(1, 1)` is 0.75 (first coordinate).
 
 ## Pseudo-Random Generators
 

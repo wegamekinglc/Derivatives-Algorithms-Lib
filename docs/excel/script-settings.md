@@ -406,8 +406,10 @@ the delivery-value fit counts all training paths. The `exercise_rate` is the
 fraction of pricing paths exercising on that date. Physical streams also report
 their dated `PV(stream)` observations in `cashflow_pv_queries`. Products with
 no exercise events skip the simulation run and return an empty
-`exercise_events` array. `enable_aad` settings are rejected with
-`UnsupportedExecutionMode`; `compiled` selects the engine for the run.
+`exercise_events` array. With `enable_aad=TRUE`, the market-grid local
+volatility model reports `DerivativeUnavailable` before the general AAD
+check. Other supported models report `UnsupportedExecutionMode`.
+`compiled` selects the engine for the run.
 
 Both functions return one column of text, with no header or row-number column.
 Concatenate every row in order **without separators or added newlines**, then

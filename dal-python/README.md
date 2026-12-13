@@ -569,11 +569,19 @@ result = dal.MonteCarlo_ValueWithSettings(
 This fits the exercise policy on 16,384 paths and values it on the next 262,144
 paths. Fixing `lsmc_training_paths` keeps the fitted policy unchanged when
 `num_path` changes. The setting has no effect on products without `EXERCISE`.
-Set `lsmc_validation_paths` to enable held-out degree selection. The first block
-fits candidate degrees 1 through `lsmc_basis_degree`, the next block selects the
-smallest degree within a descriptive one-standard-error tolerance of the minimum
-continuation MSE, and
-the final `num_path` paths price the selected policy. For example,
+
+Set `lsmc_validation_paths` to select a degree at each exercise date. The training
+block fits candidates from 1 through `lsmc_basis_degree`. The validation block
+scores them according to the exercise type.
+
+- Scalar `EXERCISE` selects the smallest degree within one standard error of the
+  minimum continuation mean squared error. This tolerance is a heuristic.
+  If no validation path qualifies, the driver fits the requested degree.
+- Physical `EXERCISE INTO` minimizes the sum of squared prediction errors for
+  delivery and continuation across all validation paths. Ties favor the lower
+  degree.
+
+The final `num_path` paths price the selected policy. For example,
 `MonteCarloSettings_(lsmc_training_paths=16_384, lsmc_validation_paths=4_096)`
 uses three disjoint Sobol blocks. Omitting validation retains the faster fixed
 degree fit. The [comparison benchmark](benchmarks/compare_lsmc_solvers.py)
@@ -685,9 +693,13 @@ dictionaries. Their low-level counterparts in `dal._dal` (also re-exported by
 without renaming keys or converting date strings into DAL dates.
 `dal.ScriptSimulation_Explain(product, modelData, num_path, *, valuation=None,
 simulation=None)` follows the same split and returns the `dal.script-simulation/1`
-dictionary. It requires the same integer path count as the Value entries and
-rejects `enable_aad=True` with `UnsupportedExecutionMode`. For exercise products
-it runs a double valuation with `num_path` pricing paths per replicate,
+dictionary. It requires the same integer path count as the Value entries.
+With `enable_aad=True`, the market-grid local volatility model reports
+`DerivativeUnavailable` before the general AAD check. Other supported models
+report `UnsupportedExecutionMode`.
+
+For exercise products the diagnostic runs a double valuation with
+`num_path` pricing paths per replicate,
 `lsmc_training_paths` training paths (defaulting to `num_path`) and optional
 `lsmc_validation_paths` held-out paths.
 The diagnostic reports the simulation settings including
