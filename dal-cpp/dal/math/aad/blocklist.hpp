@@ -164,6 +164,14 @@ namespace Dal::AAD {
             }
         }
 
+        template <class F_> void ForEachForward(const F_& visit) {
+            for (auto block = data_.begin(); block != currBlock_; ++block)
+                for (auto& value : *block)
+                    visit(value);
+            for (auto it = currBlock_->begin(); it != nextSpace_; ++it)
+                visit(*it);
+        }
+
         template <class F_> void ForEachLiveRange(const F_& visit) const {
             for (auto block = data_.cbegin();; ++block) {
                 const bool current = block == const_iterator(currBlock_);

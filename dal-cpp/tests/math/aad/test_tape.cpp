@@ -3,6 +3,7 @@
 //
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <dal/platform/platform.hpp>
 #include <dal/math/aad/aad.hpp>
 
@@ -70,6 +71,28 @@ TEST(AADTapeTest, TestRepeatedClearAndRecord) {
         Adjoint(y) = 1.0;
         PropagateToMark(*tape);
         ASSERT_NEAR(Adjoint(x), 2.0, 1e-10);
+    }
+}
+
+TEST(AADTapeTest, TestZeroAdjointsAcrossFullBlocksAndPartialTail) {
+    for (const bool multi : {false, true}) {
+        Tape_ tape(false);
+        tape.multi_ = multi;
+        tape.numAdj_ = 5;
+        for (size_t i = 0; i < 2 * Dal::AAD::BLOCK_SIZE + 1; ++i) {
+            auto* node = tape.RecordNode<0>();
+            node->Adjoint() = 1.0;
+            if (multi)
+                std::fill_n(&node->Adjoint(0), tape.numAdj_, 2.0);
+        }
+        ZeroAdjoints(tape);
+        ASSERT_EQ(tape.nodes_.AllocatedBlocks(), 3);
+        for (auto& node : tape.nodes_) {
+            ASSERT_DOUBLE_EQ(node.Adjoint(), 0.0);
+            if (multi)
+                for (size_t channel = 0; channel < tape.numAdj_; ++channel)
+                    ASSERT_DOUBLE_EQ(node.Adjoint(channel), 0.0);
+        }
     }
 }
 
