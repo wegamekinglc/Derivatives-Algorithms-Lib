@@ -954,7 +954,11 @@ namespace {
                  py::arg("float_index"), py::arg("fixing_identity"), py::arg("forecast_component_key"), py::arg("discount_component_key"));
 
         py::class_<OisTradeTerms_>(m, "OisTradeTerms_").def(py::init<FixedFloatTradeTerms_>(), py::kw_only(), py::arg("value"));
-        py::class_<IrsTradeTerms_>(m, "IrsTradeTerms_").def(py::init<FixedFloatTradeTerms_>(), py::kw_only(), py::arg("value"));
+        py::class_<IrsTradeTerms_>(m, "IrsTradeTerms_")
+            .def(py::init([](const FixedFloatTradeTerms_& value, const std::string& generation) {
+                     return IrsTradeTerms_{value, DateGeneration_(String_(generation))};
+                 }),
+                 py::kw_only(), py::arg("value"), py::arg("generation") = "Forward");
 
         py::class_<BasisTradeTerms_>(m, "BasisTradeTerms_")
             .def(py::init([](double notional, double contractSpread, bool receiveReferencePaySpread, const RateLegConvention_& spreadLeg,
@@ -1067,6 +1071,38 @@ namespace {
                                        return result;
                                    })
             .def_property_readonly("error", [](const RatePricingTradeResult_& value) { return StdString(value.error_); });
+
+        py::class_<IrsCashflow_>(m, "IrsCashflow_")
+            .def_property_readonly("instrument_id", [](const IrsCashflow_& row) { return StdString(row.instrumentId_); })
+            .def_property_readonly("currency", [](const IrsCashflow_& row) { return std::string(row.currency_.String()); })
+            .def_property_readonly("leg", [](const IrsCashflow_& row) { return StdString(row.leg_); })
+            .def_readonly("period", &IrsCashflow_::period_)
+            .def_readonly("unadjusted_start", &IrsCashflow_::unadjustedStart_)
+            .def_readonly("unadjusted_end", &IrsCashflow_::unadjustedEnd_)
+            .def_readonly("accrual_start", &IrsCashflow_::accrualStart_)
+            .def_readonly("accrual_end", &IrsCashflow_::accrualEnd_)
+            .def_readonly("payment_date", &IrsCashflow_::paymentDate_)
+            .def_readonly("is_stub", &IrsCashflow_::isStub_)
+            .def_readonly("accrual_factor", &IrsCashflow_::accrualFactor_)
+            .def_property_readonly("index_name", [](const IrsCashflow_& row) { return StdString(row.indexName_); })
+            .def_readonly("fixing_time", &IrsCashflow_::fixingTime_)
+            .def_property_readonly("rate_source", [](const IrsCashflow_& row) { return StdString(row.rateSource_); })
+            .def_readonly("rate", &IrsCashflow_::rate_)
+            .def_readonly("amount", &IrsCashflow_::amount_)
+            .def_readonly("discount_factor", &IrsCashflow_::discountFactor_)
+            .def_readonly("pv", &IrsCashflow_::pv_);
+
+        m.def(
+            "ExplainIrsCashflows",
+            [](const RateTradeDefinition_& trade, const RatePricingMarket_& market) {
+                Vector_<IrsCashflow_> rows;
+                {
+                    py::gil_scoped_release release;
+                    rows = ExplainIrsCashflows(trade, market);
+                }
+                return ValuesToTuple(rows);
+            },
+            py::arg("trade"), py::arg("market"));
 
         py::class_<XccyFxSpotDeltaResult_>(m, "XccyFxSpotDeltaResult_")
             .def_property_readonly("instrument_id", [](const XccyFxSpotDeltaResult_& value) { return StdString(value.instrumentId_); })

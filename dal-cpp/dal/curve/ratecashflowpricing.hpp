@@ -77,6 +77,7 @@ namespace Dal {
 
     struct IrsTradeTerms_ {
         FixedFloatTradeTerms_ value_;
+        DateGeneration_ generation_ = DateGeneration_::Value_::Forward;
     };
 
     struct BasisTradeTerms_ {
@@ -139,6 +140,27 @@ namespace Dal {
         Vector_<FixingRequest_> missingHistoricalFixings_;
         Vector_<String_> dependencyComponentKeys_;
         String_ error_;
+    };
+
+    struct IrsCashflow_ {
+        String_ instrumentId_;
+        Ccy_ currency_;
+        String_ leg_;
+        int period_ = 0;
+        Date_ unadjustedStart_;
+        Date_ unadjustedEnd_;
+        Date_ accrualStart_;
+        Date_ accrualEnd_;
+        Date_ paymentDate_;
+        bool isStub_ = false;
+        double accrualFactor_ = 0.0;
+        String_ indexName_;
+        std::optional<DateTime_> fixingTime_;
+        String_ rateSource_;
+        std::optional<double> rate_;
+        std::optional<double> amount_;
+        double discountFactor_ = 0.0;
+        std::optional<double> pv_;
     };
 
     struct XccyFxSpotDeltaResult_ {
@@ -216,6 +238,9 @@ namespace Dal {
     RateCashflowPlan_ BuildRateCashflowPlan(const RateTradeDefinition_& trade, const RatePricingMarket_& market);
     RatePricingTradeResult_ PriceRateTrade(const RateTradeDefinition_& trade, const RatePricingMarket_& market);
     Vector_<RatePricingTradeResult_> PriceRateTrades(const Vector_<RateTradeDefinition_>& trades, const RatePricingMarket_& market);
+    // Unsettled IRS coupons in trade currency, fixed leg first. Periods are one-based within each original leg.
+    // MISSING_HISTORICAL_FIXING leaves rate, amount and PV absent. Only sum complete rows when every PV is present.
+    Vector_<IrsCashflow_> ExplainIrsCashflows(const RateTradeDefinition_& trade, const RatePricingMarket_& market);
     // Differentiate domestic PV with respect to domestic currency per unit of foreign currency.
     // Curves and observed fixings are fixed. Batch rows follow input order, including failures.
     XccyFxSpotDeltaResult_ XccyFxSpotDelta(const RateTradeDefinition_& trade, const RatePricingMarket_& market);
