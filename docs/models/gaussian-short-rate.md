@@ -96,7 +96,9 @@ path's `Sample_::modelScratch_`; the initialized model
 can be shared by double workers.
 For one through four factors, native AAD records each Gaussian bond price in a
 single node with derivatives for the intercept, loadings and state. Standalone
-paths use fixed expressions for state and numeraire sums through four factors.
+paths through four factors record a single log-numeraire update with local
+derivatives for its previous value, the intercept, loadings, states and
+Gaussian coefficients. Each factor update also uses a single node.
 Hybrid uses a fixed expression for the numeraire increment through three
 factors. Larger dimensions use the general loops.
 

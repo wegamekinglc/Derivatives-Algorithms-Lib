@@ -249,7 +249,7 @@ namespace Dal::AAD {
                 return general();
         }
 
-        // Bond and coupon inputs stay alive until the local expression is converted to a Number_.
+        // Inputs stay alive until the local expression is converted to a Number_.
         template <size_t N_> struct LocalValue_ : Expression_<LocalValue_<N_>> {
             struct Input_ {
                 const Number_* number_;
@@ -268,8 +268,9 @@ namespace Dal::AAD {
             }
 #endif
 
+            // Snapshot the pointers while writing through them to the shared edge arrays.
             template <size_t M_, size_t I_, size_t... J_>
-            void Push(TapNode_& node, double adjoint, Tape_* tape, std::index_sequence<J_...>) const {
+            void Push(TapNode_ node, double adjoint, Tape_* tape, std::index_sequence<J_...>) const {
                 (inputs_[J_].number_->template PushAdjoint<M_, I_ + J_>(node, adjoint * inputs_[J_].weight_, tape), ...);
             }
 
@@ -625,12 +626,33 @@ namespace Dal::AAD {
             (AdvanceFactor<I_>(step, gaussian, state), ...);
         }
 
+        template <size_t N_> static void AdvanceNumeraire(const Step_& step, const double* gaussian, const T_* state, T_* logNumeraire) {
+            if constexpr (std::is_same_v<T_, Number_>) {
+                LocalValue_<2 + 3 * N_> result;
+                result.inputs_[0] = {logNumeraire, 1.};
+                result.inputs_[1] = {&step.a_, -1.};
+                double discount = Value(step.a_);
+                for (size_t i = 0; i < N_; ++i) {
+                    const double loading = Value(step.loading_[i]);
+                    const double factor = Value(state[i]);
+                    // Match the expression's unary minus even at signed zero.
+                    discount += 0. - (loading * factor + Value(step.discountNormals_[i]) * gaussian[i]);
+                    result.inputs_[2 + 3 * i] = {&step.loading_[i], factor};
+                    result.inputs_[3 + 3 * i] = {&state[i], loading};
+                    result.inputs_[4 + 3 * i] = {&step.discountNormals_[i], gaussian[i]};
+                }
+                result.value_ = Value(*logNumeraire) - discount;
+                *logNumeraire = Number_(result);
+            } else
+                *logNumeraire -= Accumulate<N_>(
+                    step.a_, [&](size_t i) { return -(step.loading_[i] * state[i] + step.discountNormals_[i] * gaussian[i]); });
+        }
+
         void AdvancePath(const Step_& step, const double* gaussian, T_* state, T_* logNumeraire) const {
             WithSmallFactorCount<1, 4>(
                 NumFactors(),
                 [&](auto count) {
-                    *logNumeraire -= Accumulate<decltype(count)::value>(
-                        step.a_, [&](size_t i) { return -(step.loading_[i] * state[i] + step.discountNormals_[i] * gaussian[i]); });
+                    AdvanceNumeraire<decltype(count)::value>(step, gaussian, state, logNumeraire);
                     AdvanceFactors(step, gaussian, state, std::make_index_sequence<decltype(count)::value>{});
                 },
                 [&] { AdvancePathGeneral(step, gaussian, state, logNumeraire); });

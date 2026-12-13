@@ -256,7 +256,9 @@ TEST(ModelTest, TestGsrSharedBondsPreserveAllRisksAndRecordingReplay) {
         const Vector_<> timeline{0.0, 146.0 / DAYS_PER_YEAR, 292.0 / DAYS_PER_YEAR};
         const auto definitions = RepeatedObservations();
         model->Allocate(timeline, definitions);
-        const Vector_<> gaussian(model->SimDim(), 0.2);
+        Vector_<> gaussian(model->SimDim());
+        for (size_t i = 0; i < gaussian.size(); ++i)
+            gaussian[i] = (i % 2 ? -1. : 1.) * (0.2 + 0.03 * i);
         AAD::Scenario_<AAD::Number_> path;
         AAD::AllocatePath(definitions, path);
         for (int recording = 0; recording < 2; ++recording) {
