@@ -128,6 +128,21 @@ TEST(AADSharedSecondOrderTest, TestOwningRequestSharesOneGraphAcrossDirectionBlo
     ASSERT_EQ(risk.Execution().replayDirections_, 0U);
 }
 
+TEST(AADSharedSecondOrderTest, TestTwoDirectionsShareOneCompensatedSweepPair) {
+    Matrix_<> directions(2, 2, 0.0);
+    directions(0, 0) = 1.0;
+    directions(1, 0) = -0.25;
+    directions(1, 1) = 2.0;
+    const auto kernel = [](const auto& x) { return x[0] * x[0] * x[1]; };
+    const auto risk = EvaluateSharedSecondOrder(kernel, {2.0, 3.0}, directions);
+    SameRisk(risk, EvaluateSecondOrder(kernel, {2.0, 3.0}, directions));
+    ASSERT_EQ(risk.Execution().sharedRecordings_, 1U);
+    ASSERT_EQ(risk.Execution().sharedTangentSweeps_, 1U);
+    ASSERT_EQ(risk.Execution().sharedReverseSweeps_, 1U);
+    ASSERT_EQ(risk.Execution().replayDirections_, 0U);
+    ASSERT_EQ(SharedSecondOrderDetail::LastLogicalPeak(), 2 * sizeof(SharedSecondOrderDetail::Node_) + 5 * 10 * sizeof(double));
+}
+
 TEST(AADSharedSecondOrderTest, TestLinearEdgesPreserveRepeatedOperandOrderAcrossBlocks) {
     Matrix_<> seeds(5, 2, 0.0);
     for (int i = 0; i < seeds.Rows(); ++i) {
@@ -164,7 +179,8 @@ TEST(AADSharedSecondOrderTest, TestSubtractProductMatchesSeparateOperationsForAl
     };
     const auto risk = EvaluateSharedSecondOrder(kernel, point, seeds);
     SameRisk(risk, EvaluateSecondOrder(kernel, point, seeds));
-    ASSERT_EQ(risk.Execution().sharedReverseSweeps_, 3U);
+    ASSERT_EQ(risk.Execution().sharedTangentSweeps_, 2U);
+    ASSERT_EQ(risk.Execution().sharedReverseSweeps_, 2U);
     ASSERT_EQ(risk.Execution().replayDirections_, 0U);
 }
 
@@ -236,6 +252,30 @@ TEST(AADSharedSecondOrderTest, TestHotInputAdmissionAndExactColdAndHotCaps) {
                    Reason::BUDGET_EXCEEDED, Stage::VALIDATION);
         CheckError([&] { (void)EvaluateSharedSecondOrder(square, point, Matrix_<>(1, 1, 1.0)); },
                    Reason::INVALID_INPUT, Stage::VALIDATION);
+    }).get();
+}
+
+TEST(AADSharedSecondOrderTest, TestTwoDirectionsKeepSingleLaneBudgetAndReportActualSweeps) {
+    std::async(std::launch::async, [] {
+        const Vector_<> point(15, 2.0);
+        Matrix_<> seeds(2, 15, 0.0);
+        seeds(0, 0) = 1.0;
+        seeds(1, 0) = -0.5;
+        const auto identity = [](const auto& x) { return x[0]; };
+        const auto evaluate = [&](size_t cap) { return EvaluateSharedSecondOrder(identity, point, seeds, {{}, cap}); };
+        const auto slotBytes = (point.size() + 1) * sizeof(double);
+        const auto paired = evaluate(10 * slotBytes);
+        ASSERT_EQ(paired.Execution().sharedTangentSweeps_, 1U);
+        ASSERT_EQ(paired.Execution().sharedReverseSweeps_, 1U);
+        ASSERT_EQ(paired.Execution().peakTapeBytes_, 10 * slotBytes);
+
+        const auto single = evaluate(6 * slotBytes);
+        SameRisk(single, paired);
+        ASSERT_EQ(single.Execution().sharedTangentSweeps_, 2U);
+        ASSERT_EQ(single.Execution().sharedReverseSweeps_, 2U);
+        ASSERT_EQ(single.Execution().peakTapeBytes_, 6 * slotBytes);
+        ASSERT_EQ(single.Execution().replayDirections_, 0U);
+        CheckError([&] { (void)evaluate(6 * slotBytes - 1); }, Reason::BUDGET_EXCEEDED, Stage::REVERSE);
     }).get();
 }
 
@@ -348,8 +388,8 @@ TEST(AADSharedSecondOrderTest, TestLateCancellationReplaysEachNonzeroDirectionOn
 
     const auto& work = result.Execution();
     ASSERT_EQ(work.sharedRecordings_, 1U);
-    ASSERT_EQ(work.sharedTangentSweeps_, 2U);
-    ASSERT_EQ(work.sharedReverseSweeps_, 1U);
+    ASSERT_EQ(work.sharedTangentSweeps_, 1U);
+    ASSERT_EQ(work.sharedReverseSweeps_, 0U);
     ASSERT_EQ(work.replayDirections_, 2U);
     ASSERT_EQ(work.pointwiseRecordings_, 2U);
     ASSERT_EQ(work.pointwiseReverseSweeps_, 2U);
@@ -474,8 +514,8 @@ TEST(AADSharedSecondOrderTest, TestReverseProductPreservesTangentResidual) {
     const auto& work = result.Execution();
     EXPECT_EQ(work.callbackEvaluations_, 1U);
     EXPECT_EQ(work.sharedRecordings_, 1U);
-    EXPECT_EQ(work.sharedTangentSweeps_, 2U);
-    EXPECT_EQ(work.sharedReverseSweeps_, 2U);
+    EXPECT_EQ(work.sharedTangentSweeps_, 1U);
+    EXPECT_EQ(work.sharedReverseSweeps_, 1U);
     EXPECT_EQ(work.replayDirections_, 0U);
     EXPECT_EQ(work.pointwiseRecordings_, 0U);
     EXPECT_EQ(work.pointwiseReverseSweeps_, 0U);
@@ -507,8 +547,8 @@ TEST(AADSharedSecondOrderTest, TestReverseResidualThroughInternalRepeatedOperand
     const auto& work = result.Execution();
     EXPECT_EQ(work.callbackEvaluations_, 1U);
     EXPECT_EQ(work.sharedRecordings_, 1U);
-    EXPECT_EQ(work.sharedTangentSweeps_, 2U);
-    EXPECT_EQ(work.sharedReverseSweeps_, 2U);
+    EXPECT_EQ(work.sharedTangentSweeps_, 1U);
+    EXPECT_EQ(work.sharedReverseSweeps_, 1U);
     EXPECT_EQ(work.replayDirections_, 0U);
     EXPECT_EQ(work.pointwiseRecordings_, 0U);
 }
@@ -540,8 +580,8 @@ TEST(AADSharedSecondOrderTest, TestCurvatureUsesOrdinaryAdjointResidual) {
     const auto& work = result.Execution();
     EXPECT_EQ(work.callbackEvaluations_, 1U);
     EXPECT_EQ(work.sharedRecordings_, 1U);
-    EXPECT_EQ(work.sharedTangentSweeps_, 2U);
-    EXPECT_EQ(work.sharedReverseSweeps_, 2U);
+    EXPECT_EQ(work.sharedTangentSweeps_, 1U);
+    EXPECT_EQ(work.sharedReverseSweeps_, 1U);
     EXPECT_EQ(work.replayDirections_, 0U);
     EXPECT_EQ(work.pointwiseSafePathActivations_, 0U);
 }
@@ -564,8 +604,8 @@ TEST(AADSharedSecondOrderTest, TestCurvatureCarriesAdjointLowLimbIntoHvpAccumula
     EXPECT_EQ(result.HessianProducts()(0, 0), 0x1p-54);
     EXPECT_EQ(result.HessianProducts()(1, 0), -0x1p-54);
     EXPECT_EQ(result.Execution().sharedRecordings_, 1U);
-    EXPECT_EQ(result.Execution().sharedTangentSweeps_, 2U);
-    EXPECT_EQ(result.Execution().sharedReverseSweeps_, 2U);
+    EXPECT_EQ(result.Execution().sharedTangentSweeps_, 1U);
+    EXPECT_EQ(result.Execution().sharedReverseSweeps_, 1U);
     EXPECT_EQ(result.Execution().replayDirections_, 0U);
 }
 
@@ -592,7 +632,7 @@ TEST(AADSharedSecondOrderTest, TestSeedProtectionCoversEveryNonzeroDirection) {
         const auto& work = result.Execution();
         EXPECT_EQ(work.callbackEvaluations_, 3U);
         EXPECT_EQ(work.sharedRecordings_, 1U);
-        EXPECT_EQ(work.sharedTangentSweeps_, static_cast<size_t>(large));
+        EXPECT_EQ(work.sharedTangentSweeps_, 0U);
         EXPECT_EQ(work.sharedReverseSweeps_, 0U);
         EXPECT_EQ(work.replayDirections_, 2U);
         EXPECT_EQ(work.pointwiseRecordings_, 2U);
@@ -627,8 +667,8 @@ TEST(AADSharedSecondOrderTest, TestReplayGradientIsIndependentOfZeroDirectionPos
         const auto& work = result.Execution();
         EXPECT_EQ(work.callbackEvaluations_, 3U);
         EXPECT_EQ(work.sharedRecordings_, 1U);
-        EXPECT_EQ(work.sharedTangentSweeps_, static_cast<size_t>(zero == 0));
-        EXPECT_EQ(work.sharedReverseSweeps_, static_cast<size_t>(zero == 0));
+        EXPECT_EQ(work.sharedTangentSweeps_, 0U);
+        EXPECT_EQ(work.sharedReverseSweeps_, 0U);
         EXPECT_EQ(work.replayDirections_, 2U);
         EXPECT_EQ(work.pointwiseRecordings_, 2U);
         EXPECT_EQ(work.pointwiseReverseSweeps_, 2U);
@@ -691,8 +731,8 @@ TEST(AADSharedSecondOrderTest, TestOrdinaryRoundingAndExactCancellationStayShare
     close(0, 1) = seed;
     const auto corrected = EvaluateSharedSecondOrder(difference, {0.0, 0.0}, close);
     EXPECT_EQ(corrected.DirectionalDerivatives(), (Vector_<>{5.0 * 0x1p-54, 0.0}));
-    EXPECT_EQ(corrected.Execution().sharedTangentSweeps_, 2U);
-    EXPECT_EQ(corrected.Execution().sharedReverseSweeps_, 2U);
+    EXPECT_EQ(corrected.Execution().sharedTangentSweeps_, 1U);
+    EXPECT_EQ(corrected.Execution().sharedReverseSweeps_, 1U);
     EXPECT_EQ(corrected.Execution().replayDirections_, 0U);
 }
 

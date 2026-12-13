@@ -209,7 +209,7 @@ namespace {
 
     void VerifyWork(const Case_& workload, const AAD::SharedSecondOrderExecution_& work) {
         const auto rows = static_cast<size_t>(workload.directions_.Rows());
-        const auto blocks = rows / 3 + rows % 3;
+        const auto blocks = (rows + 2) / 3;
         REQUIRE(work.callbackEvaluations_ == 1 && work.sharedRecordings_ == 1, "expected one shared recording");
         REQUIRE(work.sharedTangentSweeps_ == blocks && work.sharedReverseSweeps_ == blocks, "unexpected shared sweep count");
         REQUIRE(work.replayDirections_ == 0 && work.pointwiseRecordings_ == 0 && work.pointwiseReverseSweeps_ == 0 &&
