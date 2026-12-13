@@ -136,6 +136,43 @@ namespace {
             return text ? std::optional<std::string>(Text(*text)) : std::nullopt;
         });
     }
+    template <class Request_, class C_>
+    Request_ QuoteRiskRequest(C_ contracts,
+                              const MarketIvCalibrationSnapshot_& snapshot,
+                              const MarketIvDupireRequest_& grid,
+                              const py::object& ids,
+                              const py::object& steps,
+                              const MarketIvEarlyExercisePdeQuoteRiskBudget_& budget,
+                              const py::object& settings) {
+        Request_ value{std::move(contracts),
+                       snapshot,
+                       grid,
+                       RequestIds(ids, {"quote_ids", QUOTE_RISK_IDENTIFIER}).value_or(Vector_<String_>()),
+                       RequestNumbers(steps, {"steps", QUOTE_RISK_IDENTIFIER}, "steps").value_or(Vector_<>()),
+                       budget,
+                       SettingsInput<EarlyExercisePdeSettings_>(settings, "settings", "EarlyExercisePdeSettings_")};
+        py::gil_scoped_release release;
+        if constexpr (std::is_same_v<Request_, MarketIvEarlyExercisePdeQuoteRiskRequest_>)
+            ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(value);
+        else
+            ValidateMarketIvEarlyExercisePdePortfolioQuoteRiskRequest(value);
+        return value;
+    }
+    template <class Request_> void BindQuoteRiskInputs(py::class_<Request_>* request) {
+        ReadOnly(request, "snapshot", &Request_::snapshot_);
+        ReadOnly(request, "grid", &Request_::grid_);
+        ReadOnly(request, "budget", &Request_::budget_);
+        ReadOnly(request, "settings", &Request_::settings_);
+        request->def_property_readonly("quote_ids", [](const Request_& r) { return RiskTextVector(r.quoteIds_); })
+            .def_property_readonly("steps", [](const Request_& r) { return CopyRiskVector(r.steps_); });
+    }
+    template <class Result_> void BindQuoteRiskOutputs(py::class_<Result_>* result) {
+        ReadOnly(result, "base", &Result_::base_);
+        ReadOnly(result, "execution", &Result_::execution_);
+        result->def_property_readonly("status", [](const Result_& x) { return Text(x.status_); })
+            .def_property_readonly("buckets", [](const Result_& x) { return CopyRiskVector(x.buckets_); });
+    }
+
     void BindMarketIvEarlyExercisePdeQuoteRisk(py::module_& m) {
         using Budget_ = MarketIvEarlyExercisePdeQuoteRiskBudget_;
         using Request_ = MarketIvEarlyExercisePdeQuoteRiskRequest_;
@@ -167,27 +204,12 @@ namespace {
         auto request = WithCopies(py::class_<Request_>(m, "MarketIvEarlyExercisePdeQuoteRiskRequest_"));
         request.def(
             py::init([](const EarlyExercisePdeContract_& contract, const MarketIvCalibrationSnapshot_& snapshot, const MarketIvDupireRequest_& grid,
-                        const py::object& ids, const py::object& steps, const Budget_& budget, const py::object& settings) {
-                Request_ value{contract,
-                               snapshot,
-                               grid,
-                               RequestIds(ids, {"quote_ids", QUOTE_RISK_IDENTIFIER}).value_or(Vector_<String_>()),
-                               RequestNumbers(steps, {"steps", QUOTE_RISK_IDENTIFIER}, "steps").value_or(Vector_<>()),
-                               budget,
-                               SettingsInput<EarlyExercisePdeSettings_>(settings, "settings", "EarlyExercisePdeSettings_")};
-                py::gil_scoped_release release;
-                ValidateMarketIvEarlyExercisePdeQuoteRiskRequest(value);
-                return value;
-            }),
+                        const py::object& ids, const py::object& steps, const Budget_& budget,
+                        const py::object& settings) { return QuoteRiskRequest<Request_>(contract, snapshot, grid, ids, steps, budget, settings); }),
             py::arg("contract"), py::arg("snapshot"), py::arg("grid"), py::arg("quote_ids"), py::arg("steps"), py::kw_only(), py::arg("budget"),
             py::arg("settings") = py::none());
         ReadOnly(&request, "contract", &Request_::contract_);
-        ReadOnly(&request, "snapshot", &Request_::snapshot_);
-        ReadOnly(&request, "grid", &Request_::grid_);
-        ReadOnly(&request, "budget", &Request_::budget_);
-        ReadOnly(&request, "settings", &Request_::settings_);
-        request.def_property_readonly("quote_ids", [](const Request_& r) { return RiskTextVector(r.quoteIds_); })
-            .def_property_readonly("steps", [](const Request_& r) { return CopyRiskVector(r.steps_); });
+        BindQuoteRiskInputs(&request);
 
         auto side = WithCopies(py::class_<Side_>(m, "MarketIvEarlyExercisePdeQuoteRiskSide_"));
         ReadOnly(&side, "pv", &Side_::pv_);
@@ -226,17 +248,57 @@ namespace {
         ReadOnly(&execution, "upper_bound", &Execution_::upperBound_);
         ReadOnly(&execution, "actual", &Execution_::actual_);
         auto result = WithCopies(py::class_<Result_>(m, "MarketIvEarlyExercisePdeQuoteRiskResult_"));
-        ReadOnly(&result, "base", &Result_::base_);
-        ReadOnly(&result, "execution", &Result_::execution_);
-        result.def_property_readonly("status", [](const Result_& x) { return Text(x.status_); })
-            .def_property_readonly("buckets", [](const Result_& x) { return CopyRiskVector(x.buckets_); })
-            .def_property_readonly("common_time_grid", [](const Result_& x) { return CopyRiskVector(x.commonTimeGrid_); });
+        BindQuoteRiskOutputs(&result);
+        result.def_property_readonly("common_time_grid", [](const Result_& x) { return CopyRiskVector(x.commonTimeGrid_); });
         m.def(
             "MarketIvEarlyExercisePdeQuoteRiskResult_New",
             [](const Request_& value) {
                 const auto request = value;
                 py::gil_scoped_release release;
                 return EvaluateMarketIvEarlyExercisePdeQuoteRisk(request);
+            },
+            py::arg("request"));
+    }
+    void BindPortfolioQuoteRisk(py::module_& m) {
+        using Trade_ = MarketIvEarlyExercisePdeTrade_;
+        using Request_ = MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_;
+        using TradeRisk_ = MarketIvEarlyExercisePdeTradeQuoteRisk_;
+        using Result_ = MarketIvEarlyExercisePdePortfolioQuoteRiskResult_;
+        auto trade = WithCopies(py::class_<Trade_>(m, "MarketIvEarlyExercisePdeTrade_"));
+        trade.def(py::init([](const py::object& id, const EarlyExercisePdeContract_& contract, const py::object& weight) {
+                      return Trade_{SettingStringInput(id, "trades.id", QUOTE_RISK_IDENTIFIER), contract, Real(weight, "trades.weight")};
+                  }),
+                  py::arg("id"), py::arg("contract"), py::arg("weight"));
+        trade.def_property_readonly("id", [](const Trade_& x) { return Text(x.id_); });
+        ReadOnly(&trade, "contract", &Trade_::contract_);
+        ReadOnly(&trade, "weight", &Trade_::weight_);
+
+        auto request = WithCopies(py::class_<Request_>(m, "MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_"));
+        request.def(py::init([](const py::object& trades, const MarketIvCalibrationSnapshot_& snapshot, const MarketIvDupireRequest_& grid,
+                                const py::object& ids, const py::object& steps, const MarketIvEarlyExercisePdeQuoteRiskBudget_& budget,
+                                const py::object& settings) {
+                        Vector_<Trade_> contracts;
+                        for (const auto& item : RequestSequence(trades, {"trades", QUOTE_RISK_IDENTIFIER}, "list or tuple"))
+                            contracts.push_back(RequiredRiskInput<Trade_>(item, "trades", "MarketIvEarlyExercisePdeTrade_", QUOTE_RISK_IDENTIFIER));
+                        return QuoteRiskRequest<Request_>(std::move(contracts), snapshot, grid, ids, steps, budget, settings);
+                    }),
+                    py::arg("trades"), py::arg("snapshot"), py::arg("grid"), py::arg("quote_ids"), py::arg("steps"), py::kw_only(), py::arg("budget"),
+                    py::arg("settings") = py::none());
+        request.def_property_readonly("trades", [](const Request_& x) { return CopyRiskVector(x.trades_); });
+        BindQuoteRiskInputs(&request);
+
+        auto entry = WithCopies(py::class_<TradeRisk_>(m, "MarketIvEarlyExercisePdeTradeQuoteRisk_"));
+        entry.def_property_readonly("id", [](const TradeRisk_& x) { return Text(x.id_); });
+        ReadOnly(&entry, "weight", &TradeRisk_::weight_);
+        ReadOnly(&entry, "risk", &TradeRisk_::risk_);
+        auto result = WithCopies(py::class_<Result_>(m, "MarketIvEarlyExercisePdePortfolioQuoteRiskResult_"));
+        BindQuoteRiskOutputs(&result);
+        result.def_property_readonly("trades", [](const Result_& x) { return CopyRiskVector(x.trades_); });
+        m.def(
+            "MarketIvEarlyExercisePdePortfolioQuoteRiskResult_New",
+            [](Request_ request) {
+                py::gil_scoped_release release;
+                return EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk(request);
             },
             py::arg("request"));
     }
@@ -407,4 +469,5 @@ void init_bindings_earlyexercisepde(py::module_& m) {
         py::arg("request"));
     BindMarketIvEarlyExercisePde(m);
     BindMarketIvEarlyExercisePdeQuoteRisk(m);
+    BindPortfolioQuoteRisk(m);
 }

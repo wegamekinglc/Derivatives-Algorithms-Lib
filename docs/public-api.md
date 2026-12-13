@@ -67,7 +67,7 @@ do not define a public calling contract.
 | `<dal-public/src/gsr.hpp>`                      | [Gaussian short-rate model](models/gaussian-short-rate.md) and `CalibrateGSRInstruments`                                                           |
 | `<dal-public/src/marketivsurface.hpp>`          | Market implied-volatility surface types and `MarketIvSettings` field descriptors                                                                   |
 | `<dal-public/src/marketivlocalvol.hpp>`         | Market local volatility and single-script or portfolio refit risk                                                                                  |
-| `<dal-public/src/marketivearlyexercisepde.hpp>` | `EvaluateMarketIvEarlyExercisePde`, `EvaluateMarketIvEarlyExercisePdeQuoteRisk`                                                                    |
+| `<dal-public/src/marketivearlyexercisepde.hpp>` | `EvaluateMarketIvEarlyExercisePde`, `EvaluateMarketIvEarlyExercisePdeQuoteRisk`, `EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk`              |
 | `<dal-public/src/value.hpp>`                    | Monte Carlo value, named second-order selection, scalar/weighted/blocked risk, and script diagnostics                                              |
 | `<dal-public/src/portfoliorisk.hpp>`            | Ordered portfolio axes and owning weighted/Jacobian results                                                                                        |
 | `<dal-public/src/calibrationrisk.hpp>`          | Owning common calibration pullback and quote-risk results                                                                                          |
@@ -256,6 +256,11 @@ The same header exports `MarketIvEarlyExercisePdeQuoteRiskRequest_` and
 quote. Supply the certified snapshot and Dupire grid request. See the
 [quote-risk contract](methodology/pde/early-exercise.md#market-quote-risk)
 for units, work budgets and side diagnostics.
+
+`EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk` accepts a vector of
+`MarketIvEarlyExercisePdeTrade_` records in place of the single contract.
+It shares the refits and returns weighted quote risk alongside the
+[per-trade results and timelines](methodology/pde/early-exercise.md#portfolio-market-quote-risk).
 
 ### Sobol normal-draw policy
 

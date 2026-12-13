@@ -121,6 +121,41 @@ with a `MarketIvEarlyExercisePdeQuoteRiskBudget_` and call
 `buckets`, `common_time_grid` and `execution`. Missing values are `None`.
 See the [worksheet functions](../../excel/README.md#market-local-volatility-early-exercise-pde).
 
+### Portfolio market quote risk
+
+`EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk` takes a
+`MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_`. Replace the single
+contract with a nonempty vector of `MarketIvEarlyExercisePdeTrade_` records.
+Each has a unique nonempty ID (DAL case-insensitive comparison), a contract
+and a finite signed weight. All contracts use the snapshot evaluation date,
+grid request, quote selection and PDE settings. Maturities, strikes, exercise
+styles and exercise dates can differ.
+
+The request uses an already fitted snapshot. For $B$ buckets and $T$ trades,
+the five budget checks reserve $4B$ refits, $1+4B$ Dupire exports and
+$T(1+4B)$ rollbacks before numerical work. Each contract builds its own
+common time grid from the base and the scenarios it can admit. The peak
+numeric budget covers the shared grids, retained results and timelines,
+and one live rollback. The portfolio execution counts shared work once.
+Its step counts sum the contract counts. Each trade's execution covers its
+own planning and rollback, so its refit and Dupire counts are zero.
+
+`trades_` follows input order. Each entry exposes `id_`, `weight_` and
+unweighted `risk_` with the single-contract schema. Portfolio `base_` and
+`buckets_` report weighted sums of the individual PVs and slopes in the
+original quote units. Full and half steps are independent. A shared
+`BUMP`, `FIT` or `GRID` failure affects every trade on that side.
+`TIME_PLAN` and `ROLLBACK` failures are local to the trade. If a contributing
+trade lacks a side, the portfolio side reports `AGGREGATION` and its PV and
+dependent slope are absent. The opposite side and later buckets remain
+available. A missing contributing base gives `BASE_FAILED`. Zero-weight
+trades still consume budget and report their own failures, but their
+missing values do not invalidate a weighted sum. A weighted result outside
+the representable numeric range is unavailable.
+
+See the [Python call](../../python/README.md#portfolio-market-iv-quote-risk)
+and [Excel tables](../../excel/README.md#portfolio-market-iv-quote-risk).
+
 ## Dates, Carry and Units
 
 The contract supplies explicit evaluation and maturity dates, positive strike,
