@@ -27,9 +27,10 @@ const auto result = Dal::Script::MCSimulation<double>(
 const double pv = result.aggregated_ / 32768.0;
 ```
 
-Here `product` is `ScriptProductData_` and `modelData` is a Black-Scholes,
-correlated BS, GSR, or hybrid model handle. `32768` counts pricing paths. For exercise products the separate
-training block has 4096 paths; see [path partitioning](lsm.md). The public
+Here `product` is `ScriptProductData_` and `modelData` holds the model data
+for the script. The American put uses Black-Scholes. `32768` counts pricing
+paths. For exercise products the separate training block has 4096 paths.
+See [path partitioning](lsm.md). The public
 `ValueByMonteCarlo` overload takes the analogous settings through its typed
 valuation and simulation arguments.
 
@@ -47,11 +48,16 @@ expired. The detailed binding and today-fixing rules are in
 
 The factory constructs [Black-Scholes](../../models/black-scholes.md),
 [correlated equity Black-Scholes](../../models/correlated-bs.md),
-[GSR](../../models/gaussian-short-rate.md), and
-[hybrid](../../models/hybrid-model.md) models from model data. A
+[single- and multi-factor GSR](../../models/gaussian-short-rate.md),
+[GSR SLV](../../models/gaussian-short-rate.md#stochastic-local-volatility)
+and [hybrid](../../models/hybrid-model.md) models. A
 [Dupire calibration](../../models/dupire.md) supplies a local-volatility surface
-for a hybrid equity component. Script preparation and public
-valuation accept all four models. The model interface exposes whether its numeraire
+for a hybrid equity component. The factory also accepts a standalone
+[market-grid local volatility model](../../models/local-volatility.md#owning-market-model-in-core-c)
+for passive valuation of scripts without exercise. This model rejects AAD
+and early exercise.
+
+The model interface exposes whether its numeraire
 is deterministic. The future observation plan keeps exact event-to-sample
 mapping rather than assuming one model sample per script event. A model path
 with a non-finite or non-positive numeraire is rejected as `InvalidModelPath`.

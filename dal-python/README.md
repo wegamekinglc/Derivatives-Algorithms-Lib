@@ -444,7 +444,7 @@ local_vol_model = dal.BSLocalVolModelData_New(
 - `dal.MonteCarlo_Value(product, modelData, num_path, method="sobol", use_bb=False, enable_aad=False, smooth=0.01, compiled=True)` — Monte Carlo pricing with optional AAD Greeks
 - `dal.MonteCarlo_ValueWithSettings(product, modelData, num_path, *, valuation=None, simulation=None)` — Price with `ScriptValuationSettings_` and `MonteCarloSettings_`
 - `dal.ScriptValuation_Explain(product, modelData, *, valuation=None)` — Return a dictionary describing one default price preparation
-- `dal.ScriptSimulation_Explain(product, modelData, num_path, *, valuation=None, simulation=None)` — Run the full double valuation and return the `dal.script-simulation/1` exercise diagnostics dictionary
+- `dal.ScriptSimulation_Explain(product, modelData, num_path, *, valuation=None, simulation=None)` — Return `dal.script-simulation/1` diagnostics, running a double valuation for exercise products
 
 **Parameters:**
 - `product` — Script product (from `Product_New`)
@@ -502,6 +502,7 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
 | `amc_exercise_history_through`            | Valid `Date_` through which physical exercise decisions are known, or `None`                                    | A date copy or `None`               |
 | `amc_exercised_stream`                    | Name of the stream elected by that date (`str` or `String_`), or `None` for no election                         | `str`, empty for no election        |
 | `method`                                  | `str` / `String_`: `sobol`, `mrg32`, `irn` (case-insensitive); default `sobol`                                  | `str`, preserving spelling          |
+| `normal_precision`                        | Exact `Default` (default), `Fast` or `Precise` as `str` or `String_`                                            | `str`                               |
 | `use_bb`, `enable_aad`                    | Python `bool` only; default `False`                                                                             | `bool`                              |
 | `smooth`                                  | Finite positive Python `int` / `float`, excluding bool and enums; default `0.01`                                | `float`                             |
 | `compiled`                                | Python `bool` or `None`; default `True` and unset `None` select compiled execution                              | `bool` or `None`                    |
@@ -512,7 +513,10 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
 | `lsmc_training_seed`, `lsmc_pricing_seed` | Nonnegative integer or valid `__index__` up to `2**31-1`; `None` uses effective seed 0 in RQMC mode             | `int` or `None`                     |
 | `lsmc_policy_risk_mode`                   | Exact `Frozen` (default) or `RetrainedBump`; the latter requires AAD                                            | `str`                               |
 | `lsmc_policy_bump_relative`               | Finite Python `int` / `float` in `(0, 0.1]`, excluding bool and enums; default `0.001`                          | `float`                             |
-| `second_order_inputs`                     | List/tuple of unique model/script parameter names; default `[]` computes no second-order risks                    | Detached `list[str]`                |
+| `second_order_inputs`                     | List/tuple of unique model/script parameter names; default `[]` computes no second-order risks                  | Detached `list[str]`                |
+
+`normal_precision` controls the [inverse-normal conversion](../docs/methodology/monte-carlo/sampling.md#monte-carlo-normal-precision).
+`Default` and `Fast` use the Acklam approximation. `Precise` adds a Newton correction.
 
 `lsmc_second_order_recording_capacity_budget_bytes` takes a nonnegative integer
 or `None`. It caps the recording capacity and cleanup reserve of each
@@ -541,11 +545,15 @@ GSR scalar exercise requires explicit features, such as `["IR[USD,SWAP,5Y]"]`.
 The getter returns a new list. Assign the property to replace the selection.
 Product construction copies it. For `dal.script-product/2`,
 `Product_Describe(product)["regression_features"]` returns the configured list.
-Model support and feature names are checked during preparation; see
+With two or three regression coordinates, `lsmc_basis_degree` is limited to 1–3.
+Preparation checks model support and feature names. See
 [LSM basis selection](../docs/methodology/monte-carlo/lsm.md#basis-and-regression-choice).
 
-For physical `EXERCISE INTO`, leave the list empty. The one-factor GSR driver
-constructs its own regression state. The `dal.script-amc-product/1` description
+For physical `EXERCISE INTO`, leave `regression_features` empty. The driver
+builds the state from one or two standalone GSR factors and relevant known
+but unpaid coupon amounts. With two factors, risk is limited to `Frozen`
+first-order AAD on full-rank, well-conditioned steps.
+The `dal.script-amc-product/1` description
 lists `streams`, `coupons`, `exercises` and `pv_queries` and omits
 `regression_features`. See [physical exercise and election history](../docs/models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
 
@@ -561,11 +569,19 @@ result = dal.MonteCarlo_ValueWithSettings(
 This fits the exercise policy on 16,384 paths and values it on the next 262,144
 paths. Fixing `lsmc_training_paths` keeps the fitted policy unchanged when
 `num_path` changes. The setting has no effect on products without `EXERCISE`.
-Set `lsmc_validation_paths` to enable held-out degree selection. The first block
-fits candidate degrees 1 through `lsmc_basis_degree`, the next block selects the
-smallest degree within a descriptive one-standard-error tolerance of the minimum
-continuation MSE, and
-the final `num_path` paths price the selected policy. For example,
+
+Set `lsmc_validation_paths` to select a degree at each exercise date. The training
+block fits candidates from 1 through `lsmc_basis_degree`. The validation block
+scores them according to the exercise type.
+
+- Scalar `EXERCISE` selects the smallest degree within one standard error of the
+  minimum continuation mean squared error. This tolerance is a heuristic.
+  If no validation path qualifies, the driver fits the requested degree.
+- Physical `EXERCISE INTO` minimizes the sum of squared prediction errors for
+  delivery and continuation across all validation paths. Ties favor the lower
+  degree.
+
+The final `num_path` paths price the selected policy. For example,
 `MonteCarloSettings_(lsmc_training_paths=16_384, lsmc_validation_paths=4_096)`
 uses three disjoint Sobol blocks. Omitting validation retains the faster fixed
 degree fit. The [comparison benchmark](benchmarks/compare_lsmc_solvers.py)
@@ -597,7 +613,8 @@ For AAD Greeks that include the fitted exercise policy's
 response, use `lsmc_policy_risk_mode="RetrainedBump"` with
 `enable_aad=True`. This adds the common-path finite difference of policies
 retrained at each model-parameter or script-constant bump to the frozen-policy
-adjoint. The bump is `lsmc_policy_bump_relative * max(1, abs(input))`, with a
+adjoint. Physical exercise supports this mode only with one GSR factor.
+The bump is `lsmc_policy_bump_relative * max(1, abs(input))`, with a
 forward secant at a spot or volatility lower boundary. The PV is identical in
 both modes. Retraining costs roughly two extra fits and two value-only pricing
 passes per unconstrained input; a finite bump can
@@ -676,13 +693,17 @@ dictionaries. Their low-level counterparts in `dal._dal` (also re-exported by
 without renaming keys or converting date strings into DAL dates.
 `dal.ScriptSimulation_Explain(product, modelData, num_path, *, valuation=None,
 simulation=None)` follows the same split and returns the `dal.script-simulation/1`
-dictionary. Unlike the valuation Explain it runs the full double valuation with
-`num_path` pricing paths plus separate `lsmc_training_paths` training paths
-(defaulting to `num_path`) and optional `lsmc_validation_paths` paths
-(path generation plus workers plus the exercise regressions),
-requires the same integer path count as the Value entries, rejects
-`enable_aad=True` settings with `UnsupportedExecutionMode`, and reports the
-simulation echo with `lsmc_basis_degree`, `lsmc_training_paths`, and
+dictionary. It requires the same integer path count as the Value entries.
+With `enable_aad=True`, the market-grid local volatility model reports
+`DerivativeUnavailable` before the general AAD check. Other supported models
+report `UnsupportedExecutionMode`.
+
+For exercise products the diagnostic runs a double valuation with
+`num_path` pricing paths per replicate,
+`lsmc_training_paths` training paths (defaulting to `num_path`) and optional
+`lsmc_validation_paths` held-out paths.
+The diagnostic reports the simulation settings including
+`normal_precision`, `lsmc_basis_degree`, `lsmc_training_paths`,
 `lsmc_validation_paths`, `lsmc_rqmc_replicates`, `lsmc_training_seed`, and
 `lsmc_pricing_seed` (null when unset), the explicit per-replicate pricing
 count `n_paths`, an `uncertainty` object with replicate means and their
@@ -696,7 +717,8 @@ it counts all training paths in the delivery-value fit. The `exercise_rate`
 uses the separate pricing block and can be zero even with a full training count.
 The blocks use deterministic Sobol points
 unless RQMC replicates are enabled.
-Products without `EXERCISE` return an empty `exercise_events` list. The
+Ordinary scripts without `EXERCISE` skip simulation and return an empty
+`exercise_events` list. The
 [early-exercise example](examples/013.exercise_bermudan.py) prices the
 Bermudan and weekly-exercise puts and reads the diagnostic. The example runs
 3 x 2^18-path LSMC valuations by default; set `DAL_EXAMPLE_NPATHS` to a
@@ -729,7 +751,7 @@ API; `Product_DebugJson` remains the separate legacy JSON-string interface.
 - `dal.SobolRSG_New(i_path, ndim=1, precise=False, polish=False)` — Sobol
   quasi-random generator; `polish` enables the Newton correction and `precise`
   selects its CDF, so the precise-CDF correction requires both flags to be `True`
-- `dal.PseudoRSG_Get_Uniform(rsg, num_paths)` — Uniform samples [0, 1]
+- `dal.PseudoRSG_Get_Uniform(rsg, num_paths)` — Uniform samples in (0, 1)
 - `dal.PseudoRSG_Get_Normal(rsg, num_paths)` — Standard normal samples
 - `dal.SobolRSG_Get_Uniform(rsg, num_paths)` — Sobol uniform samples
 - `dal.SobolRSG_Get_Normal(rsg, num_paths)` — Sobol normal samples
@@ -773,7 +795,7 @@ Tests are located in `tests/` and cover:
 
 ## Performance Benchmarks
 
-The [Python benchmark suite](benchmarks/README.md) provides 98 public-interface
+The [Python benchmark suite](benchmarks/README.md) provides 116 public-interface
 workloads mapped to the C++ benchmark inventory: RNG, script construction and MC,
 single/multi-curve and XCCY calibration, node risk, and quote-risk provenance/aggregation.
 It records raw samples, workload sizes, native-module identity, and a Markdown summary.
@@ -787,9 +809,10 @@ python benchmarks/run_benchmarks.py --group rate_risk_perf --filter generic
 ```
 
 The normal pytest suite checks every workload at smoke scale without a speed
-threshold. Linux CI also gates all 98 full-scale cases against independent base/head
-builds, using two rounds of ten interleaved processes and a strict 4% threshold in
-both rounds. The coverage map explicitly records unbound C++ kernels and fixture
+threshold. The [scheduled Linux job](benchmarks/README.md#ci-regression-gate)
+compares the full suite on the selected revision and its first parent in two
+rounds of ten process pairs. This timing check runs independently of PR CI.
+The coverage map explicitly records unbound C++ kernels and fixture
 differences; Python timings include binding and result-conversion costs.
 
 The Linux gate also checks 43 comparison workloads against DAL,
@@ -1070,9 +1093,12 @@ See [spot units and fixing rules](../docs/ccy-curves/pricing-calibration.md#fx-s
 ## Rate Cashflow Pricing and Node Risk
 
 Typed rate trades price and produce AAD node sensitivities against a
-component-keyed market. Every pricing and sensitivity function is keyword-only,
-returns read-only results, and releases the GIL around native work. A complete
-deposit example, mirroring the fixtures in `tests/test_curve_pricing.py`:
+component-keyed market. `PriceRateTrades` and the node-risk calls below take
+keyword-only arguments, return read-only results and release the GIL around
+native work. [`ExplainIrsCashflows`](../docs/public-api.md#reconciling-irs-coupons)
+and the [FX spot Delta calls](../docs/ccy-curves/pricing-calibration.md#fixed-curve-fx-spot-delta)
+also accept positional arguments. The deposit example follows
+`tests/test_curve_pricing.py`.
 
 ```python
 import dal

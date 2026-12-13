@@ -1080,7 +1080,7 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   schema with per-exercise-event regression coefficients and exercise rates.
   Python gains the keyword-only `lsmc_basis_degree` setting; Excel gains the
   `MONTECARLOSETTINGS.NEW` `lsmc_basis_degree` key. Runnable examples:
-  `dal-cpp/examples/american_put_mc/` and
+  [`american_put_mc`](dal-cpp/examples/methods/american_put_mc/) and
   `dal-python/examples/013.exercise_bermudan.py`. See
   [early-exercise valuation](docs/methodology/script_engine.md#early-exercise-valuation-lsmc)
   and the
@@ -1444,7 +1444,7 @@ here as the baseline rather than dated releases:
   `docs/methodology/script_engine.md` § Product Debug Outputs.
 
 - `script`: Added runnable demos for the tree debug dump:
-  `dal-cpp/examples/script_tree/` (C++, via `ScriptProduct_::DebugTree`) and
+  [`script_tree`](dal-cpp/examples/products/script_tree/) (C++, via `ScriptProduct_::DebugTree`) and
   `dal-python/examples/008.script_tree.py` (via `Product_DebugTree`). Each
   renders a UOC script product at the default and a narrow width -- showing
   inline statements expanding into box-drawing branches -- plus the ASCII
@@ -1701,7 +1701,7 @@ here as the baseline rather than dated releases:
   residuals by `1/tolerance_` before forming the pseudoinverse, so consumers must divide by
   `tolerance_` when transforming a sensitivity vector: `r = gᵀ · effJacobianInverse_ / tolerance_`).
   See `docs/yield-curves/jacobian-risk.md` and the example at
-  `dal-cpp/examples/yield_curve_jacobian/`. Non-breaking (new example + diagnostics-only test).
+  [`yield_curve_jacobian`](dal-cpp/examples/curves/yield_curve_jacobian/). Non-breaking (new example + diagnostics-only test).
 - `curve`: Exposed the calibration forward Jacobian on the public diagnostics struct as
   `CurveCalibrationDiagnostics_::jacobian_` (and the `CrossCurrencyCalibrationDiagnostics_` mirror,
   empty on the xccy path for now) — the unscaled analytic `d(modelRate)/d(logDF_free)` at the solved

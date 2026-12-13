@@ -238,10 +238,10 @@ deterministic low-discrepancy sequence in `NDim()` dimensions.
 For each tabulated dimension $d = 1, \ldots, 21201$, there are 32 *direction
 numbers* $v_{d,1}, \ldots, v_{d,32}$, each a 32-bit integer. Direction number
 $v_{d,k}$ contributes to coordinate $d$ when bit $k-1$ of the point index's
-Gray code is set. After the constructor validates the requested dimension,
-`Directions(size)` transposes that many entries from the direction
-table into a $32 \times \text{size}$ matrix. Row $k$ holds the $k$-th direction
-number across all selected dimensions.
+Gray code is set. The table has 21,201 entries, but the constructor accepts
+at most 21,200 dimensions. `Directions(size)` transposes the selected entries
+into a $32 \times \text{size}$ matrix. Zero-based row $k$ holds $v_{d,k+1}$
+across the selected dimensions.
 
 ### Gray-Code Recurrence
 
@@ -271,15 +271,18 @@ $$
 \text{state} \;\leftarrow\; \text{state} \oplus \text{directions}\_.\text{Row}(k),
 $$
 
-then scales each state word by $2^{-32}$ to map it into $(0,1)$. The
-trailing-zero count is obtained by shifting until the lowest bit is set.
+where the trailing-zero count is obtained by shifting until the lowest bit
+is set. `NewSobol` scales each state word $x_n$ by $2^{-32}$.
+`NewDigitallyShiftedSobol` uses SplitMix64 to derive a fixed 32-bit mask $s$
+per coordinate from the key. It returns $((x_n \oplus s)+0.5)\,2^{-32}$,
+the midpoint of the shifted bin. The shift leaves the recurrence unchanged.
 
 ### Normal-Draw Inverse-CDF Modes
 
-`FillNormal` applies `InverseNCDF` to each uniform variate, forwarding the
-caller's `precise` and `polish` values unchanged. `polish` controls whether a
-Newton correction is applied; when it is enabled, `precise` selects the CDF used
-by that correction:
+`FillNormal` uses [`InverseNCDFBlock`](#monte-carlo-normal-precision) for
+unpolished draws of at least 32 coordinates and scalar `InverseNCDF` otherwise.
+Both receive the caller's `precise` and `polish` flags unchanged. `polish`
+enables a Newton correction and `precise` selects the CDF for that correction.
 
 | `precise` | `polish` | Effective call                 | Policy                                          |
 |-----------|----------|--------------------------------|-------------------------------------------------|
@@ -298,10 +301,10 @@ polish = false)` and the storable wrapper is
 therefore uses the Acklam-only fast path. Set both `precise = true` and
 `polish = true` when the precise-CDF correction is required; `polish = true`
 with `precise = false` selects the cheaper fast-CDF correction. Both flags are
-persisted by the storable markup. `Clone()` also copies the current path index,
-direction matrix, XOR state, and both flags, so the original and clone produce
-identical subsequent uniform and normal draws until either is advanced
-independently.
+persisted by the storable markup. On the underlying sequence, `Clone()`
+copies the current path index, direction matrix, XOR state, any shift masks
+and both flags. The original and clone produce identical subsequent draws
+until either is advanced independently.
 
 ### Path Seeking
 
@@ -310,13 +313,21 @@ intermediate Gray-code steps. The `Seek` helper reconstructs the state
 directly from the *definition* of the $n$-th Sobol point: for each bit $jj$
 of $n$, it XORs the state with the direction row $jj$ whenever the Gray-code
 bit $g(n)_{jj} = (n \oplus (n \gg 1))_{jj}$ is set. After `Seek`, the state
-holds $x_n$ and `iPath_` is $n$, so the next `FillUniform` call correctly
-produces $x_{n+1}$.
+holds $x_n$ and `iPath_` is $n$, so the next `FillUniform` call maps
+$x_{n+1}$ to uniforms using the generator's output rule.
 
 This is what makes the Sobol generator usable in parallel and resumable
 Monte Carlo: each worker calls `SkipTo` to land on its assigned substream
-without touching the skipped points, and a checkpoint can be re-established by
-storing only the dimension and the path index.
+without touching the skipped points. To resume an unsplit uniform stream,
+retain the dimension, current path index and, for shifted Sobol, the original key.
+To reproduce normal draws, also keep the precision and polish flags.
+
+`TakeAway(k)` returns the last `k` coordinates with their original direction
+numbers and any shift masks. To resume that stream, also record its coordinate
+range in the original sequence. Rebuild the full sequence at the saved index
+and repeat the split. For example, the next uniform from
+`NewSobol(2, 1)->TakeAway(1)` is 0.25 (second coordinate). The next uniform
+from `NewSobol(1, 1)` is 0.75 (first coordinate).
 
 ## Pseudo-Random Generators
 
@@ -469,9 +480,9 @@ simulation.normalPrecision_ = "Precise";
 ## Benchmark Coverage
 
 The `rng_perf` benchmark (`dal-cpp/benchmarks/rng_perf/rng_perf.cpp`) isolates
-the per-deviate inverse-CDF cost and the generator-specific overhead. Each case
-builds the generator at dimension 10 and drives `FillNormal` / `FillUniform`
-over a 100K-path batch, the dominant Monte Carlo inner loop.
+the per-deviate inverse-CDF cost and the generator-specific overhead. The
+baseline throughput cases build the generator at dimension 10 and draw
+100K paths with `FillNormal` or `FillUniform`.
 Separate MRG32 and IRN seek cases position a fresh generator at normal path
 100K in 10 dimensions and draw the next path. These expose logarithmic jumps
 and linear replay costs, but do not measure whole multi-batch valuations.
@@ -502,14 +513,13 @@ narrows both payoff and barrier smoothing.
 
 ## Examples
 
-The Sobol benchmark program drives every generator through the same
-`FillUniform` / `FillNormal` inner loop and times the `precise` / `polish`
-inverse-CDF modes separately. See
-[`dal-cpp/examples/methods/sobol/`](../../../dal-cpp/examples/methods/sobol) for a runnable
-version; its per-configuration construction and draw loop is:
+The [Sobol timing example](../../../dal-cpp/examples/methods/sobol) compares
+five-dimensional uniform draws with three normal modes. The `(precise, polish)`
+pairs are `(false, false)`, `(true, false)` and `(true, true)`. The following
+excerpt illustrates uniform and precise-polished draws from the same offset.
 
 ```cpp
-// from dal-cpp/examples/methods/sobol/sobol.cpp
+// Adapted from dal-cpp/examples/methods/sobol/sobol.cpp
 #include <dal/math/random/sobol.hpp>
 #include <dal/math/random/quasirandom.hpp>
 #include <dal/math/vectors.hpp>
@@ -529,9 +539,9 @@ rsg->FillNormal(&dst);
 ```
 
 The storable wrapper `SobolRSG_` (`dal-cpp/dal/math/random/sobol.hpp`) exposes the
-same `FillUniform` / `FillNormal` / `NDim` surface and persists both flags, so a
-generator configured for the precise-polished path can be archived and rebuilt
-identically.
+same `FillUniform` / `FillNormal` / `NDim` surface. Its archive stores both flags,
+the dimension and the constructor's starting index. Reloading restarts the
+stream at that index even if the original generator has advanced.
 
 ## See Also
 
