@@ -4,8 +4,8 @@
 
 #include "__platform.hpp"
 #include "__curve_storable.hpp"
+#include "__ratetime.hpp"
 #include "__xccy_test_api.hpp"
-#include <cmath>
 #include <dal-public/src/curveprotocol.hpp>
 
 // clang-format off
@@ -203,17 +203,7 @@ namespace Dal {
                 "Market fixing snapshot requires indexNames, fixingTimes, and values to have equal length");
         MarketFixingSnapshot_::values_t normalized;
         for (int i = 0; i < indexNames.size(); ++i) {
-            DateTime_ fixingTime;
-            if (Cell::IsDouble(fixingTimes[i])) {
-                const double serial = Cell::ToDouble(fixingTimes[i]);
-                REQUIRE(std::isfinite(serial), "Market fixing time must be a finite Excel serial date");
-                const int dateSerial = static_cast<int>(std::floor(serial));
-                fixingTime = DateTime_(Date::FromExcel(dateSerial), serial - dateSerial);
-            } else if (Cell::IsDate(fixingTimes[i])) {
-                fixingTime = DateTime_(Cell::ToDate(fixingTimes[i]));
-            } else {
-                fixingTime = Cell::ToDateTime(fixingTimes[i]);
-            }
+            const auto fixingTime = Excel::RateTime(fixingTimes[i], "Market fixing time");
             const auto inserted = normalized[indexNames[i]].emplace(fixingTime, values[i]);
             REQUIRE(inserted.second,
                     "Market fixing snapshot contains a duplicate observation for " + indexNames[i] + " at " + DateTime::ToString(fixingTime));

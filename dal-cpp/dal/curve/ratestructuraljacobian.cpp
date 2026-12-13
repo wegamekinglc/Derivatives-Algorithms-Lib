@@ -98,7 +98,10 @@ namespace Dal {
                 AppendFixing(value.fixingIdentity_, record);
             }
             void AppendTerms(const OisTradeTerms_& value, Canonical_* record) { AppendFixedFloat(value.value_, record); }
-            void AppendTerms(const IrsTradeTerms_& value, Canonical_* record) { AppendFixedFloat(value.value_, record); }
+            void AppendTerms(const IrsTradeTerms_& value, Canonical_* record) {
+                AppendFixedFloat(value.value_, record);
+                record->Add(value.generation_.String());
+            }
 
             void AppendTerms(const BasisTradeTerms_& value, Canonical_* record) {
                 record->Fields(value.notional_, value.contractSpread_, value.receiveReferencePaySpread_, value.spreadForecastComponentKey_,
