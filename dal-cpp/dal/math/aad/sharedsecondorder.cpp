@@ -132,21 +132,58 @@ namespace Dal::AAD::SharedSecondOrderDetail {
             Fail(Reason::CAPACITY_EXCEEDED, Stage::RECORDING, "shared graph identities exhausted");
         }
 
-        template <class T_> void Grow(Tape_& tape, Buffer_<T_>& buffer, size_t used, size_t required, Stage stage) {
+        constexpr size_t INITIAL_CAPACITY = 64;
+        constexpr size_t NODE_GROWTH_DIVISOR = 3;
+
+        template <class T_> size_t AdditionalCapacity(const Buffer_<T_>& buffer, size_t required) {
             if (required <= buffer.capacity_)
-                return;
+                return 0;
             const auto limit = std::numeric_limits<size_t>::max() / sizeof(T_);
-            if (required > limit)
-                Fail(Reason::CAPACITY_EXCEEDED, stage, "shared tape byte count exceeds size_t");
             // Leave room in the retained budget for compensated propagation.
-            const auto increment = std::min(buffer.capacity_ / (std::is_same_v<T_, Node_> ? 3 : 2), limit - buffer.capacity_);
-            const auto capacity = buffer.capacity_ ? std::max(required, buffer.capacity_ + increment) : std::max<size_t>(required, 64);
+            constexpr size_t divisor = std::is_same_v<T_, Node_> ? NODE_GROWTH_DIVISOR : 2;
+            const auto increment = std::min(buffer.capacity_ / divisor, limit - buffer.capacity_);
+            return buffer.capacity_ ? std::max(required, buffer.capacity_ + increment) : std::max(required, INITIAL_CAPACITY);
+        }
+
+        template <class T_> void Grow(Tape_& tape, Buffer_<T_>& buffer, size_t used, size_t required, Stage stage) {
+            auto capacity = AdditionalCapacity(buffer, required);
+            if (!capacity)
+                return;
+            // Retained scratch has no live values during recording or before propagation.
+            if (tape.scratch_.capacity_ && capacity > (tape.cap_ - tape.Retained() - tape.reservedInputs_) / sizeof(T_)) {
+                tape.scratch_ = {};
+                capacity = AdditionalCapacity(buffer, required);
+            }
+            if (capacity > std::numeric_limits<size_t>::max() / sizeof(T_))
+                Fail(Reason::CAPACITY_EXCEEDED, stage, "shared tape byte count exceeds size_t");
             tape.Admit(capacity * sizeof(T_), stage);
             std::unique_ptr<T_[]> next(new T_[capacity]);
             if (used)
                 std::copy_n(buffer.values_.get(), used, next.get());
             buffer.values_ = std::move(next);
             buffer.capacity_ = capacity;
+        }
+
+        // Each slot holds one ordinary adjoint pair plus a tangent and an HVP pair per direction.
+        constexpr size_t ScratchWidth(int lanes) { return 2 + 4 * lanes; }
+
+        void PrepareNodeReuse(Tape_* tape, int rows) {
+            const auto capacity = tape->nodes_.capacity_;
+            if (!capacity)
+                return;
+            // Undo the last growth step to find the largest graph that would use a smaller buffer.
+            const auto previous = capacity == INITIAL_CAPACITY ? 0 : capacity - capacity / (NODE_GROWTH_DIVISOR + 1);
+            const auto available = (tape->cap_ - tape->nodes_.Bytes()) / sizeof(double);
+            if (available < INITIAL_CAPACITY || 1 + tape->inputs_ + previous > available / ScratchWidth(rows == 2 ? 1 : 3))
+                tape->nodes_ = {};
+        }
+
+        int BlockSize(const Tape_& tape, int rows, size_t slots) {
+            if (rows >= 3)
+                return 3;
+            // Grow can reclaim idle scratch, but the recorded nodes must stay live.
+            const auto available = tape.cap_ - tape.nodes_.Bytes();
+            return slots <= available / (ScratchWidth(2) * sizeof(double)) ? 2 : 1;
         }
 
         class ActiveGraph_ {
@@ -291,8 +328,11 @@ namespace Dal::AAD::SharedSecondOrderDetail {
 
         template <size_t L_>
         FORCE_INLINE void Propagate(Slot_ root, int first, bool makeGradient, const Floating_& arithmetic);
-        DAL_SHARED_FMA_SWEEP void PropagateSingle(Slot_ root, int first, const Floating_& arithmetic) {
-            Propagate<1>(root, first, first == 0, arithmetic);
+        DAL_SHARED_FMA_SWEEP void PropagateTail(Slot_ root, int first, int count, const Floating_& arithmetic) {
+            if (count == 2)
+                Propagate<2>(root, first, first == 0, arithmetic);
+            else
+                Propagate<1>(root, first, first == 0, arithmetic);
         }
         DAL_SHARED_FMA_SWEEP void PropagateBlock(Slot_ root, int first, const Floating_& arithmetic) {
             Propagate<3>(root, first, first == 0, arithmetic);
@@ -542,9 +582,8 @@ namespace Dal::AAD::SharedSecondOrderDetail {
             const auto recordingBytes = tape_.size_ * sizeof(Node_) + tape_.reservedInputs_;
             tape_.reservedInputs_ = 0;
             const auto slots = 1 + tape_.inputs_ + tape_.size_;
-            // Each slot has one ordinary adjoint pair, plus a tangent
-            // pair and an HVP pair for each live direction.
-            const size_t width = 2 + 4 * (rows.Rows() >= 3 ? 3 : 1);
+            const int block = BlockSize(tape_, rows.Rows(), slots);
+            const auto width = ScratchWidth(block);
             if (slots > std::numeric_limits<size_t>::max() / width)
                 Fail(Reason::CAPACITY_EXCEEDED, Stage::REVERSE, "shared propagation slots exceed size_t");
             const auto scratch = width * slots;
@@ -554,8 +593,11 @@ namespace Dal::AAD::SharedSecondOrderDetail {
             int row = 0;
             for (; row <= rows.Rows() - 3; row += 3)
                 PropagateBlock(root.slot_, row, arithmetic);
-            for (; row < rows.Rows(); ++row)
-                PropagateSingle(root.slot_, row, arithmetic);
+            while (row < rows.Rows()) {
+                const int count = std::min(block, rows.Rows() - row);
+                PropagateTail(root.slot_, row, count, arithmetic);
+                row += count;
+            }
             work.peakTapeBytes_ = tape_.peak_;
         } catch (const Retry_&) {
             const auto sharedPeak = tape_.peak_;
@@ -608,6 +650,8 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         bool cleanupStarted = false;
         try {
             tape.Begin(point.size(), options.recordingCapacityBudgetBytes_.value_or(std::numeric_limits<size_t>::max()));
+            if (options.recordingCapacityBudgetBytes_)
+                PrepareNodeReuse(&tape, directions.Rows());
             Request_ request(tape, point, directions, payload);
             own(kernel, request);
             cleanupStarted = true;
