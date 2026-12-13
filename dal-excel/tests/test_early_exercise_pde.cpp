@@ -242,6 +242,76 @@ TEST(ExcelEarlyExercisePdeTest, TestOwningMarketIvGridAndDetachedDiagnostics) {
     ASSERT_THROW(MarketIvEarlyExercisePdeResult_Get_Price(priced, &price), Exception_);
 }
 
+TEST(ExcelEarlyExercisePdeTest, TestPortfolioQuoteRiskWeightsAndMissingSides) {
+    const Date_ today(2026, 11, 16), maturity = today.AddDays(365);
+    const auto market = NewFlatMarketIvMarket(today, 100., .05, .01, {maturity});
+    const MarketIvQuote_ quote{"atm", maturity, market.Terms()[0].forward_, OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .2};
+    const auto fit = FitMarketIvSurface({market, {quote}, {}});
+    ASSERT_TRUE(fit.IsSuccess());
+    Handle_<StorableMarketIvCalibrationSnapshot_> snapshot(new StorableMarketIvCalibrationSnapshot_("snapshot", fit.Snapshot()));
+    Handle_<StorableMarketIvDupireRequest_> grid(new StorableMarketIvDupireRequest_("grid", {{80., 100., 120.}, {1.}, {}}));
+    Handle_<StorableEarlyExercisePdeSettings_> settings;
+    EarlyExercisePdeSettings_New("settings", Rows({{"grid_points", 41.}, {"ordinary_steps", 40.}}), &settings);
+    const auto budget = Rows({{"max_refits", 4.},
+                              {"max_rollbacks", 10.},
+                              {"max_model_row_evaluations", 20000000.},
+                              {"max_grid_work_units", 10000000.},
+                              {"max_peak_numeric_bytes", 100000000.}});
+    Matrix_<Cell_> trades(2, 9);
+    for (int i = 0; i < 2; ++i) {
+        trades(i, 0) = i ? "call" : "put";
+        trades(i, 1) = i ? -.5 : 2.;
+        trades(i, 2) = double(Date::ToExcel(today));
+        trades(i, 3) = double(Date::ToExcel(i ? today.AddDays(180) : maturity));
+        trades(i, 4) = 100.;
+        trades(i, 5) = i ? "CALL" : "PUT";
+        trades(i, 6) = i ? "BERMUDAN" : "AMERICAN";
+    }
+    trades(1, 7) = double(Date::ToExcel(today.AddDays(90)));
+    trades(1, 8) = trades(1, 3);
+    Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskRequest_> request;
+    const auto create = [&] {
+        MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_New("p", trades, snapshot, grid, Rows({{"atm", .25}}), budget, settings, &request);
+    };
+    create();
+    const auto original = request;
+    trades(1, 7) = Cell_();
+    ASSERT_THROW(create(), Exception_);
+    ASSERT_EQ(request, original);
+    trades(1, 7) = double(Date::ToExcel(today.AddDays(90)));
+    trades(0, 1) = true;
+    ASSERT_THROW(create(), Exception_);
+    snapshot.reset();
+    grid.reset();
+    Handle_<StorableMarketIvEarlyExercisePdePortfolioQuoteRiskResult_> result;
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_New("risk", request, &result);
+    request.reset();
+    Matrix_<Cell_> table;
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_Rows(result, &table);
+    ASSERT_EQ(table.Rows(), 4);
+    ASSERT_EQ(Cell::ToString(table(1, 1)), "put");
+    ASSERT_EQ(Cell::ToString(table(2, 1)), "call");
+    ASSERT_EQ(Cell::ToString(table(3, 0)), "PORTFOLIO");
+    ASSERT_EQ(Cell::ToString(table(3, 3)), "PARTIAL");
+    ASSERT_EQ(Cell::ToString(table(3, 6)), "decimal_iv");
+    ASSERT_NEAR(Cell::ToDouble(table(3, 7)), 2. * Cell::ToDouble(table(1, 7)) - .5 * Cell::ToDouble(table(2, 7)), 1e-12);
+    ASSERT_TRUE(Cell::IsDouble(table(3, 9)));
+    ASSERT_TRUE(Cell::IsEmpty(table(3, 10)));
+    ASSERT_TRUE(Cell::IsEmpty(table(3, 11)));
+    ASSERT_EQ(Cell::ToString(table(0, 29)), "half_step_slope");
+    ASSERT_NEAR(Cell::ToDouble(table(3, 29)), 2. * Cell::ToDouble(table(1, 29)) - .5 * Cell::ToDouble(table(2, 29)), 1e-12);
+    table(3, 29) = Cell_();
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_Rows(result, &table);
+    ASSERT_TRUE(Cell::IsDouble(table(3, 29)));
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_TimeGrid(result, "call", &table);
+    ASSERT_EQ(Cell::ToDouble(table(table.Rows() - 1, 2)), Date::ToExcel(today.AddDays(180)));
+    ASSERT_THROW(MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_TimeGrid(result, "unknown", &table), Exception_);
+    MarketIvEarlyExercisePdePortfolioQuoteRiskResult_Get_Execution(result, &table);
+    ASSERT_EQ(Cell::ToString(table(11, 0)), "actual_refits");
+    ASSERT_EQ(Cell::ToDouble(table(11, 1)), 3.);
+    ASSERT_EQ(Cell::ToDouble(table(12, 1)), 8.);
+}
+
 TEST(ExcelEarlyExercisePdeTest, TestTablesPreserveNativePricesDatesAndMissingDiagnostics) {
     const auto request = Request();
     const auto expected = EvaluateEarlyExercisePde(request->val_);

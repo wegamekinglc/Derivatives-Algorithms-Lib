@@ -5,6 +5,7 @@
 #include <future>
 
 #include <dal-public/src/earlyexercisepde.hpp>
+#include <dal-public/src/marketivearlyexercisepde.hpp>
 #include <dal/math/aad/native.hpp>
 #include <dal/math/aad/recording.hpp>
 
@@ -112,6 +113,55 @@ TEST(PublicEarlyExercisePdeTest, TestSmallLcpAgainstIndependentActiveSetEnumerat
     ASSERT_FALSE(region.rightClipped_);
     ASSERT_DOUBLE_EQ(result.Grid()[region.lastNode_], 100.0);
     ASSERT_DOUBLE_EQ(result.Grid()[region.lastNode_ + 1], 200.0);
+}
+
+TEST(PublicEarlyExercisePdeTest, TestPortfolioQuoteRiskOwnsResultsAndPreservesRecording) {
+    using namespace AAD;
+    const Date_ today(2026, 11, 16), maturity = today.AddDays(365);
+    const auto market = NewFlatMarketIvMarket(today, 100., .05, .01, {maturity});
+    const MarketIvQuote_ quote{"atm", maturity, market.Terms()[0].forward_, OptionType_("CALL"), MarketIvQuoteType_("DECIMAL_IV"), .2};
+    const auto fit = FitMarketIvSurface({market, {quote}, {}});
+    ASSERT_TRUE(fit.IsSuccess());
+    const EarlyExercisePdeContract_ put{today, maturity, 100., OptionType_("PUT"), EarlyExerciseStyle_("AMERICAN"), {}};
+    auto settings = EarlyExercisePdeSettings_();
+    settings.gridPoints_ = 41;
+    settings.ordinarySteps_ = 20;
+    MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_ request{
+        {{"a", put, 1.}, {"b", put, -1.}},      fit.Snapshot(), {{80., 100., 120.}, {1.}, {}}, {"atm"}, {.001},
+        {4, 10, 20000000, 10000000, 100000000}, settings};
+    Clear(*Tape());
+    auto mode = SetNumResultsForAAD(true, 2);
+    RecordingScope_ scope;
+    Number_ x;
+    scope.RegisterInput(x, 2.);
+    scope.StartRecording();
+    Number_ square = x * x;
+    const auto nodes = Tape()->nodes_.OccupiedSlots();
+    auto result = EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk(request);
+    ASSERT_EQ(Tape()->nodes_.OccupiedSlots(), nodes);
+    scope.FinishRecording();
+    scope.ClearAdjoints();
+    NativeOperations_::SetSeed(square, 3., 1);
+    request.settings_.maxWorkUnits_ = 0;
+    const auto failed = EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk(request);
+    ASSERT_EQ(failed.status_, "BASE_FAILED");
+    ASSERT_FALSE(failed.base_.pv_);
+    ASSERT_EQ(failed.execution_.actual_.rollbacks_, 2U);
+    ASSERT_EQ(failed.trades_[0].risk_.base_.pdeStatus_, String_("WORK_LIMIT"));
+    ASSERT_FALSE(failed.buckets_[0].fullStep_.slope_);
+    request.trades_.clear();
+    const auto copy = result;
+    result.trades_.clear();
+    ASSERT_EQ(copy.trades_.size(), 2U);
+    ASSERT_EQ(copy.trades_[0].id_, "a");
+    ASSERT_EQ(copy.status_, "COMPLETE");
+    ASSERT_EQ(copy.base_.pv_, 0.);
+    ASSERT_EQ(copy.buckets_[0].fullStep_.slope_, 0.);
+    ASSERT_EQ(Tape()->nodes_.OccupiedSlots(), nodes);
+    ASSERT_EQ(Tape()->numAdj_, 2);
+    scope.Reverse();
+    ASSERT_EQ(NativeOperations_::ReadAdjoint(x, 1), 12.);
+    scope.Close();
 }
 
 TEST(PublicEarlyExercisePdeTest, TestCallerTapeAndConcurrentRequestsRemainIndependent) {
