@@ -78,6 +78,14 @@ namespace Dal::AAD {
 #endif
         static void PropagateNonFiniteResults(double* destination, const double* source, double derivative, size_t numAdj);
 
+        // The three destinations may alias one another. Only the source is independent across all edges.
+        template <size_t R_>
+        static void PropagateThree(double** destinations, const double* derivatives, const double* DAL_AAD_RESTRICT_ source) {
+            PropagateResults<false>(destinations[0], source, derivatives[0], R_);
+            PropagateResults<false>(destinations[1], source, derivatives[1], R_);
+            PropagateResults<false>(destinations[2], source, derivatives[2], R_);
+        }
+
         template <bool Vector_> void PropagateSingle(double* seed) {
             if (IsNonZero(*seed)) {
                 double** destinations = pAdjPtrs_;
@@ -144,6 +152,13 @@ namespace Dal::AAD {
                 double** destinations = pAdjPtrs_;
                 const double* derivatives = pDerivatives_;
                 const double* source = pAdjoints_;
+                if constexpr (R_ >= 8 && R_ <= 16) {
+                    if (n_ == 3 && std::isfinite(derivatives[0]) && std::isfinite(derivatives[1]) && std::isfinite(derivatives[2])) {
+                        PropagateThree<R_>(destinations, derivatives, source);
+                        std::fill_n(pAdjoints_, R_, 0.0);
+                        return;
+                    }
+                }
                 for (size_t i = 0; i < n_; ++i) {
                     const double derivative = derivatives[i];
                     if (std::isfinite(derivative))
