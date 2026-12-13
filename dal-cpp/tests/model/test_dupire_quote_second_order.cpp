@@ -205,8 +205,9 @@ TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreek
         auto axis = plan.InputAxis();
         Matrix_<> directions(rows, 6, 0.0);
         directions(0, 3) = 1.0;
-        if (rows == 3) {
+        if (rows >= 2)
             directions(1, 2) = 1.0;
+        if (rows == 3) {
             const std::array<double, 6> mixed{0.5, -0.25, -0.5, 1.0, 0.25, -0.5};
             std::copy(mixed.begin(), mixed.end(), directions.Row(2).begin());
         }
@@ -215,7 +216,7 @@ TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreek
         axis.clear();
         return result;
     };
-    for (int rows : {1, 3}) {
+    for (int rows : {1, 2, 3}) {
         const auto result = run(rows);
         const auto& risk = result.Risk();
         EXPECT_NEAR(risk.Value(), Reference::PRICE, 2e-7);
@@ -247,6 +248,7 @@ TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreek
         } else {
             ASSERT_TRUE(risk.Shared());
             EXPECT_EQ(risk.Shared()->Execution().sharedRecordings_, 1U);
+            EXPECT_EQ(risk.Shared()->Execution().sharedTangentSweeps_, 1U);
             EXPECT_EQ(risk.Shared()->Execution().sharedReverseSweeps_, 1U);
             EXPECT_EQ(risk.Shared()->Execution().replayDirections_, 0U);
         }
@@ -281,23 +283,31 @@ TEST(DupireQuoteSecondOrderTest, TestSharedEliminationRoundsTheProductBeforeSubt
 
 TEST(DupireQuoteSecondOrderTest, TestSharedRowsFitReducedGraphAcrossBlockAndTail) {
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
-    Matrix_<> directions(4, 6, 0.0);
-    directions(0, 3) = 1.0;
-    directions(1, 2) = 1.0;
-    directions(3, 3) = -1.0;
-    const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), directions);
-    const auto* shared = result.Risk().Shared();
-    ASSERT_TRUE(shared);
-    ASSERT_EQ(shared->Execution().sharedRecordings_, 1U);
-    ASSERT_EQ(shared->Execution().sharedReverseSweeps_, 2U);
-    ASSERT_EQ(shared->Execution().replayDirections_, 0U);
-    ASSERT_LE(SharedSecondOrderDetail::LastLogicalPeak(), 5'000'000U);
-    for (int col = 0; col < 6; ++col) {
-        ASSERT_NEAR(shared->Gradient()[col], Reference::VEGA[col], 2e-6);
-        ASSERT_NEAR(shared->HessianProducts()(0, col), Reference::PRODUCTS[0][col], 1e-5);
-        ASSERT_NEAR(shared->HessianProducts()(1, col), Reference::PRODUCTS[1][col], 1e-5);
-        ASSERT_DOUBLE_EQ(shared->HessianProducts()(2, col), 0.0);
-        ASSERT_NEAR(shared->HessianProducts()(3, col), -Reference::PRODUCTS[0][col], 1e-5);
+    for (int rows : {4, 5}) {
+        SCOPED_TRACE(rows);
+        Matrix_<> directions(rows, 6, 0.0);
+        directions(0, 3) = 1.0;
+        directions(1, 2) = 1.0;
+        directions(3, 3) = -1.0;
+        if (rows == 5)
+            directions(4, 2) = -1.0;
+        const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), directions);
+        const auto* shared = result.Risk().Shared();
+        ASSERT_TRUE(shared);
+        ASSERT_EQ(shared->Execution().sharedRecordings_, 1U);
+        ASSERT_EQ(shared->Execution().sharedTangentSweeps_, 2U);
+        ASSERT_EQ(shared->Execution().sharedReverseSweeps_, 2U);
+        ASSERT_EQ(shared->Execution().replayDirections_, 0U);
+        ASSERT_LE(SharedSecondOrderDetail::LastLogicalPeak(), 5'000'000U);
+        for (int col = 0; col < 6; ++col) {
+            ASSERT_NEAR(shared->Gradient()[col], Reference::VEGA[col], 2e-6);
+            ASSERT_NEAR(shared->HessianProducts()(0, col), Reference::PRODUCTS[0][col], 1e-5);
+            ASSERT_NEAR(shared->HessianProducts()(1, col), Reference::PRODUCTS[1][col], 1e-5);
+            ASSERT_DOUBLE_EQ(shared->HessianProducts()(2, col), 0.0);
+            ASSERT_NEAR(shared->HessianProducts()(3, col), -Reference::PRODUCTS[0][col], 1e-5);
+            if (rows == 5)
+                ASSERT_NEAR(shared->HessianProducts()(4, col), -Reference::PRODUCTS[1][col], 1e-5);
+        }
     }
 }
 
