@@ -1,7 +1,7 @@
+#include <gtest/gtest.h>
 #include <dal/math/aad/aad.hpp>
 #include <dal/math/aad/statistics.hpp>
 #include <dal/platform/platform.hpp>
-#include <gtest/gtest.h>
 
 using namespace Dal::AAD;
 
@@ -35,6 +35,20 @@ TEST(AADTapeStatisticsTest, TestLogicalStorageAndReusedCapacityAreDistinct) {
         ASSERT_EQ(rewound.capacityBytes_, capacity);
     }
     Clear(*Tape());
+}
+
+TEST(AADTapeStatisticsTest, TestScalarRecordingBoundsUnusedNodeCapacity) {
+    constexpr size_t streamBytes = DATA_SIZE * (sizeof(double) + sizeof(double*)) + ADJ_SIZE * sizeof(double);
+    for (const size_t count : {1U, 4097U, 50001U}) {
+        Tape_ tape(false);
+        tape.RecordNode<0>();
+        for (size_t i = 1; i < count; ++i)
+            tape.RecordNode<1>();
+        const auto usage = MeasureTape(tape);
+        ASSERT_EQ(usage.nodes_, count);
+        ASSERT_EQ(usage.edges_, count - 1);
+        ASSERT_LT(usage.capacityBytes_, streamBytes + (count + 4096) * sizeof(TapNode_));
+    }
 }
 
 TEST(AADTapeStatisticsTest, TestFullNodeBlockWithoutAllocatingAnotherBlock) {

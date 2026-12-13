@@ -18,6 +18,30 @@ TEST(AADTest, TestBlockListInit) {
     ASSERT_EQ(blocks.Size(), 0);
 }
 
+TEST(AADTest, TestBlockListForwardVisitStopsAtLiveTailAfterRewind) {
+    BlockList_<double, 3> blocks;
+    std::vector<double> visited;
+    const auto collect = [&](double& value) { visited.push_back(value); };
+    for (int i = 1; i <= 3; ++i)
+        *blocks.EmplaceBack() = i;
+    blocks.ForEachForward(collect);
+    ASSERT_EQ(visited, (std::vector<double>{1, 2, 3}));
+    blocks.SetMark();
+    for (int i = 4; i <= 7; ++i)
+        *blocks.EmplaceBack() = i;
+    visited.clear();
+    blocks.ForEachForward(collect);
+    ASSERT_EQ(visited, (std::vector<double>{1, 2, 3, 4, 5, 6, 7}));
+    blocks.RewindToMark();
+    visited.clear();
+    blocks.ForEachForward(collect);
+    ASSERT_EQ(visited, (std::vector<double>{1, 2, 3}));
+    blocks.Rewind();
+    visited.clear();
+    blocks.ForEachForward(collect);
+    ASSERT_TRUE(visited.empty());
+}
+
 TEST(AADTest, TestBlockListReverseWindowHonorsFullBlockMarkAndEmptySuffix) {
     BlockList_<double, 3> blocks;
     std::vector<double> visited;
