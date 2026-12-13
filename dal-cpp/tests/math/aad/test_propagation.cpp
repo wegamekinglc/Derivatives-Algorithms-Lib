@@ -119,6 +119,67 @@ TEST(AADPropagationTest, TestVectorWidthsConsumeIntermediatesAndAccumulateAliase
     }
 }
 
+TEST(AADPropagationTest, TestThreeEdgeVectorSweepsPreserveOrderAndSkipSingularZeroSeeds) {
+    using namespace Dal::AAD;
+    for (const size_t width : {2U, 4U, 8U, 10U, 16U, 17U, 32U}) {
+        SCOPED_TRACE(::testing::Message() << "width=" << width);
+        Clear(*Tape());
+        const auto mode = SetNumResultsForAAD(true, width);
+        Number_ x = 0.;
+        auto* input = &*Tape()->nodes_.Begin();
+        const Number_ cancellation = 1e20 * x - 1e20 * x + x;
+        ASSERT_DOUBLE_EQ(Value(cancellation), 0.);
+        auto* finite = &*std::prev(Tape()->nodes_.End());
+        const Number_ singular = x + sqrt(x) + x;
+        ASSERT_DOUBLE_EQ(Value(singular), 0.);
+        auto* mixed = &*std::prev(Tape()->nodes_.End());
+        for (size_t lane = 0; lane < width; ++lane) {
+            finite->Adjoint(lane) = 1. + lane;
+            mixed->Adjoint(lane) = -0.;
+        }
+        PropagateToStart(*Tape());
+        for (size_t lane = 0; lane < width; ++lane) {
+            ASSERT_DOUBLE_EQ(input->Adjoint(lane), 1. + lane);
+            ASSERT_DOUBLE_EQ(finite->Adjoint(lane), 0.);
+            ASSERT_FALSE(std::signbit(mixed->Adjoint(lane)));
+        }
+        mixed->Adjoint(width - 1) = 1.;
+        PropagateToStart(*Tape());
+        for (size_t lane = 0; lane + 1 < width; ++lane)
+            ASSERT_DOUBLE_EQ(input->Adjoint(lane), 1. + lane);
+        ASSERT_EQ(input->Adjoint(width - 1), std::numeric_limits<double>::infinity());
+        ASSERT_DOUBLE_EQ(mixed->Adjoint(width - 1), 0.);
+    }
+    Clear(*Tape());
+}
+
+TEST(AADPropagationTest, TestThreeEdgeVectorSweepKeepsPartialAliasesAndNaNSeeds) {
+    using namespace Dal::AAD;
+    for (const size_t width : {8U, 10U, 16U}) {
+        Clear(*Tape());
+        const auto mode = SetNumResultsForAAD(true, width);
+        Number_ x = 1., y = 2.;
+        auto* first = &*Tape()->nodes_.Begin();
+        auto* second = &*std::prev(Tape()->nodes_.End());
+        const Number_ result = x + 2. * y + 3. * x;
+        ASSERT_DOUBLE_EQ(Value(result), 8.);
+        auto* output = &*std::prev(Tape()->nodes_.End());
+        output->Adjoint(0) = 2.;
+        output->Adjoint(width / 2) = std::numeric_limits<double>::quiet_NaN();
+        output->Adjoint(width - 1) = -3.;
+        PropagateToStart(*Tape());
+        ASSERT_DOUBLE_EQ(first->Adjoint(0), 8.);
+        ASSERT_DOUBLE_EQ(second->Adjoint(0), 4.);
+        ASSERT_TRUE(std::isnan(first->Adjoint(width / 2)));
+        ASSERT_TRUE(std::isnan(second->Adjoint(width / 2)));
+        ASSERT_DOUBLE_EQ(first->Adjoint(width - 1), -12.);
+        ASSERT_DOUBLE_EQ(second->Adjoint(width - 1), -6.);
+        for (size_t lane = 0; lane < width; ++lane)
+            ASSERT_DOUBLE_EQ(output->Adjoint(lane), 0.);
+    }
+    Clear(*Tape());
+}
+
 TEST(AADPropagationTest, TestVectorSubnormalSeedsRemainObservable) {
     using namespace Dal::AAD;
     Clear(*Tape());

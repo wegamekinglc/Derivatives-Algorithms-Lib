@@ -229,31 +229,19 @@ namespace Dal::AAD {
             return &*old_next;
         }
 
-        void SetMark() {
-            if (nextSpace_ == lastSpace_)
-                NextBlock();
-            ResetMark();
-        }
+        void SetMark() { ResetMark(); }
 
         auto GetPosition() {
             if (nextSpace_ == lastSpace_)
                 NextBlock();
-            return Iterator_(currBlock_, nextSpace_, currBlock_->begin(), currBlock_->end());
+            return End();
         }
 
-        auto GetPosition() const {
-            if (nextSpace_ == lastSpace_)
-                NextBlock();
-            return ConstIterator_(currBlock_, nextSpace_, currBlock_->begin(), currBlock_->end());
-        }
+        auto GetPosition() const { return End(); }
 
-        auto GetZeroPosition() {
-            return Iterator_(data_.begin(), data_.begin()->begin(), data_.begin()->begin(), data_.begin()->end());
-        }
+        auto GetZeroPosition() { return Begin(); }
 
-        auto GetZeroPosition() const {
-            return ConstIterator_(data_.begin(), data_.begin()->begin(), data_.begin()->begin(), data_.begin()->end());
-        }
+        auto GetZeroPosition() const { return Begin(); }
 
         void RewindToMark() {
             currBlock_ = markedBlock_;
@@ -284,13 +272,14 @@ namespace Dal::AAD {
                 : currBlock_(cb), currSpace_(cs), firstSpace_(fs), lastSpace_(ls) {}
 
             IteratorImpl_& operator++() {
-                ++currSpace_;
+                // The final live block need not have a successor, even at a mark.
                 if (currSpace_ == lastSpace_) {
                     ++currBlock_;
                     firstSpace_ = currBlock_->begin();
                     lastSpace_ = currBlock_->end();
                     currSpace_ = firstSpace_;
                 }
+                ++currSpace_;
                 return *this;
             }
 
@@ -305,16 +294,18 @@ namespace Dal::AAD {
                 return *this;
             }
 
-            reference operator*() const { return *currSpace_; }
-            pointer operator->() const { return &*currSpace_; }
+            reference operator*() const { return currSpace_ == lastSpace_ ? std::next(currBlock_)->front() : *currSpace_; }
+            pointer operator->() const { return &operator*(); }
 
             bool operator==(const IteratorImpl_& rhs) {
-                return currBlock_ == rhs.currBlock_ && currSpace_ == rhs.currSpace_;
+                if (currBlock_ == rhs.currBlock_)
+                    return currSpace_ == rhs.currSpace_;
+                // The previous end and the next begin describe the same position.
+                return (currSpace_ == lastSpace_ && rhs.currSpace_ == rhs.firstSpace_ && std::next(currBlock_) == rhs.currBlock_) ||
+                       (rhs.currSpace_ == rhs.lastSpace_ && currSpace_ == firstSpace_ && std::next(rhs.currBlock_) == currBlock_);
             }
 
-            bool operator!=(const IteratorImpl_& rhs) {
-                return currBlock_ != rhs.currBlock_ || currSpace_ != rhs.currSpace_;
-            }
+            bool operator!=(const IteratorImpl_& rhs) { return !(*this == rhs); }
         };
 
         using Iterator_ = IteratorImpl_<false>;
@@ -322,6 +313,8 @@ namespace Dal::AAD {
 
         // Visit [first, last) backwards, testing the block boundary only once per contiguous range.
         template <class F_> static void ForEachReverse(Iterator_ first, Iterator_ last, const F_& visit) {
+            if (first == last)
+                return;
             auto block = last.currBlock_;
             auto end = last.currSpace_;
             for (;;) {
