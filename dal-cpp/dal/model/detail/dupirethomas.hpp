@@ -17,9 +17,10 @@ namespace Dal::DupireSecondOrderDetail::Thomas {
     inline double Accumulate(double accumulated, double term) {
         const double sum = accumulated + term;
         const double scale = std::max(std::abs(accumulated), std::abs(term));
-        if (!(scale <= 0x1p48) || (sum != 0.0 && std::abs(sum) < 0x1p-900))
+        if (!(scale <= 0x1p48) || !(std::abs(sum) >= 0x1p-900 || sum == 0.0))
             Tape::Promote("Dupire Thomas derivative range");
-        if (accumulated != 0.0 && term != 0.0 && (std::abs(sum) <= 0x1p-38 * scale || LostDerivative(sum, accumulated, term)))
+        // Below 32, even a full binary64 spacing is at most 2^-48.
+        if ((std::abs(sum) <= 0x1p-38 * scale && scale != 0.0) || (scale >= 32.0 && LostDerivative(sum, accumulated, term)))
             Tape::Promote("Dupire Thomas derivative cancellation");
         return sum;
     }

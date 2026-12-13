@@ -67,6 +67,19 @@ operation order and use an analytic tangent solve and two transposed solves
 per rollback step to propagate the ordinary and directional adjoints into the
 calibration graph.
 
+The narrow Thomas and shared recordings use the same primal formula for each
+matrix entry. For a coefficient of the form $a + b\sigma^2/2$, they record
+the local derivatives $b\sigma$ and $b$ directly. Adjacent rows clamped to
+the same endpoint of the local-volatility surface share the three coefficients.
+Each row still has its own pivot and elimination step.
+
+For shared AAD, an elimination or substitution of the form $a - bc$ with
+three active operands takes one graph node. The product and the subtraction
+still round separately, and both pass the usual range checks. The tangent
+sweep computes the product tangent before subtracting it. The reverse sweep
+updates $a$, then $b$ and $c$ in order, even when operands share a slot.
+Passive operands use the ordinary multiplication and subtraction operators.
+
 The narrow Thomas path admits nonzero seeds with maximum absolute component
 in $[2^{-20}, 2^{20}]$ and minimum nonzero absolute component at least
 $2^{-20}$ times that maximum. It checks derivative range and guards the
@@ -76,13 +89,15 @@ with the scalar wide-precision tape. The execution record counts the abandoned
 recording and any reverse sweep it started.
 
 For two or more rows, `Risk().Shared()` gives the original shared AAD
-execution record. A routine request records one primal graph. The three-row
-case uses one tangent sweep and one reverse sweep over that graph. Each group
-of three and each leftover row gets one such pair of sweeps. If shared recording
-or propagation triggers numerical protection, the driver releases the shared
-graph and reruns the full request through scalar pointwise AAD in a private arena,
-using wide precision for the nonzero directions and the gradient. The public
-pointwise and shared arenas retain capacity independently.
+execution record. A routine request records one primal graph. Two or three
+rows take one tangent sweep and one reverse sweep. Four or five rows take
+two of each. A tight [recording budget](second-order.md#ownership-and-budgets)
+can split a two-row request into two sweeps of each kind on the same graph.
+
+If shared recording or propagation triggers numerical protection, the driver
+releases the shared graph and reruns the full request through scalar pointwise
+AAD in a private arena, using wide precision for the nonzero directions and the
+gradient. The public pointwise and shared arenas retain capacity independently.
 
 The optional `AAD::SecondOrderOptions_` sets two byte limits.
 `numericPayloadBudgetBytes_` covers the owning doubles for the price, point,

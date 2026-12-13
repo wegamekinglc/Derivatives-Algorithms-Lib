@@ -4,9 +4,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <sstream>
 #include <string_view>
 
+#include <dal/math/compensatedsum.hpp>
 #include <dal/math/pde/earlyexercisepdeinternal.hpp>
 #include <dal/math/pde/marketivearlyexercisepde.hpp>
 #include <dal/model/marketivlocalvolinternal.hpp>
@@ -1633,12 +1635,26 @@ namespace Dal::PDE {
         using MarketIvDetail::RefitQuoteSelection_;
         using PendingGrids_ = std::array<std::optional<MarketIvDupireResult_>, 4>;
 
-        struct RiskAdmission_ {
+        using RiskBucket_ = MarketIvEarlyExercisePdeQuoteRiskBucket_;
+        using PortfolioRequest_ = MarketIvEarlyExercisePdePortfolioQuoteRiskRequest_;
+        using PortfolioResult_ = MarketIvEarlyExercisePdePortfolioQuoteRiskResult_;
+
+        struct ContractAdmission_ {
             ResolvedMarketRequest_ resolved_;
             Vector_<MarketAnchor_> anchors_;
+            RiskExecution_ execution_;
+            size_t geometryBytes_;
+        };
+        struct RiskAdmission_ {
+            ContractAdmission_ contract_;
+            Vector_<RefitQuoteSelection_> quotes_;
+            size_t refitCopyBytes_;
+        };
+        struct PortfolioAdmission_ {
+            Vector_<ContractAdmission_> contracts_;
             Vector_<RefitQuoteSelection_> quotes_;
             RiskExecution_ execution_;
-            size_t geometryBytes_, refitCopyBytes_;
+            size_t geometryBytes_ = 0, refitCopyBytes_ = 0, recordsBytes_ = 0;
         };
 
         void RiskBudget(size_t needed, size_t available, const char* field) {
@@ -1653,7 +1669,7 @@ namespace Dal::PDE {
         }
         size_t TimelineBytes(size_t steps) { return Multiply(Add(steps, 1), sizeof(EarlyExercisePdeTimeNode_)); }
 
-        size_t AdmitRiskTimeGrid(RiskAdmission_* admission) {
+        size_t AdmitRiskTimeGrid(ContractAdmission_* admission) {
             auto& r = admission->resolved_.value_;
             auto& settings = r.settings_;
             const auto layout = [&](int steps) {
@@ -1685,7 +1701,7 @@ namespace Dal::PDE {
             return Add(maxRollback.payload_, maxRollback.workspace_);
         }
 
-        void ValidateRiskSelection(const RiskRequest_& request) {
+        template <class R_> void ValidateRiskSelection(const R_& request) {
             using namespace MarketIvDetail;
             const size_t n = request.quoteIds_.size();
             Check(n > 0 && n == request.steps_.size(), "quote_ids, steps", "matching nonempty selections required");
@@ -1701,58 +1717,113 @@ namespace Dal::PDE {
                   "a successful certified fit is required");
         }
 
-        RiskAdmission_ AdmitRisk(const RiskRequest_& request) {
+        template <class R_> ContractAdmission_ AdmitContract(const R_& request, const EarlyExercisePdeContract_& contract) {
+            auto resolved = ResolveMarketRequest(contract, request.snapshot_.Request().market_, request.grid_.times_, request.settings_);
+            auto anchors = MarketAnchors(resolved.value_, request.grid_.times_);
+            const size_t geometry = std::max(resolved.preparationBytes_, Add(ResolvedWorkspaceBytes(resolved.value_), CapacityBytes(anchors)));
+            ContractAdmission_ admission{std::move(resolved), std::move(anchors), {}, geometry};
+            const size_t rollback = AdmitRiskTimeGrid(&admission);
+            auto& execution = admission.execution_;
+            auto& work = execution.upperBound_;
+            const auto& r = admission.resolved_.value_;
+            work.rollbacks_ = Add(1, Multiply(4, request.quoteIds_.size()));
+            const size_t interiorSteps = Multiply(Multiply(work.rollbacks_, r.settings_.gridPoints_ - 2), execution.stepUpperBound_);
+            work.coefficientEvaluations_ = Multiply(interiorSteps, r.settings_.theta_ == 1.0 ? 1 : 2);
+            work.solveWorkUnits_ = Multiply(interiorSteps, American(r) ? r.settings_.maxIterationsPerStep_ : 1);
+            work.gridWorkUnits_ = Add(work.coefficientEvaluations_, work.solveWorkUnits_);
+            const size_t plan = Add(geometry, Multiply(execution.stepUpperBound_, sizeof(PlanStep_)));
+            work.peakNumericBytes_ = Add(TimelineBytes(execution.stepUpperBound_), std::max(plan, rollback));
+            return admission;
+        }
+
+        size_t RefitCopyBytes(const MarketIvFitRequest_& request) {
+            return SumBytes({sizeof(request), Multiply(request.quotes_.size(), sizeof(MarketIvQuote_)),
+                             Multiply(request.market_.Terms().size(), sizeof(MarketIvTerm_))});
+        }
+
+        template <class R_>
+        void AdmitSharedWork(const R_& request, const MarketIvExecution_& dupire, size_t geometry, size_t records, RiskExecution_* execution) {
+            auto& work = execution->upperBound_;
+            const auto& fit = request.snapshot_.Request();
+            work.refits_ = Multiply(4, request.quoteIds_.size());
+            work.modelRowEvaluations_ = Multiply(work.refits_, fit.settings_.maxModelRowEvaluations_);
+            RiskBudget(work.modelRowEvaluations_, request.budget_.maxModelRowEvaluations_, "max_model_row_evaluations");
+            const size_t gridNodes = Multiply(request.grid_.spots_.size(), request.grid_.times_.size());
+            work.dupireNodes_ = Multiply(Add(1, work.refits_), gridNodes);
+            work.gridWorkUnits_ = SumBytes({work.dupireNodes_, work.coefficientEvaluations_, work.solveWorkUnits_});
+            RiskBudget(work.gridWorkUnits_, request.budget_.maxGridWorkUnits_, "max_grid_work_units");
+            const size_t earlierGrids = Multiply(work.refits_, dupire.plannedNumericPayloadBytes_);
+            const auto& fitWork = request.snapshot_.Execution();
+            const size_t fitPeak =
+                SumBytes({geometry, earlierGrids, RefitCopyBytes(fit), fitWork.plannedNumericPayloadBytes_, fitWork.plannedWorkspaceBytes_});
+            const size_t allGrids = Add(earlierGrids, dupire.plannedNumericPayloadBytes_);
+            const size_t dupirePeak = SumBytes({geometry, allGrids, dupire.plannedWorkspaceBytes_});
+            work.peakNumericBytes_ = Add(records, std::max({fitPeak, dupirePeak, Add(allGrids, work.peakNumericBytes_)}));
+            RiskBudget(work.peakNumericBytes_, request.budget_.maxPeakNumericBytes_, "max_peak_numeric_bytes");
+        }
+
+        RiskAdmission_ AdmitContracts(const RiskRequest_& request, const MarketIvExecution_& dupire, Vector_<RefitQuoteSelection_> quotes) {
+            RiskAdmission_ admission{AdmitContract(request, request.contract_), std::move(quotes), RefitCopyBytes(request.snapshot_.Request())};
+            const size_t records = SumBytes({sizeof(admission), sizeof(RiskResult_), CapacityBytes(admission.quotes_),
+                                             Multiply(admission.quotes_.size(), sizeof(PendingGrids_) + sizeof(RiskBucket_))});
+            AdmitSharedWork(request, dupire, admission.contract_.geometryBytes_, records, &admission.contract_.execution_);
+            return admission;
+        }
+
+        PortfolioAdmission_ AdmitContracts(const PortfolioRequest_& request, const MarketIvExecution_& dupire, Vector_<RefitQuoteSelection_> quotes) {
+            PortfolioAdmission_ admission;
+            admission.quotes_ = std::move(quotes);
+            admission.refitCopyBytes_ = RefitCopyBytes(request.snapshot_.Request());
+            auto& execution = admission.execution_;
+            auto& work = execution.upperBound_;
+            const size_t count = request.trades_.size();
+            Check(count > 0, "trades", "expected at least one trade");
+            const size_t buckets = Multiply(Add(count, 1), admission.quotes_.size());
+            admission.recordsBytes_ = SumBytes({sizeof(admission), sizeof(PortfolioResult_), CapacityBytes(admission.quotes_),
+                                                Multiply(count, sizeof(ContractAdmission_) + sizeof(MarketIvEarlyExercisePdeTradeQuoteRisk_)),
+                                                Multiply(buckets, sizeof(RiskBucket_)), Multiply(admission.quotes_.size(), sizeof(PendingGrids_))});
+            RiskBudget(admission.recordsBytes_, request.budget_.maxPeakNumericBytes_, "max_peak_numeric_bytes");
+            admission.contracts_.reserve(count);
+            std::set<String_> ids;
+            size_t timelines = 0;
+            for (const auto& trade : request.trades_) {
+                Check(!trade.id_.empty() && trade.id_.find('\0') == String_::npos && ids.insert(trade.id_).second, "trades.id",
+                      "expected unique nonempty trade IDs without NUL");
+                Check(std::isfinite(trade.weight_), "trades.weight", "expected finite weights");
+                admission.contracts_.push_back(AdmitContract(request, trade.contract_));
+                const auto& contract = admission.contracts_.back();
+                const auto& e = contract.execution_;
+                const auto& w = e.upperBound_;
+                execution.stepUpperBound_ = Add(execution.stepUpperBound_, e.stepUpperBound_);
+                work.rollbacks_ = Add(work.rollbacks_, w.rollbacks_);
+                work.coefficientEvaluations_ = Add(work.coefficientEvaluations_, w.coefficientEvaluations_);
+                work.solveWorkUnits_ = Add(work.solveWorkUnits_, w.solveWorkUnits_);
+                admission.geometryBytes_ = Add(admission.geometryBytes_, contract.geometryBytes_);
+                RiskBudget(Add(admission.recordsBytes_, admission.geometryBytes_), request.budget_.maxPeakNumericBytes_, "max_peak_numeric_bytes");
+                // The active rollback already includes its own geometry. Earlier timelines stay live.
+                work.peakNumericBytes_ = std::max(work.peakNumericBytes_, Add(timelines, w.peakNumericBytes_ - contract.geometryBytes_));
+                timelines = Add(timelines, TimelineBytes(e.stepUpperBound_));
+            }
+            work.peakNumericBytes_ = Add(work.peakNumericBytes_, admission.geometryBytes_);
+            AdmitSharedWork(request, dupire, admission.geometryBytes_, admission.recordsBytes_, &execution);
+            return admission;
+        }
+
+        template <class R_> auto AdmitRisk(const R_& request) {
             try {
                 using namespace MarketIvDetail;
-                const size_t n = request.quoteIds_.size();
-                const auto& fitRequest = request.snapshot_.Request();
                 ValidateRiskSelection(request);
                 const auto dupire = PlanDupire(request.snapshot_, request.grid_);
                 for (size_t i = 1; i < request.grid_.spots_.size(); ++i)
                     Check(std::log(request.grid_.spots_[i]) > std::log(request.grid_.spots_[i - 1]), Indexed("grid.spots", i),
                           "log-spot knots must be distinct");
-                auto resolved = ResolveMarketRequest(request.contract_, fitRequest.market_, request.grid_.times_, request.settings_);
-                auto anchors = MarketAnchors(resolved.value_, request.grid_.times_);
-                const size_t geometryBytes =
-                    std::max(resolved.preparationBytes_, Add(ResolvedWorkspaceBytes(resolved.value_), CapacityBytes(anchors)));
-                const size_t refitCopy = SumBytes({sizeof(fitRequest), Multiply(fitRequest.quotes_.size(), sizeof(MarketIvQuote_)),
-                                                   Multiply(fitRequest.market_.Terms().size(), sizeof(MarketIvTerm_))});
-                RiskAdmission_ admission{
-                    std::move(resolved), std::move(anchors), SelectRefitQuotes(request.snapshot_, request.quoteIds_, request.steps_), {},
-                    geometryBytes,       refitCopy};
-                const auto& budget = request.budget_;
-                auto& execution = admission.execution_;
-                auto& work = execution.upperBound_;
-                work.refits_ = Multiply(4, n);
-                RiskBudget(work.refits_, budget.maxRefits_, "max_refits");
-                work.rollbacks_ = Add(1, work.refits_);
-                RiskBudget(work.rollbacks_, budget.maxRollbacks_, "max_rollbacks");
-                work.modelRowEvaluations_ = Multiply(work.refits_, fitRequest.settings_.maxModelRowEvaluations_);
-                RiskBudget(work.modelRowEvaluations_, budget.maxModelRowEvaluations_, "max_model_row_evaluations");
-                const size_t rollbackBytes = AdmitRiskTimeGrid(&admission);
-                const auto& r = admission.resolved_.value_;
-                const size_t gridNodes = Multiply(request.grid_.spots_.size(), request.grid_.times_.size());
-                const size_t interiorSteps = Multiply(Multiply(work.rollbacks_, r.settings_.gridPoints_ - 2), execution.stepUpperBound_);
-                work.dupireNodes_ = Multiply(work.rollbacks_, gridNodes);
-                work.coefficientEvaluations_ = Multiply(interiorSteps, r.settings_.theta_ == 1.0 ? 1 : 2);
-                work.solveWorkUnits_ = Multiply(interiorSteps, American(r) ? r.settings_.maxIterationsPerStep_ : 1);
-                work.gridWorkUnits_ = SumBytes({work.dupireNodes_, work.coefficientEvaluations_, work.solveWorkUnits_});
-                RiskBudget(work.gridWorkUnits_, budget.maxGridWorkUnits_, "max_grid_work_units");
-
-                const size_t records = SumBytes({sizeof(admission), sizeof(RiskResult_), CapacityBytes(admission.quotes_),
-                                                 Multiply(n, sizeof(PendingGrids_) + sizeof(MarketIvEarlyExercisePdeQuoteRiskBucket_))});
-                const size_t earlierGrids = Multiply(work.refits_, dupire.plannedNumericPayloadBytes_);
-                const auto& fitWork = request.snapshot_.Execution();
-                const size_t fitPeak =
-                    SumBytes({geometryBytes, earlierGrids, refitCopy, fitWork.plannedNumericPayloadBytes_, fitWork.plannedWorkspaceBytes_});
-                const size_t allGrids = Add(earlierGrids, dupire.plannedNumericPayloadBytes_);
-                const size_t dupirePeak = SumBytes({geometryBytes, allGrids, dupire.plannedWorkspaceBytes_});
-                const size_t timeline = TimelineBytes(execution.stepUpperBound_);
-                const size_t planPeak = SumBytes({geometryBytes, allGrids, timeline, Multiply(execution.stepUpperBound_, sizeof(PlanStep_))});
-                const size_t rollbackPeak = SumBytes({allGrids, timeline, rollbackBytes});
-                work.peakNumericBytes_ = Add(records, std::max({fitPeak, dupirePeak, planPeak, rollbackPeak}));
-                RiskBudget(work.peakNumericBytes_, budget.maxPeakNumericBytes_, "max_peak_numeric_bytes");
-                return admission;
+                size_t count = 1;
+                if constexpr (std::is_same_v<R_, PortfolioRequest_>)
+                    count = request.trades_.size();
+                const size_t refits = Multiply(4, request.quoteIds_.size());
+                RiskBudget(refits, request.budget_.maxRefits_, "max_refits");
+                RiskBudget(Multiply(count, Add(1, refits)), request.budget_.maxRollbacks_, "max_rollbacks");
+                return AdmitContracts(request, dupire, SelectRefitQuotes(request.snapshot_, request.quoteIds_, request.steps_));
             } catch (const Exception_& error) {
                 const std::string_view message(error.what());
                 if (message.find("MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded") != std::string_view::npos)
@@ -1767,29 +1838,103 @@ namespace Dal::PDE {
             side->failureStage_ = stage;
             side->failure_ = reason;
         }
+        struct RiskGridBuilder_ {
+            const MarketIvCalibrationSnapshot_& snapshot_;
+            const MarketIvDupireRequest_& grid_;
+            RiskExecution_* execution_;
+            size_t recordsBytes_, geometryBytes_, refitCopyBytes_, retainedBytes_ = 0;
+
+            auto& Work() const { return execution_->actual_; }
+            void RecordPeak(size_t live) const { Work().peakNumericBytes_ = std::max(Work().peakNumericBytes_, Add(recordsBytes_, live)); }
+
+            std::optional<MarketIvDupireResult_> PrepareBase(RiskSide_* side) {
+                const auto& fit = MarketIvData(snapshot_);
+                side->fitStatus_ = fit.status_;
+                side->selectedStart_ = fit.selectedStart_;
+                return PrepareGrid(snapshot_, side);
+            }
+            std::optional<MarketIvDupireResult_> PrepareGrid(const MarketIvCalibrationSnapshot_& snapshot, RiskSide_* side) {
+                const char* stage = "GRID";
+                try {
+                    auto grid = CalibrateMarketIvDupire(snapshot, grid_);
+                    const auto& e = grid.Execution();
+                    Work().dupireNodes_ += e.outputEvaluations_;
+                    RecordPeak(SumBytes({geometryBytes_, retainedBytes_, e.numericPayloadBytes_, e.peakWorkspaceBytes_}));
+                    if (!grid.IsSuccess()) {
+                        RiskSideFailure(side, stage, grid.Failure());
+                        return std::nullopt;
+                    }
+                    retainedBytes_ += e.numericPayloadBytes_;
+                    return grid;
+                } catch (const Exception_& error) {
+                    RiskSideFailure(side, stage, error.what());
+                    return std::nullopt;
+                }
+            }
+            MarketIvFitResult_ FitQuote(size_t index, double bump, const char** stage) {
+                RecordPeak(SumBytes({geometryBytes_, retainedBytes_, refitCopyBytes_}));
+                const auto fit = MarketIvDetail::PrepareBumpedRefit(snapshot_, index, bump);
+                *stage = "FIT";
+                ++Work().refits_;
+                auto result = MarketIvDetail::Access_::Result(MarketIvDetail::Fit(fit));
+                const auto& e = result.Execution();
+                Work().modelRowEvaluations_ += e.modelRowEvaluations_;
+                RecordPeak(SumBytes({geometryBytes_, retainedBytes_, refitCopyBytes_, e.numericPayloadBytes_, e.peakWorkspaceBytes_}));
+                return result;
+            }
+            std::optional<MarketIvDupireResult_> PrepareSide(size_t index, double bump, RiskSide_* side) {
+                const char* stage = "BUMP";
+                try {
+                    const auto fit = FitQuote(index, bump, &stage);
+                    side->fitStatus_ = fit.Status();
+                    if (fit.IsSuccess()) {
+                        const auto snapshot = fit.Snapshot();
+                        side->selectedStart_ = fit.SelectedStart();
+                        side->regimeChanged_ = snapshot.RegimeSignature() != snapshot_.RegimeSignature();
+                        return PrepareGrid(snapshot, side);
+                    }
+                    RiskSideFailure(side, stage, fit.Failure());
+                } catch (const Exception_& error) {
+                    RiskSideFailure(side, stage, error.what());
+                }
+                return std::nullopt;
+            }
+            Vector_<PendingGrids_> PrepareBuckets(const Vector_<RefitQuoteSelection_>& selection, Vector_<RiskBucket_>* buckets) {
+                buckets->reserve(selection.size());
+                Vector_<PendingGrids_> pending(selection.size());
+                const auto& quotes = snapshot_.Request().quotes_;
+                for (size_t i = 0; i < selection.size(); ++i) {
+                    const auto& selected = selection[i];
+                    const size_t index = selected.quoteIndex_;
+                    const double h = selected.step_;
+                    const auto& quote = quotes[index];
+                    buckets->emplace_back();
+                    auto& bucket = buckets->back();
+                    bucket.quoteIndex_ = index;
+                    bucket.id_ = quote.id_;
+                    bucket.inputUnit_ = MarketIvDetail::RefitInputUnit(quote);
+                    bucket.fullStep_.step_ = h;
+                    bucket.halfStep_.step_ = h / 2.0;
+                    pending[i] =
+                        PendingGrids_{PrepareSide(index, h, &bucket.fullStep_.plus_), PrepareSide(index, -h, &bucket.fullStep_.minus_),
+                                      PrepareSide(index, h / 2.0, &bucket.halfStep_.plus_), PrepareSide(index, -h / 2.0, &bucket.halfStep_.minus_)};
+                }
+                return pending;
+            }
+        };
+
         struct RiskEvaluation_ {
-            const RiskRequest_& request_;
-            const RiskAdmission_& admission_;
+            const ContractAdmission_& admission_;
             RiskResult_* result_;
-            size_t recordsBytes_, retainedBytes_ = 0;
+            size_t recordsBytes_ = 0, retainedBytes_ = 0;
             double maxVol_ = 0.0;
             PlanCounts_ commonCounts_;
 
             auto& Work() const { return result_->execution_.actual_; }
             void RecordPeak(size_t live) const { Work().peakNumericBytes_ = std::max(Work().peakNumericBytes_, Add(recordsBytes_, live)); }
 
-            std::optional<MarketIvDupireResult_> PrepareGrid(const MarketIvCalibrationSnapshot_& snapshot, bool bumped, RiskSide_* side) {
-                const char* stage = "GRID";
+            bool PlanSide(const MarketIvDupireResult_& grid, bool bumped, RiskSide_* side) {
                 try {
-                    auto grid = CalibrateMarketIvDupire(snapshot, request_.grid_);
-                    const auto& e = grid.Execution();
-                    Work().dupireNodes_ += e.outputEvaluations_;
-                    RecordPeak(SumBytes({admission_.geometryBytes_, retainedBytes_, e.numericPayloadBytes_, e.peakWorkspaceBytes_}));
-                    if (!grid.IsSuccess()) {
-                        RiskSideFailure(side, stage, grid.Failure());
-                        return std::nullopt;
-                    }
-                    stage = "TIME_PLAN";
                     // Bilinear interpolation and row assembly can round above the exact diagonal bound.
                     const auto& r = admission_.resolved_.value_;
                     const double maxNode = MaxMarketVol(grid.SurfaceData());
@@ -1803,41 +1948,11 @@ namespace Dal::PDE {
                         maxVol_ = vol;
                         commonCounts_ = counts;
                     }
-                    retainedBytes_ += e.numericPayloadBytes_;
-                    return grid;
+                    return true;
                 } catch (const Exception_& error) {
-                    RiskSideFailure(side, stage, error.what());
-                    return std::nullopt;
+                    RiskSideFailure(side, "TIME_PLAN", error.what());
+                    return false;
                 }
-            }
-            MarketIvFitResult_ FitQuote(size_t index, double bump, const char** stage) {
-                RecordPeak(SumBytes({admission_.geometryBytes_, retainedBytes_, admission_.refitCopyBytes_}));
-                const auto fit = MarketIvDetail::PrepareBumpedRefit(request_.snapshot_, index, bump);
-                *stage = "FIT";
-                ++Work().refits_;
-                auto result = MarketIvDetail::Access_::Result(MarketIvDetail::Fit(fit));
-                const auto& e = result.Execution();
-                Work().modelRowEvaluations_ += e.modelRowEvaluations_;
-                RecordPeak(
-                    SumBytes({admission_.geometryBytes_, retainedBytes_, admission_.refitCopyBytes_, e.numericPayloadBytes_, e.peakWorkspaceBytes_}));
-                return result;
-            }
-            std::optional<MarketIvDupireResult_> PrepareSide(size_t index, double bump, RiskSide_* side) {
-                const char* stage = "BUMP";
-                try {
-                    const auto fit = FitQuote(index, bump, &stage);
-                    side->fitStatus_ = fit.Status();
-                    if (fit.IsSuccess()) {
-                        const auto snapshot = fit.Snapshot();
-                        side->selectedStart_ = fit.SelectedStart();
-                        side->regimeChanged_ = snapshot.RegimeSignature() != request_.snapshot_.RegimeSignature();
-                        return PrepareGrid(snapshot, true, side);
-                    }
-                    RiskSideFailure(side, stage, fit.Failure());
-                } catch (const Exception_& error) {
-                    RiskSideFailure(side, stage, error.what());
-                }
-                return std::nullopt;
             }
             void Rollback(const MarketIvDupireResult_& grid, const MarketPlan_& plan, RiskSide_* side) const {
                 try {
@@ -1870,6 +1985,11 @@ namespace Dal::PDE {
             return std::isfinite(difference) ? difference / (2.0 * step) : (0.5 * plus - 0.5 * minus) / step;
         }
 
+        void PublishRiskSlope(RiskStep_* step, double slope) {
+            step->slope_ = slope;
+            step->status_ = step->plus_.regimeChanged_.value_or(false) || step->minus_.regimeChanged_.value_or(false) ? "REGIME_CHANGED" : "SUCCESS";
+        }
+
         void CompleteRiskStep(RiskStep_* step) {
             if (!step->plus_.pv_ || !step->minus_.pv_)
                 return;
@@ -1879,8 +1999,7 @@ namespace Dal::PDE {
                 step->slopeFailure_ = "central slope is outside the representable double range";
                 return;
             }
-            step->slope_ = slope;
-            step->status_ = step->plus_.regimeChanged_.value_or(false) || step->minus_.regimeChanged_.value_or(false) ? "REGIME_CHANGED" : "SUCCESS";
+            PublishRiskSlope(step, slope);
         }
 
         bool RollbackRiskBucket(const RiskEvaluation_& evaluation,
@@ -1891,12 +2010,41 @@ namespace Dal::PDE {
             for (auto* step : {&bucket->fullStep_, &bucket->halfStep_}) {
                 for (auto* side : {&step->plus_, &step->minus_}) {
                     const auto& grid = pending[sideIndex++];
-                    if (grid)
+                    if (grid && !side->failureStage_)
                         evaluation.Rollback(*grid, plan, side);
                 }
                 CompleteRiskStep(step);
             }
             return bucket->fullStep_.slope_.has_value() && bucket->halfStep_.slope_.has_value();
+        }
+
+        void RunRisk(RiskEvaluation_ evaluation, const MarketIvDupireResult_& base, const Vector_<PendingGrids_>& pending) {
+            auto& result = *evaluation.result_;
+            const auto& admission = evaluation.admission_;
+            for (size_t i = 0; i < result.buckets_.size(); ++i) {
+                auto& bucket = result.buckets_[i];
+                size_t index = 0;
+                for (auto* side : {&bucket.fullStep_.plus_, &bucket.fullStep_.minus_, &bucket.halfStep_.plus_, &bucket.halfStep_.minus_}) {
+                    const auto& grid = pending[i][index++];
+                    if (grid)
+                        evaluation.PlanSide(*grid, true, side);
+                }
+            }
+            const auto plan = MakeMarketPlan(admission.resolved_.value_, admission.anchors_, evaluation.maxVol_, evaluation.commonCounts_);
+            result.execution_.commonSteps_ = plan.steps_.size();
+            result.commonTimeGrid_.Resize(Add(plan.steps_.size(), 1));
+            InitializeTimeGrid(admission.resolved_.value_, plan.steps_, &result.commonTimeGrid_);
+            evaluation.RecordPeak(
+                SumBytes({admission.geometryBytes_, evaluation.retainedBytes_, CapacityBytes(plan.steps_), CapacityBytes(result.commonTimeGrid_)}));
+            evaluation.Rollback(base, plan, &result.base_);
+            if (!result.base_.pv_) {
+                result.buckets_ = {};
+                return;
+            }
+            result.status_ = "COMPLETE";
+            for (size_t i = 0; i < result.buckets_.size(); ++i)
+                if (!RollbackRiskBucket(evaluation, plan, pending[i], &result.buckets_[i]))
+                    result.status_ = "PARTIAL";
         }
 
         bool GridWorkWithinBudget(const MarketIvEarlyExercisePdeQuoteRiskWork_& actual, const MarketIvEarlyExercisePdeQuoteRiskWork_& upper) {
@@ -1911,6 +2059,58 @@ namespace Dal::PDE {
             REQUIRE(a.refits_ <= u.refits_ && a.rollbacks_ <= u.rollbacks_ && a.modelRowEvaluations_ <= u.modelRowEvaluations_ &&
                         GridWorkWithinBudget(a, u) && a.peakNumericBytes_ <= u.peakNumericBytes_ && execution->commonSteps_ <= execution->stepUpperBound_,
                     "MarketIvEarlyExercisePdeQuoteRiskBudgetExceeded; actual work exceeded the admitted layout");
+        }
+
+        template <class F_> std::optional<double> WeightedValue(const PortfolioResult_& result, F_ value, std::optional<String_>* failure) {
+            Detail::CompensatedSum_ sum;
+            for (const auto& trade : result.trades_) {
+                if (trade.weight_ == 0.)
+                    continue;
+                const auto x = trade.risk_.base_.pv_ ? value(trade.risk_) : std::nullopt;
+                if (!x) {
+                    *failure = "missing value for trade " + trade.id_;
+                    return std::nullopt;
+                }
+                const double weighted = trade.weight_ * *x;
+                sum.Add(weighted);
+                if (!std::isfinite(sum.Value()) || (weighted == 0. && *x != 0.)) {
+                    *failure = "weighted value outside double range at trade " + trade.id_;
+                    return std::nullopt;
+                }
+            }
+            return sum.Value();
+        }
+
+        template <class F_> void AggregateSide(const PortfolioResult_& result, F_ value, RiskSide_* side) {
+            if (side->failureStage_)
+                return;
+            side->pv_ = WeightedValue(result, value, &side->failure_);
+            if (!side->pv_)
+                side->failureStage_ = "AGGREGATION";
+        }
+
+        template <class F_> void AggregateRiskStep(const PortfolioResult_& result, F_ get, RiskStep_* step) {
+            AggregateSide(result, [&](const RiskResult_& risk) { return get(risk).plus_.pv_; }, &step->plus_);
+            AggregateSide(result, [&](const RiskResult_& risk) { return get(risk).minus_.pv_; }, &step->minus_);
+            if (!step->plus_.pv_ || !step->minus_.pv_)
+                return;
+            const auto slope = WeightedValue(result, [&](const RiskResult_& risk) { return get(risk).slope_; }, &step->slopeFailure_);
+            if (slope)
+                PublishRiskSlope(step, *slope);
+        }
+
+        void AggregateRisk(PortfolioResult_* result) {
+            AggregateSide(*result, [](const RiskResult_& risk) { return risk.base_.pv_; }, &result->base_);
+            result->status_ = result->base_.pv_ ? "COMPLETE" : "BASE_FAILED";
+            for (size_t i = 0; i < result->buckets_.size(); ++i) {
+                for (auto member : {&RiskBucket_::fullStep_, &RiskBucket_::halfStep_}) {
+                    auto& step = result->buckets_[i].*member;
+                    const auto get = [&](const RiskResult_& risk) -> const RiskStep_& { return risk.buckets_[i].*member; };
+                    AggregateRiskStep(*result, get, &step);
+                    if (!step.slope_ && result->base_.pv_)
+                        result->status_ = "PARTIAL";
+                }
+            }
         }
     } // namespace
 
@@ -1940,53 +2140,60 @@ namespace Dal::PDE {
     RiskResult_ EvaluateMarketIvEarlyExercisePdeQuoteRisk(const RiskRequest_& request) {
         const auto admission = AdmitRisk(request);
         RiskResult_ result;
+        result.execution_ = admission.contract_.execution_;
+        RiskGridBuilder_ grids{request.snapshot_,
+                               request.grid_,
+                               &result.execution_,
+                               SumBytes({sizeof(admission), sizeof(result), CapacityBytes(admission.quotes_)}),
+                               admission.contract_.geometryBytes_,
+                               admission.refitCopyBytes_};
+        const auto base = grids.PrepareBase(&result.base_);
+        RiskEvaluation_ evaluation{admission.contract_, &result};
+        if (base && evaluation.PlanSide(*base, false, &result.base_)) {
+            grids.recordsBytes_ = Add(grids.recordsBytes_, Multiply(admission.quotes_.size(), sizeof(PendingGrids_) + sizeof(RiskBucket_)));
+            const auto pending = grids.PrepareBuckets(admission.quotes_, &result.buckets_);
+            evaluation.recordsBytes_ = grids.recordsBytes_;
+            evaluation.retainedBytes_ = grids.retainedBytes_;
+            RunRisk(evaluation, *base, pending);
+        }
+        FinishRiskWork(&result.execution_);
+        return result;
+    }
+
+    void ValidateMarketIvEarlyExercisePdePortfolioQuoteRiskRequest(const PortfolioRequest_& request) { static_cast<void>(AdmitRisk(request)); }
+
+    PortfolioResult_ EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk(const PortfolioRequest_& request) {
+        const auto admission = AdmitRisk(request);
+        PortfolioResult_ result;
         result.execution_ = admission.execution_;
-        const auto& fit = MarketIvData(request.snapshot_);
-        result.base_.fitStatus_ = fit.status_;
-        result.base_.selectedStart_ = fit.selectedStart_;
-        RiskEvaluation_ evaluation{request, admission, &result, SumBytes({sizeof(admission), sizeof(result), CapacityBytes(admission.quotes_)}),
-                                   0,       0.0,       {}};
-        const auto base = evaluation.PrepareGrid(request.snapshot_, false, &result.base_);
-        if (!base) {
-            FinishRiskWork(&result.execution_);
-            return result;
+        RiskGridBuilder_ grids{request.snapshot_,        request.grid_, &result.execution_, admission.recordsBytes_, admission.geometryBytes_,
+                               admission.refitCopyBytes_};
+        const auto base = grids.PrepareBase(&result.base_);
+        const auto pending = base ? grids.PrepareBuckets(admission.quotes_, &result.buckets_) : Vector_<PendingGrids_>{};
+        result.trades_.reserve(request.trades_.size());
+        size_t retained = Add(admission.geometryBytes_, grids.retainedBytes_);
+        for (size_t i = 0; i < request.trades_.size(); ++i) {
+            const auto& trade = request.trades_[i];
+            result.trades_.push_back({trade.id_, trade.weight_, {}});
+            auto& risk = result.trades_.back().risk_;
+            risk.execution_ = admission.contracts_[i].execution_;
+            risk.base_ = result.base_;
+            RiskEvaluation_ evaluation{admission.contracts_[i], &risk};
+            if (base && evaluation.PlanSide(*base, false, &risk.base_)) {
+                risk.buckets_ = result.buckets_;
+                RunRisk(evaluation, *base, pending);
+            }
+            FinishRiskWork(&risk.execution_);
+            auto& actual = result.execution_.actual_;
+            const auto& work = risk.execution_.actual_;
+            actual.rollbacks_ += work.rollbacks_;
+            actual.coefficientEvaluations_ += work.coefficientEvaluations_;
+            actual.solveWorkUnits_ += work.solveWorkUnits_;
+            result.execution_.commonSteps_ += risk.execution_.commonSteps_;
+            grids.RecordPeak(Add(retained - admission.contracts_[i].geometryBytes_, work.peakNumericBytes_));
+            retained = Add(retained, CapacityBytes(risk.commonTimeGrid_));
         }
-        result.buckets_.reserve(admission.quotes_.size());
-        Vector_<PendingGrids_> pending(admission.quotes_.size());
-        evaluation.recordsBytes_ += Add(CapacityBytes(result.buckets_), CapacityBytes(pending));
-        const auto& quotes = request.snapshot_.Request().quotes_;
-        for (size_t i = 0; i < admission.quotes_.size(); ++i) {
-            const auto& selected = admission.quotes_[i];
-            const size_t index = selected.quoteIndex_;
-            const double h = selected.step_;
-            const auto& quote = quotes[index];
-            result.buckets_.emplace_back();
-            auto& bucket = result.buckets_.back();
-            bucket.quoteIndex_ = index;
-            bucket.id_ = quote.id_;
-            bucket.inputUnit_ = MarketIvDetail::RefitInputUnit(quote);
-            bucket.fullStep_.step_ = h;
-            bucket.halfStep_.step_ = h / 2.0;
-            pending[i] = PendingGrids_{
-                evaluation.PrepareSide(index, h, &bucket.fullStep_.plus_), evaluation.PrepareSide(index, -h, &bucket.fullStep_.minus_),
-                evaluation.PrepareSide(index, h / 2.0, &bucket.halfStep_.plus_), evaluation.PrepareSide(index, -h / 2.0, &bucket.halfStep_.minus_)};
-        }
-        const auto plan = MakeMarketPlan(admission.resolved_.value_, admission.anchors_, evaluation.maxVol_, evaluation.commonCounts_);
-        result.execution_.commonSteps_ = plan.steps_.size();
-        result.commonTimeGrid_.Resize(Add(plan.steps_.size(), 1));
-        InitializeTimeGrid(admission.resolved_.value_, plan.steps_, &result.commonTimeGrid_);
-        evaluation.RecordPeak(
-            SumBytes({admission.geometryBytes_, evaluation.retainedBytes_, CapacityBytes(plan.steps_), CapacityBytes(result.commonTimeGrid_)}));
-        evaluation.Rollback(*base, plan, &result.base_);
-        if (!result.base_.pv_) {
-            result.buckets_ = {};
-            FinishRiskWork(&result.execution_);
-            return result;
-        }
-        result.status_ = "COMPLETE";
-        for (size_t i = 0; i < result.buckets_.size(); ++i)
-            if (!RollbackRiskBucket(evaluation, plan, pending[i], &result.buckets_[i]))
-                result.status_ = "PARTIAL";
+        AggregateRisk(&result);
         FinishRiskWork(&result.execution_);
         return result;
     }

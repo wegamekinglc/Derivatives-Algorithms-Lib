@@ -164,6 +164,14 @@ namespace Dal::AAD {
             }
         }
 
+        template <class F_> void ForEachForward(const F_& visit) {
+            for (auto block = data_.begin(); block != currBlock_; ++block)
+                for (auto& value : *block)
+                    visit(value);
+            for (auto it = currBlock_->begin(); it != nextSpace_; ++it)
+                visit(*it);
+        }
+
         template <class F_> void ForEachLiveRange(const F_& visit) const {
             for (auto block = data_.cbegin();; ++block) {
                 const bool current = block == const_iterator(currBlock_);
@@ -311,6 +319,21 @@ namespace Dal::AAD {
 
         using Iterator_ = IteratorImpl_<false>;
         using ConstIterator_ = IteratorImpl_<true>;
+
+        // Visit [first, last) backwards, testing the block boundary only once per contiguous range.
+        template <class F_> static void ForEachReverse(Iterator_ first, Iterator_ last, const F_& visit) {
+            auto block = last.currBlock_;
+            auto end = last.currSpace_;
+            for (;;) {
+                const bool final = block == first.currBlock_;
+                const auto begin = final ? first.currSpace_ : block->begin();
+                while (end != begin)
+                    visit(*--end);
+                if (final)
+                    return;
+                end = (--block)->end();
+            }
+        }
 
         Iterator_ Begin() {
             return Iterator_(data_.begin(), data_.begin()->begin(), data_.begin()->begin(), data_.begin()->end());

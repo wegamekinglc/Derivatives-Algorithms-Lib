@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,48 @@ using namespace Dal::AAD;
 TEST(AADTest, TestBlockListInit) {
     BlockList_<double, 10> blocks;
     ASSERT_EQ(blocks.Size(), 0);
+}
+
+TEST(AADTest, TestBlockListForwardVisitStopsAtLiveTailAfterRewind) {
+    BlockList_<double, 3> blocks;
+    std::vector<double> visited;
+    const auto collect = [&](double& value) { visited.push_back(value); };
+    for (int i = 1; i <= 3; ++i)
+        *blocks.EmplaceBack() = i;
+    blocks.ForEachForward(collect);
+    ASSERT_EQ(visited, (std::vector<double>{1, 2, 3}));
+    blocks.SetMark();
+    for (int i = 4; i <= 7; ++i)
+        *blocks.EmplaceBack() = i;
+    visited.clear();
+    blocks.ForEachForward(collect);
+    ASSERT_EQ(visited, (std::vector<double>{1, 2, 3, 4, 5, 6, 7}));
+    blocks.RewindToMark();
+    visited.clear();
+    blocks.ForEachForward(collect);
+    ASSERT_EQ(visited, (std::vector<double>{1, 2, 3}));
+    blocks.Rewind();
+    visited.clear();
+    blocks.ForEachForward(collect);
+    ASSERT_TRUE(visited.empty());
+}
+
+TEST(AADTest, TestBlockListReverseWindowHonorsFullBlockMarkAndEmptySuffix) {
+    BlockList_<double, 3> blocks;
+    std::vector<double> visited;
+    const auto collect = [&](double& element) { visited.push_back(element); };
+    for (int i = 1; i <= 3; ++i)
+        *blocks.EmplaceBack() = i;
+    blocks.SetMark();
+    blocks.ForEachReverse(blocks.Mark(), blocks.End(), collect);
+    ASSERT_TRUE(visited.empty());
+    for (int i = 4; i <= 10; ++i)
+        *blocks.EmplaceBack() = i;
+    blocks.ForEachReverse(blocks.Mark(), blocks.End(), collect);
+    ASSERT_EQ(visited, (std::vector<double>{10, 9, 8, 7, 6, 5, 4}));
+    visited.clear();
+    blocks.ForEachReverse(std::next(blocks.Begin()), blocks.Mark(), collect);
+    ASSERT_EQ(visited, (std::vector<double>{3, 2}));
 }
 
 TEST(AADTest, TestBlockListEmplaceBack) {

@@ -9,6 +9,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -53,6 +54,18 @@ namespace {
     }
 
     DupireEuropeanCall_ Call() { return {105.0, 1.0, "EQ", Ccy_("USD")}; }
+
+    size_t ThomasAccumulationReplays(double initial, double term) {
+        using namespace DupireSecondOrderDetail::Thomas;
+        const auto value = EvaluateSecondOrder(
+            [=](const Vector_<SecondOrderNumber_>& q) {
+                if (!Tape::activeArena->wide_)
+                    (void)Accumulate(initial, term);
+                return q[0];
+            },
+            {0.125}, Matrix_<>(1, 1, 1.0));
+        return value.Execution().safePathActivations_;
+    }
 
     class RestoreFloatingEnvironment_ {
         std::fenv_t environment_{};
@@ -192,8 +205,9 @@ TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreek
         auto axis = plan.InputAxis();
         Matrix_<> directions(rows, 6, 0.0);
         directions(0, 3) = 1.0;
-        if (rows == 3) {
+        if (rows >= 2)
             directions(1, 2) = 1.0;
+        if (rows == 3) {
             const std::array<double, 6> mixed{0.5, -0.25, -0.5, 1.0, 0.25, -0.5};
             std::copy(mixed.begin(), mixed.end(), directions.Row(2).begin());
         }
@@ -202,7 +216,7 @@ TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreek
         axis.clear();
         return result;
     };
-    for (int rows : {1, 3}) {
+    for (int rows : {1, 2, 3}) {
         const auto result = run(rows);
         const auto& risk = result.Risk();
         EXPECT_NEAR(risk.Value(), Reference::PRICE, 2e-7);
@@ -234,6 +248,7 @@ TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreek
         } else {
             ASSERT_TRUE(risk.Shared());
             EXPECT_EQ(risk.Shared()->Execution().sharedRecordings_, 1U);
+            EXPECT_EQ(risk.Shared()->Execution().sharedTangentSweeps_, 1U);
             EXPECT_EQ(risk.Shared()->Execution().sharedReverseSweeps_, 1U);
             EXPECT_EQ(risk.Shared()->Execution().replayDirections_, 0U);
         }
@@ -244,11 +259,56 @@ TEST(DupireQuoteSecondOrderTest, FixedSingleDirectionFitsReducedTapeBudget) {
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     Matrix_<> direction(1, 6, 0.0);
     direction(0, 3) = 1.0;
-    const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), direction, {{}, 2'800'000});
+    const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), direction, {{}, 1'400'000});
     const auto* pointwise = result.Risk().Pointwise();
     ASSERT_TRUE(pointwise);
     EXPECT_NEAR(pointwise->HessianProducts()(0, 3), Reference::PRODUCTS[0][3], 1e-5);
     EXPECT_EQ(pointwise->Execution().safePathActivations_, 0U);
+}
+
+TEST(DupireQuoteSecondOrderTest, TestSharedEliminationRoundsTheProductBeforeSubtraction) {
+    const Vector_<> point{1.0, 1.0 + 0x1p-27, 1.0 - 0x1p-27};
+    const auto kernel = [](const auto& x) {
+        using Number = std::decay_t<decltype(x[0])>;
+        if constexpr (std::is_same_v<Number, SharedSecondOrderNumber_>)
+            return SharedSecondOrderDetail::SubtractProduct(x[0], x[1], x[2]);
+        else
+            return x[0] - x[1] * x[2];
+    };
+    const auto result = EvaluateSharedSecondOrder(kernel, point, Matrix_<>(2, 3, 1.0));
+    ASSERT_EQ(std::fma(-point[1], point[2], point[0]), 0x1p-54);
+    ASSERT_EQ(result.Value(), 0.0);
+    ASSERT_EQ(result.Execution().replayDirections_, 0U);
+}
+
+TEST(DupireQuoteSecondOrderTest, TestSharedRowsFitReducedGraphAcrossBlockAndTail) {
+    const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
+    for (int rows : {4, 5}) {
+        SCOPED_TRACE(rows);
+        Matrix_<> directions(rows, 6, 0.0);
+        directions(0, 3) = 1.0;
+        directions(1, 2) = 1.0;
+        directions(3, 3) = -1.0;
+        if (rows == 5)
+            directions(4, 2) = -1.0;
+        const auto result = EvaluateDupireQuoteSecondOrder(plan, plan.InputAxis(), directions);
+        const auto* shared = result.Risk().Shared();
+        ASSERT_TRUE(shared);
+        ASSERT_EQ(shared->Execution().sharedRecordings_, 1U);
+        ASSERT_EQ(shared->Execution().sharedTangentSweeps_, 2U);
+        ASSERT_EQ(shared->Execution().sharedReverseSweeps_, 2U);
+        ASSERT_EQ(shared->Execution().replayDirections_, 0U);
+        ASSERT_LE(SharedSecondOrderDetail::LastLogicalPeak(), 5'000'000U);
+        for (int col = 0; col < 6; ++col) {
+            ASSERT_NEAR(shared->Gradient()[col], Reference::VEGA[col], 2e-6);
+            ASSERT_NEAR(shared->HessianProducts()(0, col), Reference::PRODUCTS[0][col], 1e-5);
+            ASSERT_NEAR(shared->HessianProducts()(1, col), Reference::PRODUCTS[1][col], 1e-5);
+            ASSERT_DOUBLE_EQ(shared->HessianProducts()(2, col), 0.0);
+            ASSERT_NEAR(shared->HessianProducts()(3, col), -Reference::PRODUCTS[0][col], 1e-5);
+            if (rows == 5)
+                ASSERT_NEAR(shared->HessianProducts()(4, col), -Reference::PRODUCTS[1][col], 1e-5);
+        }
+    }
 }
 
 TEST(DupireQuoteSecondOrderTest, ThomasRepeatsFactorsWithAnActiveBoundary) {
@@ -286,6 +346,20 @@ TEST(DupireQuoteSecondOrderTest, ThomasRepeatsFactorsWithAnActiveBoundary) {
     EXPECT_EQ(value.Execution().recordings_, 1U);
     EXPECT_EQ(value.Execution().reverseSweeps_, 1U);
     EXPECT_EQ(value.Execution().safePathActivations_, 0U);
+}
+
+TEST(DupireQuoteSecondOrderTest, TestThomasRejectsANonfiniteDerivativeTermBeforePropagation) {
+    ASSERT_EQ(ThomasAccumulationReplays(1.0, std::numeric_limits<double>::quiet_NaN()), 1U);
+    ASSERT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), "Dupire Thomas derivative range");
+}
+
+TEST(DupireQuoteSecondOrderTest, TestThomasDistinguishesLostTermsAtBinary64SpacingBoundary) {
+    constexpr double limit = 0x1p-48;
+    const auto larger = std::nextafter(limit, 1.0);
+    ASSERT_EQ(ThomasAccumulationReplays(std::nextafter(32.0, 0.0), larger), 0U);
+    ASSERT_EQ(ThomasAccumulationReplays(64.0, limit), 0U);
+    ASSERT_EQ(ThomasAccumulationReplays(64.0, larger), 1U);
+    ASSERT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), "Dupire Thomas derivative cancellation");
 }
 
 TEST(DupireQuoteSecondOrderTest, ThomasReplaysAnExactlyCancelledBoundaryTangent) {
@@ -504,6 +578,8 @@ TEST(DupireQuoteSecondOrderTest, ThomasMatchesAllPrimalStepsAndPointwiseWork) {
         }
         EXPECT_LT(thomasWork.first, scalarWork.first);
         EXPECT_LT(thomasWork.second, scalarWork.second);
+        ASSERT_LE(thomasWork.first, 9'000U);
+        ASSERT_LE(thomasWork.second, 16'000U);
         std::cout << "thomas_work," << scalarWork.first << ',' << scalarWork.second << ',' << thomasWork.first << ',' << thomasWork.second << '\n';
         double directionalReference = 0.0;
         double gradientError = 0.0, hvpError = 0.0;

@@ -42,7 +42,7 @@ namespace {
         return config;
     }
 
-    Handle_<StorableJointXccyCalibrationResult_> JointResult(const Matrix_<Cell_>& settings) {
+    Handle_<StorableJointXccyCalibrationResult_> JointResult(const Matrix_<Cell_>& settings, const Cell_& valuationTime = Cell_(DateTime_(Today()))) {
         const Date_ maturity = Today().AddDays(365);
         Vector_<Handle_<Storable_>> domestic;
         domestic.push_back(Handle_<Storable_>(new StorableYCInstrument_(DepositNew(
@@ -59,8 +59,8 @@ namespace {
         MarketFixingSnapshot_New({}, {}, {}, &fixings);
 
         Handle_<StorableJointXccyCalibrationResult_> result;
-        Calibrate_JointXccy(Cell_(DateTime_(Today(), 0, 0)), Pair(), "USD", 1.10, domestic, {maturity}, foreign, {maturity}, basis, {maturity},
-                            fixings, settings, &result);
+        Calibrate_JointXccy(valuationTime, Pair(), "USD", 1.10, domestic, {maturity}, foreign, {maturity}, basis, {maturity}, fixings, settings,
+                            &result);
         return result;
     }
 
@@ -115,29 +115,31 @@ namespace {
 
     Handle_<StorableCrossCurrencyCalibrationResult_> StagedResult() { return StagedResult(StagedSettings()); }
 
-    Handle_<StorableRatePricingMarket_>
-    JointPricingMarket(const Handle_<StorableJointXccyCalibrationResult_>& result, Vector_<String_>* blockKeys, Vector_<String_>* componentKeys) {
+    Handle_<StorableRateQuoteRiskProvenance_> JointProvenance(const Handle_<StorableJointXccyCalibrationResult_>& result,
+                                                              const Cell_& valuationTime) {
+        Handle_<StorableCurveBlock_> domestic, foreign;
+        Handle_<StorableDiscountCurve_> basis;
+        JointXccyCalibrationResult_Get_DomesticBlock(result, &domestic);
+        JointXccyCalibrationResult_Get_ForeignBlock(result, &foreign);
+        JointXccyCalibrationResult_Get_BasisCurve(result, &basis);
         const CollateralType_ ois(CollateralType_::Value_::OIS);
-        const Vector_<Handle_<DiscountCurve_>> curves = {
-            result->domesticBlock_->DiscountCurves().at(ois),
-            result->foreignBlock_->DiscountCurves().at(ois),
-            result->basisCurve_,
+        const Vector_<Handle_<Storable_>> curves = {
+            Handle_<Storable_>(new StorableDiscountCurve_(domestic->val_->DiscountCurves().at(ois))),
+            Handle_<Storable_>(new StorableDiscountCurve_(foreign->val_->DiscountCurves().at(ois))),
+            Handle_<Storable_>(basis),
         };
         REQUIRE(curves.size() == result->val_.parameterRanges_.size(), "Unexpected joint XCCY parameter range count");
-        RatePricingMarket_ market;
-        market.valuationTime_ = result->spec_.valuationTime_;
-        market.resultCurrency_ = result->spec_.pair_.domestic_;
-        market.fixings_ = result->val_.fixings_;
+        Vector_<String_> blockKeys, componentKeys;
         for (int index = 0; index < static_cast<int>(curves.size()); ++index) {
-            blockKeys->push_back(result->val_.parameterRanges_[index].name_);
-            componentKeys->push_back("joint-component-" + String::FromInt(index));
-            market.curveComponents_[componentKeys->back()] = curves[index];
+            blockKeys.push_back(result->val_.parameterRanges_[index].name_);
+            componentKeys.push_back("joint-component-" + String::FromInt(index));
         }
-        auto xccy = std::make_shared<CrossCurrencyMarket_>(result->domesticBlock_, result->foreignBlock_, result->spec_.fxSpot_,
-                                                          result->spec_.valuationTime_, result->spec_.collateralCurrency_, result->val_.fixings_);
-        xccy->SetBasisCurve(result->basisCurve_);
-        market.xccyMarket_ = xccy;
-        return Handle_<StorableRatePricingMarket_>(new StorableRatePricingMarket_(market));
+        const Handle_<StorableMarketFixingSnapshot_> fixings(new StorableMarketFixingSnapshot_(result->val_.fixings_));
+        Handle_<StorableRatePricingMarket_> market;
+        RatePricingMarket_New(valuationTime, "USD", componentKeys, curves, fixings, domestic, foreign, 1.10, "USD", basis, &market);
+        Handle_<StorableRateQuoteRiskProvenance_> provenance;
+        JointXccyQuoteRiskProvenance_New(result, "joint", blockKeys, componentKeys, market, &provenance);
+        return provenance;
     }
 
     Handle_<StorableRatePricingMarket_>
@@ -363,14 +365,34 @@ TEST(ExcelApiTest, TestStagedCalibrationExposesFrozenSensitivityViews) {
     ASSERT_DOUBLE_EQ(Cell::ToDouble(tolerance(0, 0)), 1.0e-8);
 }
 
+TEST(ExcelApiTest, TestJointQuoteRiskPairsOnlyMatchingExcelSerials) {
+    const double serial = Date::ToExcel(Today()) + 10.0 / 24.0;
+    const double times[] = {serial, std::nextafter(serial, serial - 1.0), std::nextafter(serial, serial + 1.0)};
+    for (const double calibrationTime : times) {
+        const auto result = JointResult({}, Cell_(calibrationTime));
+        for (const double marketTime : times) {
+            SCOPED_TRACE(calibrationTime);
+            SCOPED_TRACE(marketTime);
+            if (calibrationTime == marketTime) {
+                const auto provenance = JointProvenance(result, Cell_(marketTime));
+                ASSERT_TRUE(provenance && provenance->val_ && provenance->val_->Available());
+                ASSERT_EQ(provenance->val_->Kind(), String_("JOINT_XCCY"));
+            } else {
+                try {
+                    JointProvenance(result, Cell_(marketTime));
+                    FAIL() << "Expected different valuation times to fail pairing";
+                } catch (const Exception_& error) {
+                    ASSERT_NE(std::string(error.what()).find("QUOTE_RISK_SPEC_MARKET_MISMATCH"), std::string::npos) << error.what();
+                }
+            }
+        }
+    }
+}
+
 TEST(ExcelApiTest, TestJointAndStagedQuoteRiskProvenanceHandlesUsePublicFactories) {
     {
         const auto result = JointResult();
-        Vector_<String_> blockKeys;
-        Vector_<String_> componentKeys;
-        const auto market = JointPricingMarket(result, &blockKeys, &componentKeys);
-        Handle_<StorableRateQuoteRiskProvenance_> provenance;
-        JointXccyQuoteRiskProvenance_New(result, "joint", blockKeys, componentKeys, market, &provenance);
+        const auto provenance = JointProvenance(result, Cell_(DateTime_(Today())));
         ASSERT_TRUE(provenance->val_->Available());
         ASSERT_EQ(provenance->val_->Kind(), String_("JOINT_XCCY"));
     }

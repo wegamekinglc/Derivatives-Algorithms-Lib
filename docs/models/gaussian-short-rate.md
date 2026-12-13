@@ -94,9 +94,13 @@ distinct OIS bond once per sample and reuse it across rate observations and
 delayed-payment discounts. Samples with repeated bonds keep prices in the
 path's `Sample_::modelScratch_`; the initialized model
 can be shared by double workers.
-For one, two and three factors, Gaussian bond exponents and state/numeraire sums
-compose native AAD expressions before recording their results. Higher factor
-counts retain the general loops. Standalone multi-factor paths reuse a state
+For one through four factors, native AAD records each Gaussian bond price in a
+single node with derivatives for the intercept, loadings and state. State and
+numeraire sums use fixed expressions for up to three factors. Larger dimensions
+use the general loops. Each floating coupon adds one node to the running sum
+and keeps separate contributions for the projection scale, start, end and
+payment bonds, including when two of those bonds share a maturity.
+Standalone multi-factor paths reuse a state
 prefix in the first sample's scratch storage; cached first-sample bond prices
 follow that prefix. Each generated path refreshes one zero spot binding shared
 by its samples and reuses scratch capacity.

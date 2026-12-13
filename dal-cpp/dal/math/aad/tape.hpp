@@ -32,7 +32,7 @@ namespace Dal::AAD {
     class Number_;
     class ReverseEvent_;
     struct NativeRecordedOperation_;
-    constexpr size_t BLOCK_SIZE = 16384;
+    constexpr size_t BLOCK_SIZE = 4096;
     constexpr size_t ADJ_SIZE = 32768;
     constexpr size_t DATA_SIZE = 65536;
 
