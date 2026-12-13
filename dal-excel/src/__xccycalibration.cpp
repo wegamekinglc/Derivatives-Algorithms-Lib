@@ -4,9 +4,9 @@
 
 #include "__curve_storable.hpp"
 #include "__platform.hpp"
+#include "__ratetime.hpp"
 #include "__settingskeys.hpp"
 #include "__xccy_test_api.hpp"
-#include <cmath>
 #include <dal-public/src/types.hpp>
 #include <dal-public/src/xccycalibration.hpp>
 
@@ -231,18 +231,6 @@ namespace Dal {
                 ApplyXccyIntSettings(key, val, b);
                 ApplyXccyOptionSetting(key, val, options);
             }
-        }
-
-        DateTime_ JointValuationTime(const Cell_& value) {
-            if (Cell::IsDouble(value)) {
-                const double serial = Cell::ToDouble(value);
-                REQUIRE(std::isfinite(serial), "Joint XCCY valuation time must be a finite Excel serial date");
-                const int dateSerial = static_cast<int>(std::floor(serial));
-                return DateTime_(Date::FromExcel(dateSerial), serial - dateSerial);
-            }
-            if (Cell::IsDate(value))
-                return DateTime_(Cell::ToDate(value));
-            return Cell::ToDateTime(value);
         }
 
         Dictionary_ SettingsDictionary(const Matrix_<Cell_>& settings) {
@@ -612,7 +600,7 @@ namespace Dal {
         REQUIRE(currencies, "Invalid currency pair handle");
 
         JointXccyCalibrationSpecBuilder_ builder;
-        builder.valuationTime_ = JointValuationTime(valuationTime);
+        builder.valuationTime_ = Excel::RateTime(valuationTime, "Joint XCCY valuation time");
         builder.pair_ = currencies->val_;
         builder.collateralCurrency_ = Ccy_(collateralCurrency);
         builder.fxSpot_ = fxSpot;

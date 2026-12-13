@@ -46,10 +46,12 @@ namespace Dal {
         };
 
         Vector_<CouponPeriod_>
-        BuildCouponPeriods(const Date_& start, const Date_& maturity, const RateLegConvention_& leg, int fixingLag, const Holidays_& fixingHolidays) {
+        BuildCouponPeriods(const RateTradeDefinition_& trade, const RateLegConvention_& leg, int fixingLag, const Holidays_& fixingHolidays) {
             REQUIRE(fixingLag >= 0, "Rate pricing requires a non-negative fixing lag");
             RateCashflowPricingInternal::RecordRateCashflowLegBuild();
-            return BuildLegPeriods<CouponPeriod_>(start, maturity, leg, fixingLag, fixingHolidays);
+            const auto* irs = std::get_if<IrsTradeTerms_>(&trade.terms_);
+            const auto generation = irs ? irs->generation_ : DateGeneration_(DateGeneration_::Value_::Forward);
+            return BuildLegPeriods<CouponPeriod_>(trade.startDate_, trade.maturityDate_, leg, fixingLag, fixingHolidays, generation);
         }
 
         class PreparedCashflows_ {
@@ -67,7 +69,7 @@ namespace Dal {
                     auto& leg = legs_[index++];
                     leg.convention_ = &convention;
                     try {
-                        leg.periods_ = BuildCouponPeriods(trade.startDate_, trade.maturityDate_, convention, fixingLag, holidays);
+                        leg.periods_ = BuildCouponPeriods(trade, convention, fixingLag, holidays);
                     } catch (const std::exception&) {
                         // Replay at the original leg-consumption boundary to retain failure precedence.
                         leg.error_ = std::current_exception();
@@ -125,7 +127,7 @@ namespace Dal {
                         return leg.periods_;
                 for (auto& leg : legs_) {
                     if (!leg.convention_) {
-                        leg.periods_ = BuildCouponPeriods(trade.startDate_, trade.maturityDate_, convention, fixingLag, fixingHolidays);
+                        leg.periods_ = BuildCouponPeriods(trade, convention, fixingLag, fixingHolidays);
                         leg.convention_ = &convention;
                         return leg.periods_;
                     }
@@ -212,19 +214,26 @@ namespace Dal {
             return Tape::ForwardRateFromDf(df, accrual);
         }
 
-        template <class T_>
-        T_ ResolveRate(const SchedulePeriod_& period,
-                       const RateIndexConvention_& index,
-                       const FixingIdentity_& identity,
-                       const CurveRef_<T_>& forecast,
-                       const RatePricingMarket_& market,
-                       RatePricingTradeResult_* result) {
+        template <class T_, bool Explain = false>
+        std::conditional_t<Explain, std::optional<T_>, T_> ResolveRate(const SchedulePeriod_& period,
+                                                                       const RateIndexConvention_& index,
+                                                                       const FixingIdentity_& identity,
+                                                                       const CurveRef_<T_>& forecast,
+                                                                       const RatePricingMarket_& market,
+                                                                       RatePricingTradeResult_* result,
+                                                                       IrsCashflow_* row = nullptr) {
             // The stored fixing date is leg preparation's ApplyLag backward from the accrual
             // start -- identical to FixingDate for the non-negative lags the leg builder requires.
             REQUIRE(ValidFixingIdentity(identity), "Floating rate pricing requires an explicit valid fixing identity");
             const DateTime_ fixingTime = FixingDateTime(period.fixingDate_, identity);
             const FixingRequest_ request{identity.indexName_, fixingTime};
+            if constexpr (Explain) {
+                row->indexName_ = identity.indexName_;
+                row->fixingTime_ = fixingTime;
+            }
             const auto projected = [&]() {
+                if constexpr (Explain)
+                    row->rateSource_ = "PROJECTED";
                 return ForwardRate(forecast, period.accrualStart_, period.accrualEnd_, index.dayBasis_, period.dayCountContext_.get());
             };
             if (fixingTime > market.valuationTime_)
@@ -235,9 +244,15 @@ namespace Dal {
             AddUnique(request, &result->requiredHistoricalFixings_);
             if (!supplied) {
                 AddUnique(request, &result->missingHistoricalFixings_);
+                if constexpr (Explain) {
+                    row->rateSource_ = "MISSING_HISTORICAL_FIXING";
+                    return std::nullopt;
+                }
                 THROW("Missing historical fixing " + identity.indexName_);
             }
             REQUIRE(std::isfinite(*supplied), "Historical rate fixing must be finite");
+            if constexpr (Explain)
+                row->rateSource_ = "FIXING";
             return T_(*supplied);
         }
 
@@ -340,30 +355,77 @@ namespace Dal {
             return trade.currencyOrPair_;
         }
 
-        template <class T_>
+        IrsCashflow_ IrsCashflow(const RateTradeDefinition_& trade, const CouponPeriod_& period, int number, bool fixed, double df) {
+            const auto& dates = period.schedule_;
+            IrsCashflow_ row;
+            row.instrumentId_ = trade.instrumentId_;
+            row.currency_ = trade.currencyOrPair_;
+            row.leg_ = fixed ? "FIXED" : "FLOAT";
+            row.period_ = number;
+            row.unadjustedStart_ = dates.unadjustedStart_;
+            row.unadjustedEnd_ = dates.unadjustedEnd_;
+            row.accrualStart_ = dates.accrualStart_;
+            row.accrualEnd_ = dates.accrualEnd_;
+            row.paymentDate_ = dates.paymentDate_;
+            row.isStub_ = dates.isStub_;
+            row.accrualFactor_ = period.accrual_.dcf_;
+            row.discountFactor_ = df;
+            return row;
+        }
+
+        void SetCoupon(double rate, double amount, IrsCashflow_* row) {
+            row->rate_ = rate;
+            row->amount_ = amount;
+            row->pv_ = amount * row->discountFactor_;
+            REQUIRE(std::isfinite(amount) && std::isfinite(*row->pv_), "IRS coupon amount and PV must be finite");
+        }
+
+        template <class T_, bool Explain = false>
         T_ PriceFixedFloat(const RateTradeDefinition_& trade,
                            const FixedFloatTradeTerms_& terms,
                            bool overnight,
                            const RateMarketView_<T_>& view,
                            RatePricingTradeResult_* result,
-                           RequestCashflows_* cashflows) {
+                           RequestCashflows_* cashflows,
+                           Vector_<IrsCashflow_>* rows = nullptr) {
             REQUIRE(std::isfinite(terms.notional_) && terms.notional_ > 0.0, "Swap notional must be positive and finite");
             REQUIRE(std::isfinite(terms.contractRate_), "Swap contract rate must be finite");
             const auto& market = *view.market_;
             const auto discount = Curve(view, terms.discountComponentKey_);
             const auto forecast = Curve(view, terms.forecastComponentKey_);
             T_ fixedPv(0.0);
-            for (const auto& period : cashflows->Leg(trade, terms.fixedLeg_, 0, Holidays::None())) {
+            const auto& fixedLeg = cashflows->Leg(trade, terms.fixedLeg_, 0, Holidays::None());
+            for (int i = 0; i < fixedLeg.size(); ++i) {
+                const auto& period = fixedLeg[i];
                 const T_ df = Discount(discount, market.valuationTime_, period.schedule_.paymentDate_);
-                fixedPv += terms.notional_ * terms.contractRate_ * period.accrual_.dcf_ * df;
+                const double amount = terms.notional_ * terms.contractRate_ * period.accrual_.dcf_;
+                fixedPv += amount * df;
+                if constexpr (Explain) {
+                    if (df == 0.0)
+                        continue;
+                    auto row = IrsCashflow(trade, period, i + 1, true, df);
+                    row.rateSource_ = "CONTRACT";
+                    SetCoupon(terms.contractRate_, terms.payFixed_ ? -amount : amount, &row);
+                    rows->push_back(std::move(row));
+                }
             }
             T_ floatPv(0.0);
-            for (const auto& period : cashflows->Leg(trade, terms.floatLeg_, terms.floatIndex_.fixingLag_, terms.floatIndex_.fixingHolidays_)) {
+            const auto& floatLeg = cashflows->Leg(trade, terms.floatLeg_, terms.floatIndex_.fixingLag_, terms.floatIndex_.fixingHolidays_);
+            for (int i = 0; i < floatLeg.size(); ++i) {
+                const auto& period = floatLeg[i];
                 const T_ df = Discount(discount, market.valuationTime_, period.schedule_.paymentDate_);
                 if (AAD::Value(df) == 0.0)
                     continue;
                 T_ couponRate(0.0);
-                if (!overnight) {
+                if constexpr (Explain) {
+                    rows->push_back(IrsCashflow(trade, period, i + 1, false, df));
+                    auto& row = rows->back();
+                    const auto rate =
+                        ResolveRate<T_, true>(period.schedule_, terms.floatIndex_, terms.fixingIdentity_, forecast, market, result, &row);
+                    if (!rate)
+                        continue;
+                    couponRate = *rate;
+                } else if (!overnight) {
                     couponRate = ResolveRate(period.schedule_, terms.floatIndex_, terms.fixingIdentity_, forecast, market, result);
                 } else {
                     T_ compound(1.0);
@@ -378,7 +440,11 @@ namespace Dal {
                     }
                     couponRate = (compound - 1.0) / period.accrual_.dcf_;
                 }
-                floatPv += terms.notional_ * couponRate * period.accrual_.dcf_ * df;
+                const auto amount = terms.notional_ * couponRate * period.accrual_.dcf_;
+                floatPv += amount * df;
+                if constexpr (Explain) {
+                    SetCoupon(couponRate, terms.payFixed_ ? amount : -amount, &rows->back());
+                }
             }
             const T_ payFixedPv = floatPv - fixedPv;
             if (terms.payFixed_)
@@ -579,25 +645,29 @@ namespace Dal {
                                     const FixingIdentity_&,
                                     const CurveRef_<double>&,
                                     const RatePricingMarket_&,
-                                    RatePricingTradeResult_*);
+                                    RatePricingTradeResult_*,
+                                    IrsCashflow_*);
         template AAD::Number_ ResolveRate(const SchedulePeriod_&,
                                           const RateIndexConvention_&,
                                           const FixingIdentity_&,
                                           const CurveRef_<AAD::Number_>&,
                                           const RatePricingMarket_&,
-                                          RatePricingTradeResult_*);
+                                          RatePricingTradeResult_*,
+                                          IrsCashflow_*);
         template double PriceFixedFloat(const RateTradeDefinition_&,
                                         const FixedFloatTradeTerms_&,
                                         bool,
                                         const RateMarketView_<double>&,
                                         RatePricingTradeResult_*,
-                                        RequestCashflows_*);
+                                        RequestCashflows_*,
+                                        Vector_<IrsCashflow_>*);
         template AAD::Number_ PriceFixedFloat(const RateTradeDefinition_&,
                                               const FixedFloatTradeTerms_&,
                                               bool,
                                               const RateMarketView_<AAD::Number_>&,
                                               RatePricingTradeResult_*,
-                                              RequestCashflows_*);
+                                              RequestCashflows_*,
+                                              Vector_<IrsCashflow_>*);
         template double PriceBasis(
             const RateTradeDefinition_&, const BasisTradeTerms_&, const RateMarketView_<double>&, RatePricingTradeResult_*, RequestCashflows_*);
         template AAD::Number_ PriceBasis(
@@ -2197,6 +2267,20 @@ namespace Dal {
         REQUIRE(current.Available(), "RateJacobian: compressed dependency proof is unavailable: " + current.Reason());
         REQUIRE(SameRateStructuralJacobianStructure(plan.Descriptor(), current), "RateJacobian: compressed structural plan is stale");
         return RunRateJacobian(trades, market, axis, plan.NumericPlan(), settings);
+    }
+
+    Vector_<IrsCashflow_> ExplainIrsCashflows(const RateTradeDefinition_& trade, const RatePricingMarket_& market) {
+        REQUIRE(trade.instrumentType_ == RateInstrumentType_::Value_::IRS, "ExplainIrsCashflows requires an IRS trade");
+        REQUIRE(trade.currencyOrPair_.String(), "ExplainIrsCashflows requires a trade currency");
+        RequestCashflows_ cashflows;
+        RatePricingTradeResult_ result;
+        result.requiredHistoricalFixings_ = BuildRateCashflowPlanPrepared(trade, market, &cashflows).requiredHistoricalFixings_;
+        Vector_<IrsCashflow_> rows;
+        const RateMarketView_<double> view{&market};
+        const auto& terms = std::get<IrsTradeTerms_>(trade.terms_).value_;
+        const double pv = PriceFixedFloat<double, true>(trade, terms, false, view, &result, &cashflows, &rows);
+        REQUIRE(std::isfinite(pv), "Rate trade PV must be finite");
+        return rows;
     }
 
     RatePricingTradeResult_ PriceRateTrade(const RateTradeDefinition_& trade, const RatePricingMarket_& market) {

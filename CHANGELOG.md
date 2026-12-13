@@ -18,6 +18,10 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-12
 
+- Reconcile fixed and floating IRS coupons in C++, Python and Excel with
+  signed amounts, fixing sources and present values. IRS trades support
+  optional maturity-anchored schedules for front stubs.
+  [Reconciling IRS coupons](docs/public-api.md#reconciling-irs-coupons)
 - Generate monthly coupon dates from the original schedule anchor. A short
   month can change subsequent dates, stub flags and valuations relative to
   schedules built by iterating from the previous coupon.

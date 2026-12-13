@@ -855,6 +855,23 @@ node counts. `RATETRADENODESENSITIVITIESBATCH.SPILL` emits the six columns
 past fixing dates need a fixing-snapshot handle, and XCCY additionally needs
 the domestic/foreign blocks and the basis curve.
 
+Use `=EXPLAINIRSCASHFLOWS.SPILL(trade,market)` with a
+`RATEFIXEDFLOATTRADE.NEW` IRS handle and a `RATEPRICINGMARKET.NEW`
+handle. To select an explicit roll direction, month-end rule and payment
+lag in business days for both legs, use the copy returned by
+`=RATEIRSTRADE.WITHSCHEDULE(trade,"Backward",TRUE,2)`. The original handle
+keeps its schedule.
+
+The spill lists fixed then floating coupons due on or after the valuation
+date. Its columns are `InstrumentId`, `Currency`, `Leg`, `Period`,
+`UnadjustedStart`, `UnadjustedEnd`, `AccrualStart`, `AccrualEnd`,
+`PaymentDate`, `IsStub`, `AccrualFactor`, `IndexName`, `FixingTime`,
+`RateSource`, `Rate`, `Amount`, `DiscountFactor` and `Pv`. Format date
+and timestamp columns as Excel dates and times. A settled swap returns
+only the header. Check `RateSource` for `MISSING_HISTORICAL_FIXING`
+before summing. Excel ignores the empty text in the affected rate, amount
+and PV cells. See [reconciling IRS coupons](../public-api.md#reconciling-irs-coupons).
+
 Quote-space DV01 uses provenance handles and a separate fixed-width spill:
 
 ```text

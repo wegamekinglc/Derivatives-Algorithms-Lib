@@ -616,6 +616,7 @@ Dal::BuildRateCashflowPlan(trade, market.valuationTime_);
 Dal::BuildRateCashflowPlan(trade, market);
 Dal::PriceRateTrade(trade, market);
 Dal::PriceRateTrades(trades, market);
+Dal::ExplainIrsCashflows(irsTrade, market);
 Dal::RateTradeNodeSensitivities(trade, market, componentKey);
 Dal::RateTradeNodeSensitivitiesBatch(trades, market, componentKeys);
 Dal::AggregateRatePortfolioNodeRisk(trades, market, componentKeys);
@@ -810,6 +811,48 @@ gradient), past fixings must be supplied in the snapshot (that period's gradient
 is structurally zero), and a past-but-missing fixing fails passive validation —
 `PriceRateTrades(...)[i].missingHistoricalFixings_` names the gap while the
 sensitivity returns the `TRADE_VALIDATION_FAILED` token.
+
+### Reconciling IRS coupons
+
+Include `<dal-public/src/curvepricing.hpp>` and call
+`Dal::ExplainIrsCashflows(trade, market)` with the same fixed-for-floating
+IRS and market used for pricing. The result is a `Vector_<IrsCashflow_>`.
+Other families, mismatched terms and invalid pricing inputs raise an exception.
+Ordinary and prepared pricing do not allocate explanation rows.
+
+The fixed leg comes first, followed by the floating leg. Each leg retains
+its original one-based period numbers. Payments on the valuation date are
+included. Earlier payments are omitted, so a settled trade returns no rows.
+Each row carries the unadjusted boundaries, adjusted accrual dates, stub
+flag, payment date, leg accrual factor and payment discount factor.
+`IrsTradeTerms_::generation_` defaults to `DateGeneration_("Forward")`.
+Use `DateGeneration_("Backward")` to anchor both legs at maturity for a
+front stub. Each leg keeps its own [roll and payment conventions](methodology/dates.md#schedules-and-day-counts).
+
+`rateSource_` identifies how the decimal coupon rate was obtained.
+
+- `CONTRACT` uses the fixed rate and has no fixing time.
+- `PROJECTED` uses the forecast curve and index day count for a future
+  observation or an absent observation exactly at valuation.
+- `FIXING` uses a supplied observation at or before valuation, including zero
+  or a negative rate.
+- `MISSING_HISTORICAL_FIXING` identifies the affected floating period by
+  `indexName_` and `fixingTime_`. Its `rate_`, `amount_` and `pv_` are
+  `std::nullopt`. Other coupons remain visible. Supply the missing observations
+  before summing PV.
+
+The signed amount is notional times coupon rate times the leg accrual
+factor, with a minus sign on the payer leg. Multiplying by the discount
+factor gives the row PV in the trade currency, without FX conversion.
+For complete rows the sum agrees with `PriceRateTrade` and
+`PreparedRateTrades_::Price` up to floating-point rounding.
+
+For example, take a USD 100 million swap paying 5% fixed from 2025-01-30
+to 2025-04-30 with monthly unadjusted ACT/365F coupons, no payment lag
+and no month-end preservation. At 2025-01-15, a flat 2.05% continuously
+compounded curve for both projection and discount gives three payments
+per leg on February 28, March 30 and April 30. The fixed leg contributes
+USD −1,227,694.79 and the floating leg USD 503,779.46, for USD −723,915.33.
 
 ### C++ quote-space DV01
 

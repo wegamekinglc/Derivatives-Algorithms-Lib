@@ -1,0 +1,40 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>RateIrsTrade_WithSchedule</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>RateIrsTrade_WithSchedule (in Excel: RATEIRSTRADE.WITHSCHEDULE)</h1>
+Copy an IRS trade with explicit schedule settings on both legs
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>trade</td><td>handle of type StorableRateTradeDefinition</td><td></td><td>IRS handle from RATEFIXEDFLOATTRADE.NEW</td></tr>
+<tr><td>generation</td><td>string</td><td></td><td>Forward from start or Backward from maturity</td></tr>
+<tr><td>endOfMonth</td><td>boolean</td><td></td><td>Preserve a month-end anchor</td></tr>
+<tr><td>paymentLag</td><td>integer</td><td></td><td>Payment lag in business days</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>scheduled</td><td>handle of type StorableRateTradeDefinition</td><td>IRS trade with the requested schedule</td></tr>
+</table>
+
+
+
+
+
+
