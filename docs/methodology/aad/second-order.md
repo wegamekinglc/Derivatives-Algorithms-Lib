@@ -25,11 +25,14 @@ and safe-path activations. See [the pointwise API](../../../dal-cpp/dal/math/aad
 copyable kernel callable with both `SharedSecondOrderNumber_` and
 `SecondOrderNumber_`. Both overloads must evaluate the same deterministic
 $C^2$ program at the supplied point. For a supported shared execution, the
-kernel records one primal graph. Paired tangent and reverse sweeps propagate
-direction rows in blocks of three, with a separate pair for each remaining row.
+kernel records one primal graph. Each block of up to three direction rows uses
+one tangent sweep and one reverse sweep. Five rows run as a block of three
+followed by a block of two. Both blocks use the same gradient.
+
 If arithmetic requires the protected pointwise path, the driver releases the
 shared graph and replays the full request in a private arena. Inspect
-`Execution()` for shared work, replayed directions and pointwise counts.
+`Execution()` for the number of shared tangent and reverse sweeps started,
+replayed directions and pointwise counts.
 See [the shared API](../../../dal-cpp/dal/math/aad/sharedsecondorder.hpp).
 
 ## Ownership and Budgets
@@ -40,7 +43,18 @@ directions, directional derivatives and Hessian products. It equals
 $\mathrm{sizeof}(\mathrm{double})\,(1+2n+m+2mn)$.
 `SecondOrderOptions_` also accepts a separate recording-capacity limit.
 Execution metadata reports tape peak and retention separately from result
-payload. The requests require an empty ordinary tape and reject independent
+payload.
+
+For exactly two rows, shared propagation uses ten `double` values per tape
+slot. If `recordingCapacityBudgetBytes_` cannot accommodate that allocation,
+the driver tries two single-row sweep pairs on the same graph, using six
+`double` values per slot. If that allocation also exceeds the cap, the request
+fails with `BUDGET_EXCEEDED` at the reverse stage. Requests with three or more
+rows use fourteen `double` values per slot and reuse that space for the final
+block. These counts describe the working space. The cap also covers retained
+buffers and temporary allocations during growth.
+
+The requests require an empty ordinary tape and reject independent
 nesting. Their callbacks use the supported smooth arithmetic of their active
 types. For the distinct mixed-mode driver, see
 [forward-over-reverse](forward-over-reverse.md).

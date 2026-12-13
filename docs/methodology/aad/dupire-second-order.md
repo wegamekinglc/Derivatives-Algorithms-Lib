@@ -89,13 +89,15 @@ with the scalar wide-precision tape. The execution record counts the abandoned
 recording and any reverse sweep it started.
 
 For two or more rows, `Risk().Shared()` gives the original shared AAD
-execution record. A routine request records one primal graph. The three-row
-case uses one tangent sweep and one reverse sweep over that graph. Each group
-of three and each leftover row gets one such pair of sweeps. If shared recording
-or propagation triggers numerical protection, the driver releases the shared
-graph and reruns the full request through scalar pointwise AAD in a private arena,
-using wide precision for the nonzero directions and the gradient. The public
-pointwise and shared arenas retain capacity independently.
+execution record. A routine request records one primal graph. Two or three
+rows take one tangent sweep and one reverse sweep. Four or five rows take
+two of each. A tight [recording budget](second-order.md#ownership-and-budgets)
+can split a two-row request into two sweeps of each kind on the same graph.
+
+If shared recording or propagation triggers numerical protection, the driver
+releases the shared graph and reruns the full request through scalar pointwise
+AAD in a private arena, using wide precision for the nonzero directions and the
+gradient. The public pointwise and shared arenas retain capacity independently.
 
 The optional `AAD::SecondOrderOptions_` sets two byte limits.
 `numericPayloadBudgetBytes_` covers the owning doubles for the price, point,
