@@ -91,6 +91,47 @@ TEST(AADTest, TestBlockListSizeAtFullReusedBlockExcludesRetainedCapacity) {
     ASSERT_EQ(blocks.AllocatedBlocks(), 2);
 }
 
+TEST(AADTest, TestBlockListForwardIteratorStopsAtFullMarkAndFollowsAppends) {
+    BlockList_<double, 2> blocks;
+    for (int i = 1; i <= 4; ++i)
+        *blocks.EmplaceBack() = i;
+    blocks.SetMark();
+    auto boundary = std::next(blocks.Begin(), 4);
+    ASSERT_TRUE(boundary == blocks.Mark());
+    ASSERT_TRUE(boundary == blocks.End());
+    ASSERT_EQ(blocks.AllocatedBlocks(), 2);
+    const auto event = blocks.GetPosition();
+    ASSERT_TRUE(event == boundary);
+    ASSERT_TRUE(boundary == event);
+    blocks.ForEachReverse(event, boundary, [](double&) { FAIL() << "Empty reverse window visited a slot"; });
+    *blocks.EmplaceBack() = 5.0;
+    ASSERT_TRUE(boundary == blocks.Mark());
+    ASSERT_DOUBLE_EQ(*boundary, 5.0);
+    ASSERT_DOUBLE_EQ(*std::prev(boundary), 4.0);
+    ASSERT_TRUE(std::next(boundary) == blocks.End());
+    blocks.RewindTo(boundary);
+    ASSERT_TRUE(blocks.End() == blocks.Mark());
+    ASSERT_EQ(blocks.OccupiedSlots(), 4);
+    blocks.Rewind();
+    blocks.EmplaceBackMulti(2);
+    ASSERT_TRUE(std::next(blocks.Begin(), 2) == blocks.End());
+}
+
+TEST(AADTest, TestBlockListConstPositionAtFullTailNeedsNoSuccessor) {
+    BlockList_<double, 2> blocks;
+    const auto& view = blocks;
+    *blocks.EmplaceBack() = 1.0;
+    *blocks.EmplaceBack() = 2.0;
+    const auto boundary = view.GetPosition();
+    ASSERT_EQ(view.AllocatedBlocks(), 1);
+    ASSERT_TRUE(boundary == view.End());
+    ASSERT_TRUE(boundary == std::next(view.GetZeroPosition(), 2));
+    ASSERT_DOUBLE_EQ(*std::prev(boundary), 2.0);
+    *blocks.EmplaceBack() = 3.0;
+    ASSERT_DOUBLE_EQ(*boundary, 3.0);
+    ASSERT_TRUE(std::next(boundary) == view.End());
+}
+
 TEST(AADTest, TestBlockListRewind) {
     BlockList_<double, 10> blocks;
     blocks.EmplaceBackMulti(5);
