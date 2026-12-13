@@ -528,11 +528,12 @@ namespace Dal::AAD {
 #endif
 
         template <size_t N_, size_t n_>
-        FORCE_INLINE void PushAdjoint(TapNode_& exprNode, double adjoint, Tape_* tape) const {
+        FORCE_INLINE void PushAdjoint(TapNode_& exprNode, double adjoint, [[maybe_unused]] Tape_* tape) const {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             ValidateOperands(tape, "Number.PushAdjoint");
 #endif
-            exprNode.pAdjPtrs_[n_] = tape->multi_ ? node_->pAdjoints_ : &node_->adjoint_;
+            // Only vector recordings allocate result slots, including width one.
+            exprNode.pAdjPtrs_[n_] = exprNode.pAdjoints_ ? node_->pAdjoints_ : &node_->adjoint_;
             exprNode.pDerivatives_[n_] = adjoint;
         }
 

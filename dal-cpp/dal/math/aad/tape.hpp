@@ -92,6 +92,12 @@ namespace Dal::AAD {
 
     private:
         struct ThreadDefault_ {};
+        // Keep one-time block allocation out of each inlined recording loop.
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((cold, noinline))
+#elif defined(_MSC_VER)
+        __declspec(noinline)
+#endif
         explicit Tape_(ThreadDefault_) : Tape_() {
             threadDefault_ = true;
             NativeThread::retainedTape = this;
@@ -167,8 +173,10 @@ namespace Dal::AAD {
                 }
 
                 if constexpr (static_cast<bool>(N_)) {
-                    node->pDerivatives_ = ders_.EmplaceBackMulti<N_>();
-                    node->pAdjPtrs_ = argPtrs_.EmplaceBackMulti<N_>();
+                    auto* derivatives = ders_.EmplaceBackMulti<N_>();
+                    auto* adjointPointers = argPtrs_.EmplaceBackMulti<N_>();
+                    node->pDerivatives_ = derivatives;
+                    node->pAdjPtrs_ = adjointPointers;
                 }
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
                 if (liveNodes_ == 0) {
