@@ -22,8 +22,16 @@ namespace {
         for (size_t i = 1; i < BLOCK_SIZE; ++i)
             value = value + 1.0;
         ASSERT_DOUBLE_EQ(Value(value), static_cast<double>(BLOCK_SIZE));
+#if !defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
+        const auto* binding = &Adjoint(value);
+#endif
         ASSERT_THROW(assign(&value), Dal::Exception_);
         ASSERT_DOUBLE_EQ(Value(value), static_cast<double>(BLOCK_SIZE));
+#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
+        ASSERT_THROW(Adjoint(value), Dal::Exception_);
+#else
+        ASSERT_EQ(&Adjoint(value), binding);
+#endif
         Rewind(*Tape());
     }
 } // namespace
