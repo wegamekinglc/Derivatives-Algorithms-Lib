@@ -7,11 +7,18 @@ This file is the agent-facing source of truth for build/test commands, workspace
 ## Build Commands
 
 ```bash
-# Default Linux build (configures core + public C++ + examples via the
-# Release-linux preset, installs into build/stage/Release-linux, and runs CTest).
+# Default Linux build (configures core + public C++ + examples and portable
+# Excel tests when GTest is available via the Release-linux preset, installs
+# into build/stage/Release-linux, and runs CTest).
 # Pass --full for Python plus benchmarks, --benchmarks for benchmarks only, or
 # --generate to regenerate Machinist sources.
 bash ./build_linux.sh
+
+# Named developer presets (they declare their own binary directories)
+cmake --preset core-dev
+cmake --build build/core-dev --parallel
+ctest --test-dir build/core-dev --output-on-failure
+# full-dev adds Python and benchmarks; distribution omits tests, examples and benchmarks.
 
 # Manual build (top-level workspace) -- Release-linux/Debug-linux do not declare a
 # binaryDir, so pass -S/-B explicitly (this is what build_linux.sh does) and use
@@ -24,6 +31,10 @@ cmake --install build/Release-linux
 cmake --preset=Debug-linux -S . -B build/Debug-linux
 cmake --build build/Debug-linux -j32
 cmake --install build/Debug-linux
+
+# Windows (x64 Visual Studio developer shell)
+build_windows.bat
+build_windows.bat --full-tests
 ```
 
 The top-level `CMakeLists.txt` is a thin workspace that selects sub-projects via options. The agent-critical subset:
@@ -32,6 +43,8 @@ The top-level `CMakeLists.txt` is a thin workspace that selects sub-projects via
 - `DAL_PUBLIC_BUILD_TESTS` (default `ON`) — build the `dal-public` test suite
 - `DAL_CPP_BUILD_BENCHMARKS` (CMake option default `ON`, but the `base` preset in `CMakePresets.json` overrides it to `off`, so preset-driven builds — including `build_linux.sh` without `--benchmarks`/`--full` — disable benchmarks) — build the `dal-cpp` benchmark programs
 - `DAL_BUILD_PYTHON` (default `OFF`) — build `dal-python` (pybind11 + Python package)
+- `DAL_PUBLIC_BUILD_EXAMPLES` — build facade examples; defaults to `DAL_CPP_BUILD_EXAMPLES` in a workspace
+- `DAL_PUBLIC_BUILD_BENCHMARKS` (default `OFF`) — build facade projection benchmarks
 - AAD uses the built-in native implementation only. Removed `DAL_USE_ADEPT_AAD`, `DAL_USE_XAD_AAD`, and `DAL_USE_CODIPACK_AAD` options reject when enabled; see [native AAD configuration](docs/installation.md#native-aad-configuration).
 - `DAL_ENABLE_SANITIZERS` (default empty, i.e. instrumentation off) — semicolon-separated sanitizer list (e.g. `"address;undefined"` or `"thread"`); GCC/Clang only, applies `-fsanitize=<list>` to the compile and link of every target in the workspace, plus compile-only `-fno-omit-frame-pointer`
 
@@ -133,6 +146,8 @@ The dependency graph is `dal-cpp ← dal-public ← {dal-python, dal-excel}`. Ea
 **Public API (`dal-public/`)** — built as the `dal_public` target (alias `DAL::public`):
 - `dal-public/src/` — C++ wrapper layer that depends only on `DAL::cpp`'s public headers
 - `dal-public/tests/` — public-API tests compiled into `dal_public_tests`
+- `dal-public/examples/` — separate facade examples
+- `dal-public/benchmarks/` — separate facade projection benchmarks
 
 **Python bindings (`dal-python/`, off by default)** — depends on `DAL::public`:
 - `dal-python/src/bindings/` — pybind11 binding module
@@ -145,7 +160,7 @@ The dependency graph is `dal-cpp ← dal-public ← {dal-python, dal-excel}`. Ea
 - `dal-excel/tests/` — Excel-specific tests, also built as portable binding
   contract tests on non-Windows hosts when enabled and Google Test is available
 
-**Code generation** — `dal-cpp/config/dal.ifc` is processed by the Machinist tool. Regeneration is opt-in: `build_linux.sh --generate` (or `cmake --build build/Release-linux --target dal_generate` on a configured tree) runs Machinist twice:
+**Code generation** — `dal-cpp/config/dal.ifc` is processed by the Machinist tool. On Linux, regeneration is opt-in: `build_linux.sh --generate` (or `cmake --build build/Release-linux --target dal_generate` on a configured tree) runs Machinist twice; `build_windows.bat` always rebuilds Machinist and refreshes generated sources before configuring:
 - once with `-d ./dal-cpp/dal` to produce core enum and serialization files under `dal-cpp/dal/auto/`
 - once with `-d ./dal-excel` to produce Excel public-function stubs under `dal-excel/auto/`
 
@@ -160,9 +175,9 @@ The dependency graph is `dal-cpp ← dal-public ← {dal-python, dal-excel}`. Ea
 
 Detailed documentation of the quantitative methods implemented in this library:
 
-- **Automatic Adjoint Differentiation (AAD)** — [AAD methodology](docs/methodology/aad.md)
-- **Structural Jacobians** — [Support plans and native rate-trade execution](docs/methodology/aad-sparsity.md)
-- **Scoped Passive Constants** — [Core GSR Monte Carlo opt-in and limits](docs/methodology/passive-constants.md)
+- **Automatic Adjoint Differentiation (AAD)** — [AAD methodology](docs/methodology/aad/README.md)
+- **Structural Jacobians** — [Support plans and native rate-trade execution](docs/methodology/aad/structural-jacobians.md)
+- **Scoped Passive Constants** — [Core GSR Monte Carlo opt-in and limits](docs/methodology/aad/passive-constants.md)
 - **Yield Curve Construction** — [Yield curve construction](docs/yield-curves/construction.md)
 - **Underdetermined Search** — [Underdetermined search](docs/methodology/underdetermined_search.md)
 - **Cross-Currency Calibration** — [Cross-currency calibration](docs/ccy-curves/pricing-calibration.md)

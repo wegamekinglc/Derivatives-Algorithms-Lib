@@ -53,7 +53,8 @@ cd Derivatives-Algorithms-Lib
 bash build_linux.sh
 ```
 
-The Linux default builds/tests core and public C++ and stages the install under
+The Linux default builds/tests core and public C++, examples, and portable Excel
+binding tests when Google Test is available, and stages the install under
 `build/stage/Release-linux`; use `--full` for Python plus benchmarks. For the
 supported profiles, Windows workflow, Python bindings, and troubleshooting,
 see the **[installation guide](docs/installation.md)**.

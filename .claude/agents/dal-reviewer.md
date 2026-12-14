@@ -2,7 +2,7 @@
 name: dal-reviewer
 description: Read-first reviewer for DAL diffs, pull requests, and merge readiness.
 model: inherit
-color: amber
+color: cyan
 ---
 
 <!-- Shared role contract: keep the body identical to developer_instructions in

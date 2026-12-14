@@ -89,6 +89,11 @@ as `script_mc_perf`, `curve_calibration_perf`, `xccy_perf`, `ycinstrument_perf`,
 `threadpool_perf`, and `quote_risk_perf`. Run them as informational evidence only when the
 changed path or user request calls for them.
 
+Python-facing changes also have a separate paired suite and gate. Select affected groups from
+`dal-python/benchmarks/README.md`; the scheduled workflow runs
+`.github/scripts/check_python_benchmark_regressions.py` with paired, best-of-N and noise-control
+rules. Native-only coverage does not replace Python evidence for Python-facing paths.
+
 ## Baseline And Isolation
 
 Use the merge-base of the branch under test and `master`, unless the user names a specific

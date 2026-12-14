@@ -25,6 +25,19 @@ bash ./build_linux.sh > test_output.txt 2>&1 &&
     ctest --test-dir "$build_dir" -L examples -LE benchmark --output-on-failure >> test_output.txt 2>&1
 ```
 
+## Python bindings
+
+When the change touches Python bindings or Python-facing behavior, also run the
+binding suite against the selected build-tree package from `dal-python/`:
+
+```bash
+DAL_NUM_THREADS=4 PYTHONPATH=../build/Release-linux/dal-python python3 -m pytest tests -v
+```
+
+The POSIX and Windows selector wrappers are `./run_tests.sh --python 3.9` and
+`.\run_tests.ps1 -Python 3.9`; see the [Python guide](../../dal-python/README.md).
+`build_linux.sh --full` enables the bindings and registers their CTest entry.
+
 ## Requirements
 
 Check the command exit status and report the fresh CTest summary for each

@@ -63,7 +63,7 @@ from this single deterministic Sobol run.
 From the repository root, a core-only build demonstrates component independence:
 
 ```bash
-cmake --preset=Release-linux -S . -B build/autocallables-core -DDAL_BUILD_PUBLIC=OFF -DDAL_CPP_BUILD_TESTS=OFF
+cmake --preset=Release-linux -S . -B build/autocallables-core -DDAL_BUILD_PUBLIC=OFF -DDAL_CPP_BUILD_TESTS=OFF -DDAL_BUILD_EXCEL_PORTABLE_TESTS=OFF
 cmake --build build/autocallables-core --target autocallables -j 4
 build/autocallables-core/dal-cpp/examples/products/autocallables/autocallable_memory_phoenix 16384
 ctest --test-dir build/autocallables-core -R '^autocallable_' --output-on-failure

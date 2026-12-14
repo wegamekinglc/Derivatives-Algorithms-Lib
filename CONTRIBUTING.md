@@ -18,8 +18,9 @@ git submodule update --init --recursive
 bash ./build_linux.sh
 ```
 
-This builds core/public C++, stages the install under
-`build/stage/Release-linux`, and runs CTest. Use `--full` when Python and
+This builds core/public C++, examples, and portable Excel binding tests when
+Google Test is available, stages the install under `build/stage/Release-linux`,
+and runs CTest. Use `--full` when Python and
 benchmarks are in scope, `--benchmarks` for benchmark targets, and `--generate`
 only when Machinist output must be refreshed.
 
