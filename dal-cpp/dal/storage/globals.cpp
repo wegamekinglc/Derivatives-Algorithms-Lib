@@ -98,28 +98,33 @@ namespace Dal {
     namespace {
         std::unique_ptr<Global::Store_>& XTheFixingsStore() { RETURN_STATIC(std::unique_ptr<Global::Store_>); }
         const String_ FIX_PREFIX("FixingsFor:");
+
+        FixHistory_ ReadFixingsLocked(const String_& index) {
+            const Matrix_<Cell_>& stored = Global::TheFixingsStore().Get(FIX_PREFIX + index);
+            FixHistory_ retval;
+            if (stored.Empty())
+                return retval;
+            REQUIRE(stored.Cols() == 2, "Fixings store must have 2 columns (date, value)");
+            REQUIRE(AllOf(stored.Col(0), Cell::TypeCheck_<DateTime_>()), "Fixings store column 0 must hold dates");
+            REQUIRE(AllOf(stored.Col(1), Cell::TypeCheck_<double>()), "Fixings store column 1 must hold values");
+            const int n = stored.Rows();
+            retval.vals_.Resize(n);
+            for (int ii = 0; ii < n; ++ii)
+                retval.vals_[ii] = make_pair(Cell::ToDateTime(stored(ii, 0)), Cell::ToDouble(stored(ii, 1)));
+            return retval;
+        }
     } // namespace
 
     FixHistory_ Global::Fixings_::History(const String_& index) {
         LOCK_STORES;
-        const Matrix_<Cell_>& stored = Global::TheFixingsStore().Get(FIX_PREFIX + index);
-        FixHistory_ retval;
-        if (stored.Empty())
-            return retval;
-        REQUIRE(stored.Cols() == 2, "Fixings store must have 2 columns (date, value)");
-        REQUIRE(AllOf(stored.Col(0), Cell::TypeCheck_<DateTime_>()), "Fixings store column 0 must hold dates");
-        REQUIRE(AllOf(stored.Col(1), Cell::TypeCheck_<double>()), "Fixings store column 1 must hold values");
-        const int n = stored.Rows();
-        retval.vals_.Resize(n);
-        for (int ii = 0; ii < n; ++ii)
-            retval.vals_[ii] = make_pair(Cell::ToDateTime(stored(ii, 0)), Cell::ToDouble(stored(ii, 1)));
-        return retval;
+        return ReadFixingsLocked(index);
     }
 
     int XGLOBAL::StoreFixings(const String_& index, const FixHistory_& fixings, bool append) {
+        LOCK_STORES;
         std::map<DateTime_, double> all;
         if (append) {
-            const FixHistory_& old = Global::Fixings_().History(index);
+            const FixHistory_ old = ReadFixingsLocked(index);
             for (const auto& d_f : old.vals_)
                 all[d_f.first] = d_f.second;
         }

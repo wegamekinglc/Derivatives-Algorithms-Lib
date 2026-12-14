@@ -6,9 +6,10 @@ non-agent workflows, and active work records.
 ## Surfaces
 
 - `.codex/agents/` registers ten named DAL specialists and contains their complete role contracts.
-- The matching Claude agent bodies and Multica agent instructions mirror those
-  contracts when synchronization is authorized. Platform registration metadata
-  remains separate; see [.claude/agents/README.md](../.claude/agents/README.md).
+- The matching Claude agent bodies mirror those contracts when synchronization is
+  authorized. External registrations such as Multica are not versioned in this
+  repository; synchronize them separately when authorized. Platform registration
+  metadata remains separate; see [.claude/agents/README.md](../.claude/agents/README.md).
 - `.codex/references/` contains shared C++, test, review, performance, and Git conventions.
 - `.codex/skills/` contains reusable workflows without dedicated agents (`dal-git-pr`), plus the
   compatibility-only `dal-agent-team/` shim described under References below.
@@ -23,7 +24,7 @@ specification, API, critique, implementation, testing, review, performance, simp
 or documentation work. For documentation-only maintenance, route the source
 reconciliation to `dal-doc-writer` and independent verification to `dal-reviewer`.
 
-Delegate only when the user authorizes agents, team execution, parallel work, or subagents.
+Delegate only when the user explicitly authorizes delegation, team execution, parallel work, or subagents.
 Without that authority, read the relevant `.codex/agents/{role}.toml` and follow its contract
 in the current session.
 

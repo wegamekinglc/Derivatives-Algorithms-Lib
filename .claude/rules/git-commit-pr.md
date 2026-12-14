@@ -39,7 +39,7 @@ and reorder includes in test files to follow project convention (gtest first).
 ## Pull Requests
 
 - Branch from `master`, PR back to `master`
-- Title: short summary under 70 characters
+- Title: mandatory category prefix (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `style:`, `perf:`, or `ci:`) followed by an imperative summary under 70 characters
 - Body format:
 
 ```markdown

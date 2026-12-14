@@ -12,7 +12,7 @@ namespace Dal {
         static const std::map<DateTime_, double> EMPTY;
         auto hist = Environment::Find<FixingsAccess_>(_env);
         REQUIRE(hist || quiet, "no fixing access");
-        auto fixings = hist->Fetch(indexName);
+        auto fixings = hist ? hist->Fetch(indexName) : Handle_<Fixings_>();
         REQUIRE(fixings || quiet, "no fixings exist");
 
         const auto& vals = fixings ? fixings->vals_ : EMPTY;

@@ -1,9 +1,10 @@
 # AGENTS.md
 
-Last updated: 2026-10-11
+Last updated: 2026-12-15
 
-Codex-native guidance for this repository. This file is intentionally separate from
-`CLAUDE.md` and `.claude/`; do not edit the Claude originals unless the user explicitly asks.
+Codex-native guidance for this repository. `CLAUDE.md` and `.claude/` are protected
+platform surfaces; edit them only when the user explicitly asks or when synchronizing
+an authorized shared-contract change into its required Claude mirror.
 
 `CLAUDE.md` is canonical only for shared build/test commands and the architecture map. Codex
 routing, workflows, references, and durable outputs are owned under `.codex/`.
@@ -13,8 +14,9 @@ routing, workflows, references, and durable outputs are owned under `.codex/`.
 - `.codex/agents/` registers named Derivatives Algorithms Library (DAL) specialists and owns
   their complete role contracts.
 - These TOMLs also own the shared DAL role contracts mirrored in Claude agent
-  bodies and Multica agent instructions. Preserve platform registration metadata;
-  synchronize other platforms only when the task authorizes those changes.
+  bodies. External registrations such as Multica are not versioned in this repository;
+  synchronize them separately when authorized. Preserve platform registration metadata,
+  and synchronize other platforms only when the task authorizes those changes.
 - `.codex/references/` owns reusable C++, test, review, performance, and Git conventions.
 - `.codex/skills/` owns reusable non-agent workflows for Git/PR packaging.
 - `.codex/artifacts/` owns active specifications, designs, API notes, critiques, reviews,
@@ -100,7 +102,8 @@ These rules apply to every development task in this repository.
 
 ## Agent And Skill Routing
 
-- Use a named custom agent from `.codex/agents/` only when the user authorizes agent execution.
+- Delegate to a named custom agent from `.codex/agents/` only when the user explicitly
+  authorizes delegation, team execution, parallel work, or subagents.
 - Treat each custom-agent registration as both the specialist identity and its complete role contract.
 - Without delegation authority, read the matching agent registration file and follow its contract locally.
 - Use `dal-orchestrator` for role selection or the end-to-end DAL pipeline.

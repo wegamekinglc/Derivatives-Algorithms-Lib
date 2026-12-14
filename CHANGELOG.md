@@ -25,6 +25,15 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   individual and [weighted portfolio quote risk](docs/methodology/pde/early-exercise.md#portfolio-market-quote-risk)
   in C++, Python and Excel.
 
+## 2026-12-15
+
+- Correct banded transpose solves and accumulator rotations, guard AAD mode changes
+  while nodes are live, use accurate normal tails, adapt the Merton Poisson sum,
+  reject invalid numeric/date inputs and stale calibration cache entries, and
+  serialize fixing-store access. Passive zero-rate curves use the prepared
+  interpolation path; fixing snapshots use ordered lookup, and benchmark smoke
+  runs are bounded.
+
 ## 2026-12-12
 
 - Reconcile fixed and floating IRS coupons in C++, Python and Excel with

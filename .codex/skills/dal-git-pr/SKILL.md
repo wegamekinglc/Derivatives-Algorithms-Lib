@@ -41,7 +41,7 @@ git log --oneline -5
    `git diff --cached --check`.
 4. Commit with an imperative summary under 72 characters and a body explaining why.
 5. Push the branch.
-6. Create or update the PR with a concise title under 70 characters.
+6. Create or update the PR with the required category prefix and a concise title under 70 characters.
 7. If merge is requested, inspect unresolved review threads, verify checks for the exact current
    head SHA, and merge only with `gh pr merge --match-head-commit <sha>` as detailed in the
    publish workflow.

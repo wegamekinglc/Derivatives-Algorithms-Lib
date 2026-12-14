@@ -64,7 +64,8 @@ the preprocessor add the original one-based table row and expanded event date.
 callers that do not need type or position information.
 
 The lexer preserves bracket contents, FX slashes, and EQ delivery suffixes as
-one index literal. A simple `name[constant]` token outside `FIX` becomes a vector
+one index literal. Scalar numeric literals accept decimal notation and a signed
+exponent such as `1e-7` or `2.5E+3`. A simple `name[constant]` token outside `FIX` becomes a vector
 entry; `FIX` continues to parse named market indices. Commas and parentheses inside brackets remain name content;
 the index argument ends at a comma or closing parenthesis outside the brackets.
 Nested brackets, quotes, unmatched brackets, and unsupported script characters

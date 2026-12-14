@@ -12,6 +12,13 @@
 
 using namespace Dal;
 
+
+TEST(StorageTest, TestAuditFindOnEmptyBag) {
+    AuditorImp_ auditor;
+    auditor.mode_ = AuditorMode_::Value_::SHOWING;
+    ASSERT_TRUE(auditor.Find("missing").empty());
+}
+
 TEST(StorageTest, TestAudit) {
     AuditorImp_ auditor;
     ENV_SEED(auditor);

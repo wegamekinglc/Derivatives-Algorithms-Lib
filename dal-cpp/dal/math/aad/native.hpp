@@ -37,7 +37,7 @@ namespace Dal::AAD {
         static void ValidateAdjointMode(bool multi, size_t width) { RequireMode(multi, width, "NativeAAD.ValidateAdjointMode"); }
         static FORCE_INLINE void SetSeed(Number_& number, double seed, size_t channel = 0) { Channel(number, channel, "NativeAAD.SetSeed") = seed; }
         static FORCE_INLINE void AddSeed(Number_& number, double seed, size_t channel = 0) { Channel(number, channel, "NativeAAD.AddSeed") += seed; }
-        static FORCE_INLINE void ClearSeeds(Number_& number) {
+        static FORCE_INLINE void ClearSeeds(const Number_& number) {
             auto* adjoints = &Channel(number, 0, "NativeAAD.ClearSeeds");
             const auto* tape = Tape();
             std::fill_n(adjoints, tape->multi_ ? tape->numAdj_ : 1, 0.0);

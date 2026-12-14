@@ -283,6 +283,8 @@ the midpoint of the shifted bin. The shift leaves the recurrence unchanged.
 unpolished draws of at least 32 coordinates and scalar `InverseNCDF` otherwise.
 Both receive the caller's `precise` and `polish` flags unchanged. `polish`
 enables a Newton correction and `precise` selects the CDF for that correction.
+The fast CDF uses the spline in its central range and the complementary error
+function in the tails, so polished fast draws retain tail accuracy.
 
 | `precise` | `polish` | Effective call                 | Policy                                          |
 |-----------|----------|--------------------------------|-------------------------------------------------|

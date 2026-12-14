@@ -44,9 +44,9 @@ correct safety boundary. The original unprepared refusal must remain a negative
 control after adding the new prepared path.
 
 M5 / PR #632 at `4bda6772cc9f7b79e8996d3492324e15f8179774` was inspected
-read-only for projection compatibility. Neither unmerged tree is imported into
-this branch. M5 is not a prerequisite for core allocator implementation; actual
-M5 merge/acceptance is required before extending its facade/bindings.
+read-only for projection compatibility at the design baseline. The public facade
+and Python/Excel projections are implemented on current master; this section is
+retained as design context, not as a current prerequisite.
 
 ## Design-baseline surfaces and source basis
 
@@ -783,8 +783,8 @@ These are disjoint task proposals for coordinator scheduling, not assignments.
 
 | Work | Allowed paths/seams and real prerequisite |
 |---|---|
-| Core allocator/runner | New dedicated basket files under `dal-cpp/dal/script/` and new focused core tests, including immutable partial snapshots/derived error and batch commit/unwind paths. Starts after this design actually merges, from accepted master containing M1--M4. Narrow serial extraction from `xccymc.cpp`/`xccymc_internal.hpp` can share member preparation, coefficient execution and summary arithmetic; preserve old runner, public single types/versions and behavior. A separate basket range checker must not weaken `xccymcranges.cpp`'s old mixed guard. No protocol.hpp, M1/M2 grid/model/RNG change is required. |
-| Facade and binding projection | After core allocator and M5 both actually merge/accept: new basket facade/binding files and direct tests, including partial dump, local Python exception/catch and Excel typed partial/failure wrappers/getters; only necessary registration/CMake/generated wrappers in a coordinator-approved window. Do not write PR632's current files concurrently or depend on its unmerged objects. Single request/result/dump/validator/error/outcome behavior remains frozen. |
+| Core allocator/runner | New dedicated basket files under `dal-cpp/dal/script/` and new focused core tests, including immutable partial snapshots/derived error and batch commit/unwind paths. The design baseline assumed this work starts after merge, from accepted master containing M1--M4; the allocator is now implemented. Narrow serial extraction from `xccymc.cpp`/`xccymc_internal.hpp` can share member preparation, coefficient execution and summary arithmetic; preserve old runner, public single types/versions and behavior. A separate basket range checker must not weaken `xccymcranges.cpp`'s old mixed guard. No protocol.hpp, M1/M2 grid/model/RNG change is required. |
+| Facade and binding projection | At the design baseline, after core allocator and M5 merge/acceptance; the projections are now implemented: new basket facade/binding files and direct tests, including partial dump, local Python exception/catch and Excel typed partial/failure wrappers/getters; only necessary registration/CMake/generated wrappers in a coordinator-approved window. Do not write PR632's current files concurrently or depend on its unmerged objects. Single request/result/dump/validator/error/outcome behavior remains frozen. |
 | Independent V1 continuation | Original tester retains exclusive tests/helpers and validation record, after required product merges. Its existing P2 repairs and R2 focused review continue independently. Implementation tests use new basket-specific filenames; do not edit the tester's active helper/record. Coordinator arranges integration of the independent basket acceptance against the merged allocator. |
 | Public docs/example/build | Only after the callable surface is accepted, and in an agreed window with M5/docs owner. A new facade example is a separate program under dal-public/examples. Old core examples never move or depend on public. No public guide/index/CHANGELOG edit in this design PR. |
 

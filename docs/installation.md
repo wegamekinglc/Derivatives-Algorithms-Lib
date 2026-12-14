@@ -35,7 +35,8 @@ bash ./build_linux.sh
 ```
 
 The default is a core development build: core and public C++ libraries, tests,
-and examples, with Python and benchmarks disabled. It configures
+examples, and non-Windows portable Excel binding tests when Google Test is
+available, with Python and benchmarks disabled. It configures
 `build/Release-linux`, installs to `build/stage/Release-linux`, and runs CTest
 with `-LE "benchmark|examples"`. To run the example tests from that build,
 use `ctest --test-dir build/Release-linux -L examples --output-on-failure`.
@@ -128,6 +129,8 @@ in the build configuration.
 |---------------------------------------|--------------|---------------------------------------------------------------------------------------|
 | `DAL_BUILD_PUBLIC`                    | `ON`         | Build the public convenience facade                                                   |
 | `DAL_BUILD_PYTHON`                    | `OFF`        | Build the pybind11 module                                                             |
+| `DAL_PYTHON_BUILD_TESTS`              | `ON`         | Build Python binding tests when Python is enabled                                     |
+| `DAL_PYTHON_BUILD_WHEEL`              | `OFF`        | Build the Python wheel target when Python is enabled                                  |
 | `DAL_BUILD_EXCEL`                     | `OFF`        | Build the Windows Excel add-in                                                        |
 | `DAL_BUILD_EXCEL_PORTABLE_TESTS`      | `ON`         | Include portable Excel binding tests on non-Windows hosts                             |
 | `DAL_EXCEL_BUILD_TESTS`               | `ON`         | Enable Excel component tests; portable tests also require Google Test                 |
@@ -144,6 +147,10 @@ in the build configuration.
 | `DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS` | `OFF`        | Check native active-number ownership, recording epochs and reused slots               |
 | `DAL_ENABLE_AAD_PROFILING`            | `OFF`        | Enable explicit native request, task, phase and storage profiling                     |
 | `MSVC_RUNTIME`                        | `dynamic`    | MSVC-only C++ runtime: `static` for `/MT` (`/MTd` in Debug), otherwise `/MD` (`/MDd`) |
+
+`DAL_CPP_BUILD_BENCHMARKS` defaults to `ON` when `dal-cpp` is configured directly;
+the `base` preset and preset-derived builds override it to `OFF`. Pass
+`-DDAL_CPP_BUILD_BENCHMARKS=OFF` explicitly for minimal standalone core builds.
 
 `DAL_CPP_BUILD_NATIVE_COMPARISONS=ON` additionally requires
 `DAL_CPP_BUILD_BENCHMARKS=ON` and a QuantLib CMake package. Set `QuantLib_DIR`
@@ -332,7 +339,7 @@ From the repository root, use fresh build/install directories:
 ```bash
 cmake -S dal-cpp -B build/ois-core-sdk -DCMAKE_BUILD_TYPE=Release \
   "-DCMAKE_INSTALL_PREFIX=$PWD/build/stage/ois-sdk" \
-  -DDAL_CPP_BUILD_TESTS=OFF -DDAL_CPP_BUILD_EXAMPLES=OFF
+  -DDAL_CPP_BUILD_TESTS=OFF -DDAL_CPP_BUILD_EXAMPLES=OFF -DDAL_CPP_BUILD_BENCHMARKS=OFF
 cmake --build build/ois-core-sdk --parallel
 cmake --install build/ois-core-sdk
 cmake -S tests/installed-consumer -B build/ois-core-consumer \
@@ -392,16 +399,20 @@ ctest --test-dir build/public-standalone --output-on-failure
 
 Replace the Google Test prefix with a compatible local installation. Public
 tests use `GTest::gtest_main` from that package unless the workspace already
-provides Google Test targets. They also require two private include locations:
+provides Google Test targets. They also require two private include locations,
+a shared quote-risk fixture source, and a shared script observer directory:
 
-| CMake variable                          | Required content                                           | Full-checkout hint                    |
-|-----------------------------------------|------------------------------------------------------------|---------------------------------------|
-| `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR` | `rapidjson/document.h`                                     | `dal-cpp/externals/rapidjson/include` |
-| `DAL_PUBLIC_TEST_FIXTURE_DIR`           | `jointxccyquoteriskfixtures.hpp` and its companion headers | `dal-cpp/tests/curve`                 |
+| CMake variable                                | Required content                                           | Full-checkout hint                    |
+|-----------------------------------------------|------------------------------------------------------------|---------------------------------------|
+| `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR`       | `rapidjson/document.h`                                     | `dal-cpp/externals/rapidjson/include` |
+| `DAL_PUBLIC_TEST_FIXTURE_DIR`                 | `jointxccyquoteriskfixtures.hpp` and its companion headers | `dal-cpp/tests/curve`                 |
+| `DAL_PUBLIC_TEST_QUOTE_RISK_FIXTURE_SOURCE`   | `quoteriskbenchfixtures.cpp`                               | `dal-cpp/benchmarks/rate_risk_perf`   |
+| `DAL_PUBLIC_TEST_SUPPORT_DIR`                 | `script_test_observers.hpp`                                | `dal-cpp/test-support`                |
 
 In a detached public-source build, supply these as explicit `-D...=/path/...`
-arguments using RapidJSON headers and the matching core curve-test fixture
-directory. They are test sources, not part of the installed DAL headers.
+arguments using RapidJSON headers and the matching core curve-test fixture,
+quote-risk fixture, and test-support directories. They are test sources, not part
+of the installed DAL headers.
 Configuration fails with the relevant variable when a required include
 location is missing. Public test include directories and Google Test linkage
 are private to `dal_public_tests`; `DAL::cpp` and `DAL::public` exports do not

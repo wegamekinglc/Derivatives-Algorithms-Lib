@@ -20,6 +20,10 @@ import sys
 # instead of stalling the job to the GitHub Actions 6h cap.
 BENCHMARK_TIMEOUT_SECONDS = 600
 
+BENCHMARK_CONFIGURATION_KEYS = frozenset(
+    {"CMAKE_BUILD_TYPE", "CMAKE_CXX_COMPILER", "CMAKE_CXX_FLAGS", "BUILD_SHARED_LIBS"}
+)
+
 BENCHMARKS = (
     "tape_perf",
     "jacobian_perf",
@@ -84,6 +88,38 @@ def static_build(build_root: Path) -> bool:
     return cache.is_file() and re.search(
         r"^BUILD_SHARED_LIBS:(?:BOOL|UNINITIALIZED)=OFF$", cache.read_text(encoding="utf-8"), re.MULTILINE
     ) is not None
+
+
+def read_cmake_cache(build_root: Path) -> dict[str, str]:
+    cache = build_root / "CMakeCache.txt"
+    if not cache.is_file():
+        return {}
+    values = {}
+    for line in cache.read_text(encoding="utf-8").splitlines():
+        if line.startswith(("#", "//")):
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
+            values[key.split(":", 1)[0]] = value
+    return values
+
+
+def benchmark_configuration_key(key: str) -> bool:
+    return key in BENCHMARK_CONFIGURATION_KEYS or key.startswith("DAL_")
+
+
+def build_configuration(build_root: Path) -> dict[str, str]:
+    values = read_cmake_cache(build_root)
+    build_type = values.get("CMAKE_BUILD_TYPE")
+    if build_type is None:
+        return {}
+    if build_type != "Release":
+        raise RuntimeError(f"benchmark build must be Release: {build_root}")
+    return {key: value for key, value in values.items() if benchmark_configuration_key(key)}
+
+
+def configuration_drift(base: dict[str, str], head: dict[str, str]) -> dict[str, tuple[str, str]]:
+    return {key: (base[key], head[key]) for key in base.keys() & head.keys() if base[key] != head[key]}
 
 
 def binary_identity(base_root: Path, head_root: Path, benchmarks: list[str]) -> dict[str, dict[str, object]]:
@@ -698,6 +734,12 @@ def compare_with_retry(args: argparse.Namespace, collected: dict, identities: di
 def main() -> int:
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    base_config = build_configuration(args.base_root)
+    head_config = build_configuration(args.head_root)
+    if base_config and head_config:
+        drift = configuration_drift(base_config, head_config)
+        if drift:
+            raise RuntimeError(f"base/head benchmark build configurations differ: {drift}")
     total_samples = args.samples * args.confirmation_rounds
     identities = binary_identity(args.base_root, args.head_root, args.benchmarks) if args.retry_identical_binaries else None
     if identities is not None:

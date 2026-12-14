@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <type_traits>
 
 #include <dal/curve/discount.hpp>
 #include <dal/curve/fittable.hpp>
@@ -19,7 +20,9 @@ namespace Dal {
             Vector_<> yearFractions_;
             Vector_<T_> zeroRates_;
             LogDfScheme_ scheme_;
-            std::unique_ptr<LogDfInterpolation_> interpolation_;
+            Vector_<> interpolationValues_;
+            using Interpolation_ = std::conditional_t<std::is_same_v<T_, double>, Detail::PreparedLogDfInterpolation_, LogDfInterpolation_>;
+            std::unique_ptr<Interpolation_> interpolation_;
 
             [[nodiscard]] T_ LogDfAt(double yearFraction) const;
 

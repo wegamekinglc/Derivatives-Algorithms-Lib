@@ -70,7 +70,8 @@ namespace Dal {
 
         [[nodiscard]] Date_ AddDays(int days) const {
             const long long serial = static_cast<long long>(serial_) + days;
-            if (serial < 1 || serial > MAX_SERIAL)
+            if (static_cast<unsigned>(serial_ - 1) >= static_cast<unsigned>(MAX_SERIAL) |
+                static_cast<unsigned long long>(serial - 1) >= static_cast<unsigned long long>(MAX_SERIAL))
                 ThrowOutOfRange();
             Date_ ret_val;
             ret_val.serial_ = static_cast<uint16_t>(serial);
@@ -78,7 +79,7 @@ namespace Dal {
         }
 
         Date_& operator++() {
-            if (serial_ == MAX_SERIAL)
+            if (static_cast<unsigned>(serial_ - 1) >= static_cast<unsigned>(MAX_SERIAL - 1))
                 ThrowOutOfRange();
             ++serial_;
             return *this;

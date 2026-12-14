@@ -51,7 +51,8 @@
       "cacheVariables": {
         "DAL_CPP_BUILD_TESTS": "off",
         "DAL_CPP_BUILD_EXAMPLES": "off",
-        "DAL_PUBLIC_BUILD_TESTS": "off"
+        "DAL_PUBLIC_BUILD_TESTS": "off",
+        "DAL_BUILD_EXCEL_PORTABLE_TESTS": "off"
       }
     },
     {

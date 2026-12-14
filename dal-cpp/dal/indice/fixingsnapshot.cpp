@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -26,10 +27,10 @@ namespace Dal {
         }
 
         const double* FindValue(const FixHistory_& history, const DateTime_& fixingTime) {
-            for (const auto& item : history.vals_) {
-                if (item.first == fixingTime)
-                    return &item.second;
-            }
+            const auto found = std::lower_bound(history.vals_.begin(), history.vals_.end(), fixingTime,
+                                                [](const auto& item, const DateTime_& time) { return item.first < time; });
+            if (found != history.vals_.end() && found->first == fixingTime)
+                return &found->second;
             return nullptr;
         }
 

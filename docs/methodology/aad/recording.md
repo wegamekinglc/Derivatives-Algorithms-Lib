@@ -83,7 +83,8 @@ thread, a replaced checkpoint, or another mode are rejected before position use.
 
 Select native scalar/vector mode with `SetNumResultsForAAD` before creating the
 scope, and keep the returned mode guard alive until the scope closes. Mode
-selection inside an owned scope is rejected. Native `ZeroAdjoints` and scoped
+selection inside an owned scope is rejected, and a mode or width change while
+recorded nodes or reverse events are live is rejected until the tape is cleared. Native `ZeroAdjoints` and scoped
 `ClearAdjoints` clear both scalar fields and every vector channel, including
 leaves; suffix restoration preserves prefix adjoints instead. A raw mode change
 that violates the scoped width is diagnosed before scoped graph/reverse work.

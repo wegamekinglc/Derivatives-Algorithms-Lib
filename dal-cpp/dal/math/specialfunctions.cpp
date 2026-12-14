@@ -13,6 +13,7 @@ namespace Dal {
     namespace {
         constexpr double MIN_SPLINE_X = -3.734582185;
         constexpr double MIN_SPLINE_F = 9.47235E-05;
+        constexpr double FAST_ERFC_BELOW = -3.0;
         std::unique_ptr<Interp1_> MakeNcdfSpline() {
             const Vector_<> x = {MIN_SPLINE_X, -3.347382781, -3.030883722, -2.75090681,  -2.492289824, -2.243141537,
                                  -1.992179668, -1.494029881, -1.290815576, -1.120050999, -0.954303629, -0.792072249,
@@ -29,9 +30,7 @@ namespace Dal {
             static const scoped_ptr<Interp1_> SPLINE(MakeNcdfSpline());
             if (z > 0.0)
                 return 1.0 - NcdfBySpline(-z);
-            return z < MIN_SPLINE_X
-                       ? MIN_SPLINE_F * std::exp(-1.1180061 * (Square(z) - Square(MIN_SPLINE_X)))
-                       : (*SPLINE)(z);
+            return z < FAST_ERFC_BELOW ? 0.5 * std::erfc(-z / M_SQRT_2) : (*SPLINE)(z);
         }
     } // namespace
 

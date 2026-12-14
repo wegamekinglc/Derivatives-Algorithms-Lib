@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include <dal/math/matrix/banded.hpp>
 #include <dal/math/matrix/sparse.hpp>
 
@@ -46,6 +48,54 @@ TEST(MatrixTest, TestLowerBandAccumulator) {
     acc.SolveLeft(b, &calculated);
 
     const Vector_<> expected{1.0, 2.0, 3.0};
+    ASSERT_EQ(calculated.size(), expected.size());
+    for (int i = 0; i < calculated.size(); ++i)
+        ASSERT_NEAR(calculated[i], expected[i], 1e-10);
+}
+
+TEST(MatrixTest, TestLowerBandAccumulatorOverlappingRotationAndRightSolve) {
+    LowerBandAccumulator_ acc(3, 1);
+    acc.Add(Vector_<>{1.0, 2.0}, -1);
+    acc.Add(Vector_<>{3.0, 4.0}, -1);
+    acc.Add(Vector_<>{5.0, 6.0}, 0);
+
+    const Vector_<> expected{1.0, 2.0, 3.0};
+    const Vector_<> leftRhs{0.447213595499958, 12.0747670781473, 28.0};
+    Vector_<> calculated;
+    acc.SolveLeft(leftRhs, &calculated);
+    ASSERT_EQ(calculated.size(), expected.size());
+    for (int i = 0; i < calculated.size(); ++i)
+        ASSERT_NEAR(calculated[i], expected[i], 1e-10);
+
+    const Vector_<> rightRhs{6.70820393249937, 23.9442719099992, 18.0};
+    acc.SolveRight(rightRhs, &calculated);
+    for (int i = 0; i < calculated.size(); ++i)
+        ASSERT_NEAR(calculated[i], expected[i], 1e-10);
+}
+
+TEST(MatrixTest, TestBandDiagonalCholeskySolve) {
+    constexpr int n = 4;
+    const double dense[n][n] = {
+        {6.0, 1.0, 2.0, 0.0},
+        {1.0, 7.0, 3.0, 1.0},
+        {2.0, 3.0, 8.0, 2.0},
+        {0.0, 1.0, 2.0, 9.0},
+    };
+    auto matrix = Sparse::NewBandDiagonal(n, 2, 2);
+    for (int row = 0; row < n; ++row)
+        for (int col = 0; col < n; ++col)
+            if (std::abs(row - col) <= 2)
+                matrix->Set(row, col, dense[row][col]);
+
+    const Vector_<> expected{1.0, 2.0, 3.0, 4.0};
+    Vector_<> rhs(n, 0.0);
+    for (int row = 0; row < n; ++row)
+        for (int col = 0; col < n; ++col)
+            rhs[row] += dense[row][col] * expected[col];
+
+    const auto decomposition = matrix->Decompose();
+    Vector_<> calculated;
+    decomposition->SolveLeft(rhs, &calculated);
     ASSERT_EQ(calculated.size(), expected.size());
     for (int i = 0; i < calculated.size(); ++i)
         ASSERT_NEAR(calculated[i], expected[i], 1e-10);

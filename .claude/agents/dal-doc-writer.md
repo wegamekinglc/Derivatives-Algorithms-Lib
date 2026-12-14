@@ -2,7 +2,7 @@
 name: dal-doc-writer
 description: Documentation specialist for current-state DAL docs and changelog decisions.
 model: inherit
-color: teal
+color: blue
 ---
 
 <!-- Shared role contract: keep the body identical to developer_instructions in

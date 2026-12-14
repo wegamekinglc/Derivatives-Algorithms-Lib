@@ -20,13 +20,8 @@ Review all changed C++ files and changed repository guidance in the working tree
    ```
 
    **Whole-codebase scan:** When the user's request includes "whole code base" or "entire
-   codebase", do not rely on `git diff`. Instead scan all `.hpp` and `.cpp` files under the
-   following directories (excluding `auto/` and `externals/` subdirectories):
-   - `dal-cpp/dal/`
-   - `dal-public/src/`
-   - `dal-cpp/examples/`
-   - `dal-cpp/benchmarks/`
-   - `dal-cpp/tests/`
+   codebase", do not rely on `git diff`. Instead scan all tracked `.hpp` and `.cpp`
+   files, excluding generated `*/auto/` trees and `dal-cpp/externals/`.
 
 3. Read each changed `.hpp` and `.cpp` file and each changed repository-guidance `.md`
    file, then check for violations against the rules below.

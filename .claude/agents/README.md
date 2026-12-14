@@ -37,8 +37,8 @@ Task-specific instructions may select a shorter applicable route.
 
 ## Authorization and Handoff
 
-Delegate only when the user explicitly authorizes agent
-execution. Otherwise read the matching contract and follow it in the current
+Delegate only when the user explicitly authorizes delegation, team execution,
+parallel work, or subagents. Otherwise read the matching contract and follow it in the current
 session. Use the host's available tools to read issue/PR context, branch state,
 and active artifacts; the orchestrator may inspect this evidence while remaining
 a dispatcher.

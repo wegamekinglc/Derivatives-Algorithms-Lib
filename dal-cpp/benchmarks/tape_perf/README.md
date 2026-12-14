@@ -45,7 +45,9 @@ construction and qualification precede timing.
 ## Build and run
 
 Configure from the repository root with the core dependencies initialized.
-The default build uses DAL alone.
+The default build uses DAL alone. The scheduled benchmark workflow builds only
+this DAL arm; the optional XAD reference arm below is a local or dedicated-job
+validation path against the pinned dependency.
 
 ```bash
 cmake -S dal-cpp -B build/greeks-core -DCMAKE_BUILD_TYPE=Release \

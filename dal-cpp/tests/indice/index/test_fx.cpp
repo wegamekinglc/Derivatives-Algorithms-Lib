@@ -33,6 +33,14 @@ TEST(IndexTest, TestIndexFxFixing) {
     }
 }
 
+
+TEST(IndexTest, TestPastFixingQuietWithoutAccessReturnsNegInf) {
+    const String_ name("FX[USD/GBP]");
+    const DateTime_ fixing_time(Date_(2023, 1, 24));
+    ASSERT_DOUBLE_EQ(Index::PastFixing(nullptr, name, fixing_time, true), -Dal::INF);
+    ASSERT_THROW(Index::PastFixing(nullptr, name, fixing_time), Dal::Exception_);
+}
+
 TEST(IndexTest, TestPastFixingQuietMissingReturnsNegInf) {
     String_ name("FX[USD/GBP]");
     FixingsAccess_ fixings_access;

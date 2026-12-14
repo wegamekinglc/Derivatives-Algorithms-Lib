@@ -251,13 +251,16 @@ TEST(AADNativeTest, TestNativeScalarNodeRejectsMissingVectorStorageAndGraphRecov
     Clear(*Tape());
     Number_ x(3.0);
     Number_ output = x * x;
-    {
-        auto mode = Dal::AAD::SetNumResultsForAAD(true, 3);
-        ASSERT_THROW(NativeOperations_::SetSeed(output, 1.0), Exception_);
-        ASSERT_THROW(NativeOperations_::AddSeed(output, 1.0), Exception_);
-        ASSERT_THROW(NativeOperations_::ClearSeeds(output), Exception_);
-        ASSERT_THROW(static_cast<void>(NativeOperations_::ReadAdjoint(output)), Exception_);
-    }
+    // Exercise the defensive native check directly; the public mode selector rejects
+    // changing width while recorded nodes are live.
+    Tape()->multi_ = true;
+    Tape()->numAdj_ = 3;
+    ASSERT_THROW(NativeOperations_::SetSeed(output, 1.0), Exception_);
+    ASSERT_THROW(NativeOperations_::AddSeed(output, 1.0), Exception_);
+    ASSERT_THROW(NativeOperations_::ClearSeeds(output), Exception_);
+    ASSERT_THROW(static_cast<void>(NativeOperations_::ReadAdjoint(output)), Exception_);
+    Tape()->multi_ = false;
+    Tape()->numAdj_ = 1;
     ASSERT_DOUBLE_EQ(Value(output), 9.0);
     ASSERT_DOUBLE_EQ(NativeOperations_::ReadAdjoint(output), 0.0);
     NativeOperations_::SetSeed(output, 1.0);

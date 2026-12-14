@@ -10,8 +10,9 @@ is the published setup guide. The essentials:
 ## Build, Test, Lint
 
 ```bash
-# Default Linux workflow (configures core + public C++ + examples via the
-# Release-linux preset, installs into build/stage/Release-linux, runs CTest)
+# Default Linux workflow (configures core + public C++ + examples and portable
+# Excel tests when GTest is available via the Release-linux preset, installs
+# into build/stage/Release-linux, runs CTest)
 bash ./build_linux.sh
 
 # Manual preset flow (Release-linux/Debug-linux declare no binaryDir, so pass -S/-B)
@@ -31,15 +32,17 @@ ctest --test-dir build/Release-linux --output-on-failure
 ./build/Release-linux/dal-cpp/dal_cpp_tests --gtest_filter=<SuiteName>.*
 ```
 
-Formatting is enforced by `.clang-format` (LLVM base, 4-space indent, 150 column limit,
-`T*` not `T *`, attach braces).
+Formatting follows `.clang-format` (LLVM base, 4-space indent, 150 column limit,
+`T*` not `T *`, attach braces); there is no CI format gate.
 
 CMake cache variables (native AAD diagnostics, sub-project/test/example/benchmark toggles, sanitizers)
 are listed in [CLAUDE.md](../CLAUDE.md#build-commands) and the
 [installation guide options table](../docs/installation.md#common-cmake-options). Pull requests
 with source, configuration, or build changes run native AAD on gcc-13, gcc-14,
 gcc-15, clang-18, clang-19, clang-20, plus MSVC. Documentation-only pull requests run documentation integrity and
-stable Linux/Windows gates; pushes to `master` run a lean gcc-14/clang-20 subset.
+stable Linux/Windows gates; pushes to `master` run a lean gcc-14/clang-20 compiler
+subset while the extended, warning-clean, core-only-example, and sanitizer jobs
+still run for non-documentation changes.
 
 ## Architecture
 
