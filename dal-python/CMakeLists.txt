@@ -100,9 +100,12 @@ set(PYBIND11_FINDPYTHON ON)
 message(STATUS "-- Python3: ${Python3_EXECUTABLE} (version ${Python3_VERSION})")
 
 # Find the package from the selected interpreter first. Python 3.14 needs
-# pybind11 3.0 or newer; older interpreters may use the pinned vendored copy.
+# pybind11 3.0 or newer; Python 3.13 needs 2.13 or newer. Only 3.9-3.12 may
+# use the pinned vendored 2.11.1 copy.
 if(Python3_VERSION VERSION_GREATER_EQUAL 3.14)
     set(_DAL_PYBIND11_MIN_VERSION 3.0)
+elseif(Python3_VERSION VERSION_GREATER_EQUAL 3.13)
+    set(_DAL_PYBIND11_MIN_VERSION 2.13)
 else()
     set(_DAL_PYBIND11_MIN_VERSION 2.11.1)
 endif()
@@ -122,8 +125,9 @@ if(NOT COMMAND pybind11_add_module)
     find_package(pybind11 ${_DAL_PYBIND11_MIN_VERSION} CONFIG QUIET)
 endif()
 if(NOT COMMAND pybind11_add_module)
-    if(Python3_VERSION VERSION_GREATER_EQUAL 3.14)
-        message(FATAL_ERROR "dal-python: CPython 3.14 requires pybind11 3.0 or newer in the selected Python environment")
+    if(Python3_VERSION VERSION_GREATER_EQUAL 3.13)
+        message(FATAL_ERROR
+            "dal-python: CPython ${Python3_VERSION} requires pybind11 ${_DAL_PYBIND11_MIN_VERSION} or newer in the selected Python environment")
     endif()
     # Resolve the submodule path. In monorepo mode (dal-python pulled in via
     # add_subdirectory from the top-level workspace), the submodule lives at

@@ -86,6 +86,32 @@ def static_build(build_root: Path) -> bool:
     ) is not None
 
 
+def build_configuration(build_root: Path) -> dict[str, str]:
+    cache = build_root / "CMakeCache.txt"
+    if not cache.is_file():
+        return {}
+    values = {}
+    for line in cache.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.startswith(("#", "//")):
+            key, value = line.split("=", 1)
+            values[key.split(":", 1)[0]] = value
+    build_type = values.get("CMAKE_BUILD_TYPE")
+    if build_type is None:
+        return {}
+    if build_type != "Release":
+        raise RuntimeError(f"benchmark build must be Release: {build_root}")
+    return {
+        key: value
+        for key, value in values.items()
+        if key in {"CMAKE_BUILD_TYPE", "CMAKE_CXX_COMPILER", "CMAKE_CXX_FLAGS", "BUILD_SHARED_LIBS"}
+        or key.startswith("DAL_")
+    }
+
+
+def configuration_drift(base: dict[str, str], head: dict[str, str]) -> dict[str, tuple[str, str]]:
+    return {key: (base[key], head[key]) for key in base.keys() & head.keys() if base[key] != head[key]}
+
+
 def binary_identity(base_root: Path, head_root: Path, benchmarks: list[str]) -> dict[str, dict[str, object]]:
     static = all(static_build(root) for root in (base_root, head_root))
     identities = {}
@@ -698,6 +724,12 @@ def compare_with_retry(args: argparse.Namespace, collected: dict, identities: di
 def main() -> int:
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    base_config = build_configuration(args.base_root)
+    head_config = build_configuration(args.head_root)
+    if base_config and head_config:
+        drift = configuration_drift(base_config, head_config)
+        if drift:
+            raise RuntimeError(f"base/head benchmark build configurations differ: {drift}")
     total_samples = args.samples * args.confirmation_rounds
     identities = binary_identity(args.base_root, args.head_root, args.benchmarks) if args.retry_identical_binaries else None
     if identities is not None:

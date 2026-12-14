@@ -42,6 +42,27 @@ class BenchmarkRegressionTest(unittest.TestCase):
             cache.write_text("BUILD_SHARED_LIBS:BOOL=OFF\n", encoding="utf-8")
         return binary
 
+    def test_build_configuration_requires_release_and_detects_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for side, flags in (("base", "-O3"), ("head", "-O2")):
+                build = root / side
+                build.mkdir()
+                (build / "CMakeCache.txt").write_text(
+                    "CMAKE_BUILD_TYPE:STRING=Release\n"
+                    "CMAKE_CXX_FLAGS:STRING=" + flags + "\n"
+                    "DAL_USE_EIGEN:BOOL=ON\n",
+                    encoding="utf-8",
+                )
+            base = BENCHMARKS.build_configuration(root / "base")
+            head = BENCHMARKS.build_configuration(root / "head")
+            self.assertEqual(BENCHMARKS.configuration_drift(base, base), {})
+            self.assertEqual(BENCHMARKS.configuration_drift(base, head), {"CMAKE_CXX_FLAGS": ("-O3", "-O2")})
+
+            (root / "base/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Debug\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "must be Release"):
+                BENCHMARKS.build_configuration(root / "base")
+
     def test_main_retries_only_failed_targets_when_all_binaries_are_identical(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

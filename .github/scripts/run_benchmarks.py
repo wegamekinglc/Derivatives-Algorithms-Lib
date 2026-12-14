@@ -12,6 +12,9 @@ import sys
 from write_benchmark_summary import build_report
 
 
+BENCHMARK_TIMEOUT_SECONDS = 600
+
+
 def valid_test_name(name: str) -> bool:
     return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name
 
@@ -50,8 +53,12 @@ def run_benchmark(test: dict, build_root: Path, results_dir: Path, resource_usag
             completed = subprocess.run(  # nosemgrep
                 command, cwd=properties.get("WORKING_DIRECTORY", str(build_root)),
                 stdout=output, stderr=subprocess.STDOUT, check=False, shell=False,
+                timeout=BENCHMARK_TIMEOUT_SECONDS,
             )
             status = completed.returncode
+        except subprocess.TimeoutExpired:
+            output.write(f"{name} timed out after {BENCHMARK_TIMEOUT_SECONDS}s\n")
+            status = 124
         except OSError as error:
             output.write(f"Could not run {name}: {error}\n")
             status = 127

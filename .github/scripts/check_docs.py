@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
+CLAUDE_AGENT_COLORS = {"red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan"}
 COMPONENT_READMES = (*ROOT.glob("dal-*/README.md"),)
 DOCS = tuple(
     sorted(
@@ -882,6 +883,9 @@ def check_role_pair(source: Path, mirror: Path, errors: list[str]) -> None:
         errors.append(f"{name}: expected Claude frontmatter")
         return
     check_mirror_identity(name, role, header, errors)
+    for color in re.findall(r"^color:[ \t]*(.+)$", header, re.MULTILINE):
+        if color not in CLAUDE_AGENT_COLORS:
+            errors.append(f"{name}: unsupported Claude color {color!r}")
     body = re.sub(r"^\s*<!-- Shared role contract:.*?-->", "", body, count=1, flags=re.DOTALL)
     contract = role.get("developer_instructions")
     if not isinstance(contract, str) or not contract.strip() or body.strip() != contract.strip():

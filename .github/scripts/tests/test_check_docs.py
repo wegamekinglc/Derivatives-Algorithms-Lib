@@ -33,7 +33,7 @@ class AgentDocsTest(unittest.TestCase):
             codex.parent.mkdir(parents=True)
             claude.parent.mkdir(parents=True)
             codex.write_text('name = "dal-reviewer"\ndescription = "Review"\ndeveloper_instructions = "Check code."\n')
-            content = "---\nname: dal-reviewer\ndescription: Review\nmodel: inherit\ncolor: violet\n---\n\nCheck code.\n"
+            content = "---\nname: dal-reviewer\ndescription: Review\nmodel: inherit\ncolor: cyan\n---\n\nCheck code.\n"
             for before, after in (
                 ("inherit", "other"),
                 ("dal-reviewer", "dal-other"),
@@ -49,6 +49,19 @@ class AgentDocsTest(unittest.TestCase):
             errors = []
             CHECK_DOCS.check_role_mirrors(root, errors)
             self.assertTrue(errors)
+
+    def test_role_mirrors_reject_unsupported_claude_color(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex = root / ".codex/agents/dal-reviewer.toml"
+            claude = root / ".claude/agents/dal-reviewer.md"
+            codex.parent.mkdir(parents=True)
+            claude.parent.mkdir(parents=True)
+            codex.write_text('name = "dal-reviewer"\ndescription = "Review"\ndeveloper_instructions = "Check code."\n')
+            claude.write_text("---\nname: dal-reviewer\ndescription: Review\nmodel: inherit\ncolor: violet\n---\n\nCheck code.\n")
+            errors = []
+            CHECK_DOCS.check_role_mirrors(root, errors)
+            self.assertTrue(any("unsupported Claude color" in error for error in errors), errors)
 
     def test_all_docs_cover_codex_skills_and_references(self):
         relative = {path.relative_to(CHECK_DOCS.ROOT).as_posix() for path in CHECK_DOCS.ALL_DOCS}
