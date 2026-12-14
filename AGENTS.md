@@ -14,9 +14,9 @@ routing, workflows, references, and durable outputs are owned under `.codex/`.
 - `.codex/agents/` registers named Derivatives Algorithms Library (DAL) specialists and owns
   their complete role contracts.
 - These TOMLs also own the shared DAL role contracts mirrored in Claude agent
-  bodies. External registrations such as Multica are not versioned in this repository
-  and must be synchronized separately when authorized. Preserve platform registration
-  metadata; synchronize other platforms only when the task authorizes those changes.
+  bodies. External registrations such as Multica are not versioned in this repository;
+  synchronize them separately when authorized. Preserve platform registration metadata,
+  and synchronize other platforms only when the task authorizes those changes.
 - `.codex/references/` owns reusable C++, test, review, performance, and Git conventions.
 - `.codex/skills/` owns reusable non-agent workflows for Git/PR packaging.
 - `.codex/artifacts/` owns active specifications, designs, API notes, critiques, reviews,

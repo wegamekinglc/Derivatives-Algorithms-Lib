@@ -20,6 +20,10 @@ import sys
 # instead of stalling the job to the GitHub Actions 6h cap.
 BENCHMARK_TIMEOUT_SECONDS = 600
 
+BENCHMARK_CONFIGURATION_KEYS = frozenset(
+    {"CMAKE_BUILD_TYPE", "CMAKE_CXX_COMPILER", "CMAKE_CXX_FLAGS", "BUILD_SHARED_LIBS"}
+)
+
 BENCHMARKS = (
     "tape_perf",
     "jacobian_perf",
@@ -86,26 +90,32 @@ def static_build(build_root: Path) -> bool:
     ) is not None
 
 
-def build_configuration(build_root: Path) -> dict[str, str]:
+def read_cmake_cache(build_root: Path) -> dict[str, str]:
     cache = build_root / "CMakeCache.txt"
     if not cache.is_file():
         return {}
     values = {}
     for line in cache.read_text(encoding="utf-8").splitlines():
-        if "=" in line and not line.startswith(("#", "//")):
-            key, value = line.split("=", 1)
+        if line.startswith(("#", "//")):
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
             values[key.split(":", 1)[0]] = value
+    return values
+
+
+def benchmark_configuration_key(key: str) -> bool:
+    return key in BENCHMARK_CONFIGURATION_KEYS or key.startswith("DAL_")
+
+
+def build_configuration(build_root: Path) -> dict[str, str]:
+    values = read_cmake_cache(build_root)
     build_type = values.get("CMAKE_BUILD_TYPE")
     if build_type is None:
         return {}
     if build_type != "Release":
         raise RuntimeError(f"benchmark build must be Release: {build_root}")
-    return {
-        key: value
-        for key, value in values.items()
-        if key in {"CMAKE_BUILD_TYPE", "CMAKE_CXX_COMPILER", "CMAKE_CXX_FLAGS", "BUILD_SHARED_LIBS"}
-        or key.startswith("DAL_")
-    }
+    return {key: value for key, value in values.items() if benchmark_configuration_key(key)}
 
 
 def configuration_drift(base: dict[str, str], head: dict[str, str]) -> dict[str, tuple[str, str]]:
