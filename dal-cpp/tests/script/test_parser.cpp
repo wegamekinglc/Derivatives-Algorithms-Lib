@@ -106,6 +106,12 @@ TEST(ScriptTest, TestParseAssign) {
     ASSERT_NEAR(toTest3->constVal_, 2.0, 1e-10);
 }
 
+
+TEST(ScriptTest, TestParseScientificNotationConstants) {
+    Parser_ parser;
+    ASSERT_NO_THROW(static_cast<void>(parser.Parse("x = 1e-7 + 2.5E+3")));
+}
+
 TEST(ScriptTest, TestParseLog) {
     Parser_ parser;
     String_ event = R"(

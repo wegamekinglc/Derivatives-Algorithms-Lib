@@ -240,6 +240,14 @@ TEST(DateTest, TestSupportedRangeEdges) {
     ASSERT_EQ(ToString(Date_(2149, 6, 5)), "2149-06-05");
 }
 
+TEST(DateTest, TestInvalidDateArithmeticRejects) {
+    Date_ invalid;
+    ASSERT_FALSE(invalid.IsValid());
+    ASSERT_THROW((void)invalid.AddDays(1), Dal::Exception_);
+    ASSERT_THROW(++invalid, Dal::Exception_);
+    ASSERT_THROW(--invalid, Dal::Exception_);
+}
+
 TEST(DateTest, TestAddDaysRejectsOverflow) {
     ASSERT_THROW((void)Minimum().AddDays(-1), Dal::Exception_);
     ASSERT_THROW((void)Minimum().AddDays(-2), Dal::Exception_);

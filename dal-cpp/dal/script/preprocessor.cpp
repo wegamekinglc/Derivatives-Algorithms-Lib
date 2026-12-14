@@ -183,8 +183,8 @@ namespace Dal::Script {
                     const auto definition = TrimVectorToken(event.second);
                     if (!definition.empty() && definition.front() == '[')
                         result.numericVectors_[desc] = ParseNumericVector(definition, row);
-                    else if (IsConstVariable(event.second))
-                        constVariables[desc] = String::ToDouble(event.second);
+                    else if (IsConstVariable(definition))
+                        constVariables[desc] = String::ToDouble(definition);
                     else
                         macros[desc] = event.second;
                 }

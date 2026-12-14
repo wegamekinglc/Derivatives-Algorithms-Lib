@@ -34,7 +34,7 @@ namespace Dal {
     }
 
     Vector_<Handle_<Storable_>> AuditorImp_::Find(const String_& key) const {
-        static const auto SECOND = GetSecond(*mine_->contents_.begin());
+        static const GetSecond_<Bag_::map_t::value_type> SECOND;
         Vector_<Handle_<Storable_>> ret_val;
         if (mode_ == AuditorMode_::Value_::SHOWING) {
             auto range = mine_->contents_.equal_range(key);

@@ -42,6 +42,28 @@ TEST(AnalyticsTest, TestBlackScholesAAD) {
     ASSERT_NEAR(Adjoint(T), 3.06047525, 1e-8);
 }
 
+
+TEST(AnalyticsTest, TestMertonUsesPoissonTail) {
+    constexpr double spot = 100.0, strike = 100.0, vol = 0.2, mat = 1.0;
+    constexpr double intensity = 10.0, mean_jump = -0.1, jump_std = 0.15;
+    const double price = Merton(spot, strike, vol, mat, intensity, mean_jump, jump_std);
+
+    const double jump_variance = jump_std * jump_std;
+    const double jump_drift = mean_jump + 0.5 * jump_variance;
+    const double compensation = intensity * (std::exp(jump_drift) - 1.0);
+    const double variance = vol * vol;
+    const double lambda = intensity * mat;
+    double expected = 0.0, probability = std::exp(-lambda);
+    for (size_t n = 0; n < 200; ++n) {
+        const double forward = spot * std::exp(n * jump_drift - compensation * mat);
+        const double term_vol = std::sqrt(variance + n * jump_variance / mat);
+        expected += probability * BlackScholes(forward, strike, term_vol, mat);
+        probability *= lambda / static_cast<double>(n + 1);
+    }
+    ASSERT_NEAR(price, expected, 1e-12 * std::max(1.0, std::abs(expected)));
+    ASSERT_THROW((void)Merton(spot, strike, vol, mat, 701.0, mean_jump, jump_std), Dal::Exception_);
+}
+
 TEST(AnalyticsTest, TestBachelier) {
     const auto vol = 22.0;
     const auto T = 2.0;

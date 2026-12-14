@@ -33,13 +33,14 @@ namespace Dal::MarketIvDetail {
         }
         struct Workspace_ {
             Vector_<> jac_, rank_, lower_, gradient_, step_, x_, candidate_, best_, prices_, trial_, bestPrices_, theta_, candidatePrices_;
+            Vector_<bool> blocked_;
             bool pricesValid_ = false;
             Workspace_(size_t q, size_t p)
                 : jac_(q * p), rank_(q * p), lower_(p * p), gradient_(p), step_(p), x_(p), candidate_(p), best_(p), prices_(q), trial_(q),
-                  bestPrices_(q), theta_(p), candidatePrices_(4 * q) {}
+                  bestPrices_(q), theta_(p), candidatePrices_(4 * q), blocked_(p) {}
             size_t BytesUsed() const {
                 return sizeof(*this) + Bytes(jac_) + Bytes(rank_) + Bytes(lower_) + Bytes(gradient_) + Bytes(step_) + Bytes(x_) + Bytes(candidate_) +
-                       Bytes(best_) + Bytes(prices_) + Bytes(trial_) + Bytes(bestPrices_) + Bytes(theta_) + Bytes(candidatePrices_);
+                       Bytes(best_) + Bytes(prices_) + Bytes(trial_) + Bytes(bestPrices_) + Bytes(theta_) + Bytes(candidatePrices_) + Bytes(blocked_);
             }
         };
         struct WorkLimit_ {};
@@ -100,6 +101,7 @@ namespace Dal::MarketIvDetail {
             }
             for (size_t j = 0; j < dimension; ++j) {
                 const bool blocked = GradientBlocked(d, *w, p - 2, j);
+                w->blocked_[j] = blocked;
                 if (blocked)
                     w->gradient_[j] = 0.;
                 norm = std::max(norm, std::abs(w->gradient_[j]));
@@ -136,7 +138,7 @@ namespace Dal::MarketIvDetail {
             for (size_t i = 0; i < dimension; ++i) {
                 for (size_t j = 0; j <= i; ++j) {
                     double value = 0.;
-                    if (w->gradient_[i] != 0. && w->gradient_[j] != 0.)
+                    if (!w->blocked_[i] && !w->blocked_[j])
                         for (size_t row = 0; row < d.quotes_.size(); ++row)
                             value += w->jac_[row * p + i] * w->jac_[row * p + j];
                     value = DampedNormalElement(value, damping, i == j);

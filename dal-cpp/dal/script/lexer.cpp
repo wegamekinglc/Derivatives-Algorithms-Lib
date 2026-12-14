@@ -16,9 +16,26 @@ namespace Dal::Script {
         }
         bool IsSpace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
 
+        bool IsDigit(char c) {
+            const auto byte = static_cast<unsigned char>(c);
+            return byte >= '0' && byte <= '9';
+        }
+
         size_t WordEnd(const String_& str, size_t start) {
-            while (start < str.size() && IsWord(str[start]))
-                ++start;
+            const size_t tokenStart = start;
+            const bool numeric = start < str.size() && (IsDigit(str[start]) || str[start] == '.');
+            while (start < str.size()) {
+                if (IsWord(str[start])) {
+                    ++start;
+                    continue;
+                }
+                if (numeric && (str[start] == '+' || str[start] == '-') && start > tokenStart &&
+                    (str[start - 1] == 'e' || str[start - 1] == 'E') && start + 1 < str.size() && IsDigit(str[start + 1])) {
+                    ++start;
+                    continue;
+                }
+                break;
+            }
             return start;
         }
 

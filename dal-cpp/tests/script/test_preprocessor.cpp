@@ -29,6 +29,15 @@ TEST(ScriptPreprocessorTest, TestConstVariableDefinition) {
     ASSERT_TRUE(result.events_.empty());
 }
 
+
+TEST(ScriptPreprocessorTest, TestConstVariableDefinitionTrimsWhitespace) {
+    Preprocessor_ preprocessor;
+    auto result = preprocessor.Process({{Cell_("STRIKE"), " 110.0 "}});
+    ASSERT_EQ(result.constVariables_.size(), 1);
+    ASSERT_NEAR(result.constVariables_.at("STRIKE"), 110.0, 1e-10);
+    ASSERT_TRUE(result.events_.empty());
+}
+
 TEST(ScriptPreprocessorTest, TestNumericVectorDefinition) {
     Vector_<Cell_> dates = {Cell_("STRIKES"), Cell_(Date_(2026, 10, 1))};
     Vector_<String_> events = {"[100, 120, 150]", "pay PAYS STRIKES[1]"};

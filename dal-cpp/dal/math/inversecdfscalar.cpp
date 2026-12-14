@@ -55,7 +55,9 @@ namespace Dal {
 
         if (polish) {
             const double err = NCDF(z, precise) - x;
-            z -= err * M_SQRT_2_PI * std::exp(std::min(8.0, 0.5 * Square(z)));
+            const double exponent = 0.5 * Square(z);
+            if (std::isfinite(z) && std::isfinite(err) && exponent <= 700.0)
+                z -= err * M_SQRT_2_PI * std::exp(exponent);
         }
         return z;
     }

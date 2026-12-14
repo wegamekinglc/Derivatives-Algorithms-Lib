@@ -7,6 +7,8 @@
 #include <numeric>
 #include <type_traits>
 
+#include <dal/utilities/exceptions.hpp>
+
 #include <dal/math/matrix/matrixs.hpp>
 #include <dal/math/operators.hpp>
 #include <dal/math/simdkernels.hpp>
@@ -40,6 +42,7 @@ namespace Dal {
     } // namespace NumericsDetail
 
     template <class C1_, class C2_> auto InnerProduct(const C1_& src1, const C2_& src2) {
+        REQUIRE(src1.size() == src2.size(), "InnerProduct: input sizes must match");
         if constexpr (NumericsDetail::IS_CONTIGUOUS_DOUBLE<C1_> && NumericsDetail::IS_CONTIGUOUS_DOUBLE<C2_>) {
             return Math::Dot(Math::DoubleData(src1), Math::DoubleData(src2), src1.size());
         } else {

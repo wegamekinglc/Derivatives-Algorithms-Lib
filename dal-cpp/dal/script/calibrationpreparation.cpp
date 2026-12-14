@@ -4,6 +4,7 @@
 
 #include <map>
 #include <mutex>
+#include <optional>
 
 #include <dal/calibration/validation_internal.hpp>
 #include <dal/currency/currencydata.hpp>
@@ -936,13 +937,22 @@ namespace Dal {
         String_ cacheKey;
         if (cache) {
             cacheKey = PreparationCacheKey(*instrument, measureId, result.contextIdentity_, options);
-            std::lock_guard<std::mutex> lock(cache->impl_->mutex_);
-            const auto found = cache->impl_->plans_.find(Bytes(cacheKey));
-            if (found != cache->impl_->plans_.end()) {
-                auto cached = found->second;
-                cached.instrument_ = instrument;
-                cached.measure_ = result.measure_;
-                return cached;
+            std::optional<PreparedCalibrationInstrument_> cached;
+            {
+                std::lock_guard<std::mutex> lock(cache->impl_->mutex_);
+                const auto found = cache->impl_->plans_.find(Bytes(cacheKey));
+                if (found != cache->impl_->plans_.end())
+                    cached = found->second;
+            }
+            if (cached) {
+                try {
+                    cached->RequireCompatible(instrument, context);
+                    cached->instrument_ = instrument;
+                    cached->measure_ = result.measure_;
+                    return *cached;
+                } catch (const CalibrationError_&) {
+                    // The descriptor-specific context can change without changing the generic cache key.
+                }
             }
         }
         HeaderContext(context, spec.header_, d);

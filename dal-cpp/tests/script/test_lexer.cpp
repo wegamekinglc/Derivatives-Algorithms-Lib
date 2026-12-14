@@ -40,6 +40,15 @@ TEST(ScriptLexerTest, TestTokenizeAssignment) {
     ASSERT_EQ(tokens[2], "2");
 }
 
+
+TEST(ScriptLexerTest, TestScientificNotationTokens) {
+    const auto tokens = Tokenize("1e-7 + 2.5E+3 - .5e-2");
+    Vector_<String_> expected = {"1e-7", "+", "2.5E+3", "-", ".5e-2"};
+    ASSERT_EQ(tokens.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        ASSERT_EQ(tokens[i], expected[i]);
+}
+
 TEST(ScriptLexerTest, TestTokenizeOperatorsAndParens) {
     auto tokens = Tokenize("MAX(spot()-K,0.0)");
     Vector_<String_> expected = {"MAX", "(", "spot", "(", ")", "-", "K", ",", "0.0", ")"};

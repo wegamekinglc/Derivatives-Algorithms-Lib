@@ -566,6 +566,25 @@ TEST(CalibrationPreparationTest, TestGeneralMcBindingAndActualLiborConventionInv
     ASSERT_NE(plan.ContextIdentity(), PrepareCalibrationInstrument(instrument, "Price", context, GeneralMcOptions()).ContextIdentity());
 }
 
+
+TEST(CalibrationPreparationTest, TestCacheRevalidatesDescriptorContext) {
+    struct Restore_ {
+        DayBasis_ saved_ = Ccy::Conventions::LiborDayBasis()(Ccy_("USD"));
+        ~Restore_() { Ccy::Conventions::LiborDayBasis().XWrite()(Ccy_("USD"), saved_); }
+    } restore;
+    const auto instrument = Instrument(AverageSpec());
+    const auto context = GaussianContext();
+    const auto cache = std::make_shared<CalibrationPreparationCache_>();
+    const auto original = PrepareCalibrationInstrument(instrument, "Price", context, GeneralMcOptions(), cache);
+
+    const auto changed = restore.saved_ == DayBasis_("ACT_360") ? DayBasis_("ACT_365F") : DayBasis_("ACT_360");
+    Ccy::Conventions::LiborDayBasis().XWrite()(Ccy_("USD"), changed);
+    const auto refreshed = PrepareCalibrationInstrument(instrument, "Price", context, GeneralMcOptions(), cache);
+    ASSERT_NE(original.ContextIdentity(), refreshed.ContextIdentity());
+    ASSERT_NO_THROW(refreshed.RequireCompatible(instrument, context));
+    ASSERT_EQ(refreshed.PlanIdentity(), PrepareCalibrationInstrument(instrument, "Price", context, GeneralMcOptions()).PlanIdentity());
+}
+
 TEST(CalibrationPreparationTest, TestLegacyEmptyFixingSeriesKeepsIdentity) {
     const auto instrument = Instrument();
     const auto context = Context();

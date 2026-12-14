@@ -76,6 +76,20 @@ TEST(AADTapeTest, TestRepeatedClearAndRecord) {
     }
 }
 
+TEST(AADTapeTest, TestModeChangeRejectsLiveNodes) {
+    auto* tape = Dal::AAD::Tape();
+    Dal::AAD::Clear(*tape);
+    const auto mode = Dal::AAD::SetNumResultsForAAD(false, 1);
+
+    Number_ x = 1.0;
+    PutOnTape(x);
+    ASSERT_THROW(static_cast<void>(Dal::AAD::SetNumResultsForAAD(true, 2)), Dal::Exception_);
+    ASSERT_THROW(static_cast<void>(Dal::AAD::SetNumResultsForAAD(false, 2)), Dal::Exception_);
+    ASSERT_NO_THROW(static_cast<void>(Dal::AAD::SetNumResultsForAAD(false, 1)));
+
+    Dal::AAD::Clear(*tape);
+}
+
 TEST(AADTapeTest, TestZeroAdjointsAcrossFullBlocksAndPartialTail) {
     for (const bool multi : {false, true}) {
         Tape_ tape(false);

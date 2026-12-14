@@ -204,7 +204,7 @@ namespace Dal {
             x->Resize(n);
             for (int ii = n - 1; ii >= 0; --ii) {
                 double residual = b[ii];
-                for (int jj = max(n - 1, ii + val.nBelow_); jj > ii; --jj)
+                for (int jj = min(n - 1, ii + val.nBelow_); jj > ii; --jj)
                     residual -= (*x)[jj] * val(jj, ii);
                 REQUIRE(!IsZero(val(ii, ii)), "Overflow in banded L-solve");
                 (*x)[ii] = residual / val(ii, ii);
@@ -216,7 +216,7 @@ namespace Dal {
             BandElements_ val_;
 
         public:
-            explicit BandedCholesky_(const BandElements_& llt) : val_(llt.view_.Rows(), llt.nBelow_, 0) {
+            explicit BandedCholesky_(const BandElements_& llt) : val_(llt.view_.Rows(), 0, llt.nBelow_) {
                 static const double SMALL = 1.0e-11;
                 REQUIRE(llt.view_.Cols() == 2 * llt.nBelow_ + 1, "Cols should be 2 * nBelow + 1");
                 const int n = llt.view_.Rows();
@@ -235,7 +235,7 @@ namespace Dal {
                             }
                         } else {
                             REQUIRE(residual > -SMALL, "Non-positive-definite matrix");
-                            val_.At(ii, ii) = std::sqrt(residual);
+                            val_.At(ii, ii) = std::sqrt(max(0.0, residual));
                         }
                     }
                 }
@@ -382,7 +382,7 @@ namespace Dal {
             auto pr = row.begin() + static_cast<int>(row.size() - v.size());
             for (auto pv = v.begin(); pv != v.end(); ++pv, ++pr) {
                 // rotation
-                const double save = *pr;
+                const double save = *pv;
                 *pv = c * (*pv) - s * (*pr);
                 *pr = c * (*pr) + s * save;
             }
@@ -400,6 +400,6 @@ namespace Dal {
     }
 
     void LowerBandAccumulator_::SolveRight(const Vector_<>& b, Vector_<>* x) const {
-        BandedLSolve(BandElements_(val_, val_.Cols() - 1), b, x);
+        BandedLTransposeSolve(BandElements_(val_, val_.Cols() - 1), b, x);
     }
 } // namespace Dal

@@ -67,6 +67,13 @@ TEST(NumericsTest, TestInnerProduct) {
     ASSERT_DOUBLE_EQ(val, 55.);
 }
 
+
+TEST(NumericsTest, TestInnerProductRejectsSizeMismatch) {
+    Vector_<> lhs{1.0, 2.0, 3.0};
+    Vector_<> short_rhs{1.0, 2.0};
+    ASSERT_THROW(static_cast<void>(InnerProduct(lhs, short_rhs)), Exception_);
+}
+
 TEST(NumericsTest, TestL1Normalized) {
     Vector_<> s = {-1., 2., -3., 4., -5.};
     auto val = Vector::L1Normalized(s);

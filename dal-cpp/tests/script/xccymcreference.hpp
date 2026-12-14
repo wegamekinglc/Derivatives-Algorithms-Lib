@@ -40,7 +40,7 @@ namespace Dal::TestXccyMc {
         {"sigma:EUR/USD:2027-10-21", -37.521315278267657, -37.521315278267657},
         {"sigma:EUR/USD:2029-10-20", 3.7406930253772797, 3.7406930253772797},
     }};
-    inline constexpr double PWC_PRICE = -16.114788017042322;
+    inline constexpr double PWC_PRICE = -16.114788016927125;
     inline constexpr std::array<NativeReference_, 10> PWC_NATIVE{{
         {"fxspot:EUR/USD", -208.6851492196848, -208.6851492196848},
         {"logdf:USD:OIS:2029-10-20", 37.536249660567897, 37.536249660567897},

@@ -33,6 +33,25 @@ TEST(SpecialFunctionsTest, TestNCDF) {
         ASSERT_NEAR(x[i], z[i], 1e-6);
 }
 
+
+TEST(SpecialFunctionsTest, TestFastTailsUseTheAccurateCdf) {
+    for (const double z : {-3.8, -4.0, -5.0, -6.0}) {
+        const double fast = NCDF(z, false);
+        const double precise = NCDF(z, true);
+        ASSERT_TRUE(std::isfinite(fast));
+        ASSERT_LE(std::abs(fast - precise), 1e-15 + 1e-12 * precise);
+    }
+}
+
+TEST(SpecialFunctionsTest, TestPolishedFastInverseMatchesPreciseTails) {
+    for (const double probability : {1e-4, 1e-6, 1e-12, 0.5, 1.0 - 1e-12}) {
+        const double polished = InverseNCDF(probability, false, true);
+        const double precise = InverseNCDF(probability, true, true);
+        ASSERT_TRUE(std::isfinite(polished));
+        ASSERT_NEAR(polished, precise, 1e-9);
+    }
+}
+
 TEST(SpecialFunctionsTest, TestInverseNCDFPublishedQuantiles) {
     struct Quantile_ {
         double probability_;

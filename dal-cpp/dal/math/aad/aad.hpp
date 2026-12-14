@@ -34,6 +34,9 @@ namespace Dal::AAD {
         REQUIRE(numResults > 0 && numResults <= ADJ_SIZE, "SetNumResultsForAAD: numResults out of range");
         RequireRecordingModeChangeAllowed();
         Tape_* tape = Tape();
+        REQUIRE((tape->multi_ == multi && tape->numAdj_ == numResults) ||
+                    (tape->nodes_.OccupiedSlots() == 0 && !tape->HasReverseEventState()),
+                "SetNumResultsForAAD: mode must be selected before recording nodes");
         bool oldMulti = tape->multi_;
         size_t oldNumAdj = tape->numAdj_;
         tape->multi_ = multi;

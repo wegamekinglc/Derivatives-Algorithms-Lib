@@ -105,7 +105,14 @@ namespace Dal::AAD {
         Matrix_<> directions(static_cast<int>(plan.ColorCount()), static_cast<int>(plan.Inputs()), 0.0);
         for (size_t first = 0; first < plan.ColorCount(); first += identity.width_) {
             const auto count = std::min(identity.width_, plan.ColorCount() - first);
-            recording->ClearAdjoints();
+            if (first == 0)
+                recording->ClearAdjoints();
+            else {
+                for (const auto& input : inputs)
+                    NativeOperations_::ClearSeeds(input);
+                for (const auto& output : outputs)
+                    NativeOperations_::ClearSeeds(output);
+            }
             SeedColors(plan, outputs, first, count);
             recording->Reverse();
             HarvestColors(inputs, first, count, &directions);
