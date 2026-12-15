@@ -137,57 +137,64 @@ namespace Dal {
             }
         };
 
-        class BasisSwapRate_ : public YCInstrument_::Rate_ {
+        struct BasisCashflows_ {
             Date_ tradeDate_;
-            Vector_<CouponPeriod_> spreadPeriods_;
-            Vector_<CouponPeriod_> referencePeriods_;
-            RateIndexConvention_ spreadIndexConvention_;
-            RateIndexConvention_ referenceIndexConvention_;
+            RateIndexConvention_ spread_, reference_;
+            Vector_<CouponPeriod_> spreadPeriods_, referencePeriods_;
+
+            explicit BasisCashflows_(const BasisSwap_& swap)
+                : tradeDate_(swap.TradeDate()), spread_(swap.SpreadIndexConvention()), reference_(swap.ReferenceIndexConvention()) {
+                const auto [start, end] = swap.TimeSpan();
+                spreadPeriods_ = BuildLegPeriods<CouponPeriod_>(start, end, swap.SpreadLegConvention(), spread_.fixingLag_, spread_.fixingHolidays_);
+                referencePeriods_ =
+                    BuildLegPeriods<CouponPeriod_>(start, end, swap.ReferenceLegConvention(), reference_.fixingLag_, reference_.fixingHolidays_);
+            }
+
+            template <class T_>
+            T_ Rate(const Tape::DiscountCurve_<T_>& discount,
+                    const Tape::DiscountCurve_<T_>& spreadForecast,
+                    const Tape::DiscountCurve_<T_>& referenceForecast) const {
+                T_ spreadPv(0.), annuity(0.), referencePv(0.);
+                for (const auto& period : spreadPeriods_) {
+                    const auto& s = period.schedule_;
+                    const T_ rate = Tape::ForwardRate(spreadForecast, s.accrualStart_, s.accrualEnd_, spread_.dayBasis_, s.dayCountContext_);
+                    const T_ df = discount(tradeDate_, s.paymentDate_);
+                    spreadPv += rate * static_cast<double>(period.accrual_.dcf_) * df;
+                    annuity += static_cast<double>(period.accrual_.dcf_) * df;
+                }
+                REQUIRE(AAD::Value(annuity) > 0., "Basis swap pricing requires positive spread-leg annuity");
+                for (const auto& period : referencePeriods_) {
+                    const auto& s = period.schedule_;
+                    const T_ rate = Tape::ForwardRate(referenceForecast, s.accrualStart_, s.accrualEnd_, reference_.dayBasis_, s.dayCountContext_);
+                    referencePv += rate * static_cast<double>(period.accrual_.dcf_) * discount(tradeDate_, s.paymentDate_);
+                }
+                return (referencePv - spreadPv) / annuity;
+            }
+        };
+
+        class BasisSwapRate_ : public YCInstrument_::Rate_ {
+            BasisCashflows_ flows_;
             Handle_<YieldCurve_> fallback_;
+
         public:
-            BasisSwapRate_(const Date_& tradeDate,
-                           const Vector_<CouponPeriod_>& spreadPeriods,
-                           const Vector_<CouponPeriod_>& referencePeriods,
-                           const RateIndexConvention_& spreadIndexConvention,
-                           const RateIndexConvention_& referenceIndexConvention,
-                           const Handle_<YieldCurve_>& fallback)
-                : tradeDate_(tradeDate),
-                  spreadPeriods_(spreadPeriods),
-                  referencePeriods_(referencePeriods),
-                  spreadIndexConvention_(spreadIndexConvention),
-                  referenceIndexConvention_(referenceIndexConvention),
-                  fallback_(fallback) {}
+            BasisSwapRate_(const BasisSwap_& swap, const Handle_<YieldCurve_>& fallback) : flows_(swap), fallback_(fallback) {}
 
             double operator()(const YieldCurve_& yc) const override {
-                const DiscountCurve_& discount = ResolveDiscountCurve(yc, fallback_, spreadIndexConvention_.collateral_);
-                const DiscountCurve_& spreadForecast = ResolveForecastCurve(yc, fallback_, spreadIndexConvention_);
-                const DiscountCurve_& referenceForecast = ResolveForecastCurve(yc, fallback_, referenceIndexConvention_);
+                const auto& discount = ResolveDiscountCurve(yc, fallback_, flows_.spread_.collateral_);
+                const auto& spread = ResolveForecastCurve(yc, fallback_, flows_.spread_);
+                return flows_.Rate(discount, spread, ResolveForecastCurve(yc, fallback_, flows_.reference_));
+            }
+        };
 
-                double spreadBasePv = 0.0;
-                double spreadAnnuity = 0.0;
-                for (const auto& period : spreadPeriods_) {
-                    const double fixing = Tape::ForwardRate<double>(spreadForecast,
-                                                                    period.schedule_.accrualStart_,
-                                                                    period.schedule_.accrualEnd_,
-                                                                    spreadIndexConvention_.dayBasis_,
-                                                                    period.schedule_.dayCountContext_);
-                    const double df = discount(tradeDate_, period.schedule_.paymentDate_);
-                    spreadBasePv += fixing * period.accrual_.dcf_ * df;
-                    spreadAnnuity += period.accrual_.dcf_ * df;
-                }
-                REQUIRE(spreadAnnuity > 0.0, "Basis swap pricing requires positive spread-leg annuity");
+        template <class T_> class JointBasisSwapRate_ : public Tape::JointRate_<T_> {
+            BasisCashflows_ flows_;
 
-                double referencePv = 0.0;
-                for (const auto& period : referencePeriods_) {
-                    const double fixing = Tape::ForwardRate<double>(referenceForecast,
-                                                                    period.schedule_.accrualStart_,
-                                                                    period.schedule_.accrualEnd_,
-                                                                    referenceIndexConvention_.dayBasis_,
-                                                                    period.schedule_.dayCountContext_);
-                    referencePv += fixing * period.accrual_.dcf_ * discount(tradeDate_, period.schedule_.paymentDate_);
-                }
+        public:
+            explicit JointBasisSwapRate_(const BasisSwap_& swap) : flows_(swap) {}
 
-                return (referencePv - spreadBasePv) / spreadAnnuity;
+            T_ operator()(const Tape::JointCurveBlock_<T_>& block) const override {
+                return flows_.Rate(block.Discount(flows_.spread_.collateral_), Tape::ForecastCurve(block, flows_.spread_),
+                                   Tape::ForecastCurve(block, flows_.reference_));
             }
         };
 
@@ -440,15 +447,18 @@ namespace Dal {
     namespace Tape {
         template <class T_>
         Handle_<JointRate_<T_>> ProjectionRateAt(const YCInstrument_& inst) {
-            return VisitRate(
-                inst,
-                [](const Deposit_& d) { return d.PrecomputeProjectionT<T_>(); },
-                [](const FRA_& f) { return f.PrecomputeProjectionT<T_>(); },
-                [](const Future_& fu) { return fu.PrecomputeProjectionT<T_>(); },
-                [](const Swap_& s) { return s.PrecomputeProjectionT<T_>(); });
+            auto rate = VisitRate(
+                inst, [](const Deposit_& d) { return d.PrecomputeProjectionT<T_>(); }, [](const FRA_& f) { return f.PrecomputeProjectionT<T_>(); },
+                [](const Future_& fu) { return fu.PrecomputeProjectionT<T_>(); }, [](const Swap_& s) { return s.PrecomputeProjectionT<T_>(); });
+            if (!rate) {
+                if (const auto* basis = dynamic_cast<const BasisSwap_*>(&inst))
+                    rate.reset(new JointBasisSwapRate_<T_>(*basis));
+            }
+            return rate;
         }
 
         template Handle_<JointRate_<Dal::AAD::Number_>> ProjectionRateAt<Dal::AAD::Number_>(const YCInstrument_&);
+        template Handle_<JointRate_<double>> ProjectionRateAt<double>(const YCInstrument_&);
     } // namespace Tape
 
     OISSwap_::OISSwap_(const Date_& tradeDate,
@@ -488,22 +498,7 @@ namespace Dal {
     pair<Date_, Date_> BasisSwap_::TimeSpan() const { return {start_, maturity_}; }
 
     Handle_<YCInstrument_::Rate_> BasisSwap_::Precompute(const Handle_<YieldCurve_>& funding_yc) const {
-        const auto spreadPeriods = BuildLegPeriods<CouponPeriod_>(start_,
-                                                   maturity_,
-                                                   spreadLegConvention_,
-                                                   spreadIndexConvention_.fixingLag_,
-                                                   spreadIndexConvention_.fixingHolidays_);
-        const auto referencePeriods = BuildLegPeriods<CouponPeriod_>(start_,
-                                                      maturity_,
-                                                      referenceLegConvention_,
-                                                      referenceIndexConvention_.fixingLag_,
-                                                      referenceIndexConvention_.fixingHolidays_);
-        return Handle_<Rate_>(new BasisSwapRate_(tradeDate_,
-                                                 spreadPeriods,
-                                                 referencePeriods,
-                                                 spreadIndexConvention_,
-                                                 referenceIndexConvention_,
-                                                 funding_yc));
+        return Handle_<Rate_>(new BasisSwapRate_(*this, funding_yc));
     }
 
     STIR_::STIR_(const Date_& today,

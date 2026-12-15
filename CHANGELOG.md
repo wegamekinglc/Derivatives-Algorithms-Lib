@@ -18,6 +18,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-16
 
+- Allow [two-tenor basis quotes in joint curve calibration](docs/yield-curves/joint-quote-risk.md#three-curve-basis-example)
+  with analytic and bumped derivatives. Compare native quote DV01 with a
+  three-stage Script Engine refit in `joint_basis_script`.
 - Correct [MTM cross-currency principal exchanges](docs/ccy-curves/pricing-calibration.md#cashflow-and-notional-modes)
   across native, script and Gaussian valuation. This changes prices, spreads
   and calibrated curves. Re-export MTM scripts that used the opposite reset sign.

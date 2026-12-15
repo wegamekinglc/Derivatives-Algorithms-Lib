@@ -59,54 +59,14 @@ namespace Dal {
             return Dal::BuildGuessSlice(decl, definition, spec.initialGuess_, String_("Joint curve declaration ") + decl.curveName_);
         }
 
-        [[nodiscard]] bool IsSupportedInstrumentType(const YCInstrument_& inst) {
-            // OISSwap_ inherits Swap_, so VisitRate routes it to the Swap_ arm.
-            return VisitRate(
-                inst, [](const Deposit_&) { return true; }, [](const FRA_&) { return true; }, [](const Future_&) { return true; },
-                [](const Swap_&) { return true; });
-        }
-
-        bool InstrumentEligibleForAnalyticJacobian(const YCInstrument_& inst, bool onDiscountDeclaration) {
-            const RateIndexConvention_* convPtr = FloatConventionOf(inst);
-            if (!convPtr) {
-                NOTICE("Joint AAD Jacobian: unsupported instrument type (no float convention); falling back to bumped");
-                return false;
-            }
-            const RateIndexConvention_& conv = *convPtr;
-            if (IsSupportedInstrumentType(inst)) {
-                if (onDiscountDeclaration && conv.useProjectionCurve_) {
-                    const String_ msg = String_("Joint AAD Jacobian requires discount-declaration instruments to forecast off "
-                                                "the discount curve; instrument '") +
-                                        inst.Name() + "' projects (useProjectionCurve_ == true), falling back to bumped";
-                    NOTICE(msg);
-                    return false;
-                }
-                return true;
-            }
-            {
-                const String_ msg = String_("Joint AAD Jacobian has no templated rate for instrument '") + inst.Name() +
-                                    "' in this declaration; falling back to bumped";
-                NOTICE(msg);
-            }
-            return false;
-        }
-
         bool JointSpecEligibleForAnalyticJacobian(const JointMultiCurveCalibrationSpec_* spec, const std::vector<CurveSlot_>* slots) {
             REQUIRE(spec && slots, "JointSpecEligibleForAnalyticJacobian: null spec/slots");
-            if (!HasAct365FLiborBasis(spec->liborBasis_)) {
-                NOTICE("Joint AAD Jacobian requires liborBasis_ == ACT_365F; falling back to bumped");
-                return false;
+            const auto reason = JointCalibrationInternal::AnalyticIneligibilityReason(InternalSpec(*spec), *slots);
+            if (!reason.empty()) {
+                const String_ message = reason + "; falling back to bumped";
+                NOTICE(message);
             }
-            for (int d = 0; d < static_cast<int>(slots->size()); ++d) {
-                const CurveSlot_& slot = (*slots)[d];
-                const JointCurveDeclaration_& decl = spec->curves_[slot.curveIndex_];
-                const bool onDiscountDecl = decl.calibrateDiscountCurve_;
-                for (int i = 0; i < slot.nInstruments_; ++i) {
-                    if (!InstrumentEligibleForAnalyticJacobian(*slot.instruments_[i], onDiscountDecl))
-                        return false;
-                }
-            }
-            return true;
+            return reason.empty();
         }
 
         class JointResidualFunction_ : public Underdetermined::Function_ {

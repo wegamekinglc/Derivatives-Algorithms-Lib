@@ -47,6 +47,7 @@ set(DAL_EXAMPLE_TARGETS
     euribor3m_curve
     interpolate_curve
     joint_multi_curve_calibration
+    joint_basis_script
     nanoql_multi_curve
     quote_risk
     strict_curve_routing

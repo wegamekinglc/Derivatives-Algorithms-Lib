@@ -250,6 +250,41 @@ TEST(XccyJointJacobianTest, TestMalformedInternalPlanGetsInstrumentSpecificAnaly
     ASSERT_NE(reason.find("second domestic period"), String_::npos) << reason;
 }
 
+TEST(XccyJointJacobianTest, TestDomesticTenorBasisQuoteUsesBothForwardSlots) {
+    auto spec = MakeFixture().spec_;
+    const Date_ today = spec.valuationTime_.Date();
+    auto six = spec.domestic_.curves_[1];
+    six.curveName_ = "usd_6m";
+    six.targetTenor_ = PeriodLength_("6M");
+    auto reference = Index(true);
+    reference.forecastTenor_ = six.targetTenor_;
+    RateLegConvention_ quarterly;
+    quarterly.paymentFrequency_ = PeriodLength_("3M");
+    quarterly.dayBasis_ = DayBasis::Act365F();
+    auto semiannual = quarterly;
+    semiannual.paymentFrequency_ = six.targetTenor_;
+    for (auto& instrument : six.instruments_) {
+        const auto end = instrument->TimeSpan().second;
+        instrument.reset(new BasisSwap_(today, today, end, .0012, Index(true), quarterly, reference, semiannual));
+    }
+    spec.domestic_.curves_.push_back(six);
+    const auto fit = CalibrateJointXccyMarket(spec);
+    ASSERT_TRUE(fit.converged_);
+    ASSERT_EQ(fit.jacobianAtSolution_.Rows(), 12);
+    ASSERT_EQ(fit.jacobianAtSolution_.Cols(), 12);
+    ASSERT_LT(fit.jacobianAtSolution_(4, 2), 0.);
+    ASSERT_GT(fit.jacobianAtSolution_(4, 4), 0.);
+    JointXccyCalibrationOptions_ options;
+    options.jacobianMode_ = CurveJacobianMode_::Value_::BUMPED;
+    const auto bumped = CalibrateJointXccyMarket(spec, options);
+    const auto& analyticCurve = fit.domesticCurveBlock_->Forward(six.targetTenor_, six.targetCollateral_);
+    const auto& bumpedCurve = bumped.domesticCurveBlock_->Forward(six.targetTenor_, six.targetCollateral_);
+    for (const auto& instrument : six.instruments_) {
+        const auto end = instrument->TimeSpan().second;
+        ASSERT_NEAR(analyticCurve(today, end), bumpedCurve(today, end), 1.e-9);
+    }
+}
+
 TEST(XccyJointJacobianTest, TestEveryValidPlanModeRemainsAvailableInAnalyticAndBumped) {
     const Vector_<XccyNotionalMode_> modes = {
         XccyNotionalMode_::Value_::FIXED,
