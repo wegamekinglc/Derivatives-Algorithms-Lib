@@ -53,8 +53,9 @@ product. Default-valued instruments share that immutable tree; an instrument
 with different effective values owns a separately parsed tree. Only this
 read-only structure is shared, never evaluator or AAD state. Each newly prepared
 plan still performs whole-tree guards, structural admission and complete context
-identity checks. Public `Product()` and all MC preparation and execution continue
-to build fresh mutable trees.
+identity checks. Read-only lowering and verification paths reuse this shared tree.
+Public `Product()` and all MC preparation and execution continue to build fresh
+mutable trees.
 
 ## Structural preparation
 

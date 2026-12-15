@@ -27,6 +27,10 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-15
 
+- Prepare natural-cubic and mixed log-DF curvatures for passive and tape-active
+  curves with bounded storage, so active log-DF and zero-rate queries no longer
+  materialize dense weight rows; XCCY verification reuses the parsed calibration
+  product.
 - Correct banded transpose solves and accumulator rotations, guard AAD mode changes
   while nodes are live, use accurate normal tails, adapt the Merton Poisson sum,
   reject invalid numeric/date inputs and stale calibration cache entries, and

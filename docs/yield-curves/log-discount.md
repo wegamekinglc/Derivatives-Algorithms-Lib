@@ -96,15 +96,15 @@ h_{i-1}\ell''_{i-1}+2(h_{i-1}+h_i)\ell''_i+h_i\ell''_{i+1}
 $$
 
 with $h_i=\tau_{i+1}-\tau_i$ and $\ell''_0=\ell''_{N-1}=0$.
-The weight geometry solves this system for each unit ordinate. The resulting
+The generic weight geometry solves this system for each unit ordinate. The resulting
 dense second-derivative map depends only on the passive abscissae and can be
 reused after every ordinate change.
 
-A passive `DiscountLogDF_` solves directly for its stored ordinates. It keeps
-the elimination factors and knot curvatures, using $O(N)$ storage. Each
-query locates one interval by binary search and uses only its two endpoint
-values and curvatures. The weighted sum and this local formula are
-mathematically equivalent and can round differently.
+`DiscountLogDF_` and `DiscountZeroRate_` instead use the prepared log-DF path for
+both passive and tape-active ordinates. It keeps the elimination factors and knot
+curvatures, using $O(N)$ storage. Each query locates one interval by binary
+search and uses only its two endpoint values and curvatures. The weighted sum
+and this local formula are mathematically equivalent and can round differently.
 
 ### Mixed
 
@@ -166,10 +166,11 @@ log-DF declaration contributes its future-node log discount factors in date orde
 
 Calibration registers the flat free-parameter vector, opens the recording, and builds
 the typed curve through the common `BuildDiscountCurveT` factory. Every queried log
-discount factor is the typed weighted sum above, so a reverse sweep returns
-$\partial r_i/\partial\ell_j$ directly. Exact structural zeros are retained for
-log-linear queries that do not touch later nodes; natural-cubic and mixed-tail rows may
-be dense because their mathematical support is global.
+discount factor is evaluated from the prepared knot curvatures and the two local
+endpoint ordinates, so a reverse sweep returns $\partial r_i/\partial\ell_j$ without
+materializing a dense weight row. Exact structural zeros are retained for log-linear
+queries that do not touch later nodes; natural-cubic and mixed-tail rows may still be
+dense because their mathematical support is global.
 
 The base type is independently templated:
 
@@ -180,9 +181,10 @@ The base type is independently templated:
 Consequently a base-layered log-DF forward declaration carries cross-curve sensitivities
 to its discount declaration just like PWC and PWL forward declarations.
 
-`ApplyDX` changes only free ordinates `logDF_[1..]`. The geometry stays
-fixed. A passive curve recomputes cubic curvatures in its existing buffers
-over the full grid or the mixed tail. Clones keep independent buffers.
+`ApplyDX` changes only free ordinates `logDF_[1..]`. The interpolation geometry and
+elimination factors stay fixed. Every curve recomputes cubic curvatures in its
+existing buffers over the full grid or the mixed tail; passive and active curves
+therefore share the same update path. Clones keep independent buffers.
 
 ## Persistence
 

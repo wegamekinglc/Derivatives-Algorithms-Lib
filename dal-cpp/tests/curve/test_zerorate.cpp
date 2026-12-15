@@ -273,6 +273,81 @@ TEST(ZeroRateCurveTest, TestActiveNodeAndOffNodeAdjointsMatchMappedChainRule) {
     AAD::Clear(*tape);
 }
 
+TEST(ZeroRateCurveTest, TestActiveQueryTapeNodesDoNotGrowWithNodeCount) {
+    auto* tape = AAD::Tape();
+    const Date_ query = ANCHOR.AddDays(75);
+    const auto queryNodes = [&](int futureNodes) {
+        AAD::Clear(*tape);
+        Vector_<Date_> dates;
+        Vector_<> rates;
+        for (int i = 1; i <= futureNodes; ++i) {
+            dates.push_back(ANCHOR.AddDays(30 * i));
+            rates.push_back(0.01 + 0.0001 * i);
+        }
+        Vector_<AAD::Number_> activeRates(rates.size());
+        for (int i = 0; i < static_cast<int>(rates.size()); ++i)
+            activeRates[i] = rates[i];
+        const Tape::DiscountZeroRate_<AAD::Number_> active("active", "USD", ANCHOR, dates, activeRates, ACT_365F,
+                                                            LogDfScheme_::Value_::LOG_CUBIC_NATURAL);
+        const int before = tape->nodes_.Size();
+        AAD::Number_ value = active(ANCHOR, query);
+        const int after = tape->nodes_.Size();
+        (void)AAD::Value(value);
+        AAD::Clear(*tape);
+        return after - before;
+    };
+    ASSERT_LE(queryNodes(30), queryNodes(5) + 2);
+}
+
+TEST(ZeroRateCurveTest, TestActiveCurveApplyDxRefreshesPreparedCurvature) {
+    const Vector_<Date_> dates = FutureDates();
+    const Vector_<> rates = ZeroRates();
+    const Vector_<> bump{0.001, -0.002, 0.003, -0.004, 0.005};
+    const Vector_<Date_> queries{ANCHOR, Date_(2025, 6, 1), Date_(2029, 1, 15)};
+    auto* tape = AAD::Tape();
+    for (const LogDfScheme_ scheme : {LogDfScheme_::Value_::LOG_CUBIC_NATURAL, LogDfScheme_::Value_::MIXED}) {
+        AAD::Clear(*tape);
+        Vector_<AAD::Number_> activeRates(rates.size());
+        for (int i = 0; i < static_cast<int>(rates.size()); ++i)
+            activeRates[i] = rates[i];
+        Tape::DiscountZeroRate_<AAD::Number_> active("active", "USD", ANCHOR, dates, activeRates, ACT_365F, scheme);
+        active.ApplyDX(bump.begin(), 1.0);
+        Vector_<> expectedRates = rates;
+        for (int i = 0; i < static_cast<int>(expectedRates.size()); ++i)
+            expectedRates[i] += bump[i];
+        const Tape::DiscountZeroRate_<double> expected("expected", "USD", ANCHOR, dates, expectedRates, ACT_365F, scheme);
+        for (const auto& query : queries)
+            ASSERT_NEAR(AAD::Value(active(ANCHOR, query)), expected(ANCHOR, query), 1.0e-14) << "scheme=" << scheme.String();
+        AAD::Clear(*tape);
+    }
+}
+
+TEST(ZeroRateCurveTest, TestActiveCurveAcrossSchemesMatchesCentralDifference) {
+    const Vector_<Date_> dates = FutureDates();
+    const Vector_<> rates = ZeroRates();
+    const Date_ query(2025, 6, 1);
+    auto* tape = AAD::Tape();
+    for (const LogDfScheme_ scheme : {LogDfScheme_::Value_::LOG_LINEAR, LogDfScheme_::Value_::LOG_CUBIC_NATURAL,
+                                      LogDfScheme_::Value_::MIXED}) {
+        AAD::Clear(*tape);
+        Vector_<AAD::Number_> activeRates(rates.size());
+        for (int i = 0; i < static_cast<int>(rates.size()); ++i) {
+            activeRates[i] = rates[i];
+            AAD::PutOnTape(activeRates[i]);
+        }
+        AAD::NewRecording(*tape);
+        const Tape::DiscountZeroRate_<AAD::Number_> active("active", "USD", ANCHOR, dates, activeRates, ACT_365F, scheme);
+        AAD::Number_ value = active(ANCHOR, query);
+        AAD::Adjoint(value) = 1.0;
+        AAD::PropagateToStart(*tape);
+        for (int parameter = 0; parameter < static_cast<int>(rates.size()); ++parameter) {
+            const double expected = CentralDifference(dates, rates, scheme, query, parameter);
+            ASSERT_NEAR(AAD::AdjointValue(activeRates[parameter]), expected, 1.0e-8) << "scheme=" << scheme.String();
+        }
+        AAD::Clear(*tape);
+    }
+}
+
 TEST(ZeroRateCurveTest, TestActiveCurveWithPassiveAndActiveBasesPropagatesSensitivities) {
     auto* tape = AAD::Tape();
     AAD::Clear(*tape);

@@ -63,6 +63,34 @@ class BenchmarkRegressionTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "must be Release"):
                 BENCHMARKS.build_configuration(root / "base")
 
+    def test_build_configuration_normalizes_checkout_local_dal_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for side in ("base", "head"):
+                build = root / side
+                build.mkdir()
+                (build / "CMakeCache.txt").write_text(
+                    "CMAKE_BUILD_TYPE:STRING=Release\n"
+                    f"DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR:PATH=/checkout/{side}/rapidjson/include\n"
+                    "DAL_CPP_XAD_BENCHMARK_SOURCE:PATH=\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(
+                BENCHMARKS.configuration_drift(BENCHMARKS.build_configuration(root / "base"), BENCHMARKS.build_configuration(root / "head")),
+                {},
+            )
+
+            (root / "head/CMakeCache.txt").write_text(
+                "CMAKE_BUILD_TYPE:STRING=Release\n"
+                "DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR:PATH=/checkout/head/rapidjson/include\n"
+                "DAL_CPP_XAD_BENCHMARK_SOURCE:PATH=/checkout/xad\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                BENCHMARKS.configuration_drift(BENCHMARKS.build_configuration(root / "base"), BENCHMARKS.build_configuration(root / "head")),
+                {"DAL_CPP_XAD_BENCHMARK_SOURCE": ("<unset>", "<set>")},
+            )
+
     def test_main_retries_only_failed_targets_when_all_binaries_are_identical(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

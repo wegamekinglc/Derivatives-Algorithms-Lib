@@ -5,6 +5,7 @@
 #include <dal/indice/detail/snapshoterror.hpp>
 #include <dal/indice/index/ir.hpp>
 #include <dal/script/event.hpp>
+#include <dal/script/instrument_internal.hpp>
 #include <dal/time/dateutils.hpp>
 
 namespace Dal::XccyScriptInternal {
@@ -187,8 +188,9 @@ namespace Dal::XccyScriptInternal {
                     const Vector_<CalibrationDiagnostic_>& sources) {
             auto spec = instrument.Definition()->Spec();
             spec.source_.rows_ = ExportRows(descriptor.plan_, descriptor.coupon_, descriptor.receiveNonSpreadPaySpread_, sources[0]);
-            const auto expected =
-                NewScriptCalibrationInstrument({instrument.Id(), NewScriptInstrumentDefinition(spec), {}, instrument.Pillar()})->Product();
+            const auto expectedInstrument =
+                NewScriptCalibrationInstrument({instrument.Id(), NewScriptInstrumentDefinition(spec), {}, instrument.Pillar()});
+            const auto expected = PreparationProduct(*expectedInstrument);
             size_t i = 0;
             for (size_t event = 0; event < expected->Events().size(); ++event)
                 for (const auto& node : expected->Events()[event]) {

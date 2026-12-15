@@ -176,6 +176,95 @@ TEST(LogDfInterpolationTest, TestApplyDxUsesUpdatedNodesWithoutRebuildingGeometr
         ASSERT_DOUBLE_EQ(bumped(anchor, query), expected(anchor, query));
 }
 
+TEST(LogDfInterpolationTest, TestActiveQueryTapeNodesDoNotGrowWithNodeCount) {
+    auto* tape = AAD::Tape();
+    const Date_ anchor(2022, 1, 1);
+    const Date_ query(2024, 1, 1);
+    const DayBasis_ dayCount("ACT_365F");
+    const auto queryNodes = [&](int futureNodes) {
+        AAD::Clear(*tape);
+        Vector_<Date_> nodeDates{anchor};
+        Vector_<> logDf{0.0};
+        for (int i = 1; i <= futureNodes; ++i) {
+            nodeDates.push_back(anchor.AddDays(200 * i));
+            logDf.push_back(-0.01 * i);
+        }
+        Vector_<AAD::Number_> activeLogDf(logDf.size());
+        for (int i = 0; i < static_cast<int>(logDf.size()); ++i)
+            activeLogDf[i] = logDf[i];
+        const Tape::DiscountLogDF_<AAD::Number_> active("active", "USD", nodeDates, activeLogDf, dayCount,
+                                                         LogDfScheme_::Value_::LOG_CUBIC_NATURAL);
+        const int before = tape->nodes_.Size();
+        AAD::Number_ value = active(anchor, query);
+        const int after = tape->nodes_.Size();
+        (void)AAD::Value(value);
+        AAD::Clear(*tape);
+        return after - before;
+    };
+    ASSERT_LE(queryNodes(30), queryNodes(5) + 2);
+}
+
+TEST(LogDfInterpolationTest, TestActiveCurveApplyDxRefreshesPreparedCurvature) {
+    auto* tape = AAD::Tape();
+    const Date_ anchor(2022, 1, 1);
+    const Vector_<Date_> nodeDates{anchor, Date_(2022, 7, 1), Date_(2023, 1, 1), Date_(2024, 1, 1), Date_(2026, 1, 1)};
+    const Vector_<> logDf{0.0, -0.01, -0.025, -0.06, -0.11};
+    const Vector_<> bump{0.001, -0.002, 0.003, -0.004};
+    const DayBasis_ dayCount("ACT_365F");
+    const Vector_<Date_> queries{anchor.AddDays(-20), anchor.AddDays(30), Date_(2023, 6, 1), anchor.AddDays(1200)};
+    for (const LogDfScheme_ scheme : {LogDfScheme_::Value_::LOG_CUBIC_NATURAL, LogDfScheme_::Value_::MIXED}) {
+        AAD::Clear(*tape);
+        Vector_<AAD::Number_> activeLogDf(logDf.size());
+        for (int i = 0; i < static_cast<int>(logDf.size()); ++i)
+            activeLogDf[i] = logDf[i];
+        Tape::DiscountLogDF_<AAD::Number_> active("active", "USD", nodeDates, activeLogDf, dayCount, scheme);
+        active.ApplyDX(bump.begin(), 1.0);
+        Vector_<> expectedLogDf = logDf;
+        for (int i = 1; i < static_cast<int>(expectedLogDf.size()); ++i)
+            expectedLogDf[i] += bump[i - 1];
+        const Tape::DiscountLogDF_<double> expected("expected", "USD", nodeDates, expectedLogDf, dayCount, scheme);
+        for (const auto& query : queries)
+            ASSERT_NEAR(AAD::Value(active(anchor, query)), expected(anchor, query), 1.0e-14) << "scheme=" << scheme.String();
+        AAD::Clear(*tape);
+    }
+}
+
+TEST(LogDfInterpolationTest, TestActiveLogDfCurvesMatchCentralDifferenceAcrossSchemes) {
+    auto* tape = AAD::Tape();
+    const Date_ anchor(2022, 1, 1);
+    const Vector_<Date_> nodeDates{anchor, Date_(2022, 7, 1), Date_(2023, 1, 1), Date_(2024, 1, 1), Date_(2026, 1, 1)};
+    const Vector_<> logDf{0.0, -0.01, -0.025, -0.06, -0.11};
+    const Date_ query(2023, 6, 1);
+    const DayBasis_ dayCount("ACT_365F");
+    for (const LogDfScheme_ scheme : {LogDfScheme_::Value_::LOG_LINEAR, LogDfScheme_::Value_::LOG_CUBIC_NATURAL,
+                                     LogDfScheme_::Value_::MIXED}) {
+        AAD::Clear(*tape);
+        Vector_<AAD::Number_> activeLogDf(logDf.size());
+        for (int i = 0; i < static_cast<int>(logDf.size()); ++i) {
+            activeLogDf[i] = logDf[i];
+            if (i > 0)
+                AAD::PutOnTape(activeLogDf[i]);
+        }
+        AAD::NewRecording(*tape);
+        const Tape::DiscountLogDF_<AAD::Number_> active("active", "USD", nodeDates, activeLogDf, dayCount, scheme);
+        const Tape::DiscountLogDF_<double> primal("primal", "USD", nodeDates, logDf, dayCount, scheme);
+        AAD::Number_ value = active(anchor, query);
+        ASSERT_NEAR(AAD::Value(value), primal(anchor, query), 1.0e-14) << "scheme=" << scheme.String();
+        AAD::Adjoint(value) = 1.0;
+        AAD::PropagateToStart(*tape);
+        for (int parameter = 1; parameter < static_cast<int>(logDf.size()); ++parameter) {
+            Vector_<> up = logDf, down = logDf;
+            up[parameter] += 1.0e-6;
+            down[parameter] -= 1.0e-6;
+            const Tape::DiscountLogDF_<double> curveUp("up", "USD", nodeDates, up, dayCount, scheme);
+            const Tape::DiscountLogDF_<double> curveDown("down", "USD", nodeDates, down, dayCount, scheme);
+            const double expected = (curveUp(anchor, query) - curveDown(anchor, query)) / 2.0e-6;
+            ASSERT_NEAR(AAD::AdjointValue(activeLogDf[parameter]), expected, 1.0e-8) << "scheme=" << scheme.String();
+        }
+        AAD::Clear(*tape);
+    }
+}
+
 TEST(LogDfInterpolationTest, TestCurveAnchorIntervalsPreserveLegacyValuesAndBase) {
     const Date_ anchor(2022, 1, 1);
     const Vector_<Date_> nodeDates{anchor, Date_(2022, 7, 1), Date_(2023, 1, 1), Date_(2024, 1, 1)};
