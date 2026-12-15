@@ -183,10 +183,6 @@ namespace Dal {
             return result;
         }
 
-        bool HasSupportedJointInstrument(const YCInstrument_* instrument) {
-            return instrument && JointCalibrationInternal::SupportedInstrumentType(*instrument);
-        }
-
         void ValidateJointInstrumentEligibility(const YCInstrument_* instrument,
                                                 const JointCurveDeclaration_& declaration,
                                                 const String_& group,
@@ -194,15 +190,10 @@ namespace Dal {
                                                 int declarationIndex,
                                                 int instrumentIndex,
                                                 AnalyticEligibilityReport_* report) {
-            if (!HasSupportedJointInstrument(instrument)) {
-                AddEligibilityIssue(report, AnalyticIneligibilityReason_::Value_::TEMPLATED_RATE_UNAVAILABLE, group, declarationIndex,
-                                    instrumentIndex, -1, "instrument has no templated rate implementation");
-                return;
-            }
-            const RateIndexConvention_* convention = FloatConventionOf(*instrument);
+            const auto* convention = instrument ? JointCalibrationInternal::RoutingIndex(*instrument) : nullptr;
             if (!convention) {
                 AddEligibilityIssue(report, AnalyticIneligibilityReason_::Value_::TEMPLATED_RATE_UNAVAILABLE, group, declarationIndex,
-                                    instrumentIndex, -1, "instrument has no floating-rate convention");
+                                    instrumentIndex, -1, "instrument has no templated rate implementation");
                 return;
             }
             if (declaration.calibrateDiscountCurve_ && convention->useProjectionCurve_) {

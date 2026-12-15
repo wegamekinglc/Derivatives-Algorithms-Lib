@@ -53,13 +53,36 @@ namespace Dal::JointCalibrationInternal {
         return spec.declarationLabel_ + " '" + (*spec.curves_)[index].curveName_ + "'";
     }
 
-    inline String_ ForwardDeclarationOffendingInstrument(const JointCurveDeclaration_& declaration) {
+    inline void ValidateForwardInstruments(const JointCurveDeclaration_& declaration, const std::set<PeriodLength_>& tenors, const String_& slot) {
         for (const auto& instrument : declaration.instruments_) {
-            const RateIndexConvention_* convention = FloatConventionOf(*instrument);
-            if (!convention || !convention->useProjectionCurve_)
-                return instrument->Name();
+            if (const auto* basis = dynamic_cast<const BasisSwap_*>(instrument.get())) {
+                const auto& spread = basis->SpreadIndexConvention();
+                const auto& reference = basis->ReferenceIndexConvention();
+                REQUIRE(spread.useProjectionCurve_ && reference.useProjectionCurve_, slot + " BasisSwap requires two projected legs");
+                REQUIRE(spread.forecastTenor_ != reference.forecastTenor_, slot + " BasisSwap requires distinct forecast tenors");
+                REQUIRE(spread.forecastTenor_ == declaration.targetTenor_ || reference.forecastTenor_ == declaration.targetTenor_,
+                        slot + " BasisSwap must project from the declared target tenor");
+                REQUIRE(spread.collateral_ == declaration.targetCollateral_ && reference.collateral_ == declaration.targetCollateral_,
+                        slot + " BasisSwap legs must use the declared collateral");
+                for (const auto* leg : {&spread, &reference})
+                    REQUIRE(tenors.count(leg->forecastTenor_),
+                            slot + " BasisSwap requires a forward declaration for " + leg->forecastTenor_.String());
+                continue;
+            }
+            const auto* convention = FloatConventionOf(*instrument);
+            REQUIRE(convention && convention->useProjectionCurve_, slot + " forward instrument " + instrument->Name() +
+                                                                       " has useProjectionCurve_ = false and leaves the forward curve unconstrained");
         }
-        return String_();
+    }
+
+    // A validated basis swap always takes the projection path. Its pricer resolves both legs.
+    inline const RateIndexConvention_* RoutingIndex(const YCInstrument_& instrument) {
+        if (const auto* index = FloatConventionOf(instrument))
+            return index;
+        const auto* basis = dynamic_cast<const BasisSwap_*>(&instrument);
+        return basis && basis->SpreadIndexConvention().useProjectionCurve_ && basis->ReferenceIndexConvention().useProjectionCurve_
+                   ? &basis->SpreadIndexConvention()
+                   : nullptr;
     }
 
     inline void ValidateInstrumentHandles(const JointCurveDeclaration_& declaration, const String_& slotName) {
@@ -116,9 +139,7 @@ namespace Dal::JointCalibrationInternal {
                 REQUIRE(producedCollaterals.count(declaration.targetCollateral_) > 0,
                         slotName + " target collateral " + declaration.targetCollateral_.String() +
                             " is not produced by any discount-curve declaration in this spec");
-                const String_ offender = ForwardDeclarationOffendingInstrument(declaration);
-                REQUIRE(offender.empty(),
-                        slotName + " forward instrument " + offender + " has useProjectionCurve_ = false and leaves the forward curve unconstrained");
+                ValidateForwardInstruments(declaration, produced.second, slotName);
             }
 
             CurveSlot_ slot;
@@ -258,18 +279,10 @@ namespace Dal::JointCalibrationInternal {
         return Handle_<CurveBlock_>(new CurveBlock_(spec.context_, spec.ccy_, maps.discountCurves_, maps.forwardCurves_, spec.liborBasis_));
     }
 
-    inline bool SupportedInstrumentType(const YCInstrument_& instrument) {
-        return VisitRate(
-            instrument, [](const Deposit_&) { return true; }, [](const FRA_&) { return true; }, [](const Future_&) { return true; },
-            [](const Swap_&) { return true; });
-    }
-
     inline String_ InstrumentAnalyticIneligibilityReason(const YCInstrument_& instrument, bool onDiscountDeclaration) {
-        const RateIndexConvention_* convention = FloatConventionOf(instrument);
+        const RateIndexConvention_* convention = RoutingIndex(instrument);
         if (!convention)
             return String_("instrument '") + instrument.Name() + "' has no floating-rate convention";
-        if (!SupportedInstrumentType(instrument))
-            return String_("instrument '") + instrument.Name() + "' has no templated rate implementation";
         if (onDiscountDeclaration && convention->useProjectionCurve_)
             return String_("discount-declaration instrument '") + instrument.Name() + "' projects from a forward slot";
         return String_();
@@ -397,7 +410,7 @@ namespace Dal::JointCalibrationInternal {
         for (const auto& slot : slots) {
             for (int i = 0; i < slot.nInstruments_; ++i) {
                 const YCInstrument_& instrument = *slot.instruments_[i];
-                const RateIndexConvention_& convention = *FloatConventionOf(instrument);
+                const RateIndexConvention_& convention = *RoutingIndex(instrument);
                 T_ modelRate;
                 if (convention.useProjectionCurve_)
                     modelRate = (*Tape::ProjectionRateAt<T_>(instrument))(block);

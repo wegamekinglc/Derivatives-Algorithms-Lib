@@ -59,6 +59,47 @@ reports `not_available_for_mapping` and produces provenance reason
 `QUOTE_RISK_EFFECTIVE_MAPPING_INVALID`. Other inverse availability values are
 `available`, `not_requested`, and `not_available_for_mode`.
 
+## Three-curve basis example
+
+The [joint_basis_script example](../../dal-cpp/examples/curves/joint_basis_script/)
+uses three synthetic one-year AUD quotes. A 3.00% deposit anchors the OIS
+discount slot, a 3.60% swap constrains 6M projection, and a 12 bp spread
+on 3M against 6M constrains 3M projection. Each curve has one free log
+discount factor. The example uses unadjusted dates, ACT/360 accrual and
+zero fixing lag. These choices illustrate curve dependencies and do not
+specify Australian market conventions.
+
+For a `BasisSwap_` on a forward declaration, enable projection on both legs,
+declare two distinct forecast tenors and set the target tenor to either one.
+Both indices must use the declaration's collateral, with a corresponding
+discount slot. An absent forward slot fails validation before the solve.
+The same constraints apply inside each currency block of joint XCCY calibration.
+
+If $V_s$ and $V_r$ are the discounted floating coupons per unit notional
+on the spread and reference legs before adding the spread, the par quote is
+$(V_r-V_s)/A_s$, where $A_s$ is the spread leg annuity. For this example the
+derivatives of that quote with respect to the OIS, 6M and 3M log discount
+factors are approximately 0.004500, −1.000540 and 0.994968.
+
+```bash
+cmake --build build/Release-linux --target joint_basis_script
+ctest --test-dir build/Release-linux -R '^joint_basis_script$' -V
+```
+
+The trade receives 3M plus 15 bp and pays 6M for six months on AUD 1 million.
+The joint solve and the script both give a PV of AUD 149.320771. The script
+reloads all four instruments from JSON. This triangular market lets it fit
+the deposit, swap and basis in sequence using `CalibrateCurveInstruments`.
+It repeats those three fits after each ±1 bp quote shift, then takes half
+the difference of the two trade PVs. The native calculation uses the joint
+effective inverse. The executable checks both DV01 and the 3M quote derivative.
+
+| Quote shifted | Joint AAD (AUD/bp) | Script refit (AUD/bp) |
+|---|---:|---:|
+| Deposit | −0.007274 | −0.007274 |
+| 6M swap | 0.002274 | 0.002274 |
+| 3M against 6M basis | −49.717365 | −49.717365 |
+
 ## Coordinates and immutable provenance
 
 `parameterRanges_` and `residualRanges_` contain `{curveIndex_, offset_, size_}`

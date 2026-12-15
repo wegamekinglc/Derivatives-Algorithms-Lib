@@ -432,8 +432,9 @@ satisfies:
 
 - `parameterization_` is one of `PIECEWISE_CONSTANT_FWD`, `PIECEWISE_LINEAR_FWD`,
   `LOG_DISCOUNT`, or `ZERO_RATE`; the latter two accept any log-DF interpolation scheme,
-- every instrument is a `Deposit_`, `FRA_`, `Future_`, or `Swap_` (including
-  `OISSwap_`, which inherits `Swap_` and rides `Swap_::PrecomputeT<T_>`),
+- each instrument is a `Deposit_`, `FRA_`, `Future_`, `Swap_` (including
+  `OISSwap_`), or a [two-tenor basis swap](joint-quote-risk.md#three-curve-basis-example)
+  in a forward declaration,
 - `liborBasis_ == ACT_365F` (required by the templated simple-rate instrument
   arithmetic),
 - forward declarations project and resolve their target collateral against a discount
@@ -447,10 +448,9 @@ Excel exposes `CALIBRATE.JOINTMULTICURVE`. The
 [generic joint quote-risk guide](joint-quote-risk.md) describes construction,
 inverse retention, and provenance on those surfaces.
 
-Each failing condition emits a one-time `NOTICE` naming the declaration index
-and the condition; the solver then dense-bumps unchanged. The verdict is
-evaluated once per `CalibrateJointMultiCurve` call and cached, so every
-`NOTICE` fires at most once.
+Invalid forward declarations fail validation in both modes. When a valid
+specification lacks an analytic implementation, `CalibrateJointMultiCurve`
+reports the reason once and uses the bumped Jacobian.
 
 **Options and result.** `JointMultiCurveCalibrationOptions_` carries the
 `CurveJacobianMode_ jacobianMode_` field, defaulting to `ANALYTIC` (matching

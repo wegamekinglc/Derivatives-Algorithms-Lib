@@ -86,6 +86,31 @@ def joint_inputs(*, layered=False, mode=None, inverse=True, bump=None, strict=Fa
     return spec, options, result, market, config, trade
 
 
+def test_joint_basis_quote_uses_both_tenors():
+    spec, options, *_ = joint_inputs()
+    basis = dal.DayBasis_New("ACT_365F")
+    collateral = dal.CollateralType_OIS()
+    short, long = (dal.PeriodLength_New(tenor) for tenor in ("3M", "6M"))
+    six = dal.JointCurveDeclaration_()
+    six.curve_name = "six-month"
+    six.parameterization = dal.CurveParameterization.PIECEWISE_CONSTANT_FWD
+    six.calibrate_discount_curve = False
+    six.target_tenor = long
+    six.target_collateral = collateral
+    six.knot_dates = [dal.Date_(2025, 7, 2)]
+    six.instruments = [dal.BasisSwap_New(
+        spec.today, spec.today, dal.Date_(2026, 1, 2), .0012,
+        dal.RateIndexConvention_New(short, basis, collateral, True), dal.RateLegConvention_New(short, basis),
+        dal.RateIndexConvention_New(long, basis, collateral, True), dal.RateLegConvention_New(long, basis),
+    )]
+    spec.curves = [*spec.curves, six]
+    result = dal.CalibrateJointMultiCurveBundle(spec, options)
+    assert result.jacobian_mode_used == "ANALYTIC"  # nosec B101
+    row = result.jacobian_at_solution.to_rows()[-1]
+    assert row[3] < 0 < row[5]  # nosec B101
+    assert result.eff_jacobian_inverse_availability == "available"  # nosec B101
+
+
 def provenance_from(inputs):
     spec, options, result, market, config, _ = inputs
     return dal.BuildJointMultiCurveQuoteRiskProvenance(

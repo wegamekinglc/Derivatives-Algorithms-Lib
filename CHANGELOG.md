@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-16
+
+- Allow [two-tenor basis quotes in joint curve calibration](docs/yield-curves/joint-quote-risk.md#three-curve-basis-example)
+  with analytic and bumped derivatives. Compare native quote DV01 with a
+  three-stage Script Engine refit in `joint_basis_script`.
+
 ## 2026-12-13
 
 - Add [batch XCCY spot Delta with basis recalibration](docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration)
