@@ -89,7 +89,7 @@ TEST(XccyGaussianStagedTest, TestRecoveryQualificationRejectsFalsePrecisionAndSt
     ASSERT_TRUE(initialChecks.secant_);
     ASSERT_FALSE(initialChecks.quotes_);
     ASSERT_FALSE(initialChecks.Accepted());
-    ASSERT_NEAR(initialChecks.scaledMove_, 9.62813634744, 1e-8);
+    ASSERT_LE(std::abs(initialChecks.scaledMove_ - 9.62813634744L), 1e-8L);
     std::cout << "Alternative scaled move " << alternativeChecks.scaledMove_ << "; stale initial " << initialChecks.scaledMove_ << '\n';
 }
 
