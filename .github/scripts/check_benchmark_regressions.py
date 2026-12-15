@@ -90,7 +90,7 @@ def static_build(build_root: Path) -> bool:
     ) is not None
 
 
-def read_cmake_cache(build_root: Path) -> dict[str, str]:
+def read_cmake_cache(build_root: Path) -> dict[str, tuple[str, str]]:
     cache = build_root / "CMakeCache.txt"
     if not cache.is_file():
         return {}
@@ -100,7 +100,8 @@ def read_cmake_cache(build_root: Path) -> dict[str, str]:
             continue
         key, separator, value = line.partition("=")
         if separator:
-            values[key.split(":", 1)[0]] = value
+            name, _, value_type = key.partition(":")
+            values[name] = (value_type, value)
     return values
 
 
@@ -108,14 +109,26 @@ def benchmark_configuration_key(key: str) -> bool:
     return key in BENCHMARK_CONFIGURATION_KEYS or key.startswith("DAL_")
 
 
+def benchmark_configuration_value(key: str, value_type: str, value: str) -> str:
+    if key in BENCHMARK_CONFIGURATION_KEYS:
+        return value
+    if value_type in {"PATH", "FILEPATH"}:
+        return "<set>" if value else "<unset>"
+    return value
+
+
 def build_configuration(build_root: Path) -> dict[str, str]:
-    values = read_cmake_cache(build_root)
-    build_type = values.get("CMAKE_BUILD_TYPE")
+    entries = read_cmake_cache(build_root)
+    build_type = entries.get("CMAKE_BUILD_TYPE")
     if build_type is None:
         return {}
-    if build_type != "Release":
+    if build_type[1] != "Release":
         raise RuntimeError(f"benchmark build must be Release: {build_root}")
-    return {key: value for key, value in values.items() if benchmark_configuration_key(key)}
+    return {
+        key: benchmark_configuration_value(key, value_type, value)
+        for key, (value_type, value) in entries.items()
+        if benchmark_configuration_key(key)
+    }
 
 
 def configuration_drift(base: dict[str, str], head: dict[str, str]) -> dict[str, tuple[str, str]]:
