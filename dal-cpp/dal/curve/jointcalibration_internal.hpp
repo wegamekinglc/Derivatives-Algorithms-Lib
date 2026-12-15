@@ -53,21 +53,27 @@ namespace Dal::JointCalibrationInternal {
         return spec.declarationLabel_ + " '" + (*spec.curves_)[index].curveName_ + "'";
     }
 
+    inline void ValidateBasisProjections(const BasisSwap_& basis,
+                                         const JointCurveDeclaration_& declaration,
+                                         const std::set<PeriodLength_>& tenors,
+                                         const String_& slot) {
+        const auto& spread = basis.SpreadIndexConvention();
+        const auto& reference = basis.ReferenceIndexConvention();
+        REQUIRE(spread.useProjectionCurve_ && reference.useProjectionCurve_, slot + " BasisSwap requires two projected legs");
+        REQUIRE(spread.forecastTenor_.String() && reference.forecastTenor_.String(), slot + " BasisSwap requires both forecast tenors");
+        REQUIRE(spread.forecastTenor_ != reference.forecastTenor_, slot + " BasisSwap requires distinct forecast tenors");
+        REQUIRE(spread.forecastTenor_ == declaration.targetTenor_ || reference.forecastTenor_ == declaration.targetTenor_,
+                slot + " BasisSwap must project from the declared target tenor");
+        REQUIRE(spread.collateral_ == declaration.targetCollateral_ && reference.collateral_ == declaration.targetCollateral_,
+                slot + " BasisSwap legs must use the declared collateral");
+        for (const auto* leg : {&spread, &reference})
+            REQUIRE(tenors.count(leg->forecastTenor_), slot + " BasisSwap requires a forward declaration for " + leg->forecastTenor_.String());
+    }
+
     inline void ValidateForwardInstruments(const JointCurveDeclaration_& declaration, const std::set<PeriodLength_>& tenors, const String_& slot) {
         for (const auto& instrument : declaration.instruments_) {
             if (const auto* basis = dynamic_cast<const BasisSwap_*>(instrument.get())) {
-                const auto& spread = basis->SpreadIndexConvention();
-                const auto& reference = basis->ReferenceIndexConvention();
-                REQUIRE(spread.useProjectionCurve_ && reference.useProjectionCurve_, slot + " BasisSwap requires two projected legs");
-                REQUIRE(spread.forecastTenor_.String() && reference.forecastTenor_.String(), slot + " BasisSwap requires both forecast tenors");
-                REQUIRE(spread.forecastTenor_ != reference.forecastTenor_, slot + " BasisSwap requires distinct forecast tenors");
-                REQUIRE(spread.forecastTenor_ == declaration.targetTenor_ || reference.forecastTenor_ == declaration.targetTenor_,
-                        slot + " BasisSwap must project from the declared target tenor");
-                REQUIRE(spread.collateral_ == declaration.targetCollateral_ && reference.collateral_ == declaration.targetCollateral_,
-                        slot + " BasisSwap legs must use the declared collateral");
-                for (const auto* leg : {&spread, &reference})
-                    REQUIRE(tenors.count(leg->forecastTenor_),
-                            slot + " BasisSwap requires a forward declaration for " + leg->forecastTenor_.String());
+                ValidateBasisProjections(*basis, declaration, tenors, slot);
                 continue;
             }
             const auto* convention = FloatConventionOf(*instrument);
