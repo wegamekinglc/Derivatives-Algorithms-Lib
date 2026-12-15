@@ -11,8 +11,10 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 # Per-process wall-clock cap. The regression binaries finish in seconds; this
@@ -154,8 +156,29 @@ def binary_identity(base_root: Path, head_root: Path, benchmarks: list[str]) -> 
     return identities
 
 
-def run_benchmark(build_root: Path, benchmark: str, output_file: Path) -> dict[str, float]:
+def verify_retry_snapshot(snapshot: Path, expected_sha256: str) -> None:
+    if hashlib.sha256(snapshot.read_bytes()).hexdigest() != expected_sha256:
+        raise RuntimeError(f"{snapshot.name}: retry executable identity changed during sampling")
+
+
+def run_benchmark(
+    build_root: Path, benchmark: str, output_file: Path, retry_sha256: str | None = None
+) -> dict[str, float]:
     binary = benchmark_binary(build_root, benchmark)
+    if retry_sha256 is None:
+        return run_binary(binary, output_file)
+
+    # Reusing the same two files can carry a placement bias through every retry pair.
+    with tempfile.TemporaryDirectory(dir=output_file.parent, prefix=".sample-") as directory:
+        snapshot = Path(directory).resolve() / benchmark
+        shutil.copy(binary, snapshot)
+        verify_retry_snapshot(snapshot, retry_sha256)
+        values = run_binary(snapshot, output_file)
+        verify_retry_snapshot(snapshot, retry_sha256)
+        return values
+
+
+def run_binary(binary: Path, output_file: Path) -> dict[str, float]:
     environment = os.environ.copy()
     environment.setdefault("DAL_NUM_THREADS", "4")
     # Running the validated, locally built executable is this tool's purpose; no shell parses the path.
@@ -188,6 +211,7 @@ def collect_samples(
     benchmarks: list[str],
     sample_count: int,
     output_dir: Path,
+    retry_identities: dict | None = None,
 ) -> dict[str, dict[str, dict[str, list[float]]]]:
     """Alternate base/head first position on every outer sample."""
     collected = {}
@@ -208,7 +232,8 @@ def collect_samples(
                 if not present[side]:
                     continue
                 output_file = benchmark_dir / f"{sample + 1:02d}-{side}.txt"
-                values = run_benchmark(roots[side], benchmark, output_file)
+                digest = retry_identities[benchmark][f"{side}_sha256"] if retry_identities else None
+                values = run_benchmark(roots[side], benchmark, output_file, digest)
                 for case, value in values.items():
                     sides[side].setdefault(case, []).append(value)
         for side in ("base", "head"):
@@ -727,9 +752,12 @@ def compare_with_retry(args: argparse.Namespace, collected: dict, identities: di
     (args.output_dir / "initial-summary.md").write_text(report, encoding="utf-8")
     retry_dir = args.output_dir / "retry"
     retry_dir.mkdir(exist_ok=True)
-    retry = collect_samples(args.base_root, args.head_root, targets, args.samples * args.confirmation_rounds, retry_dir)
+    retry_identities = {target: identities[target] for target in targets}
+    retry = collect_samples(
+        args.base_root, args.head_root, targets, args.samples * args.confirmation_rounds, retry_dir, retry_identities
+    )
     verify_binary_identity(args, identities, retry_dir)
-    write_results(retry, args, retry_dir, {target: identities[target] for target in targets})
+    write_results(retry, args, retry_dir, retry_identities)
     retry_cases = {
         target: {row["case"] for row in comparisons[target] if row["gated"] and not row["passed"]}
         for target in targets
@@ -737,6 +765,7 @@ def compare_with_retry(args: argparse.Namespace, collected: dict, identities: di
     prefix = (
         "## Initial comparison\n\n" + report + "\n## Final comparison after one unchanged-binary retry\n\n"
         f"Retried only {', '.join(targets)} with the original sampling and thresholds. "
+        "Each retry process ran a fresh copy of its own build's executable, verified before and after execution. "
         "A relative timing failure must recur in the same case. Cases exceeding the threshold only on retry "
         "are marked unconfirmed. Initial results and raw outputs are retained alongside the full retry results "
         "under `retry/`.\n\n"

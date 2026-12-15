@@ -264,9 +264,15 @@ The scheduled native gate enables `--retry-identical-binaries`. It records execu
 SHA-256 identities before and after sampling. When both CMake caches confirm
 `BUILD_SHARED_LIBS=OFF` and all failures concern relative timing, it retries each
 failing target whose base/head executables are byte-identical once with the same
-sample count, rounds and thresholds. Other targets' executable changes do not
-affect its eligibility; their original measurements and failures remain in the
-combined result. Changed executables,
+sample count, rounds and thresholds. Each retry process runs a fresh copy of
+its own build-tree executable in a private directory under the retry output.
+This avoids reusing the same files and gives both sides equal-length launch
+paths. The gate checks each copy against the original SHA-256 before and after
+execution and removes it after the sample. Copying and hashing happen outside
+the measured workload.
+
+Changes to other targets do not affect retry eligibility. Their original
+measurements and failures remain in the combined result. Changed executables,
 missing or shared build modes, missing coverage, process errors and head-only
 absolute cost failures are not eligible.
 Identity drift is a hard error. A relative timing failure still fails the job
