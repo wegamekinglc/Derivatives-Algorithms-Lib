@@ -42,6 +42,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [joint_multi_curve_calibration](curves/joint_multi_curve_calibration/) | `joint_multi_curve_calibration` | Joint multi-curve calibration                                             |
 | [nanoql_multi_curve](curves/nanoql_multi_curve/)                       | `nanoql_multi_curve`            | €STR discounting and Euribor 6M forecasting                               |
 | [quote_risk](curves/quote_risk/)                                       | `quote_risk`                    | Single-curve quote risk and coordinate reporting                          |
+| [strict_curve_routing](curves/strict_curve_routing/)                   | `strict_curve_routing`          | Explicit USD and EUR routes, script par spread and native AAD             |
 | [underdetermined](curves/underdetermined/)                             | `underdetermined`               | Yield-curve calibration with underdetermined search                       |
 | [xccy_curve_calibration](curves/xccy_curve_calibration/)               | `xccy_curve_calibration`        | Staged cross-currency basis calibration                                   |
 | [xccy_mtm_calibration](curves/xccy_mtm_calibration/)                   | `xccy_mtm_calibration`          | Joint domestic, foreign and resettable cross-currency calibration         |

@@ -42,6 +42,8 @@ forwards is handle StorableCalibrationForwardCurves
 &optional
 liborBasis is string
     Libor day basis name (default "ACT_365F")
+strictRouting is boolean (false)
+    Require explicit discount collateral and projection tenor bindings
 &outputs
 block is handle StorableCurveBlock
     The curve block
@@ -142,10 +144,11 @@ namespace Dal {
                         const Handle_<StorableCalibrationDiscountCurves_>& discounts,
                         const Handle_<StorableCalibrationForwardCurves_>& forwards,
                         const String_& liborBasis,
+                        bool strictRouting,
                         Handle_<StorableCurveBlock_>* block) {
         REQUIRE(discounts && forwards, "InvalidCalibrationInput: expected explicit discount and projection curve bindings");
         block->reset(new StorableCurveBlock_(
-            CurveBlockNew(name, ccy, discounts->val_, forwards->val_, DayBasis_(liborBasis.empty() ? "ACT_365F" : liborBasis))));
+            CurveBlockNew(name, ccy, discounts->val_, forwards->val_, DayBasis_(liborBasis.empty() ? "ACT_365F" : liborBasis), strictRouting)));
     }
 
     namespace {

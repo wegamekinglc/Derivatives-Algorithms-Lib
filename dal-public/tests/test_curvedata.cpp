@@ -204,4 +204,8 @@ TEST(CurveDataTest, TestCurveBlockNewFull) {
     ASSERT_EQ(block->DiscountCurves().size(), 1);
     ASSERT_EQ(block->ForwardCurves().size(), 1);
     ASSERT_EQ(block->LiborBasis().String(), String_("ACT_365F"));
+    ASSERT_FALSE(block->StrictRouting());
+    const auto strict = CurveBlockNew("usd", "USD", discounts, forwards, DayBasis_New("ACT_365F"), true);
+    ASSERT_TRUE(strict->StrictRouting());
+    ASSERT_THROW((void)strict->Forward(PeriodLength_New("6M"), CollateralType_OIS()), Dal::Exception_);
 }

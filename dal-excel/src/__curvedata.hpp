@@ -22,6 +22,7 @@ namespace Dal {
                                                 const Handle_<StorableCalibrationDiscountCurves_>& discounts,
                                                 const Handle_<StorableCalibrationForwardCurves_>& forwards,
                                                 const String_& liborBasis,
+                                                bool strictRouting,
                                                 Handle_<StorableCurveBlock_>* block);
 } // namespace Dal
 

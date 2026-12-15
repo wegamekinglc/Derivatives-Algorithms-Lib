@@ -446,6 +446,7 @@ namespace {
     // Curve inventory of a test XCCY market. Null handles leave the slot out of the block and the
     // key out of curveComponents_, so negative cases can shape addressing precisely.
     struct XccyMarketSpec_ {
+        bool strictRouting_ = false;
         Dal::Handle_<Dal::DiscountCurve_> domesticOis_, domesticGc_, domesticFwd3M_, domesticFwd6M_;
         Dal::Handle_<Dal::DiscountCurve_> foreignOis_, foreignFwd3M_;
         Dal::Handle_<Dal::DiscountCurve_> basis_;
@@ -483,8 +484,8 @@ namespace {
         if (spec.foreignFwd3M_)
             foreignForwards[Dal::PeriodLength_("3M")] = spec.foreignFwd3M_;
 
-        const auto domesticBlock = Dal::Handle_<Dal::CurveBlock_>(
-            new Dal::CurveBlock_("domestic", spec.domestic_.String(), domesticDiscounts, domesticForwards, Dal::DayBasis_("ACT_365F")));
+        const auto domesticBlock = Dal::Handle_<Dal::CurveBlock_>(new Dal::CurveBlock_(
+            "domestic", spec.domestic_.String(), domesticDiscounts, domesticForwards, Dal::DayBasis_("ACT_365F"), spec.strictRouting_));
         const auto foreignBlock = Dal::Handle_<Dal::CurveBlock_>(
             new Dal::CurveBlock_("foreign", spec.foreign_.String(), foreignDiscounts, foreignForwards, Dal::DayBasis_("ACT_365F")));
         const auto fixings = spec.fixings_ ? spec.fixings_ : Dal::Handle_<Dal::MarketFixingSnapshot_>(new Dal::MarketFixingSnapshot_());
@@ -2070,6 +2071,35 @@ TEST(RateCashflowPricingTest, TestXccyNodeAADMultiCurrencyPairs) {
         ASSERT_DOUBLE_EQ(paySensitivity.pv_, -receiveSensitivity.pv_);
         ASSERT_DOUBLE_EQ(paySensitivity.gradient_[0], -receiveSensitivity.gradient_[0]);
     }
+}
+
+TEST(RateCashflowPricingTest, TestStrictXccyPricingAndNodeAadRequireSelectedTenor) {
+    const Dal::Date_ today(2026, 1, 15), start(2026, 10, 15), end(2029, 1, 15), horizon(2031, 1, 15);
+    auto spec = FlatXccySpec(horizon);
+    const auto trade = Trade(Dal::RateInstrumentType_("XCCY"), today, start, end, Dal::RateTradeTerms_(XccyTerms()));
+    spec.domesticFwd3M_.reset();
+    spec.domesticFwd6M_ = FlatCurve(horizon, .04, "USD");
+    ASSERT_TRUE(Dal::PriceRateTrade(trade, BuildXccyMarket(today, spec)).succeeded_);
+    spec.strictRouting_ = true;
+    const auto missing = BuildXccyMarket(today, spec);
+    ASSERT_FALSE(Dal::PriceRateTrade(trade, missing).succeeded_);
+    AssertCanonicalFailure(Dal::RateTradeNodeSensitivities(trade, missing, XCCY_DOM_OIS), "TRADE_VALIDATION_FAILED");
+    const auto price = [&](double rate) {
+        auto shifted = spec;
+        shifted.domesticFwd3M_ = FlatCurve(horizon, rate, "USD");
+        return Dal::PriceRateTrade(trade, BuildXccyMarket(today, shifted));
+    };
+    spec.domesticFwd3M_ = FlatCurve(horizon, .032, "USD");
+    const auto risk = Dal::RateTradeNodeSensitivities(trade, BuildXccyMarket(today, spec), XCCY_DOM_FWD_3M);
+    ASSERT_TRUE(risk.eligible_);
+    // Wider bumps avoid cancellation on the million-dollar notional.
+    const auto slope = [&](double h) {
+        const auto up = price(.032 + h), down = price(.032 - h);
+        REQUIRE(up.succeeded_ && down.succeeded_, "Bumped XCCY valuation failed");
+        return (up.pv_ - down.pv_) / (2. * h);
+    };
+    const double richardson = (4. * slope(.0005) - slope(.001)) / 3.;
+    ASSERT_NEAR(risk.gradient_[0], richardson, 1e-6);
 }
 
 TEST(RateCashflowPricingTest, TestXccyNodeAADCollateralRoutingSelectsConsumedDiscount) {

@@ -21,6 +21,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - Correct [MTM cross-currency principal exchanges](docs/ccy-curves/pricing-calibration.md#cashflow-and-notional-modes)
   across native, script and Gaussian valuation. This changes prices, spreads
   and calibrated curves. Re-export MTM scripts that used the opposite reset sign.
+- Add [strict curve routing](docs/ccy-curves/pricing-calibration.md#strict-curve-routing)
+  to explicit C++, Python and Excel curve blocks. Pricing, calibration and
+  native AAD can require exact collateral and projection tenor bindings.
 
 ## 2026-12-13
 

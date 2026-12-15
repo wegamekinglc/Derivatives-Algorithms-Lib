@@ -194,6 +194,46 @@ TEST(CurveBlockTest, TestFwdLiborUsesTenorSpecificForwardCurve) {
     ASSERT_NEAR(curve.FwdLibor(tenor, today), expected, 1e-12);
 }
 
+TEST(CurveBlockTest, TestStrictRoutingRequiresExplicitCollateralAndTenor) {
+    const Date_ today(2024, 1, 15);
+    const auto discount = MakeFlatDiscountPWLF("ois", "USD", today, .01);
+    const auto forecast = MakeFlatDiscountPWLF("6m", "USD", today, .03);
+    const CollateralType_ ois("OIS"), gc("GC");
+    const PeriodLength_ three("3M"), six("6M");
+    const DayBasis_ basis("ACT_365F");
+    const CurveBlock_ block("usd", "USD", {{ois, discount}}, {{six, forecast}}, basis, true);
+    ASSERT_TRUE(block.HasDiscount(ois));
+    ASSERT_FALSE(block.HasDiscount(gc));
+    ASSERT_TRUE(block.HasForward(six));
+    ASSERT_FALSE(block.HasForward(three));
+    ASSERT_EQ(&block.Discount(ois), discount.get());
+    ASSERT_EQ(&block.Forward(six, ois), forecast.get());
+    ASSERT_THROW((void)block.Discount(gc), Exception_);
+    ASSERT_THROW((void)block.Forward(six, gc), Exception_);
+    ASSERT_THROW((void)block.FwdLibor(three, today), Exception_);
+    ASSERT_THROW(CurveBlock_("usd", "USD", {{ois, discount}}, {{six, MakeFlatDiscountPWLF("eur", "EUR", today, .01)}}, basis, true), Exception_);
+
+    const Handle_<YieldCurve_> funding(new CurveBlock_(discount));
+    const Deposit_ projected(today, today, Date::AddMonths(today, 3), 0., MakeForwardConvention(three, basis));
+    ASSERT_THROW((*projected.Precompute(funding))(block), Exception_);
+    auto convention = MakeForwardConvention(three, basis);
+    convention.useProjectionCurve_ = false;
+    convention.collateral_ = gc;
+    const Deposit_ secured(today, today, Date::AddMonths(today, 3), 0., convention);
+    ASSERT_THROW((*secured.Precompute(funding))(block), Exception_);
+}
+
+TEST(CurveBlockTest, TestStrictRoutingRejectsUnsetKeys) {
+    const auto usd = MakeFlatDiscountPWLF("ois", "USD", Date_(2024, 1, 15), .01);
+    const CollateralType_ ois("OIS");
+    const auto basis = DayBasis::Act365F();
+    ASSERT_THROW(CurveBlock_("usd", "USD", {{CollateralType_(), usd}}, {}, basis, true), Exception_);
+    ASSERT_THROW(CurveBlock_("usd", "USD", {{ois, usd}}, {{PeriodLength_(), usd}}, basis, true), Exception_);
+    const CurveBlock_ block("usd", "USD", {{ois, usd}}, {}, basis, true);
+    ASSERT_THROW((void)block.Discount(CollateralType_()), Exception_);
+    ASSERT_THROW((void)block.Forward(PeriodLength_(), ois), Exception_);
+}
+
 TEST(CurveBlockTest, TestRoundTrip) {
     const Date_ today(2024, 1, 15);
     const String_ ccy = "USD";

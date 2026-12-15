@@ -813,7 +813,8 @@ this path without native-swap import. `DISCOUNTPWC.NEW` constructs
 piecewise-constant right-forward curves; `CURVEBLOCK.NEW` combines explicit
 collateral-discount and tenor-projection maps from the typed calibration curve
 binding factories. Use canonical period tokens such as `QUARTERLY` and
-`SEMIANNUAL` in those maps.
+`SEMIANNUAL` in those maps. Set the optional sixth argument `strictRouting`
+to `TRUE` to [require explicit collateral and projection bindings](../ccy-curves/pricing-calibration.md#strict-curve-routing).
 
 `DISCOUNTZERORATE.NEW` takes name, currency, anchor, future dates, and continuously
 compounded decimal zero rates, with optional day count, log-DF scheme, and base handle.

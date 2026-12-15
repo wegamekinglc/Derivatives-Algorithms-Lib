@@ -14,9 +14,12 @@ namespace Dal {
     using DiscountCurve_ = Tape::DiscountCurve_<double>;
 
     class YieldCurve_ : public Storable_ {
+        bool strictRouting_;
+
     public:
         const Ccy_ ccy_;
-        YieldCurve_(const String_ &name, const String_ &ccy);
+        YieldCurve_(const String_& name, const String_& ccy, bool strictRouting = false);
+        [[nodiscard]] bool StrictRouting() const { return strictRouting_; }
         [[nodiscard]] virtual bool HasDiscount(const CollateralType_& collateral) const = 0;
         [[nodiscard]] virtual bool HasForward(const PeriodLength_& tenor) const = 0;
         [[nodiscard]] virtual const DiscountCurve_ &Discount(const CollateralType_ &collateral) const = 0;
