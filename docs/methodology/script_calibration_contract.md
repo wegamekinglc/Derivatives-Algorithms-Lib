@@ -1244,8 +1244,8 @@ Value parity, precision, combined error, gradient acceptance, fit and held-out
 behavior are separate. A failed budget preserves estimates and reports; no
 sampling increase or tolerance relaxation follows automatically. The frozen
 N=110 MTM validation fixture has not passed precision/combined acceptance:
-at its declared x4 budget, Price 3SE is about 0.059175 USD versus 0.0025 USD,
-and par 3SE about 0.00107236 versus 0.000025. Independent V1 and large-sample
+at its declared x4 budget (1,048,576 paths), Price 3SE is about 0.025912 USD
+versus 0.0025 USD, and par 3SE about 0.00047354 versus 0.000025. Independent V1 and large-sample
 gradient acceptance are not established by this interface. The model does not
 add joint calibration, smile/SLV, stochastic basis, early exercise, PVAtQuote,
 RQMC or calibrated quote risk.

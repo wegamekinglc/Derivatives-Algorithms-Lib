@@ -1,3 +1,5 @@
+#include <dal/platform/platform.hpp>
+
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -7,7 +9,6 @@
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/xccyscript.hpp>
 #include <dal/platform/initall.hpp>
-#include <dal/platform/platform.hpp>
 
 using namespace Dal;
 
