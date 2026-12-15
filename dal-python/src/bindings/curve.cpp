@@ -353,6 +353,7 @@ namespace {
             .def_property_readonly("currency", [](const DiscountCurve_& curve) { return std::string(curve.ccy_.String()); });
         py::class_<YieldCurve_, Storable_, std::shared_ptr<YieldCurve_>>(m, "YieldCurve_");
         py::class_<CurveBlock_, YieldCurve_, std::shared_ptr<CurveBlock_>>(m, "CurveBlock_")
+            .def_property_readonly("strict_routing", &CurveBlock_::StrictRouting)
             .def_property_readonly("name", [](const CurveBlock_& block) { return std::string(block.name_.c_str()); })
             .def_property_readonly("currency", [](const CurveBlock_& block) { return std::string(block.ccy_.String()); })
             .def_property_readonly("discount_curves",
@@ -803,17 +804,19 @@ namespace {
         m.def(
             "CurveBlock_New",
             [](const char* name, const char* ccy, const std::map<CollateralType_, std::shared_ptr<DiscountCurve_>>& discountsPy,
-               const std::map<PeriodLength_, std::shared_ptr<DiscountCurve_>>& forwardsPy,
-               const DayBasis_& liborBasis) -> std::shared_ptr<CurveBlock_> {
+               const std::map<PeriodLength_, std::shared_ptr<DiscountCurve_>>& forwardsPy, const DayBasis_& liborBasis,
+               bool strictRouting) -> std::shared_ptr<CurveBlock_> {
                 std::map<CollateralType_, Handle_<DiscountCurve_>> discounts;
                 for (auto& kv : discountsPy)
                     discounts[kv.first] = Handle_<DiscountCurve_>(std::const_pointer_cast<const DiscountCurve_>(kv.second));
                 std::map<PeriodLength_, Handle_<DiscountCurve_>> forwards;
                 for (auto& kv : forwardsPy)
                     forwards[kv.first] = Handle_<DiscountCurve_>(std::const_pointer_cast<const DiscountCurve_>(kv.second));
-                return std::const_pointer_cast<CurveBlock_>(CurveBlockNew(String_(name), String_(ccy), discounts, forwards, liborBasis));
+                return std::const_pointer_cast<CurveBlock_>(
+                    CurveBlockNew(String_(name), String_(ccy), discounts, forwards, liborBasis, strictRouting));
             },
-            py::arg("name"), py::arg("ccy"), py::arg("discounts"), py::arg("forwards"), py::arg("libor_basis"));
+            py::arg("name"), py::arg("ccy"), py::arg("discounts"), py::arg("forwards"), py::arg("libor_basis"),
+            py::arg("strict_routing").noconvert() = false);
     }
 
     void init_bindings_curve_enums(py::module_& m) {

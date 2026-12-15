@@ -35,14 +35,18 @@ namespace Dal {
                              const String_& ccy,
                              const std::map<CollateralType_, Handle_<DiscountCurve_>>& discountCurves,
                              const std::map<PeriodLength_, Handle_<DiscountCurve_>>& forwardCurves,
-                             const DayBasis_& liborBasis)
-        : YieldCurve_(name, ccy), dc_(nullptr), discountCurves_(discountCurves), forwardCurves_(forwardCurves), liborBasis_(liborBasis) {
+                             const DayBasis_& liborBasis,
+                             bool strictRouting)
+        : YieldCurve_(name, ccy, strictRouting), dc_(nullptr), discountCurves_(discountCurves), forwardCurves_(forwardCurves),
+          liborBasis_(liborBasis) {
         REQUIRE(!discountCurves_.empty(), "CurveBlock_ requires at least one discount curve");
-        for (const auto& [_, curve] : discountCurves_) {
+        for (const auto& [collateral, curve] : discountCurves_) {
+            REQUIRE(!strictRouting || collateral.String(), "Strict routing requires a discount collateral key");
             REQUIRE(curve, "CurveBlock_ discount curve handles must not be empty");
             REQUIRE(curve->ccy_ == ccy_, "CurveBlock_ discount curves must share the block currency");
         }
-        for (const auto& [_, curve] : forwardCurves_) {
+        for (const auto& [tenor, curve] : forwardCurves_) {
+            REQUIRE(!strictRouting || tenor.String(), "Strict routing requires a projection tenor key");
             REQUIRE(curve, "CurveBlock_ forward curve handles must not be empty");
             REQUIRE(curve->ccy_ == ccy_, "CurveBlock_ forward curves must share the block currency");
         }
@@ -51,8 +55,8 @@ namespace Dal {
     bool CurveBlock_::HasDiscount(const CollateralType_& collateral) const {
         if (dc_)
             return true;
-        return discountCurves_.find(collateral) != discountCurves_.end()
-               || discountCurves_.find(CollateralType_(CollateralType_::Value_::OIS)) != discountCurves_.end();
+        return discountCurves_.find(collateral) != discountCurves_.end() ||
+               (!StrictRouting() && discountCurves_.find(CollateralType_(CollateralType_::Value_::OIS)) != discountCurves_.end());
     }
 
     bool CurveBlock_::HasForward(const PeriodLength_& tenor) const {
@@ -60,7 +64,7 @@ namespace Dal {
             return true;
         if (forwardCurves_.find(tenor) != forwardCurves_.end())
             return true;
-        return !discountCurves_.empty();
+        return !StrictRouting() && !discountCurves_.empty();
     }
 
     const DiscountCurve_& CurveBlock_::Discount(const CollateralType_& collateral) const {
@@ -69,18 +73,16 @@ namespace Dal {
         const auto found = discountCurves_.find(collateral);
         if (found != discountCurves_.end())
             return *found->second;
-        const auto ois = discountCurves_.find(CollateralType_(CollateralType_::Value_::OIS));
-        REQUIRE(ois != discountCurves_.end(), "CurveBlock_ cannot route collateral without an OIS discount curve");
-        return *ois->second;
+        return CurveRouting::Discount(discountCurves_, collateral, StrictRouting());
     }
 
     const DiscountCurve_& CurveBlock_::Forward(const PeriodLength_& tenor, const CollateralType_& collateral) const {
-        if (dc_)
-            return *dc_;
+        if (StrictRouting())
+            return CurveRouting::Forward(discountCurves_, forwardCurves_, tenor, collateral, true);
         const auto found = forwardCurves_.find(tenor);
         if (found != forwardCurves_.end())
             return *found->second;
-        return Discount(collateral);
+        return dc_ ? *dc_ : Discount(collateral);
     }
 
     double CurveBlock_::FwdLibor(const PeriodLength_& tenor, const Date_& fixingDate) const {

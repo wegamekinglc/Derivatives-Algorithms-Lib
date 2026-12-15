@@ -233,10 +233,12 @@ TEST(ExcelXccyInstrumentTest, TestDirectScriptCalibrationWithWorksheetCurveBlock
         CalibrationDiscountCurves_New(discountBindings, &discounts);
         CalibrationForwardCurves_New(forwardBindings, &forwards);
         Handle_<StorableCurveBlock_> result;
-        CurveBlock_New(ccy, ccy, discounts, forwards, "ACT_365F", &result);
+        CurveBlock_New(ccy, ccy, discounts, forwards, "ACT_365F", true, &result);
         return result;
     };
     const auto usd = block("USD", .04, "QUARTERLY"), eur = block("EUR", .02, "SEMIANNUAL");
+    ASSERT_TRUE(usd->val_->StrictRouting());
+    ASSERT_FALSE(usd->val_->HasForward(PeriodLength_("6M")));
     const auto nativeUsd = TestXccy::Flat("USD", .04), nativeEur = TestXccy::Flat("EUR", .02);
     ASSERT_NEAR(usd->val_->Forward(PeriodLength_("3M"), CollateralType_("OIS"))(TestXccy::TODAY, TestXccy::END),
                 (*nativeUsd)(TestXccy::TODAY, TestXccy::END), 1e-14);

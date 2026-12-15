@@ -366,6 +366,8 @@ namespace Dal {
 
         Json_ CurveBlockJson(const CurveBlock_& block) {
             Json_ result = Json_::Object();
+            if (block.StrictRouting())
+                result.object_["strictRouting"] = Json_::Boolean(true);
             Json_ discounts = Json_::Object();
             for (const auto& curve : block.DiscountCurves()) {
                 REQUIRE(curve.second, "QUOTE_RISK_CURVE_BLOCK_CURVE_EMPTY");

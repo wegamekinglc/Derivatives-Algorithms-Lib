@@ -72,6 +72,23 @@ def test_native_import_solve_archive_and_capabilities(mode):
     assert data["execution"]["today_fixing_policy"] == "NativeXccyTimestamp"
 
 
+def test_strict_block_keeps_script_aad_and_rejects_wrong_tenor():
+    values, _, _ = inputs()
+    source = values["domestic_curve_block"]
+    args = ("usd", "USD", source.discount_curves)
+    with pytest.raises(TypeError):
+        dal.CurveBlock_New(*args, source.forward_curves, source.libor_basis, strict_routing=1)
+    options = dal.CurveInstrumentCalibrationOptions_(jacobian_mode="AAD", compute_quote_jacobian=True)
+    values["domestic_curve_block"] = dal.CurveBlock_New(*args, source.forward_curves, source.libor_basis, strict_routing=True)
+    fit = dal.Calibrate_XccyInstruments(dal.XccyInstrumentCalibrationSpec_(**values), options=options)
+    assert fit.parameters == pytest.approx([0.003], abs=1e-10)
+    wrong = {dal.PeriodLength_New("6M"): next(iter(source.forward_curves.values()))}
+    values["domestic_curve_block"] = dal.CurveBlock_New(*args, wrong, source.libor_basis, strict_routing=True)
+    with pytest.raises(dal.CalibrationError) as raised:
+        dal.Calibrate_XccyInstruments(dal.XccyInstrumentCalibrationSpec_(**values), options=options)
+    assert raised.value.code == "CalibrationContextMismatch"
+
+
 def test_budget_failure_owns_candidate_and_report():
     values, _, _ = inputs(solver=dal.CurveInstrumentSolver_(initial_guess=0.0, max_evaluations=1))
     with pytest.raises(dal.CalibrationError) as raised:

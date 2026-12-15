@@ -28,7 +28,7 @@ namespace Dal {
                                                    const Handle_<YieldCurve_>& fallback,
                                                    const CollateralType_& collateral) {
             const YieldCurve_& primary = yc;
-            if (primary.HasDiscount(collateral))
+            if (primary.StrictRouting() || primary.HasDiscount(collateral))
                 return primary.Discount(collateral);
             REQUIRE(fallback, "Instrument pricing requires a discount curve context");
             REQUIRE(fallback->HasDiscount(collateral), "Fallback pricing context does not contain requested discount curve");
@@ -40,7 +40,7 @@ namespace Dal {
                                                    const RateIndexConvention_& convention) {
             if (!convention.useProjectionCurve_)
                 return ResolveDiscountCurve(yc, fallback, convention.collateral_);
-            if (yc.HasForward(convention.forecastTenor_))
+            if (yc.StrictRouting() || yc.HasForward(convention.forecastTenor_))
                 return yc.Forward(convention.forecastTenor_, convention.collateral_);
             REQUIRE(fallback, "Instrument pricing requires a forecast curve context");
             REQUIRE(fallback->HasForward(convention.forecastTenor_), "Fallback pricing context does not contain requested forward curve");

@@ -31,7 +31,8 @@ namespace Dal {
                     const String_& ccy,
                     const std::map<CollateralType_, Handle_<DiscountCurve_>>& discountCurves,
                     const std::map<PeriodLength_, Handle_<DiscountCurve_>>& forwardCurves = {},
-                    const DayBasis_& liborBasis = DayBasis::Act365F());
+                    const DayBasis_& liborBasis = DayBasis::Act365F(),
+                    bool strictRouting = false);
         [[nodiscard]] bool HasDiscount(const CollateralType_& collateral) const override;
         [[nodiscard]] bool HasForward(const PeriodLength_& tenor) const override;
         [[nodiscard]] const DiscountCurve_& Discount(const CollateralType_& collateral) const override;

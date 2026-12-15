@@ -65,6 +65,35 @@ namespace {
     }
 } // namespace
 
+TEST(XccyInstrumentCalibrationTest, TestStrictRoutesSurviveFreezeAndScriptAad) {
+    auto spec = Spec();
+    CurveInstrumentCalibrationOptions_ options;
+    options.jacobianMode_ = CalibrationDerivative_::Value_::AAD;
+    const auto fallback = PreparedXccyInstruments_(spec, options).Evaluate({.003});
+    const auto& source = *spec.domesticCurveBlock_;
+    spec.domesticCurveBlock_.reset(new CurveBlock_("USD", "USD", source.DiscountCurves(), source.ForwardCurves(), source.LiborBasis(), true));
+    const PreparedXccyInstruments_ plan(spec, options);
+    const auto result = plan.Evaluate({.003});
+    ASSERT_TRUE(result.xccySpec_);
+    ASSERT_TRUE(result.xccySpec_->domesticCurveBlock_->StrictRouting());
+    ASSERT_FALSE(result.xccySpec_->foreignCurveBlock_->StrictRouting());
+    ASSERT_NE(result.report_->Data().execution_.routeIdentities_[0], fallback.report_->Data().execution_.routeIdentities_[0]);
+    ASSERT_EQ(result.report_->Data().execution_.routeIdentities_[1], fallback.report_->Data().execution_.routeIdentities_[1]);
+    ASSERT_NEAR(result.modelMeasures_[0], spec.observations_[0]->Quote()->Value(), 1e-12);
+    const double h = 1e-6;
+    const auto up = plan.Evaluate({.003 + h}, false), down = plan.Evaluate({.003 - h}, false);
+    ASSERT_NEAR(result.quoteJacobian_(0, 0), (up.modelMeasures_[0] - down.modelMeasures_[0]) / (2. * h), 1e-8);
+    const auto native = CalibrateCrossCurrencyMarket(NativeCalibrationSpec(spec));
+    ASSERT_TRUE(native.market_.DomesticBlock().StrictRouting());
+    ASSERT_TRUE(native.RefitInputs().market_.DomesticBlock().StrictRouting());
+
+    spec.domesticCurveBlock_.reset(new CurveBlock_("USD", "USD", {{CollateralType_("OIS"), Flat("USD", .04)}}, {}, DayBasis::Act365F(), true));
+    ASSERT_THROW(CalibrateCrossCurrencyMarket(NativeCalibrationSpec(spec)), Exception_);
+    ASSERT_THROW((void)PreparedXccyInstruments_(spec, options).Evaluate({.003}), CalibrationError_);
+    options.jacobianMode_ = CalibrationDerivative_::Value_::FiniteDifference;
+    ASSERT_THROW((void)PreparedXccyInstruments_(spec, options).Evaluate({.003}), CalibrationError_);
+}
+
 TEST(XccyInstrumentCalibrationTest, TestNativeSolverDrivesTypedBasisCalibration) {
     const auto spec = Spec();
     CurveInstrumentCalibrationOptions_ options;

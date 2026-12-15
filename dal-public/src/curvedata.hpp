@@ -81,8 +81,9 @@ namespace Dal {
                                                     const String_& ccy,
                                                     const std::map<CollateralType_, Handle_<DiscountCurve_>>& discounts,
                                                     const std::map<PeriodLength_, Handle_<DiscountCurve_>>& forwards,
-                                                    const DayBasis_& liborBasis) {
-        return Handle_<CurveBlock_>(new CurveBlock_(name, ccy, discounts, forwards, liborBasis));
+                                                    const DayBasis_& liborBasis,
+                                                    bool strictRouting = false) {
+        return Handle_<CurveBlock_>(new CurveBlock_(name, ccy, discounts, forwards, liborBasis, strictRouting));
     }
 
 } // namespace Dal
