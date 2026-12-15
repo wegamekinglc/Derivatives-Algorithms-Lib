@@ -19,8 +19,45 @@ $$
 The current implementation supports domestic-currency collateral only. The
 domestic and foreign discount curves used by an XCCY instrument come from the
 collateral selectors on its two rate-index conventions. Projection-enabled
-indices route to the matching tenor forward curves; non-projection indices use
-their discount curves for forecasting.
+indices request a tenor forward curve. Other indices forecast on their
+discount curve.
+
+### Strict curve routing
+
+An explicit `CurveBlock_` can require an exact route for each request. Pass
+`true` after the day basis to the C++ constructor or `CurveBlockNew`. In Python
+use the map overload of `CurveBlock_New` with `strict_routing=True`. In Excel
+set the sixth argument of `CURVEBLOCK.NEW` to `TRUE`. Each currency block has
+its own setting.
+
+With strict routing, a GC discount request requires a GC binding. A 3M
+projection requires both the specified discount collateral and the 3M
+forecast curve. `HasForward` checks only the tenor. `Forward` checks both
+keys. `FwdLibor` uses OIS as its collateral. The block rejects a missing
+binding even if an instrument has a separate funding curve. Currency checks
+apply when constructing either kind of block.
+
+The default permits OIS discount fallback and uses the selected discount
+curve when a projection is absent. Single-curve constructors retain this
+behavior. XCCY scripts always require explicit routes for live projections.
+The setting belongs to the market, so the same archived instrument can be
+used with different market blocks. Staged calibration, frozen market inputs
+and native AAD use the selected block policy. Forward bindings are keyed by
+tenor alone, so a block has one forecast curve per tenor across its collateral
+types.
+
+The [strict routing example](../../dal-cpp/examples/curves/strict_curve_routing/)
+first requests USD 3M from an OIS-only block. Default routing returns
+4.020232%, while the strict block reports the missing tenor. Adding USD 3M
+and EUR 6M projections gives a native par spread of −10.861320 bp. The
+reloaded script produces the same quote. Its AADET derivative with respect
+to the basis curve's constant forward rate agrees with native central
+differences at −0.99986943 bp/bp.
+
+```bash
+cmake --build build/Release-linux --target strict_curve_routing
+ctest --test-dir build/Release-linux -R '^strict_curve_routing$' -V
+```
 
 ## Cashflow and Notional Modes
 

@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-16
+
+- Add [strict curve routing](docs/ccy-curves/pricing-calibration.md#strict-curve-routing)
+  to explicit C++, Python and Excel curve blocks. Pricing, calibration and
+  native AAD can require exact collateral and projection tenor bindings.
+
 ## 2026-12-13
 
 - Add [batch XCCY spot Delta with basis recalibration](docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration)

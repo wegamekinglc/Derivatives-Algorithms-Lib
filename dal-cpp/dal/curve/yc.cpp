@@ -7,6 +7,6 @@
 #include <dal/curve/yc.hpp>
 
 namespace Dal {
-    YieldCurve_::YieldCurve_(const String_ &name, const String_ &ccy)
-    : Storable_("YieldCurve", name), ccy_(ccy) {}
+    YieldCurve_::YieldCurve_(const String_& name, const String_& ccy, bool strictRouting)
+        : Storable_("YieldCurve", name), strictRouting_(strictRouting), ccy_(ccy) {}
 } // namespace Dal

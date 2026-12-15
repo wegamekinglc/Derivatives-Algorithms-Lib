@@ -187,6 +187,7 @@ namespace Dal {
 
         template <class T_> TypedBlockStorage_<T_> BuildTypedBlock(const CurveBlock_& source, const RateIndexConvention_& convention) {
             TypedBlockStorage_<T_> result;
+            result.block_.strictRouting_ = source.StrictRouting();
             result.block_.discountCurves[convention.collateral_] = AddPassiveCurve<T_>(source.Discount(convention.collateral_), &result);
             if (convention.useProjectionCurve_)
                 result.block_.forwardCurves[convention.forecastTenor_] =
@@ -575,7 +576,7 @@ namespace Dal {
                               const std::map<CollateralType_, Handle_<DiscountCurve_>>& discounts,
                               const std::map<PeriodLength_, Handle_<DiscountCurve_>>& forwards,
                               const YCComponent_::substitutions_t& replacements)
-                : CurveBlock_(block.Name(), block.ccy_.String(), discounts, forwards, block.LiborBasis()) {
+                : CurveBlock_(block.Name(), block.ccy_.String(), discounts, forwards, block.LiborBasis(), block.StrictRouting()) {
                 YCComponent_::substitutions_t inputs;
                 const auto collect = [&](const auto& routes) {
                     for (const auto& [key, curve] : routes) {
@@ -606,7 +607,8 @@ namespace Dal {
                 forwards[key] = FreezeCurve(*curve, &replacements);
             if (bindInputs)
                 return Handle_<CurveBlock_>(new FrozenCurveBlock_(block, discounts, forwards, replacements));
-            return Handle_<CurveBlock_>(new CurveBlock_(block.Name(), block.ccy_.String(), discounts, forwards, block.LiborBasis()));
+            return Handle_<CurveBlock_>(
+                new CurveBlock_(block.Name(), block.ccy_.String(), discounts, forwards, block.LiborBasis(), block.StrictRouting()));
         }
         Handle_<CurveBlock_> Freeze(const Handle_<CurveBlock_>& block, const String_& field) {
             Check(bool(block), "CalibrationContextMismatch", field, "explicit frozen currency block");
@@ -619,7 +621,10 @@ namespace Dal {
                 discounts.array_.push_back(Obj({{"collateral", Str(key.String())}, {"curve", Parse(LegacyIdentity::ObjectJson(*curve))}}));
             for (const auto& [key, curve] : block.ForwardCurves())
                 forwards.array_.push_back(Obj({{"tenor", Str(key.String())}, {"curve", Parse(LegacyIdentity::ObjectJson(*curve))}}));
-            return Obj({{"discounts", discounts}, {"projections", forwards}});
+            auto result = Obj({{"discounts", discounts}, {"projections", forwards}});
+            if (block.StrictRouting())
+                result.object_["strictRouting"] = Bool(true);
+            return result;
         }
         String_ FixingsIdentity(const Vector_<PreparedCalibrationInstrument_>& plans) {
             MarketFixingSnapshot_::values_t values;
@@ -666,6 +671,7 @@ namespace Dal {
         }
         template <class T_> TypedBlockStorage_<T_> Background(const CurveBlock_& source) {
             TypedBlockStorage_<T_> result;
+            result.block_.strictRouting_ = source.StrictRouting();
             for (const auto& [key, curve] : source.DiscountCurves())
                 result.block_.discountCurves[key] = AddPassiveCurve<T_>(*curve, &result);
             for (const auto& [key, curve] : source.ForwardCurves())

@@ -173,3 +173,6 @@ def test_curve_block_new_full():
 
     block = dal.CurveBlock_New("usd", "USD", discounts, forwards, dal.DayBasis_New("ACT_365F"))
     assert block is not None  # nosec B101 - pytest assertions are intentional
+    assert not block.strict_routing  # nosec B101
+    strict = dal.CurveBlock_New("usd", "USD", discounts, forwards, dal.DayBasis_New("ACT_365F"), strict_routing=True)
+    assert strict.strict_routing  # nosec B101

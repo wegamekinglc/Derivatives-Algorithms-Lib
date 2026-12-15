@@ -492,6 +492,7 @@ namespace Dal {
 
         Tape::JointCurveBlock_<double> JointBlock(const CurveBlock_& block) {
             Tape::JointCurveBlock_<double> result;
+            result.strictRouting_ = block.StrictRouting();
             for (const auto& [key, curve] : block.DiscountCurves())
                 result.discountCurves[key] = curve.get();
             for (const auto& [key, curve] : block.ForwardCurves())
@@ -826,6 +827,7 @@ namespace Dal {
                                 XccyActiveAssembly_* assembly) {
             const auto fillTypedBlock = [](const std::map<const DiscountCurve_*, std::shared_ptr<Tape::DiscountCurve_<AAD::Number_>>>& activeCurves,
                                            const CurveBlock_& source, Tape::JointCurveBlock_<AAD::Number_>* typed) {
+                typed->strictRouting_ = source.StrictRouting();
                 for (const auto& [collateral, handle] : source.DiscountCurves()) {
                     const auto found = activeCurves.find(handle.get());
                     if (found != activeCurves.end())

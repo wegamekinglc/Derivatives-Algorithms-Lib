@@ -21,6 +21,8 @@ namespace Dal {
                 const auto& convention = plan_.config_.convention_;
                 Tape::JointCurveBlock_<double> domestic;
                 Tape::JointCurveBlock_<double> foreign;
+                domestic.strictRouting_ = market.DomesticBlock().StrictRouting();
+                foreign.strictRouting_ = market.ForeignBlock().StrictRouting();
                 domestic.discountCurves.emplace(convention.domesticIndex_.collateral_,
                                                 &market.DomesticDiscountCurve(convention.domesticIndex_.collateral_));
                 foreign.discountCurves.emplace(convention.foreignIndex_.collateral_,
