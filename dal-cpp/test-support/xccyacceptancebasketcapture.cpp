@@ -175,7 +175,7 @@ namespace {
         return rows;
     }
     Json_ Capture(const String_& mode, int factor, bool controls) {
-        auto spec = TestXccyAcceptance::StagedSpec({-.06705259701832679, -.054512806033648581, -.049912191545990019});
+        auto spec = TestXccyAcceptance::StagedSpec(TestXccyMoments::MTM_QUOTES);
         spec.solver_.solveMode_ = CurveSolveMode_(mode);
         CurveInstrumentCalibrationOptions_ options;
         options.computeQuoteJacobian_ = true;

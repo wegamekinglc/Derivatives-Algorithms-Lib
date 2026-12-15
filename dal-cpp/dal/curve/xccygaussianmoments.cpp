@@ -104,8 +104,8 @@ namespace Dal {
                 if (date < descriptor.valuationTime_.Date())
                     continue;
                 auto next = Notional(descriptor, i + 1, date, false), prior = Notional(descriptor, i, date, false);
-                next.weight_ *= sign;
-                prior.weight_ *= -sign;
+                next.weight_ *= -sign;
+                prior.weight_ *= sign;
                 terms->push_back(std::move(next));
                 terms->push_back(std::move(prior));
             }

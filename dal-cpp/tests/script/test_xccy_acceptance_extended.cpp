@@ -121,7 +121,7 @@ TEST(XccyAcceptanceExtendedTest, TestIndependentSignedAndHistoricalValuesAndDeri
 
 TEST(XccyAcceptanceExtendedTest, TestThreeMaturityIndependentQuotesAndNativeBasisAxes) {
     for (const Dal::CurveSolveMode_ mode : {Dal::CurveSolveMode_::Value_::EXACT, Dal::CurveSolveMode_::Value_::APPROXIMATE}) {
-        const Vector_<> quotes{-.06705259701832679, -.054512806033648581, -.049912191545990019};
+        const auto& quotes = Dal::TestXccyMoments::MTM_QUOTES;
         auto spec = Dal::TestXccyAcceptance::StagedSpec(quotes);
         spec.solver_.solveMode_ = mode;
         Dal::CurveInstrumentCalibrationOptions_ options;
@@ -152,7 +152,7 @@ TEST(XccyAcceptanceExtendedTest, TestNoncanonicalNamedMaturityAndMixedMappingBas
         ASSERT_EQ(error.Failure().diagnostic_.code_, "UnsupportedCalibrationProduct");
         ASSERT_EQ(error.Failure().diagnostic_.field_, "/import/rate");
     }
-    const auto spec = Dal::TestXccyAcceptance::StagedSpec({-.06705259701832679, -.054512806033648581, -.049912191545990019});
+    const auto spec = Dal::TestXccyAcceptance::StagedSpec(Dal::TestXccyMoments::MTM_QUOTES);
     Dal::CalibrationPreparationContext_ context;
     context.xccy_ = std::make_shared<const Dal::XccyScriptContext_>(spec.context_);
     const auto model = Dal::TestXccyMc::Data(Dal::TestXccyAcceptance::StagedModel());

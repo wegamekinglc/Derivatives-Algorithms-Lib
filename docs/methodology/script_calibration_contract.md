@@ -1008,6 +1008,12 @@ pricing authority. Preparation checks the complete bound AST and every payment
 event date against the derived cashflow plan; a template name cannot admit
 changed or moved payments. No native product remains beside the source.
 
+An MTM reset pays the previous domestic principal less the new principal
+to the domestic coupon receiver. The exporter writes this difference into
+the payment expression on the reset effective date. The deterministic
+evaluator, Gaussian moments and simulated paths use that same direction.
+See the [native and script example](../ccy-curves/pricing-calibration.md#rolling-principal-in-native-and-script-pricing).
+
 `PrepareCalibrationInstrument` takes the dedicated `XccyScriptContext_` through
 `context.xccy_`, with its own valuation date and fixing history. Leave the generic
 `model_`, `curve_`, `valuation_.evaluationDate_` and `valuation_.fixings_` empty.
@@ -1057,7 +1063,6 @@ DSL literals, retaining their effective double ratio and significant digits.
 It does not change the bare parser or existing archives. Native notionals are
 represented by N and the floating-point foreign/domestic ratio; ill-conditioned
 normalization does not guarantee uniform absolute precision at arbitrary scales.
-Legacy native entry points keep their original behavior.
 
 GenericDeterministic is not an XCCY executor. Generic ScriptMC and the generic
 MC entry point retain `MCCrossCurrencyUnsupported`. The dedicated stochastic
@@ -1239,8 +1244,8 @@ Value parity, precision, combined error, gradient acceptance, fit and held-out
 behavior are separate. A failed budget preserves estimates and reports; no
 sampling increase or tolerance relaxation follows automatically. The frozen
 N=110 MTM validation fixture has not passed precision/combined acceptance:
-at its declared x4 budget, Price 3SE is about 0.059175 USD versus 0.0025 USD,
-and par 3SE about 0.00107236 versus 0.000025. Independent V1 and large-sample
+at its declared x4 budget (1,048,576 paths), Price 3SE is about 0.025912 USD
+versus 0.0025 USD, and par 3SE about 0.00047354 versus 0.000025. Independent V1 and large-sample
 gradient acceptance are not established by this interface. The model does not
 add joint calibration, smile/SLV, stochastic basis, early exercise, PVAtQuote,
 RQMC or calibrated quote risk.

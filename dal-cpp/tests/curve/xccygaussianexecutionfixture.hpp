@@ -205,7 +205,7 @@ namespace Dal::TestXccyExecution {
                 pay(end, [&] { return -sign * foreignN * Spot(end); });
             }
             if (mode == XccyNotionalMode_::Value_::MARK_TO_MARKET)
-                pay(reset, [&] { return sign * (later - notional); });
+                pay(reset, [&] { return sign * (notional - later); });
             return result;
         }
     };

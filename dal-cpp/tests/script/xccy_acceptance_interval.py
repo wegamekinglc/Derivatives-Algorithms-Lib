@@ -251,7 +251,7 @@ class FixedCashflows:
         b += later * self.coupon(states, False, fix2, reset, end) * de
         b -= self.coupon(states, True, fix1, start, end) * foreign_n * self.fx(states, delayed) * dp
         b += (-110 + self.fx(states, start) * foreign_n) * ds
-        b += (later - self.fx(states, end) * foreign_n) * de + (later - 110) * dr
+        b += (later - self.fx(states, end) * foreign_n) * de + (110 - later) * dr
         if self.case["foreign_spread"]:
             a = self.fx(states, delayed) * -foreign_n * interval((end - start) / 360.0) * dp
             return a, b

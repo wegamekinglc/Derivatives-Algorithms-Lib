@@ -2213,7 +2213,7 @@ TEST(RateCashflowPricingTest, TestXccyFxSpotDeltaAtExactResetFixingTime) {
     const auto implied = Dal::XccyFxSpotDelta(trade, marketAt(spec.fxSpot_, false));
     const auto known = Dal::XccyFxSpotDelta(trade, marketAt(spec.fxSpot_, true));
     ASSERT_NEAR(*implied.delta_ - *known.delta_,
-                terms.config_.foreignNotional_ * (1.0 + (*spec.domesticOis_)(today, maturity) / (*spec.domesticFwd3M_)(today, maturity)), 1e-8);
+                terms.config_.foreignNotional_ * ((*spec.domesticOis_)(today, maturity) / (*spec.domesticFwd3M_)(today, maturity) - 1.0), 1e-8);
     ASSERT_NE(*known.delta_, 0.0);
 
     auto earlier = trade;

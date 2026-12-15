@@ -286,7 +286,7 @@ class BrownianCashflows:
                 - foreign_n * self.expectation(self.product(self.fx(end), self.discount(end)))
             )
         if self.case["mode"] == "MARK_TO_MARKET" and reset >= self.valuation:
-            b += sign * (self.expectation(self.product(later, self.discount(reset))) - number(110.0) * self.expectation(self.discount(reset)))
+            b += sign * (number(110.0) * self.expectation(self.discount(reset)) - self.expectation(self.product(later, self.discount(reset))))
         return b
 
     def financial(self):
