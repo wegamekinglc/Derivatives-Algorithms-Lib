@@ -161,9 +161,12 @@ TEST(XccyGaussianExecutionTest, TestHistoricalAtValuationResetAndFutureSnapshotP
         const auto path = provider.GeneratePath(Normals(provider.Model().SimDim(), .4));
         const auto result = EvaluateXccyGaussianMoments<double>(PrepareMoment(instrument, context), *model);
         ASSERT_NEAR(result.price_, Sum(script.EvaluatePayments(path, true)), 1e-10);
-        if (supplied)
-            ASSERT_GT(std::abs(result.price_ - activePrice), 1.);
-        else
+        if (supplied) {
+            const double days = Date_(2027, 11, 4) - Date_(2027, 8, 4);
+            const double extraFunding = 100. * (1.6 - 1.1);
+            const double repayment = extraFunding * (1. + (.06 + .001) * days / 360.);
+            ASSERT_NEAR(result.price_ - activePrice, extraFunding - repayment * std::exp(-.04 * days / 365.), 1e-10);
+        } else
             activePrice = result.price_;
     }
 }

@@ -76,7 +76,7 @@ namespace Dal::TestXccyMc {
                   model.Spot(state(delayed)) / model.DomesticNumeraire(state(delayed));
         result += (-110.L + foreignN * model.Spot(state(start))) / model.DomesticNumeraire(state(start));
         result += (later - foreignN * model.Spot(state(end))) / model.DomesticNumeraire(state(end));
-        result += (later - 110.L) / model.DomesticNumeraire(state(reset));
+        result += (110.L - later) / model.DomesticNumeraire(state(reset));
         return (foreignSpread ? 1.L : -1.L) * result;
     }
 #endif

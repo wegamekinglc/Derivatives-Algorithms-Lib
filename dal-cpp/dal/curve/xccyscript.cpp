@@ -117,7 +117,7 @@ namespace Dal::XccyScriptInternal {
         if (plan.config_.notionalMode_ == XccyNotionalMode_::Value_::MARK_TO_MARKET) {
             const int sign = plan.config_.convention_.spreadOnForeignLeg_ ? orientation : -orientation;
             for (size_t i = 0; i < plan.resets_.size(); ++i)
-                Pay(&rows, plan.resets_[i].effectiveDate_, Literal(sign) + "*(" + Notional(plan, i + 1) + "-" + Notional(plan, i) + ")*1");
+                Pay(&rows, plan.resets_[i].effectiveDate_, Literal(sign) + "*(" + Notional(plan, i) + "-" + Notional(plan, i + 1) + ")*1");
         }
         return rows;
     }

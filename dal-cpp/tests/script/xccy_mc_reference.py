@@ -166,7 +166,7 @@ class Cashflows:
             amount -= coupon(True, fix1, start, end, foreign_n) * fx(delayed) * discount(delayed)
             amount += (-110 + foreign_n * fx(start)) * discount(start)
             amount += (later - foreign_n * fx(end)) * discount(end)
-            amount += (later - 110) * discount(reset)
+            amount += (110 - later) * discount(reset)
             prices.append(sign * amount)
         return mp.fsum(prices) / len(prices)
 

@@ -327,14 +327,14 @@ TEST(XccyPricingTest, TestTwoPeriodMtmPrincipalCashflowsMatchHandCalculation) {
     ASSERT_EQ(resolved.mtmDeltas_.size(), 1U);
     ASSERT_NEAR(resolved.mtmDeltas_[0], 10.0, 1.0e-12);
 
-    const double explicitDomesticPrincipal = -110.0 + 10.0 + 120.0;
+    const double explicitDomesticPrincipal = -110.0 + (110.0 - 120.0) + 120.0;
     const double explicitForeignPrincipal = (-100.0 + 100.0) * 1.10;
     const double explicitForeignAnnuity = 100.0 * (plan.foreignPeriods_[0].accrual_.dcf_ + plan.foreignPeriods_[1].accrual_.dcf_) * 1.10;
     const double expectedParSpread = (explicitDomesticPrincipal - explicitForeignPrincipal) / explicitForeignAnnuity;
     ASSERT_NEAR(PriceXccyParSpread<double>(plan, market, fixings), expectedParSpread, 1.0e-12);
 }
 
-TEST(XccyPricingTest, TestMultipleFutureMtmExchangesAddDomesticPvSequentially) {
+TEST(XccyPricingTest, TestMultipleFutureMtmExchangesOffsetDomesticPvSequentially) {
     auto config = MakeQuarterlyConfig(XccyNotionalMode_::Value_::MARK_TO_MARKET);
     config.domesticNotional_ = 8.0;
     config.foreignNotional_ = 1.0;
@@ -373,7 +373,7 @@ TEST(XccyPricingTest, TestMultipleFutureMtmExchangesAddDomesticPvSequentially) {
     market.basis_ = &basis;
 
     const MarketFixingSnapshot_ fixings;
-    const double expectedDomesticPv = 16.0 * 0x1p50 + 1.0;
+    const double expectedDomesticPv = -1.0;
     const double expectedForeignAnnuity = 3.0 / 4.0;
     ASSERT_NEAR(PriceXccyParSpread<double>(plan, market, fixings), expectedDomesticPv / expectedForeignAnnuity, 1.0e-12);
 }

@@ -95,11 +95,11 @@ TEST(XccyMcBasketStatisticsTest, TestPublicLargeNotionalCovarianceMatchesHomogen
     const auto source = members[0].instrument_;
     members[0].instrument_ = Rebind(source, 1., 110.);
     const auto small = PreparedXccyMcBasket_(members, context, model, Settings(8, 3)).Evaluate();
-    const double scale = std::ldexp(1., 507);
+    const double scale = std::ldexp(1., 509);
     const double expected = (small.Snapshot().outputCovariance_(0, 0) * scale) * scale;
     ASSERT_TRUE(std::isfinite(expected));
     ASSERT_GT(expected, std::numeric_limits<double>::max() / 56.);
-    members[0].instrument_ = Rebind(source, 1., std::ldexp(110., 507));
+    members[0].instrument_ = Rebind(source, 1., 110. * scale);
     const auto large = PreparedXccyMcBasket_(members, context, model, Settings(8, 3)).Evaluate();
     const auto& r = large.Snapshot();
     ASSERT_TRUE(r.basketComplete_);

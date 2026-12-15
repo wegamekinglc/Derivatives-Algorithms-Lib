@@ -46,6 +46,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [underdetermined](curves/underdetermined/)                             | `underdetermined`               | Yield-curve calibration with underdetermined search                       |
 | [xccy_curve_calibration](curves/xccy_curve_calibration/)               | `xccy_curve_calibration`        | Staged cross-currency basis calibration                                   |
 | [xccy_mtm_calibration](curves/xccy_mtm_calibration/)                   | `xccy_mtm_calibration`          | Joint domestic, foreign and resettable cross-currency calibration         |
+| [xccy_mtm_principal](curves/xccy_mtm_principal/)                       | `xccy_mtm_principal`            | Rolling principal exchanges and native versus script PV                  |
 | [xccy_reset_pricing](curves/xccy_reset_pricing/)                       | `xccy_reset_pricing`            | Reset-aware cross-currency swap pricing                                   |
 | [yield_curve_jacobian](curves/yield_curve_jacobian/)                   | `yield_curve_jacobian`          | Compare analytic and finite-difference curve Jacobians                    |
 

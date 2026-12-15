@@ -579,7 +579,7 @@ TEST(XccyFxSpotRefitTest, TestTwoCalibrationsMatchIndependentRepricing) {
     const Vector_<RateTradeDefinition_> trades = {RefitTrade(spec, XccyNotionalMode_::Value_::FIXED),
                                                   RefitTrade(spec, XccyNotionalMode_::Value_::RESETTABLE),
                                                   RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET)};
-    constexpr double H = 1e-4;
+    constexpr double H = 5e-5;
     const int before = CurveCalibrationInvocationCount();
     const auto rows = XccyFxSpotRefitDeltaBatch(trades, base, H);
     ASSERT_EQ(CurveCalibrationInvocationCount() - before, 2);
@@ -653,7 +653,10 @@ TEST(XccyFxSpotRefitTest, TestResetAtValuationUsesCapturedSnapshotOnBothSides) {
     auto spec = fixture.spec_;
     auto trade = RefitTrade(spec, XccyNotionalMode_::Value_::MARK_TO_MARKET);
     trade.tradeDate_ = trade.startDate_ = Date_(2024, 10, 16);
-    auto& config = std::get<XccyTradeTerms_>(trade.terms_).config_;
+    auto& terms = std::get<XccyTradeTerms_>(trade.terms_);
+    auto& config = terms.config_;
+    // With matched projections and discounting, only a domestic spread exposes the reset amount.
+    terms.spreadOnForeignLeg_ = config.convention_.spreadOnForeignLeg_ = false;
     config.fxReset_.fixingHour_ = 9;
     const auto plan = BuildXccyCashflowPlan(trade.startDate_, trade.maturityDate_, config);
     ASSERT_EQ(plan.resets_.front().fxFixingTime_, spec.valuationTime_);
@@ -681,7 +684,9 @@ TEST(XccyFxSpotRefitTest, TestResetAtValuationUsesCapturedSnapshotOnBothSides) {
         ASSERT_TRUE(row.refitDelta_);
         deltas.push_back(*row.refitDelta_);
     }
-    ASSERT_GT(std::abs(deltas[0] - deltas[1]), 1.);
+    const double accrual = (Date_(2025, 4, 16) - spec.today_) / 365.;
+    const double expected = terms.positionCount_ * config.foreignNotional_ * terms.contractSpread_ * accrual * std::exp(-.02 * accrual);
+    ASSERT_NEAR(deltas[0] - deltas[1], expected, 1e-8);
 }
 
 TEST(XccyFxSpotRefitTest, TestInvalidStepsAndEmptyBatchDoNotRefit) {
@@ -802,12 +807,10 @@ TEST(XccyBasisJacobianTest, TestEffectiveInversePredictsOneBasisPointAcrossFixed
     }
 }
 
-// The mapping guard's 1e-7 identity bar is a condition-number gate on the solver's quadratic
-// form: longer ladders defeat it, and the driver must withhold the inverse instead of
-// publishing a finite-but-stale matrix.
+// Short exposure beyond each knot makes the long ladder's quadratic form ill-conditioned.
 TEST(XccyBasisJacobianTest, TestEffectiveInverseIsWithheldForIllConditionedLadders) {
     for (const int instrumentCount : {10, 16}) {
-        const auto fixture = MakeLadderFixture(instrumentCount, 12);
+        const auto fixture = MakeLadderFixture(instrumentCount, 3);
         const auto base = CalibrateCrossCurrencyMarket(fixture.spec_);
         ASSERT_TRUE(base.diagnostics_.effJacobianInverse_.Empty()) << "instrumentCount=" << instrumentCount;
         ASSERT_EQ(base.diagnostics_.effJacobianInverseAvailability_, String_("not_available_for_mapping"))
