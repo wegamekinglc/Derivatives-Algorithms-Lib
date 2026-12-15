@@ -4,11 +4,13 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -226,6 +228,21 @@ class CiWorkflowFastPathTest(unittest.TestCase):
         self.assertIn("actions/upload-artifact@", windows)
         self.assertNotIn("  report:\n", workflow)
         self.assertNotIn("BENCHMARK_SMTP", workflow)
+
+    def test_linux_benchmarks_install_the_python_build_pin_before_both_builds(self):
+        with (self.ROOT / "dal-python/pyproject.toml").open("rb") as project:
+            requires = tomllib.load(project)["build-system"]["requires"]
+        pybind11 = next(req for req in requires if req.startswith("pybind11=="))
+
+        linux = self.job(self.workflow("benchmarks.yml"), "linux")
+        setup = linux.split("- name: Set up benchmark Python", 1)[1].split("- name:", 1)[0]
+        install = next(line for line in setup.splitlines() if line.strip().startswith("uv pip install "))
+        self.assertIn(pybind11, shlex.split(install, comments=True))
+        for side in ("head", "base"):
+            build = f"- name: Build {side} benchmarks"
+            self.assertLess(linux.index(setup), linux.index(build))
+            step = linux.split(build, 1)[1].split("- name:", 1)[0]
+            self.assertIn('-DPython3_EXECUTABLE="$(command -v python3)"', step)
 
     def test_native_comparison_builds_respect_linux_parallel_limit(self):
         linux = self.job(self.workflow("benchmarks.yml"), "linux")
