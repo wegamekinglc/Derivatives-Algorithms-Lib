@@ -59,6 +59,7 @@ namespace Dal::JointCalibrationInternal {
                 const auto& spread = basis->SpreadIndexConvention();
                 const auto& reference = basis->ReferenceIndexConvention();
                 REQUIRE(spread.useProjectionCurve_ && reference.useProjectionCurve_, slot + " BasisSwap requires two projected legs");
+                REQUIRE(spread.forecastTenor_.String() && reference.forecastTenor_.String(), slot + " BasisSwap requires both forecast tenors");
                 REQUIRE(spread.forecastTenor_ != reference.forecastTenor_, slot + " BasisSwap requires distinct forecast tenors");
                 REQUIRE(spread.forecastTenor_ == declaration.targetTenor_ || reference.forecastTenor_ == declaration.targetTenor_,
                         slot + " BasisSwap must project from the declared target tenor");
@@ -100,6 +101,7 @@ namespace Dal::JointCalibrationInternal {
             const JointCurveDeclaration_& declaration = (*spec.curves_)[i];
             if (spec.requireCurveNames_)
                 REQUIRE(!declaration.curveName_.empty(), spec.declarationLabel_ + " at index " + String::FromInt(i) + " requires a name");
+            REQUIRE(declaration.targetCollateral_.String(), SlotName(spec, i) + " requires a target collateral");
             if (declaration.calibrateDiscountCurve_) {
                 hasDiscount = true;
                 REQUIRE(collaterals.insert(declaration.targetCollateral_).second, spec.context_ + " has duplicate declaration '" +
@@ -107,6 +109,7 @@ namespace Dal::JointCalibrationInternal {
                                                                                       declaration.targetCollateral_.String());
                 REQUIRE(!declaration.baseLayeredOverDiscount_, SlotName(spec, i) + " cannot be base-layered because it is a discount slot");
             } else {
+                REQUIRE(declaration.targetTenor_.String(), SlotName(spec, i) + " requires a target tenor");
                 REQUIRE(tenors.insert(declaration.targetTenor_).second, spec.context_ + " has duplicate declaration '" + declaration.curveName_ +
                                                                             "' for forward slot " + declaration.targetTenor_.String());
             }

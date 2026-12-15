@@ -65,3 +65,21 @@ TEST(JointBasisTest, TestMissingUnrelatedOrInactiveProjectionIsRejectedBeforeSol
         }
     }
 }
+
+TEST(JointBasisTest, TestRejectUnsetBasisLegAndDeclarationKeys) {
+    for (const auto mode : {CurveJacobianMode_::Value_::ANALYTIC, CurveJacobianMode_::Value_::BUMPED}) {
+        JointMultiCurveCalibrationOptions_ options;
+        options.jacobianMode_ = mode;
+        auto spec = BasisSpec(1);
+        const auto maturity = Date::AddMonths(spec.today_, 12);
+        auto reference = Index(2);
+        reference.forecastTenor_ = PeriodLength_();
+        spec.curves_[1].instruments_[0].reset(new BasisSwap_(spec.today_, spec.today_, maturity, .0012, Index(1), Leg(3), reference, Leg(6)));
+        ASSERT_THROW(static_cast<void>(CalibrateJointMultiCurve(spec, options)), Exception_);
+        spec.curves_[2].targetTenor_ = PeriodLength_();
+        ASSERT_THROW(static_cast<void>(CalibrateJointMultiCurve(spec, options)), Exception_);
+        spec = BasisSpec(1);
+        spec.curves_[1].targetCollateral_ = CollateralType_();
+        ASSERT_THROW(static_cast<void>(CalibrateJointMultiCurve(spec, options)), Exception_);
+    }
+}
