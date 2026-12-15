@@ -376,7 +376,8 @@ namespace Dal {
             for (int i = 0; i < static_cast<int>(plan.resets_.size()); ++i) {
                 if (plan.resets_[i].effectiveDate_ < market.valuationTime_.Date())
                     continue;
-                *domesticPv +=
+                // The lender receives the previous principal and advances the new one.
+                *domesticPv -=
                     resolved.mtmDeltas_[i] * DiscountFromValuation(domesticDiscount, market.valuationTime_, plan.resets_[i].effectiveDate_);
             }
         }

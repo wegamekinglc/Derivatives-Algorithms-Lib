@@ -230,7 +230,6 @@ TEST(XccyMcBoundaryTest, TestFrozenHistoryAndAtValuationResetRemainDistinctFromP
     supplied["FX[EUR/USD]"][spec.market_.valuationTime_] = 1.6;
     const auto context = Context(spec, Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_(supplied)));
     const auto atV = PreparedXccyMc_(instrument, "Price", context, model, settings).Evaluate();
-    ASSERT_GT(std::abs(before.estimate_.mean_ - atV.estimate_.mean_), 1.);
     supplied["FX[EUR/USD]"][DateTime_(Date_(2027, 11, 4))] = 99.;
     const auto future =
         PreparedXccyMc_(instrument, "Price", Context(spec, Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_(supplied))), model, settings)
@@ -244,6 +243,9 @@ TEST(XccyMcBoundaryTest, TestFrozenHistoryAndAtValuationResetRemainDistinctFromP
     rng->FillNormal(&normals);
     const auto states = provider.Model().GenerateStates(normals);
     const CashflowReference_ reference(spec, states, context.xccy_->fixings_);
+    const CashflowReference_ projected(spec, states, Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_(history)));
+    ASSERT_NEAR(before.estimate_.pathValues_[0], Sum(projected.Payments(XccyNotionalMode_::Value_::MARK_TO_MARKET, false, true)), 1e-10);
+    ASSERT_NE(before.estimate_.pathValues_[0], atV.estimate_.pathValues_[0]);
     ASSERT_NEAR(atV.estimate_.pathValues_[0], Sum(reference.Payments(XccyNotionalMode_::Value_::MARK_TO_MARKET, false, true)), 1e-10);
 }
 

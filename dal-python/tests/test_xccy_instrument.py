@@ -37,7 +37,7 @@ def inputs(mode="FIXED", *, solver=None, hour=0):
         curve = dal.DiscountPWLF_New(ccy, ccy, [today, end], [rate, rate])
         blocks.append(dal.CurveBlock_New(ccy, ccy, {dal.CollateralType_OIS(): curve}, {dal.PeriodLength_New(tenor): curve},
                                         dal.DayBasis_New("ACT_365F")))
-    targets = {"FIXED": -0.002983490837363863, "RESETTABLE": 0.032239173433225896, "MARK_TO_MARKET": 0.06746183770381563}
+    targets = {"FIXED": -0.002983490837363863, "RESETTABLE": 0.032239173433225896, "MARK_TO_MARKET": -0.002983490837363863}
     quote = dal.CalibrationMarketQuote_New("basis", targets[mode], dal.CalibrationValueUnit_(kind="BasisSpread"))
     observation = dal.CalibrationObservation_New("row", instrument, "BasisSpread", quote, 1e-10)
     values = dict(context=context, domestic_curve_block=blocks[0], foreign_curve_block=blocks[1], fx_spot=1.1,

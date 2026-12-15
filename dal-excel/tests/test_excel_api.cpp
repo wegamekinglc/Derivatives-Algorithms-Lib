@@ -148,14 +148,15 @@ namespace {
         XccyResetConvention_New(0, "", "Preceding", hour, 0, &reset);
         Handle_<StorableCrossCurrencySwapConfig_> config;
         CrossCurrencySwapConfig_New(Pair(), Leg("ACT_365F"), Index("ACT_365F"), Leg("ACT_360"), Index("ACT_365F"), reset, "MARK_TO_MARKET",
-                                    "USD-SOFR-3M", 12, 0, "EUR-ESTR-3M", 12, 0, 110.0, 100.0, &config);
+                                    "USD-SOFR-3M", 9, 0, "EUR-ESTR-3M", 12, 0, 110.0, 100.0, &config);
         Handle_<StorableRateTradeDefinition_> header, trade;
         RateTradeHeader_New("intraday", start, start, Date_(2026, 1, 16), "USD", &header);
         RateXccyTrade_New(header, 1., 0.001, true, true, config, &trade);
 
-        Vector_<String_> indices{"USD-SOFR-3M", "EUR-ESTR-3M"};
-        Vector_<Cell_> times(2, Cell_(Date::ToExcel(start) + 0.5));
-        Vector_<> values{0.03, 0.03};
+        // The 9am coupon fixing differs from the projected rate, exposing the later FX reset.
+        Vector_<String_> indices{"USD-SOFR-3M", "EUR-ESTR-3M", "USD-SOFR-3M"};
+        Vector_<Cell_> times{Cell_(DateTime_(start, 9, 0)), Cell_(DateTime_(start, 12, 0)), Cell_(DateTime_(Today(), 9, 0))};
+        Vector_<> values{0.03, 0.03, 0.03};
         if (!Cell::IsEmpty(fxFixing)) {
             indices.push_back("FX[EUR/USD]");
             times.push_back(fxFixing);
@@ -473,7 +474,9 @@ TEST(ExcelApiTest, TestXccyFxSpotRefitMinuteSerialMatchesNativeFixing) {
         const auto projected = IntradayRefit(hour, native);
         ASSERT_EQ(Cell::ToString(known(1, 12)), "OK") << Cell::ToString(known(1, 9));
         ASSERT_EQ(Cell::ToString(projected(1, 12)), "OK") << Cell::ToString(projected(1, 9));
-        ASSERT_GT(std::abs(Cell::ToDouble(known(1, 10)) - Cell::ToDouble(projected(1, 10))), 1.);
+        const double accrual = (Date_(2025, 7, 16) - Today()) / 365.;
+        const double fixingDelta = 100. * (1. - (1. + .03 * accrual) * std::exp(-.04 * accrual));
+        ASSERT_NEAR(Cell::ToDouble(known(1, 10)) - Cell::ToDouble(projected(1, 10)), fixingDelta, 1e-8);
         AssertSameIntradayRisk(IntradayRefit(hour, serial, serial), known);
         AssertSameIntradayRisk(IntradayRefit(hour, serial), projected);
         const Cell_ noon(Date::ToExcel(Today()) + 0.5);

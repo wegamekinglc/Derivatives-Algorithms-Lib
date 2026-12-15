@@ -69,11 +69,16 @@ domestic period onward. The three `XccyNotionalMode_` values are:
 - `FIXED`: $N_{d,i}=N_{d,0}$ for every domestic period.
 - `RESETTABLE`: $N_{d,0}$ applies to the first period and
   $N_{d,i}=N_fX_i$ for $i\ge1$.
-- `MARK_TO_MARKET`: notionals follow the same formula as `RESETTABLE`, and each
-  reset effective date exchanges the domestic notional change
-  $\Delta N_{d,i}=N_{d,i}-N_{d,i-1}$. Under DAL's domestic-leg PV sign
-  convention, the adjustment has the same receive/pay orientation as the
-  positive domestic final exchange and is $+\Delta N_{d,i}P_d(t,T_i)$.
+- `MARK_TO_MARKET` uses the same coupon notionals as `RESETTABLE` and rolls
+  principal on each reset effective date $T_i$. The domestic coupon receiver
+  recovers the previous principal and advances the next one. The signed PV is
+  $(N_{d,i-1}-N_{d,i})P_d(t,T_i)$. The reported `mtmDeltas_` hold the change
+  in outstanding principal $N_{d,i}-N_{d,i-1}$, so this leg pays a positive change.
+
+For example, if USD principal rises from 110 to 120, the receiver pays 10 at
+reset. With both endpoint exchanges enabled, the undiscounted principal sums
+to $-110+(110-120)+120=0$. Reversing the trade reverses every payment. The
+initial and final exchange flags control only their respective endpoints.
 
 Coupon PVs use the period notional, accrual fraction, projected or observed
 rate, and the payment-date discount factor. Foreign coupons and notional
@@ -528,7 +533,7 @@ view.foreign_            = &foreign;
 view.basis_              = market.BasisCurve();
 
 // ResolveXccyNotionals fills the per-period domestic notionals and the
-// mtmDeltas_ vector that only MARK_TO_MARKET produces; PriceXccyParSpread
+// mtmDeltas_ vector of changes in outstanding principal. PriceXccyParSpread
 // returns the par basis spread on the configured quoted leg. The example
 // asserts the direct pricer agrees with CrossCurrencySwap_::Precompute.
 const Handle_<MarketFixingSnapshot_> fixings(new MarketFixingSnapshot_());
@@ -539,6 +544,25 @@ const double parSpread = PriceXccyParSpread<double>(plan, view, *fixings);
 The same joint-calibration workflow is available through the dedicated
 [Python interface](../python/README.md), with a runnable
 [`007.xccy_joint_calibration.py`](../../dal-python/examples/007.xccy_joint_calibration.py).
+
+### Rolling principal in native and script pricing
+
+[`xccy_mtm_principal`](../../dal-cpp/examples/curves/xccy_mtm_principal/)
+receives USD 3M against EUR 6M on a two-quarter swap with zero spread, zero
+basis and no payment lag. It exports the trade with `NewXccyScriptInstrument`,
+reloads the JSON and compares `EvaluateXccyScript` with `PriceXccyContract`.
+
+```bash
+cmake --build build/Release-linux --target xccy_mtm_principal
+ctest --test-dir build/Release-linux -R '^xccy_mtm_principal$' -V
+```
+
+With spot 1.10 USD per EUR and a flat zero EUR curve, the USD payment at
+the August 4, 2027 reset depends on the USD curve. At 4% the receiver recovers
+110 USD and advances 113.514709 USD, paying 3.514709 USD net. At −2% the
+receiver collects 1.716332 USD net. Each currency uses the same curve for
+forecasting and discounting, so each floating loan prices at par and both
+implementations report zero swap PV to rounding precision.
 
 ## Performance Smoke Surface
 

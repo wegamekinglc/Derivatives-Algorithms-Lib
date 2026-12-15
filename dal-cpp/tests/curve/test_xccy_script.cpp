@@ -112,7 +112,7 @@ namespace {
         double domestic = firstAnnuity * OracleRate(p[0], XCCY_START, reset) + secondAnnuity * OracleRate(p[0], reset, XCCY_MATURITY);
         domestic += -110. * OracleDf(p[0], XCCY_START) + laterNotional * OracleDf(p[0], XCCY_MATURITY);
         if (mode == XccyNotionalMode_::Value_::MARK_TO_MARKET)
-            domestic += (laterNotional - 110.) * OracleDf(p[0], reset);
+            domestic += (110. - laterNotional) * OracleDf(p[0], reset);
         const auto conversion = [&](const Date_& date) { return p[3] * OracleDf(p[1], date) / OracleDf(p[2], date); };
         const double foreignAnnuity = 100. * ((XCCY_MATURITY - XCCY_START) / 360.) * conversion(foreignPayment);
         const double foreign =
@@ -185,6 +185,27 @@ namespace {
         ::testing::Test::RecordProperty("spread", std::to_string(oracle.second));
     }
 } // namespace
+
+TEST(XccyScriptTest, TestMtmRepaysAndRedrawsPrincipalAtEachReset) {
+    auto config = ScriptConfig(XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    config.convention_.foreignLeg_.paymentLag_ = 0;
+    const CrossCurrencySwap_ native(XCCY_TODAY, XCCY_START, XCCY_MATURITY, 0., config);
+    const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, config);
+    const auto source = NewXccyScriptInstrument(native, {"rolling", "USD.OIS"});
+    const auto restored = LoadCalibrationInstrumentJson(DumpCalibrationInstrumentJson(source));
+    const auto price = PrepareCalibrationInstrument(restored, "Price", ScriptContext());
+    for (const double rate : {-.02, 0., .04}) {
+        const ScriptXccyMarket_<double> market(rate, 0., 0.);
+        const auto view = market.View();
+        const auto resolved = ResolveXccyNotionals(plan, view, MarketFixingSnapshot_());
+        ASSERT_EQ(resolved.mtmDeltas_.size(), 1U);
+        ASSERT_NEAR(resolved.mtmDeltas_[0], 110. / OracleDf(rate, Date_(2027, 8, 4)) - 110., 1e-12);
+        // With matched projection and discounting each floating loan is worth zero.
+        ASSERT_NEAR(PriceXccyContract(plan, view, MarketFixingSnapshot_(), 0., true, true), 0., 1e-10);
+        ASSERT_NEAR(EvaluateXccyScript(price, view), 0., 1e-10);
+        ASSERT_NEAR(OriginalTreePrice(source, {rate, 0., 0., 1.1}), 0., 1e-10);
+    }
+}
 
 TEST(XccyScriptTest, TestIndependentCashflowOracleAllModesAndDirections) {
     for (const auto mode : {XccyNotionalMode_::Value_::FIXED, XccyNotionalMode_::Value_::RESETTABLE, XccyNotionalMode_::Value_::MARK_TO_MARKET})
@@ -305,7 +326,7 @@ namespace {
         const double firstAlpha = (reset - XCCY_START) / 360., secondAlpha = (XCCY_MATURITY - reset) / 360.;
         const auto discount = [&](const Date_& date) { return OracleDf(p[0], date, valuation); };
         double domestic = 110. * firstAlpha * .04 * discount(reset) + notional * secondAlpha * .045 * discount(XCCY_MATURITY);
-        domestic += (notional - 110.) * discount(reset) + notional * discount(XCCY_MATURITY);
+        domestic += (110. - notional) * discount(reset) + notional * discount(XCCY_MATURITY);
         const auto conversion = [&](const Date_& date) { return p[3] * OracleDf(p[1], date, valuation) / OracleDf(p[2], date, valuation); };
         const double annuity = 100. * ((XCCY_MATURITY - XCCY_START) / 360.) * conversion(foreignPayment);
         const double foreign = annuity * .02 + 100. * conversion(XCCY_MATURITY);

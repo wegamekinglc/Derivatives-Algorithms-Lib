@@ -109,7 +109,7 @@ namespace {
             pay(end, -sign * 100. * Spot(end, valuation));
         }
         if (mode == XccyNotionalMode_::Value_::MARK_TO_MARKET)
-            pay(reset, sign * (later - 110.));
+            pay(reset, sign * (110. - later));
         return result;
     }
     template <class T_> void SortPayments(Vector_<Script::XccyScriptPayment_<T_>>* payments) {
@@ -312,7 +312,7 @@ TEST(XccyObservationTest, TestStartedMtmKeepsPreviousNotionalButDropsSettledRate
     ASSERT_NEAR(Price(prepared, path, false), Price(prepared, path, true), 1e-12);
     bool delta = false;
     for (const auto& payment : payments)
-        delta = delta || (payment.date_ == Date_(2027, 11, 4) && std::abs(payment.discountedAmount_ - 15.) < 1e-12);
+        delta = delta || (payment.date_ == Date_(2027, 11, 4) && std::abs(payment.discountedAmount_ + 15.) < 1e-12);
     ASSERT_TRUE(delta);
     values["FX[EUR/USD]"].clear();
     spec.context_.fixings_ = Snapshot(values);
@@ -533,7 +533,7 @@ TEST(XccyObservationTest, TestSixMonthDomesticThreeMonthForeignAndLaggedResetOra
             pay(start, sign * 100. * Spot(start, valuation));
             pay(end, sign * later);
             pay(end, -sign * 100. * Spot(end, valuation));
-            pay(reset, sign * (later - 110.));
+            pay(reset, sign * (110. - later));
             SortPayments(&expected);
             for (const bool compiled : {false, true}) {
                 auto actual = prepared.EvaluatePayments(path, compiled);

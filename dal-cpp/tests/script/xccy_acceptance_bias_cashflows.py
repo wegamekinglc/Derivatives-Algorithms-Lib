@@ -121,7 +121,7 @@ class IndependentTerms(FixedCashflows):
             discount = self.discount_exponent(date)
             new_c, new_e = self.notional(i, domestic)
             old_c, old_e = self.notional(i - 1, domestic)
-            terms.extend((("B", -new_c, discount + new_e), ("B", old_c, discount + old_e)))
+            terms.extend((("B", new_c, discount + new_e), ("B", -old_c, discount + old_e)))
         return terms
 
     def terms(self):

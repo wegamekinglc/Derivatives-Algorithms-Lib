@@ -52,6 +52,7 @@ set(DAL_EXAMPLE_TARGETS
     strict_curve_routing
     xccy_curve_calibration
     xccy_mtm_calibration
+    xccy_mtm_principal
     xccy_reset_pricing
     american_put_mc
     average_option_script
