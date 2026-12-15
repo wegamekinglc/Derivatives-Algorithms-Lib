@@ -19,6 +19,23 @@ def mtm_values(case):
             for value, rows in zip(values, zip(*case["oracle_refinements"]), strict=True)]
 
 
+def expectation_lines(record, cases):
+    mode, leg, direction, *scenario = record["id"].split("-")
+    zero = scenario[0] == "zero"
+    nonflat = "nonflat" in scenario
+    flags = [leg == "foreign", direction == "receive", zero, nonflat]
+    yield '            {"' + mode + '", ' + ", ".join(str(flag).lower() for flag in flags) + ", {{"
+    values = record["values"]
+    if mode == "MARK_TO_MARKET":
+        curve = "nonflat" if nonflat else "zero" if zero else "flat"
+        values = mtm_values(cases[f"{curve}/{mode}/{leg}/{direction}"])
+    for value in values:
+        replay = abs(Decimal(value["wide"][1]) - Decimal(value["wide"][0]))
+        data = [value["oracle"][2], value["e_oracle"], value["wide"][1], replay]
+        yield "                {{" + ", ".join(literal(x) for x in data) + "}},"
+    yield "            }}},"
+
+
 def generate(gate_path, oracle_path):
     raw = gate_path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != GATE_SHA256:
@@ -33,18 +50,7 @@ def generate(gate_path, oracle_path):
         identity = record["id"]
         if "synthetic" in identity or identity.endswith(("small", "zero-a", "fx-only")):
             continue
-        mode, leg, direction, *scenario = identity.split("-")
-        flags = [leg == "foreign", direction == "receive", scenario[0] == "zero", "nonflat" in scenario]
-        lines.append('            {"' + mode + '", ' + ", ".join(str(flag).lower() for flag in flags) + ", {{")
-        values = record["values"]
-        if mode == "MARK_TO_MARKET":
-            curve = "nonflat" if flags[3] else "zero" if flags[2] else "flat"
-            values = mtm_values(cases[f"{curve}/{mode}/{leg}/{direction}"])
-        for value in values:
-            replay = abs(Decimal(value["wide"][1]) - Decimal(value["wide"][0]))
-            data = [value["oracle"][2], value["e_oracle"], value["wide"][1], replay]
-            lines.append("                {{" + ", ".join(literal(x) for x in data) + "}},")
-        lines.append("            }}},")
+        lines.extend(expectation_lines(record, cases))
     lines += ["    }};", "    inline const auto& Expectations() { return EXPECTATIONS; }", "} // namespace Dal::TestXccyExecution", ""]
     return "\n".join(lines)
 
