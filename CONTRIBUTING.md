@@ -101,8 +101,10 @@ It compares the current `master` commit with its first parent on the same
 runner with GCC 14, Release mode, native CPU tuning, the native AAD backend, and
 `DAL_NUM_THREADS=4`. The gate runs two independent rounds of ten interleaved
 process-level samples per side. A comparable case fails only when the head
-best-of-N minimum is more than `4%` above the base minimum in both rounds,
-which requires a repeated regression rather than a single noisy measurement.
+best-of-N minimum is more than `4%` above the base minimum in both rounds.
+For relative timing failures with byte-identical static executables, the
+scheduled gate retries once using fresh, hash-verified copies. The same
+case must exceed the limit in both rounds of both attempts to fail.
 Base-only cases fail as removals or renames.
 Head-only cases are reported as new informational coverage; the explicit Sobol
 precise-policy migration remains validated separately, and the head Sobol
@@ -121,12 +123,14 @@ python3 .github/scripts/check_benchmark_regressions.py \
   --samples 10 \
   --confirmation-rounds 2 \
   --threshold-percent 4 \
-  --precise-slowdown-limit 10
+  --precise-slowdown-limit 10 \
+  --retry-identical-binaries
 ```
 
 The roots are the CMake build directories containing
-`dal-cpp/benchmarks/<benchmark>/<benchmark>` executables. Preserve the scheduled
-build configuration when investigating a benchmark regression.
+`dal-cpp/benchmarks/<benchmark>/<benchmark>` executables. Choose a results
+directory on a filesystem that allows execution of the temporary retry copies.
+Preserve the scheduled build configuration when investigating a benchmark regression.
 
 ## C++ Style
 

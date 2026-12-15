@@ -173,6 +173,62 @@ class BenchmarkRegressionTest(unittest.TestCase):
                 self.assertEqual(BENCHMARKS.main(), 0)
             collect.assert_called_once()
 
+    def test_main_isolates_each_identical_retry_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self._args(root, ("rng_perf",))
+            args.base_root = root / "benchmark-base/build/base"
+            base = self._create_benchmark_binary(args.base_root, "rng_perf").resolve()
+            head = self._create_benchmark_binary(args.head_root, "rng_perf").resolve()
+            launches = []
+
+            def measure(command, **kwargs):
+                binary = Path(command[0])
+                launches.append(binary)
+                self.assertEqual(binary.read_bytes(), base.read_bytes())
+                self.assertTrue(os.access(binary, os.X_OK))
+                # Simulate a persistent timing bias tied to the original head file.
+                minimum = 124 if binary.samefile(head) else 100
+                output = (
+                    f"Sobol FillUniform (100K x 10D) 130 us {minimum} us 140 us 10\n"
+                    f"{BENCHMARKS.FAST_SOBOL_CASE} 1 ms 1 ms 1 ms 10\n"
+                    f"{BENCHMARKS.PRECISE_SOBOL_CASE} 7 ms 7 ms 7 ms 10\n"
+                )
+                return mock.Mock(stdout=output, stderr="", returncode=0)
+
+            with mock.patch.object(BENCHMARKS, "parse_args", return_value=args), \
+                    mock.patch.object(BENCHMARKS.subprocess, "run", side_effect=measure), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(BENCHMARKS.main(), 0)
+            self.assertEqual(launches[:40], [base, head, head, base] * 10)
+            copies = launches[40:]
+            self.assertEqual(len(copies), 40)
+            self.assertEqual(len(set(copies)), 40)
+            self.assertEqual(len({len(str(path)) for path in copies}), 1)
+            self.assertFalse(any(path.exists() for path in copies))
+            initial = json.loads((args.output_dir / "initial-results.json").read_text())
+            self.assertIn("Sobol FillUniform", initial["failures"][0])
+            self.assertEqual(len(list((args.output_dir / "retry/rng_perf").glob("*.txt"))), 40)
+
+    def test_retry_sample_rejects_identity_drift_before_and_after_launch(self):
+        for stage in ("before", "after"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                original = self._create_benchmark_binary(root)
+                digest = BENCHMARKS.binary_identity(root, root, ["pde_perf"])["pde_perf"]["base_sha256"]
+                if stage == "before":
+                    original.write_text("#!/bin/sh\nexit 1\n")
+
+                def change_snapshot(binary, _output):
+                    binary.write_text("#!/bin/sh\nexit 2\n")
+                    return {"case": 100.0}
+
+                with mock.patch.object(BENCHMARKS, "run_binary", side_effect=change_snapshot) as launch:
+                    with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                        BENCHMARKS.run_benchmark(root, "pde_perf", root / "sample.txt", digest)
+                self.assertEqual(launch.call_count, int(stage == "after"))
+                self.assertEqual(list(root.glob(".sample-*")), [])
+
     def test_main_does_not_retry_when_static_linking_is_unverified(self):
         failing = {"pde_perf": {"base": {"case": [100.0] * 20}, "head": {"case": [105.0] * 20}}}
         passing = {"pde_perf": {"base": {"case": [100.0] * 20}, "head": {"case": [100.0] * 20}}}
