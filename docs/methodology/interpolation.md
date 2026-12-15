@@ -60,8 +60,10 @@ second derivatives depend globally on all ordinates.
 
 The archive-backed `Interp1_` factories provide general-purpose interpolation.
 For natural cubic queries with arbitrary `double` ordinates, the geometry
-accumulates the weighted sum directly. A passive log-discount curve with its
-own ordinates can also [prepare the knot curvatures](../yield-curves/log-discount.md#natural-cubic).
+accumulates the weighted sum directly. Log-discount and zero-rate curves use a
+prepared path for both passive and tape-active ordinates; it stores elimination
+factors and knot curvatures in $O(N)$ space and
+[evaluates each query locally](../yield-curves/log-discount.md#natural-cubic).
 
 ## Linear
 
@@ -184,8 +186,8 @@ carrying `cutoffYf_` and the two cubic `Boundary_` conditions
 `LogDfScheme_` — see [Log-discount curve](../yield-curves/log-discount.md).
 
 `Tape::DiscountLogDF_` uses storage index $\max(1,N-5)$ as the cutoff.
-The passive curve prepares curvatures over the tail. The active curve translates
-the tail's local weight indices to full storage-node indices before evaluation.
+Both passive and active curves prepare curvatures over the tail and evaluate
+locally; zero-rate curves use the same prepared path for their mapped log-DF values.
 
 ## Bilinear (2D)
 
@@ -242,7 +244,7 @@ std::unique_ptr<Interp1_> interp(Interp::NewLinear("fwd", x, f));
 const double v = (*interp)(4.0);   // linear between the knots bracketing 4.0
 ```
 
-The scalar-generic weight geometry that underpins the curve layer is exercised
+The interpolation schemes that underpin the curve layer are exercised
 end to end by the log-discount curve calibration program, which builds the same
 curve under `LOG_LINEAR`, `LOG_CUBIC_NATURAL`, and `MIXED` schemes and compares
 the resulting node discount factors and forward rates. See

@@ -18,7 +18,7 @@ namespace Dal {
             Vector_<> yf_;
             Vector_<T_> logDF_;
             LogDfScheme_ scheme_;
-            using Interpolation_ = std::conditional_t<std::is_same_v<T_, double>, Detail::PreparedLogDfInterpolation_, LogDfInterpolation_>;
+            using Interpolation_ = Detail::PreparedLogDfInterpolation_<T_>;
             std::unique_ptr<Interpolation_> interpolation_;
 
             [[nodiscard]] T_ LogDfAt(double yf) const;

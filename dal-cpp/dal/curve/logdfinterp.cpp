@@ -51,45 +51,6 @@ namespace Dal {
         }
     } // namespace
 
-    Detail::PreparedLogDfInterpolation_::PreparedLogDfInterpolation_(const Vector_<>& yf, LogDfScheme_ scheme)
-        : firstCubicKnot_(FirstCubicKnot(yf, scheme)) {
-        if (firstCubicKnot_ < 0)
-            return;
-        const int count = static_cast<int>(yf.size()) - firstCubicKnot_;
-        upper_.Resize(count);
-        curvature_.Resize(count);
-        for (int i = 1; i < count - 1; ++i) {
-            const int j = firstCubicKnot_ + i;
-            const double left = yf[j] - yf[j - 1];
-            const double right = yf[j + 1] - yf[j];
-            upper_[i] = right / (2.0 * (left + right) - left * upper_[i - 1]);
-        }
-    }
-
-    void Detail::PreparedLogDfInterpolation_::Update(const Vector_<>& yf, const Vector_<>& values) {
-        if (firstCubicKnot_ < 0)
-            return;
-
-        // Only the right-hand side changes when the free log discounts move.
-        REQUIRE(yf.size() == values.size() && yf.size() == firstCubicKnot_ + curvature_.size(), "Cubic update requires one value per knot");
-        const int count = static_cast<int>(curvature_.size());
-        for (int i = 1; i < count - 1; ++i) {
-            const int j = firstCubicKnot_ + i;
-            const double left = yf[j] - yf[j - 1];
-            const double right = yf[j + 1] - yf[j];
-            const double change = (values[j + 1] - values[j]) / right - (values[j] - values[j - 1]) / left;
-            curvature_[i] = (6.0 * change - left * curvature_[i - 1]) / (2.0 * (left + right) - left * upper_[i - 1]);
-        }
-        for (int i = count - 2; i > 0; --i)
-            curvature_[i] -= upper_[i] * curvature_[i + 1];
-    }
-
-    double Detail::PreparedLogDfInterpolation_::Evaluate(const Vector_<>& yf, const Vector_<>& values, double query) const {
-        ASSERT(yf.size() >= 2 && yf.size() == values.size(), "Log-DF query requires one value per knot");
-        ASSERT(firstCubicKnot_ < 0 || yf.size() == firstCubicKnot_ + curvature_.size(), "Cubic query grid size mismatch");
-        return EvaluateSegment(yf, values, query, firstCubicKnot_, curvature_);
-    }
-
     LogDfInterpolation_::LogDfInterpolation_(const Vector_<>& yf, LogDfScheme_ scheme)
         : yf_(yf), linear_(yf), firstCubicKnot_(FirstCubicKnot(yf, scheme)) {
         if (firstCubicKnot_ == 0)

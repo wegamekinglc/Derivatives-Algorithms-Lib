@@ -63,26 +63,15 @@ namespace Dal {
             }
             REQUIRE(IsMonotonic(yearFractions_), "zero-rate discount curve: year fractions must be strictly increasing");
             interpolation_ = std::make_unique<Interpolation_>(yearFractions_, scheme_);
-            if constexpr (std::is_same_v<T_, double>) {
-                interpolationValues_.Resize(yearFractions_.size());
-                interpolationValues_[0] = 0.0;
-                for (int i = 0; i < static_cast<int>(nodeDates_.size()); ++i)
-                    interpolationValues_[i + 1] = -zeroRates_[i] * yearFractions_[i + 1];
-                interpolation_->Update(yearFractions_, interpolationValues_);
-            }
+            interpolationValues_.Resize(yearFractions_.size());
+            interpolationValues_[0] = T_(0.0);
+            for (int i = 0; i < static_cast<int>(nodeDates_.size()); ++i)
+                interpolationValues_[i + 1] = -zeroRates_[i] * yearFractions_[i + 1];
+            interpolation_->Update(yearFractions_, interpolationValues_);
         }
 
         template <class T_, class B_> T_ DiscountZeroRate_<T_, B_>::LogDfAt(double yearFraction) const {
-            if constexpr (std::is_same_v<T_, double>) {
-                return interpolation_->Evaluate(yearFractions_, interpolationValues_, yearFraction);
-            } else {
-                T_ result(0.0);
-                for (const auto& [index, weight] : interpolation_->WeightsAt(yearFraction)) {
-                    if (index > 0)
-                        result -= weight * zeroRates_[index - 1] * yearFractions_[index];
-                }
-                return result;
-            }
+            return interpolation_->Evaluate(yearFractions_, interpolationValues_, yearFraction);
         }
 
         template <class T_, class B_> T_ DiscountZeroRate_<T_, B_>::operator()(const Date_& from, const Date_& to) const {
@@ -99,12 +88,10 @@ namespace Dal {
         template <class T_, class B_> void DiscountZeroRate_<T_, B_>::ApplyDX(Vector_<>::const_iterator dx, double leverage) {
             for (auto& zeroRate : zeroRates_)
                 zeroRate += leverage * *dx++;
-            if constexpr (std::is_same_v<T_, double>) {
-                interpolationValues_[0] = 0.0;
-                for (int i = 0; i < static_cast<int>(nodeDates_.size()); ++i)
-                    interpolationValues_[i + 1] = -zeroRates_[i] * yearFractions_[i + 1];
-                interpolation_->Update(yearFractions_, interpolationValues_);
-            }
+            interpolationValues_[0] = T_(0.0);
+            for (int i = 0; i < static_cast<int>(nodeDates_.size()); ++i)
+                interpolationValues_[i + 1] = -zeroRates_[i] * yearFractions_[i + 1];
+            interpolation_->Update(yearFractions_, interpolationValues_);
         }
 
         template <class T_, class B_> void DiscountZeroRate_<T_, B_>::Write(Archive::Store_& dst) const {
