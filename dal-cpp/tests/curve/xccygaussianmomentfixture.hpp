@@ -100,6 +100,8 @@ namespace Dal::TestXccyMoments {
         const CrossCurrencySwap_ native(TestXccy::TODAY, TestXccy::START, maturity, .001, config);
         return NewXccyScriptInstrument(native, {"xccy-" + Date::ToString(maturity), "USD.OIS", receive, 1e-12});
     }
+    inline const Vector_<> MTM_QUOTES{0.0040710969516585069, 0.0040425708273396609, 0.0040335985298559458};
+
     inline XccyInstrumentCalibrationSpec_ SyntheticSpec() {
         const auto model = ModelSpec();
         auto spec = TestXccy::Spec();
@@ -109,12 +111,10 @@ namespace Dal::TestXccyMoments {
         spec.basisParameterization_ = CurveParameterization_::Value_::LOG_DISCOUNT;
         spec.knotDates_ = {Date_(2027, 11, 8), Date_(2028, 5, 8), Date_(2028, 11, 8)};
         const Vector_<Date_> maturities{Date_(2027, 11, 4), Date_(2028, 5, 4), Date_(2028, 11, 4)};
-        const Vector_<> quotes{-.06705259701832678066767811569223010914, -.05451280603364857706446589746300234964,
-                               -.04991219154599001675595706358737932267};
         spec.observations_.clear();
         for (size_t i = 0; i < maturities.size(); ++i) {
             const String_ id = "maturity-" + String::FromInt(i);
-            const auto quote = NewCalibrationMarketQuote(id, quotes[i], CalibrationValueUnit_::Parse("BasisSpread"));
+            const auto quote = NewCalibrationMarketQuote(id, MTM_QUOTES[i], CalibrationValueUnit_::Parse("BasisSpread"));
             spec.observations_.push_back(NewCalibrationObservation(
                 id, Instrument(XccyNotionalMode_::Value_::MARK_TO_MARKET, false, true, maturities[i]), "BasisSpread", quote, 1e-4));
             spec.solver_.initialGuessPerNode_.push_back(-.003 * (spec.knotDates_[i] - TestXccy::TODAY) / 365. + .001);

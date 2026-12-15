@@ -79,9 +79,13 @@ def generate(oracle, cases, precision):
                  "    struct Term_ { bool annuity_; long double weight_; std::array<long double, 3> load_; };",
                  "    inline const std::array<std::vector<Term_>, 3>& Cashflows() {",
                  "        static const std::array<std::vector<Term_>, 3> rows{{"]
-        for case in cases[24:27]:
+        for periods, case in zip((2, 4, 6), cases[24:27], strict=True):
             lines.append("            {")
-            for annuity, weight, loads in cashflows(oracle, case, target):
+            terms = cashflows(oracle, case, target)
+            # The frozen oracle lists the two principal terms per reset last, in draw-minus-repayment order.
+            for i, (annuity, weight, loads) in enumerate(terms):
+                if i >= len(terms) - 2 * (periods - 1):
+                    weight = -weight
                 numbers = [mp.nstr(x, 30) + "L" for x in (weight, *loads)]
                 lines.append("                {" + str(annuity).lower() + ", " + numbers[0] + ", {" + ", ".join(numbers[1:]) + "}},")
             lines.append("            },")

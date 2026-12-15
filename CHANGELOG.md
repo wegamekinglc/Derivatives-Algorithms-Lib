@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-16
+
+- Correct [MTM cross-currency principal exchanges](docs/ccy-curves/pricing-calibration.md#cashflow-and-notional-modes)
+  across native, script and Gaussian valuation. This changes prices, spreads
+  and calibrated curves. Re-export MTM scripts that used the opposite reset sign.
+
 ## 2026-12-13
 
 - Add [batch XCCY spot Delta with basis recalibration](docs/ccy-curves/pricing-calibration.md#fx-spot-delta-with-basis-recalibration)

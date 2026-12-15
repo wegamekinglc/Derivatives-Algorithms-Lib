@@ -51,6 +51,7 @@ set(DAL_EXAMPLE_TARGETS
     quote_risk
     xccy_curve_calibration
     xccy_mtm_calibration
+    xccy_mtm_principal
     xccy_reset_pricing
     american_put_mc
     average_option_script

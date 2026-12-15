@@ -140,7 +140,7 @@ class ExtendedCashflows(BrownianCashflows):
             if date >= self.valuation:
                 next_value = self.expectation(self.product(self.notional(period, domestic), self.discount(date)))
                 prior_value = self.expectation(self.product(self.notional(period - 1, domestic), self.discount(date)))
-                b += sign * (next_value - prior_value)
+                b += sign * (prior_value - next_value)
         return b
 
     def financial(self):

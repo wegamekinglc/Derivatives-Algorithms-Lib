@@ -29,7 +29,7 @@ TEST(XccyAcceptanceBasketTest, TestOriginalFittedSourceUsesJoinAbsoluteFiveSlotC
     std::ostringstream trace;
     size_t uses = 0;
     for (const Dal::CurveSolveMode_ mode : {Dal::CurveSolveMode_::Value_::EXACT, Dal::CurveSolveMode_::Value_::APPROXIMATE}) {
-        auto spec = Dal::TestXccyAcceptance::StagedSpec({-.06705259701832679, -.054512806033648581, -.049912191545990019});
+        auto spec = Dal::TestXccyAcceptance::StagedSpec(Dal::TestXccyMoments::MTM_QUOTES);
         spec.solver_.solveMode_ = mode;
         const auto fitted = Dal::CalibrateXccyInstruments(spec, {});
         ASSERT_TRUE(fitted.fitWithinTolerance_);
@@ -92,7 +92,7 @@ TEST(XccyAcceptanceBasketTest, TestOriginalFittedSourceUsesJoinAbsoluteFiveSlotC
 
 TEST(XccyAcceptanceBasketTest, TestOriginalFittedParAndNativeGradientJacobians) {
     for (const Dal::CurveSolveMode_ mode : {Dal::CurveSolveMode_::Value_::EXACT, Dal::CurveSolveMode_::Value_::APPROXIMATE}) {
-        auto spec = Dal::TestXccyAcceptance::StagedSpec({-.06705259701832679, -.054512806033648581, -.049912191545990019});
+        auto spec = Dal::TestXccyAcceptance::StagedSpec(Dal::TestXccyMoments::MTM_QUOTES);
         spec.solver_.solveMode_ = mode;
         const auto fitted = Dal::CalibrateXccyInstruments(spec, {});
         ASSERT_TRUE(fitted.fitWithinTolerance_);
@@ -130,7 +130,7 @@ TEST(XccyAcceptanceBasketTest, TestOriginalFittedParAndNativeGradientJacobians) 
 }
 
 TEST(XccyAcceptanceBasketTest, TestOriginalFittedZeroSigmaBoundaryOwnsUnavailableResult) {
-    const auto spec = Dal::TestXccyAcceptance::StagedSpec({-.06705259701832679, -.054512806033648581, -.049912191545990019});
+    const auto spec = Dal::TestXccyAcceptance::StagedSpec(Dal::TestXccyMoments::MTM_QUOTES);
     const auto fitted = Dal::CalibrateXccyInstruments(spec, {});
     ASSERT_TRUE(fitted.fitWithinTolerance_);
     Dal::CalibrationPreparationContext_ context;

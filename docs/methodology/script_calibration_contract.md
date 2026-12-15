@@ -1008,6 +1008,12 @@ pricing authority. Preparation checks the complete bound AST and every payment
 event date against the derived cashflow plan; a template name cannot admit
 changed or moved payments. No native product remains beside the source.
 
+An MTM reset pays the previous domestic principal less the new principal
+to the domestic coupon receiver. The exporter writes this difference into
+the payment expression on the reset effective date. The deterministic
+evaluator, Gaussian moments and simulated paths use that same direction.
+See the [native and script example](../ccy-curves/pricing-calibration.md#rolling-principal-in-native-and-script-pricing).
+
 `PrepareCalibrationInstrument` takes the dedicated `XccyScriptContext_` through
 `context.xccy_`, with its own valuation date and fixing history. Leave the generic
 `model_`, `curve_`, `valuation_.evaluationDate_` and `valuation_.fixings_` empty.
@@ -1057,7 +1063,6 @@ DSL literals, retaining their effective double ratio and significant digits.
 It does not change the bare parser or existing archives. Native notionals are
 represented by N and the floating-point foreign/domestic ratio; ill-conditioned
 normalization does not guarantee uniform absolute precision at arbitrary scales.
-Legacy native entry points keep their original behavior.
 
 GenericDeterministic is not an XCCY executor. Generic ScriptMC and the generic
 MC entry point retain `MCCrossCurrencyUnsupported`. The dedicated stochastic

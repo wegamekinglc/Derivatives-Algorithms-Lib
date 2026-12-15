@@ -74,7 +74,8 @@ TEST(XccyGaussianStagedTest, TestRecoveryQualificationRejectsFalsePrecisionAndSt
     options.jacobianMode_ = CalibrationDerivative_::Value_::AAD;
     const PreparedXccyInstruments_ plan(spec, options);
     auto alternative = TestXccyRecovery::Target();
-    alternative[2] += .001;
+    // A 0.36 bp log-basis displacement moves the last quote by about 0.23 bp.
+    alternative[2] += .000036;
     const auto alternativeChecks = TestXccyRecovery::Qualify(spec, plan.Evaluate(alternative));
     ASSERT_TRUE(alternativeChecks.Accepted());
     ASSERT_FALSE(TestXccyRecovery::RecoveredTo1eMinus5(alternative));
@@ -88,7 +89,7 @@ TEST(XccyGaussianStagedTest, TestRecoveryQualificationRejectsFalsePrecisionAndSt
     ASSERT_TRUE(initialChecks.secant_);
     ASSERT_FALSE(initialChecks.quotes_);
     ASSERT_FALSE(initialChecks.Accepted());
-    ASSERT_GT(initialChecks.scaledMove_, 19.L);
+    ASSERT_NEAR(initialChecks.scaledMove_, 9.62813634744, 1e-8);
     std::cout << "Alternative scaled move " << alternativeChecks.scaledMove_ << "; stale initial " << initialChecks.scaledMove_ << '\n';
 }
 
@@ -144,7 +145,7 @@ TEST(XccyGaussianStagedTest, TestFinalDerivativeFailureRetainsGaussianCandidate)
         spec.foreignCurveBlock_ = model.market_.foreignBlock_;
         spec.gaussianDynamics_.reset(new XccyGaussianDynamics_("dynamics", model.dynamics_));
         spec.knotDates_ = {Date_(2027, 11, 8)};
-        const auto quote = NewCalibrationMarketQuote("oracle", -.06705259701832678066767811569223010914, CalibrationValueUnit_::Parse("BasisSpread"));
+        const auto quote = NewCalibrationMarketQuote("oracle", MTM_QUOTES[0], CalibrationValueUnit_::Parse("BasisSpread"));
         spec.observations_ = {NewCalibrationObservation("row", Instrument(XccyNotionalMode_::Value_::MARK_TO_MARKET), "BasisSpread", quote, 1e-4)};
         spec.solver_.initialGuess_ = .003;
         CurveInstrumentCalibrationOptions_ options;
@@ -165,7 +166,7 @@ TEST(XccyGaussianStagedTest, TestFinalDerivativeFailureRetainsGaussianCandidate)
     ASSERT_EQ(result.parameters_.size(), 1U);
     ASSERT_EQ(result.quoteJacobian_.Rows(), 0);
     ASSERT_EQ(result.report_->Data().execution_.modelIdentity_, result.gaussianModel_->Identity());
-    ASSERT_NEAR(result.modelMeasures_[0], -.06705259701832678066767811569223010914, 1e-12);
+    ASSERT_NEAR(result.modelMeasures_[0], MTM_QUOTES[0], 1e-12);
 }
 
 TEST(XccyGaussianStagedTest, TestApproximateUsesOriginalScalesAndMetric) {
@@ -175,7 +176,7 @@ TEST(XccyGaussianStagedTest, TestApproximateUsesOriginalScalesAndMetric) {
     spec.foreignCurveBlock_ = model.market_.foreignBlock_;
     spec.gaussianDynamics_.reset(new XccyGaussianDynamics_("dynamics", model.dynamics_));
     spec.knotDates_ = {Date_(2027, 11, 8)};
-    const auto quote = NewCalibrationMarketQuote("oracle", -.06705259701832678066767811569223010914, CalibrationValueUnit_::Parse("BasisSpread"));
+    const auto quote = NewCalibrationMarketQuote("oracle", MTM_QUOTES[0], CalibrationValueUnit_::Parse("BasisSpread"));
     spec.observations_ = {NewCalibrationObservation("row", Instrument(XccyNotionalMode_::Value_::MARK_TO_MARKET), "BasisSpread", quote, 1e-4)};
     spec.solver_.initialGuess_ = .004;
     spec.solver_.parameterScales_ = {.01};
