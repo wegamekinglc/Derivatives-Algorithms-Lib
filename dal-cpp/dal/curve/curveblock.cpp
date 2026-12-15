@@ -70,13 +70,19 @@ namespace Dal {
     const DiscountCurve_& CurveBlock_::Discount(const CollateralType_& collateral) const {
         if (dc_)
             return *dc_;
+        const auto found = discountCurves_.find(collateral);
+        if (found != discountCurves_.end())
+            return *found->second;
         return CurveRouting::Discount(discountCurves_, collateral, StrictRouting());
     }
 
     const DiscountCurve_& CurveBlock_::Forward(const PeriodLength_& tenor, const CollateralType_& collateral) const {
-        if (dc_)
-            return *dc_;
-        return CurveRouting::Forward(discountCurves_, forwardCurves_, tenor, collateral, StrictRouting());
+        if (StrictRouting())
+            return CurveRouting::Forward(discountCurves_, forwardCurves_, tenor, collateral, true);
+        const auto found = forwardCurves_.find(tenor);
+        if (found != forwardCurves_.end())
+            return *found->second;
+        return dc_ ? *dc_ : Discount(collateral);
     }
 
     double CurveBlock_::FwdLibor(const PeriodLength_& tenor, const Date_& fixingDate) const {
