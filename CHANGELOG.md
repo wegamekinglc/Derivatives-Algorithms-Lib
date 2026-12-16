@@ -27,6 +27,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - Add [strict curve routing](docs/ccy-curves/pricing-calibration.md#strict-curve-routing)
   to explicit C++, Python and Excel curve blocks. Pricing, calibration and
   native AAD can require exact collateral and projection tenor bindings.
+- Compound ordinary OIS trades over business-day intervals. One fixing can
+  cover multiple calendar days. [Export the same trade to the Script Engine](docs/ccy-curves/compounded-ois.md#convert-an-ois-trade)
+  for pricing, calibration and AAD risk in C++.
 
 ## 2026-12-13
 

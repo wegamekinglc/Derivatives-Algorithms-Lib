@@ -29,6 +29,54 @@ Native ON preparation can omit the auxiliary curve snapshot only with frozen
 candidate geometry and no model; this does not remove the explicit fixing
 snapshot requirement.
 
+## Convert an OIS trade
+
+For a same-currency `OisTradeTerms_` trade in core C++, include
+`<dal/curve/oistradescript.hpp>` and link `DAL::cpp`. The trade and the
+script use the index fixing calendar, including holidays and working
+weekends. A fixing spans two consecutive business dates. Its weight covers
+only the part inside the coupon. A positive `fixingLag_` moves the rate
+interval back by that many business days and keeps the original weight.
+Zero lag uses manual `/1` rows and can clip the first or last interval.
+Lookback uses `/2` and requires business-day coupon boundaries. Use ACT/360
+or ACT/365F for the fixed and observation bases.
+
+```cpp
+auto request = MakeOisTradeScriptRequest(trade, market, "forecast");
+request.derivativeMethod_ = CalibrationDerivative_::Value_::AAD;
+const auto instrument = NewCompoundedOisScriptInstrument(request.compoundedOis_);
+const auto result = EvaluateCurveScriptInstrument(instrument, request);
+```
+
+Pass the actual forecast or discount component key. A shared key makes
+both routes depend on the same parameters. With distinct keys the other
+curve stays passive. The candidate anchor must match the valuation date.
+Cover each live payment on the discount curve and each complete projected
+interval on the forecast curve. The deterministic Script Engine returns
+price and par rate in `values_` and native AADET derivatives in
+`nativePartials_`. Multiply a rate derivative by 0.0001 for a one bp move.
+
+The conversion selects the exact index and publication time from the
+market snapshot before mapping observations to dates. Before publication,
+today's fixing projects even if supplied. At publication a missing value
+still projects. After publication a missing fixing is an error. Rebuild the
+request when the valuation time or history changes.
+
+The [core example](../../dal-cpp/examples/curves/ois_trade_script/ois_trade_script.cpp)
+reloads the instrument and checks both curve sensitivities against native
+pricing. Run it from the repository root with core examples enabled.
+
+```bash
+cmake --build build/Release-linux --target ois_trade_script
+ctest --test-dir build/Release-linux -R '^ois_trade_script$' --output-on-failure
+```
+
+In the example calendar Monday 4 January 2027 is a holiday. Friday's 3.6%
+fixing covers four days. Tuesday's rate projects for one day at 10:30,
+before its 11:00 publication. On USD 1 million paying 3% fixed, PV is
+USD 92.967123 and the par rate is 3.669400%. The forecast and discount
+sensitivities are respectively +0.27409721 and −0.00002547 USD/bp.
+
 ## C++ example
 
 [`compounded_ois_script.cpp`](../../dal-public/examples/compounded_ois_script/compounded_ois_script.cpp)

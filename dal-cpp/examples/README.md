@@ -37,6 +37,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 |------------------------------------------------------------------------|---------------------------------|---------------------------------------------------------------------------|
 | [curve_calibration](curves/curve_calibration/)                         | `curve_calibration`             | Single- and multi-curve construction and instrument repricing             |
 | [compounded_ois](curves/compounded_ois/)                               | `compounded_ois`                | Four modes, same-source calibration, Price/ParRate, AAD/FD and quote DV01 |
+| [ois_trade_script](curves/ois_trade_script/)                           | `ois_trade_script`              | Convert an OIS with a holiday and a published fixing, verify AADET deltas |
 | [euribor3m_curve](curves/euribor3m_curve/)                             | `euribor3m_curve`               | Euribor 3M curve construction                                             |
 | [interpolate_curve](curves/interpolate_curve/)                         | `interpolate_curve`             | Compare log-discount interpolation schemes                                |
 | [joint_multi_curve_calibration](curves/joint_multi_curve_calibration/) | `joint_multi_curve_calibration` | Joint multi-curve calibration                                             |

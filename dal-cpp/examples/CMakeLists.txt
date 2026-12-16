@@ -44,6 +44,7 @@ set(DAL_EXAMPLE_TARGETS
     concurrency
     curve_calibration
     compounded_ois
+    ois_trade_script
     euribor3m_curve
     interpolate_curve
     joint_multi_curve_calibration

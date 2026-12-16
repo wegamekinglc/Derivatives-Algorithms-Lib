@@ -51,6 +51,11 @@ constants; projected future fixings can contribute curve risk. XCCY FX spot
 also remains constant, so this surface does not include FX delta or volatility
 risk.
 
+The [OIS trade example](../ccy-curves/compounded-ois.md#convert-an-ois-trade)
+compares native node risk and Script Engine AADET sensitivities when one
+published fixing spans a weekend and a holiday. A lookback moves the rate
+interval while retaining the coupon's original accrual weight.
+
 ## AAD and Passive Dependencies
 
 Single-currency passive and active pricing use the same templated kernels.
