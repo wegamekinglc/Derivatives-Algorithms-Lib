@@ -92,6 +92,9 @@ namespace Dal::AAD {
         Vector_<Vector_<Bond_>> bonds_;
         Vector_<Vector_<Bond_>> discountBonds_;
         Vector_<bool> reuseBonds_;
+        Vector_<int> basisMonths_;
+
+        [[nodiscard]] bool IsBasisFactor(size_t factor) const { return !basisMonths_.empty() && basisMonths_[factor] != 0; }
 
         [[nodiscard]] double Time(const Date_& date) const {
             REQUIRE(date >= evaluationDate_, "InvalidGSRDate: date precedes evaluation date");
@@ -231,10 +234,13 @@ namespace Dal::AAD {
             return result;
         }
 
-        [[nodiscard]] Bond_ PrepareBond(double time, const Date_& maturity, const Matrix_<T_>& variance, const Vector_<T_>& mean) const {
+        [[nodiscard]] Bond_ PrepareBond(double time, const Date_& maturity, const Matrix_<T_>& variance, const Vector_<T_>& mean, int basis) const {
             const double finalTime = Time(maturity);
             REQUIRE(finalTime >= time, "InvalidGSRObservation: bond maturity precedes observation");
             auto loading = BondLoading(time, finalTime);
+            // Normalize the projected numerator with its full rate and spread covariance.
+            if (basis >= 0)
+                loading[basis] -= 1.;
             const T_ intercept = LogDF(finalTime) - LogDF(time) + Dot(loading, mean) - 0.5 * Quadratic(loading, variance);
             return {std::move(loading), intercept};
         }
@@ -315,7 +321,13 @@ namespace Dal::AAD {
             REQUIRE(accrual > 0.0 && start < maturity, "InvalidGSRObservation: invalid Libor accrual");
             const auto& projection = Projection(tenor);
             const T_ scale = Dal::exp(LogDF(Time(start), projection) - LogDF(Time(maturity), projection) - LogDF(start) + LogDF(maturity));
-            return {prepareBond(start), prepareBond(maturity), scale, accrual};
+            int basisSlot = -1;
+            if (!basisMonths_.empty()) {
+                const auto it = std::find(basisMonths_.begin(), basisMonths_.end(), PeriodLength_(tenor).Months());
+                if (it != basisMonths_.end())
+                    basisSlot = static_cast<int>(it - basisMonths_.begin());
+            }
+            return {prepareBond(start, basisSlot), prepareBond(maturity), scale, accrual};
         }
 
         [[nodiscard]] static T_ AddCoupon(const T_& previous, const FloatCoupon_& coupon, const T_& start, const T_& end, const T_& payment) {
@@ -390,15 +402,18 @@ namespace Dal::AAD {
             for (size_t row = 0; row < projectionLogDF_.size(); ++row)
                 for (size_t i = 1; i < projectionLogDF_[row].size(); ++i)
                     add(&projectionLogDF_[row][i], "logdf:" + projectionTenors_[row] + ":" + Date::ToString(nodeDates_[i]));
-            const auto addPieces = [&](Vector_<Vector_<T_>>* values, const Vector_<>& times, const String_& prefix) {
-                for (size_t factor = 0; factor < values->size(); ++factor)
+            const auto addPieces = [&](Vector_<Vector_<T_>>* values, const Vector_<>& times, const String_& prefix, bool isH) {
+                for (size_t factor = 0; factor < values->size(); ++factor) {
+                    if (isH && IsBasisFactor(factor))
+                        continue;
                     for (size_t i = 0; i < times.size(); ++i)
                         add(&(*values)[factor][i],
                             prefix + (legacy_ ? String_() : factorNames_[factor] + ":") +
                                 Date::ToString(evaluationDate_.AddDays(static_cast<int>(std::llround(times[i] * DAYS_PER_YEAR)))));
+                }
             };
-            addPieces(&gValues_, gTimes_, "g:");
-            addPieces(&hValues_, hTimes_, "H:");
+            addPieces(&gValues_, gTimes_, "g:", false);
+            addPieces(&hValues_, hTimes_, "H:", true);
         }
 
         [[nodiscard]] static double DifferenceOfProducts(double a, double b, double c, double d) {
@@ -832,6 +847,7 @@ namespace Dal::AAD {
                 gTimes_ = other.gTimes_;
                 hTimes_ = other.hTimes_;
                 factorNames_ = other.factorNames_;
+                basisMonths_ = other.basisMonths_;
                 correlations_ = other.correlations_;
                 factorLower_ = other.factorLower_;
                 factorLowerInverse_ = other.factorLowerInverse_;
@@ -866,6 +882,10 @@ namespace Dal::AAD {
                    data.vol_->hValues_,
                    data.vol_->correlations_,
                    false) {}
+        explicit GSR_(const GSRBasisModelData_& data) : GSR_(*data.gaussian_) {
+            basisMonths_ = data.basisMonths_;
+            SetParameterPointers();
+        }
 
         [[nodiscard]] T_ InitialLogDiscount(double time) const { return LogDF(time); }
         [[nodiscard]] T_ InitialLogProjection(double time, const String_& tenor) const { return LogDF(time, Projection(tenor)); }
@@ -918,6 +938,9 @@ namespace Dal::AAD {
                 discountLogDF_[0] = T_(0.0);
                 for (auto& projection : projectionLogDF_)
                     projection[0] = T_(0.0);
+                for (size_t factor = 0; factor < basisMonths_.size(); ++factor)
+                    if (basisMonths_[factor])
+                        std::fill(hValues_[factor].begin(), hValues_[factor].end(), T_(0.));
             }
         }
         [[nodiscard]] const Matrix_<>& FactorCorrelations() const { return correlations_; }
@@ -925,6 +948,7 @@ namespace Dal::AAD {
             return NumFactors() == 1 || factorLowerInverse_.Rows() == static_cast<int>(NumFactors());
         }
         void InitHybrid(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) {
+            REQUIRE(basisMonths_.empty(), "InvalidGSRBasis: hybrid stepping does not support tenor basis");
             InitObservations(timeline, definitions, true);
             double previous = 0.0;
             for (size_t i = 0; i < timeline.size(); ++i) {
@@ -1000,9 +1024,10 @@ namespace Dal::AAD {
         [[nodiscard]] size_t MaxObservedIndices() const override { return std::numeric_limits<size_t>::max(); }
         [[nodiscard]] size_t MaxOutputSlotsPerSample() const override { return std::numeric_limits<size_t>::max(); }
         [[nodiscard]] bool NumeraireIsDeterministic() const override {
-            return std::all_of(gValues_.begin(), gValues_.end(), [](const auto& factor) {
-                return std::all_of(factor.begin(), factor.end(), [](const T_& value) { return Value(value) == 0.0; });
-            });
+            for (size_t i = 0; i < gValues_.size(); ++i)
+                if (!IsBasisFactor(i) && std::any_of(gValues_[i].begin(), gValues_[i].end(), [](const T_& value) { return Value(value) != 0.; }))
+                    return false;
+            return true;
         }
         [[nodiscard]] bool SupportsIndex(const Index_& index) const override {
             if (const auto* df = dynamic_cast<const Index::DF_*>(&index))
@@ -1037,7 +1062,10 @@ namespace Dal::AAD {
             reuseBonds_.Resize(timeline.size());
         }
         void Init(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) override { InitObservations(timeline, definitions, true); }
-        void InitHJM(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) { InitObservations(timeline, definitions, false); }
+        void InitHJM(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) {
+            REQUIRE(basisMonths_.empty(), "InvalidGSRBasis: HJM stepping does not support tenor basis");
+            InitObservations(timeline, definitions, false);
+        }
 
     private:
         void PrepareSampleObservations(
@@ -1046,12 +1074,11 @@ namespace Dal::AAD {
             observations_[sample].clear();
             bonds_[sample].clear();
             reuseBonds_[sample] = false;
-            std::map<Date_, size_t> bondIndices;
-            // All bonds in a sample use the discount curve; projection basis stays in Libor's scale.
-            const auto prepareBond = [&](const Date_& maturity) {
-                const auto [entry, inserted] = bondIndices.try_emplace(maturity, bonds_[sample].size());
+            std::map<std::pair<Date_, int>, size_t> bondIndices;
+            const auto prepareBond = [&](const Date_& maturity, int basis = -1) {
+                const auto [entry, inserted] = bondIndices.try_emplace(std::make_pair(maturity, basis), bonds_[sample].size());
                 if (inserted) {
-                    bonds_[sample].push_back(PrepareBond(current, maturity, variance, mean));
+                    bonds_[sample].push_back(PrepareBond(current, maturity, variance, mean, basis));
                     bonds_[sample].back().index_ = entry->second;
                 } else
                     reuseBonds_[sample] = true;

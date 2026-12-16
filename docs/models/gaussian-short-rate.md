@@ -123,10 +123,89 @@ Script `FIX` supports these single-currency observations:
 | `IR[USD,SWAP,5Y]`       | Par swap rate using currency fixed and floating schedules |
 
 Libor and swap forwards fall back to the OIS curve when their projection tenor
-is absent. Projection curves enter through the deterministic initial forward
-spread; the stochastic factors and OIS bond ratios drive future changes.
+is absent. In the standard Gaussian models, the initial multiplicative
+spread stays fixed and OIS bond ratios drive future changes.
 The parser also accepts the canonical names `IR[DF]:USD,2028-09-28`,
 `IR:USD,LIBOR_3M_LCH`, and `IR:USD,5Y`.
+
+## Stochastic tenor spreads
+
+Use [`GSRBasisModelData_`](../../dal-cpp/dal/model/gsrmultidata.hpp)
+to assign a named Gaussian factor to each selected projection tenor.
+The underlying `MultiFactorGSRModelData_` supplies all the factors, including
+the spread drivers. For example, given a handle `rates` with a 3M projection
+row and factors named `OIS` and `basis3M`, construct the standalone model with
+
+```cpp
+const Handle_<ModelData_> model(new GSRBasisModelData_("rates", rates, {"3M"}, {"basis3M"}));
+const auto native = CreateModel<double>(model);
+const auto pv = Script::MCSimulation<double>(product, model, paths, valuation, simulation);
+const auto risk = Script::MCSimulation<AAD::Number_>(product, model, paths, valuation, simulation);
+```
+
+Use a nonempty one-to-one mapping. Tenors match by month count, so
+`Quarterly` and `3M` select the same row. Factor names ignore case. Each
+selected tenor needs its own projection curve. Leave at least one factor
+for OIS. Set every spread factor's `H` to zero and its `g` to the nonnegative
+volatility of the **log multiplicative spread** per square root year. The
+joint correlation matrix can include rate–spread and spread–spread correlations.
+
+### Forward-measure normalization
+
+For a rate observed at $t$ with accrual period $[S,E]$ and year fraction
+$\delta$, write $G_t=1+\delta L_t$ and let $G_0$ be the initial projection
+discount ratio. The multiplicative spread is $\beta_t=G_t P(t,E)/P(t,S)$.
+With the state notation above, the mean of $X(t)$ under the $E$-forward
+measure is $m_E=m(t)-V(t) B(t,E)$. For a mapped tenor with unit vector
+$e_j$ in its factor direction, set
+
+$$
+q=B(t,E)-B(t,S)+e_j,\qquad
+G_t=G_0\exp\left(q^\top(X(t)-m_E)-\tfrac12 q^\top V(t)q\right).
+$$
+
+This keeps the expected growth under the payment-date measure equal to
+$G_0$ even with correlated shocks. The kernel shifts the numerator loading
+from $B(t,S)$ to $B(t,S)-e_j$ and retains its full covariance correction.
+The cache distinguishes that numerator from the OIS bond on the same date.
+Zero spread volatility recovers the ordinary GSR forward. Unmapped tenors
+keep their usual projection or OIS fallback.
+
+Both `FIX` on a term rate and the floating coupons of `FIX` on a par swap
+use the mapping. OIS discount observations and payment bonds retain their
+original loadings. Model and script archives support JSON replay with either
+the interpreter or bytecode. The model exposes curve nodes, all `g` segments
+and OIS `H` segments to AADET. Zero spread-factor `H` entries are fixed.
+Correlations are passive. Use the same factor order and Gaussian grid when
+comparing bumps. Treat singular volatility boundaries separately.
+
+This is a core C++ path model for standalone simulation. The Gaussian
+European pricing and calibration functions, physical exercise into cash
+flows, Hybrid and GSR-SLV accept their own model types. There is no
+dedicated Python or Excel builder for this model.
+
+### Identify a spread volatility
+
+The [tenor basis example](../../dal-cpp/examples/models/gsr_tenor_basis/gsr_tenor_basis.cpp)
+uses flat OIS and 3M curves at 3% and 3.6% and correlation −0.35. It observes
+the spread after one year and pays $N(\beta_t/\beta_0-1)^2$ at $S$, two
+days later. The reference $\beta_0=\exp(0.006\times91/365)$ stays fixed.
+Under the $S$-forward measure this normalized spread is a lognormal martingale.
+For constant spread volatility $\sigma$ the synthetic price is
+$N P(0,S)(\exp(\sigma^2 t)-1)$. A single variance quote identifies one
+integrated variance. Fitting more volatility buckets or estimating the
+correlation requires additional observations.
+
+For $N$ of USD 1 million, the USD 2.183146 quote implies 15 bp of annualized
+log-spread volatility. The example holds the curves and correlation fixed.
+With 65,536 Sobol paths both script modes give about USD 2.182925. AADET
+and the common-path central difference give USD 0.291057 per bp of spread
+volatility, against USD 0.291086 analytically.
+
+```bash
+cmake --build build/Release-linux --target gsr_tenor_basis
+ctest --test-dir build/Release-linux -R '^gsr_tenor_basis$' -V
+```
 
 ## Bermudan products
 
