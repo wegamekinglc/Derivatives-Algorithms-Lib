@@ -101,6 +101,24 @@ namespace Dal::Script {
                 node.observationId_ = inserted.first->second;
             }
 
+            void CollectPayment(NodePays_* pays, const Date_& date) {
+                if (!pays->paymentDate_)
+                    return;
+                const Date_ payment = *pays->paymentDate_;
+                REQUIRE2(payment >= date,
+                         "InvalidPaymentDate: payment " + Date::ToString(payment) + " precedes its event " + Date::ToString(date) + "; " +
+                             pays->source_.Describe(),
+                         ScriptError_);
+                if (payment == date || payment < evaluationDate_) {
+                    pays->paymentDate_.reset();
+                    return;
+                }
+                if (date < evaluationDate_)
+                    outstanding_ = true;
+                if (payment > evaluationDate_)
+                    delayed_.push_back({std::max(date, evaluationDate_), payment, pays});
+            }
+
             void Collect(Node_& node, const Date_& date, size_t eventId, size_t statementId) {
                 const size_t nodeId = nodeId_++;
                 if (auto* fix = dynamic_cast<NodeFix_*>(&node))
@@ -114,30 +132,8 @@ namespace Dal::Script {
                         unboundSpots_.push_back({spot->source_, eventId, statementId, nodeId, "SPOT()", {}, true});
                     }
                 }
-                if (auto* pays = dynamic_cast<NodePays_*>(&node)) {
-                    if (pays->paymentDate_) {
-                        const Date_ paymentDate = *pays->paymentDate_;
-                        REQUIRE2(paymentDate >= date,
-                                 "InvalidPaymentDate: payment " + Date::ToString(paymentDate) + " precedes its event " + Date::ToString(date) + "; " +
-                                     pays->source_.Describe(),
-                                 ScriptError_);
-                        if (paymentDate == date) {
-                            pays->paymentDate_.reset();
-                        } else if (date < evaluationDate_) {
-                            //  Settlement is decided by the payment date, not the event date:
-                            //  a past event's payment still outstanding at the evaluation date has
-                            //  no valuation path (its event is off the simulation timeline), so
-                            //  reject it loudly instead of dropping the amount as settled history
-                            REQUIRE2(paymentDate < evaluationDate_,
-                                     "UnsettledDelayedPayment: event " + Date::ToString(date) + " precedes the evaluation date " +
-                                         Date::ToString(evaluationDate_) + "; its payment " + Date::ToString(paymentDate) +
-                                         " is not settled; expected a payment date before the evaluation date; " + pays->source_.Describe(),
-                                     ScriptError_);
-                            pays->paymentDate_.reset();
-                        } else
-                            delayed_.push_back({date, paymentDate, pays});
-                    }
-                }
+                if (auto* pays = dynamic_cast<NodePays_*>(&node))
+                    CollectPayment(pays, date);
                 for (const auto& child : node.arguments_)
                     Collect(*child, date, eventId, statementId);
             }
@@ -145,6 +141,7 @@ namespace Dal::Script {
         public:
             Vector_<ObservationRequest_> requests_;
             Vector_<DelayedPaymentUse_> delayed_;
+            bool outstanding_ = false;
             Collector_(const Date_& evaluationDate,
                        const ScriptValuationSettings_& settings,
                        const ScriptProductSettings_& contract,
@@ -263,6 +260,56 @@ namespace Dal::Script {
     } // namespace
 
     class PreparedScriptBuilder_ {
+        static void CapturePayment(Statement_* statement, ScriptProduct_* product, Event_* payments) {
+            auto* pays = dynamic_cast<NodePays_*>(statement->get());
+            if (!pays) {
+                for (auto& child : (*statement)->arguments_)
+                    CapturePayment(&child, product, payments);
+                return;
+            }
+            if (!pays->paymentDate_)
+                return;
+
+            // Append a private slot after payoff selection. An untaken branch leaves its slot at zero.
+            const auto slot = static_cast<int>(product->variables_.size());
+            const auto name = String_("$payment") + String_(std::to_string(slot));
+            product->variables_.push_back(name);
+            const auto variable = [&]() {
+                auto node = std::make_unique<NodeVar_>(name);
+                node->index_ = slot;
+                return node;
+            };
+            auto capture = std::make_unique<NodeAssign_>();
+            capture->source_ = pays->source_;
+            capture->arguments_.push_back(variable());
+            capture->arguments_.push_back(std::move(pays->arguments_[1]));
+            pays->arguments_[1] = variable();
+            if (pays->paymentDate_ == product->evaluationDate_)
+                pays->paymentDate_.reset();
+            payments->push_back(std::move(*statement));
+            *statement = std::move(capture);
+        }
+
+        static void CarryOutstandingPayments(ScriptProduct_* product, ObservationPlan_* plan) {
+            // Keep the source event ID for each settlement row. All rows share the time-zero sample.
+            Vector_<Event_> rows;
+            for (size_t i = 0; i < product->pastEvents_.size(); ++i) {
+                Event_ payments;
+                for (auto& statement : product->pastEvents_[i])
+                    CapturePayment(&statement, product, &payments);
+                if (!payments.empty()) {
+                    plan->liveEventIds_.push_back(i);
+                    rows.push_back(std::move(payments));
+                }
+            }
+            Vector_<Date_> dates(rows.size(), *product->evaluationDate_);
+            dates.Append(product->eventDates_);
+            for (auto& event : product->events_)
+                rows.push_back(std::move(event));
+            product->eventDates_ = std::move(dates);
+            product->events_ = std::move(rows);
+        }
+
         static Vector_<String_> InferBindings(const Vector_<ObservationRequest_>& requests, const AAD::Model_<double>* model) {
             Vector_<String_> result;
             for (const auto& request : requests) {
@@ -661,6 +708,8 @@ namespace Dal::Script {
             product->IndexVariables();
             const auto boundIndices = InferBindings(collector.requests_, model);
             ObservationPlan_ plan(std::move(collector.requests_), {});
+            if (collector.outstanding_)
+                CarryOutstandingPayments(product.get(), &plan);
             plan.modelBindingNames_ = boundIndices;
             auto* writable = product.get();
             PreparedScript_ result(std::move(product), evaluationDate, settings, std::move(plan));

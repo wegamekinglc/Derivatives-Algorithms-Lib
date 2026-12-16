@@ -2,6 +2,7 @@
 
 #include <limits>
 
+#include <dal/model/blackscholes.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/script/weightedrisk.hpp>
 
@@ -21,6 +22,21 @@ namespace {
                 {"constant:0", "strike", "constant", 0, 3.0, "script-number", std::nullopt, 1.0}};
     }
 } // namespace
+
+TEST(WeightedRiskPlanTest, TestOutstandingPaymentsPreserveContractOutputs) {
+    const Date_ today(2026, 1, 1);
+    const ScriptProductData_ data("", {Cell_(today.AddDays(-1))}, {"x = 10 pay PAYS x ON 2026-01-02"});
+    auto indexed = data.Product();
+    indexed.IndexVariables();
+    const auto plan = PlanWeightedRiskRequest(indexed, WeightedInputs(), today, {}, true);
+    auto model = AAD::BlackScholes_<double>(100.0, 0.2, 0.03, 0.0);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    const auto prepared = PrepareScript(data, &model, valuation, {});
+    ASSERT_EQ(ScriptRiskOutputAxis(prepared.Product()).size(), 2u);
+    ASSERT_NO_THROW(ValidateWeightedRiskPreparedAxes(plan, prepared.Product(), WeightedInputs()));
+    ASSERT_THROW((void)PlanWeightedRiskRequest(indexed, WeightedInputs(), today.AddDays(2), {}, true), Exception_);
+}
 
 TEST(WeightedRiskPlanTest, TestProjectionErrorsRetainObjectiveComponentsWeightsAndInput) {
     WeightedRiskRequest_ request;

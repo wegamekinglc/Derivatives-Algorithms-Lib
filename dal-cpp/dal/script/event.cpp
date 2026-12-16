@@ -116,6 +116,7 @@ namespace Dal::Script {
         VarIndexer_ indexer;
         Visit(indexer);
         variables_ = indexer.VarNames();
+        contractVariables_ = variables_.size();
         consVariables_ = indexer.ConstVarNames();
         consVariablesValues_ = indexer.ConstVarValues();
         vectorNames_ = indexer.VectorNames();
