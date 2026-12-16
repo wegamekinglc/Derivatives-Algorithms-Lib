@@ -9,12 +9,14 @@
 #include <dal/curve/aadjacobian.hpp>
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/tapeguard.hpp>
+#include <dal/curve/xccycash.hpp>
 #include <dal/curve/xccypricing.hpp>
 #include <dal/curve/xccyscript.hpp>
 #include <dal/indice/index/ir.hpp>
 #include <dal/model/gsrmultidata.hpp>
 #include <dal/script/calibrationmc.hpp>
 #include <dal/script/event.hpp>
+#include <dal/script/xccyobservations.hpp>
 #include <dal/storage/_repository.hpp>
 #include <dal/storage/globals.hpp>
 #include <dal/time/dateutils.hpp>
@@ -185,6 +187,210 @@ namespace {
         ::testing::Test::RecordProperty("spread", std::to_string(oracle.second));
     }
 } // namespace
+
+namespace {
+    const XccyCashCollateral_ GBP_CSA(Ccy_("GBP"), "CSA1");
+    const Date_ CASH_TODAY(2026, 11, 4);
+
+    template <class T_> Handle_<Tape::DiscountCurve_<T_>> CashCurve(const String_& ccy, const T_& rate) {
+        return Handle_<Tape::DiscountCurve_<T_>>(new ScriptFlatCurve_<T_>(ccy, rate));
+    }
+
+    template <class T_> void AddCashCurves(XccyCashCurveBook_<T_>* book, const XccyCashCollateral_& csa, const Vector_<T_>& p) {
+        book->AddDiscount(csa, CashCurve("USD", p[0]));
+        book->AddDiscount(csa, CashCurve("EUR", p[1]));
+        book->AddProjection(csa, PeriodLength_("3M"), CashCurve("USD", p[2]));
+        book->AddProjection(csa, PeriodLength_("6M"), CashCurve("EUR", p[3]));
+    }
+
+    CrossCurrencySwapConfig_ CashTerms(const XccyCashCollateral_& csa) {
+        auto terms = ScriptConfig();
+        terms.cashCollateral_ = csa;
+        terms.convention_.initialNotionalExchange_ = false;
+        terms.convention_.spreadOnForeignLeg_ = false;
+        terms.domesticNotional_ = 1100000.;
+        terms.foreignNotional_ = 1000000.;
+        return terms;
+    }
+} // namespace
+
+TEST(XccyCashTest, TestThirdCurrencyAndDistinctAgreementsSelectBothEffectiveCurves) {
+    const XccyCashCollateral_ other(Ccy_("GBP"), "CSA2");
+    const XccyCashCollateral_ usd(Ccy_("USD"), "CSA1");
+    XccyCashCurveBook_<> book;
+    AddCashCurves(&book, GBP_CSA, {.04, .025, 0., 0.});
+    AddCashCurves(&book, other, {.03, .03, 0., 0.});
+    AddCashCurves(&book, usd, {.042, .03, 0., 0.});
+    const auto price = [&](const XccyCashCollateral_& csa, double expected) {
+        const auto terms = CashTerms(csa);
+        const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms);
+        const auto market = book.Bind(csa, terms.pair_, DateTime_(CASH_TODAY), 1.10);
+        const double pv = PriceXccyContract(plan, market, MarketFixingSnapshot_(), 0., false, true);
+        ASSERT_NEAR(pv, expected, 1.e-6);
+        ASSERT_NEAR(PriceXccyContract(plan, market, MarketFixingSnapshot_(), 0., false, false), -pv, 1.e-9);
+        const double fwd = XccyFxForward(market, XCCY_MATURITY);
+        ASSERT_NEAR(XccyFxForward(market, XCCY_MATURITY, true), 1. / fwd, 1.e-14);
+        ASSERT_NEAR(XccyFxForward(market, CASH_TODAY), 1.10, 1.e-14);
+        ASSERT_NEAR(XccyFxForward(book.Bind(csa, terms.pair_.Reversed(), DateTime_(CASH_TODAY), 1. / 1.1), XCCY_MATURITY), 1. / fwd, 1.e-14);
+    };
+    price(GBP_CSA, 15972.520164);
+    price(usd, 12733.328274);
+    price(other, 0.);
+}
+
+TEST(XccyCashTest, TestCashMarketRefusesMissingMixedOrAdditionalCurves) {
+    const XccyCashCollateral_ other(Ccy_("GBP"), "CSA2");
+    const auto terms = CashTerms(GBP_CSA);
+    const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms);
+    XccyCashCurveBook_<> book;
+    const auto bind = [&](const XccyCashCollateral_& csa) { return book.Bind(csa, terms.pair_, DateTime_(CASH_TODAY), 1.1); };
+    ASSERT_THROW(XccyCashCollateral_(Ccy_("GBP"), "bad.id"), Exception_);
+    ASSERT_THROW(bind(GBP_CSA), Exception_);
+    const auto domestic = CashCurve("USD", .04);
+    ASSERT_THROW(book.AddProjection(GBP_CSA, PeriodLength_("3M"), domestic), Exception_);
+    book.AddDiscount(GBP_CSA, domestic);
+    ASSERT_THROW(book.AddDiscount(GBP_CSA, domestic), Exception_);
+    ASSERT_THROW(bind(GBP_CSA), Exception_);
+    book.AddDiscount(GBP_CSA, CashCurve("EUR", .025));
+    book.AddProjection(GBP_CSA, PeriodLength_("3M"), domestic);
+    ASSERT_THROW(book.AddProjection(GBP_CSA, PeriodLength_("3M"), domestic), Exception_);
+    ASSERT_THROW(PriceXccyParSpread(plan, bind(GBP_CSA), MarketFixingSnapshot_()), Exception_);
+    book.AddProjection(GBP_CSA, PeriodLength_("6M"), CashCurve("EUR", .03));
+    AddCashCurves(&book, other, {.042, .025, .04, .03});
+    ASSERT_THROW(PriceXccyParSpread(plan, bind(other), MarketFixingSnapshot_()), Exception_);
+    auto mixed = bind(GBP_CSA);
+    mixed.foreign_ = bind(other).foreign_;
+    ASSERT_THROW(XccyFxForward(mixed, XCCY_MATURITY), Exception_);
+    ASSERT_THROW(PriceXccyParSpread(plan, mixed, MarketFixingSnapshot_()), Exception_);
+    auto extra = bind(GBP_CSA);
+    extra.basis_ = domestic.get();
+    ASSERT_THROW(XccyFxForward(extra, XCCY_MATURITY), Exception_);
+    ASSERT_THROW(PriceXccyParSpread(plan, extra, MarketFixingSnapshot_()), Exception_);
+}
+
+TEST(XccyCashTest, TestScriptReloadAndResetPricesUseTheSelectedCashAgreement) {
+    const Vector_<> inputs{.04, .025, .04, .025};
+    XccyCashCurveBook_<> book;
+    AddCashCurves(&book, GBP_CSA, inputs);
+    const auto other = XccyCashCollateral_(Ccy_("GBP"), "CSA2");
+    AddCashCurves(&book, other, inputs);
+    for (const auto mode : {XccyNotionalMode_::Value_::FIXED, XccyNotionalMode_::Value_::RESETTABLE, XccyNotionalMode_::Value_::MARK_TO_MARKET}) {
+        auto config = ScriptConfig(mode);
+        config.cashCollateral_ = GBP_CSA;
+        const CrossCurrencySwap_ swap(XCCY_TODAY, XCCY_START, XCCY_MATURITY, .001, config);
+        const auto source = NewXccyScriptInstrument(swap, {"cash", "CSA1"});
+        const auto restored = LoadCalibrationInstrumentJson(DumpCalibrationInstrumentJson(source));
+        const auto context = XccyCashScriptContext(GBP_CSA, config.pair_, DateTime_(XCCY_TODAY));
+        const auto price = PrepareCalibrationInstrument(restored, "Price", context);
+        const auto spread = PrepareCalibrationInstrument(restored, "BasisSpread", context);
+        const auto market = book.Bind(GBP_CSA, config.pair_, DateTime_(XCCY_TODAY), 1.1);
+        const auto oracle = CashflowOracle({.04, .025, 0., 1.1}, mode, true, true);
+        ASSERT_NEAR(EvaluateXccyScript(price, market), oracle.first, 1.e-10);
+        ASSERT_NEAR(EvaluateXccyScript(spread, market), oracle.second, 1.e-12);
+        const Script::PreparedXccyCashScript_ script(restored, context);
+        for (bool compiled : {false, true}) {
+            double sum = 0.;
+            for (const auto& payment : script.EvaluatePayments(market, compiled))
+                sum += payment.discountedAmount_;
+            ASSERT_NEAR(sum, oracle.first, 1.e-10);
+        }
+        const auto wrong = book.Bind(other, config.pair_, DateTime_(XCCY_TODAY), 1.1);
+        ASSERT_THROW(EvaluateXccyScript(price, wrong), CalibrationError_);
+        ASSERT_THROW(static_cast<void>(script.EvaluatePayments(wrong, true)), CalibrationError_);
+        auto invalid = market;
+        invalid.fxSpot_ = 0.;
+        ASSERT_THROW(EvaluateXccyScript(price, invalid), CalibrationError_);
+        ASSERT_THROW(static_cast<void>(script.EvaluatePayments(invalid, false)), CalibrationError_);
+        ASSERT_THROW(NewXccyScriptInstrument(swap, {"cash", "CSA2"}), CalibrationError_);
+        ASSERT_THROW(PrepareCalibrationInstrument(restored, "Price", XccyCashScriptContext(other, config.pair_, DateTime_(XCCY_TODAY))),
+                     CalibrationError_);
+        const XccyCashCollateral_ usd(Ccy_("USD"), "CSA1");
+        ASSERT_THROW(PrepareCalibrationInstrument(restored, "Price", XccyCashScriptContext(usd, config.pair_, DateTime_(XCCY_TODAY))),
+                     CalibrationError_);
+    }
+}
+
+TEST(XccyCashTest, TestActiveCashRiskMatchesNativeBumpsOnAllFiveInputs) {
+    auto config = ScriptConfig(XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    config.cashCollateral_ = GBP_CSA;
+    const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, config);
+    const CrossCurrencySwap_ swap(XCCY_TODAY, XCCY_START, XCCY_MATURITY, .001, config);
+    const auto source = NewXccyScriptInstrument(swap, {"risk", "CSA1"});
+    const auto context = XccyCashScriptContext(GBP_CSA, config.pair_, DateTime_(XCCY_TODAY));
+    const auto price = PrepareCalibrationInstrument(source, "Price", context);
+    const auto spread = PrepareCalibrationInstrument(source, "BasisSpread", context);
+    const Script::PreparedXccyCashScript_ script(source, context);
+    const Vector_<> parameters{.04, .025, .041, .03, 1.12, .039};
+    const auto native = [&](const Vector_<>& p) {
+        XccyCashCurveBook_<> book;
+        AddCashCurves(&book, GBP_CSA, p);
+        const auto market = book.Bind(GBP_CSA, config.pair_, DateTime_(XCCY_TODAY), p[4]);
+        return std::make_pair(PriceXccyContract(plan, market, MarketFixingSnapshot_(), .001, true, true),
+                              PriceXccyParSpread(plan, market, MarketFixingSnapshot_()));
+    };
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    TapeGuard_ scope(tape);
+    auto p = RegisterCurveParameters(parameters);
+    AAD::NewRecording(*tape);
+    XccyCashCurveBook_<AAD::Number_> book;
+    AddCashCurves(&book, GBP_CSA, p);
+    book.AddDiscount(XccyCashCollateral_(Ccy_("GBP"), "OTHER"), CashCurve("USD", p[5]));
+    const auto market = book.Bind(GBP_CSA, config.pair_, DateTime_(XCCY_TODAY), p[4]);
+    Vector_<AAD::Number_> values{EvaluateXccyScript(spread, market), EvaluateXccyScript(price, market),
+                                 PriceXccyContract(plan, market, MarketFixingSnapshot_(), .001, true, true)};
+    for (bool compiled : {false, true}) {
+        AAD::Number_ sum(0.);
+        for (const auto& payment : script.EvaluatePayments(market, compiled))
+            sum += payment.discountedAmount_;
+        values.push_back(sum);
+    }
+    const auto expected = native(parameters);
+    for (size_t i = 0; i < values.size(); ++i)
+        ASSERT_NEAR(AAD::Value(values[i]), i == 0 ? expected.second : expected.first, 1.e-11);
+    const auto jacobian = HarvestCurveJacobian(*tape, p, values);
+    for (int j = 0; j < jacobian.Cols(); ++j) {
+        auto up = parameters, down = parameters;
+        up[j] += 1.e-6;
+        down[j] -= 1.e-6;
+        const auto a = native(up), b = native(down);
+        ASSERT_NEAR(jacobian(0, j), (a.second - b.second) / 2.e-6, 1.e-8);
+        for (int i = 1; i < jacobian.Rows(); ++i)
+            ASSERT_NEAR(jacobian(i, j), (a.first - b.first) / 2.e-6, 1.e-7) << i << " " << j;
+    }
+}
+
+TEST(XccyCashTest, TestDomesticEffectiveDiscountIncludesBasisExactlyOnce) {
+    const XccyCashCollateral_ usd(Ccy_("USD"), "CSA1");
+    XccyCashCurveBook_<> book;
+    AddCashCurves(&book, usd, {.04, .017, .04, .02});
+    auto terms = ScriptConfig(XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    const auto legacy = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms);
+    const ScriptXccyMarket_<double> separate(.04, .02, .003);
+    const auto context = XccyCashScriptContext(usd, terms.pair_, DateTime_(XCCY_TODAY));
+    const auto oldSource = NewXccyScriptInstrument(CrossCurrencySwap_(XCCY_TODAY, XCCY_START, XCCY_MATURITY, .001, terms), {"old", "CSA1"});
+    ASSERT_THROW(PrepareCalibrationInstrument(oldSource, "Price", context), CalibrationError_);
+    terms.cashCollateral_ = usd;
+    const auto market = book.Bind(usd, terms.pair_, DateTime_(XCCY_TODAY), 1.1);
+    const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms);
+    const auto source = NewXccyScriptInstrument(CrossCurrencySwap_(XCCY_TODAY, XCCY_START, XCCY_MATURITY, .001, terms), {"cash", "CSA1"});
+    const auto cache = std::make_shared<CalibrationPreparationCache_>();
+    const auto prepared = PrepareCalibrationInstrument(source, "Price", context, {}, cache);
+    auto changed = context;
+    changed.conventionState_ = "dal.fixed-dates/1";
+    ASSERT_THROW(prepared.RequireCompatible(source, changed), CalibrationError_);
+    ASSERT_THROW(PrepareCalibrationInstrument(source, "Price", changed, {}, cache), CalibrationError_);
+    const MarketFixingSnapshot_ empty;
+    const double expected = PriceXccyContract(legacy, separate.View(), empty, .001, true, true);
+    ASSERT_NEAR(XccyFxForward(market, XCCY_MATURITY), XccyFxForward(separate.View(), XCCY_MATURITY), 1.e-14);
+    ASSERT_NEAR(PriceXccyContract(plan, market, empty, .001, true, true), expected, 1.e-11);
+    ASSERT_NEAR(EvaluateXccyScript(prepared, market), expected, 1.e-11);
+    ASSERT_THROW(PriceXccyParSpread(legacy, market, empty), Exception_);
+    ASSERT_THROW(PriceXccyParSpread(plan, separate.View(), empty), Exception_);
+    ASSERT_THROW(static_cast<void>(Script::PreparedXccyScript_(source, context, {})), CalibrationError_);
+    terms.convention_.foreignIndex_.useProjectionCurve_ = false;
+    ASSERT_THROW(BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms), Exception_);
+}
 
 TEST(XccyScriptTest, TestMtmRepaysAndRedrawsPrincipalAtEachReset) {
     auto config = ScriptConfig(XccyNotionalMode_::Value_::MARK_TO_MARKET);
@@ -480,6 +686,36 @@ TEST(XccyScriptTest, TestMissingOmittedHistoryHasCalibrationDiagnostic) {
     values["IR:EUR,LIBOR_6M_LCH"] = {{DateTime_(Date_(2025, 1, 1)), .02}};
     const HistoriesScope_ histories(values);
     AssertCode([&] { PrepareCalibrationInstrument(TimestampInstrument(), "Price", ScriptContext(DateTime_(Date_(2027, 8, 4)))); }, "MissingFixing");
+}
+
+TEST(XccyCashTest, TestObservedCashCouponsNeedNoProjectionAndUsePaymentFx) {
+    const DateTime_ valuation(Date_(2027, 8, 4));
+    const Handle_<MarketFixingSnapshot_> snapshot(new MarketFixingSnapshot_(HistoricalValues()));
+    const auto terms = CashTerms(GBP_CSA);
+    const CrossCurrencySwap_ swap(XCCY_TODAY, XCCY_START, XCCY_MATURITY, 0., terms);
+    const auto source = NewXccyScriptInstrument(swap, {"history", "CSA1"});
+    const auto context = XccyCashScriptContext(GBP_CSA, terms.pair_, valuation, snapshot);
+    const auto prepared = PrepareCalibrationInstrument(source, "Price", context);
+    const Script::PreparedXccyCashScript_ script(source, context);
+    XccyCashCurveBook_<> book;
+    book.AddDiscount(GBP_CSA, CashCurve("USD", .04));
+    book.AddDiscount(GBP_CSA, CashCurve("EUR", .025));
+    const auto market = book.Bind(GBP_CSA, terms.pair_, valuation, 1.1);
+    const auto df = [&](double r, const Date_& date) { return OracleDf(r, date, valuation.Date()); };
+    const double usd = 1.1e6 * (92. / 360. * .04 + (1. + 92. / 360. * .045) * df(.04, XCCY_MATURITY));
+    const double eur = 1.e6 * (184. / 360. * .02 * df(.025, Date_(2027, 11, 8)) + df(.025, XCCY_MATURITY));
+    const double expected = 1.1 * eur - usd;
+    const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms);
+    ASSERT_NEAR(PriceXccyContract(plan, market, *snapshot, 0., false, true), expected, 1.e-8);
+    ASSERT_NEAR(EvaluateXccyScript(prepared, market), expected, 1.e-8);
+    for (bool compiled : {false, true}) {
+        double sum = 0.;
+        const auto payments = script.EvaluatePayments(market, compiled);
+        ASSERT_EQ(payments.size(), 5U);
+        for (const auto& payment : payments)
+            sum += payment.discountedAmount_;
+        ASSERT_NEAR(sum, expected, 1.e-8);
+    }
 }
 
 TEST(XccyScriptTest, TestHistoricalCouponsDoNotRequireUnusedProjectionRoutes) {

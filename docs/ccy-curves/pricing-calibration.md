@@ -16,8 +16,12 @@ $$
 F(t,T)=S\frac{P_f(t,T)}{P_d(t,T)P_b(t,T)}.
 $$
 
-The current implementation supports domestic-currency collateral only. The
-domestic and foreign discount curves used by an XCCY instrument come from the
+The separate-basis market and calibration use domestic collateral.
+For a [named cash agreement](cash-collateral.md), including a third
+collateral currency, supply effective discount curves for both currencies.
+Those curves already include the basis adjustment.
+
+The domestic and foreign discount curves used by an XCCY instrument come from the
 collateral selectors on its two rate-index conventions. Projection-enabled
 indices request a tenor forward curve. Other indices forecast on their
 discount curve.

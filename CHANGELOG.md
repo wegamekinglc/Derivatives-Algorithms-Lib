@@ -18,6 +18,8 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-17
 
+- Price [cross-currency swaps under named cash collateral agreements](docs/ccy-curves/cash-collateral.md)
+  with effective discount curves, scripted cash flows and AADET sensitivities.
 - Simulate [stochastic tenor spreads](docs/models/gaussian-short-rate.md#stochastic-tenor-spreads)
   in standalone GSR with correlated factors, scripted term and swap rates and AADET risk.
 

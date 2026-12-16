@@ -1,5 +1,8 @@
 # Currency Curves
 
+[Cash collateral agreements](cash-collateral.md) compares GBP and USD
+collateral on one USD/EUR trade, including script payments and AADET risk.
+
 [Explicit compounded OIS scripts](compounded-ois.md) covers mixed historical
 and projected coupons, public/Python/Excel calls and resource measurement.
 

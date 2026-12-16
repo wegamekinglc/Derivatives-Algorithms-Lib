@@ -45,6 +45,14 @@ namespace Dal::Script {
         T_ discountedAmount_;
     };
 
+    class PreparedXccyCashScript_ {
+        std::shared_ptr<const XccyScriptDetail::Plan_> plan_;
+
+    public:
+        PreparedXccyCashScript_(const Handle_<CalibrationInstrument_>& instrument, const CalibrationPreparationContext_& context);
+        template <class T_> [[nodiscard]] Vector_<XccyScriptPayment_<T_>> EvaluatePayments(const XccyMarketView_<T_>& market, bool compiled) const;
+    };
+
     class PreparedXccyScript_ {
         std::shared_ptr<const XccyScriptDetail::Plan_> plan_;
 

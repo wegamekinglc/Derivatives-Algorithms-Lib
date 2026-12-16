@@ -5,12 +5,14 @@
 #include <set>
 #include <stdexcept>
 
+#include <dal/indice/index/termrate.hpp>
 #include <dal/script/event.hpp>
 #include <dal/script/instrument_internal.hpp>
 #include <dal/script/parser.hpp>
 
 namespace Dal {
     using namespace CalibrationInternal;
+    bool ScriptInstrumentHeader_::IsXccyCash() const { return Bytes(conventionSet_) == "dal.xccy-cash/1"; }
     namespace {
         const String_ DEF_ERROR = "InvalidScriptInstrumentDefinition", BIND_ERROR = "InvalidCalibrationParameterBinding";
         bool IsInputParseError(const std::exception& error) {
@@ -90,8 +92,13 @@ namespace Dal {
         }
         void ValidateHeader(const ScriptInstrumentHeader_& header) {
             Token(header.payCurrency_, DEF_ERROR, "/header/pay_currency");
-            Check(header.resultCurrency_ == header.payCurrency_ && header.collateralCurrency_ == header.payCurrency_, DEF_ERROR, "/header",
-                  "matching pay/result/collateral currencies");
+            const bool cash = header.IsXccyCash();
+            Check(header.resultCurrency_ == header.payCurrency_ && (cash || header.collateralCurrency_ == header.payCurrency_), DEF_ERROR, "/header",
+                  "matching pay/result currencies and explicit XCCY agreement for other collateral");
+            if (cash) {
+                Token(header.collateralCurrency_, DEF_ERROR, "/header/collateral_currency");
+                Check(IsTermIdentifier(header.discountRoute_), DEF_ERROR, "/header/discount_route", "uppercase XCCY cash agreement identifier");
+            }
             const bool term = Bytes(header.conventionSet_) == "dal.term-rates/1";
             Check(header.collateralType_ == CollateralType_::Value_::OIS || (term && header.collateralType_ == CollateralType_::Value_::GC),
                   DEF_ERROR, "/header/collateral_type", "OIS or explicit term GC");
@@ -102,8 +109,8 @@ namespace Dal {
                   "/header/valuation_cashflows", "IncludeUnsettledAtValuation");
             Text(header.discountRoute_, DEF_ERROR, "/header/discount_route");
             Check(!header.discountRoute_.empty(), DEF_ERROR, "/header/discount_route", "a nonempty explicit route");
-            Check(term || Bytes(header.conventionSet_) == "dal.fixed-dates/1", DEF_ERROR, "/header/convention_set",
-                  "dal.fixed-dates/1 or dal.term-rates/1");
+            Check(term || cash || Bytes(header.conventionSet_) == "dal.fixed-dates/1", DEF_ERROR, "/header/convention_set",
+                  "dal.fixed-dates/1, dal.term-rates/1 or dal.xccy-cash/1");
         }
         std::map<std::string, double> SourceDefaults(const ScriptInstrumentSource_& source) {
             Check(source.settings_.defaultIndex_.empty() && source.settings_.regressionFeatures_.empty(), DEF_ERROR, "/source/settings",

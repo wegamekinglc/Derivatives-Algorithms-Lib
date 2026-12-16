@@ -34,6 +34,7 @@ namespace Dal {
 
     XccyCashflowPlan_ BuildXccyCashflowPlan(const Date_& start, const Date_& maturity, const CrossCurrencySwapConfig_& config);
     Vector_<FixingRequest_> RequiredHistoricalFixings(const XccyCashflowPlan_& plan, const DateTime_& valuationTime);
+    template <class T_> class XccyCashRoutes_;
     template <class T_> struct XccyMarketView_ {
         DateTime_ valuationTime_;
         CurrencyPair_ pair_;
@@ -42,6 +43,7 @@ namespace Dal {
         const Tape::JointCurveBlock_<T_>* domestic_ = nullptr;
         const Tape::JointCurveBlock_<T_>* foreign_ = nullptr;
         const Tape::DiscountCurve_<T_>* basis_ = nullptr;
+        const XccyCashRoutes_<T_>* cash_ = nullptr;
     };
 
     template <class T_> struct XccyResolvedNotionals_ {

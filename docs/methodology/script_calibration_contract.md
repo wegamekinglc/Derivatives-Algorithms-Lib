@@ -1027,8 +1027,14 @@ calibrated quote risk. Nonfinite A/B fail `CalibrationNumericalFailure` before
 forming either measure, with an owning Evaluate report, instrument/measure IDs,
 the coefficient field `/affine/a` or `/affine/b` and the nonfinite value.
 
-Supported contracts use domestic-currency collateral, explicit OIS discount
+The separate-basis path uses domestic collateral, explicit OIS discount
 routes, matching live projection tenor/currency and domestic-currency basis.
+For a [named cash agreement](../ccy-curves/cash-collateral.md), use
+`XccyCashScriptContext` with the `dal.xccy-cash/1` source convention and
+an `XccyCashCurveBook_` of effective curves. Collateral can be in a third
+currency. This path also supports payment-level interpreter and bytecode
+evaluation through `Script::PreparedXccyCashScript_`.
+
 Canonical 3M/6M LCH Libor identities, fixing-to-start/end geometry and actual
 currency accrual conventions must match exactly. Unequal leg payment dates
 and the existing fixed, FX-resettable and MTM domestic-notional mappings are

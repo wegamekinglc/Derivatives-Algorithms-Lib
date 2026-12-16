@@ -2,6 +2,8 @@
 
 #include <dal/platform/platform.hpp>
 
+#include <optional>
+
 #include <dal/currency/currency.hpp>
 #include <dal/curve/xccynotionalmode.hpp>
 #include <dal/protocol/rateconvention.hpp>
@@ -51,6 +53,17 @@ namespace Dal {
         int fixingMinute_ = -1;
     };
 
+    class XccyCashCollateral_ {
+        Ccy_ currency_;
+        String_ agreement_;
+
+    public:
+        XccyCashCollateral_(const Ccy_& currency, const String_& agreement);
+        [[nodiscard]] const Ccy_& Currency() const { return currency_; }
+        [[nodiscard]] const String_& Agreement() const { return agreement_; }
+        [[nodiscard]] bool operator==(const XccyCashCollateral_& rhs) const { return currency_ == rhs.currency_ && agreement_ == rhs.agreement_; }
+    };
+
     struct CrossCurrencySwapConfig_ {
         CurrencyPair_ pair_;
         double domesticNotional_ = 100.0;
@@ -60,6 +73,7 @@ namespace Dal {
         FxResetConvention_ fxReset_;
         FixingIdentity_ domesticRateFixing_;
         FixingIdentity_ foreignRateFixing_;
+        std::optional<XccyCashCollateral_> cashCollateral_ = {};
     };
 
     class CrossCurrencySwap_ {

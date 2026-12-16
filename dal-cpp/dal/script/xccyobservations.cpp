@@ -1,6 +1,8 @@
 #include <dal/platform/platform.hpp>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/curve/jointrate.hpp>
+#include <dal/curve/xccyscript_internal.hpp>
 #include <dal/indice/index/fx.hpp>
 #include <dal/indice/index/ir.hpp>
 #include <dal/script/event.hpp>
@@ -109,7 +111,7 @@ namespace Dal::Script {
                     if (inserted.second) {
                         ObservationRequest_ request{index, {index->Name(), time}, {}, {}, {}, false};
                         Resolve(&request, kind == XccyObservationKind_::Value_::PaymentFxSpot);
-                        XccyObservationRequest_ detail{kind, plan_->model_->market_->pair_.foreign_.String(), "", "FX", {}, {}, 0.};
+                        XccyObservationRequest_ detail{kind, Descriptor(*plan_).plan_.config_.pair_.foreign_.String(), "", "FX", {}, {}, 0.};
                         if (const auto* rate = dynamic_cast<const Index::Libor_*>(index.get()))
                             detail = RateRequest(*plan_, request, *rate);
                         plan_->requests_.push_back(std::move(detail));
@@ -132,7 +134,8 @@ namespace Dal::Script {
                                                   {fix->source_, event, statement, nodeId, fix->literal_.raw_, fix->fixingDate_, false}, kind);
                     }
                     if (auto* spot = dynamic_cast<NodeSpot_*>(node)) {
-                        const Handle_<Index_> fx(new Index::Fx_(plan_->model_->market_->pair_.domestic_, plan_->model_->market_->pair_.foreign_));
+                        const auto& pair = Descriptor(*plan_).plan_.config_.pair_;
+                        const Handle_<Index_> fx(new Index::Fx_(pair.domestic_, pair.foreign_));
                         spot->observationId_ = Add(fx, DateTime_(date), {spot->source_, event, statement, nodeId, "SPOT()", {}, true},
                                                    XccyObservationKind_::Value_::PaymentFxSpot);
                     }
@@ -163,13 +166,17 @@ namespace Dal::Script {
                             dates.insert(product.EventDates()[event]);
                 for (size_t id = 0; id < collector->requests_.size(); ++id) {
                     const auto& request = collector->requests_[id];
-                    Coverage(*plan, request, plan->requests_[id]);
+                    if (plan->model_)
+                        Coverage(*plan, request, plan->requests_[id]);
                     if (!request.historyValueId_)
                         dates.insert(request.key_.fixingTime_.Date());
                 }
-                auto model = NewXccyGaussianModel(*plan->model_);
-                model->Prepare(Vector_<Date_>(dates.begin(), dates.end()));
-                plan->dates_ = model->Grid();
+                plan->dates_ = Vector_<Date_>(dates.begin(), dates.end());
+                if (plan->model_) {
+                    auto model = NewXccyGaussianModel(*plan->model_);
+                    model->Prepare(plan->dates_);
+                    plan->dates_ = model->Grid();
+                }
                 plan->definitions_.Resize(plan->dates_.size());
                 for (auto& request : collector->requests_) {
                     if (request.historyValueId_)
@@ -198,11 +205,15 @@ namespace Dal::Script {
             }
             std::shared_ptr<const Plan_> Build(const Handle_<CalibrationInstrument_>& instrument,
                                                const CalibrationPreparationContext_& context,
-                                               const Handle_<XccyGaussianModelData_>& model) {
+                                               const Handle_<XccyGaussianModelData_>& model,
+                                               bool cash) {
                 ExecutionContext(instrument, context);
+                Check(cash == instrument->Definition()->Spec().header_.IsXccyCash(), "CalibrationContextMismatch", "/context",
+                      "source matching the selected cash or Gaussian execution");
                 auto plan = std::make_shared<Plan_>(PrepareCalibrationInstrument(instrument, "Price", context));
                 plan->model_ = model;
-                ModelContext(*plan, context);
+                if (!cash)
+                    ModelContext(*plan, context);
                 auto product = instrument->Product();
                 product->PartitionEvents(context.xccy_->valuationTime_.Date());
                 product->IndexVariables();
@@ -215,7 +226,7 @@ namespace Dal::Script {
                 CompileStatements(plan.get(), *product);
                 plan->product_ = std::move(product);
                 plan->identity_ = Fingerprint(Obj({{"source_plan", Str(plan->admitted_.PlanIdentity())},
-                                                   {"model", Str(model->Identity())},
+                                                   {"model", Str(model ? model->Identity() : String_("dal.xccy-cash/1"))},
                                                    {"execution", Str("dal.xccy-observation-execution/1")}}));
                 return plan;
             }
@@ -301,18 +312,63 @@ namespace Dal::Script {
             }
             std::shared_ptr<const Plan_> CheckedBuild(const Handle_<CalibrationInstrument_>& instrument,
                                                       const CalibrationPreparationContext_& context,
-                                                      const Handle_<XccyGaussianModelData_>& model) try {
-                return Build(instrument, context, model);
+                                                      const Handle_<XccyGaussianModelData_>& model,
+                                                      bool cash) try {
+                return Build(instrument, context, model, cash);
             } catch (const CalibrationError_& error) {
                 OwnFailure(instrument, {}, error, CalibrationStage_::Value_::Prepare);
+            }
+
+            template <class T_> AAD::Scenario_<T_> CashPath(const Plan_& plan, const XccyMarketView_<T_>& market) try {
+                const auto d = Diagnostic(plan);
+                XccyScriptInternal::CheckedDescriptor(plan.admitted_, market, d);
+                const CollateralType_ ois(CollateralType_::Value_::OIS);
+                const auto& domestic = market.domestic_->Discount(ois);
+                AAD::Scenario_<T_> samples;
+                AAD::AllocatePath(plan.definitions_, samples);
+                for (size_t i = 0; i < samples.size(); ++i)
+                    samples[i].numeraire_ =
+                        T_(1.) / Tape::DiscountFromValuation(domestic, market.valuationTime_, plan.dates_[i], "Invalid XCCY cash discount factor");
+                const auto& requests = plan.observations_->Requests();
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    if (!requests[i].modelSlot_)
+                        continue;
+                    const auto slot = *requests[i].modelSlot_;
+                    auto& value = samples[slot.sampleId_].observations_[slot.outputId_];
+                    const auto& detail = plan.requests_[i];
+                    if (detail.kind_ == XccyObservationKind_::Value_::RateFixing) {
+                        const auto* block = detail.currency_ == market.pair_.domestic_.String() ? market.domestic_ : market.foreign_;
+                        const T_ factor = block->Forward(PeriodLength_(detail.tenor_), ois)(detail.start_, detail.end_);
+                        Check(AAD::Value(factor) > 0. && std::isfinite(AAD::Value(factor)), "CalibrationNumericalFailure", "/market/projection",
+                              "positive finite forecast discount factor", "", d);
+                        value = Tape::ForwardRateFromDf(factor, detail.accrual_);
+                    } else
+                        value = XccyFxForward(market, plan.dates_[slot.sampleId_]);
+                }
+                return samples;
+            } catch (const CalibrationError_&) {
+                throw;
+            } catch (const std::exception& error) {
+                Fail("CalibrationNumericalFailure", "/market", "valid XCCY cash curves and FX spot", String_(error.what()), Diagnostic(plan));
             }
         } // namespace
     } // namespace XccyScriptDetail
 
+    PreparedXccyCashScript_::PreparedXccyCashScript_(const Handle_<CalibrationInstrument_>& instrument, const CalibrationPreparationContext_& context)
+        : plan_(XccyScriptDetail::CheckedBuild(instrument, context, {}, true)) {}
+    template <class T_>
+    Vector_<XccyScriptPayment_<T_>> PreparedXccyCashScript_::EvaluatePayments(const XccyMarketView_<T_>& market, bool compiled) const try {
+        return XccyScriptDetail::Evaluate(*plan_, XccyScriptDetail::CashPath(*plan_, market), compiled);
+    } catch (const CalibrationError_& error) {
+        XccyScriptDetail::OwnFailure(plan_->admitted_.Instrument(), {}, error, CalibrationStage_::Value_::Evaluate);
+    }
+    template Vector_<XccyScriptPayment_<double>> PreparedXccyCashScript_::EvaluatePayments(const XccyMarketView_<double>&, bool) const;
+    template Vector_<XccyScriptPayment_<AAD::Number_>> PreparedXccyCashScript_::EvaluatePayments(const XccyMarketView_<AAD::Number_>&, bool) const;
+
     PreparedXccyScript_::PreparedXccyScript_(const Handle_<CalibrationInstrument_>& instrument,
                                              const CalibrationPreparationContext_& context,
                                              const Handle_<XccyGaussianModelData_>& model)
-        : plan_(XccyScriptDetail::CheckedBuild(instrument, context, model)) {}
+        : plan_(XccyScriptDetail::CheckedBuild(instrument, context, model, false)) {}
     const Vector_<Date_>& PreparedXccyScript_::SampleDates() const { return plan_->dates_; }
     const Vector_<AAD::SampleDef_>& PreparedXccyScript_::DefLine() const { return plan_->definitions_; }
     const Vector_<XccyObservationRequest_>& PreparedXccyScript_::Requests() const { return plan_->requests_; }

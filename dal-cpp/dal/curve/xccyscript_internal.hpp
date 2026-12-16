@@ -17,4 +17,7 @@ namespace Dal::XccyScriptInternal {
     String_ ContextIdentity(const XccyScriptContext_& context, const MarketFixingSnapshot_* captured, const CalibrationDiagnostic_& diagnostic);
     String_ ContextIdentity(const CalibrationPreparationContext_& context, const CalibrationDiagnostic_& diagnostic);
     CalibrationPreparationCapability_ Admit(const CalibrationEvaluationOptions_& options, const CalibrationDiagnostic_& diagnostic);
+    template <class T_>
+    const CalibrationXccyDescriptor_&
+    CheckedDescriptor(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market, const CalibrationDiagnostic_& diagnostic);
 } // namespace Dal::XccyScriptInternal

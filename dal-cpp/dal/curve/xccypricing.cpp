@@ -5,6 +5,7 @@
 #include <cmath>
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/jointrate.hpp>
+#include <dal/curve/xccycash.hpp>
 #include <dal/curve/xccypricing.hpp>
 #include <dal/math/aad/aad.hpp>
 #include <dal/time/dateincrement.hpp>
@@ -135,7 +136,7 @@ namespace Dal {
         template <class T_> void ValidateMarketView(const XccyCashflowPlan_& plan, const XccyMarketView_<T_>& market) {
             REQUIRE(market.valuationTime_.IsValid(), "XCCY pricing requires a valid valuation time");
             REQUIRE(market.pair_ == plan.config_.pair_, "XCCY pricing market pair does not match the cashflow plan");
-            REQUIRE(market.collateralCurrency_ == plan.config_.pair_.domestic_, "XCCY pricing supports domestic-currency collateral only");
+            REQUIRE(MatchesXccyCollateral(plan.config_, market), "XCCY pricing requires matching collateral and a single basis adjustment");
             REQUIRE(market.domestic_ && market.foreign_, "XCCY pricing requires domestic and foreign curve blocks");
             const double fxSpot = Dal::AAD::Value(market.fxSpot_);
             REQUIRE(std::isfinite(fxSpot) && fxSpot > 0.0, "XCCY pricing requires a positive finite FX spot");
@@ -145,7 +146,8 @@ namespace Dal {
         template <class T_> void ValidateFxMarket(const XccyMarketView_<T_>& market) {
             REQUIRE(!(market.pair_.domestic_ == market.pair_.foreign_), "XCCY FX forward requires distinct currencies");
             REQUIRE(market.domestic_ && market.foreign_, "XCCY FX forward requires both currency blocks");
-            REQUIRE(market.collateralCurrency_ == market.pair_.domestic_, "XCCY FX forward supports domestic collateral only");
+            REQUIRE(market.cash_ ? market.cash_->Matches(market) : market.collateralCurrency_ == market.pair_.domestic_,
+                    "XCCY FX forward requires matching collateral curves");
             REQUIRE(std::isfinite(AAD::Value(market.fxSpot_)) && AAD::Value(market.fxSpot_) > 0., "XCCY FX forward requires positive finite spot");
             REQUIRE(!market.basis_ || market.basis_->ccy_ == market.pair_.domestic_, "XCCY FX forward requires domestic basis currency");
         }
@@ -172,6 +174,10 @@ namespace Dal {
 
     XccyCashflowPlan_ BuildXccyCashflowPlan(const Date_& start, const Date_& maturity, const CrossCurrencySwapConfig_& config) {
         ValidateResetConfig(config);
+        if (config.cashCollateral_)
+            for (const auto* index : {&config.convention_.domesticIndex_, &config.convention_.foreignIndex_})
+                REQUIRE(index->collateral_ == CollateralType_::Value_::OIS && index->useProjectionCurve_ && index->forecastTenor_.String(),
+                        "XCCY cash collateral requires effective OIS discounts and explicit projection tenors");
         XccyCashflowPlan_ result;
         result.config_ = config;
         result.start_ = start;
@@ -253,8 +259,18 @@ namespace Dal {
 
 namespace Dal {
     namespace {
-        template <class T_> T_ ActiveForwardRate(const XccyCouponPeriod_& period, const Tape::DiscountCurve_<T_>& forecast) {
-            const T_ df = forecast(period.schedule_.accrualStart_, period.schedule_.accrualEnd_);
+        template <class T_>
+        const Tape::DiscountCurve_<T_>* CouponForecast(const Tape::JointCurveBlock_<T_>& block, const RateIndexConvention_& index, bool cash) {
+            if (!cash)
+                return &Tape::ForecastCurve(block, index);
+            // A fully fixed leg has no live projection dependency.
+            const auto found = block.forwardCurves.find(index.forecastTenor_);
+            return found == block.forwardCurves.end() ? nullptr : found->second;
+        }
+
+        template <class T_> T_ ActiveForwardRate(const XccyCouponPeriod_& period, const Tape::DiscountCurve_<T_>* forecast) {
+            REQUIRE(forecast, "Missing XCCY cash projection curve for " + period.rateIndexName_);
+            const T_ df = (*forecast)(period.schedule_.accrualStart_, period.schedule_.accrualEnd_);
             const double dfValue = Dal::AAD::Value(df);
             REQUIRE(std::isfinite(dfValue) && dfValue > 0.0 && period.accrual_.dcf_ > 0.0,
                     "XCCY floating coupon requires positive finite forecast discount factor and positive accrual fraction");
@@ -263,7 +279,7 @@ namespace Dal {
 
         template <class T_>
         T_ CouponRate(const XccyCouponPeriod_& period,
-                      const Tape::DiscountCurve_<T_>& forecast,
+                      const Tape::DiscountCurve_<T_>* forecast,
                       const XccyMarketView_<T_>& market,
                       const MarketFixingSnapshot_& fixings,
                       const String_& context) {
@@ -300,7 +316,7 @@ namespace Dal {
         XccyCouponValues_<T_> AccumulateDomesticCoupons(const XccyCashflowPlan_& plan,
                                                         const XccyMarketView_<T_>& market,
                                                         const MarketFixingSnapshot_& fixings,
-                                                        const Tape::DiscountCurve_<T_>& forecast,
+                                                        const Tape::DiscountCurve_<T_>* forecast,
                                                         const Tape::DiscountCurve_<T_>& discount,
                                                         const XccyResolvedNotionals_<T_>& resolved,
                                                         bool fixedNotional) {
@@ -322,7 +338,7 @@ namespace Dal {
         XccyCouponValues_<T_> AccumulateForeignCoupons(const XccyCashflowPlan_& plan,
                                                        const XccyMarketView_<T_>& market,
                                                        const MarketFixingSnapshot_& fixings,
-                                                       const Tape::DiscountCurve_<T_>& forecast,
+                                                       const Tape::DiscountCurve_<T_>* forecast,
                                                        const Tape::DiscountCurve_<T_>& discount) {
             XccyCouponValues_<T_> result{T_(0.0), T_(0.0)};
             for (const auto& period : plan.foreignPeriods_) {
@@ -395,8 +411,8 @@ namespace Dal {
         const auto& convention = plan.config_.convention_;
         const auto& domesticDiscount = market.domestic_->Discount(convention.domesticIndex_.collateral_);
         const auto& foreignDiscount = market.foreign_->Discount(convention.foreignIndex_.collateral_);
-        const auto& domesticForecast = Tape::ForecastCurve(*market.domestic_, convention.domesticIndex_);
-        const auto& foreignForecast = Tape::ForecastCurve(*market.foreign_, convention.foreignIndex_);
+        const auto* domesticForecast = CouponForecast(*market.domestic_, convention.domesticIndex_, market.cash_ != nullptr);
+        const auto* foreignForecast = CouponForecast(*market.foreign_, convention.foreignIndex_, market.cash_ != nullptr);
         REQUIRE(domesticDiscount.ccy_ == plan.config_.pair_.domestic_ && foreignDiscount.ccy_ == plan.config_.pair_.foreign_,
                 "XCCY discount curves do not match the configured currency pair");
 

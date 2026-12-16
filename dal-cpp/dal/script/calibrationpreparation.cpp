@@ -143,6 +143,12 @@ namespace Dal {
             return DescriptorBindingIdentity(c, descriptor, ContextIdentity(c, d), d);
         }
         void HeaderContext(const CalibrationPreparationContext_& context, const ScriptInstrumentHeader_& header, const CalibrationDiagnostic_& d) {
+            if (header.IsXccyCash() || context.xccy_)
+                Check(context.xccy_ && Bytes(context.conventionState_) == Bytes(header.conventionSet_), "CalibrationContextMismatch", "/context",
+                      "matching XCCY source and context conventions", "", d);
+            if (context.xccy_)
+                Check(context.xccy_->collateralCurrency_ == header.collateralCurrency_, "CalibrationContextMismatch", "/context/collateral",
+                      "matching XCCY collateral currency", "", d);
             const auto currency = context.xccy_ ? context.xccy_->pair_.domestic_ : context.currency_;
             const auto route = context.xccy_ ? context.xccy_->discountRoute_ : context.discountRoute_;
             Check(currency == header.payCurrency_ && Bytes(route) == Bytes(header.discountRoute_), "CalibrationContextMismatch", "/context",
@@ -1027,6 +1033,8 @@ namespace Dal {
         const auto d = Diagnostic(*instrument_, measure_.id_);
         Check(instrument && Bytes(instrument->InstrumentIdentity()) == Bytes(instrument_->InstrumentIdentity()), "InvalidCalibrationPlan",
               "/instrument", "prepared instrument identity", "", d);
+        if (context.xccy_)
+            HeaderContext(context, instrument->Definition()->Spec().header_, d);
         Check(Bytes(DescriptorContextIdentity(context, descriptor_, d)) == Bytes(contextIdentity_), "CalibrationContextMismatch", "/context",
               "prepared context identity; re-prepare after changes", "", d);
     }
