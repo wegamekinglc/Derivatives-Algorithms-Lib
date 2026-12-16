@@ -141,3 +141,6 @@ foreach(example_target IN LISTS DAL_EXAMPLE_TARGETS)
     endif()
     set_tests_properties(${example_test_name} PROPERTIES LABELS ${example_label})
 endforeach()
+
+add_test(NAME american_put_mc_compare COMMAND american_put_mc --compare)
+set_tests_properties(american_put_mc_compare PROPERTIES LABELS examples TIMEOUT 60)
