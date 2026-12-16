@@ -6,20 +6,59 @@
 #include <dal/platform/strict.hpp>
 #include <dal/indice/indexpath.hpp>
 #include <dal/utilities/exceptions.hpp>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace Dal {
 
-    double IndexPath_::Extremum(bool maximum,
-                                const Dal::DateTime_ &from,
-                                const Dal::DateTime_ &to,
-                                double monitoring_interval,
-                                const std::pair<double, double> &collar) const {
-        auto prob = AllInRangeProb(from, to, collar, monitoring_interval, 0.0);
-        if (prob > 0.0 && maximum)
-            return collar.second;
-        if (prob > 0.0)
-            return collar.first;
-        return 0.0;
+    namespace {
+        template <class Visit_>
+        void VisitFixings(const std::map<DateTime_, double>& fixings, const DateTime_& from, const DateTime_& to, double step, const Visit_& visit) {
+            REQUIRE(from.IsValid() && to.IsValid() && from < to, "Historical monitoring needs a nonempty date range");
+            REQUIRE(std::isfinite(step) && step > 0.0, "Monitoring interval must be finite and positive");
+            auto fixing = fixings.find(from);
+            auto current = from;
+            const int days = to.Date() - from.Date();
+            for (size_t i = 1;; ++i) {
+                REQUIRE(fixing != fixings.end() && fixing->first == current, "No fixing exists for " + DateTime::ToString(current));
+                REQUIRE(std::isfinite(fixing->second), "Nonfinite historical fixing at " + DateTime::ToString(current));
+                visit(fixing->second);
+
+                // Anchor offsets at the first observation and preserve the exact time for whole-day steps.
+                const double offset = i * step;
+                if (offset >= days + 1)
+                    return;
+                int whole = static_cast<int>(offset);
+                double fraction = from.Frac() + (offset - whole);
+                if (fraction >= 1.0) {
+                    ++whole;
+                    fraction -= 1.0;
+                }
+                if (whole > days || (whole == days && fraction >= to.Frac()))
+                    return;
+                const DateTime_ next(from.Date().AddDays(whole), fraction);
+                REQUIRE(current < next, "Monitoring interval does not advance the fixing time");
+                current = next;
+                ++fixing;
+                if (fixing != fixings.end() && fixing->first < current)
+                    fixing = fixings.find(current);
+            }
+        }
+
+        double InRange(double fixed, const std::pair<double, double>& range, double width) {
+            if (fixed >= range.first && fixed <= range.second)
+                return 1.0;
+            if (fixed >= range.first - width && fixed < range.first)
+                return 1.0 - (range.first - fixed) / width;
+            if (fixed <= range.second + width && fixed > range.second)
+                return 1.0 - (fixed - range.second) / width;
+            return 0.0;
+        }
+    } // namespace
+
+    double IndexPath_::Extremum(bool, const DateTime_&, const DateTime_&, double, const std::pair<double, double>&) const {
+        THROW("This index path does not provide an extremum");
     }
 
     double IndexPathHistorical_::Expectation(const DateTime_& t, const std::pair<double, double>& lh) const {
@@ -33,17 +72,7 @@ namespace Dal {
                                                 double ramp_width) const {
         auto pfix = fixings_.find(fixingTime);
         REQUIRE(pfix != fixings_.end(), "No fixing exists for " + DateTime::ToString(fixingTime));
-        double fixed = pfix->second;
-        double lower = range.first;
-        double upper = range.second;
-
-        if (fixed >= lower && fixed <= upper)
-            return 1.0;
-        if (fixed >= lower - ramp_width && fixed < lower)
-            return 1.0 - (lower - fixed) / ramp_width;
-        if (fixed <= upper + ramp_width && fixed > upper)
-            return 1.0 - (fixed - upper) / ramp_width;
-        return 0.0;
+        return InRange(pfix->second, range, ramp_width);
     }
 
     double IndexPathHistorical_::AllInRangeProb(const DateTime_& from,
@@ -51,16 +80,22 @@ namespace Dal {
                                                 const std::pair<double, double>& range,
                                                 double monitoring_interval,
                                                 double ramp_sigma) const {
-        DateTime_ current = from;
         double prob = 1.0;
-
-        while (current < to) {
-            auto pfix = fixings_.find(current);
-            if (pfix != fixings_.end())
-                prob *= FixInRangeProb(current, range, ramp_sigma);
-            current += monitoring_interval;
-        }
+        VisitFixings(fixings_, from, to, monitoring_interval, [&](double fixed) { prob *= InRange(fixed, range, ramp_sigma); });
         return prob;
+    }
+
+    double IndexPathHistorical_::Extremum(bool maximum,
+                                          const DateTime_& from,
+                                          const DateTime_& to,
+                                          double monitoring_interval,
+                                          const std::pair<double, double>& collar) const {
+        REQUIRE(collar.first <= collar.second, "Invalid extremum collar");
+        double result = maximum ? std::numeric_limits<double>::lowest() : std::numeric_limits<double>::max();
+        VisitFixings(fixings_, from, to, monitoring_interval, [&](double fixed) {
+            result = maximum ? std::max(result, fixed) : std::min(result, fixed);
+        });
+        return std::clamp(result, collar.first, collar.second);
     }
 
 } // namespace Dal

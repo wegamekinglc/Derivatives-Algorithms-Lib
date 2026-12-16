@@ -193,3 +193,16 @@ The build-tree test binary covers the parse dispatch table and canonical name
 formats: `./build/Release-linux/dal-cpp/dal_cpp_tests --gtest_filter=IndexParseTest.*`
 exercises the registered parsers, and `--gtest_filter=IndexTest.*` covers
 `Libor_`, `Swap_`, and `DF_` name generation and fixing lookup.
+
+## Historical monitoring
+
+`IndexPathHistorical_` samples `[from, to)` at a positive, finite interval
+in calendar days. Whole-day steps preserve the exact time of day. Both
+`AllInRangeProb` and `Extremum` require a nonempty window and a finite
+fixing at every scheduled time. Extra observations are ignored. A daily
+grid spanning a weekend requires weekend fixings. For an irregular
+business calendar, query the actual observation times individually.
+
+Range probabilities multiply the per-fixing ramp weights. An extremum is
+the observed maximum or minimum clipped to the supplied collar. Other
+path types must supply their own extremum calculation or the call throws.
