@@ -32,6 +32,18 @@ namespace {
     }
 } // namespace
 
+TEST(WeightedRiskValueTest, TestHistoricalPaymentWithoutFutureEvents) {
+    const auto product = NewScriptProduct("cash", {Cell_("K"), Cell_(Date_(2025, 12, 31))}, {"7", "pay PAYS K ON 2026-01-01"});
+    const auto model = NewBSModelData("model", 100.0, 0.2, 0.03, 0.0);
+    Script::WeightedRiskRequest_ request;
+    request.selection_.inputs_ = Vector_<String_>{"constant:0"};
+    const auto result = ValueByMonteCarloWithWeightedRisk(product, model, 64, request, WeightedValuation());
+    ASSERT_DOUBLE_EQ(result.WeightedValue(), 7.0);
+    ASSERT_EQ(result.OutputAxis().size(), 1u);
+    ASSERT_EQ(result.OutputAxis()[0].label_, "pay");
+    ASSERT_DOUBLE_EQ(result.Jacobian()(0, 0), 1.0);
+}
+
 TEST(WeightedRiskValueTest, TestAnalyticObjectiveOwnsComponentsAndMeanGradient) {
     const auto product =
         NewScriptProduct("weighted", {Cell_("X"), Cell_("Y"), Cell_(Date_(2027, 1, 1))}, {"2", "3", "a = X * Y b = X + Y pay PAYS 5"});

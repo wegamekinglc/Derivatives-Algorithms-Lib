@@ -43,6 +43,25 @@ namespace Dal::Script {
                              "InvalidWeightedRiskRequest: weight must be finite; component=" + String_(std::to_string(component)), ScriptError_);
         }
 
+        bool HasOutstandingPayment(const Node_& node, const Date_& date) {
+            if (const auto* pays = dynamic_cast<const NodePays_*>(&node))
+                return pays->paymentDate_ && *pays->paymentDate_ >= date;
+            for (const auto& child : node.arguments_)
+                if (HasOutstandingPayment(*child, date))
+                    return true;
+            return false;
+        }
+
+        bool HasLiveEvent(const ScriptProduct_& product, const Date_& date) {
+            if (std::any_of(product.EventDates().begin(), product.EventDates().end(), [&](const Date_& event) { return event >= date; }))
+                return true;
+            for (const auto& event : product.Events())
+                for (const auto& statement : event)
+                    if (HasOutstandingPayment(*statement, date))
+                        return true;
+            return false;
+        }
+
         void ValidateProduct(const ScriptProduct_& product,
                              const Date_& date,
                              const char* requestKind = "InvalidWeightedRiskRequest",
@@ -51,9 +70,7 @@ namespace Dal::Script {
             REQUIRE2(date.IsValid(), String_(requestKind) + ": valuation date must be valid; field=evaluationDate", ScriptError_);
             REQUIRE2(!product.ContainsExercise(), String_(unsupportedKind) + ": EXERCISE requires a separate " + estimator + " estimator",
                      ScriptError_);
-            REQUIRE2(std::any_of(product.ParsedEventDates().begin(), product.ParsedEventDates().end(),
-                                 [&](const Date_& eventDate) { return eventDate >= date; }),
-                     String_(unsupportedKind) + ": fully expired products are not supported", ScriptError_);
+            REQUIRE2(HasLiveEvent(product, date), String_(unsupportedKind) + ": fully expired products are not supported", ScriptError_);
         }
 
         void ValidateOutputAxis(const Vector_<RiskOutputCoordinate_>& expected,
@@ -107,8 +124,8 @@ namespace Dal::Script {
         REQUIRE2(indexedProduct.PayOffIdx() < names.size(), "InvalidWeightedRiskRequest: indexed scalar default receiver is required; output=payoff",
                  ScriptError_);
         Vector_<RiskOutputCoordinate_> axis;
-        axis.reserve(names.size());
-        for (size_t slot = 0; slot < names.size(); ++slot)
+        axis.reserve(indexedProduct.ContractVariableCount());
+        for (size_t slot = 0; slot < indexedProduct.ContractVariableCount(); ++slot)
             axis.push_back({slot == indexedProduct.PayOffIdx() ? String_("payoff") : "output:" + String_(std::to_string(slot)), names[slot], slot});
         return axis;
     }

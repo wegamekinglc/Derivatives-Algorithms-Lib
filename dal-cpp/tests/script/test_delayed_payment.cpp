@@ -148,19 +148,70 @@ TEST(ScriptDelayedPaymentTest, TestPastDelayedPaymentIsConsumed) {
     ASSERT_NEAR(MeanValue(product, FlatBsModel(), 64, evalDate), expected, 1e-12);
 }
 
-TEST(ScriptDelayedPaymentTest, TestUnsettledDelayedPaymentFromPastEventRejected) {
-    const Date_ evalDate(2023, 3, 15);
-    //  the event is history but its payment is still outstanding: settlement follows the
-    //  payment date, so the amount must not be dropped as settled cash
-    const ScriptProductData_ product("",
-                                     {Cell_(Date_(2023, 2, 28)), Cell_(Date_(2023, 8, 28))},
-                                     {"x = 10 pay PAYS x ON 2023-03-31", "y PAYS 3"});
+TEST(ScriptDelayedPaymentTest, TestFixedPaymentLifecycle) {
+    const Date_ fixing(2023, 2, 28), payment(2023, 3, 31);
+    const ScriptProductData_ product("", {Cell_(fixing)}, {"pay PAYS FIX(EQ[A]) ON 2023-03-31"});
+    const auto history = Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_({{"EQ[A]", {{DateTime_(fixing), 77.0}}}}));
+    for (bool compiled : {false, true}) {
+        MonteCarloSettings_ simulation;
+        simulation.compiled_ = compiled;
+        for (const auto& today : {fixing.AddDays(-1), fixing, fixing.AddDays(1), payment, payment.AddDays(1)}) {
+            auto valuation = ValuationOn(today);
+            if (today > fixing && today <= payment)
+                valuation.fixings_ = history;
+            const auto result = MCSimulation<double>(product, FlatBsModel(), 64, valuation, simulation);
+            const double amount = today <= fixing ? 100.0 * std::exp(RATE * YearFraction(today, fixing)) : 77.0;
+            const double expected = today > payment ? 0.0 : amount * std::exp(-RATE * YearFraction(today, payment));
+            ASSERT_NEAR(result.aggregated_ / 64.0, expected, 1e-11);
+        }
+        auto valuation = ValuationOn(fixing.AddDays(1));
+        ASSERT_THROW(MCSimulation<double>(product, FlatBsModel(), 64, valuation, simulation), Exception_);
+        valuation.fixings_ = history;
+        simulation.enableAad_ = true;
+        const auto risk = MCSimulation<AAD::Number_>(product, FlatBsModel(), 64, valuation, simulation);
+        const double t = YearFraction(fixing.AddDays(1), payment);
+        ASSERT_EQ(risk.risks_.size(), 4u);
+        ASSERT_DOUBLE_EQ(risk.risks_[0], 0.0);
+        ASSERT_NEAR(risk.risks_[2], -t * 77.0 * std::exp(-RATE * t), 1e-11);
+    }
+}
+
+TEST(ScriptDelayedPaymentTest, TestOutstandingAmountCapturedInOriginalBranch) {
+    const Date_ today(2023, 3, 15), payment(2023, 3, 31);
+    const ScriptProductData_ product("", {Cell_(Date_(2023, 2, 28)), Cell_(today)},
+                                     {"x = 10 IF x > 0 THEN pay PAYS x ON 2023-03-31 ELSE pay PAYS 20 ON 2023-03-31 END x = 90",
+                                      "pay PAYS 3"});
+    const double expected = 3.0 + 10.0 * std::exp(-RATE * YearFraction(today, payment));
+    ASSERT_NEAR(MeanValue(product, FlatBsModel(), 64, today), expected, 1e-12);
+}
+
+TEST(ScriptDelayedPaymentTest, TestOutstandingPaymentUsesInitialBond) {
+    const Date_ today(2023, 1, 28);
+    const ScriptProductData_ product("", {Cell_(today.AddDays(-1))}, {"pay PAYS 10 ON 2024-01-28"});
+    ASSERT_NEAR(MeanValue(product, GsrModel(0.01), 64, today), 10.0 * std::exp(-0.03), 1e-12);
+}
+
+TEST(ScriptDelayedPaymentTest, TestOutstandingRowsPreserveSourceAndConstantRisk) {
+    const Date_ today(2023, 3, 15);
+    const ScriptProductData_ product("", {Cell_("SCALE"), Cell_(today.AddDays(-3)), Cell_(today.AddDays(-2)), Cell_(today.AddDays(-1)), Cell_(today)},
+                                     {"2", "pay PAYS 99 ON 2023-03-13", "pay PAYS 3 * SCALE ON 2023-03-31",
+                                      "pay PAYS SCALE ON 2023-03-31", "pay PAYS 1"});
     auto model = AAD::BlackScholes_<double>(100.0, 0.0, RATE, 0.0);
-    try {
-        static_cast<void>(PrepareScript(product, &model, ValuationOn(evalDate), {}));
-        FAIL() << "expected UnsettledDelayedPayment";
-    } catch (const Dal::Exception_& error) {
-        ASSERT_NE(String_(error.what()).find("UnsettledDelayedPayment"), String_::npos);
+    const auto valuation = ValuationOn(today);
+    const auto prepared = PrepareScript(product, &model, valuation, {});
+    ASSERT_EQ(prepared.Plan().LiveEventIds(), (Vector_<size_t>{1, 2, 3}));
+    ASSERT_EQ(prepared.Plan().EventToSample(), (Vector_<size_t>{0, 0, 0}));
+    ASSERT_EQ(prepared.Plan().DefLine().size(), 1u);
+    ASSERT_EQ(prepared.Plan().DefLine()[0].discountMats_.size(), 1u);
+    const double discount = std::exp(-RATE * YearFraction(today, Date_(2023, 3, 31)));
+    for (bool compiled : {false, true}) {
+        MonteCarloSettings_ simulation;
+        simulation.compiled_ = compiled;
+        simulation.enableAad_ = true;
+        const auto result = MCSimulation<AAD::Number_>(product, FlatBsModel(), 64, valuation, simulation);
+        ASSERT_NEAR(result.aggregated_ / 64.0, 1.0 + 8.0 * discount, 1e-12);
+        ASSERT_EQ(result.risks_.size(), 5u);
+        ASSERT_NEAR(result.risks_[4], 4.0 * discount, 1e-12);
     }
 }
 

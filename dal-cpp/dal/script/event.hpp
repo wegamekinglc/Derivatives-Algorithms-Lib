@@ -109,6 +109,8 @@ namespace Dal::Script {
     };
 
     class ScriptProduct_ {
+        friend class PreparedScriptBuilder_;
+
         String_ payoff_;
         size_t payoffIdx_;
 
@@ -121,6 +123,7 @@ namespace Dal::Script {
         Vector_<Event_> events_;
         Vector_<> variableValues_;
         Vector_<String_> variables_;
+        size_t contractVariables_ = 0;
         Vector_<String_> consVariables_;
         Vector_<> consVariablesValues_;
         Vector_<String_> vectorNames_;
@@ -173,6 +176,7 @@ namespace Dal::Script {
         [[nodiscard]] const Vector_<Date_>& EventDates() const { return eventDates_; }
         [[nodiscard]] const Vector_<Event_>& Events() const { return events_; }
         [[nodiscard]] const Vector_<String_>& VarNames() const { return variables_; }
+        [[nodiscard]] size_t ContractVariableCount() const { return contractVariables_; }
         [[nodiscard]] const Vector_<>& VarValues() const { return variableValues_; }
         [[nodiscard]] const Vector_<String_>& ConstVarNames() const { return consVariables_; }
         [[nodiscard]] const Vector_<>& ConstVarValues() const { return consVariablesValues_; }

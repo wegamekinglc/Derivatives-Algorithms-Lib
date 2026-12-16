@@ -73,6 +73,29 @@ def test_historical_settings_value_preserves_parameter_risk(historical_fix):
     assert explanation["requests"][0]["value"] == 80.0
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_outstanding_payment_matches_explicit_payment_event(historical_fix, compiled):
+    product = dal.Product_New(
+        ["SCALE", historical_fix.history],
+        ["2", f"pay PAYS SCALE * FIX({historical_fix.index}) ON 2026-09-22"],
+    )
+    model = dal.BSModelData_New(100.0, 0.2, 0.05, 0.0)
+    simulation = dal.MonteCarloSettings_(enable_aad=True, compiled=compiled)
+    valuation = dal.ScriptValuationSettings_(
+        evaluation_date=historical_fix.today, fixings=historical_fix.snapshot()
+    )
+    expected = dal.MonteCarlo_ValueWithSettings(
+        historical_fix.product(), model, 257, valuation=valuation, simulation=simulation
+    )
+    actual = dal.MonteCarlo_ValueWithSettings(
+        product, model, 257, valuation=valuation, simulation=simulation
+    )
+    assert actual == pytest.approx(expected, abs=1e-10)
+    explanation = dal.ScriptValuation_Explain(product, model, valuation=valuation)
+    assert explanation["event_to_sample"] == [0]
+    assert explanation["live_events"] == [{"event_id": 0, "future_event_index": 0}]
+
+
 def test_settings_values_and_copy_protocol():
     assert dal.ScriptProductSettings_ is native.ScriptProductSettings_
     assert dal.TodayFixingPolicy_ is native.TodayFixingPolicy_
