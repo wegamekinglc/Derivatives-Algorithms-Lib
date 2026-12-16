@@ -51,6 +51,7 @@ set(DAL_EXAMPLE_TARGETS
     joint_basis_script
     nanoql_multi_curve
     overnight_future
+    overnight_convexity
     quote_risk
     strict_curve_routing
     term_projection_keys

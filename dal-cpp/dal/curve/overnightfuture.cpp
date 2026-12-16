@@ -1,6 +1,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/curve/overnightconvexity_internal.hpp>
 #include <dal/curve/overnightfuture.hpp>
 
 namespace Dal {
@@ -8,11 +9,7 @@ namespace Dal {
     namespace {
         using CalibrationInternal::NumberText;
         using CalibrationInternal::OrdinalText;
-        struct Row_ {
-            Date_ start_, end_;
-            double weight_, accrual_;
-            std::optional<double> historical_;
-        };
+        using OvernightFutureDetail::Row_;
 
         void ValidateDates(const OvernightFutureSpec_& s, const DateTime_& valuation) {
             REQUIRE(s.start_.IsValid() && s.end_.IsValid() && s.start_ < s.end_, "Invalid overnight future delivery period");
@@ -62,6 +59,18 @@ namespace Dal {
             REQUIRE(std::isfinite(AAD::Value(price)) && std::isfinite(AAD::Value(margin)), "Nonfinite overnight future value");
             return {price, margin};
         }
+
+        template <class T_, class R_> struct Inputs_ {
+            T_ adjustment_;
+            R_ rates_;
+        };
+
+        template <class T_> struct Projection_ {
+            Vector_<Row_>::const_iterator first_;
+            const Tape::DiscountCurve_<T_>& curve_;
+            bool compound_;
+            [[nodiscard]] T_ operator[](size_t i) const { return Rate(first_[i], curve_, compound_); }
+        };
 
         String_ Name(size_t i) { return "ONRATE" + OrdinalText(i); }
 
@@ -120,6 +129,51 @@ namespace Dal {
             REQUIRE(std::isfinite(adjustment) && (projected_ || adjustment == 0.), "Invalid adjustment for overnight future");
         }
 
+        template <class T_> Inputs_<T_, Projection_<T_>> Bind(const Tape::DiscountCurve_<T_>& curve, const T_& adjustment) const {
+            Check(curve.ccy_, AAD::Value(adjustment));
+            return {projected_ ? adjustment : T_(0.), {rows_.begin(), curve, compound_}};
+        }
+
+        template <class T_>
+        Inputs_<T_, Vector_<T_>> BindModel(const Tape::DiscountCurve_<T_>& curve, const OvernightFutureHullWhite_<T_>& model) const {
+            Check(curve.ccy_, 0.);
+            Vector_<T_> rates;
+            rates.reserve(rows_.size());
+            for (const auto& row : rows_)
+                rates.push_back(Rate(row, curve, compound_));
+            const T_ adjustment = OvernightFutureDetail::Adjustment(rows_, rates, today_, delta_, compound_, model);
+            REQUIRE(std::isfinite(AAD::Value(adjustment)), "Nonfinite Hull-White adjustment for overnight future");
+            return {adjustment, std::move(rates)};
+        }
+
+        template <class T_, class R_> OvernightFutureValue_<T_> Price(const Inputs_<T_, R_>& inputs) const {
+            T_ total(0.);
+            size_t i = 0;
+            for (const auto& row : rows_) {
+                const T_ term = row.weight_ * inputs.rates_[i++];
+                // Accumulate growth minus one directly to retain small coupon amounts.
+                if (compound_)
+                    total += (1. + total) * term;
+                else
+                    total += term;
+            }
+            const T_ price = 100. * (1. + inputs.adjustment_ - total / delta_);
+            const T_ margin = scale_ * (price - reference_);
+            return Checked(price, margin);
+        }
+
+        template <class R_> Handle_<Script::ScriptProductData_> Source(const Inputs_<double, R_>& inputs) const {
+            Vector_<Cell_> dates{Cell_("ADJUSTMENT")};
+            Vector_<String_> texts{NumberText(inputs.adjustment_)};
+            for (size_t i = 0; i < rows_.size(); ++i) {
+                dates.push_back(Cell_(Name(i)));
+                texts.push_back(NumberText(inputs.rates_[i]));
+            }
+            dates.push_back(Cell_(settlement_));
+            texts.push_back(Event());
+            return Handle_<Script::ScriptProductData_>(new Script::ScriptProductData_(identity_, dates, texts));
+        }
+
         String_ Event() const {
             String_ event = compound_ ? "ACCUM = 1" : "ACCUM = 0";
             for (size_t i = 0; i < rows_.size(); ++i) {
@@ -140,34 +194,24 @@ namespace Dal {
 
     template <class T_>
     OvernightFutureValue_<T_> PreparedOvernightFuture_::Evaluate(const Tape::DiscountCurve_<T_>& curve, const T_& adjustment) const {
-        const auto& d = *data_;
-        d.Check(curve.ccy_, AAD::Value(adjustment));
-        T_ total(0.);
-        for (const auto& row : d.rows_) {
-            const T_ term = row.weight_ * Rate(row, curve, d.compound_);
-            // Accumulate growth minus one directly to retain small coupon amounts.
-            if (d.compound_)
-                total += (1. + total) * term;
-            else
-                total += term;
-        }
-        const T_ price = 100. * (1. + (d.projected_ ? adjustment : T_(0.)) - total / d.delta_);
-        const T_ margin = d.scale_ * (price - d.reference_);
-        return Checked(price, margin);
+        return data_->Price(data_->Bind(curve, adjustment));
+    }
+
+    template <class T_>
+    OvernightFutureModelValue_<T_> PreparedOvernightFuture_::EvaluateHullWhite(const Tape::DiscountCurve_<T_>& curve,
+                                                                               const OvernightFutureHullWhite_<T_>& model) const {
+        const auto inputs = data_->BindModel(curve, model);
+        const auto result = data_->Price(inputs);
+        return {result.price_, result.margin_, inputs.adjustment_};
     }
 
     Handle_<Script::ScriptProductData_> PreparedOvernightFuture_::Export(const DiscountCurve_& curve, double adjustment) const {
-        const auto& d = *data_;
-        d.Check(curve.ccy_, adjustment);
-        Vector_<Cell_> dates{Cell_("ADJUSTMENT")};
-        Vector_<String_> texts{NumberText(adjustment)};
-        for (size_t i = 0; i < d.rows_.size(); ++i) {
-            dates.push_back(Cell_(Name(i)));
-            texts.push_back(NumberText(Rate(d.rows_[i], curve, d.compound_)));
-        }
-        dates.push_back(Cell_(d.settlement_));
-        texts.push_back(d.Event());
-        return Handle_<Script::ScriptProductData_>(new Script::ScriptProductData_(d.identity_, dates, texts));
+        return data_->Source(data_->Bind(curve, adjustment));
+    }
+
+    Handle_<Script::ScriptProductData_> PreparedOvernightFuture_::ExportHullWhite(const DiscountCurve_& curve,
+                                                                                  const OvernightFutureHullWhite_<double>& model) const {
+        return data_->Source(data_->BindModel(curve, model));
     }
 
     namespace {
@@ -203,6 +247,24 @@ namespace Dal {
             for (size_t i = 0; i < future_->rows_.size(); ++i)
                 rates_.push_back(Slot(product_.ConstVarNames(), Name(i)));
         }
+
+        template <class T_, class R_> OvernightFutureValue_<T_> Replay(const Inputs_<T_, R_>& inputs, bool compiled) const {
+            AAD::Scenario_<T_> path(1);
+            path[0].numeraire_ = T_(1.);
+            const auto run = [&](auto evaluator, const auto& program) {
+                auto& slots = evaluator.ConstVarVals();
+                slots[adjustment_] = inputs.adjustment_;
+                size_t i = 0;
+                for (const auto slot : rates_)
+                    slots[slot] = inputs.rates_[i++];
+                program.Evaluate(path, evaluator);
+                const auto& values = evaluator.VarVals();
+                return Checked(values[quote_], values[product_.PayOffIdx()]);
+            };
+            if (compiled)
+                return run(product_.BuildEvalState<T_>(), compiled_);
+            return run(product_.BuildEvaluator<T_>(), product_);
+        }
     };
 
     PreparedOvernightFutureScript_::PreparedOvernightFutureScript_(const PreparedOvernightFuture_& future, const Script::ScriptProductData_& source)
@@ -211,29 +273,30 @@ namespace Dal {
     template <class T_>
     OvernightFutureValue_<T_>
     PreparedOvernightFutureScript_::Evaluate(const Tape::DiscountCurve_<T_>& curve, bool compiled, const T_& adjustment) const {
-        const auto& state = *data_;
-        const auto& d = *state.future_;
-        d.Check(curve.ccy_, AAD::Value(adjustment));
-        AAD::Scenario_<T_> path(1);
-        path[0].numeraire_ = T_(1.);
-        const auto run = [&](auto evaluator, const auto& program) {
-            auto& inputs = evaluator.ConstVarVals();
-            inputs[state.adjustment_] = d.projected_ ? adjustment : T_(0.);
-            for (size_t i = 0; i < d.rows_.size(); ++i)
-                inputs[state.rates_[i]] = Rate(d.rows_[i], curve, d.compound_);
-            program.Evaluate(path, evaluator);
-            const auto& values = evaluator.VarVals();
-            return Checked(values[state.quote_], values[state.product_.PayOffIdx()]);
-        };
-        if (compiled)
-            return run(state.product_.BuildEvalState<T_>(), state.compiled_);
-        return run(state.product_.BuildEvaluator<T_>(), state.product_);
+        return data_->Replay(data_->future_->Bind(curve, adjustment), compiled);
+    }
+
+    template <class T_>
+    OvernightFutureModelValue_<T_> PreparedOvernightFutureScript_::EvaluateHullWhite(const Tape::DiscountCurve_<T_>& curve,
+                                                                                     bool compiled,
+                                                                                     const OvernightFutureHullWhite_<T_>& model) const {
+        const auto inputs = data_->future_->BindModel(curve, model);
+        const auto result = data_->Replay(inputs, compiled);
+        return {result.price_, result.margin_, inputs.adjustment_};
     }
 
     template OvernightFutureValue_<double> PreparedOvernightFuture_::Evaluate(const DiscountCurve_&, const double&) const;
+    template OvernightFutureModelValue_<double> PreparedOvernightFuture_::EvaluateHullWhite(const DiscountCurve_&,
+                                                                                            const OvernightFutureHullWhite_<double>&) const;
+    template OvernightFutureModelValue_<AAD::Number_>
+    PreparedOvernightFuture_::EvaluateHullWhite(const Tape::DiscountCurve_<AAD::Number_>&, const OvernightFutureHullWhite_<AAD::Number_>&) const;
     template OvernightFutureValue_<AAD::Number_> PreparedOvernightFuture_::Evaluate(const Tape::DiscountCurve_<AAD::Number_>&,
                                                                                     const AAD::Number_&) const;
     template OvernightFutureValue_<double> PreparedOvernightFutureScript_::Evaluate(const DiscountCurve_&, bool, const double&) const;
+    template OvernightFutureModelValue_<double>
+    PreparedOvernightFutureScript_::EvaluateHullWhite(const DiscountCurve_&, bool, const OvernightFutureHullWhite_<double>&) const;
+    template OvernightFutureModelValue_<AAD::Number_> PreparedOvernightFutureScript_::EvaluateHullWhite(
+        const Tape::DiscountCurve_<AAD::Number_>&, bool, const OvernightFutureHullWhite_<AAD::Number_>&) const;
     template OvernightFutureValue_<AAD::Number_>
     PreparedOvernightFutureScript_::Evaluate(const Tape::DiscountCurve_<AAD::Number_>&, bool, const AAD::Number_&) const;
 } // namespace Dal

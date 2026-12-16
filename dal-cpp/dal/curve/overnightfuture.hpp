@@ -35,6 +35,14 @@ namespace Dal {
         T_ price_, margin_;
     };
 
+    template <class T_> struct OvernightFutureHullWhite_ {
+        T_ meanReversion_{}, volatility_{};
+    };
+
+    template <class T_> struct OvernightFutureModelValue_ {
+        T_ price_, margin_, adjustment_;
+    };
+
     class PreparedOvernightFuture_ {
         struct Data_;
         std::shared_ptr<const Data_> data_;
@@ -44,7 +52,12 @@ namespace Dal {
         PreparedOvernightFuture_(const OvernightFutureSpec_& spec, const DateTime_& valuation, const MarketFixingSnapshot_& history);
         template <class T_>
         [[nodiscard]] OvernightFutureValue_<T_> Evaluate(const Tape::DiscountCurve_<T_>& curve, const T_& adjustment = T_(0.)) const;
+        template <class T_>
+        [[nodiscard]] OvernightFutureModelValue_<T_> EvaluateHullWhite(const Tape::DiscountCurve_<T_>& curve,
+                                                                       const OvernightFutureHullWhite_<T_>& model) const;
         [[nodiscard]] Handle_<Script::ScriptProductData_> Export(const DiscountCurve_& curve, double adjustment = 0.) const;
+        [[nodiscard]] Handle_<Script::ScriptProductData_> ExportHullWhite(const DiscountCurve_& curve,
+                                                                          const OvernightFutureHullWhite_<double>& model) const;
     };
 
     class PreparedOvernightFutureScript_ {
@@ -55,5 +68,8 @@ namespace Dal {
         PreparedOvernightFutureScript_(const PreparedOvernightFuture_& future, const Script::ScriptProductData_& source);
         template <class T_>
         [[nodiscard]] OvernightFutureValue_<T_> Evaluate(const Tape::DiscountCurve_<T_>& curve, bool compiled, const T_& adjustment = T_(0.)) const;
+        template <class T_>
+        [[nodiscard]] OvernightFutureModelValue_<T_>
+        EvaluateHullWhite(const Tape::DiscountCurve_<T_>& curve, bool compiled, const OvernightFutureHullWhite_<T_>& model) const;
     };
 } // namespace Dal

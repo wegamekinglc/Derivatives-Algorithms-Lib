@@ -18,6 +18,8 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-16
 
+- Compute [Hull-White convexity for overnight futures](docs/yield-curves/overnight-futures.md#hull-white-convexity)
+  in native C++ and Script Engine pricing with AADET curve and model sensitivities.
 - Price [named term coupons and same-tenor basis](docs/yield-curves/term-projection-keys.md)
   by collateral agreement in C++. Script evaluation and AADET distinguish
   independent, shared and spread-based curves down to quote DV01.
