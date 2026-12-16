@@ -42,6 +42,7 @@ TEST(IndexTest, TestHistoricalMissingObservationsIncludingWeekends) {
     ASSERT_THROW((void)empty.Extremum(false, friday, end, 1.0, {0.0, 100.0}), Exception_);
     ASSERT_THROW((void)empty.AllInRangeProb(friday, end, {0.0, 100.0}, 1.0, 0.0), Exception_);
     ASSERT_THROW((void)history.Extremum(true, friday, end, 1.0, {0.0, 100.0}), Exception_);
+    ASSERT_THROW((void)history.FixInRangeProb(DateTime_(Date_(2024, 1, 20)), {0.0, 100.0}, 0.0), Exception_);
     ASSERT_THROW((void)history.AllInRangeProb(friday, end, {0.0, 50.0}, 1.0, 0.0), Exception_);
     ASSERT_DOUBLE_EQ(40.0, history.Extremum(false, friday, end, 3.0, {0.0, 100.0}));
 }

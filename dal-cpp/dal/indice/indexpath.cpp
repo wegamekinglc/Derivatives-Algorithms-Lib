@@ -17,7 +17,7 @@ namespace Dal {
         void VisitFixings(const std::map<DateTime_, double>& fixings, const DateTime_& from, const DateTime_& to, double step, const Visit_& visit) {
             REQUIRE(from.IsValid() && to.IsValid() && from < to, "Historical monitoring needs a nonempty date range");
             REQUIRE(std::isfinite(step) && step > 0.0, "Monitoring interval must be finite and positive");
-            auto fixing = fixings.find(from);
+            auto fixing = fixings.lower_bound(from);
             auto current = from;
             const int days = to.Date() - from.Date();
             for (size_t i = 1;; ++i) {
@@ -42,7 +42,7 @@ namespace Dal {
                 current = next;
                 ++fixing;
                 if (fixing != fixings.end() && fixing->first < current)
-                    fixing = fixings.find(current);
+                    fixing = fixings.lower_bound(current);
             }
         }
 
@@ -70,8 +70,8 @@ namespace Dal {
     double IndexPathHistorical_::FixInRangeProb(const DateTime_& fixingTime,
                                                 const std::pair<double, double>& range,
                                                 double ramp_width) const {
-        auto pfix = fixings_.find(fixingTime);
-        REQUIRE(pfix != fixings_.end(), "No fixing exists for " + DateTime::ToString(fixingTime));
+        const auto pfix = fixings_.lower_bound(fixingTime);
+        REQUIRE(pfix != fixings_.end() && pfix->first == fixingTime, "No fixing exists for " + DateTime::ToString(fixingTime));
         return InRange(pfix->second, range, ramp_width);
     }
 
