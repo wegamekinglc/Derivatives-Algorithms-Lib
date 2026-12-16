@@ -70,6 +70,7 @@ set(DAL_EXAMPLE_TARGETS
     fix_mc
     gsr_swap_swaption
     gsr_slv_calibration
+    gsr_tenor_basis
     dal_hybrid_script_example
     dal_market_iv_local_vol_example
     dupire_quote_second_order

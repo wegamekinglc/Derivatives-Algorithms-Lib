@@ -74,6 +74,7 @@ Complex model construction, calibration and pricing with GSR, SLV and hybrid com
 | [dupire_quote_second_order](models/dupire_quote_second_order/) | `dupire_quote_second_order` | Fixed-plan European call PV, quote Vega, Volga and HVPs           |
 | [gsr_slv_calibration](models/gsr_slv_calibration/)              | `gsr_slv_calibration`       | Multi-factor GSR and stochastic-local-volatility calibration     |
 | [gsr_swap_swaption](models/gsr_swap_swaption/)                  | `gsr_swap_swaption`         | GSR swap and swaption pricing                                    |
+| [gsr_tenor_basis](models/gsr_tenor_basis/)                    | `gsr_tenor_basis`           | Stochastic tenor spreads, a variance quote and AADET risk        |
 | [hybrid_script](models/hybrid_script/)                         | `dal_hybrid_script_example` | Hybrid model composition with scripted rate and exercise payoffs |
 
 ## Methods

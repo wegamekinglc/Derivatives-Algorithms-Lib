@@ -30,6 +30,17 @@ curve is handle GSRCurveData
 vol is handle MultiFactorGSRVolData
 -IF-------------------------------------------------------------------------*/
 
+/*IF--------------------------------------------------------------------------
+storable GSRBasisModelData
+    Gaussian short rates with stochastic multiplicative tenor spreads
+version 1
+&members
+name is ?string
+gaussian is handle MultiFactorGSRModelData
+tenors is string[]
+basisFactors is string[]
+-IF-------------------------------------------------------------------------*/
+
 namespace Dal {
     struct MultiFactorGSRVolSettings_ {
         Vector_<String_> factorNames_;
@@ -119,6 +130,21 @@ namespace Dal {
             REQUIRE(vol_->gKnotDates_.front() == curve_->evaluationDate_ && vol_->hKnotDates_.front() == curve_->evaluationDate_,
                     "InvalidGSRModel: g and H must start at the curve evaluation date");
         }
+        void Write(Archive::Store_& dst) const override;
+
+    private:
+        [[nodiscard]] std::unique_ptr<ModelData_> MutantModel(const String_* newName, const Slide_* slide) const override;
+    };
+
+    struct GSRBasisModelData_ final : ModelData_ {
+        const Handle_<MultiFactorGSRModelData_> gaussian_;
+        const Vector_<String_> tenors_, basisFactors_;
+        const Vector_<int> basisMonths_;
+
+        GSRBasisModelData_(const String_& name,
+                           const Handle_<MultiFactorGSRModelData_>& gaussian,
+                           const Vector_<String_>& tenors,
+                           const Vector_<String_>& basisFactors);
         void Write(Archive::Store_& dst) const override;
 
     private:

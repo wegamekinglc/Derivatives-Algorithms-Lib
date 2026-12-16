@@ -16,6 +16,11 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-17
+
+- Simulate [stochastic tenor spreads](docs/models/gaussian-short-rate.md#stochastic-tenor-spreads)
+  in standalone GSR with correlated factors, scripted term and swap rates and AADET risk.
+
 ## 2026-12-16
 
 - Compute [Hull-White convexity for overnight futures](docs/yield-curves/overnight-futures.md#hull-white-convexity)
