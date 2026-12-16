@@ -372,7 +372,9 @@ scalar variable and mutable vector a stable integer slot. The pass also
 reserves vector capacity from indexed writes and `APPEND` statements. The product
 also records the slot of the variable named in its `payoff_` field
 (`payoffIdx_`, defaulting to the last variable); simulation harvests that slot
-as the path value.
+as the path value. `ContractVariableCount()` counts the original scalar
+slots. Weighted and Jacobian risk expose only these outputs. A prepared
+product can have extra private slots for outstanding payments.
 
 ## Public C++ Settings
 
@@ -705,10 +707,20 @@ numeraire division, so `E[amount * P(t,T)/N(t)] = E[amount/N(T)]`. The value
 depends only on the payment date: an amount paid on `T` is worth the same
 whichever event carries it. Same-date payments and settled history read like a
 plain `PAYS`; a payment date before its event fails with `InvalidPaymentDate`.
-Settlement is decided by the payment date: a past event whose payment is still
-outstanding on the evaluation date has no valuation path (its event is off the
-simulation timeline) and fails with `UnsettledDelayedPayment` instead of being
-dropped as settled cash. Models without discount-factor support fail
+
+For an event before the evaluation date `D`, a payment due on or after `D`
+remains live. Historical replay captures the amount in its original branch
+before later assignments can change its inputs. Each such event has a
+settlement row at time zero with the original event ID. The rows run in
+source order before today's statements. They share a single sample and
+reuse a discount slot for each distinct future maturity. Cash due today
+enters at face value. A payment due before `D` contributes nothing.
+
+For example, `pay PAYS FIX(EQ[A]) ON 2023-03-31` dated February 28 uses
+the February 28 fixing when valued on March 15. The amount still has
+discount risk through March 31 and no exposure to a fresh spot forecast.
+Historical replay preserves derivatives with respect to script constants.
+Models without discount-factor support fail
 preparation with `UnsupportedDelayedPayment` (GSR-SLV rate components and
 legacy unprepared products). There is no payment-calendar adjustment,
 business-day rolling, or currency conversion on the payment date.
@@ -716,7 +728,7 @@ business-day rolling, or currency conversion on the payment date.
 Model-aware exact and fuzzy preparation retain future branches in the AST and
 compiled streams, skipping domain analysis and constant-condition pruning.
 Dependency-aware constant arithmetic can still be folded during compilation.
-Past events replay once into the initial double variable state. Past `PAYS`
+Past events replay once into the initial double variable state. Settled `PAYS`
 evaluates and consumes its right-hand side without adding settled cash to
 payoff; historical assignments still affect future events. Each path starts
 from that initial state. Statements on the same date
@@ -725,7 +737,7 @@ events execute.
 
 ### Expired and Today-Only Products
 
-If all events precede `D`, preparation still validates structure, names,
+If all events and their payment dates precede `D`, preparation still validates structure, names,
 lookahead, and ordinary settings. Simulation validates path count, RNG name,
 and model construction, then returns zero value and zero labelled risks. It
 does no history capture, past replay, model `Allocate`/`GeneratePath`, or worker
