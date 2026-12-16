@@ -49,6 +49,7 @@ set(DAL_EXAMPLE_TARGETS
     joint_multi_curve_calibration
     joint_basis_script
     nanoql_multi_curve
+    overnight_future
     quote_risk
     strict_curve_routing
     xccy_curve_calibration

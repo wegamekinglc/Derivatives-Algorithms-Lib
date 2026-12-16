@@ -8,6 +8,12 @@ if(DEFINED DAL_NORMALIZER_UNDER_TEST)
 endif()
 
 set(DAL_NORMALIZER_EXPECTED_PATHS
+    dal-cpp/dal/auto/MG_ScriptProductData_v2_Read.inc
+    dal-cpp/dal/auto/MG_ScriptProductData_v2_Write.inc
+    dal-cpp/dal/auto/MG_ScriptProductData_v3_Read.inc
+    dal-cpp/dal/auto/MG_ScriptProductData_v3_Write.inc
+    dal-cpp/dal/auto/MG_TodayFixingPolicy_enum.hpp
+    dal-cpp/dal/auto/MG_TodayFixingPolicy_enum.inc
     dal-cpp/dal/auto/MG_AnalyticIneligibilityReason_enum.hpp
     dal-cpp/dal/auto/MG_AnalyticIneligibilityReason_enum.inc
     dal-cpp/dal/auto/MG_CurveFreeParameterComponent_enum.hpp
@@ -18,6 +24,9 @@ set(DAL_NORMALIZER_EXPECTED_PATHS
     dal-cpp/dal/auto/MG_CurveKnotOriginKind_enum.inc
     dal-cpp/dal/auto/MG_RateInstrumentType_enum.hpp
     dal-cpp/dal/auto/MG_RateInstrumentType_enum.inc
+    dal-cpp/dal/auto/MG_OvernightFutureMethod_enum.hpp
+    dal-cpp/dal/auto/MG_OvernightFutureMethod_enum.inc
+    dal-cpp/dal/auto/java/OvernightFutureMethod.java
     dal-cpp/dal/auto/MG_DiscountPWC_object.hpp
     dal-cpp/dal/auto/MG_DiscountPWC_v1_Read.inc
     dal-cpp/dal/auto/MG_DiscountPWC_v1_Write.inc)

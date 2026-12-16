@@ -22,6 +22,9 @@ set(DAL_CALIBRATION_GENERATED_PATHS
     "dal-cpp/dal/auto/MG_CurveKnotOriginKind_enum.inc"
     "dal-cpp/dal/auto/MG_RateInstrumentType_enum.hpp"
     "dal-cpp/dal/auto/MG_RateInstrumentType_enum.inc"
+    "dal-cpp/dal/auto/MG_OvernightFutureMethod_enum.hpp"
+    "dal-cpp/dal/auto/MG_OvernightFutureMethod_enum.inc"
+    "dal-cpp/dal/auto/java/OvernightFutureMethod.java"
     "dal-cpp/dal/auto/MG_DiscountPWC_object.hpp"
     "dal-cpp/dal/auto/MG_DiscountPWC_v1_Read.inc"
     "dal-cpp/dal/auto/MG_DiscountPWC_v1_Write.inc")

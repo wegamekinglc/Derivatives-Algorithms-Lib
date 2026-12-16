@@ -16,6 +16,10 @@ Examples use C++ unless a guide explicitly points to the dedicated
 6. [PTIRDS replication](ptirds-replication.md) — external single-currency curve
    benchmark and the current test mapping.
 
+For exchange settlement, see [overnight futures](overnight-futures.md).
+The example recovers a forward from price points and computes variation
+margin and its node sensitivity in the Script Engine.
+
 The underlying solver is documented in
 [underdetermined search](../methodology/underdetermined_search.md); the
 cross-currency application has its own [CCY curves](../ccy-curves/README.md)
