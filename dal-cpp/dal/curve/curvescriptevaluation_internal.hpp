@@ -11,8 +11,10 @@ namespace Dal {
                                       "ordered dates on or after valuation; history is resolved before evaluation");
         if (binding.domain_ && (from < binding.domain_->first || to > binding.domain_->second))
             CalibrationInternal::Fail("CalibrationContextMismatch", "/routes/" + route.id_ + "/horizon",
-                                      "live ON rate intervals and actual payments within explicit curve coverage");
-        const T_ value = binding.target_ ? (*binding.target_)(from, to) : T_((*binding.background_)(from, to));
+                                      "live rate intervals and actual payments within explicit curve coverage");
+        T_ value = binding.target_ ? (*binding.target_)(from, to) : T_((*binding.background_)(from, to));
+        if (binding.factor_)
+            value *= (*binding.factor_)(from, to);
         if (!(std::isfinite(static_cast<double>(value)) && static_cast<double>(value) > 0.))
             CalibrationInternal::Fail("CalibrationNumericalFailure", "/routes/" + route.id_, "finite positive discount factor");
         return value;

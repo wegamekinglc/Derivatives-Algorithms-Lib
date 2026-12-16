@@ -44,6 +44,7 @@ set(DAL_EXAMPLE_TARGETS
     concurrency
     curve_calibration
     compounded_ois
+    ois_trade_script
     euribor3m_curve
     interpolate_curve
     joint_multi_curve_calibration
@@ -51,6 +52,7 @@ set(DAL_EXAMPLE_TARGETS
     nanoql_multi_curve
     quote_risk
     strict_curve_routing
+    term_projection_keys
     xccy_curve_calibration
     xccy_mtm_calibration
     xccy_mtm_principal

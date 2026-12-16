@@ -11,6 +11,7 @@
 #include <dal/indice/index/equity.hpp>
 #include <dal/indice/index/fx.hpp>
 #include <dal/indice/index/ir.hpp>
+#include <dal/indice/index/termrate.hpp>
 #include <dal/indice/indexparse.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/marketivlocalvolmodel.hpp>
@@ -61,7 +62,8 @@ namespace Dal::Script {
             REQUIRE2(node.index_, "InvalidIndex: null parsed index; " + node.source_.Describe(), ScriptError_);
             if (historical) {
                 const auto& type = typeid(*node.index_);
-                REQUIRE2(type == typeid(Index::Equity_) || type == typeid(Index::Fx_) || type == typeid(Index::Libor_),
+                REQUIRE2(type == typeid(Index::Equity_) || type == typeid(Index::Fx_) || type == typeid(Index::Libor_) ||
+                             type == typeid(Index::TermRate_),
                          "UnsupportedHistoricalIndex: " + node.literal_.raw_ + "; " + node.source_.Describe(), ScriptError_);
             }
         }
@@ -90,7 +92,8 @@ namespace Dal::Script {
                          ScriptError_);
                 const bool historical = IsHistorical(fixingDate, evaluationDate_, settings_);
                 ValidateIndex(node, historical);
-                const ObservationKey_ key{node.index_->Name(), DateTime_(fixingDate, 0.0)};
+                const auto* term = historical ? dynamic_cast<const Index::TermRate_*>(node.index_.get()) : nullptr;
+                const ObservationKey_ key{term ? term->index_.FixingKey() : node.index_->Name(), DateTime_(fixingDate, 0.0)};
                 auto inserted = ids_.emplace(key, requests_.size());
                 if (inserted.second)
                     requests_.push_back({node.index_, key, {}, std::nullopt, std::nullopt, historical});

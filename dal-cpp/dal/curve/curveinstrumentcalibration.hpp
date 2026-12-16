@@ -8,6 +8,7 @@ namespace Dal {
     class CurveInstrumentCalibrationEvidence_;
     class PreparedCurveInstruments_;
     struct CurveInstrumentCalibrationSpec_;
+    struct TermCurveBindings_;
     namespace CurveInstrumentInternal {
         struct PreparedCurvePriceContext_;
         PreparedCurvePriceContext_ PrepareCurvePriceContext(const PreparedCurveInstruments_&);
@@ -27,6 +28,7 @@ namespace Dal {
         CurveDefinition_ definition_;
         String_ targetOvernightRoute_, identity_;
         std::map<std::string, Handle_<DiscountCurve_>> overnightCurves_;
+        Handle_<TermCurveBindings_> term_;
         std::optional<std::pair<Date_, Date_>> targetDomain_;
         std::map<const DiscountCurve_*, std::pair<Date_, Date_>> backgroundDomains_;
         template <class T_> friend class CandidateCurveProvider_;
@@ -37,7 +39,9 @@ namespace Dal {
         CandidateCurveGeometry_& operator=(const CandidateCurveGeometry_&) = delete;
         [[nodiscard]] const String_& Identity() const { return identity_; }
         [[nodiscard]] const CurveDefinition_& Definition() const { return definition_; }
-        [[nodiscard]] bool HasOvernightContext() const { return targetDomain_.has_value(); }
+        [[nodiscard]] bool HasOvernightContext() const { return targetDomain_.has_value() && !term_; }
+        [[nodiscard]] bool HasTermContext() const { return bool(term_); }
+        [[nodiscard]] bool HasExplicitDomains() const { return targetDomain_.has_value(); }
     };
 
     template <class T_> class CandidateCurveProvider_ {
@@ -49,6 +53,7 @@ namespace Dal {
             const Tape::DiscountCurve_<T_>* target_ = nullptr;
             const DiscountCurve_* background_ = nullptr;
             std::optional<std::pair<Date_, Date_>> domain_;
+            const DiscountCurve_* factor_ = nullptr;
         };
         [[nodiscard]] const CurveScriptRoute_& Route(const String_& id, bool projection) const;
         [[nodiscard]] CurveBinding_ Bind(const CurveScriptRoute_& route) const;
@@ -82,6 +87,7 @@ namespace Dal {
         std::map<PeriodLength_, Handle_<DiscountCurve_>> forwardCurves_;
         Vector_<CurveScriptRoute_> routes_;
         std::map<std::string, Handle_<DiscountCurve_>> overnightCurves_;
+        Handle_<TermCurveBindings_> term_ = {};
     };
     struct CurveInstrumentSolver_ {
         CurveSolveMode_ solveMode_ = CurveSolveMode_::Value_::EXACT;
