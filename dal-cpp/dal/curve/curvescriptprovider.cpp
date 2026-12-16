@@ -5,6 +5,7 @@
 #include <dal/calibration/validation_internal.hpp>
 #include <dal/curve/curveinstrumentcontext_internal.hpp>
 #include <dal/curve/curvescriptevaluation_internal.hpp>
+#include <dal/curve/termcurves_internal.hpp>
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/ycpwlf.hpp>
 
@@ -69,17 +70,26 @@ namespace Dal {
                 return std::min(today, pwl->KnotDates().front().AddDays(-1));
             return today;
         }
-        std::pair<Date_, Date_> CurveDomain(const DiscountCurve_& curve, const Date_& today) try {
-            const auto state = InspectCurveParameters(curve, DomainAnchor(curve, today));
-            auto domain = std::make_pair(state.definition_.anchorDate_, state.definition_.nodeDates_.back());
-            if (state.passiveBase_) {
-                const auto base = CurveDomain(*state.passiveBase_, today);
-                domain.first = std::max(domain.first, base.first);
-                domain.second = std::min(domain.second, base.second);
-            }
-            return domain;
-        } catch (const std::exception& error) {
-            Fail("CalibrationContextMismatch", "/market/curve_domain", "native curve with explicit date coverage", String_(error.what()));
+    } // namespace
+    std::pair<Date_, Date_> CurveInstrumentInternal::CurveDomain(const DiscountCurve_& curve, const Date_& today) try {
+        const auto state = InspectCurveParameters(curve, DomainAnchor(curve, today));
+        auto domain = std::make_pair(state.definition_.anchorDate_, state.definition_.nodeDates_.back());
+        if (state.passiveBase_) {
+            const auto base = CurveDomain(*state.passiveBase_, today);
+            domain.first = std::max(domain.first, base.first);
+            domain.second = std::min(domain.second, base.second);
+        }
+        return domain;
+    } catch (const std::exception& error) {
+        Fail("CalibrationContextMismatch", "/market/curve_domain", "native curve with explicit date coverage", String_(error.what()));
+    }
+    namespace {
+        using CurveInstrumentInternal::CurveDomain;
+        void TermDomains(const TermCurveBindings_& term, const Date_& today, std::map<const DiscountCurve_*, std::pair<Date_, Date_>>* domains) {
+            for (const auto& [key, entry] : term.entries_)
+                for (const auto& curve : {entry.background_, entry.factor_})
+                    if (curve)
+                        domains->emplace(curve.get(), CurveDomain(*curve, today));
         }
         template <class K_>
         void CurveDomains(const std::map<K_, Handle_<DiscountCurve_>>& curves,
@@ -102,16 +112,19 @@ namespace Dal {
     }
 
     CandidateCurveGeometry_::CandidateCurveGeometry_(const CurveInstrumentCalibrationSpec_& original) {
-        const auto spec = CurveInstrumentInternal::FreezeOvernightContext(original);
+        const auto spec = CurveInstrumentInternal::FreezeMarketContext(original);
         geometry_ = CurveInstrumentInternal::NativeGeometry(spec);
         routes_ = spec.market_.routes_;
         targetOvernightRoute_ = spec.geometry_.targetOvernightRoute_;
         overnightCurves_ = spec.market_.overnightCurves_;
+        term_ = spec.market_.term_;
         ProviderRoutes(geometry_, routes_, targetOvernightRoute_);
+        if (term_)
+            term_->Validate(spec);
         definition_ = MakeCurveDefinition(geometry_.curveName_, geometry_.ccy_, geometry_.parameterization_, geometry_.logDfScheme_,
                                           geometry_.knotDates_, geometry_.today_, geometry_.liborBasis_);
         identity_ = Fingerprint(CurveInstrumentInternal::ContextJson(spec, false));
-        if (CurveInstrumentInternal::HasOvernightContext(spec)) {
+        if (term_ || CurveInstrumentInternal::HasOvernightContext(spec)) {
             targetDomain_ = {geometry_.today_, geometry_.knotDates_.back()};
             if (geometry_.baseCurve_) {
                 const auto base = CurveDomain(*geometry_.baseCurve_, geometry_.today_);
@@ -122,6 +135,8 @@ namespace Dal {
             CurveDomains(geometry_.forwardCurves_, geometry_.today_, &backgroundDomains_);
             CurveDomains(overnightCurves_, geometry_.today_, &backgroundDomains_);
         }
+        if (term_)
+            TermDomains(*term_, geometry_.today_, &backgroundDomains_);
     }
 
     template <class T_>
@@ -161,6 +176,17 @@ namespace Dal {
     }
     template <class T_> typename CandidateCurveProvider_<T_>::CurveBinding_ CandidateCurveProvider_<T_>::Bind(const CurveScriptRoute_& route) const {
         const auto& geometry = geometry_->geometry_;
+        if (geometry_->term_) {
+            const auto& entry = geometry_->term_->entries_.at(Bytes(route.id_));
+            const auto* curve = entry.background_.get();
+            auto domain = curve ? geometry_->backgroundDomains_.at(curve) : *geometry_->targetDomain_;
+            if (entry.factor_) {
+                const auto& other = geometry_->backgroundDomains_.at(entry.factor_.get());
+                domain.first = std::max(domain.first, other.first);
+                domain.second = std::min(domain.second, other.second);
+            }
+            return {curve ? nullptr : target_.get(), curve, domain, entry.factor_.get()};
+        }
         if (IsTarget(geometry, route, geometry_->targetOvernightRoute_))
             return {target_.get(), nullptr, geometry_->targetDomain_};
         const auto background = route.overnight_    ? BoundCurve(geometry_->overnightCurves_, Bytes(route.id_))

@@ -15,6 +15,8 @@ Examples use C++ unless a guide explicitly points to the dedicated
    provenance.
 6. [PTIRDS replication](ptirds-replication.md) — external single-currency curve
    benchmark and the current test mapping.
+7. [Term projection keys](term-projection-keys.md) — same-tenor indices by
+   collateral agreement, shared curves and script quote risk.
 
 The underlying solver is documented in
 [underdetermined search](../methodology/underdetermined_search.md); the
