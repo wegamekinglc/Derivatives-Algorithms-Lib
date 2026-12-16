@@ -43,6 +43,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [joint_multi_curve_calibration](curves/joint_multi_curve_calibration/) | `joint_multi_curve_calibration` | Joint multi-curve calibration                                             |
 | [joint_basis_script](curves/joint_basis_script/)                       | `joint_basis_script`            | Joint tenor-basis calibration and quote DV01 against staged script refits  |
 | [nanoql_multi_curve](curves/nanoql_multi_curve/)                       | `nanoql_multi_curve`            | €STR discounting and Euribor 6M forecasting                               |
+| [overnight_future](curves/overnight_future/)                           | `overnight_future`              | Average and compounded settlement, script margin and AADET risk           |
 | [quote_risk](curves/quote_risk/)                                       | `quote_risk`                    | Single-curve quote risk and coordinate reporting                          |
 | [strict_curve_routing](curves/strict_curve_routing/)                   | `strict_curve_routing`          | Explicit USD and EUR routes, script par spread and native AAD             |
 | [term_projection_keys](curves/term_projection_keys/)                   | `term_projection_keys`          | Two USD 3M indices, collateral agreements, script pricing and quote DV01   |

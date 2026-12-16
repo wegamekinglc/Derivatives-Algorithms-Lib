@@ -18,6 +18,10 @@ Examples use C++ unless a guide explicitly points to the dedicated
 7. [Term projection keys](term-projection-keys.md) — same-tenor indices by
    collateral agreement, shared curves and script quote risk.
 
+For exchange settlement, see [overnight futures](overnight-futures.md).
+The example recovers a forward from price points and computes variation
+margin and its node sensitivity in the Script Engine.
+
 The underlying solver is documented in
 [underdetermined search](../methodology/underdetermined_search.md); the
 cross-currency application has its own [CCY curves](../ccy-curves/README.md)
