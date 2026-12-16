@@ -13,33 +13,42 @@
 namespace Dal {
 
     namespace {
-        template <class Visit_>
-        void VisitFixings(const std::map<DateTime_, double>& fixings, const DateTime_& from, const DateTime_& to, double step, const Visit_& visit) {
+        void ValidateWindow(const DateTime_& from, const DateTime_& to, double step) {
             REQUIRE(from.IsValid() && to.IsValid() && from < to, "Historical monitoring needs a nonempty date range");
             REQUIRE(std::isfinite(step) && step > 0.0, "Monitoring interval must be finite and positive");
+        }
+
+        // Anchor offsets at the first observation and preserve the exact time for whole-day steps.
+        bool Advance(const DateTime_& from, const DateTime_& to, double offset, DateTime_* current) {
+            const int days = to.Date() - from.Date();
+            if (offset >= days + 1)
+                return false;
+            int whole = static_cast<int>(offset);
+            double fraction = from.Frac() + (offset - whole);
+            if (fraction >= 1.0) {
+                ++whole;
+                fraction -= 1.0;
+            }
+            if (whole > days || (whole == days && fraction >= to.Frac()))
+                return false;
+            const DateTime_ next(from.Date().AddDays(whole), fraction);
+            REQUIRE(*current < next, "Monitoring interval does not advance the fixing time");
+            *current = next;
+            return true;
+        }
+
+        template <class Visit_>
+        void VisitFixings(const std::map<DateTime_, double>& fixings, const DateTime_& from, const DateTime_& to, double step, const Visit_& visit) {
+            ValidateWindow(from, to, step);
             auto fixing = fixings.lower_bound(from);
             auto current = from;
-            const int days = to.Date() - from.Date();
             for (size_t i = 1;; ++i) {
                 REQUIRE(fixing != fixings.end() && fixing->first == current, "No fixing exists for " + DateTime::ToString(current));
                 REQUIRE(std::isfinite(fixing->second), "Nonfinite historical fixing at " + DateTime::ToString(current));
                 visit(fixing->second);
 
-                // Anchor offsets at the first observation and preserve the exact time for whole-day steps.
-                const double offset = i * step;
-                if (offset >= days + 1)
+                if (!Advance(from, to, i * step, &current))
                     return;
-                int whole = static_cast<int>(offset);
-                double fraction = from.Frac() + (offset - whole);
-                if (fraction >= 1.0) {
-                    ++whole;
-                    fraction -= 1.0;
-                }
-                if (whole > days || (whole == days && fraction >= to.Frac()))
-                    return;
-                const DateTime_ next(from.Date().AddDays(whole), fraction);
-                REQUIRE(current < next, "Monitoring interval does not advance the fixing time");
-                current = next;
                 ++fixing;
                 if (fixing != fixings.end() && fixing->first < current)
                     fixing = fixings.lower_bound(current);
