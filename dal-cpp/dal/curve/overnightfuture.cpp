@@ -66,10 +66,10 @@ namespace Dal {
         };
 
         template <class T_> struct Projection_ {
-            const Vector_<Row_>& rows_;
+            Vector_<Row_>::const_iterator first_;
             const Tape::DiscountCurve_<T_>& curve_;
             bool compound_;
-            [[nodiscard]] T_ operator[](size_t i) const { return Rate(rows_[i], curve_, compound_); }
+            [[nodiscard]] T_ operator[](size_t i) const { return Rate(first_[i], curve_, compound_); }
         };
 
         String_ Name(size_t i) { return "ONRATE" + OrdinalText(i); }
@@ -131,7 +131,7 @@ namespace Dal {
 
         template <class T_> Inputs_<T_, Projection_<T_>> Bind(const Tape::DiscountCurve_<T_>& curve, const T_& adjustment) const {
             Check(curve.ccy_, AAD::Value(adjustment));
-            return {projected_ ? adjustment : T_(0.), {rows_, curve, compound_}};
+            return {projected_ ? adjustment : T_(0.), {rows_.begin(), curve, compound_}};
         }
 
         template <class T_>
@@ -148,8 +148,9 @@ namespace Dal {
 
         template <class T_, class R_> OvernightFutureValue_<T_> Price(const Inputs_<T_, R_>& inputs) const {
             T_ total(0.);
-            for (size_t i = 0; i < rows_.size(); ++i) {
-                const T_ term = rows_[i].weight_ * inputs.rates_[i];
+            size_t i = 0;
+            for (const auto& row : rows_) {
+                const T_ term = row.weight_ * inputs.rates_[i++];
                 // Accumulate growth minus one directly to retain small coupon amounts.
                 if (compound_)
                     total += (1. + total) * term;
@@ -253,8 +254,9 @@ namespace Dal {
             const auto run = [&](auto evaluator, const auto& program) {
                 auto& slots = evaluator.ConstVarVals();
                 slots[adjustment_] = inputs.adjustment_;
-                for (size_t i = 0; i < rates_.size(); ++i)
-                    slots[rates_[i]] = inputs.rates_[i];
+                size_t i = 0;
+                for (const auto slot : rates_)
+                    slots[slot] = inputs.rates_[i++];
                 program.Evaluate(path, evaluator);
                 const auto& values = evaluator.VarVals();
                 return Checked(values[quote_], values[product_.PayOffIdx()]);
