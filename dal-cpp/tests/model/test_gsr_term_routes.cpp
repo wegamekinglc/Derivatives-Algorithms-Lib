@@ -3,6 +3,7 @@
 #include <dal/curve/termcurves.hpp>
 #include <dal/curve/yclogdf.hpp>
 #include <dal/model/gsr.hpp>
+#include <dal/model/gsrmarketcalibration.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/json.hpp>
 
@@ -77,6 +78,14 @@ TEST(GSRTermRouteTest, TestIndependentBasisFactorsSurviveArchive) {
     model.GeneratePath({0.0, 0.0, 1.0}, &path);
     ASSERT_DOUBLE_EQ(base[0], path[0].observations_[0]);
     ASSERT_NE(base[1], path[0].observations_[1]);
+}
+
+TEST(GSRTermRouteTest, TestTenorOnlyVolatilityQuotesCannotChooseAnIndex) {
+    const auto curve = SnapshotGSRTermCurves("usd", Book(), CSA, {A, B}, {TODAY, FIXING, END});
+    const Caplet_ caplet{FIXING, FIXING, END, END, 0.25, 0.25, "3M", 0.04, OptionType_("CALL")};
+    const VolQuote_ quote{"caplet", caplet, 0.01, 0.001};
+    ASSERT_THROW((void)ConvertVolQuotes(*curve, {quote}), Exception_);
+    ASSERT_TRUE(ConvertVolQuotes(*curve, {}).empty());
 }
 
 TEST(GSRTermRouteTest, TestRejectAmbiguousOrMissingRoutes) {

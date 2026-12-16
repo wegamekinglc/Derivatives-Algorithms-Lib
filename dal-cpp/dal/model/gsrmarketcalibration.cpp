@@ -47,7 +47,6 @@ namespace Dal {
             LogDfInterpolation_ interpolation_;
 
             double Projection(const Date_& date, const String_& tenor) const {
-                REQUIRE(!GSRProjection::Named(curve_.projectionTenors_), "InvalidVolQuote: tenor-only quotes cannot select a named GSR projection");
                 const int months = PeriodLength_(tenor).Months();
                 REQUIRE(months > 0, "InvalidVolQuote: tenor must have positive months");
                 for (size_t i = 0; i < curve_.projectionTenors_.size(); ++i)
@@ -116,6 +115,8 @@ namespace Dal {
     } // namespace
 
     Vector_<VolQuoteValue_> ConvertVolQuotes(const GSRCurveData_& curve, const Vector_<VolQuote_>& quotes) {
+        REQUIRE(quotes.empty() || !GSRProjection::Named(curve.projectionTenors_),
+                "InvalidVolQuote: tenor-only quotes cannot select a named GSR projection");
         const Market_ market(curve);
         std::set<String_> names;
         Vector_<VolQuoteValue_> result;
