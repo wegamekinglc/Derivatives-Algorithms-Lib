@@ -36,6 +36,11 @@ namespace Dal::AAD {
     constexpr size_t ADJ_SIZE = 32768;
     constexpr size_t DATA_SIZE = 65536;
 
+#if defined(DAL_AAD_SHARED_TLS)
+    // Hidden-visibility clients must see the same thread-local recording state as the shared library.
+#pragma GCC visibility push(default)
+    Tape_* Tape();
+#endif
     namespace NativeThread {
         inline thread_local bool eventValidationRequired = false;
         inline thread_local Tape_* retainedTape = nullptr;
@@ -48,6 +53,9 @@ namespace Dal::AAD {
 #endif
         void RequireEventState();
     } // namespace NativeThread
+#if defined(DAL_AAD_SHARED_TLS)
+#pragma GCC visibility pop
+#endif
 
     class Tape_ {
     public:
