@@ -14,12 +14,16 @@ namespace Dal {
             std::optional<double> historical_;
         };
 
-        void Validate(const OvernightFutureSpec_& s, const DateTime_& valuation) {
-            REQUIRE(s.currency_.String() && !s.index_.empty() && s.method_.String(), "Expected overnight future identifiers and method");
-            REQUIRE(s.basis_ == DayBasis_("ACT_360") || s.basis_ == DayBasis_("ACT_365F"), "Expected an overnight day basis");
+        void ValidateDates(const OvernightFutureSpec_& s, const DateTime_& valuation) {
             REQUIRE(s.start_.IsValid() && s.end_.IsValid() && s.start_ < s.end_, "Invalid overnight future delivery period");
             REQUIRE(s.settlement_.IsValid() && s.end_ <= s.settlement_, "Invalid overnight future settlement");
             REQUIRE(valuation.IsValid() && valuation.Date() <= s.settlement_, "Expected a live overnight future");
+        }
+
+        void Validate(const OvernightFutureSpec_& s, const DateTime_& valuation) {
+            REQUIRE(s.currency_.String() && !s.index_.empty() && s.method_.String(), "Expected overnight future identifiers and method");
+            REQUIRE(s.basis_ == DayBasis_("ACT_360") || s.basis_ == DayBasis_("ACT_365F"), "Expected an overnight day basis");
+            ValidateDates(s, valuation);
             REQUIRE(std::isfinite(s.contracts_) && s.contracts_ != 0. && std::isfinite(s.referencePrice_), "Invalid overnight future position");
             REQUIRE(std::isfinite(s.pointValue_) && s.pointValue_ > 0., "Invalid overnight future point value");
             REQUIRE(!s.observations_.empty(), "Expected overnight future observations");

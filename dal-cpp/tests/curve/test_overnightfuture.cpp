@@ -141,6 +141,15 @@ TEST(OvernightFutureTest, TestRejectInvalidScheduleAndEconomics) {
         ASSERT_THROW(PreparedOvernightFuture_(s, DateTime_(FIRST), MarketFixingSnapshot_()), Exception_);
     };
     auto s = Contract(false);
+    s.start_ = Date_();
+    reject(s);
+    s = Contract(false);
+    s.end_ = FIRST;
+    reject(s);
+    s = Contract(true);
+    s.settlement_ = SECOND;
+    reject(s);
+    s = Contract(false);
     s.observations_[0].rateEnd_ = SECOND.AddDays(-1);
     reject(s);
     s.observations_[0].rateEnd_ = END;
