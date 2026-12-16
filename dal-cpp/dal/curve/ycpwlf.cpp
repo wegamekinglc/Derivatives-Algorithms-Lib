@@ -20,7 +20,13 @@ namespace Dal {
     // SINGLE-INCLUSION: DiscountPWLF_v1::XWrite is defined here. It is marked inline, but this
     // .inc file must remain included in exactly one translation unit to keep the inline function
     // body out of every header that pulls it in.
-    #include <dal/auto/MG_DiscountPWLF_v1_Write.inc>
+#include <dal/auto/MG_DiscountPWLF_v1_Read.inc>
+#include <dal/auto/MG_DiscountPWLF_v1_Write.inc>
+
+    Storable_* DiscountPWLF_v1::Reader_::Build() const {
+        return new Tape::DiscountPWLF_<double>(name_, ccy_, knotDates_, leftVals_, rightVals_, base_);
+    }
+
     namespace Tape {
         template <class T_, class B_>
         DiscountPWLF_<T_, B_>::DiscountPWLF_(const String_& name,

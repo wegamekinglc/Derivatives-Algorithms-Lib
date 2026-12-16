@@ -17,7 +17,11 @@
 #include <dal/utilities/algorithms.hpp>
 
 namespace Dal {
-    #include <dal/auto/MG_DiscountPWC_v1_Write.inc>
+    // Keep registration in the curve object file so static consumers retain the reader.
+#include <dal/auto/MG_DiscountPWC_v1_Read.inc>
+#include <dal/auto/MG_DiscountPWC_v1_Write.inc>
+
+    Storable_* DiscountPWC_v1::Reader_::Build() const { return new Tape::DiscountPWC_<double>(name_, ccy_, knotDates_, rightVals_, base_); }
 
     namespace Tape {
         template <class T_, class B_>
