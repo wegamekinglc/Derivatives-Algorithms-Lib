@@ -322,6 +322,8 @@ namespace Dal::Script {
             template <class T_> AAD::Scenario_<T_> CashPath(const Plan_& plan, const XccyMarketView_<T_>& market) try {
                 const auto d = Diagnostic(plan);
                 XccyScriptInternal::CheckedDescriptor(plan.admitted_, market, d);
+                const double spot = AAD::Value(market.fxSpot_);
+                Check(std::isfinite(spot) && spot > 0., "CalibrationNumericalFailure", "/market/spot", "positive finite FX spot", "", d);
                 const CollateralType_ ois(CollateralType_::Value_::OIS);
                 const auto& domestic = market.domestic_->Discount(ois);
                 AAD::Scenario_<T_> samples;

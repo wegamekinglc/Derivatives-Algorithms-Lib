@@ -718,6 +718,94 @@ TEST(XccyCashTest, TestObservedCashCouponsNeedNoProjectionAndUsePaymentFx) {
     }
 }
 
+TEST(XccyCashTest, TestLastForeignCouponRetainsDiscountAndSpotRiskAfterDomesticSettlement) {
+    const DateTime_ valuation(Date_(2027, 11, 5));
+    const Date_ payment(2027, 11, 8);
+    MarketFixingSnapshot_::values_t history;
+    history["IR:EUR,LIBOR_6M_LCH"][DateTime_(Date_(2027, 4, 30))] = .02;
+    const Handle_<MarketFixingSnapshot_> snapshot(new MarketFixingSnapshot_(history));
+    const auto terms = CashTerms(GBP_CSA);
+    const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms);
+    const CrossCurrencySwap_ swap(XCCY_TODAY, XCCY_START, XCCY_MATURITY, .001, terms);
+    const auto source = NewXccyScriptInstrument(swap, {"last", "CSA1"});
+    const auto context = XccyCashScriptContext(GBP_CSA, terms.pair_, valuation, snapshot);
+    const auto price = PrepareCalibrationInstrument(source, "Price", context);
+    const auto spread = PrepareCalibrationInstrument(source, "BasisSpread", context);
+    const Script::PreparedXccyCashScript_ script(source, context);
+
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    TapeGuard_ scope(tape);
+    auto p = RegisterCurveParameters(Vector_<>{.04, .025, 1.1});
+    AAD::NewRecording(*tape);
+    XccyCashCurveBook_<AAD::Number_> book;
+    book.AddDiscount(GBP_CSA, CashCurve("USD", p[0]));
+    book.AddDiscount(GBP_CSA, CashCurve("EUR", p[1]));
+    const auto market = book.Bind(GBP_CSA, terms.pair_, valuation, p[2]);
+    Vector_<AAD::Number_> values;
+    for (bool compiled : {false, true}) {
+        const auto payments = script.EvaluatePayments(market, compiled);
+        ASSERT_EQ(payments.size(), 1U);
+        ASSERT_EQ(payments[0].date_, payment);
+        values.push_back(payments[0].discountedAmount_);
+    }
+    values.push_back(PriceXccyContract(plan, market, *snapshot, .001, false, true));
+    values.push_back(EvaluateXccyScript(price, market));
+    const double eur = 1.e6 * 184. / 360. * .02 * std::exp(-.025 * 3. / 365.);
+    const auto jacobian = HarvestCurveJacobian(*tape, p, values);
+    for (int i = 0; i < jacobian.Rows(); ++i) {
+        ASSERT_NEAR(AAD::Value(values[i]), 1.1 * eur, 1.e-8);
+        ASSERT_NEAR(jacobian(i, 0), 0., 1.e-9);
+        ASSERT_NEAR(jacobian(i, 1), -1.1 * eur * 3. / 365., 1.e-9);
+        ASSERT_NEAR(jacobian(i, 2), eur, 1.e-8);
+    }
+    ASSERT_THROW(static_cast<void>(PriceXccyParSpread(plan, market, *snapshot)), Exception_);
+    AssertCode([&] { EvaluateXccyScript(spread, market); }, "InvalidCalibrationAnnuity");
+}
+
+TEST(XccyCashTest, TestSpreadUsesOnlyOutstandingCouponsThroughTheirPaymentDate) {
+    const Date_ payment(2027, 11, 8);
+    auto terms = CashTerms(GBP_CSA);
+    terms.convention_.spreadOnForeignLeg_ = true;
+    const auto plan = BuildXccyCashflowPlan(XCCY_START, XCCY_MATURITY, terms);
+    const CrossCurrencySwap_ swap(XCCY_TODAY, XCCY_START, XCCY_MATURITY, .001, terms);
+    const auto source = NewXccyScriptInstrument(swap, {"last", "CSA1"});
+    XccyCashCurveBook_<> book;
+    book.AddDiscount(GBP_CSA, CashCurve("USD", .04));
+    book.AddDiscount(GBP_CSA, CashCurve("EUR", .025));
+    for (bool paid : {false, true}) {
+        const DateTime_ valuation(paid ? Date_(2027, 11, 9) : payment);
+        MarketFixingSnapshot_::values_t history;
+        if (!paid)
+            history["IR:EUR,LIBOR_6M_LCH"][DateTime_(Date_(2027, 4, 30))] = .02;
+        const Handle_<MarketFixingSnapshot_> snapshot(new MarketFixingSnapshot_(history));
+        const auto market = book.Bind(GBP_CSA, terms.pair_, valuation, 1.1);
+        const auto context = XccyCashScriptContext(GBP_CSA, terms.pair_, valuation, snapshot);
+        const auto price = PrepareCalibrationInstrument(source, "Price", context);
+        const auto spread = PrepareCalibrationInstrument(source, "BasisSpread", context);
+        const Script::PreparedXccyCashScript_ script(source, context);
+        const double expected = paid ? 0. : -1.1e6 * 184. / 360. * .021;
+        ASSERT_NEAR(PriceXccyContract(plan, market, *snapshot, .001, true, true), expected, 1.e-8);
+        ASSERT_NEAR(EvaluateXccyScript(price, market), expected, 1.e-8);
+        for (bool compiled : {false, true}) {
+            const auto payments = script.EvaluatePayments(market, compiled);
+            ASSERT_EQ(payments.size(), paid ? 0U : 1U);
+            if (!paid)
+                ASSERT_NEAR(payments[0].discountedAmount_, expected, 1.e-8);
+        }
+        if (paid) {
+            ASSERT_THROW(static_cast<void>(PriceXccyParSpread(plan, market, *snapshot)), Exception_);
+            AssertCode([&] { EvaluateXccyScript(spread, market); }, "InvalidCalibrationAnnuity");
+            const auto invalid = book.Bind(GBP_CSA, terms.pair_, valuation, 0.);
+            ASSERT_THROW(EvaluateXccyScript(price, invalid), CalibrationError_);
+            ASSERT_THROW(static_cast<void>(script.EvaluatePayments(invalid, true)), CalibrationError_);
+        } else {
+            ASSERT_NEAR(PriceXccyParSpread(plan, market, *snapshot), -.02, 1.e-12);
+            ASSERT_NEAR(EvaluateXccyScript(spread, market), -.02, 1.e-12);
+        }
+    }
+}
+
 TEST(XccyScriptTest, TestHistoricalCouponsDoNotRequireUnusedProjectionRoutes) {
     const DateTime_ valuation(Date_(2027, 8, 4));
     const Handle_<MarketFixingSnapshot_> snapshot(new MarketFixingSnapshot_(HistoricalValues()));

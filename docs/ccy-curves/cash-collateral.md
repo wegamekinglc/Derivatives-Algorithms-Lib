@@ -100,6 +100,17 @@ pass `false` for the interpreter or `true` for bytecode. All three paths
 accept active inputs. Payment FX uses the payment-date forward even
 when a reset on the same date has a published fixing.
 
+An observed coupon remains in the price through its payment date, even
+after the other leg settles. For example, suppose both principals settled
+on 4 November 2027 and the only remaining payment is 184 days of EUR
+interest at 2% on EUR 1 million, due 8 November. With the GBP agreement
+above, its value on 5 November is
+$1.10 \times 10^6 \times 0.02 \times (184/360) \times e^{-0.025(3/365)}$
+or USD 11,242.134180. The EUR discount curve and spot still affect the
+price. A par spread requires a remaining coupon on the leg bearing the
+spread. After the last payment date, the price is zero and no par spread
+is available.
+
 This deterministic core C++ path accepts the [canonical XCCY script
 geometry](../methodology/script_calibration_contract.md) for fixed,
 resettable and mark-to-market notionals. It takes supplied effective curves.

@@ -433,8 +433,11 @@ namespace Dal {
             foreignPv += T_(plan.config_.foreignNotional_) * ForeignConversionFactor(foreignDiscount, market, plan.maturity_);
         }
 
-        REQUIRE(Dal::AAD::Value(foreignCoupons.spreadAnnuity_) > 0.0, "XCCY pricing requires a positive remaining foreign spread annuity");
-        REQUIRE(Dal::AAD::Value(domesticCoupons.spreadAnnuity_) > 0.0, "XCCY pricing requires a positive remaining domestic spread annuity");
+        // A cash agreement can have a lagged payment after the other leg settles.
+        if (!market.cash_) {
+            REQUIRE(AAD::Value(foreignCoupons.spreadAnnuity_) > 0.0, "XCCY pricing requires a positive remaining foreign spread annuity");
+            REQUIRE(AAD::Value(domesticCoupons.spreadAnnuity_) > 0.0, "XCCY pricing requires a positive remaining domestic spread annuity");
+        }
         return {domesticPv, foreignPv, domesticCoupons.spreadAnnuity_, foreignCoupons.spreadAnnuity_};
     }
 
@@ -457,9 +460,10 @@ namespace Dal {
     template <class T_>
     T_ PriceXccyParSpread(const XccyCashflowPlan_& plan, const XccyMarketView_<T_>& market, const MarketFixingSnapshot_& fixings) {
         const auto values = XccyContractValues(plan, market, fixings);
-        if (plan.config_.convention_.spreadOnForeignLeg_)
-            return (values.domesticPv_ - values.foreignPv_) / values.foreignSpreadAnnuity_;
-        return (values.foreignPv_ - values.domesticPv_) / values.domesticSpreadAnnuity_;
+        const bool foreign = plan.config_.convention_.spreadOnForeignLeg_;
+        const auto& annuity = foreign ? values.foreignSpreadAnnuity_ : values.domesticSpreadAnnuity_;
+        REQUIRE(AAD::Value(annuity) > 0.0, "XCCY par spread requires a positive remaining annuity on the spread leg");
+        return (foreign ? values.domesticPv_ - values.foreignPv_ : values.foreignPv_ - values.domesticPv_) / annuity;
     }
 
     template XccyContractValues_<double> XccyContractValues(const XccyCashflowPlan_&, const XccyMarketView_<double>&, const MarketFixingSnapshot_&);
