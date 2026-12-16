@@ -294,7 +294,9 @@ namespace Dal {
             context.currency_ = Ccy_(g.ccy_);
             context.discountRoute_ = route.id_;
             context.candidateCurves_ = candidateGeometry;
-            if (!candidateGeometry->HasOvernightContext())
+            if (candidateGeometry->HasTermContext())
+                context.conventionState_ = "dal.term-rates/1";
+            if (!candidateGeometry->HasExplicitDomains())
                 context.curve_ = StructuralCurve(spec, provider, route);
             return {std::move(context), std::move(provider)};
         }
@@ -656,7 +658,7 @@ namespace Dal {
         try {
             Check(!spec.observations_.empty(), "InvalidCalibrationObservation", "/observations", "nonempty ordered observations");
             PreparationSettings(spec, options);
-            spec_ = CurveInstrumentInternal::FreezeOvernightContext(spec_);
+            spec_ = CurveInstrumentInternal::FreezeMarketContext(spec_);
             axes_ = BuildCalibrationObservationAxes(spec_.observations_);
             spec_ = ResolveKnots(spec_);
             definition_ = Dal::Definition(spec_);
@@ -937,9 +939,11 @@ namespace Dal {
         }
         void ValidateStageContexts(const MultiCurveInstrumentCalibrationSpec_& spec) {
             Check(!spec.stages_.empty(), "InvalidCalibrationPlan", "/stages", "nonempty ordered curve stages");
-            for (const auto& stage : spec.stages_)
+            for (const auto& stage : spec.stages_) {
+                Check(!stage.market_.term_, "InvalidCalibrationPlan", "/stages", "named term targets require an explicit binding per fit");
                 Check(!CurveInstrumentInternal::HasOvernightContext(stage), "UnsupportedCompoundedOisExecution", "/stages",
                       "single-context ON calibration; legacy tenor staging is not admitted");
+            }
             const auto& first = spec.stages_.front().geometry_;
             for (size_t i = 1; i < spec.stages_.size(); ++i) {
                 const auto& geometry = spec.stages_[i].geometry_;

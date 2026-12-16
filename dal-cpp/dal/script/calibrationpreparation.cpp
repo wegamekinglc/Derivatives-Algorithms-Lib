@@ -72,8 +72,8 @@ namespace Dal {
         ContextCurve_ ContextCurve(const CalibrationPreparationContext_& c, const CalibrationDiagnostic_& d) {
             if (c.curve_)
                 return {c.curve_->evaluationDate_, c.curve_->currency_, ObjectData(*c.curve_)};
-            Check(c.candidateCurves_ && c.candidateCurves_->HasOvernightContext() && !c.model_, "CalibrationContextMismatch", "/context",
-                  "explicit curve snapshot or deterministic native ON context", "", d);
+            Check(c.candidateCurves_ && c.candidateCurves_->HasExplicitDomains() && !c.model_, "CalibrationContextMismatch", "/context",
+                  "explicit curve snapshot or deterministic native ON or term context", "", d);
             const auto& definition = c.candidateCurves_->Definition();
             return {definition.anchorDate_, definition.ccy_, Obj({{"candidate_curves", Str(c.candidateCurves_->Identity())}})};
         }
@@ -821,12 +821,27 @@ namespace Dal {
                       "one unconditional payment per frozen OIS row", "", GeneralSource(node, source));
             });
         }
+        void GuardTerm(const CalibrationInstrument_& instrument,
+                       const CalibrationPreparationContext_& context,
+                       const CalibrationEvaluationOptions_& options,
+                       const CalibrationDiagnostic_& d) {
+            const bool term = Bytes(instrument.Definition()->Spec().header_.conventionSet_) == "dal.term-rates/1";
+            Check(term == (context.candidateCurves_ && context.candidateCurves_->HasTermContext()), "CalibrationContextMismatch", "/context",
+                  "matching term convention and bound market", "", d);
+            if (term) {
+                Check(!context.curve_ && !context.model_ && !context.xccy_ && !context.compoundedOis_, "CalibrationContextMismatch", "/context",
+                      "standalone term market", "", d);
+                Check(options.evaluation_ != CalibrationEvaluation_::Value_::ScriptMC, "UnsupportedFastEvaluator", "/options/evaluation",
+                      "deterministic term coupons", "", d);
+            }
+        }
         Preparation_ LowerForExecution(const ScriptProduct_* product,
                                        const CalibrationInstrument_& instrument,
                                        const CalibrationMeasureSpec_& measure,
                                        const CalibrationPreparationContext_& context,
                                        const CalibrationEvaluationOptions_& options,
                                        const CalibrationDiagnostic_& d) {
+            GuardTerm(instrument, context, options, d);
             GuardCompounded(*product, context, options, d);
             if (context.xccy_ || options.evaluation_ != CalibrationEvaluation_::Value_::ScriptMC ||
                 measure.kind_ != CalibrationMeasureKind_::Value_::Price) {

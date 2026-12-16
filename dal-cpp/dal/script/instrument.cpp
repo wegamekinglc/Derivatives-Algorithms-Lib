@@ -92,7 +92,9 @@ namespace Dal {
             Token(header.payCurrency_, DEF_ERROR, "/header/pay_currency");
             Check(header.resultCurrency_ == header.payCurrency_ && header.collateralCurrency_ == header.payCurrency_, DEF_ERROR, "/header",
                   "matching pay/result/collateral currencies");
-            Check(header.collateralType_ == CollateralType_::Value_::OIS, DEF_ERROR, "/header/collateral_type", "OIS");
+            const bool term = Bytes(header.conventionSet_) == "dal.term-rates/1";
+            Check(header.collateralType_ == CollateralType_::Value_::OIS || (term && header.collateralType_ == CollateralType_::Value_::GC),
+                  DEF_ERROR, "/header/collateral_type", "OIS or explicit term GC");
             Check(Bytes(header.receiver_) == "PAY", DEF_ERROR, "/header/receiver", "PAY", header.receiver_);
             Check(Bytes(header.notionalParameter_) == "N", DEF_ERROR, "/header/notional_parameter", "N", header.notionalParameter_);
             Check(header.settlement_ == ScriptSettlement_::Value_::AtEvent, DEF_ERROR, "/header/settlement", "AtEvent");
@@ -100,7 +102,8 @@ namespace Dal {
                   "/header/valuation_cashflows", "IncludeUnsettledAtValuation");
             Text(header.discountRoute_, DEF_ERROR, "/header/discount_route");
             Check(!header.discountRoute_.empty(), DEF_ERROR, "/header/discount_route", "a nonempty explicit route");
-            Check(Bytes(header.conventionSet_) == "dal.fixed-dates/1", DEF_ERROR, "/header/convention_set", "dal.fixed-dates/1");
+            Check(term || Bytes(header.conventionSet_) == "dal.fixed-dates/1", DEF_ERROR, "/header/convention_set",
+                  "dal.fixed-dates/1 or dal.term-rates/1");
         }
         std::map<std::string, double> SourceDefaults(const ScriptInstrumentSource_& source) {
             Check(source.settings_.defaultIndex_.empty() && source.settings_.regressionFeatures_.empty(), DEF_ERROR, "/source/settings",

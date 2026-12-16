@@ -18,6 +18,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-16
 
+- Price [named term coupons and same-tenor basis](docs/yield-curves/term-projection-keys.md)
+  by collateral agreement in C++. Script evaluation and AADET distinguish
+  independent, shared and spread-based curves down to quote DV01.
 - Allow [two-tenor basis quotes in joint curve calibration](docs/yield-curves/joint-quote-risk.md#three-curve-basis-example)
   with analytic and bumped derivatives. Compare native quote DV01 with a
   three-stage Script Engine refit in `joint_basis_script`.
@@ -29,6 +32,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 - Add [strict curve routing](docs/ccy-curves/pricing-calibration.md#strict-curve-routing)
   to explicit C++, Python and Excel curve blocks. Pricing, calibration and
   native AAD can require exact collateral and projection tenor bindings.
+- Compound ordinary OIS trades over business-day intervals. One fixing can
+  cover multiple calendar days. [Export the same trade to the Script Engine](docs/ccy-curves/compounded-ois.md#convert-an-ois-trade)
+  for pricing, calibration and AAD risk in C++.
 
 ## 2026-12-13
 

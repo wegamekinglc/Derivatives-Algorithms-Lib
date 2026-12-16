@@ -37,6 +37,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 |------------------------------------------------------------------------|---------------------------------|---------------------------------------------------------------------------|
 | [curve_calibration](curves/curve_calibration/)                         | `curve_calibration`             | Single- and multi-curve construction and instrument repricing             |
 | [compounded_ois](curves/compounded_ois/)                               | `compounded_ois`                | Four modes, same-source calibration, Price/ParRate, AAD/FD and quote DV01 |
+| [ois_trade_script](curves/ois_trade_script/)                           | `ois_trade_script`              | Convert an OIS with a holiday and a published fixing, verify AADET deltas |
 | [euribor3m_curve](curves/euribor3m_curve/)                             | `euribor3m_curve`               | Euribor 3M curve construction                                             |
 | [interpolate_curve](curves/interpolate_curve/)                         | `interpolate_curve`             | Compare log-discount interpolation schemes                                |
 | [joint_multi_curve_calibration](curves/joint_multi_curve_calibration/) | `joint_multi_curve_calibration` | Joint multi-curve calibration                                             |
@@ -45,6 +46,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [overnight_future](curves/overnight_future/)                           | `overnight_future`              | Average and compounded settlement, script margin and AADET risk           |
 | [quote_risk](curves/quote_risk/)                                       | `quote_risk`                    | Single-curve quote risk and coordinate reporting                          |
 | [strict_curve_routing](curves/strict_curve_routing/)                   | `strict_curve_routing`          | Explicit USD and EUR routes, script par spread and native AAD             |
+| [term_projection_keys](curves/term_projection_keys/)                   | `term_projection_keys`          | Two USD 3M indices, collateral agreements, script pricing and quote DV01   |
 | [underdetermined](curves/underdetermined/)                             | `underdetermined`               | Yield-curve calibration with underdetermined search                       |
 | [xccy_curve_calibration](curves/xccy_curve_calibration/)               | `xccy_curve_calibration`        | Staged cross-currency basis calibration                                   |
 | [xccy_mtm_calibration](curves/xccy_mtm_calibration/)                   | `xccy_mtm_calibration`          | Joint domestic, foreign and resettable cross-currency calibration         |

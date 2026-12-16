@@ -147,6 +147,10 @@ add_library(DAL::cpp ALIAS dal_cpp)
 # Propagate C++17 to consumers (dal-public, examples, tests).
 target_compile_features(dal_cpp PUBLIC cxx_std_17)
 
+if(BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(dal_cpp PUBLIC DAL_AAD_SHARED_TLS)
+endif()
+
 foreach(diagnostic_option IN ITEMS DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS DAL_ENABLE_AAD_PROFILING)
     if(${diagnostic_option})
         target_compile_definitions(dal_cpp PUBLIC ${diagnostic_option})
@@ -255,6 +259,14 @@ install(FILES
 # ---------------------------------------------------------------------------
 if(DAL_CPP_BUILD_TESTS)
     include(GoogleTest)
+
+    if(BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(dal_cpp_hidden_recording_tests test-support/test_hidden_recording.cpp tests/test_main.cpp)
+        target_link_libraries(dal_cpp_hidden_recording_tests PRIVATE dal_cpp gtest)
+        set_target_properties(dal_cpp_hidden_recording_tests PROPERTIES CXX_VISIBILITY_PRESET hidden)
+        dal_apply_platform_options(dal_cpp_hidden_recording_tests)
+        gtest_discover_tests(dal_cpp_hidden_recording_tests)
+    endif()
 
     file(GLOB_RECURSE TEST_FILES CONFIGURE_DEPENDS
         "${PROJECT_SOURCE_DIR}/tests/*.hpp"

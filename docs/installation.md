@@ -168,6 +168,13 @@ links `DAL::public` independently of core benchmark targets. See the
 
 ### Native AAD configuration
 
+On Linux, a shared DAL core owns one default AADET tape per thread. Link each
+extension to the same `DAL::cpp` target so that inline arithmetic and calls
+into the library use the same recording. The target propagates
+`DAL_AAD_SHARED_TLS` to consumers, including installed ones. If you compile
+outside CMake, define this macro for every consumer of the Linux shared core
+and leave it undefined for static builds and other platforms.
+
 `DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS=ON` enables native active-number lifetime
 checks and changes diagnostic number/node layouts. Its compile definition is propagated to linked
 and installed consumers through the exported targets; do not combine headers
