@@ -37,8 +37,13 @@ namespace Dal::AAD {
     constexpr size_t DATA_SIZE = 65536;
 
     namespace NativeThread {
+#if defined(DAL_AAD_SHARED_TLS)
+        extern thread_local bool eventValidationRequired;
+        extern thread_local Tape_* retainedTape;
+#else
         inline thread_local bool eventValidationRequired = false;
         inline thread_local Tape_* retainedTape = nullptr;
+#endif
 #if defined(__GNUC__) || defined(__clang__)
         __attribute__((const))
 #endif
@@ -92,6 +97,9 @@ namespace Dal::AAD {
 
     private:
         struct ThreadDefault_ {};
+#if defined(DAL_AAD_SHARED_TLS)
+        static Tape_* DefaultForThread();
+#endif
         // Keep one-time block allocation out of each inlined recording loop.
 #if defined(__GNUC__) || defined(__clang__)
         __attribute__((cold, noinline))

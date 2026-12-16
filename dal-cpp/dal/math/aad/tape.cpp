@@ -11,6 +11,15 @@
 #include <dal/math/aad/tape.hpp>
 
 namespace Dal::AAD {
+#if defined(DAL_AAD_SHARED_TLS)
+    thread_local bool NativeThread::eventValidationRequired = false;
+    thread_local Tape_* NativeThread::retainedTape = nullptr;
+
+    Tape_* Tape_::DefaultForThread() {
+        thread_local Tape_ tape(ThreadDefault_{});
+        return &tape;
+    }
+#endif
 
     TapNode_* Number_::CreatePassiveConstantNode(Tape_* tape) {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
