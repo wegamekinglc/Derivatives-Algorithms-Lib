@@ -1,0 +1,88 @@
+#include <gtest/gtest.h>
+
+#include <dal-public/src/curvedata.hpp>
+#include <dal-public/src/models.hpp>
+#include <dal-public/src/portfolioscenarios.hpp>
+
+using namespace Dal;
+
+namespace {
+    const Date_ TODAY(2025, 1, 15), END(2026, 1, 15);
+
+    ScenarioPortfolio_ Portfolio() {
+        ScenarioPortfolio_ result;
+        result.market_.valuationTime_ = DateTime_(TODAY, 9);
+        result.market_.resultCurrency_ = Ccy_("USD");
+        result.market_.curveComponents_["usd"] = DiscountLogDFNew("usd", "USD", {TODAY, END}, {0.0, -0.02});
+        RateLegConvention_ leg;
+        leg.paymentFrequency_ = PeriodLength_("1M");
+        leg.businessDayConvention_ = leg.paymentConvention_ = BizDayConvention_("Unadjusted");
+        RateIndexConvention_ index;
+        index.forecastTenor_ = leg.paymentFrequency_;
+        const FixedFloatTradeTerms_ terms{100'000.0, 0.05, true, leg, leg, index, {"USD-1M", 11, 0}, "usd", "usd"};
+        result.swaps_.push_back({"swap", RateInstrumentType_("IRS"), TODAY, Date_(2025, 1, 30), Date_(2025, 4, 30), Ccy_("USD"),
+                                 IrsTradeTerms_{terms}});
+        result.options_.push_back({"put", Ccy_("USD"), {OptionType_("PUT"), 100.0, {END}}, NewBSModelData("BS", 100.0, 0.2, 0.05, 0.0)});
+        return result;
+    }
+} // namespace
+
+TEST(PortfolioScenarioTest, TestRevalueInOrderAndReconcile) {
+    const auto portfolio = Portfolio();
+    const Vector_<ScenarioShift_> shifts = {SpotShift_{"put", 1.0, 10.0}, LogDiscountShift_{"usd", END, -0.01}, SpotShift_{"put", 0.8, 0.0}};
+    const auto report = RevaluePortfolio(portfolio, shifts);
+    ASSERT_FALSE(report.firstOrder_);
+    ASSERT_FALSE(report.recalibrated_);
+    ASSERT_FALSE(report.retrained_);
+    ASSERT_EQ(report.steps_.size(), 3u);
+    ASSERT_DOUBLE_EQ(report.steps_[1].before_, -0.02);
+    ASSERT_DOUBLE_EQ(report.steps_[2].before_, 110.0);
+    ASSERT_DOUBLE_EQ(report.steps_[2].after_, 88.0);
+    ASSERT_EQ(report.trades_.size(), 2u);
+    const auto& swap = report.trades_[0];
+    const auto& option = report.trades_[1];
+    ASSERT_TRUE(swap.change_) << swap.error_;
+    ASSERT_TRUE(option.change_) << option.error_;
+    auto bumped = portfolio.market_;
+    bumped.curveComponents_["usd"] = DiscountLogDFNew("usd", "USD", {TODAY, END}, {0.0, -0.03});
+    ASSERT_NEAR(*swap.value_, PriceRateTrade(portfolio.swaps_[0], bumped).pv_, 1e-9);
+    ASSERT_DOUBLE_EQ(*swap.base_, PriceRateTrade(portfolio.swaps_[0], portfolio.market_).pv_);
+    ASSERT_GT(*option.change_, 0.0);
+    ASSERT_DOUBLE_EQ(report.changesByCurrency_.at("USD"), *swap.change_ + *option.change_);
+    const auto replay = RevaluePortfolio(report.base_, {shifts[2], shifts[0]});
+    ASSERT_DOUBLE_EQ(replay.steps_[1].after_, 90.0);
+    ASSERT_LT(*replay.trades_[1].value_, *option.value_);
+    ASSERT_DOUBLE_EQ(*replay.trades_[0].change_, 0.0);
+}
+
+TEST(PortfolioScenarioTest, TestFirstOrderMatchesSmallFullRevaluation) {
+    const auto portfolio = Portfolio();
+    const Vector_<ScenarioShift_> shifts = {SpotShift_{"put", 1.0, -1e-4}, LogDiscountShift_{"usd", END, -1e-7}};
+    const auto estimate = EstimatePortfolioChange(portfolio, shifts);
+    const auto full = RevaluePortfolio(portfolio, shifts);
+    ASSERT_TRUE(estimate.firstOrder_);
+    ASSERT_EQ(estimate.trades_.size(), 2u);
+    for (size_t i = 0; i < 2; ++i) {
+        ASSERT_TRUE(estimate.trades_[i].change_) << estimate.trades_[i].error_;
+        ASSERT_TRUE(full.trades_[i].change_) << full.trades_[i].error_;
+        ASSERT_NEAR(*estimate.trades_[i].change_, *full.trades_[i].change_, 1e-8);
+    }
+}
+
+TEST(PortfolioScenarioTest, TestIsolateFailuresAndRejectInvalidShifts) {
+    auto portfolio = Portfolio();
+    portfolio.options_[0].currency_ = Ccy_("EUR");
+    portfolio.swaps_[0].startDate_ = Date_(2024, 12, 30);
+    const auto report = RevaluePortfolio(portfolio, {SpotShift_{"put", 0.95, 0.0}});
+    ASSERT_FALSE(report.trades_[0].change_);
+    ASSERT_FALSE(report.trades_[0].error_.empty());
+    ASSERT_TRUE(report.trades_[1].change_);
+    ASSERT_EQ(report.changesByCurrency_.count("USD"), 0u);
+    ASSERT_EQ(report.changesByCurrency_.count("EUR"), 1u);
+    portfolio.options_[0].currency_ = Ccy_("USD");
+    ASSERT_TRUE(RevaluePortfolio(portfolio, {}).changesByCurrency_.empty());
+    ASSERT_THROW((void)RevaluePortfolio(portfolio, {LogDiscountShift_{"usd", TODAY, 0.01}}), Exception_);
+    ASSERT_THROW((void)RevaluePortfolio(portfolio, {SpotShift_{"unknown", 1.0, 0.01}}), Exception_);
+    portfolio.options_[0].id_ = "swap";
+    ASSERT_THROW((void)RevaluePortfolio(portfolio, {}), Exception_);
+}

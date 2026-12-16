@@ -170,6 +170,35 @@ Physical delivery returns the script engine's named first derivatives.
 Inspection covers structural compatibility. Fixing availability, solver
 budgets and numerical stability are checked during valuation.
 
+### Portfolio changes under market shocks
+
+Use `dal-public/src/portfolioscenarios.hpp` with a `ScenarioPortfolio_`
+containing single-currency IRS trades, European equity options or both.
+The rate market supplies the common valuation time. Each option has its
+own Black-Scholes model and reporting currency. Trade IDs must be unique.
+
+```cpp
+const Dal::Vector_<Dal::ScenarioShift_> shifts{
+    Dal::SpotShift_{"put", 0.95, 0.0},
+    Dal::LogDiscountShift_{"usd", Dal::Date_(2028, 9, 28), -0.001}};
+const auto estimate = Dal::EstimatePortfolioChange(portfolio, shifts);
+const auto full = Dal::RevaluePortfolio(portfolio, shifts);
+```
+
+Each call starts with the supplied market. Spot shifts multiply the target
+option's current spot then add a cash amount. Curve shifts add to a dated,
+non-anchor log discount factor on a standalone `DiscountLogDF_` component.
+The curve key controls which IRS legs are affected. Cross-asset correlations,
+curve recalibration and exercise-policy training are outside this interface.
+
+`EstimatePortfolioChange` applies the base Delta and native IRS node
+gradients to the net input moves. `RevaluePortfolio` prices the shifted
+contracts in full. Both reports keep the base portfolio, ordered shifts,
+before and after values, calculation mode and per-trade results. An invalid
+shock rejects the request. A pricing failure leaves the affected trade's
+change absent and excludes that currency's total. Other currencies remain
+available without FX conversion.
+
 ### Explicit compounded OIS
 
 The [calling guide](ccy-curves/compounded-ois.md) includes the executable facade
