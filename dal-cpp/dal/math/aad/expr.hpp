@@ -19,8 +19,14 @@ namespace Dal::AAD {
     } // namespace ForwardOverReverseDetail
 
     FORCE_INLINE Tape_* Tape() {
+#if defined(DAL_AAD_SHARED_TLS)
+        // Each module caches a pointer. The shared core owns the only tape on this thread.
+        thread_local Tape_* const current = Tape_::DefaultForThread();
+        return current;
+#else
         thread_local Tape_ tape(Tape_::ThreadDefault_{});
         return &tape;
+#endif
     }
 
     template <class E_> struct Expression_ {

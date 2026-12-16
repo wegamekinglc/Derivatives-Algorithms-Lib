@@ -6,6 +6,7 @@ using namespace Dal;
 
 TEST(AADHiddenConsumerTest, TestInlineArithmeticAndSharedRecordingUseOneTape) {
     AAD::RecordingScope_ recording;
+    ASSERT_EQ(AAD::NativeThread::retainedTape, AAD::Tape());
     AAD::Number_ input;
     recording.RegisterInput(input, 3.);
     recording.StartRecording();
