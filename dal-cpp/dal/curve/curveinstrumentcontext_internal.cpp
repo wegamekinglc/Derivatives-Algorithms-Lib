@@ -5,6 +5,7 @@
 #include <dal/calibration/validation_internal.hpp>
 #include <dal/curve/compoundedois_internal.hpp>
 #include <dal/curve/curveinstrumentcontext_internal.hpp>
+#include <dal/curve/termcurves_internal.hpp>
 #include <dal/storage/json.hpp>
 #include <dal/storage/legacyidentity_internal.hpp>
 
@@ -39,8 +40,8 @@ namespace Dal::CurveInstrumentInternal {
                std::any_of(spec.market_.routes_.begin(), spec.market_.routes_.end(),
                            [](const auto& route) { return route.overnight_ || route.useTargetCurve_; });
     }
-    CurveInstrumentCalibrationSpec_ FreezeOvernightContext(CurveInstrumentCalibrationSpec_ spec) {
-        if (!HasOvernightContext(spec))
+    CurveInstrumentCalibrationSpec_ FreezeMarketContext(CurveInstrumentCalibrationSpec_ spec) {
+        if (!spec.market_.term_ && !HasOvernightContext(spec))
             return spec;
         spec.geometry_.baseCurve_ = CopyCurve(spec.geometry_.baseCurve_);
         for (auto& [key, curve] : spec.market_.discountCurves_)
@@ -85,6 +86,13 @@ namespace Dal::CurveInstrumentInternal {
             result.object_["target_overnight_route"] = Str(g.targetOvernightRoute_);
         return result;
     }
+    static Json_ TermJson(const TermCurveBindings_& term) {
+        auto entries = Json_::Array();
+        for (const auto& [key, entry] : term.entries_)
+            entries.array_.push_back(
+                Obj({{"route", Str(String_(key))}, {"background", CurveJson(entry.background_)}, {"factor", CurveJson(entry.factor_)}}));
+        return Obj({{"target", Str(term.targetRoute_)}, {"entries", entries}});
+    }
     Json_ MarketJson(const CurveInstrumentMarket_& market) {
         auto discounts = Json_::Array(), forwards = Json_::Array(), overnight = Json_::Array();
         for (const auto& [key, curve] : market.discountCurves_)
@@ -108,6 +116,8 @@ namespace Dal::CurveInstrumentInternal {
                             })}});
         if (!market.overnightCurves_.empty())
             result.object_["overnight"] = overnight;
+        if (market.term_)
+            result.object_["term"] = TermJson(*market.term_);
         return result;
     }
     Json_ ValuationJson(const Script::ScriptValuationSettings_& valuation) {
@@ -207,3 +217,10 @@ namespace Dal::CurveInstrumentInternal {
         return Fingerprint(Obj({{"rows", Num(metric.Rows())}, {"columns", Num(metric.Cols())}, {"values", values}}));
     }
 } // namespace Dal::CurveInstrumentInternal
+
+void Dal::TermCurveBindings_::Freeze() {
+    for (auto& [key, entry] : entries_) {
+        entry.background_ = CurveInstrumentInternal::CopyCurve(entry.background_);
+        entry.factor_ = CurveInstrumentInternal::CopyCurve(entry.factor_);
+    }
+}
