@@ -1083,6 +1083,12 @@ namespace Dal::Script {
         }
     } // namespace
 
+    void ValidateAmcPricingModel(const AmcSource_& source, const Handle_<ModelData_>& model, const Date_& evaluationDate) {
+        ScriptValuationSettings_ settings;
+        settings.evaluationDate_ = evaluationDate;
+        ValidateModel(*MakeGsr<double>(model), source, settings);
+    }
+
     SimResults_ MCAmericanCashflowSimulation(const ScriptProductData_& data,
                                              const AmcSource_& source,
                                              const Handle_<ModelData_>& modelData,
