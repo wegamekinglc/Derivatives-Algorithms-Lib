@@ -169,6 +169,21 @@ TEST(GSRCurveRiskTest, TestSubsecondValuationAndFixingChangesRejectStaleSourceAn
     }
 }
 
+TEST(GSRCurveRiskTest, TestEqualProjectionValuesDoNotPermitSwappedRoutes) {
+    CurveInput_ input;
+    const auto curve = input.Snapshot();
+    const String_ a = "TERM.USD.OIS.CSA1.IR:USD,TERM,A,3M", b = "TERM.USD.OIS.CSA1.IR:USD,TERM,B,3M";
+    Matrix_<> projections(2, 3);
+    for (int i = 0; i < 3; ++i)
+        projections(0, i) = projections(1, i) = curve.discountLogDF_[i];
+    const GSRCurveData_ named("named", curve.evaluationDate_, "USD", curve.nodeDates_, curve.discountLogDF_, {a, b}, projections);
+    input.market_.curveComponents_[a] = input.market_.curveComponents_.at("discount");
+    input.market_.curveComponents_[b] = input.market_.curveComponents_.at("discount");
+    const auto provenance = input.Provenance();
+    ASSERT_NO_THROW((void)BuildGSRCurveQuoteRisk(named, input.market_, provenance, "discount", {a, b}));
+    ASSERT_THROW((void)BuildGSRCurveQuoteRisk(named, input.market_, provenance, "discount", {b, a}), Exception_);
+}
+
 TEST(GSRCurveRiskTest, TestSnapshotQuoteJacobianMatchesIndependentDepositFormula) {
     const CurveInput_ input;
     const auto snapshot = input.Snapshot();

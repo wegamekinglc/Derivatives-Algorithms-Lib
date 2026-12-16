@@ -49,6 +49,7 @@ namespace Dal {
         void AddProjection(const TermCollateral_& csa, const TermIndex_& index, const Handle_<DiscountCurve_>& curve);
         void AddSpreadProjection(const TermCollateral_& csa, const TermIndex_& index, const TermIndex_& base, const Handle_<DiscountCurve_>& spread);
         [[nodiscard]] double Discount(const TermCollateral_& csa, const Date_& from, const Date_& to) const;
+        [[nodiscard]] double ProjectionFactor(const TermCollateral_& csa, const TermIndex_& index, const Date_& from, const Date_& to) const;
         [[nodiscard]] double Forward(const TermCollateral_& csa, const Index::TermRate_& rate) const;
         [[nodiscard]] double Price(const TermCoupon_& coupon, const Script::ScriptValuationSettings_& valuation) const;
 

@@ -89,12 +89,17 @@ namespace Dal {
         return Market(csa).discount_.Factor(from, to);
     }
 
-    double TermCurveBook_::Forward(const TermCollateral_& csa, const Index::TermRate_& rate) const {
-        const auto& projection = Find(csa, rate.index_);
-        double df = projection.curve_.Factor(rate.start_, rate.end_);
+    double TermCurveBook_::ProjectionFactor(const TermCollateral_& csa, const TermIndex_& index, const Date_& from, const Date_& to) const {
+        const auto& projection = Find(csa, index);
+        double df = projection.curve_.Factor(from, to);
         if (projection.base_.handle_)
-            df *= projection.base_.Factor(rate.start_, rate.end_);
+            df *= projection.base_.Factor(from, to);
         REQUIRE(std::isfinite(df) && df > 0., "Invalid composite term factor");
+        return df;
+    }
+
+    double TermCurveBook_::Forward(const TermCollateral_& csa, const Index::TermRate_& rate) const {
+        const double df = ProjectionFactor(csa, rate.index_, rate.start_, rate.end_);
         const double forward = (1. / df - 1.) / rate.basis_(rate.start_, rate.end_, nullptr);
         REQUIRE(std::isfinite(forward), "Expected a finite term forward");
         return forward;

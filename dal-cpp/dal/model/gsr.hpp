@@ -16,6 +16,7 @@
 #include <dal/currency/currencydata.hpp>
 #include <dal/curve/logdfinterp.hpp>
 #include <dal/indice/index/ir.hpp>
+#include <dal/indice/index/termrate.hpp>
 #include <dal/indice/indexparse.hpp>
 #include <dal/math/aad/accumulate.hpp>
 #include <dal/model/gsrmultidata.hpp>
@@ -92,9 +93,9 @@ namespace Dal::AAD {
         Vector_<Vector_<Bond_>> bonds_;
         Vector_<Vector_<Bond_>> discountBonds_;
         Vector_<bool> reuseBonds_;
-        Vector_<int> basisMonths_;
+        Vector_<size_t> basisSlots_;
 
-        [[nodiscard]] bool IsBasisFactor(size_t factor) const { return !basisMonths_.empty() && basisMonths_[factor] != 0; }
+        [[nodiscard]] bool IsBasisFactor(size_t factor) const { return !basisSlots_.empty() && basisSlots_[factor] != 0; }
 
         [[nodiscard]] double Time(const Date_& date) const {
             REQUIRE(date >= evaluationDate_, "InvalidGSRDate: date precedes evaluation date");
@@ -113,12 +114,14 @@ namespace Dal::AAD {
         [[nodiscard]] T_ LogDF(double time) const { return LogDF(time, discountLogDF_); }
         [[nodiscard]] T_ LogDF(const Date_& date) const { return LogDF(Time(date)); }
 
-        [[nodiscard]] const Vector_<T_>& Projection(const String_& tenor) const {
-            const int months = PeriodLength_(tenor).Months();
-            for (size_t i = 0; i < projectionTenors_.size(); ++i)
-                if (PeriodLength_(projectionTenors_[i]).Months() == months)
-                    return projectionLogDF_[i];
-            return discountLogDF_;
+        [[nodiscard]] const Vector_<T_>& Projection(size_t slot) const {
+            return slot ? projectionLogDF_[slot - 1] : discountLogDF_;
+        }
+
+        [[nodiscard]] String_ TermRoute(const TermIndex_& index) const {
+            REQUIRE(GSRProjection::Named(projectionTenors_), "Named term observations require a GSR term snapshot");
+            const auto& first = projectionTenors_.front();
+            return first.substr(0, first.rfind('.') + 1) + index.FixingKey();
         }
 
         [[nodiscard]] static size_t PieceAt(const Vector_<>& times, double time) {
@@ -319,13 +322,14 @@ namespace Dal::AAD {
         PrepareLibor(const Date_& start, const Date_& maturity, const String_& tenor, const DayBasis_& basis, const F_& prepareBond) const {
             const double accrual = basis(start, maturity, nullptr);
             REQUIRE(accrual > 0.0 && start < maturity, "InvalidGSRObservation: invalid Libor accrual");
-            const auto& projection = Projection(tenor);
+            const size_t slot = GSRProjection::Slot(projectionTenors_, tenor);
+            const auto& projection = Projection(slot);
             const T_ scale = Dal::exp(LogDF(Time(start), projection) - LogDF(Time(maturity), projection) - LogDF(start) + LogDF(maturity));
             int basisSlot = -1;
-            if (!basisMonths_.empty()) {
-                const auto it = std::find(basisMonths_.begin(), basisMonths_.end(), PeriodLength_(tenor).Months());
-                if (it != basisMonths_.end())
-                    basisSlot = static_cast<int>(it - basisMonths_.begin());
+            if (slot && !basisSlots_.empty()) {
+                const auto it = std::find(basisSlots_.begin(), basisSlots_.end(), slot);
+                if (it != basisSlots_.end())
+                    basisSlot = static_cast<int>(it - basisSlots_.begin());
             }
             return {prepareBond(start, basisSlot), prepareBond(maturity), scale, accrual};
         }
@@ -358,6 +362,9 @@ namespace Dal::AAD {
                 const Date_ start = df->StartDate(eventTime), maturity = df->Maturity(eventTime);
                 REQUIRE(start >= sampleDate && maturity > start, "InvalidGSRObservation: invalid discount interval");
                 return DiscountObservation_{prepareBond(start), prepareBond(maturity)};
+            } else if (const auto* term = dynamic_cast<const Index::TermRate_*>(index.get())) {
+                REQUIRE(term->start_ >= sampleDate, "InvalidGSRObservation: term accrual starts before observation");
+                return PrepareLibor(term->start_, term->end_, TermRoute(term->index_), term->basis_, prepareBond);
             } else if (const auto* libor = dynamic_cast<const Index::Libor_*>(index.get())) {
                 const Date_ start = libor->StartDate(eventTime);
                 const Date_ maturity = Date::NominalMaturity(start, libor->tenor_.Period(), libor->ccy_);
@@ -847,7 +854,7 @@ namespace Dal::AAD {
                 gTimes_ = other.gTimes_;
                 hTimes_ = other.hTimes_;
                 factorNames_ = other.factorNames_;
-                basisMonths_ = other.basisMonths_;
+                basisSlots_ = other.basisSlots_;
                 correlations_ = other.correlations_;
                 factorLower_ = other.factorLower_;
                 factorLowerInverse_ = other.factorLowerInverse_;
@@ -883,12 +890,19 @@ namespace Dal::AAD {
                    data.vol_->correlations_,
                    false) {}
         explicit GSR_(const GSRBasisModelData_& data) : GSR_(*data.gaussian_) {
-            basisMonths_ = data.basisMonths_;
+            basisSlots_.Resize(factorNames_.size());
+            for (size_t i = 0; i < data.tenors_.size(); ++i) {
+                const auto factor = std::find(factorNames_.begin(), factorNames_.end(), data.basisFactors_[i]);
+                REQUIRE(factor != factorNames_.end(), "Missing GSR basis factor");
+                basisSlots_[factor - factorNames_.begin()] = GSRProjection::Slot(projectionTenors_, data.tenors_[i]);
+            }
             SetParameterPointers();
         }
 
         [[nodiscard]] T_ InitialLogDiscount(double time) const { return LogDF(time); }
-        [[nodiscard]] T_ InitialLogProjection(double time, const String_& tenor) const { return LogDF(time, Projection(tenor)); }
+        [[nodiscard]] T_ InitialLogProjection(double time, const String_& tenor) const {
+            return LogDF(time, Projection(GSRProjection::Slot(projectionTenors_, tenor)));
+        }
         [[nodiscard]] Matrix_<T_> GaussianVariance(double time) const { return StateVariance(0.0, time); }
         [[nodiscard]] Vector_<T_> GaussianBondLoading(double expiry, double maturity) const { return BondLoading(expiry, maturity); }
         [[nodiscard]] Vector_<T_> FactorVolatilities(double time) const {
@@ -938,8 +952,8 @@ namespace Dal::AAD {
                 discountLogDF_[0] = T_(0.0);
                 for (auto& projection : projectionLogDF_)
                     projection[0] = T_(0.0);
-                for (size_t factor = 0; factor < basisMonths_.size(); ++factor)
-                    if (basisMonths_[factor])
+                for (size_t factor = 0; factor < basisSlots_.size(); ++factor)
+                    if (basisSlots_[factor])
                         std::fill(hValues_[factor].begin(), hValues_[factor].end(), T_(0.));
             }
         }
@@ -948,7 +962,7 @@ namespace Dal::AAD {
             return NumFactors() == 1 || factorLowerInverse_.Rows() == static_cast<int>(NumFactors());
         }
         void InitHybrid(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) {
-            REQUIRE(basisMonths_.empty(), "InvalidGSRBasis: hybrid stepping does not support tenor basis");
+            REQUIRE(basisSlots_.empty(), "InvalidGSRBasis: hybrid stepping does not support tenor basis");
             InitObservations(timeline, definitions, true);
             double previous = 0.0;
             for (size_t i = 0; i < timeline.size(); ++i) {
@@ -1032,6 +1046,10 @@ namespace Dal::AAD {
         [[nodiscard]] bool SupportsIndex(const Index_& index) const override {
             if (const auto* df = dynamic_cast<const Index::DF_*>(&index))
                 return df->ccy_.String() == currency_;
+            if (GSRProjection::Named(projectionTenors_)) {
+                const auto* term = dynamic_cast<const Index::TermRate_*>(&index);
+                return term && std::find(projectionTenors_.begin(), projectionTenors_.end(), TermRoute(term->index_)) != projectionTenors_.end();
+            }
             if (const auto* libor = dynamic_cast<const Index::Libor_*>(&index))
                 return libor->ccy_.String() == currency_;
             if (const auto* swap = dynamic_cast<const Index::Swap_*>(&index))
@@ -1063,7 +1081,7 @@ namespace Dal::AAD {
         }
         void Init(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) override { InitObservations(timeline, definitions, true); }
         void InitHJM(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) {
-            REQUIRE(basisMonths_.empty(), "InvalidGSRBasis: HJM stepping does not support tenor basis");
+            REQUIRE(basisSlots_.empty(), "InvalidGSRBasis: HJM stepping does not support tenor basis");
             InitObservations(timeline, definitions, false);
         }
 

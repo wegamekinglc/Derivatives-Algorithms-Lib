@@ -28,18 +28,20 @@ namespace Dal {
             const auto& names = vol.factorNames_;
             const auto& projections = gaussian->curve_->projectionTenors_;
             Vector_<int> months(names.size(), 0);
+            Vector_<char> used(projections.size() + 1, 0);
             for (size_t i = 0; i < tenors.size(); ++i) {
                 const auto it = std::find(names.begin(), names.end(), factors[i]);
                 REQUIRE(it != names.end(), "InvalidGSRBasis: unknown factor " + factors[i]);
                 const auto slot = static_cast<size_t>(it - names.begin());
                 REQUIRE(months[slot] == 0, "InvalidGSRBasis: duplicate factor " + factors[i]);
-                const int tenor = PeriodLength_(tenors[i]).Months();
-                REQUIRE(std::find(months.begin(), months.end(), tenor) == months.end(), "InvalidGSRBasis: duplicate tenor " + tenors[i]);
-                REQUIRE(std::any_of(projections.begin(), projections.end(), [&](const auto& t) { return PeriodLength_(t).Months() == tenor; }),
-                        "InvalidGSRBasis: missing projection curve for " + tenors[i]);
+                const auto projection = GSRProjection::Slot(projections, tenors[i]);
+                REQUIRE(projection != 0, "InvalidGSRBasis: missing projection curve for " + tenors[i]);
+                REQUIRE(!used[projection], "InvalidGSRBasis: duplicate tenor " + tenors[i]);
+                used[projection] = 1;
                 for (int k = 0; k < vol.hValues_.Cols(); ++k)
                     REQUIRE(vol.hValues_(static_cast<int>(slot), k) == 0., "InvalidGSRBasis: H must be zero for " + factors[i]);
-                months[slot] = tenor;
+                const auto& key = projections[projection - 1];
+                months[slot] = PeriodLength_(key.substr(key.rfind(',') + 1)).Months();
             }
             REQUIRE(tenors.size() < names.size(), "InvalidGSRBasis: leave at least one OIS factor");
             return months;
