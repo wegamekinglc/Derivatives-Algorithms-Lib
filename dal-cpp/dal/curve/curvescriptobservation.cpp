@@ -4,6 +4,7 @@
 #include <dal/curve/curveinstrumentcalibration.hpp>
 #include <dal/curve/curvescript_internal.hpp>
 #include <dal/indice/index/ir.hpp>
+#include <dal/indice/index/termrate.hpp>
 #include <dal/script/event.hpp>
 #include <dal/time/dateutils.hpp>
 
@@ -44,6 +45,18 @@ namespace Dal::CurveScriptInternal {
             result.route_ = ProjectionRoute(context.currency_, result.tenor_);
             return result;
         }
+        CalibrationCurveObservation_
+        TermGeometry(const Index::TermRate_& term, const CalibrationPreparationContext_& context, CalibrationCurveObservation_ result) {
+            Require(term.index_.currency_ == context.currency_, "CalibrationContextMismatch", result.source_, "same-currency term index");
+            result.projection_ = true;
+            result.fixingKey_ = term.index_.FixingKey();
+            result.route_ = context.discountRoute_ + "." + result.fixingKey_;
+            result.tenor_ = term.index_.tenor_;
+            result.start_ = term.start_;
+            result.end_ = term.end_;
+            result.basis_ = term.basis_;
+            return result;
+        }
         CalibrationCurveObservation_ OvernightGeometry(const Index::OvernightObservationSpec_& on,
                                                        const CalibrationPreparationContext_& context,
                                                        CalibrationCurveObservation_ result) {
@@ -63,6 +76,11 @@ namespace Dal::CurveScriptInternal {
             result.route_ = context.discountRoute_;
             result.fixing_ = node.fixingDate_.value_or(*source.eventDate_);
             result.source_ = source;
+            const auto* term = dynamic_cast<const Index::TermRate_*>(node.index_.get());
+            Require(bool(term) == (context.candidateCurves_ && context.candidateCurves_->HasTermContext()), "CalibrationContextMismatch", source,
+                    "TERM observations with a named term market");
+            if (term)
+                return TermGeometry(*term, context, std::move(result));
             if (const auto* on = dynamic_cast<const Index::Overnight_*>(node.index_.get())) {
                 return OvernightGeometry({on->ccy_, on->fixingKey_, on->route_, on->start_, on->end_, on->rateStart_, on->rateEnd_, on->basis_},
                                          context, std::move(result));
@@ -83,7 +101,7 @@ namespace Dal::CurveScriptInternal {
         }
         double Historical(const CalibrationCurveObservation_& observation, const CalibrationPreparationContext_& context) {
             const auto& source = observation.source_;
-            const auto& key = observation.overnight_ ? observation.fixingKey_ : observation.index_;
+            const auto& key = observation.fixingKey_.empty() ? observation.index_ : observation.fixingKey_;
             const auto value = context.valuation_.fixings_->Find(key, DateTime_(observation.fixing_, 0.));
             if (!value)
                 Fail("MissingFixing", source.field_.value_or(Field(source)), "explicit historical fixing " + key, Date::ToString(observation.fixing_),

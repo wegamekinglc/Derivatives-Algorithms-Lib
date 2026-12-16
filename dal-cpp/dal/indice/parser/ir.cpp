@@ -2,6 +2,7 @@
 #include <dal/platform/strict.hpp>
 
 #include <dal/indice/index/ir.hpp>
+#include <dal/indice/index/termrate.hpp>
 #include <dal/indice/parser/ir.hpp>
 #include <dal/time/dateincrement.hpp>
 #include <dal/time/dateutils.hpp>
@@ -70,8 +71,22 @@ namespace Dal::Index {
             return std::make_unique<Swap_>(Ccy_(values[0]), values[2], start);
         }
 
+        Date_ TermDate(const String_& value) {
+            const auto date = Date::FromString(value);
+            REQUIRE(date.IsValid() && Date::ToString(date) == value, "InvalidIndex: TERM dates require YYYY-MM-DD");
+            return date;
+        }
+
+        std::unique_ptr<Index_> Term(const Vector_<String_>& values) {
+            REQUIRE(values.size() == 7, "InvalidIndex: TERM requires currency, family, tenor, start, end and basis");
+            const TermIndex_ index{Ccy_(values[0]), values[2], PeriodLength_(values[3])};
+            return std::make_unique<TermRate_>(index, TermDate(values[4]), TermDate(values[5]), DayBasis_(values[6]));
+        }
+
         std::unique_ptr<Index_> Bracketed(const Vector_<String_>& values) {
             REQUIRE(values.size() >= 2, "InvalidIndex: incomplete IR index");
+            if (values[1] == "TERM")
+                return Term(values);
             if (values[1] == "ON" || values[1] == "ON2")
                 return OvernightParser(values);
             if (values[1] == "DF")

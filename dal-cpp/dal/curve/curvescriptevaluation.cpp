@@ -36,7 +36,7 @@ namespace Dal {
                       "/compounded_ois", "frozen tables for the requested instrument");
                 spec.compoundedOis_.push_back(request.compoundedOis_);
             }
-            spec = FreezeOvernightContext(std::move(spec));
+            spec = FreezeMarketContext(std::move(spec));
             CurveInstrumentCalibrationOptions_ options;
             options.evaluation_ = request.evaluation_;
             options.jacobianMode_ = request.derivativeMethod_ == CalibrationDerivative_::Value_::AAD
@@ -134,6 +134,24 @@ namespace Dal {
             }
             return result;
         }
+        CurveScriptObservationResult_ TermObservation(const CalibrationCurveObservation_& obs, size_t row, double rate) {
+            const double accrual = obs.basis_(obs.start_, obs.end_, nullptr);
+            return {row,
+                    static_cast<size_t>(obs.source_.sourceRow_.value_or(0)),
+                    static_cast<size_t>(obs.source_.statement_.value_or(0)),
+                    {},
+                    obs.fixingKey_,
+                    obs.route_,
+                    obs.known_ ? "Historical" : "Projection",
+                    DateTime_(obs.fixing_, 0.),
+                    obs.start_,
+                    obs.end_,
+                    obs.start_,
+                    obs.end_,
+                    accrual,
+                    accrual,
+                    rate};
+        }
         Vector_<> ObservationDetails(const CalibrationCurveFamilyDescriptor_& family,
                                      const CandidateCurveProvider_<double>& provider,
                                      CurveScriptEvaluationResult_* result) {
@@ -145,6 +163,8 @@ namespace Dal {
                     auto& row = result->observations_[observation.tableRow_];
                     row.rate_ = rate;
                     row.source_ = observation.known_ ? "Historical" : "Projection";
+                } else if (!observation.fixingKey_.empty()) {
+                    result->observations_.push_back(TermObservation(observation, result->observations_.size(), rate));
                 }
             }
             return rates;
