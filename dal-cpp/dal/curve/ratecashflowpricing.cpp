@@ -15,6 +15,7 @@
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/jointrate.hpp>
+#include <dal/curve/overnightintervals_internal.hpp>
 #include <dal/curve/passivediscountcurve_internal.hpp>
 #include <dal/curve/quoteriskaggregation.hpp>
 #include <dal/curve/quoteriskmapping.hpp>
@@ -277,16 +278,18 @@ namespace Dal {
             for (const auto& period : cashflows->Leg(trade, leg, index.fixingLag_, index.fixingHolidays_)) {
                 if (period.schedule_.paymentDate_ < valuationTime.Date())
                     continue;
-                const auto addObservation = [&](const Date_& accrualStart) {
-                    const DateTime_ time = FixingTime(accrualStart, index, identity);
+                const auto addObservation = [&](const DateTime_& time) {
                     if (time < valuationTime)
                         AddUnique({identity.indexName_, time}, &result->requiredHistoricalFixings_);
                 };
                 if (dailyObservations) {
-                    for (Date_ day = period.schedule_.accrualStart_; day < period.schedule_.accrualEnd_; ++day)
-                        addObservation(day);
+                    const auto first = Holidays::PrevBus(index.fixingHolidays_, period.schedule_.accrualStart_);
+                    if (FixingTime(first, index, identity) >= valuationTime)
+                        continue;
+                    OvernightInternal::ForEach(period.schedule_.accrualStart_, period.schedule_.accrualEnd_, index,
+                                               [&](const auto& row) { addObservation(FixingDateTime(row.rateStart_, identity)); });
                 } else {
-                    addObservation(period.schedule_.accrualStart_);
+                    addObservation(FixingTime(period.schedule_.accrualStart_, index, identity));
                 }
             }
         }
@@ -431,15 +434,15 @@ namespace Dal {
                     couponRate = ResolveRate(period.schedule_, terms.floatIndex_, terms.fixingIdentity_, forecast, market, result);
                 } else {
                     T_ compound(1.0);
-                    for (Date_ day = period.schedule_.accrualStart_; day < period.schedule_.accrualEnd_; ++day) {
+                    OvernightInternal::ForEach(period.schedule_.accrualStart_, period.schedule_.accrualEnd_, terms.floatIndex_, [&](const auto& row) {
                         SchedulePeriod_ daily;
-                        daily.accrualStart_ = day;
-                        daily.accrualEnd_ = day.AddDays(1);
-                        daily.fixingDate_ = FixingDate(day, terms.floatIndex_);
+                        daily.accrualStart_ = daily.fixingDate_ = row.rateStart_;
+                        daily.accrualEnd_ = row.rateEnd_;
                         daily.paymentDate_ = period.schedule_.paymentDate_;
-                        const double accrual = terms.floatIndex_.dayBasis_(day, day.AddDays(1), nullptr);
+                        const double accrual = terms.floatIndex_.dayBasis_(row.start_, row.end_, nullptr);
                         compound *= 1.0 + ResolveRate(daily, terms.floatIndex_, terms.fixingIdentity_, forecast, market, result) * accrual;
-                    }
+                        REQUIRE(std::isfinite(AAD::Value(compound)) && AAD::Value(compound) > 0., "Invalid overnight growth factor");
+                    });
                     couponRate = (compound - 1.0) / period.accrual_.dcf_;
                 }
                 const auto amount = terms.notional_ * couponRate * period.accrual_.dcf_;
@@ -1788,11 +1791,12 @@ namespace Dal {
                 for (const auto& period : periods) {
                     AppendRateStructuralCoupon(period, &capture_->record_);
                     if (overnight) {
-                        capture_->record_.Add(static_cast<size_t>(period.schedule_.accrualEnd_ - period.schedule_.accrualStart_));
-                        for (Date_ day = period.schedule_.accrualStart_; day < period.schedule_.accrualEnd_; ++day) {
-                            Observation(identity.indexName_, FixingTime(day, index, identity));
-                            capture_->record_.Add(index.dayBasis_(day, day.AddDays(1), nullptr));
-                        }
+                        OvernightInternal::ForEach(period.schedule_.accrualStart_, period.schedule_.accrualEnd_, index, [&](const auto& row) {
+                            capture_->record_.Fields(true, row.start_, row.end_, row.rateEnd_, index.dayBasis_(row.start_, row.end_, nullptr),
+                                                     index.dayBasis_(row.rateStart_, row.rateEnd_, nullptr));
+                            Observation(identity.indexName_, FixingDateTime(row.rateStart_, identity));
+                        });
+                        capture_->record_.Add(false);
                     } else {
                         capture_->record_.Add(size_t{1});
                         Observation(identity.indexName_, FixingDateTime(period.schedule_.fixingDate_, identity));
