@@ -1,0 +1,39 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>SpotShift_New</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>SpotShift_New (in Excel: SPOTSHIFT.NEW)</h1>
+Multiply the current spot and then add an amount
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>optionId</td><td>string</td><td></td><td>Scenario option identifier</td></tr>
+<tr><td>multiplier</td><td>number</td><td></td><td>Factor applied to the current spot</td></tr>
+<tr><td>amount</td><td>number</td><td></td><td>Additive spot shift</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>shift</td><td>handle of type StorableScenarioShift</td><td>Spot scenario step</td></tr>
+</table>
+
+
+
+
+
+

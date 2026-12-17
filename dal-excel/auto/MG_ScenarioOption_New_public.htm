@@ -1,0 +1,40 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>ScenarioOption_New</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>ScenarioOption_New (in Excel: SCENARIOOPTION.NEW)</h1>
+Identify a European equity option for portfolio shocks
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>optionId</td><td>string</td><td></td><td>Unique trade identifier</td></tr>
+<tr><td>currency</td><td>string</td><td></td><td>Reporting currency of the trade</td></tr>
+<tr><td>contract</td><td>handle of type StorableEquityVanilla</td><td></td><td>Single exercise date contract</td></tr>
+<tr><td>model</td><td>handle of type ModelData</td><td></td><td>Black-Scholes model</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>option</td><td>handle of type StorableScenarioOption</td><td>Scenario option</td></tr>
+</table>
+
+
+
+
+
+

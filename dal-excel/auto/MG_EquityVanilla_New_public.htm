@@ -1,0 +1,39 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>EquityVanilla_New</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>EquityVanilla_New (in Excel: EQUITYVANILLA.NEW)</h1>
+Create an equity contract with explicit exercise dates
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>optionType</td><td>string</td><td></td><td>CALL or PUT</td></tr>
+<tr><td>strike</td><td>number</td><td></td><td>Positive strike</td></tr>
+<tr><td>exerciseDates</td><td>vector of dates</td><td></td><td>Increasing exercise dates</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>contract</td><td>handle of type StorableEquityVanilla</td><td>Equity contract</td></tr>
+</table>
+
+
+
+
+
+

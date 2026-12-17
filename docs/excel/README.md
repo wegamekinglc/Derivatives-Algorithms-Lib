@@ -13,6 +13,37 @@ publish a handle only after successful construction. See the shared
 [RNG input domains and exhaustion contract](../methodology/monte-carlo/sampling.md#rng-input-domains-and-exhaustion)
 for legal seeds, zero dimensions, path positions and failure behavior.
 
+## Pricing methods and ordered shocks
+
+Use these worksheet functions with existing model, rate market and IRS
+handles. The [pricing rules](../public-api.md#choosing-a-pricing-method)
+and [scenario rules](../public-api.md#portfolio-changes-under-market-shocks)
+apply to the same inputs in C++ and Python.
+
+| Worksheet call | Result |
+| --- | --- |
+| `EQUITYVANILLA.NEW(type, strike, dates)` | Call or put with increasing exercise dates |
+| `PRICINGREQUEST.NEW(contract, model, date, [riskOrder], [paths], [pde])` | Request for an equity contract or a physical exercise script. Defaults are order 0, 65536 paths and native PDE settings |
+| `DA.INSPECTPRICINGMETHODS(request)` | Method, engine, maximum risk order and reason for rejection |
+| `DA.VALUEBYPRICINGMETHOD(request, [method])` | PV and risk rows with engine and risk order. Blank selects the first eligible method |
+| `SCENARIOOPTION.NEW(id, currency, contract, model)` | European equity position |
+| `SCENARIOPORTFOLIO.NEW(market, trades)` | Base portfolio of IRS and scenario option handles |
+| `SPOTSHIFT.NEW(id, multiplier, amount)` | Multiply the spot then add the amount |
+| `LOGDISCOUNTSHIFT.NEW(key, date, amount)` | Change a log discount node |
+| `DA.ESTIMATEPORTFOLIOCHANGE(portfolio, [shifts])` | First-order report |
+| `DA.REVALUEPORTFOLIO(portfolio, [shifts])` | Full revaluation report |
+| `SCENARIOREPORT.GET(report, table)` | Spill `Steps`, `Trades`, `Totals` or `Settings` with headers |
+
+For example, with a portfolio handle in B3 and shifts in B4:B5, enter
+`=DA.REVALUEPORTFOLIO(B3,B4:B5)` in B6 and
+`=SCENARIOREPORT.GET(B6,"Trades")` in B8. A failed trade has an empty
+change and an error message. Its currency is omitted from `Totals`.
+
+For [named GSR projections](../models/gaussian-short-rate.md#named-term-projections),
+create each row with `GSRTERMPROJECTION.NEW(family, tenor, curve, [baseFamily], [baseTenor])`.
+Pass the handles to `DA.SNAPSHOTGSRTERMCURVES(name, collateralType, agreement, discount, projections, nodes)`.
+The resulting curve handle can be passed to a GSR model constructor.
+
 ## Explicit compounded OIS
 
 The [calling recipe](../ccy-curves/compounded-ois.md#excel-calling-recipe)
