@@ -15,6 +15,7 @@
 #include <dal/indice/indexparse.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/marketivlocalvolmodel.hpp>
+#include <dal/script/detail/fixingpolicy.hpp>
 #include <dal/script/detail/simulationobserver.hpp>
 #include <dal/script/plannedpreparation.hpp>
 
@@ -53,11 +54,6 @@ namespace Dal::Script {
                                            use.nodeId_);
         }
 
-        bool IsHistorical(const Date_& fixingDate, const Date_& evaluationDate, const ScriptValuationSettings_& settings) {
-            return fixingDate < evaluationDate ||
-                   (fixingDate == evaluationDate && settings.todayFixingPolicy_ == TodayFixingPolicy_::Value_::REQUIREHISTORICAL);
-        }
-
         void ValidateIndex(const NodeFix_& node, bool historical) {
             REQUIRE2(node.index_, "InvalidIndex: null parsed index; " + node.source_.Describe(), ScriptError_);
             if (historical) {
@@ -90,7 +86,7 @@ namespace Dal::Script {
                 REQUIRE2(fixingDate <= eventDate,
                          LookAheadObservationError(node.literal_.raw_, node.index_->Name(), fixingDate, node.source_, use.statementId_, use.nodeId_),
                          ScriptError_);
-                const bool historical = IsHistorical(fixingDate, evaluationDate_, settings_);
+                const bool historical = Detail::IsHistorical(fixingDate, evaluationDate_, settings_);
                 ValidateIndex(node, historical);
                 const auto* term = historical ? dynamic_cast<const Index::TermRate_*>(node.index_.get()) : nullptr;
                 const ObservationKey_ key{term ? term->index_.FixingKey() : node.index_->Name(), DateTime_(fixingDate, 0.0)};
@@ -163,7 +159,8 @@ namespace Dal::Script {
                     //  explicit branch, not a macro argument: keeps the guard unconditional
                     if (!use.source_.eventDate_)
                         THROW2("InvalidFixingDate: observation source has no event date" + context, ScriptError_);
-                    REQUIRE2(!IsHistorical(*use.source_.eventDate_, evaluationDate_, settings_), "UnboundHistoricalSpot" + context, ScriptError_);
+                    REQUIRE2(!Detail::IsHistorical(*use.source_.eventDate_, evaluationDate_, settings_), "UnboundHistoricalSpot" + context,
+                             ScriptError_);
                     REQUIRE2(!model_ || model_->NumAssets() == 1, "MissingDefaultIndex: ambiguous multi-asset SPOT()" + context, ScriptError_);
                     REQUIRE2(requests_.empty(), "MissingDefaultIndex" + context, ScriptError_);
                 }

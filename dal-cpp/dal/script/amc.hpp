@@ -2,6 +2,7 @@
 
 #include <functional>
 
+#include <dal/protocol/cashflowexplanation.hpp>
 #include <dal/script/amcsource.hpp>
 #include <dal/script/lsmc.hpp>
 
@@ -24,6 +25,12 @@ namespace Dal {
         };
 
         void ValidateAmcPricingModel(const AmcSource_& source, const Handle_<ModelData_>& model, const Date_& evaluationDate);
+
+        [[nodiscard]] CashflowExplanation_ ExplainCashflows(const ScriptProductData_& data,
+                                                           const Handle_<ModelData_>& model,
+                                                           size_t nPaths,
+                                                           const ScriptValuationSettings_& valuation,
+                                                           const MonteCarloSettings_& simulation = {});
 
         SimResults_ MCAmericanCashflowSimulation(const ScriptProductData_& data,
                                                  const AmcSource_& source,

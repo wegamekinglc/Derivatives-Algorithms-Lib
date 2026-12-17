@@ -20,6 +20,7 @@
 #include <dal/curve/yclogdf.hpp>
 #include <dal/curve/yczerorate.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/protocol/cashflowexplanation.hpp>
 
 namespace {
     Dal::RateIndexConvention_ QuarterlyIndex() {
@@ -3449,6 +3450,30 @@ TEST(RateCashflowPricingTest, TestCashflowLegObservationIsScopedAndConcurrent) {
         },
         std::runtime_error);
     ASSERT_FALSE(internal::g_observeRateCashflowLegBuilds.load());
+}
+
+TEST(RateCashflowPricingTest, TestIrsLifecycleUsesSignedCashflowsAndWithholdsIncompleteTotals) {
+    using namespace Dal;
+    const Date_ today(2026, 1, 15), start(2026, 4, 15), maturity(2026, 7, 15);
+    const auto trade = Trade(RateInstrumentType_("IRS"), today, start, maturity, IrsTradeTerms_{FixedFloatTerms()});
+    const auto market = ComponentMarket(today, FlatCurve(maturity, 0.04), FlatCurve(maturity, 0.03));
+    const auto report = ExplainCashflows(trade, market);
+    ASSERT_EQ(report.instrumentId_, trade.instrumentId_);
+    ASSERT_EQ(report.rows_.size(), 2u);
+    ASSERT_EQ(report.rows_[0].stream_, "FIXED");
+    ASSERT_EQ(report.rows_[1].entitlement_, "HELD");
+    ASSERT_EQ(report.rows_[1].fixings_.size(), 1u);
+    ASSERT_EQ(report.rows_[1].fixings_[0].source_, "PROJECTED");
+    ASSERT_EQ(report.discountSource_, "discount");
+    ASSERT_NEAR(report.pv_.value(), PriceRateTrade(trade, market).pv_, 1e-8);
+    ASSERT_NEAR(*report.rows_[0].pv_ + *report.rows_[1].pv_, *report.pv_, 1e-8);
+    auto afterFixing = market;
+    afterFixing.valuationTime_ = DateTime_(start.AddDays(1), 12);
+    const auto missing = ExplainCashflows(trade, afterFixing);
+    ASSERT_FALSE(missing.pv_);
+    ASSERT_TRUE(missing.rows_[0].pv_);
+    ASSERT_FALSE(missing.rows_[1].pv_);
+    ASSERT_EQ(missing.rows_[1].fixings_[0].source_, "MISSING_HISTORICAL_FIXING");
 }
 
 TEST(RateCashflowPricingTest, TestIrsExplanationUsesEachLegOnceAndSeparateCurveAndDayCounts) {
