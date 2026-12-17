@@ -11,6 +11,7 @@ namespace Dal {
         const CalibrationXccyDescriptor_& Descriptor(const PreparedCalibrationInstrument_& prepared) {
             const auto* descriptor = std::get_if<CalibrationXccy_>(&prepared.Descriptor());
             Check(descriptor && *descriptor, "InvalidCalibrationPlan", "/plan", "complete admitted XCCY source descriptor");
+            Check(!(*descriptor)->plan_.config_.cashCollateral_, "CalibrationContextMismatch", "/model", "separate Gaussian basis curves");
             return **descriptor;
         }
         std::optional<double> Known(const CalibrationXccyDescriptor_& descriptor, const String_& name, const DateTime_& time) {

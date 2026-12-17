@@ -5,6 +5,7 @@
 #include <dal/curve/xccycalibration.hpp>
 #include <dal/curve/xccyinstrument.hpp>
 #include <dal/curve/xccypricing.hpp>
+#include <dal/indice/index/termrate.hpp>
 #include <dal/time/datetime.hpp>
 
 namespace Dal {
@@ -96,6 +97,10 @@ namespace Dal {
             ValidateResetConfig(config);
         }
     } // namespace
+
+    XccyCashCollateral_::XccyCashCollateral_(const Ccy_& currency, const String_& agreement) : currency_(currency), agreement_(agreement) {
+        REQUIRE(currency_.String() && IsTermIdentifier(agreement_), "XCCY cash collateral requires a currency and uppercase agreement identifier");
+    }
 
     CurrencyPair_::CurrencyPair_() : domestic_(Ccy_::Value_::USD), foreign_(Ccy_::Value_::EUR) {}
 

@@ -95,6 +95,7 @@ namespace Dal {
             result.reserve(spec.basis_.instruments_.size());
             for (int i = 0; i < static_cast<int>(spec.basis_.instruments_.size()); ++i) {
                 REQUIRE(spec.basis_.instruments_[i], String_("Joint XCCY calibration has an empty XCCY instrument at index ") + String::FromInt(i));
+                REQUIRE(!spec.basis_.instruments_[i]->Config().cashCollateral_, "Cannot fit a separate basis to effective XCCY cash curves");
                 const auto span = spec.basis_.instruments_[i]->TimeSpan();
                 result.push_back(BuildXccyCashflowPlan(span.first, span.second, spec.basis_.instruments_[i]->Config()));
                 ValidatePlanSlots(spec, result.back(), i);

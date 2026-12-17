@@ -1,6 +1,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <dal/currency/currencydata.hpp>
+#include <dal/curve/xccycash.hpp>
 #include <dal/curve/xccyscript_internal.hpp>
 #include <dal/math/aad/aad.hpp>
 #include <dal/time/dateutils.hpp>
@@ -26,8 +27,8 @@ namespace Dal::XccyScriptInternal {
               context.valuationTime_.IsValid() ? NumberText(context.valuationTime_.Frac()) : String_("invalid"), d);
         Check(!context.todayFixingOverride_, "InvalidCalibrationFixingPolicy", "/context/today_fixing_policy",
               "NativeXccyTimestamp without generic override", "", d);
-        Check(context.collateralCurrency_ == context.pair_.domestic_ && !context.discountRoute_.empty(), "CalibrationContextMismatch", "/context",
-              "explicit domestic collateral and OIS discount route", "", d);
+        Check(context.collateralCurrency_.String() && !context.discountRoute_.empty(), "CalibrationContextMismatch", "/context",
+              "explicit collateral currency and discount route", "", d);
         const auto* fixings = context.fixings_ ? context.fixings_.get() : captured;
         auto values = Json_::Array();
         if (fixings)
@@ -41,6 +42,7 @@ namespace Dal::XccyScriptInternal {
                                 {"valuation", Str(Date::ToString(context.valuationTime_.Date()))},
                                 {"domestic", Str(Token(context.pair_.domestic_, "CalibrationContextMismatch", "/context/pair", d))},
                                 {"foreign", Str(Token(context.pair_.foreign_, "CalibrationContextMismatch", "/context/pair", d))},
+                                {"collateral", Str(context.collateralCurrency_.String())},
                                 {"route", Str(context.discountRoute_)},
                                 {"supplied", Bool(static_cast<bool>(context.fixings_))},
                                 {"fixings", values},
@@ -91,22 +93,29 @@ namespace Dal::XccyScriptInternal {
                 Check(forward != block->forwardCurves.end() && forward->second && forward->second->ccy_ == currency, "CalibrationContextMismatch",
                       "/market/routes", "explicit live projection of matching tenor/currency; no fallback", "", d);
         }
-        template <class T_>
-        const CalibrationXccyDescriptor_&
-        Descriptor(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market, const CalibrationDiagnostic_& d) {
-            const auto* matched = std::get_if<CalibrationXccy_>(&prepared.Descriptor());
-            Check(matched && *matched, "InvalidCalibrationPlan", "/plan", "shared prepared XCCY plan", "", d);
-            const auto& descriptor = **matched;
-            const auto& plan = descriptor.plan_;
-            Check(market.valuationTime_ == descriptor.valuationTime_ && market.pair_ == plan.config_.pair_ &&
-                      market.collateralCurrency_ == plan.config_.pair_.domestic_,
-                  "CalibrationContextMismatch", "/market", "frozen timestamp/pair/domestic collateral", "", d);
-            Routes(market.domestic_, plan.config_.pair_.domestic_, plan.config_.convention_.domesticIndex_,
-                   NeedsProjection(plan.domesticPeriods_, descriptor), d);
-            Routes(market.foreign_, plan.config_.pair_.foreign_, plan.config_.convention_.foreignIndex_,
-                   NeedsProjection(plan.foreignPeriods_, descriptor), d);
-            return descriptor;
-        }
+    } // namespace
+
+    template <class T_>
+    const CalibrationXccyDescriptor_&
+    CheckedDescriptor(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market, const CalibrationDiagnostic_& d) {
+        const auto* matched = std::get_if<CalibrationXccy_>(&prepared.Descriptor());
+        Check(matched && *matched, "InvalidCalibrationPlan", "/plan", "shared prepared XCCY plan", "", d);
+        const auto& descriptor = **matched;
+        const auto& plan = descriptor.plan_;
+        Check(market.valuationTime_ == descriptor.valuationTime_ && market.pair_ == plan.config_.pair_ && MatchesXccyCollateral(plan.config_, market),
+              "CalibrationContextMismatch", "/market", "frozen timestamp, pair and collateral agreement", "", d);
+        Routes(market.domestic_, plan.config_.pair_.domestic_, plan.config_.convention_.domesticIndex_,
+               NeedsProjection(plan.domesticPeriods_, descriptor), d);
+        Routes(market.foreign_, plan.config_.pair_.foreign_, plan.config_.convention_.foreignIndex_,
+               NeedsProjection(plan.foreignPeriods_, descriptor), d);
+        return descriptor;
+    }
+    template const CalibrationXccyDescriptor_&
+    CheckedDescriptor(const PreparedCalibrationInstrument_&, const XccyMarketView_<double>&, const CalibrationDiagnostic_&);
+    template const CalibrationXccyDescriptor_&
+    CheckedDescriptor(const PreparedCalibrationInstrument_&, const XccyMarketView_<AAD::Number_>&, const CalibrationDiagnostic_&);
+
+    namespace {
         template <class T_>
         T_ Value(const PreparedCalibrationInstrument_& prepared,
                  const CalibrationXccyDescriptor_& descriptor,
@@ -140,7 +149,7 @@ namespace Dal {
         d.stage_ = CalibrationStage_::Value_::Evaluate;
         d.instrumentId_ = prepared.Instrument()->Id();
         d.measureId_ = prepared.Measure().id_;
-        const auto& descriptor = XccyScriptInternal::Descriptor(prepared, market, d);
+        const auto& descriptor = XccyScriptInternal::CheckedDescriptor(prepared, market, d);
         try {
             return XccyScriptInternal::Value(prepared, descriptor, XccyContractValues(descriptor.plan_, market, *descriptor.fixings_), d);
         } catch (const CalibrationError_&) {

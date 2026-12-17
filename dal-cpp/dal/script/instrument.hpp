@@ -31,6 +31,7 @@ namespace Dal {
         ScriptSettlement_ settlement_ = ScriptSettlement_::Value_::AtEvent;
         ScriptValuationCashflows_ valuationCashflows_ = ScriptValuationCashflows_::Value_::IncludeUnsettledAtValuation;
         String_ discountRoute_, conventionSet_ = "dal.fixed-dates/1";
+        [[nodiscard]] bool IsXccyCash() const;
     };
     struct ScriptParameterDeclaration_ {
         String_ key_;
