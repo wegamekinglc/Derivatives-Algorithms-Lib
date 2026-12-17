@@ -211,6 +211,7 @@ def parser():
         help="C++ target, repeatable; e.g. rate_risk_perf",
     )
     value.add_argument("--filter", default="", help="case-name substring")
+    value.add_argument("--case", action="append", default=[], help="exact case name, repeatable")
     value.add_argument(
         "--list", action="store_true", help="list the selected case names and workloads"
     )
@@ -290,7 +291,7 @@ def main(argv=None):
     # Must precede the first DAL import, where the native pool is initialized.
     os.environ.setdefault("DAL_NUM_THREADS", "4")
     try:
-        cases = select_cases(build_cases(args.smoke), args.group, args.filter)
+        cases = select_cases(build_cases(args.smoke), args.group, args.filter, args.case)
     except ValueError as error:
         cli.error(str(error))
     if args.list:

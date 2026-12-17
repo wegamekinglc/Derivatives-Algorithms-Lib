@@ -1,8 +1,32 @@
 # Public projection benchmarks
 
-Configure with `DAL_PUBLIC_BUILD_BENCHMARKS=ON` and build
-`compounded_ois_audit_perf`. It links `DAL::public`; core benchmarks remain
-under `dal-cpp/benchmarks` and build without the facade.
+Configure with `DAL_PUBLIC_BUILD_BENCHMARKS=ON`. These executables link
+`DAL::public`. Core benchmarks under `dal-cpp/benchmarks` build independently.
+
+## Valuation workflows
+
+```bash
+cmake --preset core-dev -DDAL_BUILD_PUBLIC=ON -DDAL_PUBLIC_BUILD_BENCHMARKS=ON
+cmake --build build/core-dev --target valuation_perf --parallel
+ctest --test-dir build/core-dev -R '^valuation_perf_' --output-on-failure
+DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf history
+DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf preparation
+DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf portfolio
+```
+
+| Mode | Timed operations | Inputs built before timing |
+| --- | --- | --- |
+| `history` | Historical maximum and owning fixing snapshot construction | One or 250 observations |
+| `preparation` | Script preparation with a future fixing or a known but unpaid amount | Product, model, valuation date and fixing history |
+| `portfolio` | Linear estimate and full revaluation under simultaneous curve and spot shifts | One or 32 pairs of IRS and equity puts |
+
+Each mode checks its inputs or reconciles the two scenario results before
+timing. It retains three warmups and ten samples per process. Use the same
+mode on both revisions and the repository's two rounds of ten alternating
+process pairs for comparisons. These measurements supplement the nine native
+gate targets. First measurements establish absolute costs only.
+
+## Compounded OIS audit
 
 From the repository root:
 

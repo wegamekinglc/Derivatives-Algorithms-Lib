@@ -128,6 +128,16 @@ def test_script_frontend_runs_inside_timing(monkeypatch):
     assert events[-3:] == ["clock", "parse", "clock"]
 
 
+def test_exact_case_selection_rejects_unavailable_and_duplicate_cases():
+    cases = [Case(name, "rng_perf", {}, lambda: None) for name in ("rng", "rng.normal")]
+    assert select_cases(cases, [], "", ["rng"]) == [cases[0]]
+    for names in (["rng", "rng"], ["rng", "missing"], ["rng.n"]):
+        with pytest.raises(ValueError):
+            select_cases(cases, [], "", names)
+    with pytest.raises(ValueError):
+        select_cases(cases, [], "normal", ["rng"])
+
+
 def test_selection_rejects_empty_or_unknown_groups():
     case = Case("rng.normal", "rng_perf", {}, lambda: None)
     assert select_cases([case], ["rng_perf"], "normal") == [case]

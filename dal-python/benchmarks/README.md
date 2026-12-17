@@ -311,7 +311,15 @@ exists, its inventory is also checked: removing or renaming a case fails. New ca
 libraries. A missing base API,
 incorrect/ineligible result, unexpected package path, changed binary or suite hash,
 different workload/configuration, timeout, or incomplete sample set fails the gate.
-There is no smoke-mode or case-filter option in the gate.
+The default and scheduled gate runs cover the full inventory. The paired gate
+has no smoke mode.
+
+For a focused local comparison, append one or more exact names with
+`--case NAME` to the command below. Use the standalone runner's `--list`
+to find names. Duplicate or unknown names fail. The full inventory removal
+check still runs, and both arms and any identical-binary retry measure only
+the selected workloads with unchanged sampling and thresholds. The report
+identifies this subset. Omit all selectors to reproduce the full gate.
 
 If a case needs a new API, make the API available in the comparison baseline
 before adding the case to the timed inventory. Otherwise the head suite can

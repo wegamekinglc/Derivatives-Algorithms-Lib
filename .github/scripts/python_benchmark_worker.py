@@ -77,6 +77,7 @@ def main():
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--inventory", action="store_true")
+    parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--aa-diagnostic", action="store_true")
     args = parser.parse_args()
     if args.aa_diagnostic:
@@ -120,9 +121,10 @@ def run(args, started):
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
         return 0
-    exit_code = run_benchmarks(
-        ["--samples", "1", "--warmups", "2", "--output-dir", str(args.output)]
-    )
+    options = ["--samples", "1", "--warmups", "2", "--output-dir", str(args.output)]
+    for name in args.case:
+        options.extend(["--case", name])
+    exit_code = run_benchmarks(options)
     record_elapsed(args.output, started, package_root, sources_before if exit_code == 0 else None)
     return exit_code
 
