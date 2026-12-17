@@ -82,6 +82,8 @@ core GSR Monte Carlo opt-in, recording ownership and memory limits.
 
 The [PTIRDS replication note](yield-curves/ptirds-replication.md) compares
 supported curve behavior with an external benchmark.
+The [noncash collateral guide](yield-curves/asset-collateral.md) prices a delayed
+script payment and checks its rate and gearing sensitivities.
 
 ## Documentation Conventions
 
