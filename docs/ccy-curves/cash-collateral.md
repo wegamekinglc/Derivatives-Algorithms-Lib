@@ -118,3 +118,4 @@ The separate-basis calibration and Gaussian engines retain their domestic
 collateral contracts. Named cash agreements have no dedicated Python or
 Excel constructor. This example covers neither collateral choice nor
 stochastic changes of agreement.
+For a predetermined switch, see [scheduled changes of cash collateral](scheduled-collateral.md).

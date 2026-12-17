@@ -53,7 +53,9 @@ namespace Dal {
         int fixingMinute_ = -1;
     };
 
+    class XccyCashSchedule_;
     class XccyCashCollateral_ {
+        friend class XccyCashSchedule_;
         Ccy_ currency_;
         String_ agreement_;
 
@@ -61,6 +63,8 @@ namespace Dal {
         XccyCashCollateral_(const Ccy_& currency, const String_& agreement);
         [[nodiscard]] const Ccy_& Currency() const { return currency_; }
         [[nodiscard]] const String_& Agreement() const { return agreement_; }
+        [[nodiscard]] static XccyCashCollateral_ FromRoute(const Ccy_& currency, const String_& route);
+        [[nodiscard]] bool IsScheduled() const { return agreement_.find('/') != String_::npos; }
         [[nodiscard]] bool operator==(const XccyCashCollateral_& rhs) const { return currency_ == rhs.currency_ && agreement_ == rhs.agreement_; }
     };
 
