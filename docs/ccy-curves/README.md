@@ -2,6 +2,8 @@
 
 [Cash collateral agreements](cash-collateral.md) compares GBP and USD
 collateral on one USD/EUR trade, including script payments and AADET risk.
+[Scheduled changes](scheduled-collateral.md) covers fixed switch dates,
+per-currency discounting, script replay and risk on either side of a switch.
 
 [Explicit compounded OIS scripts](compounded-ois.md) covers mixed historical
 and projected coupons, public/Python/Excel calls and resource measurement.

@@ -84,6 +84,8 @@ The [PTIRDS replication note](yield-curves/ptirds-replication.md) compares
 supported curve behavior with an external benchmark.
 The [noncash collateral guide](yield-curves/asset-collateral.md) prices a delayed
 script payment and checks its rate and gearing sensitivities.
+The [cash collateral schedule](ccy-curves/scheduled-collateral.md) shows when
+risk transfers between two agreements on a cross-currency swap.
 
 ## Documentation Conventions
 

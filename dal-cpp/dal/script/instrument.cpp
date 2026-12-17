@@ -5,7 +5,7 @@
 #include <set>
 #include <stdexcept>
 
-#include <dal/indice/index/termrate.hpp>
+#include <dal/curve/xccyinstrument.hpp>
 #include <dal/script/event.hpp>
 #include <dal/script/instrument_internal.hpp>
 #include <dal/script/parser.hpp>
@@ -97,7 +97,12 @@ namespace Dal {
                   "matching pay/result currencies and explicit XCCY agreement for other collateral");
             if (cash) {
                 Token(header.collateralCurrency_, DEF_ERROR, "/header/collateral_currency");
-                Check(IsTermIdentifier(header.discountRoute_), DEF_ERROR, "/header/discount_route", "uppercase XCCY cash agreement identifier");
+                try {
+                    (void)XccyCashCollateral_::FromRoute(header.collateralCurrency_, header.discountRoute_);
+                } catch (const Exception_&) {
+                    Fail(DEF_ERROR, "/header/discount_route", "uppercase XCCY cash agreement identifier or canonical schedule",
+                         header.discountRoute_);
+                }
             }
             const bool term = Bytes(header.conventionSet_) == "dal.term-rates/1";
             Check(header.collateralType_ == CollateralType_::Value_::OIS || (term && header.collateralType_ == CollateralType_::Value_::GC),

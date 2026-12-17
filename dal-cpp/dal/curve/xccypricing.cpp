@@ -402,12 +402,13 @@ namespace Dal {
     template <class T_>
     XccyContractValues_<T_>
     XccyContractValues(const XccyCashflowPlan_& plan, const XccyMarketView_<T_>& market, const MarketFixingSnapshot_& fixings) {
-        ValidateMarketView(plan, market);
         REQUIRE(!plan.domesticPeriods_.empty() && !plan.foreignPeriods_.empty(), "XCCY pricing requires coupon periods on both legs");
         const bool fixedNotional = plan.config_.notionalMode_ == XccyNotionalMode_::Value_::FIXED;
         XccyResolvedNotionals_<T_> resolved;
-        if (!fixedNotional)
-            resolved = ResolveXccyNotionals<T_>(plan, market, fixings);
+        if (fixedNotional)
+            ValidateMarketView(plan, market);
+        else
+            resolved = ResolveXccyNotionals<T_>(plan, market, fixings); // Validates the market before resolving resets.
         const auto& convention = plan.config_.convention_;
         const auto& domesticDiscount = market.domestic_->Discount(convention.domesticIndex_.collateral_);
         const auto& foreignDiscount = market.foreign_->Discount(convention.foreignIndex_.collateral_);

@@ -8,6 +8,7 @@ namespace Dal {
     template <class T_> class XccyCashRoutes_ {
         friend class XccyCashCurveBook_<T_>;
         XccyCashCollateral_ collateral_;
+        Date_ scheduleDate_;
         std::map<Ccy_, Tape::JointCurveBlock_<T_>> blocks_;
         Vector_<Handle_<Tape::DiscountCurve_<T_>>> curves_;
 
@@ -23,7 +24,8 @@ namespace Dal {
         [[nodiscard]] bool Matches(const XccyMarketView_<T_>& view) const {
             const auto domestic = blocks_.find(view.pair_.domestic_);
             const auto foreign = blocks_.find(view.pair_.foreign_);
-            return !view.basis_ && view.collateralCurrency_ == collateral_.Currency() && domestic != blocks_.end() && foreign != blocks_.end() &&
+            return (!scheduleDate_.IsValid() || view.valuationTime_.Date() == scheduleDate_) && !view.basis_ &&
+                   view.collateralCurrency_ == collateral_.Currency() && domestic != blocks_.end() && foreign != blocks_.end() &&
                    view.domestic_ == &domestic->second && view.foreign_ == &foreign->second;
         }
     };
@@ -44,8 +46,7 @@ namespace Dal {
             return found->second;
         }
 
-    public:
-        void AddDiscount(const XccyCashCollateral_& csa, const Curve_& curve) {
+        void InsertDiscount(const XccyCashCollateral_& csa, const Curve_& curve) {
             REQUIRE(curve && curve->ccy_.String(), "Expected an effective discount curve with a currency");
             auto& routes = routes_.try_emplace(std::make_pair(csa.Currency(), csa.Agreement()), csa).first->second;
             auto& block = routes.blocks_[curve->ccy_];
@@ -54,6 +55,14 @@ namespace Dal {
             block.discountCurves.emplace(CollateralType_::Value_::OIS, curve.get());
             block.strictRouting_ = true;
         }
+
+    public:
+        void AddDiscount(const XccyCashCollateral_& csa, const Curve_& curve) {
+            REQUIRE(!csa.IsScheduled(), "Use Scheduled to bind the discount curves for an XCCY cash schedule");
+            InsertDiscount(csa, curve);
+        }
+
+        [[nodiscard]] XccyCashCurveBook_ Scheduled(const XccyCashSchedule_& schedule, const CurrencyPair_& pair, const Date_& valuation) const;
 
         void AddProjection(const XccyCashCollateral_& csa, const PeriodLength_& tenor, const Curve_& curve) {
             REQUIRE(curve && curve->ccy_.String() && tenor.String(), "Expected a projection curve with a currency and tenor");
@@ -72,6 +81,8 @@ namespace Dal {
         [[nodiscard]] XccyMarketView_<T_>
         Bind(const XccyCashCollateral_& csa, const CurrencyPair_& pair, const DateTime_& valuation, const T_& spot) const& {
             const auto& routes = Find(csa);
+            REQUIRE(!routes.scheduleDate_.IsValid() || routes.scheduleDate_ == valuation.Date(),
+                    "Rebuild the XCCY cash schedule for this valuation date");
             return {valuation, pair, csa.Currency(), spot, &routes.Block(pair.domestic_), &routes.Block(pair.foreign_), nullptr, &routes};
         }
         XccyMarketView_<T_> Bind(const XccyCashCollateral_&, const CurrencyPair_&, const DateTime_&, const T_&) const&& = delete;
