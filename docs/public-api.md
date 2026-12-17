@@ -126,6 +126,10 @@ Excel adapter's current generated-default policy.
 
 ### Choosing a pricing method
 
+See the [Python example](python/README.md#pricing-methods-and-ordered-shocks)
+and [worksheet calls](excel/README.md#pricing-methods-and-ordered-shocks)
+for pricing and ordered portfolio shocks.
+
 `dal-public/src/pricingmethods.hpp` exposes `InspectPricingMethods` and
 `ValueByPricingMethod`. Both take the same `PricingRequest_`. Inspection
 returns candidates in preference order, each with a method, engine, maximum

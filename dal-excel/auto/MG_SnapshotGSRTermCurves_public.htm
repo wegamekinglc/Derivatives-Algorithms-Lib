@@ -1,0 +1,42 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>SnapshotGSRTermCurves</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>SnapshotGSRTermCurves (in Excel: DA.SNAPSHOTGSRTERMCURVES)</h1>
+Sample GSR curves with explicit agreement and projection identities
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>name</td><td>string</td><td></td><td>Snapshot name</td></tr>
+<tr><td>collateralType</td><td>string</td><td></td><td>OIS or GC</td></tr>
+<tr><td>agreement</td><td>string</td><td></td><td>Collateral agreement identifier</td></tr>
+<tr><td>discount</td><td>handle of type StorableDiscountCurve</td><td></td><td>Discount curve defining the common currency</td></tr>
+<tr><td>projections</td><td>vector of handles</td><td></td><td>Named term projections in output order</td></tr>
+<tr><td>nodes</td><td>vector of dates</td><td></td><td>Increasing node dates beginning at valuation</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>snapshot</td><td>handle of type GSRCurveData</td><td>Curve data for a GSR model</td></tr>
+</table>
+
+
+
+
+
+

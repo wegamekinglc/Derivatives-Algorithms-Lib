@@ -1,0 +1,38 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>ValueByPricingMethod</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>ValueByPricingMethod (in Excel: DA.VALUEBYPRICINGMETHOD)</h1>
+Price by a selected method or the first eligible method
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>request</td><td>handle of type StorablePricingRequest</td><td></td><td>Pricing inputs</td></tr>
+<tr><td>method</td><td>string</td><td>yes</td><td>Analytic, PDE or MonteCarlo. Leave blank for automatic selection</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>values</td><td>matrix of cells</td><td>Method, engine, risk order, metric and value</td></tr>
+</table>
+
+
+
+
+
+

@@ -62,6 +62,57 @@ rsg = dal.SobolRSG_New(i_path=0, ndim=3, precise=True, polish=True)
 normals = dal.SobolRSG_Get_Normal(rsg, 1024)
 ```
 
+## Pricing methods and ordered shocks
+
+Bind a dated contract once and inspect the [available pricing methods](../public-api.md#choosing-a-pricing-method)
+before selecting an engine. A nonempty `reason` explains why that candidate
+cannot meet the requested risk order or contract terms.
+
+```python
+import dal
+
+today = dal.Date_(2026, 9, 28)
+expiry = dal.Date_(2027, 9, 28)
+put = dal.EquityVanilla_New("PUT", 100.0, [expiry])
+model = dal.BSModelData_New(100.0, 0.2, 0.05, 0.0)
+request = dal.PricingRequest_New(put, model, today, risk_order=1)
+methods = dal.InspectPricingMethods(request)
+result = dal.ValueByPricingMethod(request)
+print(result["engine"], result["price"], result["risks"]["Delta"])
+mc = dal.ValueByPricingMethod(request, "MonteCarlo")
+```
+
+`PricingRequest_New` also accepts an `EXERCISE INTO` product from
+`Product_New` with a compatible GSR model. Optional settings are
+`risk_order=0`, `paths=65536` and `pde=None`. Pass an
+`EarlyExercisePdeSettings_` to configure the equity solver.
+
+To run [market shocks](../public-api.md#portfolio-changes-under-market-shocks),
+combine scenario options and IRS definitions in one list. Each shift uses
+the value left by the preceding step.
+
+```python
+market = dal.RatePricingMarket_(
+    valuation_time=dal.DateTime_(today, 9, 0), result_currency="USD",
+    curve_components={}, fixings=dal.MarketFixingSnapshot_New({}),
+)
+trade = dal.ScenarioOption_New("put", "USD", put, model)
+book = dal.ScenarioPortfolio_New(market, [trade])
+add = dal.SpotShift_New("put", 1.0, 10.0)
+scale = dal.SpotShift_New("put", 0.8, 0.0)
+estimate = dal.EstimatePortfolioChange(book, [add, scale])
+full = dal.RevaluePortfolio(book, [add, scale])
+assert full["steps"][1]["after"] == 88.0
+assert dal.RevaluePortfolio(full["base"], [scale, add])["steps"][1]["after"] == 90.0
+```
+
+For an IRS, supply the required curves and fixings in the market. Use
+`LogDiscountShift_New(component_key, node_date, amount)` on an existing
+non-anchor log discount node. Check each row in `trades` for an error before
+reading `changes_by_currency`. Incomplete currencies are absent.
+The [tests](../../dal-python/tests/test_valuation_workflows.py) include a
+mixed portfolio and [named GSR projections](../models/gaussian-short-rate.md#named-term-projections).
+
 ## Explicit compounded OIS
 
 See the [complete mixed-coupon recipe](../ccy-curves/compounded-ois.md#python-calling-recipe)

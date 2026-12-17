@@ -1,0 +1,42 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>PricingRequest_New</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>PricingRequest_New (in Excel: PRICINGREQUEST.NEW)</h1>
+Bind an equity or physical exercise contract to its pricing inputs
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>contract</td><td>handle of type Storable</td><td></td><td>EquityVanilla or script product with EXERCISE INTO</td></tr>
+<tr><td>model</td><td>handle of type ModelData</td><td></td><td>Black-Scholes or GSR model</td></tr>
+<tr><td>evaluationDate</td><td>date</td><td></td><td>Valuation date</td></tr>
+<tr><td>riskOrder</td><td>cell</td><td>yes</td><td>Derivative order 0, 1 or 2, default 0</td></tr>
+<tr><td>paths</td><td>cell</td><td>yes</td><td>Monte Carlo pricing paths, default 65536</td></tr>
+<tr><td>pde</td><td>handle of type StorableEarlyExercisePdeSettings</td><td>yes</td><td>Early exercise PDE settings</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>request</td><td>handle of type StorablePricingRequest</td><td>Pricing request for inspection and valuation</td></tr>
+</table>
+
+
+
+
+
+

@@ -158,6 +158,22 @@ Named snapshots reject mixed agreements, bare tenors, duplicate rows and
 missing projections. Tenor-only volatility quotes cannot identify a named
 projection. OIS discount observations remain available.
 
+In Python, the discount curve supplies the currency. The projection
+handles specify direct curves or a spread over a named direct curve.
+For example, with standalone USD curves `discount`, `forward` and `spread`,
+the following snapshot samples two families with the same tenor.
+
+```python
+a = dal.GsrTermProjection_New("A", "3M", forward)
+b = dal.GsrTermProjection_New("B", "3M", spread, "A", "3M")
+snapshot = dal.SnapshotGSRTermCurves("rates", "OIS", "CSA1", discount, [b, a], nodes)
+```
+
+The [worksheet functions](../excel/README.md#pricing-methods-and-ordered-shocks)
+use the same argument order. Both interfaces resolve direct parents first
+and retain the requested row order. Both base fields must be supplied
+together. Missing parents and duplicate routes are errors.
+
 ## Stochastic tenor spreads
 
 For a named term snapshot, select projections by full route. With a
