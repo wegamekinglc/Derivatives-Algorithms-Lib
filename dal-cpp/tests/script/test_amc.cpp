@@ -15,6 +15,7 @@
 #include <dal/model/gsrdata.hpp>
 #include <dal/model/gsreuropean.hpp>
 #include <dal/model/gsrmultidata.hpp>
+#include <dal/protocol/cashflowexplanation.hpp>
 #include <dal/script/amc.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/json.hpp>
@@ -202,6 +203,115 @@ TEST(ScriptAmericanCashflowTest, TestExplicitEarlierFixingCountsAsExerciseInform
     ASSERT_NEAR(Price(atFixing, model, 16384), Price(atPayment, model, 16384), 1e-12);
 }
 
+TEST(ScriptAmericanCashflowTest, TestExplainBermudanCashflowsReconcilesPathwiseExercise) {
+    const auto product = SwaptionScript(true);
+    const Handle_<ModelData_> model(FlatGsr(0.02));
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
+    for (bool compiled : {false, true}) {
+        MonteCarloSettings_ simulation;
+        simulation.compiled_ = compiled;
+        const auto report = ExplainCashflows(product, model, 2048, valuation, simulation);
+        ASSERT_EQ(report.rows_.size(), 6u);
+        ASSERT_EQ(report.pendingExercises_.size(), 2u);
+        ASSERT_EQ(report.pendingExercises_[0].date_, FIRST_EXERCISE);
+        ASSERT_EQ(report.pendingExercises_[1].date_, SECOND_EXERCISE);
+        ASSERT_EQ(report.instrumentId_, product.Name());
+        ASSERT_EQ(report.currency_.String(), "USD");
+        const auto& first = report.rows_.front();
+        ASSERT_EQ(first.stream_, "Swap2Y");
+        ASSERT_EQ(first.fixings_.size(), 1u);
+        ASSERT_EQ(first.fixings_[0].time_.Date(), FIRST_EXERCISE);
+        ASSERT_EQ(first.fixings_[0].source_, "PROJECTED");
+        ASSERT_GT(first.deliveryProbability_.value(), 0.0);
+        ASSERT_LT(first.deliveryProbability_.value(), 1.0);
+        ASSERT_EQ(first.deliveryProbability_, report.rows_[1].deliveryProbability_);
+        ASSERT_DOUBLE_EQ(*first.deliveryProbability_, report.pendingExercises_[0].probability_);
+        ASSERT_LT(report.rows_[1].expectedAmount_.value(), 0.0);
+        ASSERT_LE(*first.deliveryProbability_ + *report.rows_.back().deliveryProbability_, 1.0);
+        double total = 0.0;
+        for (const auto& row : report.rows_) {
+            ASSERT_EQ(row.entitlement_, "CONDITIONAL");
+            ASSERT_EQ(row.paymentState_, "FUTURE");
+            total += row.pv_.value();
+        }
+        ASSERT_NEAR(total, report.pv_.value(), 1e-13);
+        ASSERT_NEAR(total, MCSimulation<double>(product, model, 2048, valuation, simulation).aggregated_ / 2048.0, 1e-12);
+    }
+}
+
+TEST(ScriptAmericanCashflowTest, TestExplanationSeparatesTwoElectionsIntoOneStream) {
+    const ScriptProductData_ option("repeated", {Cell_("STREAM A"), Cell_(FIRST_EXERCISE), Cell_(SECOND_EXERCISE), Cell_(FINAL_PAYMENT)},
+                                    {"USD", "EXERCISE INTO A", "EXERCISE INTO A", "A PAYS 0.04"});
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
+    const Handle_<ModelData_> model(FlatGsr(0.02));
+    const auto report = ExplainCashflows(option, model, 512, valuation);
+    ASSERT_EQ(report.pendingExercises_.size(), 2u);
+    ASSERT_EQ(report.rows_.size(), 1u);
+    ASSERT_DOUBLE_EQ(report.pendingExercises_[0].probability_ + report.pendingExercises_[1].probability_,
+                     report.rows_[0].deliveryProbability_.value());
+    ASSERT_NEAR(report.pv_.value(), Price(option, FlatGsr(0.02), 512), 1e-12);
+    ASSERT_THROW(static_cast<void>(ExplainCashflows(option, model, 0, valuation)), Exception_);
+    MonteCarloSettings_ simulation;
+    simulation.enableAad_ = true;
+    ASSERT_THROW(static_cast<void>(ExplainCashflows(option, model, 512, valuation, simulation)), Exception_);
+}
+
+TEST(ScriptAmericanCashflowTest, TestExplainHistoryIncludesDueTodayAndSkipsInactiveFixings) {
+    const ScriptProductData_ option(
+        "history", {Cell_("STREAM A"), Cell_("STREAM B"), Cell_(FIRST_EXERCISE), Cell_(SECOND_EXERCISE), Cell_(FIRST_EXERCISE),
+                    Cell_(SECOND_EXERCISE), Cell_(FINAL_PAYMENT), Cell_(FIRST_EXERCISE)},
+        {"USD", "USD", "EXERCISE INTO A", "EXERCISE INTO B", "A PAYS -0.02 ON 2028-04-01", "A PAYS 0.1 ON 2028-10-01",
+         "A PAYS 0.04", "B PAYS FIX(IR[USD,DF,2031-10-01]) ON 2028-10-01"});
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = SECOND_EXERCISE;
+    const auto explain = [&]() {
+        return ExplainCashflows(option, Handle_<ModelData_>(FlatGsr(0.0, *valuation.evaluationDate_)), 64, valuation);
+    };
+    ASSERT_THROW(explain(), Exception_);
+    valuation.amcExerciseHistoryThrough_ = SECOND_EXERCISE;
+    const auto lapsed = explain();
+    ASSERT_DOUBLE_EQ(lapsed.pv_.value(), 0.0);
+    ASSERT_EQ(lapsed.rows_[0].entitlement_, "LAPSED");
+    valuation.amcExercisedStream_ = "A";
+    const auto report = explain();
+    ASSERT_EQ(report.rows_.size(), 4u);
+    ASSERT_TRUE(report.pendingExercises_.empty());
+    ASSERT_EQ(report.rows_[0].paymentState_, "DUE_TODAY");
+    ASSERT_EQ(report.rows_[0].entitlement_, "HELD");
+    ASSERT_EQ(report.rows_[0].amountDate_, FIRST_EXERCISE);
+    ASSERT_NEAR(report.rows_[0].pv_.value(), -0.02, 1e-14);
+    ASSERT_EQ(report.rows_[3].entitlement_, "CANCELLED");
+    ASSERT_FALSE(report.rows_[3].expectedAmount_);
+    ASSERT_NEAR(report.pv_.value(), 0.14 * std::exp(-RATE * (FINAL_PAYMENT - SECOND_EXERCISE) / 365.0) - 0.02, 1e-12);
+    valuation.evaluationDate_ = FINAL_PAYMENT.AddDays(1);
+    const auto settled = explain();
+    ASSERT_EQ(settled.rows_[0].paymentState_, "PAST");
+    ASSERT_FALSE(settled.rows_[0].expectedAmount_);
+    ASSERT_DOUBLE_EQ(settled.pv_.value(), 0.0);
+}
+
+TEST(ScriptAmericanCashflowTest, TestExplainFixingTodayUsesValuationPolicy) {
+    const String_ index("IR[USD,LIBOR_6M_LCH,2027-10-01]");
+    const ScriptProductData_ product("fixing today", {Cell_("STREAM swap"), Cell_(TODAY), Cell_(TODAY)},
+                                     {"USD", "EXERCISE INTO swap", "swap PAYS FIX(" + index + ") ON 2028-10-01"});
+    const Handle_<ModelData_> model(FlatGsr(0.0));
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = valuation.amcExerciseHistoryThrough_ = TODAY;
+    valuation.amcExercisedStream_ = "swap";
+    valuation.fixings_.reset(new MarketFixingSnapshot_({{Index::Parse(index)->Name(), {{DateTime_(TODAY), -0.012}}}}));
+    const auto projected = ExplainCashflows(product, model, 64, valuation);
+    ASSERT_EQ(projected.rows_.front().fixings_.front().source_, "PROJECTED");
+    ASSERT_GT(projected.rows_.front().expectedAmount_.value(), 0.0);
+    valuation.todayFixingPolicy_ = TodayFixingPolicy_::Value_::REQUIREHISTORICAL;
+    const auto fixed = ExplainCashflows(product, model, 64, valuation);
+    ASSERT_EQ(fixed.rows_.front().fixings_.front().source_, "FIXING");
+    ASSERT_NEAR(fixed.pv_.value(), -0.012 * Discount(FINAL_PAYMENT), 1e-12);
+    valuation.fixings_.reset(new MarketFixingSnapshot_());
+    ASSERT_THROW(static_cast<void>(ExplainCashflows(product, model, 64, valuation)), Exception_);
+}
+
 TEST(ScriptAmericanCashflowTest, TestHistoricalElectionChoosesTheHoldingAndClosesFutureRights) {
     const ScriptProductData_ option(
         "historical-election",
@@ -262,6 +372,13 @@ TEST(ScriptAmericanCashflowTest, TestSwapTemplateRoundTripsAndMatchesIndependent
     const double expected = Discount(start) - Discount(end) - 0.02 * discountAnnuity;
     const auto model = FlatGsr(0.0);
     ASSERT_NEAR(Price(option, model, 64), expected, 1e-12);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
+    const auto report = ExplainCashflows(*restored, Handle_<ModelData_>(model), 64, valuation);
+    ASSERT_NEAR(report.pv_.value(), expected, 1e-12);
+    ASSERT_FALSE(report.rows_.empty());
+    for (const auto& row : report.rows_)
+        ASSERT_EQ(row.sourceRow_.value(), 1u);
     ASSERT_DOUBLE_EQ(Price(*restored, model, 64), Price(option, model, 64));
 }
 
@@ -709,6 +826,12 @@ TEST(ScriptAmericanCashflowTest, TestZeroSecondFactorMatchesBridgePolicyAndHisto
     const auto a = MCAmericanCashflowSimulation(product, source, Handle_<ModelData_>(one), paths, valuation, simulation, {}, &single);
     const auto b = MCAmericanCashflowSimulation(product, source, two, paths, valuation, simulation, {}, &degenerate);
     ASSERT_NEAR(a.aggregated_ / paths, b.aggregated_ / paths, 1e-12);
+    const auto report = ExplainCashflows(product, two, paths, valuation, simulation);
+    ASSERT_NEAR(report.pv_.value(), b.aggregated_ / paths, 1e-12);
+    ASSERT_EQ(report.rows_.size(), 4u);
+    ASSERT_EQ(report.rows_[0].fixings_.front().source_, "FIXING");
+    ASSERT_EQ(report.rows_[1].fixings_.front().source_, "PROJECTED");
+    ASSERT_NEAR(report.rows_[0].expectedAmount_.value(), 0.035 * report.rows_[0].deliveryProbability_.value(), 1e-12);
     ASSERT_EQ(single.events_.size(), 2u);
     ASSERT_EQ(degenerate.events_.size(), 2u);
     for (size_t i = 0; i < single.events_.size(); ++i) {
@@ -717,6 +840,7 @@ TEST(ScriptAmericanCashflowTest, TestZeroSecondFactorMatchesBridgePolicyAndHisto
     }
     ASSERT_GT(single.events_[0].exerciseRate_, 0.0);
     ASSERT_LT(single.events_[0].exerciseRate_, 1.0);
+    ASSERT_NEAR(report.rows_[0].deliveryProbability_.value(), degenerate.events_[0].exerciseRate_, 1e-12);
     for (size_t i = 0; i < single.replicateMeans_.size(); ++i)
         ASSERT_NEAR(single.replicateMeans_[i], degenerate.replicateMeans_[i], 1e-12);
 

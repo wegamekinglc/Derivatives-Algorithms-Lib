@@ -8,6 +8,7 @@
 #include <dal/model/factory.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/amc.hpp>
+#include <dal/script/detail/fixingpolicy.hpp>
 #include <dal/script/detail/lsmcsecondorder.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/simulation.hpp>
@@ -467,18 +468,22 @@ namespace Dal::Script {
             });
         }
 
+        size_t FirstExercise(const CashflowPlan_& plan, const Vector_<Policy_>& policy, const Vector_<>& states, const Vector_<>& values) {
+            for (size_t k = 0; k < policy.size(); ++k)
+                if (Exercise(policy[k], Features(policy[k], plan, k, states, values)))
+                    return k;
+            return policy.size();
+        }
+
         double HardValue(
             const CashflowPlan_& plan, const Vector_<Policy_>& policy, const Vector_<>& states, const Vector_<>& values, Vector_<size_t>* exercises) {
             if (plan.selectedSlot_)
                 return values[*plan.selectedSlot_];
-            for (size_t k = 0; k < policy.size(); ++k) {
-                const auto& day = plan.exercises_[k];
-                if (Exercise(policy[k], Features(policy[k], plan, k, states, values))) {
-                    ++(*exercises)[k];
-                    return values[day.streamSlot_];
-                }
-            }
-            return 0.0;
+            const size_t k = FirstExercise(plan, policy, states, values);
+            if (k == policy.size())
+                return 0.0;
+            ++(*exercises)[k];
+            return values[plan.exercises_[k].streamSlot_];
         }
 
         template <class T_>
@@ -1068,6 +1073,126 @@ namespace Dal::Script {
             return result;
         }
 
+        struct CouponSlot_ {
+            size_t row_;
+            size_t amount_;
+            size_t payment_;
+        };
+
+        using StreamSlots_ = Vector_<Vector_<CouponSlot_>>;
+
+        StreamSlots_ CouponSlots(const AmcSource_& source, const Vector_<char>& payable, const PreparedScript_& prepared) {
+            const auto& dates = prepared.Plan().SampleDates();
+            StreamSlots_ slots(source.streams_.size());
+            for (size_t i = 0; i < payable.size(); ++i) {
+                if (!payable[i])
+                    continue;
+                const auto& coupon = source.coupons_[i];
+                const auto payment = std::lower_bound(dates.begin(), dates.end(), coupon.paymentDate_);
+                REQUIRE2(payment != dates.end() && *payment == coupon.paymentDate_, "InvalidAmcCashflow: missing payment sample", ScriptError_);
+                const size_t amount = VariableSlot(prepared.Product(), coupon.variable_);
+                slots[coupon.stream_].push_back({i, amount, static_cast<size_t>(payment - dates.begin())});
+            }
+            return slots;
+        }
+
+        String_ Entitlement(bool exercised, bool active) {
+            if (exercised)
+                return active ? "HELD" : "CANCELLED";
+            return active ? "CONDITIONAL" : "LAPSED";
+        }
+
+        void DescribeCoupons(const AmcSource_& source,
+                             const Position_& position,
+                             const ScriptValuationSettings_& settings,
+                             const Vector_<char>& payable,
+                             CashflowExplanation_* report) {
+            const auto active = ActiveStreams(source, position);
+            for (const auto& exercise : position.remaining_)
+                report->pendingExercises_.push_back({exercise.date_, source.streams_[exercise.stream_].name_, exercise.sourceRow_, 0.0});
+            report->rows_.Resize(source.coupons_.size());
+            for (size_t i = 0; i < source.coupons_.size(); ++i) {
+                const auto& coupon = source.coupons_[i];
+                auto& row = report->rows_[i];
+                row.stream_ = source.streams_[coupon.stream_].name_;
+                row.sourceRow_ = coupon.sourceRow_;
+                row.amountDate_ = coupon.amountDate_;
+                row.paymentDate_ = coupon.paymentDate_;
+                row.paymentState_ = PaymentState(row.paymentDate_, report->valuationDate_);
+                row.entitlement_ = Entitlement(position.selected_.has_value(), active[coupon.stream_] != 0);
+                for (const auto& fixing : coupon.fixings_) {
+                    const bool known = Detail::IsHistorical(fixing.date_, report->valuationDate_, settings);
+                    const String_ origin = known ? "FIXING" : "PROJECTED";
+                    row.fixings_.push_back({fixing.index_, DateTime_(fixing.date_), payable[i] ? origin : String_("UNUSED")});
+                }
+                if (payable[i]) {
+                    row.deliveryProbability_ = 0.0;
+                    row.expectedAmount_ = 0.0;
+                    row.pv_ = 0.0;
+                }
+            }
+        }
+
+        void AccumulateCoupons(const Vector_<CouponSlot_>& slots,
+                               const Vector_<>& values,
+                               const Scenario_<double>& path,
+                               CashflowExplanation_* report) {
+            for (const auto& slot : slots) {
+                auto& row = report->rows_[slot.row_];
+                const double amount = values[slot.amount_];
+                *row.deliveryProbability_ += 1.0;
+                *row.expectedAmount_ += amount;
+                *row.pv_ += amount / path[slot.payment_].numeraire_;
+            }
+        }
+
+        void AverageCashflows(double total, CashflowExplanation_* report) {
+            for (auto& exercise : report->pendingExercises_)
+                exercise.probability_ /= total;
+            for (auto& row : report->rows_) {
+                if (!row.pv_)
+                    continue;
+                *row.deliveryProbability_ /= total;
+                *row.expectedAmount_ /= total;
+                *row.pv_ /= total;
+                REQUIRE2(std::isfinite(*row.expectedAmount_) && std::isfinite(*row.pv_), "InvalidAmcCashflow: nonfinite coupon", ScriptError_);
+                *report->pv_ += *row.pv_;
+            }
+            REQUIRE2(std::isfinite(*report->pv_), "InvalidAmcCashflow: nonfinite total", ScriptError_);
+        }
+
+        void ExplainPaths(const PreparedScript_& prepared,
+                          const Position_& position,
+                          const AAD::GSR_<double>& model,
+                          const StreamSlots_& slots,
+                          size_t nPaths,
+                          const AmcSource_& source,
+                          CashflowExplanation_* report) {
+            const auto plan = Plan(prepared, source, position, model.NumFactors());
+            const auto counts = PathCounts(prepared.Simulation(), nPaths, !position.remaining_.empty());
+            const auto policy = Train(prepared, plan, model, counts);
+            for (size_t r = 0; r < counts.replicates_; ++r) {
+                Paths_<double> paths(prepared, plan, model, ScrambleKey(prepared.Simulation(), true, r), counts.PricingOffset() + r * nPaths);
+                WithEvaluator<double>(prepared, [&](auto* evaluator) {
+                    for (size_t i = 0; i < nPaths; ++i) {
+                        paths.Generate();
+                        Evaluate(prepared, paths.path_, evaluator, false);
+                        const auto& values = evaluator->VarVals();
+                        if (position.selected_) {
+                            AccumulateCoupons(slots[*position.selected_], values, paths.path_, report);
+                            continue;
+                        }
+                        const auto k = FirstExercise(plan, policy, paths.states_, values);
+                        if (k < policy.size()) {
+                            report->pendingExercises_[k].probability_ += 1.0;
+                            AccumulateCoupons(slots[position.remaining_[k].stream_], values, paths.path_, report);
+                        }
+                    }
+                });
+            }
+            AverageCashflows(static_cast<double>(counts.replicates_ * nPaths), report);
+        }
+
         void ValidateAmcRequest(const ScriptProductData_& data,
                                 size_t nPaths,
                                 const MonteCarloSettings_& simulation,
@@ -1087,6 +1212,30 @@ namespace Dal::Script {
         ScriptValuationSettings_ settings;
         settings.evaluationDate_ = evaluationDate;
         ValidateModel(*MakeGsr<double>(model), source, settings);
+    }
+
+    CashflowExplanation_ ExplainCashflows(const ScriptProductData_& data,
+                                          const Handle_<ModelData_>& modelData,
+                                          size_t nPaths,
+                                          const ScriptValuationSettings_& valuation,
+                                          const MonteCarloSettings_& simulation) {
+        const auto source = ParseAmcSource(data);
+        REQUIRE2(source, "InvalidAmcCashflow: expected EXERCISE INTO a stream", ScriptError_);
+        const auto settings = ResolveValuationSettings(valuation);
+        ValidateAmcRequest(data, nPaths, simulation, {}, true, false);
+        auto model = MakeGsr<double>(modelData);
+        const auto position = Position(*source, settings);
+        ValidateModel(*model, *source, settings);
+        const auto today = *settings.evaluationDate_;
+        const auto payable = EligibleCashflows(*source, position, today);
+        CashflowExplanation_ report{data.Name(), today, Ccy_(model->Currency()), modelData->Name(), {}, 0.0, {}};
+        DescribeCoupons(*source, position, settings, payable, &report);
+        if (std::any_of(payable.begin(), payable.end(), [](char item) { return item != 0; })) {
+            const auto prepared = PrepareScript(Lower(data, *source, payable), model.get(), settings, simulation);
+            const auto slots = CouponSlots(*source, payable, prepared);
+            ExplainPaths(prepared, position, *model, slots, nPaths, *source, &report);
+        }
+        return report;
     }
 
     SimResults_ MCAmericanCashflowSimulation(const ScriptProductData_& data,

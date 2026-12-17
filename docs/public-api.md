@@ -940,6 +940,45 @@ compounded curve for both projection and discount gives three payments
 per leg on February 28, March 30 and April 30. The fixed leg contributes
 USD −1,227,694.79 and the floating leg USD 503,779.46, for USD −723,915.33.
 
+### Reconciling physical exercise with swap payments
+
+Two C++ calls return the same [cashflow report](../dal-cpp/dal/protocol/cashflowexplanation.hpp).
+
+| Call | Cashflows | Discount source |
+| --- | --- | --- |
+| `Dal::ExplainCashflows(trade, market)` | Outstanding IRS coupons in leg and period order | Discount component key |
+| `Dal::Script::ExplainCashflows(product, model, paths, valuation, simulation)` | All contractual coupons in an `EXERCISE INTO` script | GSR model name |
+
+Include `<dal/protocol/cashflowexplanation.hpp>` for the IRS overload and
+`<dal/script/amc.hpp>` for the script overload. Both retain payments due
+today. `paymentState_` distinguishes `PAST`, `DUE_TODAY` and `FUTURE`.
+The IRS overload reuses the [coupon rules](#reconciling-irs-coupons) above.
+A missing historical rate leaves the affected coupon and aggregate PV
+unset. Other coupons remain visible.
+
+The script overload runs a separate hard-exercise valuation with the same
+one- or two-factor GSR training and pricing settings as the pricer.
+It accepts passive simulation only. Record past decisions through valuation
+day in `amcExerciseHistoryThrough_`. Set `amcExercisedStream_` for a
+completed election. Missing required decisions or active historical
+observations raise the same errors as pricing.
+
+- `pendingExercises_` gives the unconditional probability of first
+  exercising on each remaining date. A stream may have several dates.
+- `deliveryProbability_` aggregates those probabilities for the stream.
+  `expectedAmount_` and `pv_` include zero on paths that skip delivery.
+  For example, a signed payment of −20 on 25% of paths contributes −5
+  before discounting. The PV uses the payment-date numeraire on each path.
+  Sum the populated row PVs once to reconcile the report.
+- `entitlement_` distinguishes a pending election (`CONDITIONAL`), a
+  delivered stream (`HELD`), expired rights (`LAPSED`) and alternatives
+  closed by another election (`CANCELLED`). Past or inactive rows keep
+  their dates and one-based source row. Their amounts and PVs are absent,
+  and their observations are marked `UNUSED`.
+
+The [Bermudan tests](../dal-cpp/tests/script/test_amc.cpp) reconcile both
+evaluators, repeated elections, historical fixings and same-day payments.
+
 ### C++ quote-space DV01
 
 A `RateQuoteRiskProvenance_` binds the calibration's axes and quote mapping
