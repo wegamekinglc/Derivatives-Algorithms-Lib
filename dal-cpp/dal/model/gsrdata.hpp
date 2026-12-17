@@ -48,6 +48,16 @@ vol is handle GSRVolData
 -IF-------------------------------------------------------------------------*/
 
 namespace Dal {
+    class TermCurveBook_;
+    struct TermCollateral_;
+    struct TermIndex_;
+
+    namespace GSRProjection {
+        inline bool Named(const Vector_<String_>& keys) { return !keys.empty() && keys.front().compare(0, 5, "TERM.") == 0; }
+        // Slot zero denotes discounting. Explicit projection slots are one-based.
+        size_t Slot(const Vector_<String_>& keys, const String_& key);
+    } // namespace GSRProjection
+
     struct GSRCurveData_ : Storable_ {
         Date_ evaluationDate_;
         String_ currency_;
@@ -93,11 +103,16 @@ namespace Dal {
             }
         }
 
-        void ValidateProjectionRow(size_t row) const {
+        void ValidateTermRoutes() const;
+
+        void ValidateTenor(size_t row) const {
             const PeriodLength_ tenor(projectionTenors_[row]);
             REQUIRE(tenor.Months() > 0, "InvalidGSRCurve: projection tenor must have positive months");
             for (size_t prior = 0; prior < row; ++prior)
                 REQUIRE(PeriodLength_(projectionTenors_[prior]).Months() != tenor.Months(), "InvalidGSRCurve: duplicate projection tenor");
+        }
+
+        void ValidateProjectionRow(size_t row) const {
             REQUIRE(projectionLogDF_(static_cast<int>(row), 0) == 0.0, "InvalidGSRCurve: projection anchor logDF must be zero");
             for (size_t col = 0; col < nodeDates_.size(); ++col)
                 REQUIRE(std::isfinite(projectionLogDF_(static_cast<int>(row), static_cast<int>(col))),
@@ -108,10 +123,22 @@ namespace Dal {
             REQUIRE(projectionLogDF_.Rows() == static_cast<int>(projectionTenors_.size()) &&
                         (projectionTenors_.empty() || projectionLogDF_.Cols() == static_cast<int>(nodeDates_.size())),
                     "InvalidGSRCurve: projection rows must match tenors and curve nodes");
-            for (size_t row = 0; row < projectionTenors_.size(); ++row)
+            const bool named = GSRProjection::Named(projectionTenors_);
+            if (named)
+                ValidateTermRoutes();
+            for (size_t row = 0; row < projectionTenors_.size(); ++row) {
+                if (!named)
+                    ValidateTenor(row);
                 ValidateProjectionRow(row);
+            }
         }
     };
+
+    [[nodiscard]] Handle_<GSRCurveData_> SnapshotGSRTermCurves(const String_& name,
+                                                             const TermCurveBook_& book,
+                                                             const TermCollateral_& collateral,
+                                                             const Vector_<TermIndex_>& indices,
+                                                             const Vector_<Date_>& nodes);
 
     struct GSRVolData_ : Storable_ {
         Vector_<Date_> gKnotDates_;

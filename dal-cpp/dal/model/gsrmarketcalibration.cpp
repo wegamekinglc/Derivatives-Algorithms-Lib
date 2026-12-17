@@ -115,6 +115,8 @@ namespace Dal {
     } // namespace
 
     Vector_<VolQuoteValue_> ConvertVolQuotes(const GSRCurveData_& curve, const Vector_<VolQuote_>& quotes) {
+        REQUIRE(quotes.empty() || !GSRProjection::Named(curve.projectionTenors_),
+                "InvalidVolQuote: tenor-only quotes cannot select a named GSR projection");
         const Market_ market(curve);
         std::set<String_> names;
         Vector_<VolQuoteValue_> result;

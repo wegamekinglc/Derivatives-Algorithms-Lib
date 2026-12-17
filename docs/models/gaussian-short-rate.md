@@ -122,15 +122,50 @@ Script `FIX` supports these single-currency observations:
 | `IR[USD,LIBOR_3M_LCH]`  | Forward Libor using the 3M projection row, if supplied    |
 | `IR[USD,SWAP,5Y]`       | Par swap rate using currency fixed and floating schedules |
 
-Libor and swap forwards fall back to the OIS curve when their projection tenor
+In tenor-only snapshots Libor and swap forwards fall back to the OIS curve when their projection tenor
 is absent. In the standard Gaussian models, the initial multiplicative
 spread stays fixed and OIS bond ratios drive future changes.
 The parser also accepts the canonical names `IR[DF]:USD,2028-09-28`,
 `IR:USD,LIBOR_3M_LCH`, and `IR:USD,5Y`.
 
+## Named term projections
+
+`SnapshotGSRTermCurves` samples one collateral agreement in a
+[term curve book](../yield-curves/term-projection-keys.md). Supply increasing
+node dates starting at the model evaluation date. The snapshot stores log
+factors from the first node to each later node. Spread projections include
+their base. Between nodes GSR interpolates log factors, so include the
+accrual boundaries when checking against a different interpolation scheme.
+
+```cpp
+const auto curve = SnapshotGSRTermCurves("usd", book, csa, {a, b}, {today, start, end});
+const auto keyA = csa.ProjectionRoute(a);
+const auto keyB = csa.ProjectionRoute(b);
+const Index::TermRate_ rateA(a, start, end, DayBasis::Act365F());
+const Index::TermRate_ rateB(b, start, end, DayBasis::Act365F());
+```
+
+Use `rateA.Name()` and `rateB.Name()` inside script `FIX` expressions.
+The agreement comes from the snapshot. Historical observations use the
+index fixing key. Two USD 3M families can have separate rows and separate
+risk labels such as `logdf:TERM.USD.OIS.CSA1.IR:USD,TERM,A,3M:2027-12-28`.
+Pass the same ordered projection routes to `BuildGSRCurveQuoteRisk`,
+including when two curves have identical values. These are sensitivities
+to the sampled projection rows. Attribution to a shared underlying
+spread or base requires the corresponding curve calibration mapping.
+
+Named snapshots reject mixed agreements, bare tenors, duplicate rows and
+missing projections. Tenor-only volatility quotes cannot identify a named
+projection. OIS discount observations remain available.
+
 ## Stochastic tenor spreads
 
-Use [`GSRBasisModelData_`](../../dal-cpp/dal/model/gsrmultidata.hpp)
+For a named term snapshot, select projections by full route. With a
+multi-factor model `rates` built from `curve`, use
+`GSRBasisModelData_("rates", rates, {keyA, keyB}, {"basisA", "basisB"})`.
+Factor assignments follow projection identity even if both tenors are 3M.
+
+For a tenor-only snapshot use [`GSRBasisModelData_`](../../dal-cpp/dal/model/gsrmultidata.hpp)
 to assign a named Gaussian factor to each selected projection tenor.
 The underlying `MultiFactorGSRModelData_` supplies all the factors, including
 the spread drivers. For example, given a handle `rates` with a 3M projection
