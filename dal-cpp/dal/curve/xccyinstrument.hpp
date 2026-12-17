@@ -2,6 +2,7 @@
 
 #include <dal/platform/platform.hpp>
 
+#include <algorithm>
 #include <optional>
 
 #include <dal/currency/currency.hpp>
@@ -65,7 +66,10 @@ namespace Dal {
         [[nodiscard]] const String_& Agreement() const { return agreement_; }
         [[nodiscard]] static XccyCashCollateral_ FromRoute(const Ccy_& currency, const String_& route);
         [[nodiscard]] bool IsScheduled() const { return agreement_.find('/') != String_::npos; }
-        [[nodiscard]] bool operator==(const XccyCashCollateral_& rhs) const { return currency_ == rhs.currency_ && agreement_ == rhs.agreement_; }
+        [[nodiscard]] bool operator==(const XccyCashCollateral_& rhs) const {
+            // Single agreements and schedule routes are already canonical.
+            return currency_ == rhs.currency_ && std::equal(agreement_.begin(), agreement_.end(), rhs.agreement_.begin(), rhs.agreement_.end());
+        }
     };
 
     struct CrossCurrencySwapConfig_ {

@@ -224,6 +224,11 @@ TEST(XccySwitchTest, TestCannotSubstituteSingleOrDifferentScheduleForArchivedTra
     const XccyCashSchedule_ schedule({{TODAY, SWITCH, USD}, {SWITCH, END, GBP}});
     const auto terms = Terms(schedule);
     const auto plan = BuildXccyCashflowPlan(START, END, terms);
+    auto mtm = terms;
+    mtm.notionalMode_ = Dal::XccyNotionalMode_::Value_::MARK_TO_MARKET;
+    mtm.fxReset_.fixingHour_ = mtm.fxReset_.fixingMinute_ = mtm.fxReset_.fixingLag_ = 0;
+    const auto resetPlan = BuildXccyCashflowPlan(SWITCH, END, mtm);
+    ASSERT_FALSE(resetPlan.resets_.empty());
     const auto restored = Reload(schedule, TODAY);
     const auto context = XccyCashScriptContext(schedule.Collateral(), terms.pair_, DateTime_(TODAY));
     const auto fast = PrepareCalibrationInstrument(restored, "Price", context);
@@ -237,6 +242,8 @@ TEST(XccySwitchTest, TestCannotSubstituteSingleOrDifferentScheduleForArchivedTra
         ASSERT_THROW(PrepareCalibrationInstrument(restored, "Price", changed), Dal::CalibrationError_);
         const auto market = book.Bind(other, terms.pair_, DateTime_(TODAY), 1.1);
         ASSERT_THROW(PriceXccyContract(plan, market, Dal::MarketFixingSnapshot_(), 0., false, true), Exception_);
+        ASSERT_THROW((void)ResolveXccyNotionals(resetPlan, market, Dal::MarketFixingSnapshot_()), Exception_);
+        ASSERT_THROW(PriceXccyContract(resetPlan, market, Dal::MarketFixingSnapshot_(), 0., false, true), Exception_);
         ASSERT_THROW(EvaluateXccyScript(fast, market), Dal::CalibrationError_);
         ASSERT_THROW((void)script.EvaluatePayments(market, true), Dal::CalibrationError_);
     };
