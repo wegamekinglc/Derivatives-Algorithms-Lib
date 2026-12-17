@@ -160,10 +160,25 @@ Subset and empty quote selections retain the same payload for fixed bindings.
 The budget excludes source/archive/metadata, plan/input storage, getter copies
 and temporary worker/tape/VJP arrays; it is not a process-memory limit.
 
-An omitted evaluation date is captured during planning. Explicit immutable
-fixing snapshots are shared; omitted global history is resolved and frozen at
-execution after successful preflight. Empty quote selection preserves the
-native smoothed estimator and all mandatory valuation derivatives. The scalar
-valuation retains fixed-calibration provenance; the combined method preserves
-expired and mixed-policy labels. Result getters expose passive values and
-detached report projections without history lookup, valuation or another reverse.
+`PlanDupireScriptRisk` captures an omitted evaluation date without reading
+global fixings. An explicit fixing snapshot is authoritative even when empty.
+Without one, each call to `ValueByMonteCarloWithDupireRisk` captures the
+required global history after successful preflight.
+
+`RecalibrateDupireScriptRisk` returns a new plan and leaves the original
+unchanged. It reuses the plan's fixing snapshot or freezes the required
+global fixings available at recalibration. This includes the original fixings
+for [delayed payments](../script_engine.md#retained-observations-and-payment-dates)
+through the payment date. Valuing or recalibrating the new plan never rereads
+global history.
+
+If a required fixing is missing, recalibration still returns a plan.
+Valuation preparation raises `MissingFixing` before worker submission.
+The error reports `source=ExplicitSnapshot` for a supplied or frozen snapshot
+and `source=GlobalSnapshot` for a plan without one.
+
+Empty quote selection preserves the native smoothed estimator and all mandatory
+valuation derivatives. The scalar valuation retains fixed-calibration provenance.
+The combined method preserves expired and mixed-policy labels. Result getters
+expose passive values and detached report projections without history lookup,
+valuation or another reverse.

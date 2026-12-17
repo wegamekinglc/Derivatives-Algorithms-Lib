@@ -12,14 +12,18 @@
 #include <dal/math/aad/native.hpp>
 #include <dal/model/ivs.hpp>
 #include <dal/platform/initall.hpp>
+#include <dal/storage/globals.hpp>
 
 #include <dal-public/src/dupirerisk.hpp>
 #include <dal-public/src/dupireriskinternal.hpp>
 #include <dal-public/src/dupireriskrequest.hpp>
 #include <dal-public/src/models.hpp>
+#include <dal-public/src/repository.hpp>
 #include <dal-public/src/script.hpp>
 
 #include <script_test_observers.hpp>
+
+using Dal::Script::TestSupport::StoreScriptTestFixing;
 
 namespace {
     template <class T_> class CustomArchive_ final : public T_ {
@@ -95,6 +99,77 @@ namespace {
     auto Product() {
         return Dal::NewScriptProduct("automatic", {Dal::Cell_("QUOTE"), Dal::Cell_(Dal::Date_(2027, 9, 12))},
                                      {"0", "pay PAYS FIX(EQ[LOCAL]) * FIX(EQ[LOCAL]) / 100 + 0.1 * FIX(EQ[OTHER]) + 3 * QUOTE"});
+    }
+
+    struct PaymentHistory_ : Dal::Script::TestSupport::FixingReadCounter_ {
+        const Dal::FixHistory_ local_ = Dal::Global::Fixings_().History("EQ[LOCAL]");
+        const Dal::FixHistory_ other_ = Dal::Global::Fixings_().History("EQ[OTHER]");
+        const Dal::Detail::ScopedFixingReadObserver_ observe_{this};
+
+        static void Restore(const Dal::String_& index, const Dal::FixHistory_& history = {}) {
+            if (!history.vals_.empty()) {
+                Dal::XGLOBAL::StoreFixings(index, history, false);
+                return;
+            }
+            // An absent history must not leave an empty repository record.
+            for (const auto& object : Dal::FindRepository("##GLOBAL##FixingsFor:"))
+                if (object->Name() == "##GLOBAL##FixingsFor:" + index)
+                    Dal::EraseRepository({object});
+        }
+
+        ~PaymentHistory_() override {
+            Restore("EQ[LOCAL]", local_);
+            Restore("EQ[OTHER]", other_);
+        }
+    };
+
+    Dal::MarketFixingSnapshot_::values_t LocalFixings() { return {{"EQ[LOCAL]", {{Dal::DateTime_(Dal::Date_(2026, 9, 11)), 80.0}}}}; }
+
+    auto PaymentPlan(const Dal::Date_& today,
+                     const Dal::Handle_<Dal::MarketFixingSnapshot_>& snapshot = {},
+                     const Dal::String_& statement = "pay PAYS FIX(EQ[LOCAL]) ON 2027-09-12") {
+        const auto calibration = Calibration();
+        const auto product = Dal::NewScriptProduct("delayed", {Dal::Cell_(Dal::Date_(2026, 9, 11))}, {statement});
+        Dal::DupireScriptRiskRequest_ request;
+        request.numPaths_ = 32;
+        request.valuation_.evaluationDate_ = today;
+        request.valuation_.fixings_ = snapshot;
+        return Dal::PlanDupireScriptRisk(product, Model(calibration), calibration, "Z_LOCAL", request);
+    }
+
+    auto RecalibrateUnchanged(const Dal::DupireScriptRiskPlan_& plan) { return Dal::RecalibrateDupireScriptRisk(plan, Dal::Matrix_<>(3, 2, 0.0)); }
+
+    double PaymentValue(const Dal::DupireScriptRiskPlan_& plan) { return Dal::ValueByMonteCarloWithDupireRisk(plan).Valuation().Values()[0]; }
+
+    void AssertOutstandingPayment(const Dal::Date_& today, double expected) {
+        Dal::RegisterAll_::Init();
+        PaymentHistory_ reads;
+        StoreScriptTestFixing("EQ[LOCAL]", 80.0);
+        const auto plan = PaymentPlan(today);
+        ASSERT_EQ(reads.histories_, 0u);
+        ASSERT_NEAR(PaymentValue(plan), expected, 1e-10);
+        ASSERT_EQ(reads.histories_, 1u);
+        const auto frozen = RecalibrateUnchanged(plan);
+        const auto afterCapture = reads.histories_;
+        ASSERT_NEAR(PaymentValue(frozen), expected, 1e-10);
+        ASSERT_EQ(afterCapture, 2u);
+        ASSERT_EQ(reads.histories_, afterCapture);
+        ASSERT_TRUE(frozen.ValuationSettings().fixings_);
+        ASSERT_EQ(frozen.ValuationSettings().fixings_->Values(), LocalFixings());
+    }
+
+    void AssertMissingPaymentFixing(const Dal::DupireScriptRiskPlan_& plan, const char* index, const char* source) {
+        Dal::Script::TestSupport::SubmissionCounter_ workers;
+        const Dal::Script::Detail::ScopedSimulationObserver_ observe(&workers);
+        try {
+            PaymentValue(plan);
+            FAIL() << "expected MissingFixing for " << index;
+        } catch (const Dal::ScriptError_& error) {
+            const std::string message(error.what());
+            for (const char* field : {"MissingFixing", index, "fixing=2026-09-11 00:00:00", "row=1", source})
+                ASSERT_NE(message.find(field), std::string::npos) << message;
+        }
+        ASSERT_EQ(workers.submissions_, 0u);
     }
 
     struct MutableHybrid_ {
@@ -518,6 +593,113 @@ TEST(DupireRiskRequestTest, TestGlobalFixingsResolveAtExecutionAndCallerMutation
     ASSERT_DOUBLE_EQ(actual.Valuation().Values()[0], expected.Values()[0]);
     ASSERT_EQ(actual.Valuation().Provenance().execution_->observations_[0].value_, std::optional<double>(90.0));
     ASSERT_EQ(actual.Valuation().Provenance().execution_->productEvents_[1], "pay PAYS x + FIX(EQ[LOCAL])");
+}
+
+TEST(DupireRiskRequestTest, TestRecalibrateBeforePayment) {
+    AssertOutstandingPayment(Dal::Date_(2026, 9, 12), 80.0 * std::exp(-0.05));
+}
+
+TEST(DupireRiskRequestTest, TestRecalibrateOnPaymentDate) {
+    AssertOutstandingPayment(Dal::Date_(2027, 9, 12), 80.0);
+}
+
+TEST(DupireRiskRequestTest, TestRecalibrateAfterPaymentSkipsHistory) {
+    Dal::RegisterAll_::Init();
+    PaymentHistory_ reads;
+    for (const bool available : {false, true}) {
+        if (available)
+            StoreScriptTestFixing("EQ[LOCAL]", 80.0);
+        else
+            PaymentHistory_::Restore("EQ[LOCAL]");
+        const auto plan = PaymentPlan(Dal::Date_(2027, 9, 13));
+        const auto frozen = RecalibrateUnchanged(plan);
+        ASSERT_TRUE(frozen.ValuationSettings().fixings_);
+        ASSERT_TRUE(frozen.ValuationSettings().fixings_->Values().empty());
+        for (const auto* current : {&plan, &frozen}) {
+            const auto result = Dal::ValueByMonteCarloWithDupireRisk(*current);
+            ASSERT_EQ(result.Method(), "ExpiredThenNativeAADCalibrationVJP");
+            ASSERT_EQ(result.Valuation().Values()[0], 0.0);
+            for (const double seed : result.QuoteRisk().QuoteRisk().TotalAdjoints())
+                ASSERT_EQ(seed, 0.0);
+        }
+        ASSERT_EQ(reads.histories_, 0u);
+    }
+}
+
+TEST(DupireRiskRequestTest, TestRecalibrateFreezesCurrentFixingWithoutChangingOriginal) {
+    Dal::RegisterAll_::Init();
+    PaymentHistory_ reads;
+    StoreScriptTestFixing("EQ[LOCAL]", 70.0);
+    const auto plan = PaymentPlan(Dal::Date_(2027, 9, 12));
+    ASSERT_EQ(reads.histories_, 0u);
+    StoreScriptTestFixing("EQ[LOCAL]", 80.0);
+    const auto frozen = RecalibrateUnchanged(plan);
+    ASSERT_EQ(reads.histories_, 1u);
+    StoreScriptTestFixing("EQ[LOCAL]", 90.0);
+    ASSERT_NEAR(PaymentValue(frozen), 80.0, 1e-10);
+    const auto next = RecalibrateUnchanged(frozen);
+    ASSERT_EQ(next.ValuationSettings().fixings_, frozen.ValuationSettings().fixings_);
+    ASSERT_NEAR(PaymentValue(next), 80.0, 1e-10);
+    ASSERT_NEAR(PaymentValue(frozen), 80.0, 1e-10);
+    ASSERT_EQ(reads.histories_, 1u);
+    ASSERT_NEAR(PaymentValue(plan), 90.0, 1e-10);
+    ASSERT_EQ(reads.histories_, 2u);
+}
+
+TEST(DupireRiskRequestTest, TestRecalibratePreservesExplicitSnapshotEvenWhenEmpty) {
+    Dal::RegisterAll_::Init();
+    PaymentHistory_ reads;
+    StoreScriptTestFixing("EQ[LOCAL]", 90.0);
+    for (const auto& values : {LocalFixings(), Dal::MarketFixingSnapshot_::values_t{}}) {
+        const Dal::Handle_<Dal::MarketFixingSnapshot_> snapshot(new Dal::MarketFixingSnapshot_(values));
+        const auto plan = PaymentPlan(Dal::Date_(2027, 9, 12), snapshot);
+        const auto frozen = RecalibrateUnchanged(plan);
+        for (const auto* current : {&plan, &frozen}) {
+            ASSERT_EQ(current->ValuationSettings().fixings_, snapshot);
+            if (values.empty()) {
+                ASSERT_NO_FATAL_FAILURE(AssertMissingPaymentFixing(*current, "index=EQ[LOCAL]", "source=ExplicitSnapshot"));
+            } else {
+                ASSERT_NEAR(PaymentValue(*current), 80.0, 1e-10);
+            }
+        }
+        ASSERT_EQ(reads.histories_, 0u);
+    }
+}
+
+TEST(DupireRiskRequestTest, TestRecalibrateDefersMissingMidnightFixingToValuation) {
+    Dal::RegisterAll_::Init();
+    PaymentHistory_ reads;
+    StoreScriptTestFixing("EQ[LOCAL]", 80.0, Dal::DateTime_(Dal::Date_(2026, 9, 11), 12));
+    const auto plan = PaymentPlan(Dal::Date_(2027, 9, 12));
+    ASSERT_EQ(reads.histories_, 0u);
+    ASSERT_NO_FATAL_FAILURE(AssertMissingPaymentFixing(plan, "index=EQ[LOCAL]", "source=GlobalSnapshot"));
+    ASSERT_EQ(reads.histories_, 1u);
+    const auto frozen = RecalibrateUnchanged(plan);
+    ASSERT_EQ(reads.histories_, 2u);
+    ASSERT_TRUE(frozen.ValuationSettings().fixings_);
+    ASSERT_TRUE(frozen.ValuationSettings().fixings_->Values().empty());
+    StoreScriptTestFixing("EQ[LOCAL]", 80.0);
+    ASSERT_NO_FATAL_FAILURE(AssertMissingPaymentFixing(frozen, "index=EQ[LOCAL]", "source=ExplicitSnapshot"));
+    ASSERT_EQ(reads.histories_, 2u);
+}
+
+TEST(DupireRiskRequestTest, TestRecalibrateNestedPaymentKeepsPartialSnapshot) {
+    Dal::RegisterAll_::Init();
+    PaymentHistory_ reads;
+    StoreScriptTestFixing("EQ[LOCAL]", 80.0);
+    PaymentHistory_::Restore("EQ[OTHER]");
+    const auto plan =
+        PaymentPlan(Dal::Date_(2027, 9, 12), {}, "IF 1 = 0 THEN pay PAYS FIX(EQ[OTHER]) ELSE pay PAYS FIX(EQ[LOCAL]) ON 2027-09-12 END");
+    ASSERT_EQ(reads.histories_, 0u);
+    const auto frozen = RecalibrateUnchanged(plan);
+    ASSERT_TRUE(frozen.ValuationSettings().fixings_);
+    ASSERT_EQ(frozen.ValuationSettings().fixings_->Values(), LocalFixings());
+    ASSERT_EQ(reads.histories_, 2u);
+    StoreScriptTestFixing("EQ[OTHER]", 120.0);
+    ASSERT_NEAR(PaymentValue(plan), 80.0, 1e-10);
+    ASSERT_EQ(reads.histories_, 4u);
+    ASSERT_NO_FATAL_FAILURE(AssertMissingPaymentFixing(frozen, "index=EQ[OTHER]", "source=ExplicitSnapshot"));
+    ASSERT_EQ(reads.histories_, 4u);
 }
 
 TEST(DupireRiskRequestTest, TestTargetCarrySurfaceAndBindingValuesRejectDuringPassivePlanning) {

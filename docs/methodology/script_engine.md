@@ -549,12 +549,16 @@ subclasses are not admitted as historical adapters.
 Preparation requires at least one dated event and a syntactic `PAYS` or
 `EXERCISE` statement.
 Empty, definitions-only, and assignment-only products raise
-`InvalidScriptStructure`. When any event is on or after `D`, collection and
-historical resolution cover all syntax branches, including constant-false
-branches and the right-hand sides of past `PAYS` statements. A missing fixing
-therefore cannot disappear through branch pruning. If every event is before
-`D`, structural and observation validation still run, but all historical I/O
-is skipped and `KnownValues()` is empty.
+`InvalidScriptStructure`.
+
+Preparation collects observations from all branches, including constant-false
+branches and the right-hand sides of past `PAYS` statements. If any event or
+payment falls on or after `D`, preparation resolves all required historical
+fixings before branch pruning. A [delayed payment](#retained-observations-and-payment-dates)
+from a past event keeps the product live through its payment date.
+When all event and payment dates precede `D`, preparation still validates
+the script and its observations but skips historical I/O and leaves
+`KnownValues()` empty.
 
 ### Identity, Snapshot Reads, and Virtual Fixings
 
