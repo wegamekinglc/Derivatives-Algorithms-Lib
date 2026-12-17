@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <dal-public/src/global.hpp>
 #include <dal-public/src/models.hpp>
 #include <dal-public/src/pricingmethods.hpp>
 #include <dal/model/gsrdata.hpp>
@@ -73,6 +74,7 @@ TEST(PricingMethodsTest, TestSecondOrderSpotRisks) {
 }
 
 TEST(PricingMethodsTest, TestPhysicalSwaptionRequiresStandaloneGsr) {
+    InitGlobalData();
     auto request = Put({EXERCISE});
     request.contract_ = Handle_<Script::ScriptProductData_>(new Script::ScriptProductData_(
         "physical", {Cell_("STREAM Swap2Y"), Cell_(EXERCISE)}, {"SWAP USD 2027-09-28 2029-09-28 PAYER 1 0.02", "EXERCISE INTO Swap2Y"}));

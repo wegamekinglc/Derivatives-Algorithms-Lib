@@ -143,9 +143,11 @@ two-factor GSR with matching currency and evaluation date. Use the dedicated
 script API when historical exercise decisions are needed.
 
 ```cpp
+#include <dal-public/src/global.hpp>
 #include <dal-public/src/models.hpp>
 #include <dal-public/src/pricingmethods.hpp>
 
+Dal::InitGlobalData();
 Dal::PricingRequest_ request;
 request.evaluationDate_ = Dal::Date_(2026, 9, 28);
 request.contract_ = Dal::EquityVanilla_{Dal::OptionType_("PUT"), 100.0,
