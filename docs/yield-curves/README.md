@@ -17,6 +17,8 @@ Examples use C++ unless a guide explicitly points to the dedicated
    benchmark and the current test mapping.
 7. [Term projection keys](term-projection-keys.md) — same-tenor indices by
    collateral agreement, shared curves and script quote risk.
+8. [Noncash collateral](asset-collateral.md) — effective discounting, delayed
+   script payments and risk for a single designated asset.
 
 For exchange settlement, see [overnight futures](overnight-futures.md).
 The example recovers a forward from price points and computes variation

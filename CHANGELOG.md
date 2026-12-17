@@ -22,6 +22,8 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   through the payment date with original fixings and live discount risk.
 - Price [cross-currency swaps under named cash collateral agreements](docs/ccy-curves/cash-collateral.md)
   with effective discount curves, scripted cash flows and AADET sensitivities.
+- Discount [payments under noncash collateral](docs/yield-curves/asset-collateral.md)
+  with separate asset and direct rates, archived scripts and AADET gearing risk.
 - Simulate [stochastic tenor spreads](docs/models/gaussian-short-rate.md#stochastic-tenor-spreads)
   in standalone GSR with correlated factors, scripted term and swap rates and AADET risk.
 - Require complete [historical monitoring](docs/methodology/index_parsing.md#historical-monitoring)

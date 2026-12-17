@@ -27,6 +27,12 @@ set(DAL_NORMALIZER_EXPECTED_PATHS
     dal-cpp/dal/auto/MG_OvernightFutureMethod_enum.hpp
     dal-cpp/dal/auto/MG_OvernightFutureMethod_enum.inc
     dal-cpp/dal/auto/java/OvernightFutureMethod.java
+    dal-cpp/dal/auto/MG_AssetCollateralCurve_object.hpp
+    dal-cpp/dal/auto/MG_AssetCollateralCurve_v1_Read.inc
+    dal-cpp/dal/auto/MG_AssetCollateralCurve_v1_Write.inc
+    dal-cpp/dal/auto/MG_AssetCollateralScript_object.hpp
+    dal-cpp/dal/auto/MG_AssetCollateralScript_v1_Read.inc
+    dal-cpp/dal/auto/MG_AssetCollateralScript_v1_Write.inc
     dal-cpp/dal/auto/MG_DiscountPWC_object.hpp
     dal-cpp/dal/auto/MG_DiscountPWC_v1_Read.inc
     dal-cpp/dal/auto/MG_DiscountPWC_v1_Write.inc)

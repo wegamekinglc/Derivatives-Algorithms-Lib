@@ -49,6 +49,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [strict_curve_routing](curves/strict_curve_routing/)                   | `strict_curve_routing`          | Explicit USD and EUR routes, script par spread and native AAD             |
 | [term_projection_keys](curves/term_projection_keys/)                   | `term_projection_keys`          | Two USD 3M indices, collateral agreements, script pricing and quote DV01   |
 | [underdetermined](curves/underdetermined/)                             | `underdetermined`               | Yield-curve calibration with underdetermined search                       |
+| [asset_collateral](curves/asset_collateral/)                           | `asset_collateral`              | Single-asset collateral, delayed script payments and AADET sensitivities  |
 | [xccy_cash_collateral](curves/xccy_cash_collateral/)                   | `xccy_cash_collateral`          | Compare GBP and USD collateral with script payments and AADET deltas    |
 | [xccy_curve_calibration](curves/xccy_curve_calibration/)               | `xccy_curve_calibration`        | Staged cross-currency basis calibration                                   |
 | [xccy_mtm_calibration](curves/xccy_mtm_calibration/)                   | `xccy_mtm_calibration`          | Joint domestic, foreign and resettable cross-currency calibration         |
