@@ -22,6 +22,8 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   through the payment date with original fixings and live discount risk.
 - Price [cross-currency swaps under named cash collateral agreements](docs/ccy-curves/cash-collateral.md)
   with effective discount curves, scripted cash flows and AADET sensitivities.
+- Preserve [named projection routes in GSR](docs/models/gaussian-short-rate.md#named-term-projections)
+  across static term curves, simulation, stochastic basis factors and risk labels.
 - Discount [payments under noncash collateral](docs/yield-curves/asset-collateral.md)
   with separate asset and direct rates, archived scripts and AADET gearing risk.
 - Price [scheduled cash collateral changes](docs/ccy-curves/scheduled-collateral.md)

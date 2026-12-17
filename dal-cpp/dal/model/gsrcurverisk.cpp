@@ -204,6 +204,8 @@ namespace Dal {
                                               const String_& discountComponent,
                                               const Vector_<String_>& projectionComponents) {
         ValidateProvenance(snapshot, market, provenance, projectionComponents.size());
+        if (GSRProjection::Named(snapshot.projectionTenors_))
+            REQUIRE(projectionComponents == snapshot.projectionTenors_, "InvalidGSRCurveRisk: named projection routes or row order differ");
         const auto components = BoundComponents(snapshot, market, provenance);
         const auto roles = SnapshotCurves(market, components, discountComponent, projectionComponents);
         ValidateSnapshotValues(snapshot, roles);
