@@ -10,6 +10,7 @@
 #include <dal/math/cellutils.hpp>
 #include <dal/model/factory.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/node.hpp>
 #include <dal/script/plannedpreparation.hpp>
 #include <dal/storage/globals.hpp>
 #include <dal/storage/json.hpp>
@@ -214,6 +215,22 @@ namespace Dal {
             return Handle_<ScriptProductData_>(new ScriptProductData_(source.Name(), source.Dates(), events, source.Settings()));
         }
 
+        bool AllExpired(const Script::ScriptProduct_& product, const Date_& evaluationDate) {
+            const auto& dates = product.ParsedEventDates();
+            if (std::any_of(dates.begin(), dates.end(), [&](const Date_& date) { return date >= evaluationDate; }))
+                return false;
+
+            const auto outstanding = [&](const Script::Node_& node) {
+                const auto* pays = dynamic_cast<const Script::NodePays_*>(&node);
+                return pays && pays->paymentDate_ && *pays->paymentDate_ >= evaluationDate;
+            };
+            for (const auto& event : product.Events())
+                for (const auto& statement : event)
+                    if (Script::FindNode(*statement, outstanding))
+                        return false;
+            return true;
+        }
+
         ScriptValuationSettings_ FrozenValuation(const ScriptProductData_& product,
                                                  const Handle_<ModelData_>& model,
                                                  const ScriptValuationSettings_& valuation,
@@ -221,8 +238,7 @@ namespace Dal {
             const auto parsed = product.Product();
             REQUIRE(!parsed.ContainsExercise(), "RecalibrateDupireScriptRisk: exercise-policy curvature is unsupported");
             auto resolved = Script::ResolveValuationSettings(valuation);
-            const auto& dates = parsed.ParsedEventDates();
-            if (std::all_of(dates.begin(), dates.end(), [&](const Date_& date) { return date < *resolved.evaluationDate_; })) {
+            if (AllExpired(parsed, *resolved.evaluationDate_)) {
                 if (!resolved.fixings_)
                     resolved.fixings_ = Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_());
                 return resolved;
