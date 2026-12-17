@@ -55,6 +55,7 @@ set(DAL_EXAMPLE_TARGETS
     quote_risk
     strict_curve_routing
     term_projection_keys
+    xccy_cash_collateral
     xccy_curve_calibration
     xccy_mtm_calibration
     xccy_mtm_principal

@@ -146,6 +146,7 @@ namespace Dal {
             REQUIRE(!spec.instruments_.empty(), "Cross-currency calibration requires at least one instrument");
             for (int i = 0; i < static_cast<int>(spec.instruments_.size()); ++i) {
                 REQUIRE(spec.instruments_[i], "Cross-currency calibration has an empty XCCY instrument at index " + String::FromInt(i));
+                REQUIRE(!spec.instruments_[i]->Config().cashCollateral_, "Cannot fit a separate basis to effective XCCY cash curves");
                 REQUIRE(std::isfinite(spec.instruments_[i]->MarketRate()),
                         "Cross-currency calibration instrument market rate at index " + String::FromInt(i) + " must be finite");
             }
@@ -653,6 +654,8 @@ namespace Dal {
                   "InvalidCalibrationPlan", "/basis_parameterization", "legacy forward layout or explicit Gaussian logDF layout");
         }
         void Validate(const XccyInstrumentCalibrationSpec_& spec, const CurveInstrumentCalibrationOptions_& options) {
+            Check(spec.context_.collateralCurrency_ == spec.context_.pair_.domestic_, "CalibrationContextMismatch", "/context",
+                  "domestic collateral for separate basis calibration");
             XccyScriptInternal::ContextIdentity(spec.context_, nullptr, {});
             ValidateBasisLayout(spec);
             Check(!spec.observations_.empty(), "InvalidCalibrationObservation", "/observations", "nonempty ordered XCCY observations");
@@ -818,6 +821,8 @@ namespace Dal {
             context.xccy_ = std::make_shared<const XccyScriptContext_>(spec_.context_);
             for (const auto& row : axes_.observations_) {
                 try {
+                    Check(!row->Instrument()->Definition()->Spec().header_.IsXccyCash(), "CalibrationContextMismatch", "/context",
+                          "separate basis calibration without effective cash curves");
                     plans_.push_back(PrepareCalibrationInstrument(row->Instrument(), row->MeasureId(), context,
                                                                   {options.evaluation_, options.jacobianMode_}, options.preparationCache_));
                 } catch (const CalibrationError_& error) {

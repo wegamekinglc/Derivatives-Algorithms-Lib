@@ -26,5 +26,9 @@ namespace Dal {
         DateTime_ valuationTime_;
     };
     Handle_<CalibrationInstrument_> NewXccyScriptInstrument(const CrossCurrencySwap_& native, const XccyScriptImportSettings_& settings);
+    CalibrationPreparationContext_ XccyCashScriptContext(const XccyCashCollateral_& csa,
+                                                         const CurrencyPair_& pair,
+                                                         const DateTime_& valuation,
+                                                         const Handle_<MarketFixingSnapshot_>& fixings = {});
     template <class T_> T_ EvaluateXccyScript(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market);
 } // namespace Dal

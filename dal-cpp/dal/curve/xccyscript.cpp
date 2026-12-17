@@ -125,11 +125,20 @@ namespace Dal::XccyScriptInternal {
 
 namespace Dal {
     using namespace CalibrationInternal;
+    CalibrationPreparationContext_ XccyCashScriptContext(const XccyCashCollateral_& csa,
+                                                         const CurrencyPair_& pair,
+                                                         const DateTime_& valuation,
+                                                         const Handle_<MarketFixingSnapshot_>& fixings) {
+        CalibrationPreparationContext_ result;
+        result.conventionState_ = "dal.xccy-cash/1";
+        result.xccy_ = std::make_shared<const XccyScriptContext_>(XccyScriptContext_{valuation, pair, csa.Currency(), csa.Agreement(), fixings, {}});
+        return result;
+    }
     Handle_<CalibrationInstrument_> NewXccyScriptInstrument(const CrossCurrencySwap_& native, const XccyScriptImportSettings_& settings) {
         CalibrationDiagnostic_ d;
         d.instrumentId_ = settings.instrumentId_;
         const auto& config = native.Config();
-        Check(!settings.discountRoute_.empty(), "CalibrationContextMismatch", "/import/discount_route", "explicit domestic OIS route", "", d);
+        Check(!settings.discountRoute_.empty(), "CalibrationContextMismatch", "/import/discount_route", "explicit discount route", "", d);
         if (config.notionalMode_ != XccyNotionalMode_::Value_::FIXED)
             Check(config.fxReset_.fixingHour_ == 0 && config.fxReset_.fixingMinute_ == 0, "UnsupportedCalibrationFixingTime", "/import/fx_reset",
                   "exact midnight FX reset", "", d);
@@ -138,6 +147,12 @@ namespace Dal {
         ScriptInstrumentDefinitionSpec_ spec;
         spec.header_.payCurrency_ = spec.header_.resultCurrency_ = spec.header_.collateralCurrency_ = config.pair_.domestic_;
         spec.header_.discountRoute_ = settings.discountRoute_;
+        if (const auto& csa = config.cashCollateral_) {
+            Check(Bytes(settings.discountRoute_) == Bytes(csa->Agreement()), "CalibrationContextMismatch", "/import/discount_route",
+                  "the swap's cash agreement identifier", settings.discountRoute_, d);
+            spec.header_.collateralCurrency_ = csa->Currency();
+            spec.header_.conventionSet_ = "dal.xccy-cash/1";
+        }
         spec.source_.rows_ = XccyScriptInternal::ExportRows(plan, native.MarketRate(), settings.receiveNonSpreadPaySpread_, d);
         const auto price = CalibrationValueUnit_::Parse("Price:" + String_(config.pair_.domestic_.String()));
         const auto spread = CalibrationValueUnit_::Parse("BasisSpread");

@@ -269,6 +269,8 @@ namespace Dal::XccyScriptInternal {
         CalibrationXccyDescriptor_ result;
         auto& plan = result.plan_;
         plan.config_.pair_ = context.pair_;
+        if (spec.header_.IsXccyCash())
+            plan.config_.cashCollateral_.emplace(spec.header_.collateralCurrency_, spec.header_.discountRoute_);
         plan.config_.domesticNotional_ = Bound(instrument, "N");
         result.coupon_ = Bound(instrument, "K");
         result.valuationTime_ = context.valuationTime_;
