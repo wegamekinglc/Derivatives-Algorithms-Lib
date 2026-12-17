@@ -70,8 +70,10 @@ def select_cases(cases, groups, name_filter, names=()):
         if (not groups or case.cpp_target in groups) and name_filter in case.name
     ]
     require(bool(selected), "No benchmark cases selected")
-    if not names:
-        return selected
+    return select_exact_names(selected, names) if names else selected
+
+
+def select_exact_names(selected, names):
     requested = set(names)
     require(len(requested) == len(names), "duplicate benchmark case selection")
     missing = requested.difference(case.name for case in selected)
