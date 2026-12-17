@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cmath>
+
 #include <dal/curve/curveinstrumentcalibration.hpp>
 #include <dal/indice/index/termrate.hpp>
+#include <dal/utilities/exceptions.hpp>
 
 namespace Dal {
     struct TermCollateral_ {
@@ -33,6 +36,14 @@ namespace Dal {
         struct Projection_ {
             TermIndex_ index_;
             Curve_ curve_, base_;
+
+            [[nodiscard]] double Factor(const Date_& from, const Date_& to) const {
+                double df = curve_.Factor(from, to);
+                if (base_.handle_)
+                    df *= base_.Factor(from, to);
+                REQUIRE(std::isfinite(df) && df > 0., "Invalid composite term factor");
+                return df;
+            }
         };
         struct Market_ {
             Curve_ discount_;
@@ -40,7 +51,7 @@ namespace Dal {
         };
         std::map<std::string, Market_> markets_;
 
-        [[nodiscard]] const Market_& Market(const TermCollateral_& csa) const;
+        [[nodiscard]] const Market_& Market(const String_& route) const;
         [[nodiscard]] const Projection_& Find(const TermCollateral_& csa, const TermIndex_& index) const;
         void Insert(const TermCollateral_& csa, const Projection_& projection);
 

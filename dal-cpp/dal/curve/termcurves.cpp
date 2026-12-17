@@ -7,6 +7,11 @@
 namespace Dal {
     using namespace CalibrationInternal;
     namespace {
+        String_ ProjectionKey(const String_& discount, const Ccy_& currency, const TermIndex_& index) {
+            REQUIRE(currency == index.currency_, "Expected the index and agreement currencies to match");
+            return discount + "." + index.FixingKey();
+        }
+
         TermCurveBindings_::Entry_
         Entry(const PeriodLength_& tenor, const Handle_<DiscountCurve_>& curve, const Handle_<DiscountCurve_>& base, const DiscountCurve_* target) {
             if (curve.get() == target)
@@ -39,20 +44,19 @@ namespace Dal {
     }
 
     String_ TermCollateral_::ProjectionRoute(const TermIndex_& index) const {
-        REQUIRE(currency_ == index.currency_, "Expected the index and agreement currencies to match");
-        return DiscountRoute() + "." + index.FixingKey();
+        return ProjectionKey(DiscountRoute(), currency_, index);
     }
 
-    const TermCurveBook_::Market_& TermCurveBook_::Market(const TermCollateral_& csa) const {
-        const auto route = csa.DiscountRoute();
+    const TermCurveBook_::Market_& TermCurveBook_::Market(const String_& route) const {
         const auto found = markets_.find(Bytes(route));
         REQUIRE(found != markets_.end(), "Missing term agreement " + route);
         return found->second;
     }
 
     const TermCurveBook_::Projection_& TermCurveBook_::Find(const TermCollateral_& csa, const TermIndex_& index) const {
-        const auto& market = Market(csa);
-        const auto route = csa.ProjectionRoute(index);
+        const auto discount = csa.DiscountRoute();
+        const auto& market = Market(discount);
+        const auto route = ProjectionKey(discount, csa.currency_, index);
         const auto found = market.projections_.find(Bytes(route));
         REQUIRE(found != market.projections_.end(), "Missing term projection " + route);
         return found->second;
@@ -66,8 +70,9 @@ namespace Dal {
     }
 
     void TermCurveBook_::Insert(const TermCollateral_& csa, const Projection_& projection) {
-        const auto route = csa.ProjectionRoute(projection.index_);
-        auto& projections = markets_[Bytes(csa.DiscountRoute())].projections_;
+        const auto discount = csa.DiscountRoute();
+        const auto route = ProjectionKey(discount, csa.currency_, projection.index_);
+        auto& projections = markets_[Bytes(discount)].projections_;
         const auto inserted = projections.emplace(Bytes(route), projection);
         REQUIRE(inserted.second, "Duplicate term projection " + route);
     }
@@ -86,20 +91,15 @@ namespace Dal {
     }
 
     double TermCurveBook_::Discount(const TermCollateral_& csa, const Date_& from, const Date_& to) const {
-        return Market(csa).discount_.Factor(from, to);
+        return Market(csa.DiscountRoute()).discount_.Factor(from, to);
     }
 
     double TermCurveBook_::ProjectionFactor(const TermCollateral_& csa, const TermIndex_& index, const Date_& from, const Date_& to) const {
-        const auto& projection = Find(csa, index);
-        double df = projection.curve_.Factor(from, to);
-        if (projection.base_.handle_)
-            df *= projection.base_.Factor(from, to);
-        REQUIRE(std::isfinite(df) && df > 0., "Invalid composite term factor");
-        return df;
+        return Find(csa, index).Factor(from, to);
     }
 
     double TermCurveBook_::Forward(const TermCollateral_& csa, const Index::TermRate_& rate) const {
-        const double df = ProjectionFactor(csa, rate.index_, rate.start_, rate.end_);
+        const double df = Find(csa, rate.index_).Factor(rate.start_, rate.end_);
         const double forward = (1. / df - 1.) / rate.basis_(rate.start_, rate.end_, nullptr);
         REQUIRE(std::isfinite(forward), "Expected a finite term forward");
         return forward;
@@ -107,9 +107,10 @@ namespace Dal {
 
     CurveInstrumentCalibrationSpec_
     TermCurveBook_::Bind(const TermCollateral_& csa, const std::optional<TermIndex_>& target, CurveInstrumentGeometry_ geometry) const {
-        const auto& market = Market(csa);
+        const auto route = csa.DiscountRoute();
+        const auto& market = Market(route);
         const auto& discount = market.discount_.handle_;
-        REQUIRE(discount, "Missing term discount " + csa.DiscountRoute());
+        REQUIRE(discount, "Missing term discount " + route);
         const auto* active = target ? Find(csa, *target).curve_.handle_.get() : discount.get();
         REQUIRE(geometry.ccy_.empty() || Ccy_(geometry.ccy_) == csa.currency_, "Expected matching term geometry currency");
         REQUIRE(geometry.targetOvernightRoute_.empty() && !geometry.baseCurve_, "Term binding requires a standalone curve geometry");
@@ -123,8 +124,7 @@ namespace Dal {
         spec.valuation_.fixings_.reset(new MarketFixingSnapshot_());
         auto bindings = std::make_shared<TermCurveBindings_>();
         bindings->collateral_ = csa;
-        const auto route = csa.DiscountRoute();
-        bindings->targetRoute_ = target ? csa.ProjectionRoute(*target) : route;
+        bindings->targetRoute_ = target ? ProjectionKey(route, csa.currency_, *target) : route;
         bindings->entries_.emplace(Bytes(route), Entry({}, discount, {}, active));
         spec.market_.routes_.push_back({route, false, csa.type_, {}});
         for (const auto& [key, p] : market.projections_) {
