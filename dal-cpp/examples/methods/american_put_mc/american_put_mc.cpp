@@ -15,6 +15,7 @@
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/script/diagnostics.hpp>
+#include <dal/script/lsmc.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 #include <dal/utilities/timer.hpp>
@@ -52,6 +53,7 @@ namespace {
 
     void Usage(std::ostream& out) {
         out << "Usage: american_put_mc [pricing_paths [training_paths]]\n"
+            << "       american_put_mc --compare [--full]\n"
             << "  Positive integers; defaults: pricing_paths=" << DEFAULT_PRICING_PATHS << ", training_paths=max(pricing_paths/8, "
             << MIN_TRAINING_PATHS << ")\n";
     }
@@ -106,25 +108,138 @@ namespace {
         return MCSimulation<T_>(product, Model(), nPaths, ScriptValuationSettings_(), simulation);
     }
 
-    // Preserve the 601-node, upper=300, 600 ordinary-step CN setup. The native
-    // American solver enforces the original LCP and may subdivide for monotonicity.
-    double AmericanPutPde() {
+    Vector_<Date_> WeeklyDates() {
+        Vector_<Date_> weekly;
+        for (int i = 1; i <= (MATURITY - EVAL_DATE) / 7; ++i)
+            weekly.push_back(EVAL_DATE.AddDays(7 * i));
+        return weekly;
+    }
+
+    double PutPde(const Vector_<Date_>& dates, int steps, double spot = SPOT) {
+        const Date_ expiry = dates.empty() ? MATURITY : dates.back();
+        const EarlyExerciseStyle_ style(dates.empty() ? "AMERICAN" : "BERMUDAN");
         PDE::EarlyExercisePdeRequest_ request;
-        request.contract_ = {EVAL_DATE, MATURITY, STRIKE, OptionType_("PUT"), EarlyExerciseStyle_("AMERICAN"), {}};
-        request.market_ = {SPOT, VOL, {{MATURITY, RATE, DIV}}};
+        request.contract_ = {EVAL_DATE, expiry, STRIKE, OptionType_("PUT"), style, dates};
+        request.market_ = {spot, VOL, {{expiry, RATE, DIV}}};
         auto& settings = request.settings_;
-        settings.gridPoints_ = 601;
+        settings.gridPoints_ = steps + 1;
         settings.upper_ = 3.0 * STRIKE;
-        settings.ordinarySteps_ = 600;
+        settings.ordinarySteps_ = steps;
         settings.theta_ = 0.5;
         settings.rannacherIntervals_ = 0;
-        settings.numericPayloadBudgetBytes_ = 256 * 1024 * 1024;
+        settings.numericPayloadBudgetBytes_ = steps > 600 ? 2ULL * 1024 * 1024 * 1024 : 256 * 1024 * 1024;
         settings.maxWorkUnits_ = 1000000000;
         const auto result = PDE::EvaluateEarlyExercisePde(request);
-        REQUIRE(result.IsSuccess(), "American put PDE benchmark failed");
+        REQUIRE(result.IsSuccess(), "Put PDE benchmark failed");
         return result.Price();
     }
 
+    struct Comparison_ {
+        int coarseSteps_;
+        int training_;
+        int pricing_;
+        int replicates_;
+        int seeds_;
+    };
+
+    double GridCheck(const Vector_<Date_>& dates, const Comparison_& run) {
+        const double coarse = PutPde(dates, run.coarseSteps_);
+        const double fine = PutPde(dates, 2 * run.coarseSteps_);
+        cout << "dates=" << dates.size() << " expiry=" << Date::ToString(dates.empty() ? MATURITY : dates.back())
+             << " coarse=" << coarse << " fine=" << fine << " grid_change=" << fine - coarse << '\n';
+        REQUIRE(std::fabs(fine - coarse) < 0.005, "PDE grid change exceeds the put fixture tolerance");
+        return fine;
+    }
+
+    struct Estimate_ {
+        double price_;
+        double conditionalError_;
+    };
+
+    Estimate_ TrainAndPrice(const ScriptProductData_& product, const Comparison_& run, double spot, int degree, int seed) {
+        MonteCarloSettings_ simulation;
+        simulation.lsmcBasisDegree_ = degree;
+        simulation.lsmcTrainingPaths_ = run.training_;
+        simulation.lsmcRqmcReplicates_ = run.replicates_;
+        simulation.lsmcTrainingSeed_ = seed;
+        simulation.lsmcPricingSeed_ = 2468;
+        AAD::BlackScholes_<double> model(spot, VOL, RATE, DIV);
+        auto prepared = PrepareScript(product, &model, ScriptValuationSettings_(), simulation);
+        LsmcDiagnostics_ diagnostic;
+        const auto value = MCLsmcSimulation(prepared, &model, run.pricing_, &diagnostic);
+        const auto error = diagnostic.ReplicateMeanStandardError();
+        REQUIRE(error && std::isfinite(*error) && *error > 0.0, "Missing conditional pricing uncertainty");
+        return {value.aggregated_ / run.pricing_, *error};
+    }
+
+    void TrainingCheck(const Vector_<Date_>& dates, const Comparison_& run, double reference, int degree, double tolerance) {
+        const auto product = PutOnExerciseDates(dates);
+        Vector_<double> prices;
+        for (int seed = 11; seed < 11 + run.seeds_; ++seed) {
+            const auto estimate = TrainAndPrice(product, run, SPOT, degree, seed);
+            cout << "dates=" << dates.size() << " degree=" << degree << " training_seed=" << seed << " price=" << estimate.price_
+                 << " conditional_se=" << estimate.conditionalError_ << " price_minus_pde=" << estimate.price_ - reference << '\n';
+            REQUIRE(std::fabs(estimate.price_ - reference) < tolerance, "LSMC put price disagrees with the same-calendar PDE");
+            prices.push_back(estimate.price_);
+        }
+        const auto range = std::minmax_element(prices.begin(), prices.end());
+        const double spread = *range.second - *range.first;
+        cout << "dates=" << dates.size() << " degree=" << degree << " training_range=" << spread << '\n';
+        REQUIRE(spread < 0.5 * tolerance, "Exercise training is unstable across seeds");
+    }
+
+    void SpotCheck(const Vector_<Date_>& dates, const Comparison_& run, double bump) {
+        const auto product = PutOnExerciseDates(dates);
+        const auto up = TrainAndPrice(product, run, SPOT + bump, 3, 11);
+        const auto down = TrainAndPrice(product, run, SPOT - bump, 3, 11);
+        const double delta = (up.price_ - down.price_) / (2.0 * bump);
+        const int steps = 2 * run.coarseSteps_;
+        const double reference = (PutPde(dates, steps, SPOT + bump) - PutPde(dates, steps, SPOT - bump)) / (2.0 * bump);
+        cout << "dates=" << dates.size() << " spot_bump=" << bump << " retrained_delta=" << delta << " pde_delta=" << reference
+             << " delta_difference=" << delta - reference << '\n';
+        REQUIRE(std::fabs(delta - reference) < 0.01, "Retrained put delta disagrees with PDE repricing");
+    }
+
+    void CompareMethods(bool full) {
+        const Comparison_ run = full ? Comparison_{600, 16384, 65536, 16, 4} : Comparison_{300, 4096, 8192, 4, 2};
+        cout << setprecision(10) << "coarse_steps=" << run.coarseSteps_ << " fine_steps=" << 2 * run.coarseSteps_
+             << " training=" << run.training_ << " paths_per_replicate=" << run.pricing_ << " replicates=" << run.replicates_
+             << " pricing_seed=2468\n";
+        const double terminal = GridCheck({MATURITY}, run);
+        const double closed = EuropeanPut();
+        const ScriptProductData_ payment("", {Cell_(MATURITY)}, {"pay PAYS " + PutPayoff()});
+        const double mc = Simulate<double>(payment, run.pricing_, MonteCarloSettings_()).aggregated_ / run.pricing_;
+        cout << "dates=1 closed_form=" << closed << " ordinary_mc=" << mc << '\n';
+        REQUIRE(std::fabs(terminal - closed) < 0.001, "Terminal PDE disagrees with Black");
+        REQUIRE(std::fabs(mc - closed) < 0.02, "Terminal MC disagrees with Black");
+
+        const Vector_<Date_> twoDates{BERMUDAN_MID, MATURITY};
+        TrainingCheck(twoDates, run, GridCheck(twoDates, run), 3, 0.01);
+        for (double bump : {1.0, 0.5})
+            SpotCheck(twoDates, run, bump);
+
+        auto weekly = WeeklyDates();
+        REQUIRE(weekly.size() == 78 && weekly.back().AddDays(1) == MATURITY, "Weekly put must end one day before maturity");
+        const double reference = GridCheck(weekly, run);
+        for (int degree : {3, 5})
+            TrainingCheck(weekly, run, reference, degree, full ? 0.05 : 0.15);
+        weekly.push_back(MATURITY);
+        const double extended = GridCheck(weekly, run);
+        const double continuous = GridCheck({}, run);
+        cout << "added_date_value=" << extended - reference << " continuous_premium=" << continuous - extended << '\n';
+        REQUIRE(reference < extended && extended < continuous, "Additional exercise rights lost value");
+    }
+
+    int RunComparison(int argc, char* argv[]) {
+        if (argc == 3 && std::string_view(argv[2]) != "--full") {
+            Usage(cerr);
+            return 1;
+        }
+        Dal::RegisterAll_::Init();
+        Global::Dates_::SetEvaluationDate(EVAL_DATE);
+        CompareMethods(argc == 3);
+        return 0;
+    }
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -136,6 +251,8 @@ int main(int argc, char* argv[]) {
         Usage(cerr);
         return 1;
     }
+    if (argc >= 2 && std::string_view(argv[1]) == "--compare")
+        return RunComparison(argc, argv);
     const auto counts = ParsePaths(argc, argv);
     if (!counts)
         return 1;
@@ -179,9 +296,7 @@ int main(int argc, char* argv[]) {
     const int64_t bermudanAadMs = timer.Elapsed<milliseconds>();
     const double bermudanAad = bermudanAadRes.aggregated_ / static_cast<double>(nPaths);
 
-    Vector_<Date_> weekly;
-    for (int i = 1; i <= (MATURITY - EVAL_DATE) / 7; ++i)
-        weekly.push_back(EVAL_DATE.AddDays(7 * i));
+    const auto weekly = WeeklyDates();
     const ScriptProductData_ americanProduct = PutOnExerciseDates(weekly);
 
     timer.Reset();
@@ -195,7 +310,7 @@ int main(int argc, char* argv[]) {
     const double americanAad = aadRes.aggregated_ / static_cast<double>(nPaths);
 
     timer.Reset();
-    const double pde = AmericanPutPde();
+    const double pde = PutPde({}, 600);
     const int64_t pdeMs = timer.Elapsed<milliseconds>();
 
     //  The weekly grid and the two-date set are not nested, so their ordering is

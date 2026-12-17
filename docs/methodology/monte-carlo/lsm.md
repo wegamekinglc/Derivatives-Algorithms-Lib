@@ -375,6 +375,32 @@ volatility, rate, and dividend sensitivities. AAD and hard valuation use the
 same pricing count; both exercise AAD runs and the diagnostic also use the
 configured training count.
 
+### Comparing identical exercise calendars
+
+Run `american_put_mc --compare` or the `american_put_mc_compare` CTest for a
+fixed-seed check. The terminal put uses Black, ordinary MC and a single-date
+PDE. The two-date and weekly puts pass the same exercise dates to hard LSMC
+and the Bermudan PDE. The 78th week ends on 2028-03-19, one day before
+maturity. Separate PDE rows add March 20 and then allow continuous exercise
+(`dates=0`). The last two increments measure changes in exercise rights.
+
+| Mode | PDE steps before date insertion | Training paths | Pricing replicates × paths | Training seeds |
+| ---- | ------------------------------- | -------------- | -------------------------- | -------------- |
+| `--compare` | 300 and 600 | 4,096 | 4 × 8,192 | 11–12 |
+| `--compare --full` | 600 and 1,200 | 16,384 | 16 × 65,536 | 11–14 |
+
+Each PDE grid has one more spatial node than ordinary time steps. The change
+between grids measures sensitivity to refinement. For each basis degree,
+`training_range` measures variation across fits using common pricing points
+(seed 2468). Each `conditional_se` uses randomized replicate means with that
+fit fixed. It excludes training variability and exercise-policy bias.
+
+For the two-date put, each side of the central spot difference retrains
+the cubic policy with seed 11 and reuses the same pricing seeds. The output
+compares this delta with a fine-grid PDE central difference at the same
+bumps of 1 and 0.5. The absolute tolerances check this particular fixture
+and carry no confidence level.
+
 ## Controlled Training-Budget Research
 
 The core benchmark includes a [reproducible training-budget study](../../../dal-cpp/benchmarks/script_mc_perf/README.md#lsmc-training-budget-study).
