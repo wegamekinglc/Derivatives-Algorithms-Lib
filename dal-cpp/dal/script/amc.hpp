@@ -23,6 +23,8 @@ namespace Dal {
             double rootMeanSquareError_ = 0.0;
         };
 
+        void ValidateAmcPricingModel(const AmcSource_& source, const Handle_<ModelData_>& model, const Date_& evaluationDate);
+
         SimResults_ MCAmericanCashflowSimulation(const ScriptProductData_& data,
                                                  const AmcSource_& source,
                                                  const Handle_<ModelData_>& model,

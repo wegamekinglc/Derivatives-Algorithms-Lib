@@ -124,6 +124,52 @@ the environment, row-reader, and conversion contracts used by host adapters.
 earlier tags, including objects with the same type and name, preserving the
 Excel adapter's current generated-default policy.
 
+### Choosing a pricing method
+
+`dal-public/src/pricingmethods.hpp` exposes `InspectPricingMethods` and
+`ValueByPricingMethod`. Both take the same `PricingRequest_`. Inspection
+returns candidates in preference order, each with a method, engine, maximum
+risk order and a reason when unavailable. It does not run a solver or draw paths.
+
+| Contract | Analytic | PDE | MonteCarlo |
+|---|---|---|---|
+| Single-date equity call or put | Black | Maturity-only rollback | BlackScholesMC |
+| Multiple equity exercise dates | Unavailable | Bermudan rollback | LSMC |
+| Physical `EXERCISE INTO` script | Unavailable | Unavailable | PhysicalAMC |
+
+Equity requires a single-asset Black-Scholes model and increasing future
+dates ending at maturity. Physical delivery requires standalone one- or
+two-factor GSR with matching currency and evaluation date. Use the dedicated
+script API when historical exercise decisions are needed.
+
+```cpp
+#include <dal-public/src/global.hpp>
+#include <dal-public/src/models.hpp>
+#include <dal-public/src/pricingmethods.hpp>
+
+Dal::InitGlobalData();
+Dal::PricingRequest_ request;
+request.evaluationDate_ = Dal::Date_(2026, 9, 28);
+request.contract_ = Dal::EquityVanilla_{Dal::OptionType_("PUT"), 100.0,
+                                      {Dal::Date_(2027, 9, 28), Dal::Date_(2028, 9, 28)}};
+request.model_ = Dal::NewBSModelData("BS", 100.0, 0.2, 0.05, 0.0);
+request.riskOrder_ = 1;
+const auto methods = Dal::InspectPricingMethods(request);
+const auto value = Dal::ValueByPricingMethod(request);
+```
+
+Leave `method_` empty to use the first eligible candidate or set it to a
+column name above to require that method. Invalid contracts, unavailable
+requested methods and numerical failures raise an error. The result records
+the selected method, engine, risk order, price and risks.
+
+Order zero requests the price. Equity order one adds spot Delta and order
+two adds Gamma. The Black path requires positive total volatility for risk.
+Monte Carlo supports up to order one here. Exercise uses a frozen policy.
+Physical delivery returns the script engine's named first derivatives.
+Inspection covers structural compatibility. Fixing availability, solver
+budgets and numerical stability are checked during valuation.
+
 ### Explicit compounded OIS
 
 The [calling guide](ccy-curves/compounded-ois.md) includes the executable facade
