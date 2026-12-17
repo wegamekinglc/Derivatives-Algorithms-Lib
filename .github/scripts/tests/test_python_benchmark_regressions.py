@@ -61,6 +61,25 @@ def aa_report(duration=100):
 
 
 class PythonBenchmarkRegressionTest(unittest.TestCase):
+    def test_case_selection_is_exact_and_preserves_inventory_order(self):
+        inventory = [{"name": name} for name in ("mc", "mc.aad", "risk")]
+        self.assertEqual(GATE.select_inventory(inventory, []), inventory)
+        self.assertEqual(
+            GATE.select_inventory(inventory, ["risk", "mc"]),
+            [inventory[0], inventory[2]],
+        )
+        for names in (["mc", "missing"], ["mc", "mc"], [""]):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                GATE.select_inventory(inventory, names)
+
+    def test_scoped_report_never_claims_full_coverage(self):
+        summary = GATE.gate_summary_lines(
+            dict(status="passed", rounds=2, samples=10, threshold_percent=4,
+                 selected_cases=["mc.aad"], comparisons=[])
+        )
+        self.assertNotIn("Every current case", "\n".join(summary))
+        self.assertIn("mc.aad", "\n".join(summary))
+
     def run_aa(self, base, head, source_shas=("commit", "commit"), *, threshold=None):
         calls = []
         reports = {"base-build": iter(base), "head-build": iter(head)}
@@ -578,9 +597,10 @@ python3() {
                         result["environment"]["native_sha256"] = "changed"
                     return result
 
-                def worker(suite, package, output, inventory=False):
+                def worker(suite, package, output, inventory=False, *, cases=()):
                     calls.append(output)
                     if not inventory:
+                        self.assertEqual(cases, ["case"])
                         return measured(package, output)
                     row = report()["results"][0]
                     return [
@@ -599,6 +619,8 @@ python3() {
                     "--output-dir",
                     str(root / "results"),
                     "--retry-identical-binaries",
+                    "--case",
+                    "case",
                 ]
                 with (
                     mock.patch.object(GATE, "build_configuration", return_value={}),

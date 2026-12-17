@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the complete Python suite on independent DAL build roots."""
+"""Compare Python benchmark cases on independent DAL build roots."""
 
 import argparse
 import hashlib
@@ -91,7 +91,17 @@ def removed_cases(base_inventory, head_inventory):
     return sorted(base - head)
 
 
-def run_worker(suite, package, output, inventory=False, *, aa_diagnostic=False):
+def select_inventory(inventory, names):
+    if not names:
+        return inventory
+    requested = set(names)
+    require(len(requested) == len(names), "duplicate benchmark case selection")
+    missing = requested.difference(row["name"] for row in inventory)
+    require(not missing, f"unknown benchmark cases: {sorted(missing)}")
+    return [row for row in inventory if row["name"] in requested]
+
+
+def run_worker(suite, package, output, inventory=False, *, aa_diagnostic=False, cases=()):
     output.mkdir(parents=True, exist_ok=True)
     path = output / ("inventory.json" if inventory else "results.json")
     path.unlink(missing_ok=True)
@@ -108,6 +118,8 @@ def run_worker(suite, package, output, inventory=False, *, aa_diagnostic=False):
     ]
     if inventory:
         command.append("--inventory")
+    for name in cases:
+        command.extend(["--case", name])
     if aa_diagnostic:
         command.append("--aa-diagnostic")
     environment = os.environ.copy()
@@ -389,6 +401,12 @@ def format_round_changes(row, samples):
     return changes, support
 
 
+def scope_description(result):
+    if result.get("selected_cases"):
+        return "Full workloads for selected cases only: " + ", ".join(result["selected_cases"])
+    return "Both native builds run the same head benchmark suite at full scale. Every current case is compared, including on first introduction."
+
+
 def gate_summary_lines(result):
     lines = [
         "## Python interface performance regression gate",
@@ -399,7 +417,7 @@ def gate_summary_lines(result):
         "",
         f"{result['rounds']} rounds x {result['samples']} interleaved processes per side; best-of-N, strict +{result['threshold_percent']:g}% in every round, confirmed by at least 90% of process pairs per round.",
         "",
-        "Both native builds run the same head benchmark suite at full scale. Every current case is compared, including on first introduction.",
+        scope_description(result),
         "",
         *(
             [
@@ -434,6 +452,7 @@ def aa_summary_lines(result):
         f"{result['rounds']} rounds x {result['samples']} interleaved processes per arm; best-of-N, strict +{result['threshold_percent']:g}% in every round, confirmed by at least 90% of process pairs per round.",
         "",
         f"Timing imbalance warnings: {len(warnings)}.",
+        scope_description(result),
         "",
     ]
     if warnings:
@@ -489,6 +508,7 @@ def arguments(argv):
     parser.add_argument("--head-source", type=Path, default=ROOT)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--summary-file", type=Path)
+    parser.add_argument("--case", action="append", default=[], help="Exact case name, repeat for a scoped comparison")
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--confirmation-rounds", type=int, default=2)
     parser.add_argument("--threshold-percent", type=float, default=4)
@@ -511,7 +531,7 @@ def arguments(argv):
     return args
 
 
-def retry_identical_native(args, result, suite, packages):
+def retry_identical_native(args, result, suite, packages, expected_descriptions):
     environments = result["environments"]
     if environments["base"]["native_sha256"] != environments["head"]["native_sha256"]:
         return
@@ -531,9 +551,10 @@ def retry_identical_native(args, result, suite, packages):
     retry_dir = args.output_dir / "retry"
     result["retried_identical_binaries"] = True
     result["retry_directory"] = "retry"
-    retry = collect(
-        suite, packages, args.samples * args.confirmation_rounds, retry_dir
-    )
+    options = {"cases": args.case} if args.case else {}
+    retry = collect(suite, packages, args.samples * args.confirmation_rounds, retry_dir, **options)
+    _, descriptions = validate_report(retry["head"][0])
+    require(descriptions == expected_descriptions, "retry changed selected workloads")
     for side in ("base", "head"):
         initial_environment = environments[side]
         retry_environment = retry[side][0]["environment"]
@@ -602,6 +623,9 @@ def run_gate(args, result):
         removed = removed_cases(base_inventory, inventory)
         require(not removed, f"removed baseline cases: {removed}")
     result["baseline_has_suite"] = base_suite.exists()
+    if args.case:
+        inventory = select_inventory(inventory, args.case)
+        worker_options["cases"] = args.case
     collected = collect(
         suite, packages, args.samples * args.confirmation_rounds, args.output_dir,
         **worker_options,
@@ -639,7 +663,7 @@ def run_gate(args, result):
     result["status"] = "failed" if result["failures"] else "passed"
     result["retried_identical_binaries"] = False
     if args.retry_identical_binaries and result["failures"]:
-        retry_identical_native(args, result, suite, packages)
+        retry_identical_native(args, result, suite, packages, measured_descriptions)
 
 
 def main(argv=None):
@@ -654,6 +678,8 @@ def main(argv=None):
         "comparisons": [],
         "failures": [],
     }
+    if args.case:
+        result["selected_cases"] = args.case
     if args.aa_diagnostic:
         result["aa_warnings"] = []
     write_report(args.output_dir, result)

@@ -61,7 +61,7 @@ def measure(case, *, samples=10, warmups=2, clock=time.perf_counter_ns):
     )
 
 
-def select_cases(cases, groups, name_filter):
+def select_cases(cases, groups, name_filter, names=()):
     unknown = set(groups) - {case.cpp_target for case in cases}
     require(not unknown, f"Unknown or unavailable benchmark groups: {sorted(unknown)}")
     selected = [
@@ -70,4 +70,10 @@ def select_cases(cases, groups, name_filter):
         if (not groups or case.cpp_target in groups) and name_filter in case.name
     ]
     require(bool(selected), "No benchmark cases selected")
-    return selected
+    if not names:
+        return selected
+    requested = set(names)
+    require(len(requested) == len(names), "duplicate benchmark case selection")
+    missing = requested.difference(case.name for case in selected)
+    require(not missing, f"unknown or filtered benchmark cases: {sorted(missing)}")
+    return [case for case in selected if case.name in requested]
