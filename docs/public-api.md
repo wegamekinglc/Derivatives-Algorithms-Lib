@@ -210,6 +210,39 @@ with a request containing `String_ method_` and `int riskOrder_` alongside
 the contract and market data. This starts with an empty registry. See the
 [custom bond example](../dal-public/tests/test_pricing_registry.cpp).
 
+### Capturing and replaying a valuation
+
+Use `<dal-public/src/valuationsnapshot.hpp>` to keep the execution inputs
+of an equity pricing request or a supported single-script Monte Carlo run.
+
+```cpp
+const auto snapshot = Dal::CaptureScriptValuation(product, model, paths, valuation, simulation);
+const auto replay = Dal::ReplayValuation(snapshot.archive_, snapshot.fingerprint_);
+const double difference = replay.at("PV") - snapshot.values_.at("PV");
+```
+
+Store the archive and its fingerprint together with the original
+`values_` for comparison. Replay verifies the fingerprint before reading
+the versioned JSON and returns freshly computed values. Only load trusted
+DAL archives. The fingerprint detects accidental mismatch and does not
+authenticate the source.
+
+- `CaptureEquityValuation(request)` captures the actual built-in method
+  and engine, contract, date, model, risk order, path count and PDE settings.
+  Replay requires the same engine. The map has `PV` and the requested Greeks.
+- `CaptureScriptValuation` captures the resolved date, product, model,
+  observed historical fixings, today's fixing rule, exercise history,
+  simulation settings and risk method. Replay uses explicit history even
+  if the original valuation used global fixings. The map uses the same
+  keys as `ValueByMonteCarlo`. Use this entry point for physical delivery.
+
+Capture requires a model and contract supported by the DAL archive and
+an execution record for script risk. Replay runs the solver or retrains
+the policy from the stored inputs. Use the same DAL build, model conventions
+and execution environment for numerical comparisons. The archive omits
+executable code, custom registry callbacks and fitted regression coefficients.
+See the [replay tests](../dal-public/tests/test_valuation_snapshot.cpp).
+
 ### Portfolio changes under market shocks
 
 Use `dal-public/src/portfolioscenarios.hpp` with a `ScenarioPortfolio_`
