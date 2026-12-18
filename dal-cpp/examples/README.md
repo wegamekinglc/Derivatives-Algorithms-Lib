@@ -55,6 +55,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [xccy_cash_switch](curves/xccy_cash_switch/)                           | `xccy_cash_switch`              | Scheduled collateral changes, FX forwards and four AADET curve risks      |
 | [xccy_rfr](curves/xccy_rfr/)                                           | `xccy_rfr`                      | Two overnight calendars, payment-date FX and scripted AADET sensitivities |
 | [xccy_rfr_reset](curves/xccy_rfr_reset/)                               | `xccy_rfr_reset`                | FX resets, overnight observation weights and AADET spot and spread risk |
+| [xccy_rfr_calibration](curves/xccy_rfr_calibration/)                   | `xccy_rfr_calibration`          | Fit foreign discounts and compare AADET quote risk with bump and refit |
 | [xccy_curve_calibration](curves/xccy_curve_calibration/)               | `xccy_curve_calibration`        | Staged cross-currency basis calibration                                   |
 | [xccy_mtm_calibration](curves/xccy_mtm_calibration/)                   | `xccy_mtm_calibration`          | Joint domestic, foreign and resettable cross-currency calibration         |
 | [xccy_mtm_principal](curves/xccy_mtm_principal/)                       | `xccy_mtm_principal`            | Rolling principal exchanges and native versus script PV                  |

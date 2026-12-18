@@ -9,6 +9,8 @@ per-currency discounting, script replay and risk on either side of a switch.
 and projected coupons, public/Python/Excel calls and resource measurement.
 [Two overnight legs](compounded-rfr-xccy.md) covers independent observation rules,
 FX reset payments and payment lags on a cross-currency swap with script replay and AADET.
+[RFR calibration and quote risk](rfr-calibration.md) fits one effective foreign
+discount curve under a single agreement or a scheduled collateral switch.
 
 [Cross-currency pricing and calibration](pricing-calibration.md) covers FX-forward
 conventions, fixed and resettable notionals, market-fixing snapshots, staged
