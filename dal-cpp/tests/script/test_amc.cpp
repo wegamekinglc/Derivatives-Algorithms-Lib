@@ -217,7 +217,7 @@ TEST(ScriptAmericanCashflowTest, TestExplainBermudanCashflowsReconcilesPathwiseE
         ASSERT_EQ(report.pendingExercises_[0].date_, FIRST_EXERCISE);
         ASSERT_EQ(report.pendingExercises_[1].date_, SECOND_EXERCISE);
         ASSERT_EQ(report.instrumentId_, product.Name());
-        ASSERT_EQ(report.currency_.String(), "USD");
+        ASSERT_STREQ(report.currency_.String(), "USD");
         const auto& first = report.rows_.front();
         ASSERT_EQ(first.stream_, "Swap2Y");
         ASSERT_EQ(first.fixings_.size(), 1u);
