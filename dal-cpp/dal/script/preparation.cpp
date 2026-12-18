@@ -392,10 +392,11 @@ namespace Dal::Script {
                 feature.name_ = "VAR[" + *found + "]";
             } else {
                 const auto index = ParseSettingIndex(input, "product.regressionFeatures_");
-                const bool supportedType = typeid(*index) == typeid(Index::Equity_) || typeid(*index) == typeid(Index::DF_) ||
-                                           typeid(*index) == typeid(Index::Libor_) || typeid(*index) == typeid(Index::Swap_);
+                const auto& type = typeid(*index);
+                const bool supportedType = type == typeid(Index::Equity_) || type == typeid(Index::Fx_) || type == typeid(Index::DF_) ||
+                                           type == typeid(Index::Libor_) || type == typeid(Index::Swap_);
                 REQUIRE2(supportedType && model.SupportsIndex(*index),
-                         "UnsupportedLsmcRegressionFeature: product.regressionFeatures_=" + input + "; expected a model-supported EQ or IR index",
+                         "UnsupportedLsmcRegressionFeature: product.regressionFeatures_=" + input + "; expected a model-supported EQ, FX or IR index",
                          ScriptError_);
                 feature.name_ = index->Name();
                 if (std::find(plan->modelBindingNames_.begin(), plan->modelBindingNames_.end(), feature.name_) == plan->modelBindingNames_.end())
@@ -451,7 +452,7 @@ namespace Dal::Script {
                          ScriptError_);
                 const auto index = ParseSettingIndex(contract.defaultIndex_, "product.defaultIndex_");
                 REQUIRE2(model.SupportsIndex(*index),
-                         "UnsupportedLsmcRegressor: product.defaultIndex_=" + contract.defaultIndex_ + "; expected a model-supported EQ",
+                         "UnsupportedLsmcRegressor: product.defaultIndex_=" + contract.defaultIndex_ + "; expected a model-supported index",
                          ScriptError_);
                 plan->regressionIndexName_ = index->Name();
             }

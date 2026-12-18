@@ -10,9 +10,49 @@ constant, a deterministic log-discount-factor term structure, or a stochastic
 stochastic-local-volatility model plugs in as a single component through the
 same interface. Each equity contributes one log-spot state, one Brownian
 factor, and one named `EQ[...]` observation. A stochastic rate component
-contributes its Brownian drivers and supplies `IR[...]` observations. FX,
-credit, foreign currencies, quanto drift, and cross-currency discounting are
-not implemented.
+contributes its Brownian drivers and supplies `IR[...]` observations.
+An optional FX basket supplies a currency pair and equities denominated
+in the foreign currency under that same domestic numeraire.
+
+## FX and foreign equities
+
+The C++ component `HybridFxBasketData_` quotes domestic currency per
+unit of foreign currency. For example, 1.20 USD per EUR uses the index
+`FX[EUR/USD]`. Its FX factor and all stock factors participate in the
+global correlation matrix. The basket accepts a flat foreign rate and
+zero or more foreign Black-Scholes stocks with continuous dividend yields.
+
+```cpp
+using namespace Dal;
+const Handle_<HybridBSEquityData_> share(
+    new HybridBSEquityData_("company", "EQ[A]", "EUR", "stock", 100.0, 0.2, 0.01));
+HybridSettings_ settings;
+settings.domesticCurrency_ = "USD";
+settings.components_ = {
+    Handle_<HybridComponentData_>(new HybridDeterministicRateData_("cash", "USD", 0.05)),
+    Handle_<HybridComponentData_>(new HybridFxBasketData_("euro", "USD", "EUR", "fx", 1.2, 0.1, 0.03, {share}))};
+settings.correlation_ = AssembleHybridCorrelation("corr", settings.components_, {{"fx", "stock", 0.4}});
+const auto model = NewHybridModelData("cross", settings);
+```
+
+With domestic rate $r_d$, foreign rate $r_f$, FX volatility $\sigma_X$
+and equity volatility $\sigma_S$, the FX drift is $r_d-r_f$. A stock
+in foreign units has drift $r_f-q-\rho_{SX}\sigma_S\sigma_X$. The
+covariance term in the product $XS$ cancels this quanto adjustment.
+The domestic rate component can supply path-dependent carry.
+
+| Script payment                            | Domestic payoff                               |
+|-------------------------------------------|-----------------------------------------------|
+| `pay PAYS FIX(FX[EUR/USD])`                | Domestic value of one EUR                     |
+| `pay PAYS FIX(EQ[A])`                      | Stock level paid at a fixed conversion of one |
+| `pay PAYS FIX(EQ[A]) * FIX(FX[EUR/USD])`   | Domestic value of one foreign share           |
+
+Specify conversion explicitly. Future FX observations require the exact
+configured direction. Historical inverse fixing lookup is independent.
+AAD exposes `spot:FX[EUR/USD]`, `vol:FX[EUR/USD]`, `rate:EUR` and the
+stock parameters. Correlations stay fixed. The basket uses no stochastic
+foreign curve or cross-currency basis. See the [path tests](../../dal-cpp/tests/model/test_hybrid_fx.cpp)
+and [valuation tests](../../dal-public/tests/test_hybrid_fx.cpp).
 
 ## C++ construction
 
@@ -106,10 +146,9 @@ Each component declares its own intra-block factor correlations through
 `HybridComponentData_::FactorCorrelations()` (the GSR volatility correlations, and
 the SLV driver correlation extended with an independent bridge row), and
 `AssembleHybridCorrelation(name, components, links)` builds the global constant
-correlation from those blocks plus explicit cross-component links (unlisted
-cross entries are independent). This removes the mismatch-by-handshake error
-class; a directly supplied correlation block is still validated against the
-kernel at `Init`.
+correlation from those blocks plus explicit links between free factors,
+including the factors of an FX basket. Unlisted free factors are independent.
+The kernel validates any required internal correlations at `Init`.
 Both rate components insert their rate breakpoints into the shared timeline;
 SLV also inserts leverage breakpoints. Breakpoints must fall on whole ACT/365
 days. Plain GSR integrates the bank account exactly on each constant-parameter
@@ -145,7 +184,8 @@ Independent Gaussian inputs are time-major, with registered factors in sorted
 label order, followed by internal drivers within each step. `FactorNames()`
 lists only the registered factors used by the correlation matrix.
 The output `Sample_::observations_` follows the requested name order;
-`Sample_::spot_` remains the first equity's compatibility field.
+`Sample_::spot_` is the first observable of the first asset component in
+name order. For an FX basket, its first observable is the FX spot.
 The Gaussian GSR component batches rate observations and delayed-payment
 discounts when they share prepared OIS bonds. Each path prices a distinct bond
 once per sample. Prices use caller-owned scratch, preserving the first sample's
@@ -191,13 +231,14 @@ Each future `FIX(EQ[...])` binds independently to its named component; requests
 on one date may use either order. Historical fixings retain their own index and
 never fall back to simulated values. A multi-equity `SPOT()` requires
 `ScriptProductSettings_::defaultIndex_`. Stochastic rate components supply
-future `IR[...]` observations; FX remains unsupported. See [`dal-cpp/examples/models/hybrid_script/`](../../dal-cpp/examples/models/hybrid_script/)
+future `IR[...]` observations. FX baskets supply their named FX and EQ
+observations. See [`dal-cpp/examples/models/hybrid_script/`](../../dal-cpp/examples/models/hybrid_script/)
 for the runnable two-equity C++ example
 and [Python example](../../dal-python/examples/hybrid_script.py).
 
 The deterministic-rate hybrid supports LSM early exercise with either
 one `defaultIndex_` regressor or up to three explicit `regressionFeatures_`
-(`EQ[...]` model outputs or `VAR[...]` scalar script states). The selected
+(`EQ[...]` or `FX[...]` model outputs or `VAR[...]` scalar script states). The selected
 coordinates feed training, frozen hard pricing, and fuzzy AAD replay;
 `RetrainedBump` uses each component's parameter constraints. The linked C++
 and Python examples above include a two-state Bermudan exchange claim.

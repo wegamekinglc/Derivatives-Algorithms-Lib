@@ -18,6 +18,8 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-18
 
+- Simulate [FX and foreign equities](docs/models/hybrid-model.md) jointly with domestic
+  rates, quanto drift, script exercise features and first-order AAD risk.
 - Price [fixed-notional cross-currency swaps with two compounded overnight legs](docs/ccy-curves/compounded-rfr-xccy.md)
   using separate publication times, payment dates, script replay and AADET risk.
 

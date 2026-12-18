@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include <dal/indice/index/fx.hpp>
 #include <dal/model/hybriddata.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
@@ -12,6 +13,8 @@ namespace Dal {
 #include <dal/auto/MG_HybridConstantCorrelationData_v1_Write.inc>
 #include <dal/auto/MG_HybridDeterministicRateData_v1_Read.inc>
 #include <dal/auto/MG_HybridDeterministicRateData_v1_Write.inc>
+#include <dal/auto/MG_HybridFxBasketData_v1_Read.inc>
+#include <dal/auto/MG_HybridFxBasketData_v1_Write.inc>
 #include <dal/auto/MG_HybridGSRRateData_v2_Read.inc>
 #include <dal/auto/MG_HybridGSRRateData_v2_Write.inc>
 #include <dal/auto/MG_HybridGSRSLVRateData_v1_Read.inc>
@@ -25,6 +28,57 @@ namespace Dal {
 
     void HybridBSEquityData_::Write(Archive::Store_& dst) const {
         HybridBSEquityData_v1::XWrite(dst, name_, index_, currency_, factor_, spot_, vol_, div_);
+    }
+
+    namespace {
+        void ValidateFxMarket(double spot, double vol, double rate) {
+            REQUIRE(spot > 0.0 && std::isfinite(spot) && vol >= 0.0 && std::isfinite(vol) && std::isfinite(rate),
+                    "InvalidHybridFx: expected positive FX spot, nonnegative volatility and finite foreign rate");
+        }
+    } // namespace
+
+    HybridFxBasketData_::HybridFxBasketData_(const String_& name,
+                                             const String_& currency,
+                                             const String_& foreign,
+                                             const String_& factor,
+                                             double spot,
+                                             double vol,
+                                             double rate,
+                                             const Vector_<Handle_<HybridBSEquityData_>>& equities)
+        : HybridComponentData_("HybridFxBasketData_", name, currency), foreign_(foreign), factor_(factor), spot_(spot), vol_(vol), rate_(rate),
+          equities_(equities) {
+        REQUIRE(!name.empty() && !factor.empty(), "InvalidHybridFx: missing name or FX factor");
+        const Ccy_ domestic(currency), other(foreign);
+        REQUIRE(domestic.String() && other.String() && domestic != other, "InvalidHybridFx: expected two distinct currencies");
+        index_ = FxIndexName(domestic, other);
+        ValidateFxMarket(spot, vol, rate);
+        for (const auto& equity : equities_)
+            REQUIRE(equity && equity->currency_ == foreign, "InvalidHybridFx: equities must use " + foreign);
+    }
+
+    Vector_<String_> HybridFxBasketData_::RiskLabels() const {
+        Vector_<String_> result{"spot:" + index_, "vol:" + index_, "rate:" + foreign_};
+        for (const auto& equity : equities_)
+            result.Append(equity->RiskLabels());
+        return result;
+    }
+
+    Vector_<String_> HybridFxBasketData_::FactorNames() const {
+        Vector_<String_> result{factor_};
+        for (const auto& equity : equities_)
+            result.push_back(equity->factor_);
+        return result;
+    }
+
+    Vector_<String_> HybridFxBasketData_::ObservableNames() const {
+        Vector_<String_> result{index_};
+        for (const auto& equity : equities_)
+            result.push_back(equity->index_);
+        return result;
+    }
+
+    void HybridFxBasketData_::Write(Archive::Store_& dst) const {
+        HybridFxBasketData_v1::XWrite(dst, name_, currency_, foreign_, factor_, spot_, vol_, rate_, equities_);
     }
 
     void HybridLocalVolEquityData_::Write(Archive::Store_& dst) const {

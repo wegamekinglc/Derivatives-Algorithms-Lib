@@ -26,6 +26,21 @@ div is number
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
+storable HybridFxBasketData
+    Foreign exchange and foreign equities under the domestic numeraire
+version 1
+&members
+name is ?string
+currency is string
+foreign is string
+factor is string
+spot is number
+vol is number
+rate is number
+equities is *handle HybridBSEquityData
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
 storable HybridLocalVolEquityData
     Equity component driven by a reusable local-volatility surface
 version 1
@@ -136,6 +151,25 @@ namespace Dal {
         [[nodiscard]] Vector_<String_> RiskLabels() const override { return {"spot:" + index_, "vol:" + index_, "div:" + index_}; }
         [[nodiscard]] Vector_<String_> FactorNames() const override { return {factor_}; }
         [[nodiscard]] Vector_<String_> ObservableNames() const override { return {index_}; }
+        void Write(Archive::Store_& dst) const override;
+    };
+
+    struct HybridFxBasketData_ : HybridComponentData_ {
+        String_ foreign_, factor_, index_;
+        double spot_, vol_, rate_;
+        Vector_<Handle_<HybridBSEquityData_>> equities_;
+
+        HybridFxBasketData_(const String_& name,
+                            const String_& currency,
+                            const String_& foreign,
+                            const String_& factor,
+                            double spot,
+                            double vol,
+                            double rate,
+                            const Vector_<Handle_<HybridBSEquityData_>>& equities = {});
+        [[nodiscard]] Vector_<String_> RiskLabels() const override;
+        [[nodiscard]] Vector_<String_> FactorNames() const override;
+        [[nodiscard]] Vector_<String_> ObservableNames() const override;
         void Write(Archive::Store_& dst) const override;
     };
 
