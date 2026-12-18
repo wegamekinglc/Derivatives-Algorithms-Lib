@@ -30,6 +30,11 @@ internal static class Rates
             dates.Select((d, i) => dfs[i] * Math.Exp(-shift * (node < 0 || node == i ? 1 : 0) * Dc.YearFraction(today, d))).ToArray(),
             CurveInterpolation.LogLinearDiscount);
         var baseCurve = Curve();
+        if (operation == "payment")
+        {
+            var queries = Program.Dates(fixture.GetProperty("queries"));
+            return PreparePayments(baseCurve, queries, workload);
+        }
         if (operation == "discount")
         {
             var queries = Program.Dates(fixture.GetProperty("queries")); // nosemgrep: codacy.csharp.security.null-dereference
@@ -46,6 +51,35 @@ internal static class Rates
             return () => terms.Select(t => Trade(t).Npv(baseCurve)).ToArray();
         }
         return PrepareRisk(inputs, operation, instruments, Curve, dates.Length); // nosemgrep: codacy.csharp.security.null-dereference
+    }
+
+    private static Func<double[]> PreparePayments(IYieldCurve curve, DateOnly[] dates, JsonElement workload)
+    {
+        ArgumentNullException.ThrowIfNull(curve);
+        ArgumentNullException.ThrowIfNull(dates);
+        var kind = workload.GetProperty("kind").GetString();
+        int count = workload.GetProperty("size").GetInt32();
+        if (kind is not ("fixed" or "term" or "delay") || dates.Length != count * (kind == "fixed" ? 1 : 3))
+        {
+            throw new InvalidOperationException("Invalid payment schedule");
+        }
+        if (kind == "fixed")
+        {
+            return () => dates.Select(date => 91.0 * curve.DiscountFactor(date)).ToArray();
+        }
+        bool delay = kind == "delay";
+        return () =>
+        {
+            var values = new double[count];
+            for (int i = 0; i < count; ++i)
+            {
+                double start = curve.DiscountFactor(dates[3 * i]);
+                double end = curve.DiscountFactor(dates[3 * i + 1]);
+                double payment = curve.DiscountFactor(dates[3 * i + 2]);
+                values[i] = (start / end - 1.0) * (delay ? payment - end : payment);
+            }
+            return values;
+        };
     }
 
     private static Func<double[]> PrepareRisk(JsonElement inputs, string operation, VanillaSwap[] instruments,

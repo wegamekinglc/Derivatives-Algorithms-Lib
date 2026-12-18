@@ -125,12 +125,27 @@ namespace {
         return fixture;
     }
 
+    size_t QueryWidth(const Fixture_& fixture) {
+        if (fixture.operation_ == "discount") {
+            REQUIRE(fixture.caseName_ == "discount_queries" && fixture.kind_.empty(), "Unexpected native discount workload");
+            return 1;
+        }
+        REQUIRE(fixture.operation_ == "payment", "Unexpected query operation");
+        if (fixture.kind_ == "fixed") {
+            REQUIRE(fixture.caseName_ == "known_payment_pv", "Unexpected fixed payment case");
+            return 1;
+        }
+        REQUIRE((fixture.kind_ == "term" && fixture.caseName_ == "term_coupon_pv") ||
+                    (fixture.kind_ == "delay" && fixture.caseName_ == "term_coupon_delay_change"),
+                "Unexpected term payment case");
+        return 3;
+    }
+
     void ReadDiscountFixture(const rapidjson::Document& document, Fixture_* fixture) {
         fixture->dfs_ = ParseNumbers(Get(document, "dfs"));
-        REQUIRE(fixture->caseName_ == "discount_queries" && fixture->operation_ == "discount" && fixture->size_ == 4096,
-                "Unexpected native discount workload");
+        REQUIRE(fixture->size_ == 4096 && fixture->reference_.size() == 4096, "Native output count changed");
         REQUIRE(fixture->dates_.size() == 22 && fixture->dfs_.size() == 22, "Native curve must have 22 nodes");
-        REQUIRE(fixture->queries_.size() == 4096 && fixture->reference_.size() == 4096, "Native query width changed");
+        REQUIRE(fixture->queries_.size() == 4096 * QueryWidth(*fixture), "Native query width changed");
         REQUIRE(fixture->absoluteTolerance_ == 2.0e-12, "Native query tolerance changed");
     }
 
@@ -193,8 +208,44 @@ namespace {
         }
     }
 
+    template <class Dates_, class Discount_>
+    std::function<std::vector<double>()> PreparePayments(const std::string& kind, const Dates_& dates, Discount_ discount) {
+        if (kind == "fixed")
+            return [dates, discount]() {
+                std::vector<double> values;
+                values.reserve(dates.size());
+                for (const auto& date : dates)
+                    values.push_back(91. * discount(date));
+                return values;
+            };
+        const bool delay = kind == "delay";
+        return [dates, discount, delay]() {
+            std::vector<double> values;
+            values.reserve(dates.size() / 3);
+            for (size_t i = 0; i < dates.size(); i += 3) {
+                const double start = discount(dates[i]);
+                const double end = discount(dates[i + 1]);
+                const double pay = discount(dates[i + 2]);
+                values.push_back((start / end - 1.) * (delay ? pay - end : pay));
+            }
+            return values;
+        };
+    }
+
+    template <class Dates_, class Discount_>
+    std::function<std::vector<double>()> PrepareQueries(const Fixture_& fixture, const Dates_& dates, Discount_ discount) {
+        if (fixture.operation_ == "payment")
+            return PreparePayments(fixture.kind_, dates, discount);
+        return [dates, discount]() {
+            std::vector<double> values;
+            values.reserve(dates.size());
+            for (const auto& date : dates)
+                values.push_back(discount(date));
+            return values;
+        };
+    }
+
     std::function<std::vector<double>()> PrepareDiscount(const std::string& backend, const Fixture_& fixture) {
-        REQUIRE(fixture.caseName_ == "discount_queries", "Invalid discount-query fixture");
         if (backend == "dal") {
             Dal::RegisterAll_::Init();
             Vector_<Date_> nodes;
@@ -210,13 +261,7 @@ namespace {
             const DayBasis_ dayCount("ACT_365F");
             auto curve =
                 std::make_shared<Tape::DiscountLogDF_<double>>("native_queries", "USD", nodes, logDfs, dayCount, LogDfScheme_::Value_::LOG_LINEAR);
-            return [curve, anchor, queries]() {
-                std::vector<double> values;
-                values.reserve(queries.size());
-                for (const auto& query : queries)
-                    values.push_back((*curve)(anchor, query));
-                return values;
-            };
+            return PrepareQueries(fixture, queries, [curve, anchor](const Date_& date) { return (*curve)(anchor, date); });
         }
         REQUIRE(backend == "quantlib", "Unknown native backend: " + backend);
         std::vector<QuantLib::Date> nodes;
@@ -228,13 +273,7 @@ namespace {
         for (const auto& query : fixture.queries_)
             queries.push_back(QuantLibDate(query));
         auto curve = std::make_shared<QuantLib::DiscountCurve>(nodes, fixture.dfs_, QuantLib::Actual365Fixed());
-        return [curve, queries]() {
-            std::vector<double> values;
-            values.reserve(queries.size());
-            for (const auto& query : queries)
-                values.push_back(curve->discount(query));
-            return values;
-        };
+        return PrepareQueries(fixture, queries, [curve](const QuantLib::Date& date) { return curve->discount(date); });
     }
 
     CurveCalibrationSpec_ MakeDalCalibrationSpec(const std::string& key,
@@ -376,7 +415,7 @@ namespace {
     }
 
     std::function<std::vector<double>()> Prepare(const std::string& backend, const Fixture_& fixture) {
-        if (fixture.caseName_ == "discount_queries")
+        if (fixture.operation_ == "discount" || fixture.operation_ == "payment")
             return PrepareDiscount(backend, fixture);
         if (fixture.operation_ == "calibration")
             return PrepareCalibration(backend, fixture);

@@ -85,6 +85,8 @@ def fixture_case(case):
     )
     if case["operation"] == "discount":
         row["queries"] = scenarios.queries(case["size"])
+    elif case["operation"] == "payment":
+        row["queries"] = scenarios.payment_dates(case)
     elif case["operation"] == "calibration":
         row["queries"] = calibration_scenarios.queries(case["size"])
         row["quotes"] = calibration_scenarios.quotes(case["size"])
@@ -97,10 +99,7 @@ def fixtures(smoke, case_names=None):
     from . import gsr_scenarios, option_scenarios, scenarios
     from .evidence import SCHEMA
 
-    rows = [fixture_case(case) for case in scenarios.cases(smoke)]
-    if case_names:
-        selected = set(case_names)
-        rows = [row for row in rows if row["workload"]["name"] in selected]
+    rows = [fixture_case(case) for case in scenarios.cases(smoke, case_names)]
     payload = {
         "schema": SCHEMA,
         "cases": rows,

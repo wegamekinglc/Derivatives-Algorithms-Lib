@@ -59,8 +59,7 @@ def run(args):
         "comparison requires a Release DAL build",
     )
     versions = package_versions()
-    selected = set(args.case)
-    selected_cases = [case for case in cases(args.smoke) if not selected or case["name"] in selected]
+    selected_cases = cases(args.smoke, args.case)
     results = list(map(partial(measured_case, args.worker), selected_cases))
     files = backend_files(args.worker)
     report = {

@@ -85,6 +85,8 @@ ctest --test-dir build/lab -R '^(fixing_window|valuation_lab_public|valuation_cr
 
 ## 复建工作簿与分项计时
 
+要在其他库中复算已知金额和延付的浮动票息，参见[跨库基准实例](valuation-comparisons.zh-CN.md)。其中单独说明 Python 和原生程序的计时范围。
+
 使用 openpyxl 3.1.5 运行[生成器](../scripts/gen_valuation_lab.py)。省略 `--output` 将写入仓库中的示例路径。结构测试比较随库文件和生成结果，并核对 XLL 注册名和数组输出范围。Windows Excel 中的公式重算需要独立验证。
 
 ```bash
