@@ -16,6 +16,11 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-18
+
+- Price [fixed-notional cross-currency swaps with two compounded overnight legs](docs/ccy-curves/compounded-rfr-xccy.md)
+  using separate publication times, payment dates, script replay and AADET risk.
+
 ## 2026-12-17
 
 - Value [unsettled historical script payments](docs/methodology/script_engine.md#retained-observations-and-payment-dates)

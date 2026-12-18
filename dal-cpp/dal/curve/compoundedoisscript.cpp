@@ -1,5 +1,6 @@
 #include <dal/platform/platform.hpp>
 
+#include <dal/curve/compoundedoisproduct_internal.hpp>
 #include <dal/curve/compoundedoisscript_internal.hpp>
 #include <dal/curve/curvescript.hpp>
 #include <dal/script/event.hpp>
@@ -21,22 +22,6 @@ namespace Dal::CompoundedOisInternal {
             .Name();
     }
     namespace {
-        void Product(
-            const PreparedCompoundedOis_& tables, size_t first, size_t last, size_t sourceRow, String_* text, Vector_<SourceLocation_>* locations) {
-            if (last - first == 1) {
-                const auto& row = tables.ObservationSchedule()[first];
-                locations->push_back({row.sourceKey_.substr(0, row.sourceKey_.find('/')), first, sourceRow, 0, text->size()});
-                *text += "(1+" + NumberText(row.compoundingAccrual_) + "*FIX(" + IndexName(tables, first) + "," +
-                         Date::ToString(row.fixingTime_.Date()) + "))";
-                return;
-            }
-            const size_t middle = first + (last - first) / 2;
-            *text += "(";
-            Product(tables, first, middle, sourceRow, text, locations);
-            *text += "*";
-            Product(tables, middle, last, sourceRow, text, locations);
-            *text += ")";
-        }
         ScriptInstrumentDefinitionSpec_ Definition(const CompoundedOisScriptSpec_& s) {
             ScriptInstrumentDefinitionSpec_ d;
             const auto price = CalibrationValueUnit_::Parse("Price:" + String_(s.currency_.String()));
@@ -83,7 +68,12 @@ namespace Dal::CompoundedOisInternal {
             const auto row = d.source_.rows_.size() + 1;
             result.locations_.push_back({"coupons", i, row, 0, 0});
             String_ text = s.direction_ == "PayFixed" ? "PAY PAYS N*((" : "PAY PAYS N*(-(";
-            Product(*tables, first, last, row, &text, &result.locations_);
+            const auto index = [&](size_t id, size_t offset) {
+                const auto& key = tables->ObservationSchedule()[id].sourceKey_;
+                result.locations_.push_back({key.substr(0, key.find('/')), id, row, 0, offset});
+                return IndexName(*tables, id);
+            };
+            AppendProduct(tables->ObservationSchedule(), first, last, index, &text);
             text += "-1))";
             d.source_.rows_.push_back({ScriptSourceRowKind_::Value_::Event, Date::ToString(s.coupons_[i].payment_), std::move(text)});
             pillar = std::max(pillar, std::max(s.coupons_[i].payment_, tables->ObservationSchedule()[last - 1].rateEnd_));

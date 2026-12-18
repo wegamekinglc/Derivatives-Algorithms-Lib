@@ -10,6 +10,7 @@ namespace Dal::CompoundedOisInternal {
     CalibrationInternal::Json_ ScheduleJson(const Vector_<CompoundedOisResolvedObservation_>& schedule, bool includeValuation = false);
     CalibrationInternal::Json_ ConventionJson(const CompoundedOisObservationConvention_& convention);
     bool IsVersionTwo(const CompoundedOisScriptSpec_& spec);
+    void ValidateCalendar(const HolidayCenterData_& calendar, const CalibrationDiagnostic_& diagnostic);
     bool IsBusiness(const HolidayCenterData_& calendar, const Date_& day);
     void ValidateObservationConvention(const CompoundedOisScriptSpec_& spec);
     Vector_<CompoundedOisResolvedObservation_> ResolveSchedule(const CompoundedOisScriptSpec_& spec,
