@@ -1048,10 +1048,10 @@ namespace Dal {
                 return batchFilled;
             }
 
-            void FillSample(size_t sample, const Vector_<T_>& state, bool today, Sample_<T_>* output) const {
+            void FillSample(size_t sample, const Vector_<T_>& state, bool today, bool deterministicNumeraire, Sample_<T_>* output) const {
                 const size_t gridIndex = productGridIndices_[sample];
                 if ((*defLine_)[sample].numeraire_) {
-                    if (NumeraireIsDeterministic())
+                    if (deterministicNumeraire)
                         output->numeraire_ = numeraires_[sample];
                     else
                         output->numeraire_ =
@@ -1064,7 +1064,7 @@ namespace Dal {
                 FillObservedIndices(sample, state, today, batchFilled, output);
             }
 
-            void Advance(size_t step, const Vector_<>& gaussian, Vector_<>* factors, Vector_<T_>* state) const {
+            void Advance(size_t step, const Vector_<>& gaussian, bool deterministicNumeraire, Vector_<>* factors, Vector_<T_>* state) const {
                 const auto& lower = correlation_->LowerAt(step);
                 const size_t n = factorNames_.size();
                 for (size_t i = 0; i < n; ++i) {
@@ -1075,7 +1075,7 @@ namespace Dal {
                 }
                 for (size_t i = n; i < totalFactors_; ++i)
                     (*factors)[i] = gaussian[step * totalFactors_ + i];
-                if (NumeraireIsDeterministic()) {
+                if (deterministicNumeraire) {
                     for (const size_t i : evolvingComponents_)
                         components_[i]->EvolveWithoutCarry(step, *factors, factorSlots_[i], state, stateOffsets_[i]);
                     return;
@@ -1286,13 +1286,14 @@ namespace Dal {
                 factors->Resize(totalFactors_);
                 for (size_t i = 0; i < components_.size(); ++i)
                     components_[i]->ResetState(state, stateOffsets_[i]);
+                const bool deterministicNumeraire = NumeraireIsDeterministic();
                 size_t sample = 0;
                 if (todayOnTimeLine_)
-                    FillSample(sample++, *state, true, &(*path)[0]);
+                    FillSample(sample++, *state, true, deterministicNumeraire, &(*path)[0]);
                 for (size_t step = 0; step + 1 < timeLine_.size(); ++step) {
-                    Advance(step, gaussian, factors, state);
+                    Advance(step, gaussian, deterministicNumeraire, factors, state);
                     if (sample < productGridIndices_.size() && productGridIndices_[sample] == step + 1) {
-                        FillSample(sample, *state, false, &(*path)[sample]);
+                        FillSample(sample, *state, false, deterministicNumeraire, &(*path)[sample]);
                         ++sample;
                     }
                 }
