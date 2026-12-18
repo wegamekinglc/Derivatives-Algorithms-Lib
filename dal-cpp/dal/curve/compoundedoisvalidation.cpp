@@ -46,18 +46,6 @@ namespace Dal::CompoundedOisInternal {
                 Check(i == 0 || dates[i - 1] < dates[i], INVALID, path + "/" + OrdinalText(i), "strictly increasing unique dates", "", context);
             }
         }
-        void Calendar(const CompoundedOisScriptSpec_& s, const CalibrationDiagnostic_& d) {
-            Check(s.calendar_.has_value(), INVALID, "/calendar", "explicit resolved calendar", "", d);
-            const auto& c = *s.calendar_;
-            Id(c.center_, "/calendar/id", d);
-            CalendarDates(c.holidays_, "/calendar/holidays", d);
-            CalendarDates(c.workWeekends_, "/calendar/work_weekends", d);
-            for (size_t i = 0; i < c.workWeekends_.size(); ++i) {
-                const auto day = c.workWeekends_[i];
-                Check(Date::IsWeekEnd(day) && !std::binary_search(c.holidays_.begin(), c.holidays_.end(), day), INVALID,
-                      "/calendar/work_weekends/" + OrdinalText(i), "weekend date without conflicting holiday", "", Row(d, i));
-            }
-        }
         Date_ NextBusiness(const HolidayCenterData_& c, const Date_& start, const String_& path, const CalibrationDiagnostic_& d) {
             auto day = start;
             do {
@@ -168,10 +156,21 @@ namespace Dal::CompoundedOisInternal {
                       Row(d, c, s.coupons_[c].couponId_));
         }
     } // namespace
+    void ValidateCalendar(const HolidayCenterData_& c, const CalibrationDiagnostic_& d) {
+        Id(c.center_, "/calendar/id", d);
+        CalendarDates(c.holidays_, "/calendar/holidays", d);
+        CalendarDates(c.workWeekends_, "/calendar/work_weekends", d);
+        for (size_t i = 0; i < c.workWeekends_.size(); ++i) {
+            const auto day = c.workWeekends_[i];
+            Check(Date::IsWeekEnd(day) && !std::binary_search(c.holidays_.begin(), c.holidays_.end(), day), INVALID,
+                  "/calendar/work_weekends/" + OrdinalText(i), "weekend date without conflicting holiday", "", Row(d, i));
+        }
+    }
     void Validate(const CompoundedOisScriptSpec_& s, const Script::ScriptValuationSettings_& v) {
         const auto d = Diagnostic(s);
         Header(s, d);
-        Calendar(s, d);
+        Check(s.calendar_.has_value(), INVALID, "/calendar", "explicit resolved calendar", "", d);
+        ValidateCalendar(*s.calendar_, d);
         Valuation(v, d);
         Periods(s.fixedLeg_, "/fixed_leg", d);
         Periods(s.coupons_, "/coupons", d);
