@@ -16,6 +16,7 @@ namespace Dal {
         HolidayCenterData_ calendar_;
         Vector_<Date_> boundaries_;
         int paymentLag_ = 0;
+        CompoundedOisObservationConvention_ observation_{CompoundedOisObservationMode_::Value_::None};
     };
 
     struct XccyRfrSwap_ {
@@ -26,6 +27,8 @@ namespace Dal {
         bool receiveNonSpreadPaySpread_ = true;
         bool initialNotionalExchange_ = false;
         bool finalNotionalExchange_ = false;
+        XccyNotionalMode_ notionalMode_ = XccyNotionalMode_::Value_::FIXED;
+        Vector_<DateTime_> fxFixingTimes_ = {};
 
         [[nodiscard]] CurrencyPair_ Pair() const { return {domestic_.currency_, foreign_.currency_}; }
     };

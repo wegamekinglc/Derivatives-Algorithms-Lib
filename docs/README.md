@@ -90,7 +90,7 @@ script payment and checks its rate and gearing sensitivities.
 The [cash collateral schedule](ccy-curves/scheduled-collateral.md) shows when
 risk transfers between two agreements on a cross-currency swap.
 The [dual overnight swap example](ccy-curves/compounded-rfr-xccy.md) traces
-independent fixing calendars, payment-date FX and scripted curve risk.
+independent fixing calendars, overnight weights, FX resets and scripted curve risk.
 
 ## Documentation Conventions
 

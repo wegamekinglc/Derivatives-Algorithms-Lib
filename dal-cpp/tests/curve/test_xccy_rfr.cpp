@@ -322,3 +322,286 @@ TEST(XccyRfrTest, TestInvalidTermsAndModifiedSourceAreRejected) {
     modified("USD-ON", "USD-ALT");
     modified("\"payment_lag\":1", "\"payment_lag\":1.5");
 }
+
+namespace {
+    using ObservationMode_ = Dal::CompoundedOisObservationMode_::Value_;
+
+    MarketFixingSnapshot_ ExtendedHistory() {
+        auto values = History().Values();
+        values["USD-ON"][DateTime_(FRIDAY.AddDays(-1), 11, 0)] = .031;
+        values["EUR-ON"][DateTime_(FRIDAY.AddDays(-1), 11, 0)] = .017;
+        return MarketFixingSnapshot_(values);
+    }
+} // namespace
+
+TEST(XccyRfrTest, TestLookbackShiftAndLockoutUseSeparateRateAndWeightDates) {
+    auto trade = Swap();
+    const auto book = Book(.04, .025);
+    const auto market = Market(book);
+    struct Case_ {
+        Dal::CompoundedOisObservationConvention_ rule_;
+        int firstDay_, secondDay_, weight_;
+        double rate_, nextRate_;
+    };
+    const Case_ cases[] = {{{ObservationMode_::Lookback, 1, 0}, 7, 8, 4, .031, .036},
+                           {{ObservationMode_::ObservationShift, 1, 0}, 7, 8, 1, .031, .036},
+                           {{ObservationMode_::Lockout, 0, 1}, 8, 8, 4, .036, .036}};
+    for (const auto& c : cases) {
+        trade.domestic_.observation_ = c.rule_;
+        const auto source = DumpXccyRfrScriptJson(trade);
+        const PreparedXccyRfr_ plan(LoadXccyRfrScriptJson(source), TODAY, ExtendedHistory());
+        const auto& rows = plan.Observations(Ccy_("USD"));
+        ASSERT_EQ(rows.size(), 2U);
+        ASSERT_EQ(rows[0].rateStart_, Date_(2027, 1, c.firstDay_));
+        ASSERT_EQ(rows[1].rateStart_, Date_(2027, 1, c.secondDay_));
+        ASSERT_EQ(rows[0].weightEnd_ - rows[0].weightStart_, c.weight_);
+        const double interest = (1. + c.rate_ * c.weight_ / 360.) * (1. + c.nextRate_ * (5 - c.weight_) / 360.) - 1. + .001 * 5. / 360.;
+        const double ref = 313.557921348 - 1.1e6 * interest * std::exp(-.04 * 2. / 365.);
+        ASSERT_NEAR(plan.Evaluate(market).pv_, ref, 1.e-8);
+        const PreparedXccyRfrScript_ script(plan);
+        for (bool compiled : {false, true})
+            ASSERT_NEAR(script.Evaluate(market, compiled).pv_, ref, 1.e-8);
+    }
+}
+
+namespace {
+    using Notional_ = Dal::XccyNotionalMode_::Value_;
+    const Date_ SECOND_END(2027, 1, 18), MATURITY(2027, 1, 22);
+    const DateTime_ FX_FIRST(TUESDAY, 10, 0), FX_SECOND(END.AddDays(2), 10, 0), LATER(END.AddDays(2), 10, 30);
+
+    XccyRfrSwap_ ResetSwap() {
+        auto trade = Swap();
+        trade.domestic_.boundaries_ = trade.foreign_.boundaries_ = {FRIDAY, END, SECOND_END, MATURITY};
+        trade.notionalMode_ = Notional_::MARK_TO_MARKET;
+        trade.fxFixingTimes_ = {FX_FIRST, FX_SECOND};
+        trade.finalNotionalExchange_ = true;
+        return trade;
+    }
+
+    MarketFixingSnapshot_ ResetHistory() {
+        auto values = ExtendedHistory().Values();
+        values[Dal::FxIndexName(CurrencyPair_())] = {{FX_FIRST, 1.09}, {FX_SECOND, 1.12}};
+        const Vector_<> usd{.039, .038, .037}, eur{.023, .021, .020};
+        for (int i = 0; i < 3; ++i) {
+            const DateTime_ time(TUESDAY.AddDays(i), 11, 0);
+            values["USD-ON"][time] = usd[i];
+            values["EUR-ON"][time] = eur[i];
+        }
+        return MarketFixingSnapshot_(values);
+    }
+} // namespace
+
+TEST(XccyRfrTest, TestKnownAndProjectedNotionalsAndNetPrincipalExchanges) {
+    auto trade = ResetSwap();
+    const auto book = Book(.04, .025);
+    const auto market = Market(book);
+    const PreparedXccyRfr_ plan(trade, TODAY, ResetHistory());
+    const auto result = plan.Evaluate(market);
+    ASSERT_EQ(result.payments_.size(), 10U);
+    ASSERT_EQ(result.payments_[0].date_, END);
+    ASSERT_EQ(result.payments_[3].date_, SECOND_END);
+    ASSERT_NEAR(result.payments_[0].discountedAmount_, -9998.904169636, 1.e-8);
+    ASSERT_NEAR(result.payments_[3].discountedAmount_, 10128.962468797, 1.e-8);
+    ASSERT_NEAR(result.payments_[6].discountedAmount_, -1098930.657093517, 1.e-8);
+    ASSERT_NEAR(result.pv_, -339.954642239, 1.e-8);
+    ASSERT_NEAR(result.ParSpread() * 1.e4, -69.786507516, 1.e-6);
+    ASSERT_NEAR(plan.Evaluate(market, result.ParSpread()).pv_, 0., 1.e-8);
+
+    trade.notionalMode_ = Notional_::RESETTABLE;
+    const PreparedXccyRfr_ noExchange(trade, TODAY, ResetHistory());
+    const auto coupons = noExchange.Evaluate(market);
+    ASSERT_EQ(coupons.payments_.size(), 8U);
+    ASSERT_NEAR(coupons.pv_, result.pv_ - 130.058299161, 1.e-8);
+
+    const PreparedXccyRfr_ later(ResetSwap(), LATER, ResetHistory());
+    const auto remaining = later.Evaluate(Market(book, LATER));
+    ASSERT_EQ(remaining.payments_.size(), 8U);
+    ASSERT_EQ(remaining.payments_[0].date_, LATER.Date());
+    ASSERT_EQ(remaining.payments_[0].currency_, Ccy_("EUR"));
+    ASSERT_NEAR(remaining.payments_[1].discountedAmount_, 29990.138607441, 1.e-8);
+    ASSERT_NEAR(remaining.pv_, 10109.291987388, 1.e-8);
+}
+
+namespace {
+    void CheckResetReplay(const XccyRfrSwap_& trade, const DateTime_& time, double target) {
+        const auto json = DumpXccyRfrScriptJson(trade);
+        ASSERT_NE(json.find("FIX(FX[EUR/USD],2027-01-12)"), String_::npos);
+        const auto replay = LoadXccyRfrScriptJson(json);
+        ASSERT_EQ(replay.fxFixingTimes_, trade.fxFixingTimes_);
+        const PreparedXccyRfr_ plan(replay, time, ResetHistory());
+        const PreparedXccyRfrScript_ script(plan);
+        const auto book = Book(.04, .025);
+        const auto market = Market(book, time);
+        const auto native = plan.Evaluate(market);
+        ASSERT_NEAR(native.pv_, target, 1.e-8);
+        for (bool compiled : {false, true}) {
+            const auto result = script.Evaluate(market, compiled);
+            ASSERT_EQ(result.payments_.size(), native.payments_.size());
+            for (size_t i = 0; i < native.payments_.size(); ++i) {
+                ASSERT_EQ(result.payments_[i].currency_, native.payments_[i].currency_);
+                ASSERT_EQ(result.payments_[i].date_, native.payments_[i].date_);
+                ASSERT_NEAR(result.payments_[i].discountedAmount_, native.payments_[i].discountedAmount_, 1.e-8);
+            }
+            ASSERT_NEAR(result.pv_, target, 1.e-8);
+            ASSERT_NEAR(script.Evaluate(market, compiled, result.ParSpread()).pv_, 0., 1.e-8);
+        }
+    }
+} // namespace
+
+TEST(XccyRfrTest, TestFxFixingsAndIndependentObservationConventionsReplay) {
+    auto trade = ResetSwap();
+    CheckResetReplay(trade, TODAY, -339.954642239);
+    CheckResetReplay(trade, LATER, 10109.291987388);
+    trade.notionalMode_ = Notional_::RESETTABLE;
+    CheckResetReplay(trade, TODAY, -470.012941400);
+    trade.notionalMode_ = Notional_::MARK_TO_MARKET;
+    trade.domestic_.observation_ = trade.foreign_.observation_ = {ObservationMode_::Lookback, 1, 0};
+    CheckResetReplay(trade, TODAY, -288.739263950);
+    CheckResetReplay(trade, LATER, 10094.279509887);
+    trade.domestic_.observation_ = trade.foreign_.observation_ = {ObservationMode_::ObservationShift, 1, 0};
+    CheckResetReplay(trade, TODAY, -330.881749761);
+    CheckResetReplay(trade, LATER, 10088.857260627);
+    trade.domestic_.observation_ = trade.foreign_.observation_ = {ObservationMode_::Lockout, 0, 1};
+    CheckResetReplay(trade, TODAY, -328.444307840);
+    CheckResetReplay(trade, LATER, 10112.572812674);
+    trade.receiveNonSpreadPaySpread_ = false;
+    CheckResetReplay(trade, TODAY, 328.444307840);
+}
+
+TEST(XccyRfrTest, TestResetPublicationAndLaggedCouponDependencies) {
+    const auto trade = ResetSwap();
+    const auto key = Dal::FxIndexName(trade.Pair());
+    auto values = ResetHistory().Values();
+    values[key].erase(FX_FIRST);
+    const MarketFixingSnapshot_ missing(values);
+    ASSERT_THROW((void)PreparedXccyRfr_(trade, TODAY, missing), Exception_);
+    const auto book = Book(.04, .025);
+    const DateTime_ before(TUESDAY, 9, 59);
+    const auto firstPv = [&](const DateTime_& time, const MarketFixingSnapshot_& history) {
+        const PreparedXccyRfr_ plan(trade, time, history);
+        return PreparedXccyRfrScript_(plan).Evaluate(Market(book, time), true).payments_[0].discountedAmount_;
+    };
+    ASSERT_NEAR(firstPv(before, ResetHistory()), 0., 1.e-8);
+    ASSERT_NEAR(firstPv(FX_FIRST, missing), 0., 1.e-8);
+    ASSERT_NEAR(firstPv(FX_FIRST, ResetHistory()), -9998.904169636, 1.e-8);
+    for (auto index : {"USD-ON", "EUR-ON"}) {
+        values[index][DateTime_(FX_SECOND.Date(), 11)] = .025;
+        values[index][DateTime_(SECOND_END, 11)] = .026;
+        values[index][DateTime_(SECOND_END.AddDays(1), 11)] = .027;
+    }
+    const MarketFixingSnapshot_ partial(values);
+    const DateTime_ due(SECOND_END.AddDays(1)), settled(SECOND_END.AddDays(2));
+    ASSERT_THROW((void)PreparedXccyRfr_(trade, due, partial), Exception_);
+    const PreparedXccyRfr_ after(trade, settled, partial);
+    const auto market = Market(book, settled);
+    const auto script = PreparedXccyRfrScript_(after);
+    ASSERT_NEAR(script.Evaluate(market, true).pv_, after.Evaluate(market).pv_, 1.e-8);
+    const DateTime_ done(MATURITY.AddDays(5));
+    const PreparedXccyRfr_ expired(trade, done, MarketFixingSnapshot_());
+    ASSERT_DOUBLE_EQ(PreparedXccyRfrScript_(expired).Evaluate(Market(book, done), false).pv_, 0.);
+}
+
+TEST(XccyRfrTest, TestRejectInvalidResetsObservationsAndModifiedArchive) {
+    const auto reject = [](const XccyRfrSwap_& trade) {
+        ASSERT_THROW((void)PreparedXccyRfr_(trade, TODAY, ResetHistory()), Exception_);
+        ASSERT_THROW((void)DumpXccyRfrScriptJson(trade), Exception_);
+    };
+    auto trade = ResetSwap();
+    trade.notionalMode_ = Notional_::FIXED;
+    reject(trade);
+    trade = ResetSwap();
+    trade.fxFixingTimes_.pop_back();
+    reject(trade);
+    trade.fxFixingTimes_ = {FX_FIRST, FX_FIRST};
+    reject(trade);
+    trade.fxFixingTimes_ = {FX_FIRST, DateTime_(MATURITY)};
+    reject(trade);
+    trade = ResetSwap();
+    trade.domestic_.observation_ = {ObservationMode_::Lookback, 0, 0};
+    reject(trade);
+    trade.domestic_.observation_ = {ObservationMode_::ObservationShift, 1, 1};
+    reject(trade);
+    trade.domestic_.observation_ = {ObservationMode_::Lockout, 0, 2};
+    reject(trade);
+    trade = ResetSwap();
+    auto values = ResetHistory().Values();
+    values[Dal::FxIndexName(trade.Pair())][FX_FIRST] = 0.;
+    ASSERT_THROW((void)PreparedXccyRfr_(trade, TODAY, MarketFixingSnapshot_(values)), Exception_);
+    const auto json = DumpXccyRfrScriptJson(trade);
+    const auto tamper = [&](const String_& from, const String_& to) {
+        auto changed = json;
+        const auto pos = changed.find(from);
+        ASSERT_NE(pos, String_::npos);
+        changed.replace(pos, from.size(), to);
+        ASSERT_THROW((void)LoadXccyRfrScriptJson(changed), Exception_);
+    };
+    tamper("FIX(FX[EUR/USD]", "FIX(FX[USD/EUR]");
+    tamper("dal.xccy-rfr/2", "dal.xccy-rfr/1");
+    tamper("fx_fixings", "unknown_field");
+    tamper("lookback_business_days\":0", "lookback_business_days\":0.5");
+    ASSERT_THROW((void)LoadXccyRfrScriptJson("{}"), Exception_);
+}
+
+namespace {
+    void CheckResetRisk(const XccyRfrSwap_& trade, const DateTime_& time, const Vector_<>& expected) {
+        const auto replay = LoadXccyRfrScriptJson(DumpXccyRfrScriptJson(trade));
+        const PreparedXccyRfr_ plan(replay, time, ResetHistory());
+        const PreparedXccyRfrScript_ script(plan);
+        const Vector_<> values{.04, .025, .045, .027, 1.1, .001};
+        for (int mode = 0; mode < 3; ++mode) {
+            Dal::AAD::RecordingScope_ tape;
+            Vector_<Number_> x(values.size());
+            for (size_t i = 0; i < x.size(); ++i)
+                tape.RegisterInput(x[i], values[i]);
+            tape.StartRecording();
+            const auto book = Book(x[0], x[1]);
+            const XccyRfrMarket_<Number_> market{book.Bind(CSA, trade.Pair(), time, x[4]),
+                                                 {{"USD-ON", Flat("USD", x[2])}, {"EUR-ON", Flat("EUR", x[3])}}};
+            auto result = mode == 0 ? plan.Evaluate(market, x[5]) : script.Evaluate(market, mode == 2, x[5]);
+            tape.FinishRecording();
+            Dal::AAD::Adjoint(result.pv_) = 1.;
+            tape.Reverse();
+            for (size_t i = 0; i < x.size(); ++i) {
+                const auto sensitivity = Dal::AAD::AdjointValue(x[i]);
+                ASSERT_NEAR(sensitivity * (i == 4 ? 1. : 1.e-4), expected[i], i == 4 ? 1.e-3 : 1.e-6) << mode << " " << i;
+            }
+            ASSERT_NEAR(Dal::AAD::AdjointValue(x[5]), Dal::AAD::Value(result.spreadSensitivity_), 1.e-8);
+        }
+    }
+} // namespace
+
+TEST(XccyRfrTest, TestResetAdjointsThroughPublishedAndProjectedFxAndReusedFixings) {
+    auto trade = ResetSwap();
+    CheckResetRisk(trade, TODAY, {3.000412870, -3.013972295, -2.998892800, 3.012655339, 1000200.033294050, -4.260803647});
+    CheckResetRisk(trade, LATER, {2.123901808, -2.110064057, -2.122673392, 2.109031604, 1000427.141511864, -2.756306829});
+    trade.domestic_.observation_ = trade.foreign_.observation_ = {ObservationMode_::Lockout, 0, 1};
+    CheckResetRisk(trade, TODAY, {3.000398738, -3.013960611, -2.697210388, 2.711127723, 1000187.152862333, -4.260803647});
+    trade.domestic_.observation_ = trade.foreign_.observation_ = {ObservationMode_::ObservationShift, 1, 0};
+    CheckResetRisk(trade, TODAY, {3.000617753, -3.013992554, -2.702738465, 2.711102930, 999926.823958057, -4.260803647});
+    trade.domestic_.observation_ = trade.foreign_.observation_ = {ObservationMode_::Lookback, 1, 0};
+    CheckResetRisk(trade, LATER, {2.123834927, -2.109993357, -1.226733320, 1.204972602, 1000357.990285011, -2.756306829});
+}
+
+TEST(XccyRfrTest, TestResetPrincipalTelescopesWithZeroBasisAndNoPaymentLag) {
+    auto trade = ResetSwap();
+    trade.initialNotionalExchange_ = true;
+    trade.spread_ = 0.;
+    trade.domestic_.paymentLag_ = trade.foreign_.paymentLag_ = 0;
+    trade.foreign_.boundaries_ = {FRIDAY, MATURITY};
+    const auto book = Book(.04, .025);
+    const DateTime_ time(FRIDAY);
+    const XccyRfrMarket_<> market{book.Bind(CSA, trade.Pair(), time, 1.1), {{"USD-ON", Flat("USD", .04)}, {"EUR-ON", Flat("EUR", .025)}}};
+    for (bool foreign : {false, true}) {
+        trade.spreadOnForeignLeg_ = foreign;
+        const PreparedXccyRfr_ plan(trade, time, MarketFixingSnapshot_());
+        const PreparedXccyRfrScript_ script(plan);
+        const auto result = plan.Evaluate(market);
+        ASSERT_NEAR(result.pv_, 0., 1.e-8);
+        ASSERT_NEAR(result.ParSpread(), 0., 1.e-12);
+        for (bool compiled : {false, true}) {
+            const auto replay = script.Evaluate(market, compiled, .002);
+            ASSERT_NEAR(replay.pv_, .002 * result.spreadSensitivity_, 1.e-8);
+            ASSERT_NEAR(replay.ParSpread(), 0., 1.e-12);
+        }
+    }
+}
