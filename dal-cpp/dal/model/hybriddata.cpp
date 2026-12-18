@@ -30,6 +30,13 @@ namespace Dal {
         HybridBSEquityData_v1::XWrite(dst, name_, index_, currency_, factor_, spot_, vol_, div_);
     }
 
+    namespace {
+        void ValidateFxMarket(double spot, double vol, double rate) {
+            REQUIRE(spot > 0.0 && std::isfinite(spot) && vol >= 0.0 && std::isfinite(vol) && std::isfinite(rate),
+                    "InvalidHybridFx: expected positive FX spot, nonnegative volatility and finite foreign rate");
+        }
+    } // namespace
+
     HybridFxBasketData_::HybridFxBasketData_(const String_& name,
                                              const String_& currency,
                                              const String_& foreign,
@@ -44,8 +51,7 @@ namespace Dal {
         const Ccy_ domestic(currency), other(foreign);
         REQUIRE(domestic.String() && other.String() && domestic != other, "InvalidHybridFx: expected two distinct currencies");
         index_ = FxIndexName(domestic, other);
-        REQUIRE(spot > 0.0 && std::isfinite(spot) && vol >= 0.0 && std::isfinite(vol) && std::isfinite(rate),
-                "InvalidHybridFx: expected positive FX spot, nonnegative volatility and finite foreign rate");
+        ValidateFxMarket(spot, vol, rate);
         for (const auto& equity : equities_)
             REQUIRE(equity && equity->currency_ == foreign, "InvalidHybridFx: equities must use " + foreign);
     }
