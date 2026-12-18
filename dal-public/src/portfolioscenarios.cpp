@@ -2,16 +2,13 @@
 #include <set>
 
 #include <dal-public/src/portfolioscenarios.hpp>
+#include <dal-public/src/scenariodetail.hpp>
 #include <dal/curve/yclogdf.hpp>
-#include <dal/model/blackscholes.hpp>
 
 namespace Dal {
     namespace {
-        const BSModelData_& BlackScholes(const ScenarioOption_& option) {
-            const auto* model = dynamic_cast<const BSModelData_*>(option.model_.get());
-            REQUIRE(model, "Spot scenarios require a Black-Scholes model for " + option.id_);
-            return *model;
-        }
+        using ScenarioDetail::AddTrade;
+        using ScenarioDetail::BlackScholes;
 
         const DiscountLogDF_& Curve(const RatePricingMarket_& market, const String_& key) {
             const auto found = market.curveComponents_.find(key);
@@ -21,19 +18,7 @@ namespace Dal {
             return *curve;
         }
 
-        ScenarioStep_ Apply(const SpotShift_& shift, ScenarioPortfolio_* state) {
-            for (auto& option : state->options_) {
-                if (option.id_ != shift.optionId_)
-                    continue;
-                const auto& model = BlackScholes(option);
-                const double before = model.spot_;
-                const double after = before * shift.multiplier_ + shift.amount_;
-                REQUIRE(std::isfinite(after) && after > 0.0, "Invalid shifted spot for " + option.id_);
-                option.model_ = Handle_<ModelData_>(new BSModelData_(model.Name(), after, model.vol_, model.rate_, model.div_));
-                return {shift, before, after};
-            }
-            THROW("Unknown scenario equity option " + shift.optionId_);
-        }
+        ScenarioStep_ Apply(const SpotShift_& shift, ScenarioPortfolio_* state) { return ScenarioDetail::ApplySpot(shift, state); }
 
         ScenarioStep_ Apply(const LogDiscountShift_& shift, ScenarioPortfolio_* state) {
             const auto& curve = Curve(state->market_, shift.componentKey_);
@@ -125,34 +110,8 @@ namespace Dal {
             }
         }
 
-        template <class Price_>
-        void AddTrade(const String_& id, const Ccy_& currency, const Price_& price, ScenarioReport_* report) {
-            ScenarioTradeResult_ row{id, currency, {}, {}, {}, {}};
-            try {
-                price(&row);
-                REQUIRE(std::isfinite(*row.change_) && std::isfinite(*row.value_), "Nonfinite scenario result");
-                report->changesByCurrency_[currency.String()] += *row.change_;
-            } catch (const Exception_& error) {
-                row.value_.reset();
-                row.change_.reset();
-                row.error_ = error.what();
-            }
-            report->trades_.push_back(std::move(row));
-        }
-
-        void ValidatePortfolio(const ScenarioPortfolio_& portfolio) {
-            REQUIRE(portfolio.market_.valuationTime_.IsValid(), "Invalid scenario valuation time");
-            std::set<String_> ids;
-            for (const auto& trade : portfolio.swaps_)
-                REQUIRE(!trade.instrumentId_.empty() && ids.insert(trade.instrumentId_).second, "Empty or duplicate scenario trade ID");
-            for (const auto& option : portfolio.options_) {
-                REQUIRE(!option.id_.empty() && ids.insert(option.id_).second, "Empty or duplicate scenario option ID");
-                REQUIRE(option.currency_.String(), "Expected a scenario option currency");
-            }
-        }
-
         ScenarioReport_ Evaluate(const ScenarioPortfolio_& portfolio, const Vector_<ScenarioShift_>& shifts, bool firstOrder) {
-            ValidatePortfolio(portfolio);
+            ScenarioDetail::ValidatePortfolio(portfolio);
             ScenarioReport_ report;
             report.base_ = portfolio;
             report.firstOrder_ = firstOrder;
@@ -167,9 +126,7 @@ namespace Dal {
                 const auto& option = portfolio.options_[i];
                 AddTrade(option.id_, option.currency_, [&](auto* row) { PriceOption(option, state.options_[i], report, row); }, &report);
             }
-            for (const auto& row : report.trades_)
-                if (!row.change_)
-                    report.changesByCurrency_.erase(row.currency_.String());
+            ScenarioDetail::RemoveIncompleteTotals(&report);
             return report;
         }
     } // namespace

@@ -203,6 +203,48 @@ shock rejects the request. A pricing failure leaves the affected trade's
 change absent and excludes that currency's total. Other currencies remain
 available without FX conversion.
 
+### Revaluing market quotes
+
+Use `dal-public/src/quotescenarios.hpp` when the inputs are market quotes.
+For example, take an IRS that references `usd` and a Bermudan put named
+`put`. Supply the original two-instrument `CurveCalibrationSpec_` in
+instrument order. Leave `usd` out of the fixed curve components.
+
+```cpp
+Dal::QuoteScenarioPortfolio_ book;
+book.positions_ = portfolio;
+book.positions_.market_.curveComponents_.erase("usd");
+book.curves_.push_back({"usd", usdSpec, {"2Y", "5Y"}});
+const auto report = Dal::RevaluePortfolioWithRefit(
+    book, {Dal::RateQuoteShift_{"usd", "2Y", 0.0001},
+           Dal::SpotShift_{"put", 0.95, 0.0},
+           Dal::VolatilityShift_{"put", 0.02}});
+```
+
+This adds one basis point to the two-year rate, cuts spot by 5% and adds
+two volatility points to the put's Black-Scholes volatility. The curve
+serves the IRS. The put keeps its own rate and dividend inputs. European
+options use analytic pricing. Bermudans train a fresh LSMC policy when
+their spot or volatility changes. Use `paths_` to set the simulation size.
+
+Each curve accepts decimal rate shifts on deposit, FRA, IRS and OIS
+quotes. For local volatility, supply a `ScenarioSurface_` with the original
+Market IV fit request, Dupire grid request and model settings. Link each
+`ScenarioScript_` to a surface ID. A `SurfaceQuoteShift_` moves the mid
+and any bid and ask by the same amount in that quote's units. Local
+volatility scripts retain the model's restriction on early exercise.
+Supply historical fixings explicitly. An omitted snapshot becomes an
+empty snapshot so replay cannot depend on global fixings.
+
+The report records each step in order, including its unit and values
+before and after the change. Each base curve and surface is built once.
+Only a net change triggers another fit, shared by all users of that
+component. Check `refittedCurves_`, `refittedSurfaces_` and
+`retrainedTrades_` for the work performed on the shifted inputs. Invalid
+targets and calibration failures reject the request. Trade failures
+suppress the affected currency total. See the
+[replay and direct repricing tests](../dal-public/tests/test_quote_scenarios.cpp).
+
 ### Explicit compounded OIS
 
 The [calling guide](ccy-curves/compounded-ois.md) includes the executable facade

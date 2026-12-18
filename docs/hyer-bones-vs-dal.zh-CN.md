@@ -118,7 +118,9 @@ $$
 
 [情景测试](../dal-public/tests/test_portfolio_scenarios.cpp)从现价 100 出发，先加 10 再乘 0.8 得到 88，反过来得到 90。互换使用指定曲线的对数折现因子节点。例中节点从 −0.02 改为 −0.03，互换重估值可与直接使用该曲线估值的结果核对。无效的冲击目标会使请求失败。若个别交易定价失败，该交易记录错误，受影响币种的合计留空，其他币种仍可核对。
 
-该入口对独立的对数折现曲线和期权现价施加冲击。报告中的 `recalibrated_` 和 `retrained_` 均为 `false`。改变市场报价后重新校准曲线、[重拟合波动率曲面](models/market-iv-surface.md)或[重训行权策略](methodology/aad/lsmc-policy-risk.md)要调用各自支持的估值流程。
+这两个入口对独立的对数折现曲线和期权现价施加冲击。报告中的 `recalibrated_` 和 `retrained_` 均为 `false`。
+
+需要从市场报价重建模型时，C++ 的 [`RevaluePortfolioWithRefit`](public-api.md#revaluing-market-quotes) 按顺序应用冲击，再根据净变动重校准利率曲线或[重拟合波动率曲面](models/market-iv-surface.md)。共用同一曲面的脚本复用拟合结果。Black-Scholes 百慕大期权的现价或波动率改变时会[重训行权策略](methodology/aad/lsmc-policy-risk.md)。报告列出实际重拟合的组件和重训的交易。互换的曲线变动不会自动传到期权的独立利率输入，Market IV 局部波动率脚本仍不支持提前行权。
 
 第 16 章的路径权重还涉及另一层问题。DAL 的[加权风险](../dal-cpp/dal/script/weightedrisk.hpp)给输出指定权重 $a_i$，计算 $\sum_i a_i V_i$ 的梯度。书中讨论的是寻找路径概率 $w_p$，使每个对冲工具的贴现支付 $H_{jp}$ 满足 $\sum_p w_p H_{jp}=q_j$。后者需要另外处理非负性、归一化和市场约束是否可行。共享路径或汇总交易敏感度都无法直接给出这组概率。
 
