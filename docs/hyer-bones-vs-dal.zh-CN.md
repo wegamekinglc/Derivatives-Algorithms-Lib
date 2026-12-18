@@ -22,7 +22,7 @@ DAL 在利率曲线、多因子高斯模型、脚本蒙特卡洛和自动伴随�
 | 10　定价协议 | [观察计划](../dal-cpp/dal/script/observationplan.hpp)、历史回放、延迟支付、条件交割 | 普通脚本、实物交割与 PDE 各自约束合同和状态 |
 | 11　标准交易 | [原生利率交易](../dal-cpp/dal/curve/ratecashflowpricing.hpp)、独立期权描述、脚本支付流 | 标量支付和交割一笔存续交易的后续义务不同 |
 | 12　曲线 | [曲线构造](yield-curves/construction.md)、多曲线校准、[跨币种定价](ccy-curves/pricing-calibration.md)、报价风险 | 参数化、报价顺序和可移动方向决定风险口径 |
-| 13　模型 | [高斯短率模型 GSR](models/gaussian-short-rate.md)、随机期限价差、局部波动率、Hybrid | 组合模型受计价单位、可用观察及风险阶数限制 |
+| 13　模型 | [高斯短率模型 GSR](models/gaussian-short-rate.md)、随机期限价差、局部波动率、[汇率与外币股票联合模拟](models/hybrid-model.md) | Hybrid 的外币利率为常数，换汇方向须显式指定 |
 | 14　半解析方法 | [高斯欧式定价](../dal-cpp/dal/model/gsreuropean.cpp)、脚本校准识别和定价方法查询 | 方法选择覆盖指定合同类型，任意脚本仍需单独检查 |
 | 15　风险 | [AAD](methodology/aad/README.md)、报价重拟合、混合组合的一阶估算与完整重估 | 重估范围由冲击坐标、重校准和重训规则决定 |
 | 16　附录 | 共享路径和多输出风险可用于组合分析 | 给交易输出加权与根据市场价格反求路径概率是两个问题 |

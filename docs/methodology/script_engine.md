@@ -408,7 +408,7 @@ Use an explicitly typed `ScriptValuationSettings_` for the fourth argument;
 | Settings type              | Field                        | Default                             | Contract                                                                                                                           |
 |----------------------------|------------------------------|-------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
 | `ScriptProductSettings_`   | `defaultIndex_`              | Empty string                        | Gives legacy `SPOT()` its index identity; a nonempty value must parse completely.                                                  |
-| `ScriptProductSettings_`   | `regressionFeatures_`        | Empty vector                        | Up to three distinct model-supported EQ/IR indices or scalar `VAR[name]` states for `EXERCISE`.                                    |
+| `ScriptProductSettings_`   | `regressionFeatures_`        | Empty vector                        | Up to three distinct model-supported EQ/FX/IR indices or scalar `VAR[name]` states for `EXERCISE`.                                 |
 | `ScriptValuationSettings_` | `todayFixingPolicy_`         | `TodayFixingPolicy_::Value_::MODEL` | The other valid value is `TodayFixingPolicy_::Value_::REQUIREHISTORICAL`.                                                          |
 | `ScriptValuationSettings_` | `evaluationDate_`            | `std::nullopt`                      | Capture the global date once if omitted; an explicit `Date_` must be valid.                                                        |
 | `ScriptValuationSettings_` | `fixings_`                   | Null handle                         | Capture required global history for this call; a non-null snapshot is authoritative, even when empty.                              |
@@ -654,8 +654,9 @@ output slot. Correlated BS and hybrid models accept several configured
 future ordinary EQ indices. BS still accepts only one distinct
 future EQ index (`MultipleModelIndices`). GSR and a Hybrid GSR rate component
 support compatible future IR requests. An unsupported model-observed index
-fails before history access or worker submission. Future FX, composite,
-and EQ delivery (`>` or `@`) outputs are unsupported. Historical EQ, FX, and Libor observations need no model index;
+fails before history access or worker submission. A [Hybrid FX basket](../models/hybrid-model.md#fx-and-foreign-equities)
+supports its configured future FX direction. Composite and EQ delivery
+(`>` or `@`) outputs are unsupported. Historical EQ, FX, and Libor observations need no model index;
 several historical equities, delivery identities, and FX directions can coexist
 with one future ordinary EQ. Historical inverse-FX lookup does not imply a
 future FX model or a reciprocal projection of model spot.

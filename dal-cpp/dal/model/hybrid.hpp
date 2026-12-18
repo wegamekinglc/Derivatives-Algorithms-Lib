@@ -293,6 +293,105 @@ namespace Dal {
             [[nodiscard]] std::unique_ptr<HybridComponent_<T_>> Clone() const override { return std::make_unique<HybridBSEquity_<T_>>(*this); }
         };
 
+        template <class T_> class HybridFxBasket_ final : public HybridComponent_<T_> {
+            String_ name_, currency_;
+            Vector_<String_> factors_, observables_, labels_;
+            Vector_<T_> levels_, drifts_, stds_;
+            Vector_<T_*> parameters_;
+            Vector_<> fxCorrelations_;
+
+            void BindParameters() {
+                parameters_.Resize(levels_.size());
+                for (size_t i = 0; i < levels_.size(); ++i)
+                    parameters_[i] = &levels_[i];
+            }
+
+            void PrepareStep(size_t step, double dt, const T_& carry) {
+                const auto& fxVol = levels_[1];
+                const auto& rate = levels_[2];
+                const size_t start = step * StateDim();
+                const double root = Dal::sqrt(dt);
+                drifts_[start] = carry - (rate + 0.5 * fxVol * fxVol) * dt;
+                stds_[start] = fxVol * root;
+                for (size_t i = 1; i < StateDim(); ++i) {
+                    const auto& vol = levels_[3 * i + 1];
+                    const auto& div = levels_[3 * i + 2];
+                    // Foreign spot in its own currency under the domestic measure.
+                    drifts_[start + i] = (rate - div - fxCorrelations_[i] * fxVol * vol - 0.5 * vol * vol) * dt;
+                    stds_[start + i] = vol * root;
+                }
+            }
+
+        public:
+            explicit HybridFxBasket_(const HybridFxBasketData_& data)
+                : name_(data.Name()), currency_(data.currency_), factors_(data.FactorNames()), observables_(data.ObservableNames()),
+                  labels_(data.RiskLabels()), levels_({T_(data.spot_), T_(data.vol_), T_(data.rate_)}) {
+                for (const auto& equity : data.equities_) {
+                    levels_.push_back(T_(equity->spot_));
+                    levels_.push_back(T_(equity->vol_));
+                    levels_.push_back(T_(equity->div_));
+                }
+                BindParameters();
+            }
+
+            HybridFxBasket_(const HybridFxBasket_& other)
+                : name_(other.name_), currency_(other.currency_), factors_(other.factors_), observables_(other.observables_), labels_(other.labels_),
+                  levels_(other.levels_), drifts_(other.drifts_), stds_(other.stds_), fxCorrelations_(other.fxCorrelations_) {
+                BindParameters();
+            }
+
+            HybridFxBasket_& operator=(const HybridFxBasket_&) = delete;
+            [[nodiscard]] const String_& Name() const override { return name_; }
+            [[nodiscard]] const String_& Currency() const override { return currency_; }
+            [[nodiscard]] size_t StateDim() const override { return observables_.size(); }
+            [[nodiscard]] size_t FactorDim() const override { return factors_.size(); }
+            [[nodiscard]] const Vector_<String_>& FactorNames() const override { return factors_; }
+            [[nodiscard]] const Vector_<String_>& ObservableNames() const override { return observables_; }
+            [[nodiscard]] const Vector_<T_*>& Parameters() const override { return parameters_; }
+            [[nodiscard]] const Vector_<String_>& ParameterLabels() const override { return labels_; }
+            [[nodiscard]] bool ValidParameterValue(size_t i, double value) const override {
+                return HybridComponent_<T_>::ValidParameterValue(i, value) && (i % 3 != 0 || value > 0.0) && (i % 3 != 1 || value >= 0.0);
+            }
+            void PrepareCorrelation(const Matrix_<>& block) override {
+                REQUIRE(block.Rows() == static_cast<int>(FactorDim()) && block.Cols() == block.Rows(), "InvalidHybridFx: correlation dimension");
+                fxCorrelations_.Resize(FactorDim());
+                for (int i = 0; i < block.Rows(); ++i)
+                    fxCorrelations_[i] = block(0, i);
+            }
+            void Prepare(const Vector_<>& timeline, const Vector_<T_>& carry) override {
+                REQUIRE(timeline.size() == carry.size() + 1 && fxCorrelations_.size() == FactorDim(),
+                        "InvalidHybridFx: missing carry or correlation");
+                for (size_t i = 0; i < levels_.size(); ++i)
+                    REQUIRE(ValidParameterValue(i, Value(levels_[i])), "InvalidHybridFx: invalid " + labels_[i]);
+                drifts_.Resize(carry.size() * StateDim());
+                stds_.Resize(drifts_.size());
+                for (size_t i = 0; i < carry.size(); ++i)
+                    PrepareStep(i, timeline[i + 1] - timeline[i], carry[i]);
+                for (size_t i = 0; i < drifts_.size(); ++i)
+                    REQUIRE(std::isfinite(Value(drifts_[i])) && std::isfinite(Value(stds_[i])), "InvalidHybridFx: nonfinite step");
+            }
+            void ResetState(Vector_<T_>* state, size_t offset) const override {
+                for (size_t i = 0; i < StateDim(); ++i)
+                    (*state)[offset + i] = Dal::log(levels_[3 * i]);
+            }
+            void Evolve(size_t step,
+                        const Vector_<>& factors,
+                        const Vector_<size_t>& slots,
+                        const T_& adjustment,
+                        Vector_<T_>* state,
+                        size_t offset) const override {
+                const size_t start = step * StateDim();
+                for (size_t i = 0; i < StateDim(); ++i)
+                    (*state)[offset + i] += drifts_[start + i] + stds_[start + i] * factors[slots[i]];
+                (*state)[offset] += adjustment;
+            }
+            [[nodiscard]] T_ Observe(size_t, size_t slot, const Vector_<T_>& state, size_t offset, bool today) const override {
+                REQUIRE(slot < StateDim(), "InvalidHybridFx: observation slot");
+                return today ? levels_[3 * slot] : Dal::exp(state[offset + slot]);
+            }
+            [[nodiscard]] std::unique_ptr<HybridComponent_<T_>> Clone() const override { return std::make_unique<HybridFxBasket_>(*this); }
+        };
+
         template <class T_> class HybridLocalVolEquity_ final : public HybridComponent_<T_> {
             String_ name_;
             String_ currency_;
@@ -1214,6 +1313,8 @@ namespace Dal {
                 return std::make_unique<HybridDeterministicRate_<T_>>(*rate);
             if (const auto* curve = dynamic_cast<const HybridLogDfRateData_*>(&data))
                 return std::make_unique<HybridLogDfRate_<T_>>(*curve);
+            if (const auto* fx = dynamic_cast<const HybridFxBasketData_*>(&data))
+                return std::make_unique<HybridFxBasket_<T_>>(*fx);
             THROW("UnsupportedHybridComponent: " + data.Type());
         }
     } // namespace AAD

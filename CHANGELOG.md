@@ -16,6 +16,11 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-18
+
+- Simulate [FX and foreign equities](docs/models/hybrid-model.md) jointly with domestic
+  rates, quanto drift, script exercise features and first-order AAD risk.
+
 ## 2026-12-17
 
 - Value [unsettled historical script payments](docs/methodology/script_engine.md#retained-observations-and-payment-dates)
