@@ -181,3 +181,5 @@ uses the 8 January rate for both intervals.
 
 The forecast and discount curves are supplied directly. These risks
 hold the other market inputs fixed and exclude quote recalibration.
+For sensitivities to the par spreads used to build the foreign curve, see
+[RFR calibration and quote risk](rfr-calibration.md).

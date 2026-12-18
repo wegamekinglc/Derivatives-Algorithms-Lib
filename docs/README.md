@@ -91,6 +91,8 @@ The [cash collateral schedule](ccy-curves/scheduled-collateral.md) shows when
 risk transfers between two agreements on a cross-currency swap.
 The [dual overnight swap example](ccy-curves/compounded-rfr-xccy.md) traces
 independent fixing calendars, overnight weights, FX resets and scripted curve risk.
+The [RFR calibration example](ccy-curves/rfr-calibration.md) recovers foreign
+discounts from par spreads and checks quote sensitivities by refitting.
 
 ## Documentation Conventions
 
