@@ -270,16 +270,17 @@ namespace Dal {
 
     namespace {
         template <class T_>
-        T_ SignedAmount(const XccyRfrInternal::Plan_& plan,
-                        const XccyRfrInternal::Inputs_<T_>& inputs,
-                        const XccyRfrInternal::Payment_& p,
-                        const T_& amount) {
+        T_ PaymentPv(const XccyRfrInternal::Plan_& plan,
+                     const XccyRfrInternal::Inputs_<T_>& inputs,
+                     const XccyRfrInternal::Payment_& p,
+                     const T_& amount,
+                     const T_& factor) {
             if (!p.period_)
-                return (p.sign_ * plan.Terms(p.foreign_).notional_) * amount;
+                return (p.sign_ * plan.Terms(p.foreign_).notional_) * amount * factor;
             const T_ current = inputs.DomesticNotional(p.period_);
             if (p.reset_)
-                return p.sign_ * (current - inputs.DomesticNotional(p.period_ - 1));
-            return p.sign_ * current * amount;
+                return p.sign_ * (current - inputs.DomesticNotional(p.period_ - 1)) * factor;
+            return p.sign_ * current * amount * factor;
         }
     } // namespace
 
@@ -298,7 +299,7 @@ namespace Dal {
             T_ factor = inputs.Discount(p.foreign_, p.date_);
             if (p.foreign_)
                 factor *= market.cash_.fxSpot_;
-            const T_ pv = SignedAmount(*plan_, inputs, p, amount) * factor;
+            const T_ pv = PaymentPv(*plan_, inputs, p, amount, factor);
             inputs.Add(p, pv, factor, &result);
         }
         return result;
