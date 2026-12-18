@@ -7,6 +7,10 @@ specific. The numerical methods themselves are documented with C++ examples
 in [yield curves](../yield-curves/README.md), [CCY curves](../ccy-curves/README.md),
 [Monte Carlo](../methodology/monte-carlo/README.md), and [PDE](../methodology/pde/README.md).
 
+Run [examples 026–031 (中文)](../valuation-examples.zh-CN.md) to compare
+pricing methods, ordered portfolio shocks, delivered cash flows and policy
+risk with C++ and Excel results.
+
 Import the installed package with:
 
 ```python

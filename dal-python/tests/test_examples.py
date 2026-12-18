@@ -33,6 +33,11 @@ _PACKAGE_ROOT = str(Path(dal.__file__).resolve().parent.parent)
         ("020.compounded_ois_quote_risk.py", {"DAL_NUM_THREADS": "1"}, "ScriptCurveQuoteRiskLiveQuoteUnsupported"),
         ("021.nanoql_multi_curve.py", {"DAL_NUM_THREADS": "1"}, "Calibration and pricing time:"),
         ("022.market_iv_local_vol.py", {"DAL_NUM_THREADS": "1"}, "Market-grid checks passed"),
+        ("026.fixing_lifecycle.py", {}, "Settlement and risk checked"),
+        ("027.engine_comparison.py", {}, "Exercise calendars checked"),
+        ("028.portfolio_shocks.py", {}, "Ordered shifts checked"),
+        ("029.term_delivery.py", {}, "Named coupon checked"),
+        ("030.policy_risk.py", {"DAL_NUM_THREADS": "1"}, "Policy attribution checked"),
     ],
 )
 def test_example_runs_through_its_guards(name, env, marker):

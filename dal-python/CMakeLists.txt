@@ -359,6 +359,11 @@ if(DAL_PYTHON_BUILD_TESTS)
         OUTPUT_VARIABLE DAL_PYTHON_TEST_SITE_PACKAGES
         OUTPUT_STRIP_TRAILING_WHITESPACE
         COMMAND_ERROR_IS_FATAL ANY)
+    if(TARGET valuation_lab_public)
+        add_test(NAME valuation_crosscheck COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/examples/031.valuation_crosscheck.py" "$<TARGET_FILE:valuation_lab_public>")
+        set_tests_properties(valuation_crosscheck PROPERTIES LABELS examples)
+    endif()
     add_test(NAME dal_python_pytest
              COMMAND ${Python3_EXECUTABLE} -S ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_build_pytest.py
                      ${CMAKE_CURRENT_BINARY_DIR} ${DAL_PYTHON_TEST_SITE_PACKAGES} ${CMAKE_CURRENT_SOURCE_DIR}/tests -v

@@ -8,6 +8,7 @@ the dedicated Python and Excel chapters, examples use C++ by default.
 
 - [Installation](installation.md) — build profiles, staged installs, and package setup.
 - [Architecture](architecture.md) — component boundaries and valuation flows.
+- [Valuation examples (中文)](valuation-examples.zh-CN.md) reproduces pricing and risk results in C++, Python and Excel.
 - [Hyer’s *Derivatives Algorithms, Volume 1* and DAL (中文)](hyer-bones-vs-dal.zh-CN.md) compares
   the book’s design with DAL and shows how to reproduce the pricing and risk checks.
 - [C++ public API](public-api.md) — facade headers, construction, pricing, and risk.

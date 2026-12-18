@@ -17,6 +17,9 @@ Python bindings for the Derivatives Algorithms Library (DAL) — a high-performa
 
 ## Prerequisites
 
+See the [valuation examples (中文)](../docs/valuation-examples.zh-CN.md) for
+the build-tree setup and runnable comparisons with C++ and Excel.
+
 - **CPython 3.9-3.14** with development headers (`Requires-Python: >=3.9,<3.15`)
 - **uv** — fast Python package manager ([install guide](https://docs.astral.sh/uv/getting-started/installation/))
 - **pybind11 3.1.0** — installed automatically for isolated package builds;

@@ -67,6 +67,7 @@ set(DAL_EXAMPLE_TARGETS
     american_put_mc
     average_option_script
     basket_mc
+    fixing_window
     bermudan_swaption
     european_mc
     european_fd
