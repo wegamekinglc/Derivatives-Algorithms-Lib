@@ -392,6 +392,9 @@ namespace Dal {
             [[nodiscard]] std::unique_ptr<HybridComponent_<T_>> Clone() const override { return std::make_unique<HybridFxBasket_>(*this); }
         };
 
+        extern template class HybridFxBasket_<double>;
+        extern template class HybridFxBasket_<Number_>;
+
         template <class T_> class HybridLocalVolEquity_ final : public HybridComponent_<T_> {
             String_ name_;
             String_ currency_;
