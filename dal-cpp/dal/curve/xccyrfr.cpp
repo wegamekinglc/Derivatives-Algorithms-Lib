@@ -68,7 +68,8 @@ namespace Dal::XccyRfrInternal {
             const auto& dates = leg.boundaries_;
             CompoundedOisScriptSpec_ spec;
             spec.ruleId_ = "dal.compounded-ois-cashflows/2";
-            spec.observationConvention_ = CompoundedOisObservationConvention_{CompoundedOisObservationMode_::Value_::None};
+            spec.observationConvention_ = leg.observation_;
+            CompoundedOisInternal::ValidateObservationConvention(spec);
             spec.calendar_ = leg.calendar_;
             spec.observationBasis_ = leg.basis_;
             spec.fixingIndex_ = leg.fixing_.indexName_;
@@ -96,6 +97,61 @@ namespace Dal::XccyRfrInternal {
             return result;
         }
 
+        using Notional_ = XccyNotionalMode_::Value_;
+
+        void ValidateResets(const XccyRfrSwap_& trade) {
+            const auto& times = trade.fxFixingTimes_;
+            if (trade.notionalMode_ == Notional_::FIXED) {
+                REQUIRE(times.empty(), "Fixed RFR notionals cannot have FX reset fixings");
+                return;
+            }
+            REQUIRE(trade.notionalMode_ == Notional_::RESETTABLE || trade.notionalMode_ == Notional_::MARK_TO_MARKET, "Invalid RFR notional mode");
+            const auto& dates = trade.domestic_.boundaries_;
+            REQUIRE(times.size() == dates.size() - 2, "Expected one FX fixing per interior domestic RFR boundary");
+            for (size_t i = 0; i < times.size(); ++i) {
+                REQUIRE(times[i].IsValid() && times[i].Date() <= dates[i + 1], "FX fixing must be valid and no later than the RFR reset date");
+                REQUIRE(!i || times[i - 1] < times[i], "Expected increasing FX fixing times for RFR resets");
+            }
+        }
+
+        std::optional<double>
+        PublishedFx(const String_& key, const DateTime_& time, const DateTime_& valuation, const MarketFixingSnapshot_& fixings) {
+            if (time > valuation)
+                return {};
+            const auto value = fixings.Find(key, time);
+            REQUIRE(value || time == valuation, "Missing RFR reset fixing for " + key + " at " + DateTime::ToString(time));
+            if (value)
+                REQUIRE(std::isfinite(*value) && *value > 0., "Expected a positive finite RFR reset fixing for " + key);
+            return value;
+        }
+
+        Vector_<Reset_> ResolveResets(const Plan_& plan, const MarketFixingSnapshot_& fixings) {
+            const auto& times = plan.trade_.fxFixingTimes_;
+            Vector_<Reset_> resets(times.size());
+            if (times.empty())
+                return resets;
+            for (const auto& p : plan.payments_) {
+                if (p.date_ < plan.valuation_.Date())
+                    continue;
+                for (size_t j = 0; j < p.FxCount(); ++j)
+                    resets[p.period_ - j - 1].required_ = true;
+            }
+            const auto key = FxIndexName(plan.trade_.Pair());
+            for (size_t i = 0; i < times.size(); ++i)
+                if (resets[i].required_)
+                    resets[i].history_ = PublishedFx(key, times[i], plan.valuation_, fixings);
+            return resets;
+        }
+
+        size_t ResetPeriod(const XccyRfrSwap_& trade, bool foreign, size_t coupon) {
+            return foreign || trade.notionalMode_ == Notional_::FIXED ? 0 : coupon;
+        }
+
+        void AddReset(const XccyRfrSwap_& trade, size_t period, double sign, Vector_<Payment_>* payments) {
+            if (period && trade.notionalMode_ == Notional_::MARK_TO_MARKET)
+                payments->push_back({trade.domestic_.boundaries_[period], false, -sign, 0., 0, 0, period, true});
+        }
+
         Leg_ PrepareLeg(const Plan_& plan, bool foreign, const MarketFixingSnapshot_& fixings, Vector_<Payment_>* payments) {
             const auto& trade = plan.trade_;
             const auto& leg = plan.Terms(foreign);
@@ -113,11 +169,13 @@ namespace Dal::XccyRfrInternal {
                     ++last;
                 const auto& coupon = spec.coupons_[i];
                 const double tau = spread ? leg.basis_(coupon.start_, coupon.end_, nullptr) : 0.;
-                payments->push_back({coupon.payment_, foreign, sign, tau, first, last});
+                const size_t period = ResetPeriod(trade, foreign, i);
+                AddReset(trade, period, sign, payments);
+                payments->push_back({coupon.payment_, foreign, sign, tau, first, last, period});
                 first = last;
             }
             if (trade.finalNotionalExchange_)
-                payments->push_back({dates.back(), foreign, sign, 0., 0, 0});
+                payments->push_back({dates.back(), foreign, sign, 0., 0, 0, ResetPeriod(trade, foreign, dates.size() - 2)});
             return result;
         }
     } // namespace
@@ -126,6 +184,7 @@ namespace Dal::XccyRfrInternal {
         REQUIRE(valuation.IsValid() && std::isfinite(trade.spread_), "Expected RFR valuation timestamp and finite spread");
         Validate(trade.domestic_);
         Validate(trade.foreign_);
+        ValidateResets(trade);
         REQUIRE(!(trade.domestic_.currency_ == trade.foreign_.currency_) && trade.domestic_.fixing_.indexName_ != trade.foreign_.fixing_.indexName_,
                 "Expected distinct RFR currencies and fixing keys");
         const auto& domestic = trade.domestic_.boundaries_;
@@ -133,6 +192,7 @@ namespace Dal::XccyRfrInternal {
         REQUIRE(domestic.front() == foreign.front() && domestic.back() == foreign.back(), "RFR legs require common start and maturity");
         domestic_ = PrepareLeg(*this, false, fixings, &payments_);
         foreign_ = PrepareLeg(*this, true, fixings, &payments_);
+        resets_ = ResolveResets(*this, fixings);
         std::stable_sort(payments_.begin(), payments_.end(), [](const auto& a, const auto& b) { return a.date_ < b.date_; });
     }
 
@@ -141,6 +201,16 @@ namespace Dal::XccyRfrInternal {
         for (bool foreign : {false, true})
             if (plan.Leg(foreign).projected_)
                 projections_[foreign] = Projection(plan.Terms(foreign), market);
+        fx_.Resize(plan.resets_.size());
+        for (size_t i = 0; i < plan.resets_.size(); ++i) {
+            const auto& reset = plan.resets_[i];
+            if (reset.required_)
+                fx_[i] = reset.history_ ? T_(*reset.history_) : XccyFxForward(market.cash_, plan.trade_.fxFixingTimes_[i].Date());
+        }
+    }
+
+    template <class T_> T_ Inputs_<T_>::DomesticNotional(size_t period) const {
+        return period ? plan_.trade_.foreign_.notional_ * Fx(period) : T_(plan_.trade_.domestic_.notional_);
     }
 
     template <class T_> T_ Inputs_<T_>::Rate(bool foreign, size_t i) const {
@@ -165,8 +235,12 @@ namespace Dal::XccyRfrInternal {
         const auto& leg = plan_.Terms(payment.foreign_);
         result->payments_.push_back({payment.date_, leg.currency_, pv});
         result->pv_ += pv;
-        if (payment.spreadAccrual_ > 0.)
-            result->spreadSensitivity_ += (payment.sign_ * leg.notional_ * payment.spreadAccrual_) * valueFactor;
+        if (payment.spreadAccrual_ > 0.) {
+            if (payment.period_)
+                result->spreadSensitivity_ += DomesticNotional(payment.period_) * (payment.sign_ * payment.spreadAccrual_) * valueFactor;
+            else
+                result->spreadSensitivity_ += (payment.sign_ * leg.notional_ * payment.spreadAccrual_) * valueFactor;
+        }
         REQUIRE(std::isfinite(AAD::Value(result->pv_)) && std::isfinite(AAD::Value(result->spreadSensitivity_)), "Nonfinite RFR price or annuity");
     }
 
@@ -194,6 +268,21 @@ namespace Dal {
         return par;
     }
 
+    namespace {
+        template <class T_>
+        T_ SignedAmount(const XccyRfrInternal::Plan_& plan,
+                        const XccyRfrInternal::Inputs_<T_>& inputs,
+                        const XccyRfrInternal::Payment_& p,
+                        const T_& amount) {
+            if (!p.period_)
+                return (p.sign_ * plan.Terms(p.foreign_).notional_) * amount;
+            const T_ current = inputs.DomesticNotional(p.period_);
+            if (p.reset_)
+                return p.sign_ * (current - inputs.DomesticNotional(p.period_ - 1));
+            return p.sign_ * current * amount;
+        }
+    } // namespace
+
     template <class T_> XccyRfrResult_<T_> PreparedXccyRfr_::Evaluate(const XccyRfrMarket_<T_>& market, const T_& spread) const {
         const XccyRfrInternal::Inputs_<T_> inputs(*plan_, market, spread);
         XccyRfrResult_<T_> result{{}, T_(0.), spread, T_(0.)};
@@ -209,7 +298,7 @@ namespace Dal {
             T_ factor = inputs.Discount(p.foreign_, p.date_);
             if (p.foreign_)
                 factor *= market.cash_.fxSpot_;
-            const T_ pv = (p.sign_ * plan_->Terms(p.foreign_).notional_) * amount * factor;
+            const T_ pv = SignedAmount(*plan_, inputs, p, amount) * factor;
             inputs.Add(p, pv, factor, &result);
         }
         return result;

@@ -8,11 +8,29 @@
 #include <dal/script/xccyrfr.hpp>
 
 namespace Dal::XccyRfrInternal {
+    namespace {
+        String_ Notional(const Plan_& plan, size_t period) {
+            if (!period)
+                return "ND";
+            const auto& t = plan.trade_.fxFixingTimes_[period - 1];
+            return "(NF*FIX(" + FxIndexName(plan.trade_.Pair()) + "," + Date::ToString(t.Date()) + "))";
+        }
+
+        String_ Principal(const Plan_& plan, const Payment_& p) {
+            if (p.foreign_)
+                return "NF";
+            auto current = Notional(plan, p.period_);
+            if (p.reset_)
+                return "(" + current + "-" + Notional(plan, p.period_ - 1) + ")";
+            return current;
+        }
+    } // namespace
+
     String_ Statement(const Plan_& plan, const Payment_& payment) {
         const auto& leg = plan.Terms(payment.foreign_);
         const auto& rows = plan.Leg(payment.foreign_).rows_;
         String_ text = payment.sign_ > 0. ? "PAY PAYS " : "PAY PAYS -";
-        text += payment.foreign_ ? "NF" : "ND";
+        text += Principal(plan, payment);
         if (payment.first_ != payment.last_) {
             text += "*(";
             const auto index = [&](size_t i, size_t) {
@@ -46,27 +64,44 @@ namespace Dal::Script {
             Vector_<ObservationRequest_> requests_;
             Vector_<> known_;
 
-            void Bind(Node_* node, const Leg_& leg, const Payment_& payment, size_t sample, size_t* cursor) {
+            void Add(NodeFix_* fix, const ObservationKey_& key, const std::optional<double>& history, const ModelObservation_& slot) {
+                ObservationRequest_ request{fix->index_, key, {}, {}, {}, false};
+                if (history) {
+                    request.historical_ = true;
+                    request.historyValueId_ = known_.size();
+                    known_.push_back(*history);
+                } else
+                    request.modelSlot_ = slot;
+                fix->observationId_ = requests_.size();
+                requests_.push_back(std::move(request));
+            }
+
+            void BindRate(NodeFix_* fix, const Leg_& leg, size_t i, const ModelObservation_& slot) {
+                const auto& row = leg.rows_[i];
+                const auto* on = dynamic_cast<const Index::OvernightObservation_*>(fix->index_.get());
+                REQUIRE(on && on->Spec().fixingKey_ == row.fixingIndex_ && on->Spec().rateStart_ == row.rateStart_ &&
+                            on->Spec().rateEnd_ == row.rateEnd_ && fix->fixingDate_ == row.fixingTime_.Date(),
+                        "XCCY script observation differs from the prepared RFR schedule");
+                Add(fix, {row.fixingIndex_, row.fixingTime_}, leg.history_[i], slot);
+            }
+
+            void Bind(Node_* node, const Plan_& plan, const Payment_& p, size_t sample, size_t* cursor) {
                 if (auto* fix = dynamic_cast<NodeFix_*>(node)) {
                     const size_t i = (*cursor)++;
-                    REQUIRE(i < payment.last_, "Unexpected overnight fixing in XCCY script");
-                    const auto& row = leg.rows_[i];
-                    const auto* on = dynamic_cast<const Index::OvernightObservation_*>(fix->index_.get());
-                    REQUIRE(on && on->Spec().fixingKey_ == row.fixingIndex_ && on->Spec().rateStart_ == row.rateStart_ &&
-                                on->Spec().rateEnd_ == row.rateEnd_ && fix->fixingDate_ == row.fixingTime_.Date(),
-                            "XCCY script observation differs from the prepared RFR schedule");
-                    ObservationRequest_ request{fix->index_, {row.fixingIndex_, row.fixingTime_}, {}, {}, {}, false};
-                    if (leg.history_[i]) {
-                        request.historical_ = true;
-                        request.historyValueId_ = known_.size();
-                        known_.push_back(*leg.history_[i]);
-                    } else
-                        request.modelSlot_ = ModelObservation_{sample, i - payment.first_};
-                    fix->observationId_ = requests_.size();
-                    requests_.push_back(std::move(request));
+                    if (i < p.FxCount()) {
+                        const auto reset = p.period_ - i - 1;
+                        const auto& time = plan.trade_.fxFixingTimes_[reset];
+                        const auto key = FxIndexName(plan.trade_.Pair());
+                        REQUIRE(fix->index_->Name() == key && fix->fixingDate_ == time.Date(), "Unexpected FX reset in RFR script");
+                        Add(fix, {key, time}, plan.resets_[reset].history_, {sample, i});
+                    } else {
+                        const auto row = p.first_ + i - p.FxCount();
+                        REQUIRE(row < p.last_, "Unexpected overnight fixing in XCCY script");
+                        BindRate(fix, plan.Leg(p.foreign_), row, {sample, i});
+                    }
                 }
                 for (const auto& child : node->arguments_)
-                    Bind(child.get(), leg, payment, sample, cursor);
+                    Bind(child.get(), plan, p, sample, cursor);
             }
         };
     } // namespace
@@ -101,9 +136,9 @@ namespace Dal::Script {
                     REQUIRE(first_ + statements_.size() < plan_->payments_.size(), "Unexpected RFR script payment");
                     const auto& p = plan_->payments_[first_ + statements_.size()];
                     REQUIRE(dynamic_cast<const NodePays_*>(node.get()) && p.date_ == product->EventDates()[event], "Invalid RFR script payment");
-                    size_t cursor = p.first_;
-                    observations.Bind(node.get(), plan_->Leg(p.foreign_), p, statements_.size(), &cursor);
-                    REQUIRE(cursor == p.last_, "Missing overnight observation in XCCY script");
+                    size_t cursor = 0;
+                    observations.Bind(node.get(), *plan_, p, statements_.size(), &cursor);
+                    REQUIRE(cursor == p.FxCount() + p.last_ - p.first_, "Missing observation in XCCY script");
                     statements_.push_back({node.get(), {}, {}});
                 }
             }
@@ -128,10 +163,13 @@ namespace Dal::Script {
                 sample.numeraire_ = 1. / df;
                 if (p.foreign_)
                     sample.spot_ = spot * inputs.Discount(true, p.date_) / df;
-                sample.observations_.Resize(p.last_ - p.first_);
+                const size_t resets = p.FxCount();
+                sample.observations_.Resize(resets + p.last_ - p.first_);
+                for (size_t j = 0; j < resets; ++j)
+                    sample.observations_[j] = inputs.Fx(p.period_ - j);
                 for (size_t j = p.first_; j < p.last_; ++j)
                     if (!plan_->Leg(p.foreign_).history_[j])
-                        sample.observations_[j - p.first_] = inputs.Rate(p.foreign_, j);
+                        sample.observations_[resets + j - p.first_] = inputs.Rate(p.foreign_, j);
             }
             return samples;
         }

@@ -16,6 +16,11 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-19
+
+- Price [resettable and mark-to-market overnight cross-currency swaps](docs/ccy-curves/compounded-rfr-xccy.md)
+  with independent lookback, observation shift and lockout rules, script replay and AADET risk.
+
 ## 2026-12-18
 
 - Price [credit default swaps, zero-coupon inflation swaps and discrete-dividend forwards](docs/asset-cashflows.md)
