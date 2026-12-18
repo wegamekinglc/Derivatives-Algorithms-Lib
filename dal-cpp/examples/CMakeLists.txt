@@ -58,6 +58,7 @@ set(DAL_EXAMPLE_TARGETS
     asset_collateral
     xccy_cash_collateral
     xccy_cash_switch
+    xccy_rfr
     xccy_curve_calibration
     xccy_mtm_calibration
     xccy_mtm_principal
