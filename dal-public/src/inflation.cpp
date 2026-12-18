@@ -5,6 +5,21 @@
 
 namespace Dal {
     namespace {
+        void ValidateDates(const ZeroCouponInflationSwap_& deal, const DateTime_& valuation) {
+            REQUIRE(valuation.IsValid() && deal.start_.IsValid() && deal.start_ < deal.end_ && deal.end_ <= deal.payment_ &&
+                        valuation.Date() <= deal.payment_,
+                    "Invalid inflation swap dates");
+            REQUIRE(deal.lagMonths_ >= 0 && std::isfinite(deal.years_) && deal.years_ > 0., "Invalid CPI lag or compounding term");
+        }
+
+        void ValidateMonths(const Vector_<CpiMonth_>& months) {
+            Date_ previous;
+            for (const auto& row : months) {
+                REQUIRE(row.month_ > previous && Date::Day(row.month_) == 1 && row.publication_.IsValid(), "Invalid or unordered CPI month");
+                previous = row.month_;
+            }
+        }
+
         struct Weights_ {
             double start_ = 0.;
             double end_ = 0.;
@@ -41,17 +56,10 @@ namespace Dal {
                                                     const DateTime_& valuation,
                                                     const Vector_<CpiMonth_>& months,
                                                     const DiscountCurve_& discount) {
-        REQUIRE(valuation.IsValid() && deal.start_.IsValid() && deal.start_ < deal.end_ && deal.end_ <= deal.payment_ &&
-                    valuation.Date() <= deal.payment_,
-                "Invalid inflation swap dates");
-        REQUIRE(deal.lagMonths_ >= 0 && std::isfinite(deal.years_) && deal.years_ > 0., "Invalid CPI lag or compounding term");
+        ValidateDates(deal, valuation);
+        ValidateMonths(months);
         REQUIRE(std::isfinite(deal.notional_) && deal.notional_ > 0. && std::isfinite(deal.fixedRate_) && deal.fixedRate_ > -1.,
                 "Invalid inflation swap notional or rate");
-        Date_ previous;
-        for (const auto& row : months) {
-            REQUIRE(row.month_ > previous && Date::Day(row.month_) == 1 && row.publication_.IsValid(), "Invalid or unordered CPI month");
-            previous = row.month_;
-        }
 
         InflationSwapValue_ result{};
         const auto weights = ObservationWeights(deal);

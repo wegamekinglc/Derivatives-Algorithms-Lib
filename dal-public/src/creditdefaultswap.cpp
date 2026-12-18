@@ -5,6 +5,16 @@
 
 namespace Dal {
     namespace {
+        void ValidateCreditInputs(const CdsSchedule_& schedule, const Vector_<HazardPillar_>& hazards, double notional, double spread) {
+            REQUIRE(std::isfinite(notional) && notional > 0. && std::isfinite(spread) && spread >= 0., "Invalid CDS notional or spread");
+            auto previous = schedule.valuationDate_;
+            for (const auto& pillar : hazards) {
+                REQUIRE(pillar.through_ > previous && std::isfinite(pillar.hazard_) && pillar.hazard_ >= 0., "Invalid hazard pillar");
+                previous = pillar.through_;
+            }
+            REQUIRE(!schedule.premiumDates_.empty() && previous >= schedule.premiumDates_.back(), "Missing hazard coverage");
+        }
+
         struct Day_ {
             double defaultDf_;
             double accrual_;
@@ -101,14 +111,8 @@ namespace Dal {
                                     double spread,
                                     const Vector_<HazardPillar_>& hazards,
                                     const DiscountCurve_& discount) {
-        REQUIRE(std::isfinite(notional) && notional > 0. && std::isfinite(spread) && spread >= 0., "Invalid CDS notional or spread");
+        ValidateCreditInputs(schedule, hazards, notional, spread);
         const auto days = Days(schedule, discount);
-        auto previous = schedule.valuationDate_;
-        for (const auto& pillar : hazards) {
-            REQUIRE(pillar.through_ > previous && std::isfinite(pillar.hazard_) && pillar.hazard_ >= 0., "Invalid hazard pillar");
-            previous = pillar.through_;
-        }
-        REQUIRE(previous >= schedule.premiumDates_.back(), "Missing hazard coverage");
         CdsValue_ value{};
         value.periods_.reserve(schedule.premiumDates_.size());
         const auto today = schedule.valuationDate_;

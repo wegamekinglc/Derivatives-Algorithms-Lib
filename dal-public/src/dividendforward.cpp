@@ -1,20 +1,30 @@
 #include <dal-public/src/assetcashflowsinternal.hpp>
 
 namespace Dal {
+    namespace {
+        void ValidateForward(const Date_& valuationDate, const Date_& maturity, double spot, double strike) {
+            REQUIRE(valuationDate.IsValid() && maturity >= valuationDate, "Invalid equity forward dates");
+            REQUIRE(std::isfinite(spot) && spot > 0. && std::isfinite(strike), "Invalid equity spot or forward strike");
+        }
+
+        void ValidateDividend(const DividendEvent_& dividend, const Date_& previous) {
+            REQUIRE(dividend.exDate_ > previous && dividend.payment_ >= dividend.exDate_, "Invalid or unordered dividend dates");
+            REQUIRE(std::isfinite(dividend.cash_) && dividend.cash_ >= 0. && dividend.fraction_ >= 0. && dividend.fraction_ < 1., "Invalid dividend");
+        }
+    } // namespace
+
     DividendForwardValue_ PriceDividendForward(const Date_& valuationDate,
                                               const Date_& maturity,
                                               double spot,
                                               double strike,
                                               const Vector_<DividendEvent_>& dividends,
                                               const DiscountCurve_& discount) {
-        REQUIRE(valuationDate.IsValid() && maturity >= valuationDate, "Invalid equity forward dates");
-        REQUIRE(std::isfinite(spot) && spot > 0. && std::isfinite(strike), "Invalid equity spot or forward strike");
+        ValidateForward(valuationDate, maturity, spot, strike);
         DividendForwardValue_ result{};
         double prepaid = spot;
         Date_ previous;
         for (const auto& dividend : dividends) {
-            REQUIRE(dividend.exDate_ > previous && dividend.payment_ >= dividend.exDate_, "Invalid or unordered dividend dates");
-            REQUIRE(std::isfinite(dividend.cash_) && dividend.cash_ >= 0. && dividend.fraction_ >= 0. && dividend.fraction_ < 1., "Invalid dividend");
+            ValidateDividend(dividend, previous);
             previous = dividend.exDate_;
             if (dividend.exDate_ <= valuationDate || dividend.exDate_ > maturity)
                 continue;
