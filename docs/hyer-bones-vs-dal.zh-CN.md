@@ -61,6 +61,8 @@ pay PAYS FIX(EQ[A]) ON 2023-03-31
 
 ## 从合同选择定价方法
 
+通过 [C++ 定价引擎注册表](public-api.md#registering-and-replaying-pricing-engines)，调用方可以给已有合同增加候选方法，也可以用自己的请求类型注册定价器。选择时先检查适用性、指定方法和风险阶数，再按优先级执行。市场变化后可以沿用已选引擎。若该引擎不再适用，回放会报错。锁定引擎不会冻结模型、回归系数或市场数据。
+
 §11.7–11.8 和 §14.2–14.5 的共同问题是定价器能否保留合同的全部权利与义务。[公共 C++ 方法查询](public-api.md#choosing-a-pricing-method)使用同一份 `PricingRequest_` 检查适用性和执行估值。`InspectPricingMethods` 返回候选方法、引擎、最高风险阶数和拒绝原因。`ValueByPricingMethod` 返回实际选择和风险结果。
 
 | 合同 | 解析 | PDE | 蒙特卡洛 |

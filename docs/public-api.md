@@ -174,6 +174,42 @@ Physical delivery returns the script engine's named first derivatives.
 Inspection covers structural compatibility. Fixing availability, solver
 budgets and numerical stability are checked during valuation.
 
+### Registering and replaying pricing engines
+
+Include `<dal-public/src/pricingregistry.hpp>`. A caller can add a desk
+pricer to the built-in methods and retain the selected engine for a market
+move. The registry belongs to that caller. The direct pricing functions
+keep their existing order.
+
+```cpp
+auto registry = Dal::MakePricingRegistry();
+registry.Register({"desk", 40, inspectDesk, priceDesk});
+const auto candidates = registry.Inspect(request);
+const auto plan = registry.Select(request);
+const auto base = plan.Value(request);
+const auto moved = plan.Value(shiftedRequest);
+```
+
+The two callbacks take a const request. The inspector returns a
+`PricingMethod_` with a nonempty reason to decline. The pricer returns a
+`MethodValue_` with the advertised method and engine, requested risk order
+and finite results. A thrown error stops selection or execution. Use
+`registry.Value(request)` to select and execute in one call.
+
+Higher priorities run first, with registration order breaking ties.
+The built-in priorities are 30 for Analytic, 20 for PDE and 10 for MonteCarlo.
+Registration IDs are unique. The registry checks `method_` and
+`riskOrder_` when filtering candidates. A plan owns its callbacks and
+checks eligibility again on replay. It rejects a change of risk order,
+method or engine. Captured references must remain valid. A plan freezes
+engine selection only. Model inputs and numerical settings come from each
+request.
+
+For another contract family, instantiate `PricingRegistry_<MyRequest_>`
+with a request containing `String_ method_` and `int riskOrder_` alongside
+the contract and market data. This starts with an empty registry. See the
+[custom bond example](../dal-public/tests/test_pricing_registry.cpp).
+
 ### Portfolio changes under market shocks
 
 Use `dal-public/src/portfolioscenarios.hpp` with a `ScenarioPortfolio_`
