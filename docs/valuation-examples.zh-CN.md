@@ -46,7 +46,7 @@ python dal-python/examples/026.fixing_lifecycle.py
 ## 三种运行方式
 
 - **C++** 运行 `build/lab/dal-cpp/examples/products/fixing_window/fixing_window`。每天 10 点采样，忽略中午的 140 和右端点的 60。93 与 108 经上下限裁剪后得到 95 和 105。删去第二次定盘会触发异常，程序捕获预期异常后正常退出。
-- **Python** 026 至 030 直接使用 `dal` 包。031 只依赖标准库，会启动指定的本地示例程序，读取 `LAB,名称,数值` 记录，再用 Black 公式、现金流恒等式及风险分解核对。传入自己构建的可执行文件。重复指标、非有限值、缺少所需指标或超差都会导致失败。
+- **Python** 026 至 030 直接使用 `dal` 包。031 只依赖标准库，从标准输入读取 `LAB,名称,数值` 记录，再用 Black 公式、现金流恒等式及风险分解核对。也可以重定向已保存的完整输出。重复指标、非有限值、缺少所需指标或超差都会导致失败。
 - **Excel** 按[安装说明](../dal-excel/README.md)加载 XLL，打开工作簿，从 Start 跳转并完整重算。蓝色为输入，绿色为公式和返回值。Engines 提供 Settlement、Orders 和 Policy 的模型。Delivery 使用自己的曲线。Controls 和 Window 只含普通公式，灰色基准来自 C++ 原始运行。修改输入后出现 Review 表示偏离基准。Controls 使用保存的拟合结果，改动报价不会触发曲线重拟合。
 
 ```bash
@@ -54,7 +54,7 @@ python dal-python/examples/027.engine_comparison.py
 python dal-python/examples/028.portfolio_shocks.py
 python dal-python/examples/029.term_delivery.py
 DAL_NUM_THREADS=1 python dal-python/examples/030.policy_risk.py
-python dal-python/examples/031.valuation_crosscheck.py "$lab"
+"$lab" all | python dal-python/examples/031.valuation_crosscheck.py
 ctest --test-dir build/lab -R '^(fixing_window|valuation_lab_public|valuation_crosscheck)$' --output-on-failure
 ```
 

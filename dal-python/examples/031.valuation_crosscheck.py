@@ -1,10 +1,8 @@
 """Reconcile the output of the C++ valuation lab with independent identities."""
 
-import argparse
 import math
-from pathlib import Path
 from statistics import NormalDist
-import subprocess  # nosec B404
+import sys
 
 
 def read_results(lines):
@@ -63,12 +61,4 @@ def reconcile(v):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("executable", type=Path, help="Path to your built valuation_lab_public")
-    args = parser.parse_args()
-    program = args.executable.resolve(strict=True)
-    # Run the caller's local build with a fixed scenario and no shell.
-    run = subprocess.run(  # nosec B603
-        [str(program), "all"], shell=False, check=True, stdout=subprocess.PIPE, text=True, timeout=120
-    )
-    reconcile(read_results(run.stdout.splitlines()))
+    reconcile(read_results(sys.stdin))
