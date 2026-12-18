@@ -555,6 +555,42 @@ and a Describe /2 hint. See the
 [archive and diagnostic contracts](methodology/script_engine.md#product-archive-and-diagnostics)
 and [legacy dumps](methodology/script_engine.md#product-debug-outputs).
 
+### Comparing frozen and retrained exercise risks
+
+`AnalyzeExercisePolicy` in `<dal-public/src/exercisepolicyrisk.hpp>` runs
+the same exercise script with hard pricing and both smooth AAD modes.
+Provide an explicit evaluation date and any historical fixings. Omitted
+fixings mean an empty history. The native
+[retraining restrictions](methodology/aad/lsmc-policy-risk.md) apply,
+including the one-factor GSR requirement for physical delivery.
+
+```cpp
+Dal::ExercisePolicyRequest_ analysis;
+analysis.inputs_ = {bermudanPut, blackScholes};
+analysis.paths_ = 8192;
+analysis.valuation_.evaluationDate_ = today;
+analysis.bumps_ = {{"model:0", 0.5}, {"model:1", 0.01}};
+const auto report = Dal::AnalyzeExercisePolicy(analysis);
+```
+
+`hardPrice_` and `smoothPrice_` separate the effect of smoothing. Each
+native input has a frozen partial derivative, an estimated change due
+to retraining and their sum. The policy estimate uses
+`lsmcPolicyBumpRelative_`. It can differ from the central difference
+of the entire smoothed valuation, especially at changes in the selected
+regression or exercise boundary.
+
+Optional bumps specify absolute steps in native units. For the example,
+the two axes are spot and volatility. Each shifted valuation trains a
+fresh policy with the same path counts and seeds. The gradient and
+symmetric Hessian follow bump order. This costs two extra valuations
+per axis and four per distinct pair. Leave bumps empty for first-order
+attribution alone. Both sides must be valid. For script constants or
+other models supply `rebuild_`, a callback from the changed coordinate
+IDs and their **absolute levels** to a product and model. It must preserve
+the contract and all other inputs. The report checks the resulting
+coordinate IDs, labels and values.
+
 ### Structured script risk
 
 `ValueByMonteCarloWithRisk(product, modelData, paths, request = {}, valuation = {},
