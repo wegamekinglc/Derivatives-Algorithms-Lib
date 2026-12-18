@@ -11,6 +11,7 @@ the dedicated Python and Excel chapters, examples use C++ by default.
 - [Hyer’s *Derivatives Algorithms, Volume 1* and DAL (中文)](hyer-bones-vs-dal.zh-CN.md) compares
   the book’s design with DAL and shows how to reproduce the pricing and risk checks.
 - [C++ public API](public-api.md) — facade headers, construction, pricing, and risk.
+- [Credit, inflation and discrete dividends](asset-cashflows.md) — event dates, valuation and risk conventions.
 - [Python interface](python/README.md) — bindings, settings, examples, and package usage.
 - [Excel interface](excel/README.md) — worksheet functions, handles, and examples.
 - [Automatic adjoint differentiation](methodology/aad/README.md) — core recording, numerical operators and financial risk. See the [runnable examples](methodology/aad/examples.md).
