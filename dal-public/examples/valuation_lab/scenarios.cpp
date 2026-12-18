@@ -70,8 +70,10 @@ namespace Lab {
                                           VolatilityShift_{"put", 0.02}};
         const auto result = RevaluePortfolioWithRefit(book, shifts);
         Check("shifted_quote", result.steps_[1].after_, 0.0408);
-        Check("curve_refits", result.refittedCurves_.size(), 1.);
-        Check("policy_retrains", result.retrainedTrades_.size(), 1.);
+        REQUIRE(result.refittedCurves_.size() == 1 && result.refittedCurves_.front() == "usd", "Expected one USD curve refit");
+        REQUIRE(result.retrainedTrades_.size() == 1 && result.retrainedTrades_.front() == "put", "Expected one put policy retrain");
+        std::cout << "LAB,curve_refits," << result.refittedCurves_.size() << '\n';
+        std::cout << "LAB,policy_retrains," << result.retrainedTrades_.size() << '\n';
         double total = 0.;
         for (const auto& trade : result.trades_) {
             REQUIRE(trade.change_, trade.error_);
