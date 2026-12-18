@@ -20,11 +20,7 @@ namespace Dal::XccyRfrInternal {
             return date;
         }
 
-        void Validate(const XccyRfrLeg_& leg) {
-            REQUIRE(leg.currency_.String() && std::isfinite(leg.notional_) && leg.notional_ > 0., "Expected RFR currency and positive notional");
-            REQUIRE(ValidFixingIdentity(leg.fixing_) && CalibrationInternal::ValidId(leg.fixing_.indexName_),
-                    "Expected RFR index and publication time");
-            REQUIRE(leg.basis_ == DayBasis_("ACT_360") || leg.basis_ == DayBasis_("ACT_365F"), "Expected ACT/360 or ACT/365F for RFR leg");
+        void ValidateDates(const XccyRfrLeg_& leg) {
             REQUIRE(leg.paymentLag_ >= 0 && leg.boundaries_.size() >= 2, "Expected nonnegative payment lag and at least two RFR coupon dates");
             CompoundedOisInternal::ValidateCalendar(leg.calendar_, {});
             for (size_t i = 0; i < leg.boundaries_.size(); ++i) {
@@ -34,12 +30,42 @@ namespace Dal::XccyRfrInternal {
             }
         }
 
-        Leg_ PrepareLeg(const Plan_& plan, bool foreign, const MarketFixingSnapshot_& fixings, Vector_<Payment_>* payments) {
-            const auto& trade = plan.trade_;
-            const auto& leg = plan.Terms(foreign);
+        void Validate(const XccyRfrLeg_& leg) {
+            REQUIRE(leg.currency_.String() && std::isfinite(leg.notional_) && leg.notional_ > 0., "Expected RFR currency and positive notional");
+            REQUIRE(ValidFixingIdentity(leg.fixing_) && CalibrationInternal::ValidId(leg.fixing_.indexName_),
+                    "Expected RFR index and publication time");
+            REQUIRE(leg.basis_ == DayBasis_("ACT_360") || leg.basis_ == DayBasis_("ACT_365F"), "Expected ACT/360 or ACT/365F for RFR leg");
+            ValidateDates(leg);
+        }
+
+        std::optional<double>
+        PublishedRate(const CompoundedOisResolvedObservation_& row, const DateTime_& valuation, const MarketFixingSnapshot_& fixings) {
+            if (!row.included_ || row.fixingTime_ > valuation)
+                return {};
+            const auto value = fixings.Find(row.fixingIndex_, row.fixingTime_);
+            REQUIRE(value || row.fixingTime_ == valuation, "Missing RFR fixing for " + row.fixingIndex_ + " on " + Date::ToString(row.rateStart_));
+            if (value)
+                REQUIRE(std::isfinite(*value) && 1. + *value * row.compoundingAccrual_ > 0., "Invalid RFR fixing for " + row.fixingIndex_);
+            return value;
+        }
+
+        template <class T_> void ValidateMarket(const Plan_& plan, const XccyMarketView_<T_>& cash, const T_& spread) {
+            REQUIRE(cash.valuationTime_ == plan.valuation_ && cash.pair_ == plan.trade_.Pair() && cash.cash_ &&
+                        cash.cash_->Collateral() == plan.trade_.collateral_ && cash.cash_->Matches(cash),
+                    "RFR swap requires the prepared timestamp, currency pair and cash collateral agreement");
+            REQUIRE(std::isfinite(AAD::Value(spread)) && std::isfinite(AAD::Value(cash.fxSpot_)) && AAD::Value(cash.fxSpot_) > 0.,
+                    "Expected finite RFR spread and positive finite FX spot");
+        }
+
+        template <class T_> const Tape::DiscountCurve_<T_>* Projection(const XccyRfrLeg_& leg, const XccyRfrMarket_<T_>& market) {
+            const auto found = market.projections_.find(leg.fixing_.indexName_);
+            REQUIRE(found != market.projections_.end() && found->second && found->second->ccy_ == leg.currency_,
+                    "Missing or wrong currency for RFR projection " + leg.fixing_.indexName_);
+            return found->second.get();
+        }
+
+        CompoundedOisScriptSpec_ ScheduleSpec(const XccyRfrLeg_& leg) {
             const auto& dates = leg.boundaries_;
-            const bool spread = trade.spreadOnForeignLeg_ == foreign;
-            const double sign = spread == trade.receiveNonSpreadPaySpread_ ? -1. : 1.;
             CompoundedOisScriptSpec_ spec;
             spec.ruleId_ = "dal.compounded-ois-cashflows/2";
             spec.observationConvention_ = CompoundedOisObservationConvention_{CompoundedOisObservationMode_::Value_::None};
@@ -48,25 +74,36 @@ namespace Dal::XccyRfrInternal {
             spec.fixingIndex_ = leg.fixing_.indexName_;
             for (size_t i = 1; i < dates.size(); ++i)
                 spec.coupons_.push_back({CalibrationInternal::OrdinalText(i), dates[i - 1], dates[i], PaymentDate(leg, dates[i])});
+            return spec;
+        }
+
+        Leg_ ResolveObservations(const CompoundedOisScriptSpec_& spec,
+                                 const FixingIdentity_& fixing,
+                                 const DateTime_& valuation,
+                                 const MarketFixingSnapshot_& fixings) {
             Script::ScriptValuationSettings_ settings;
-            settings.evaluationDate_ = plan.valuation_.Date();
+            settings.evaluationDate_ = valuation.Date();
             Leg_ result;
             result.rows_ = CompoundedOisInternal::ResolveSchedule(spec, settings);
             result.history_.reserve(result.rows_.size());
             for (auto& row : result.rows_) {
-                row.fixingTime_ = FixingDateTime(row.rateStart_, leg.fixing_);
-                std::optional<double> value;
-                if (row.included_ && row.fixingTime_ <= plan.valuation_) {
-                    value = fixings.Find(row.fixingIndex_, row.fixingTime_);
-                    REQUIRE(value || row.fixingTime_ == plan.valuation_,
-                            "Missing RFR fixing for " + row.fixingIndex_ + " on " + Date::ToString(row.rateStart_));
-                    if (value)
-                        REQUIRE(std::isfinite(*value) && 1. + *value * row.compoundingAccrual_ > 0., "Invalid RFR fixing for " + row.fixingIndex_);
-                }
+                row.fixingTime_ = FixingDateTime(row.rateStart_, fixing);
+                const auto value = PublishedRate(row, valuation, fixings);
                 row.historicalRequired_ = value.has_value();
                 result.history_.push_back(value);
                 result.projected_ |= row.included_ && !value;
             }
+            return result;
+        }
+
+        Leg_ PrepareLeg(const Plan_& plan, bool foreign, const MarketFixingSnapshot_& fixings, Vector_<Payment_>* payments) {
+            const auto& trade = plan.trade_;
+            const auto& leg = plan.Terms(foreign);
+            const auto& dates = leg.boundaries_;
+            const bool spread = trade.spreadOnForeignLeg_ == foreign;
+            const double sign = spread == trade.receiveNonSpreadPaySpread_ ? -1. : 1.;
+            const auto spec = ScheduleSpec(leg);
+            auto result = ResolveObservations(spec, leg.fixing_, plan.valuation_, fixings);
             if (trade.initialNotionalExchange_)
                 payments->push_back({dates.front(), foreign, -sign, 0., 0, 0});
             size_t first = 0;
@@ -100,21 +137,10 @@ namespace Dal::XccyRfrInternal {
     }
 
     template <class T_> Inputs_<T_>::Inputs_(const Plan_& plan, const XccyRfrMarket_<T_>& market, const T_& spread) : plan_(plan), market_(market) {
-        const auto& cash = market.cash_;
-        REQUIRE(cash.valuationTime_ == plan.valuation_ && cash.pair_ == plan.trade_.Pair() && cash.cash_ &&
-                    cash.cash_->Collateral() == plan.trade_.collateral_ && cash.cash_->Matches(cash),
-                "RFR swap requires the prepared timestamp, currency pair and cash collateral agreement");
-        REQUIRE(std::isfinite(AAD::Value(spread)) && std::isfinite(AAD::Value(cash.fxSpot_)) && AAD::Value(cash.fxSpot_) > 0.,
-                "Expected finite RFR spread and positive finite FX spot");
-        for (bool foreign : {false, true}) {
-            if (!plan.Leg(foreign).projected_)
-                continue;
-            const auto& leg = plan.Terms(foreign);
-            const auto found = market.projections_.find(leg.fixing_.indexName_);
-            REQUIRE(found != market.projections_.end() && found->second && found->second->ccy_ == leg.currency_,
-                    "Missing or wrong currency for RFR projection " + leg.fixing_.indexName_);
-            projections_[foreign] = found->second.get();
-        }
+        ValidateMarket(plan, market.cash_, spread);
+        for (bool foreign : {false, true})
+            if (plan.Leg(foreign).projected_)
+                projections_[foreign] = Projection(plan.Terms(foreign), market);
     }
 
     template <class T_> T_ Inputs_<T_>::Rate(bool foreign, size_t i) const {

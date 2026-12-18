@@ -12,6 +12,16 @@
 
 using namespace Dal;
 
+namespace {
+    void PrintObservations(const PreparedXccyRfr_& fast) {
+        const auto& swap = fast.Trade();
+        for (const auto& currency : {swap.domestic_.currency_, swap.foreign_.currency_})
+            for (const auto& row : fast.Observations(currency))
+                std::cout << row.fixingIndex_ << " " << Date::ToString(row.rateStart_) << " days " << (row.weightEnd_ - row.weightStart_)
+                          << (row.historicalRequired_ ? " fixed" : " projected") << '\n';
+    }
+} // namespace
+
 int main() {
     RegisterAll_::Init();
     const Date_ friday(2027, 1, 8), monday(2027, 1, 11), tuesday(2027, 1, 12), end(2027, 1, 13);
@@ -26,10 +36,7 @@ int main() {
     const auto json = Script::DumpXccyRfrScriptJson(swap);
     const PreparedXccyRfr_ fast(Script::LoadXccyRfrScriptJson(json), valuation, history);
     const Script::PreparedXccyRfrScript_ script(fast);
-    for (const auto& currency : {swap.domestic_.currency_, swap.foreign_.currency_})
-        for (const auto& row : fast.Observations(currency))
-            std::cout << row.fixingIndex_ << " " << Date::ToString(row.rateStart_) << " days " << (row.weightEnd_ - row.weightStart_)
-                      << (row.historicalRequired_ ? " fixed" : " projected") << '\n';
+    PrintObservations(fast);
 
     using Number_ = AAD::Number_;
     AAD::RecordingScope_ tape;

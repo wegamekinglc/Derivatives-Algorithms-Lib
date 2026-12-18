@@ -161,13 +161,14 @@ TEST(XccyRfrTest, TestPaymentDayRequiresOnlyUnsettledFixings) {
     auto values = History().Values();
     for (auto key : {"USD-ON", "EUR-ON"})
         values[key][DateTime_(TUESDAY, 11, 0)] = .01;
-    for (int lag : {1, 2, 3}) {
-        if (lag == 2)
-            values.erase("USD-ON");
-        if (lag == 3)
-            values.clear();
+    const MarketFixingSnapshot_ both(values);
+    values.erase("USD-ON");
+    const MarketFixingSnapshot_ eurOnly(values), settled;
+    int lag = 0;
+    for (const auto* snapshot : {&both, &eurOnly, &settled}) {
+        ++lag;
         const DateTime_ time(END.AddDays(lag), 16, 0);
-        const PreparedXccyRfr_ plan(Swap(), time, MarketFixingSnapshot_(values));
+        const PreparedXccyRfr_ plan(Swap(), time, *snapshot);
         const XccyRfrMarket_<> market{book.Bind(CSA, CurrencyPair_(), time, 1.1), {}};
         const auto result = plan.Evaluate(market);
         ASSERT_EQ(result.payments_.size(), static_cast<size_t>(3 - lag));

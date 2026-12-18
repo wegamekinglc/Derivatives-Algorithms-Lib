@@ -118,11 +118,7 @@ namespace Dal::Script {
             product_ = std::move(product);
         }
 
-        template <class T_> XccyRfrResult_<T_> Evaluate(const XccyRfrMarket_<T_>& market, bool compiled, const T_& spread) const {
-            const XccyRfrInternal::Inputs_<T_> inputs(*plan_, market, spread);
-            XccyRfrResult_<T_> result{{}, T_(0.), spread, T_(0.)};
-            if (statements_.empty())
-                return result;
+        template <class T_> AAD::Scenario_<T_> Samples(const Inputs_<T_>& inputs, const T_& spot) const {
             AAD::Scenario_<T_> samples(statements_.size());
             for (size_t i = 0; i < samples.size(); ++i) {
                 const auto& p = plan_->payments_[first_ + i];
@@ -131,16 +127,30 @@ namespace Dal::Script {
                 const T_ df = inputs.Discount(false, p.date_);
                 sample.numeraire_ = 1. / df;
                 if (p.foreign_)
-                    sample.spot_ = market.cash_.fxSpot_ * inputs.Discount(true, p.date_) / df;
+                    sample.spot_ = spot * inputs.Discount(true, p.date_) / df;
                 sample.observations_.Resize(p.last_ - p.first_);
                 for (size_t j = p.first_; j < p.last_; ++j)
                     if (!plan_->Leg(p.foreign_).history_[j])
                         sample.observations_[j - p.first_] = inputs.Rate(p.foreign_, j);
             }
-            const Vector_<> seed(product_->VarNames().size(), 0.);
+            return samples;
+        }
+
+        template <class T_> Vector_<T_> Constants(const T_& spread) const {
             Vector_<T_> constants;
             for (size_t i = 0; i < product_->ConstVarNames().size(); ++i)
                 constants.push_back(product_->ConstVarNames()[i] == "K" ? spread : T_(product_->ConstVarValues()[i]));
+            return constants;
+        }
+
+        template <class T_> XccyRfrResult_<T_> Evaluate(const XccyRfrMarket_<T_>& market, bool compiled, const T_& spread) const {
+            const XccyRfrInternal::Inputs_<T_> inputs(*plan_, market, spread);
+            XccyRfrResult_<T_> result{{}, T_(0.), spread, T_(0.)};
+            if (statements_.empty())
+                return result;
+            const auto samples = Samples(inputs, market.cash_.fxSpot_);
+            const Vector_<> seed(product_->VarNames().size(), 0.);
+            const auto constants = Constants(spread);
             const auto record = [&](size_t i, const T_& pv) {
                 const auto& p = plan_->payments_[first_ + i];
                 const auto& sample = samples[i];
