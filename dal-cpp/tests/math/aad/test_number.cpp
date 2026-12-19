@@ -138,7 +138,7 @@ TEST(AADTest, TestNumberSub) {
         Number_ s2(2.0);
         PutOnTape(s2);
         NewRecording(*Tape());
-        
+
         Number_ value = 1.0 - s2;
         Adjoint(value) = 1.0;
         PropagateToStart(*Tape());
@@ -537,7 +537,7 @@ TEST(AADTest, TestNumberEqualAdd) {
         PutOnTape(s1);
         PutOnTape(s2);
         NewRecording(*Tape());
-        
+
         Number_ s3 = s1;
         s3 += s2;
         ASSERT_NEAR(Value(s3), 3.0, 1e-10);
@@ -553,7 +553,7 @@ TEST(AADTest, TestNumberEqualAdd) {
         Number_ s1 = Number_(1.0);
         PutOnTape(s1);
         NewRecording(*Tape());
-        
+
         Number_ s3 = s1;
         s3 += 2.0;
         ASSERT_NEAR(Value(s3), 3.0, 1e-10);
@@ -573,7 +573,7 @@ TEST(AADTest, TestNumberEqualSub) {
         PutOnTape(s1);
         PutOnTape(s2);
         NewRecording(*Tape());
-        
+
         Number_ s3 = s1;
         s3 -= s2;
         ASSERT_NEAR(Value(s3), -1.0, 1e-10);
@@ -589,7 +589,7 @@ TEST(AADTest, TestNumberEqualSub) {
         Number_ s1 = Number_(1.0);
         PutOnTape(s1);
         NewRecording(*Tape());
-        
+
         Number_ s3 = s1;
         s3 -= 2.0;
         ASSERT_NEAR(Value(s3), -1.0, 1e-10);
@@ -610,7 +610,7 @@ TEST(AADTest, TestNumberEqualMultiply) {
         PutOnTape(s1);
         PutOnTape(s2);
         NewRecording(*Tape());
-        
+
         Number_ s3 = s1;
         s3 *= s2;
         ASSERT_NEAR(Value(s3), 6.0, 1e-10);
@@ -663,7 +663,7 @@ TEST(AADTest, TestNumberEqualDivide) {
         Number_ s1 = 2.0;
         PutOnTape(s1);
         NewRecording(*Tape());
-        
+
         Number_ s3 = s1;
         s3 /= 3.0;
         ASSERT_NEAR(Value(s3), 0.66666666666666, 1e-10);
@@ -680,7 +680,7 @@ TEST(AADTest, TestNumberNegative) {
     Number_ s1(2.0);
     PutOnTape(s1);
     NewRecording(*Tape());
-    
+
     Number_ value = -s1;
     ASSERT_NEAR(Value(value), -2.0, 1e-10);
     Adjoint( value) = 1.0;

@@ -172,9 +172,11 @@ facade SDK; after matching public installation it also checks
 core, facade and bindings together against matching layouts/configuration.
 
 Opt-in projection benchmarks use `DAL_PUBLIC_BUILD_BENCHMARKS=ON`.
-`compounded_ois_audit_perf` measures 22/26-column conversion and a separate
-owning evaluation from frozen tables and existing source; initial schedule/source
-construction is outside that timer. See [timing and memory limits](benchmarks/README.md).
+`valuation_perf` measures history, script preparation and portfolio scenario
+workflows. `compounded_ois_audit_perf` measures 22/26-column conversion and a
+separate owning evaluation from frozen tables and existing source; initial
+schedule/source construction is outside that timer. See
+[timing and memory limits](benchmarks/README.md).
 
 The existing `ScriptApiConsumer` and `ScriptSettingsExample` CTests exercise
 legacy/typed calls and the settings example. Standalone public tests against

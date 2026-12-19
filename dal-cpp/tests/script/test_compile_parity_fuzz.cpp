@@ -422,21 +422,21 @@ namespace {
 // ~500 products per run across the three structural axes. Each case prints
 // its seed on failure for standalone reproduction.
 
-TEST(ScriptCompiledParityFuzzTest, TestFuzz_SingleEvent_300) {
+TEST(ScriptCompiledParityFuzzTest, TestFuzzSingleEvent300) {
     for (uint32_t seed = 1; seed <= 300; ++seed) {
         SCOPED_TRACE("seed=" + std::to_string(seed));
         ASSERT_NO_FATAL_FAILURE(RunFuzzCase(seed, 0));
     }
 }
 
-TEST(ScriptCompiledParityFuzzTest, TestFuzz_MultiEvent_120) {
+TEST(ScriptCompiledParityFuzzTest, TestFuzzMultiEvent120) {
     for (uint32_t seed = 1001; seed <= 1120; ++seed) {
         SCOPED_TRACE("seed=" + std::to_string(seed));
         ASSERT_NO_FATAL_FAILURE(RunFuzzCase(seed, 1));
     }
 }
 
-TEST(ScriptCompiledParityFuzzTest, TestFuzz_Schedule_80) {
+TEST(ScriptCompiledParityFuzzTest, TestFuzzSchedule80) {
     for (uint32_t seed = 2001; seed <= 2080; ++seed) {
         SCOPED_TRACE("seed=" + std::to_string(seed));
         ASSERT_NO_FATAL_FAILURE(RunFuzzCase(seed, 2));
@@ -446,21 +446,21 @@ TEST(ScriptCompiledParityFuzzTest, TestFuzz_Schedule_80) {
 //  EXERCISE parity fuzz (T3): the three structural axes with random exercise
 //  statements valued through the LSMC driver, tree-walk vs compiled engine.
 
-TEST(ScriptCompiledParityFuzzTest, TestFuzz_Exercise_SingleEvent_100) {
+TEST(ScriptCompiledParityFuzzTest, TestFuzzExerciseSingleEvent100) {
     for (uint32_t seed = 3001; seed <= 3100; ++seed) {
         SCOPED_TRACE("seed=" + std::to_string(seed));
         ASSERT_NO_FATAL_FAILURE(RunExerciseFuzzCase(seed, 0));
     }
 }
 
-TEST(ScriptCompiledParityFuzzTest, TestFuzz_Exercise_MultiEvent_60) {
+TEST(ScriptCompiledParityFuzzTest, TestFuzzExerciseMultiEvent60) {
     for (uint32_t seed = 4001; seed <= 4060; ++seed) {
         SCOPED_TRACE("seed=" + std::to_string(seed));
         ASSERT_NO_FATAL_FAILURE(RunExerciseFuzzCase(seed, 1));
     }
 }
 
-TEST(ScriptCompiledParityFuzzTest, TestFuzz_Exercise_Schedule_40) {
+TEST(ScriptCompiledParityFuzzTest, TestFuzzExerciseSchedule40) {
     for (uint32_t seed = 5001; seed <= 5040; ++seed) {
         SCOPED_TRACE("seed=" + std::to_string(seed));
         ASSERT_NO_FATAL_FAILURE(RunExerciseFuzzCase(seed, 2));

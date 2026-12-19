@@ -7,6 +7,6 @@
 #include <dal/curve/yccomponent.hpp>
 
 namespace Dal {
-    
+
 } // namespace Dal
 

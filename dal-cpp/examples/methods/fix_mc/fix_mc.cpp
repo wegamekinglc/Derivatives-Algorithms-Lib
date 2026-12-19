@@ -1,7 +1,3 @@
-//
-// Created by Kimi on 2026/9/19.
-//
-
 #include <cmath>
 #include <iomanip>
 #include <iostream>

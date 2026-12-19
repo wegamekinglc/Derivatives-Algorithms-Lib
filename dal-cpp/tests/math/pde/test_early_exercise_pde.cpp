@@ -46,7 +46,7 @@ TEST(EarlyExercisePdeTest, TestDiffusionTailSolveRetainsRelativeAccuracyBeforeWo
             ASSERT_TRUE(result.Execution().maxLinearBackwardError_);
             ASSERT_LE(*result.Execution().maxLinearBackwardError_, 1e-12);
             ASSERT_LE(result.Execution().peakWorkspaceBytes_, result.Execution().plannedWorkspaceBytes_);
-            ASSERT_THROW(result.Price(), Exception_);
+            ASSERT_THROW((void)result.Price(), Exception_);
         }
     }
 }
@@ -60,7 +60,7 @@ TEST(EarlyExercisePdeTest, TestAmericanDiffusionTailPreservesOriginalResidualsAn
     ASSERT_LE(*result.Execution().maxLinearBackwardError_, 1e-12);
     ASSERT_TRUE(result.Execution().maxComplementarityResidual_);
     ASSERT_TRUE(std::isfinite(*result.Execution().maxComplementarityResidual_));
-    ASSERT_THROW(result.Price(), Exception_);
+    ASSERT_THROW((void)result.Price(), Exception_);
 }
 
 TEST(EarlyExercisePdeTest, TestDiffusionTailRepairStillEnforcesDeclaredLinearErrorLimit) {
@@ -72,7 +72,7 @@ TEST(EarlyExercisePdeTest, TestDiffusionTailRepairStillEnforcesDeclaredLinearErr
     ASSERT_GT(*result.Execution().maxLinearBackwardError_, r.settings_.linearBackwardErrorLimit_);
     ASSERT_EQ(result.Failure()->residual_, result.Execution().maxLinearBackwardError_);
     ASSERT_EQ(*result.Failure()->threshold_, 1e-30);
-    ASSERT_THROW(result.Price(), Exception_);
+    ASSERT_THROW((void)result.Price(), Exception_);
 }
 
 TEST(EarlyExercisePdeTest, TestIrregularDateProjectionHasIndependentDeterministicPrice) {
@@ -136,8 +136,8 @@ TEST(EarlyExercisePdeTest, TestPenaltyFailureUsesOriginalLcpAndNeverExposesParti
     r.market_.carry_ = {{knot, 0.1, 0.1}, {r.contract_.maturityDate_, -0.01, -0.01}};
     const auto failed = EvaluateEarlyExercisePde(r);
     ASSERT_EQ(failed.Status(), EarlyExercisePdeStatus_("LCP_RESIDUAL_LIMIT"));
-    ASSERT_THROW(failed.Price(), Exception_);
-    ASSERT_THROW(failed.Values(), Exception_);
+    ASSERT_THROW((void)failed.Price(), Exception_);
+    ASSERT_THROW((void)failed.Values(), Exception_);
     ASSERT_GT(*failed.StepDiagnostics().front().complementarityResidual_, failed.Execution().epsilon_);
     ASSERT_LT(*failed.StepDiagnostics().front().linearBackwardError_, 1e-12);
     ASSERT_FALSE(failed.StepDiagnostics().front().completed_);
@@ -181,23 +181,23 @@ TEST(EarlyExercisePdeTest, TestBudgetEnvelopeExactBoundaryAndWorkLimit) {
     r.settings_.workspaceBudgetBytes_ = e.plannedWorkspaceBytes_;
     ASSERT_TRUE(EvaluateEarlyExercisePde(r).IsSuccess());
     --r.settings_.numericPayloadBudgetBytes_;
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     ++r.settings_.numericPayloadBudgetBytes_;
     --r.settings_.workspaceBudgetBytes_;
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r.settings_ = {};
     r.settings_.maxActualSteps_ = 499;
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r.settings_ = {};
     r.settings_.maxWorkUnits_ = 399;
     const auto work = EvaluateEarlyExercisePde(r);
     ASSERT_EQ(work.Status(), EarlyExercisePdeStatus_("WORK_LIMIT"));
     ASSERT_EQ(work.Execution().workUnits_, 399);
-    ASSERT_THROW(work.Price(), Exception_);
-    ASSERT_THROW(work.Values(), Exception_);
+    ASSERT_THROW((void)work.Price(), Exception_);
+    ASSERT_THROW((void)work.Values(), Exception_);
     r.settings_ = {};
     r.settings_.theta_ = 0.5;
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r.settings_.numericPayloadBudgetBytes_ = 217277488;
     r.settings_.maxWorkUnits_ = 1271852400;
     const auto cn = EvaluateEarlyExercisePde(r);
@@ -394,22 +394,22 @@ TEST(EarlyExercisePdeTest, TestRejectsInvalidDatesTypesDomainsAndOwnsSnapshot) {
     ASSERT_DOUBLE_EQ(result.Request().market_.spot_, 80.0);
     ASSERT_EQ(result.Request().contract_.exerciseDates_.size(), 2);
     ASSERT_TRUE(result.Request().settings_.upper_);
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r = Request();
     r.contract_.exerciseDates_.push_back(r.contract_.maturityDate_);
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r = Request();
     r.market_.carry_.back().endDate_ = Date_(2027, 10, 17);
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r = Request();
     r.contract_.evaluationDate_ = Date_();
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r = Request();
     r.contract_.optionType_ = OptionType_("STRADDLE");
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
     r = Request();
     r.market_.volatility_ = std::numeric_limits<double>::infinity();
-    ASSERT_THROW(EvaluateEarlyExercisePde(r), Exception_);
+    ASSERT_THROW((void)EvaluateEarlyExercisePde(r), Exception_);
 }
 
 TEST(EarlyExercisePdeTest, TestLeapDayShortExpiryAndBothDriftDirectionsAtZeroVolatility) {

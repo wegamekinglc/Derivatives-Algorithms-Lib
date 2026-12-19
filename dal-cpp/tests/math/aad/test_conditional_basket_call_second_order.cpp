@@ -98,7 +98,7 @@ namespace {
     }
 } // namespace
 
-TEST(ConditionalBasketCallSecondOrderTest, ReplaysRoundedLegProductsBeforeLinearCancellation) {
+TEST(ConditionalBasketCallSecondOrderTest, TestReplaysRoundedLegProductsBeforeLinearCancellation) {
     constexpr double e = 0x1p-27;
     const Vector_<> point{3.0, 1.0, std::sqrt(-2.0 * std::log1p(-e)), 0.2, 0.0};
     Matrix_<> direction(1, 5, 0.0);
@@ -110,7 +110,7 @@ TEST(ConditionalBasketCallSecondOrderTest, ReplaysRoundedLegProductsBeforeLinear
     CheckReplay(nodes, point, direction, -0x1p-8, "linear basket tangent cancellation");
 }
 
-TEST(ConditionalBasketCallSecondOrderTest, RecoversReviewerQuadratureSlope) {
+TEST(ConditionalBasketCallSecondOrderTest, TestRecoversReviewerQuadratureSlope) {
     const Vector_<> point{3.0, 1.0, 1.0, 0.2, 0.0};
     Matrix_<> direction(1, 5, 0.0);
     direction(0, 0) = 0x1p30;
@@ -118,7 +118,7 @@ TEST(ConditionalBasketCallSecondOrderTest, RecoversReviewerQuadratureSlope) {
     CheckReplay(AbsorbingNodes(), point, direction, 45.0 * 0x1p-26, "linear basket tangent cancellation");
 }
 
-TEST(ConditionalBasketCallSecondOrderTest, ReplaysAbsorbedQuadratureTermsBeforePublishingSlope) {
+TEST(ConditionalBasketCallSecondOrderTest, TestReplaysAbsorbedQuadratureTermsBeforePublishingSlope) {
     const Vector_<> point{3.0, 1.0, 0.25, 0.25, 0.0};
     Matrix_<> direction(1, 5, 0.0);
     direction(0, 4) = 0x1p32;
@@ -130,7 +130,7 @@ TEST(ConditionalBasketCallSecondOrderTest, ReplaysAbsorbedQuadratureTermsBeforeP
     CheckReplay(nodes, point, direction, 45.0 * 0x1p-25, "basket quadrature tangent cancellation");
 }
 
-TEST(ConditionalBasketCallSecondOrderTest, RetainsSmallTermsThroughDiscountWithoutReplay) {
+TEST(ConditionalBasketCallSecondOrderTest, TestRetainsSmallTermsThroughDiscountWithoutReplay) {
     const Vector_<> point{3.0, 1.0, 1.0, 0.2, 0.0};
     const FixedConditionalBasketCall_ plan(0.5, 0.0, AbsorbingNodes(), point);
     Matrix_<> direction(1, 5, 0.0);

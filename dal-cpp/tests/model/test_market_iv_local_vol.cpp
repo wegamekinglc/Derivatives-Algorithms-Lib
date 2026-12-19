@@ -994,14 +994,14 @@ TEST(MarketIvLocalVolTest, TestCarryLeftRightSingleTermAndNumericRange) {
     const MarketIvLocalVolDetail::Carry_ single(MarketIvMarket_(market.EvaluationDate(), 100., {{market.EvaluationDate().AddDays(365), 102., .97}}));
     ASSERT_NEAR(single.At(2.).logForwardOverSpot_, 2. * std::log(1.02), 2e-12);
     ASSERT_NEAR(single.At(2.).logDiscount_, 2. * std::log(.97), 2e-12);
-    ASSERT_THROW(single.At(-1.), MarketIvLocalVolError_);
-    ASSERT_THROW(single.At(std::numeric_limits<double>::infinity()), MarketIvLocalVolError_);
-    ASSERT_THROW(single.At(std::numeric_limits<double>::max()), MarketIvLocalVolError_);
-    ASSERT_THROW(single.Integrated(1., 0.), MarketIvLocalVolError_);
+    ASSERT_THROW((void)single.At(-1.), MarketIvLocalVolError_);
+    ASSERT_THROW((void)single.At(std::numeric_limits<double>::infinity()), MarketIvLocalVolError_);
+    ASSERT_THROW((void)single.At(std::numeric_limits<double>::max()), MarketIvLocalVolError_);
+    ASSERT_THROW((void)single.Integrated(1., 0.), MarketIvLocalVolError_);
     const MarketIvLocalVolDetail::Carry_ extreme(
         MarketIvMarket_(market.EvaluationDate(), 100.,
                         {{market.EvaluationDate().AddDays(365), 1e200, 1e-200}, {market.EvaluationDate().AddDays(730), 1e-200, 1e200}}));
-    ASSERT_THROW(extreme.Integrated(1., 2.), MarketIvLocalVolError_);
+    ASSERT_THROW((void)extreme.Integrated(1., 2.), MarketIvLocalVolError_);
 }
 
 TEST(MarketIvLocalVolTest, TestDetachedWarningsDestroyInputsAndConcurrentSources) {

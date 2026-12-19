@@ -29,7 +29,7 @@ namespace Dal {
     class DateTime_;
     class Dictionary_;
 
-    typedef xloper12 OPER_;
+    using OPER_ = xloper12;
     OPER_* TempStr(const String_& src); // takes NON-BYTE-COUNTED input
 
     namespace Logging {
@@ -177,7 +177,7 @@ namespace Dal {
                       const String_& arg_types,
                       const String_& arg_names,
                       const Vector_<String_>& arg_help,
-                      bool volatile);
+                      bool isVolatile);
         void RegisterCommand(const String_& c_name,
                              const String_& xl_name,
                              const String_& help,
