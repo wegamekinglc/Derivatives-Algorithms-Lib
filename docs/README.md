@@ -93,6 +93,8 @@ The [joint event curve fit](yield-curves/meeting-turn-fit.md) recovers
 the same rates from market quotes and checks risk by refitting.
 The [portfolio P&L example](yield-curves/rate-portfolio-pnl.md) separates
 a change in the curve grid from published fixings and market moves.
+The [CCP basis example](yield-curves/ccp-basis.md) compares the fixed rate
+spread at two clearing houses with the cost of funding both margin balances.
 The [noncash collateral guide](yield-curves/asset-collateral.md) prices a delayed
 script payment and checks its rate and gearing sensitivities.
 The [cash collateral schedule](ccy-curves/scheduled-collateral.md) shows when
