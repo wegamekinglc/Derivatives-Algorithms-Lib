@@ -47,6 +47,7 @@ namespace Dal {
 #include <dal/auto/MG_CurveKnotPolicy_enum.inc>
 #include <dal/auto/MG_CurveParameterization_enum.inc>
 #include <dal/auto/MG_CurveSolveMode_enum.inc>
+#include <dal/auto/MG_FdScheme_enum.inc>
 #include <dal/auto/MG_LogDfScheme_enum.inc>
 #include <dal/auto/MG_StagedQuoteRiskMode_enum.inc>
 

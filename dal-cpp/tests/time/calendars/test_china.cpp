@@ -74,7 +74,7 @@ TEST(ChinaCalendarTest, TestCountBusDays) {
     ASSERT_EQ(val, 2);
 }
 
-TEST(ChinaCalendarTest, Test2027HolidaySchedule) {
+TEST(ChinaCalendarTest, TestHolidaySchedule2027) {
     const Holidays_ sse("CN.SSE"), ib("CN.IB");
     const std::pair<Date_, Date_> closures[] = {
         {Date_(2027, 1, 1), Date_(2027, 1, 3)},

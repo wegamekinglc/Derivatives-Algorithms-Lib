@@ -47,6 +47,7 @@ def run_benchmark(test: dict, build_root: Path, results_dir: Path, resource_usag
         command = ["/usr/bin/time", "--verbose", f"--output={results_dir / (name + '.resources.txt')}", *command]
     output_file = results_dir / f"{name}.txt"
     print(f"========== {name} ==========", flush=True)
+    process_completed = False
     with output_file.open("w", encoding="utf-8") as output:
         try:
             # CTest supplies the locally generated argument vector; no shell parses it.
@@ -56,12 +57,17 @@ def run_benchmark(test: dict, build_root: Path, results_dir: Path, resource_usag
                 timeout=BENCHMARK_TIMEOUT_SECONDS,
             )
             status = completed.returncode
+            process_completed = True
         except subprocess.TimeoutExpired:
             output.write(f"{name} timed out after {BENCHMARK_TIMEOUT_SECONDS}s\n")
             status = 124
         except OSError as error:
             output.write(f"Could not run {name}: {error}\n")
             status = 127
+    if properties.get("WILL_FAIL") is True:
+        (results_dir / f"{name}.raw.status").write_text(f"{status}\n", encoding="utf-8")
+        if process_completed and status >= 0:
+            status = int(status == 0)
     (results_dir / f"{name}.status").write_text(f"{status}\n", encoding="utf-8")
     print(output_file.read_text(encoding="utf-8", errors="replace"), flush=True)
     return status

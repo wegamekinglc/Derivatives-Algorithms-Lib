@@ -154,14 +154,14 @@ namespace Dal::Script {
             if (func == "DCF") {
                 dynamic_cast<NodeConst_*>(top.get())->constVal_ = ParseDCF(cur, end);
             } else {
-                //	Matched a function, parse its arguments_ and check
+                //  Matched a function, parse its arguments_ and check
                 top->arguments_ = ParseFuncArg(cur, end);
                 if (top->arguments_.size() < minArg || top->arguments_.size() > maxArg)
                     THROW2(String_("Function ") + func + String_(": wrong number of arguments_"), ScriptError_);
                 if ((func == "MIN" || func == "MAX") && top->arguments_.size() > 2)
                     top = FoldVariadicExtremum(std::move(top), func == "MAX");
             }
-            //	Return
+            //  Return
             return top;
         }
 
@@ -635,7 +635,7 @@ namespace Dal::Script {
         REQUIRE2(cur != end && cur->Text()[0] == '(', "No opening ( following function name", ScriptError_);
         auto closeIt = FindMatch<'(', ')'>(cur, end);
 
-        //	Parse expressions between parentheses
+        //  Parse expressions between parentheses
         Vector_<Expression_> args;
         ++cur;
         while (cur != closeIt) {

@@ -69,7 +69,7 @@ namespace {
     }
 } // namespace
 
-TEST(SpotCallSecondOrderTest, OwnsPriceGreeksAndActualRoute) {
+TEST(SpotCallSecondOrderTest, TestOwnsPriceGreeksAndActualRoute) {
     auto x = POINT;
     Matrix_<> v(3, 2, -0.0);
     v(0, 0) = v(1, 1) = 1.0;
@@ -96,7 +96,7 @@ TEST(SpotCallSecondOrderTest, OwnsPriceGreeksAndActualRoute) {
     }
 }
 
-TEST(SpotCallSecondOrderTest, ValidatesPositiveDomainAndRoundingBeforeTape) {
+TEST(SpotCallSecondOrderTest, TestValidatesPositiveDomainAndRoundingBeforeTape) {
     const auto before = Tape::LastSecondOrderLogicalPeak();
     const Matrix_<> direction(1, 2, 0.0);
     for (const auto& point : {Vector_<>{0.0, 0.24}, Vector_<>{103.0, -0.0}, Vector_<>{103.0, -0.24}})
@@ -116,7 +116,7 @@ TEST(SpotCallSecondOrderTest, ValidatesPositiveDomainAndRoundingBeforeTape) {
     EXPECT_EQ(CALL.Evaluate(POINT, direction).Execution().method_, "NativeSpotCallDoubleWeights");
 }
 
-TEST(SpotCallSecondOrderTest, ReplaysAmplifiedCancellationAndNormalTail) {
+TEST(SpotCallSecondOrderTest, TestReplaysAmplifiedCancellationAndNormalTail) {
     const auto normal = CALL.Evaluate(POINT, Matrix_<>(0, 2));
     Matrix_<> cancellation(1, 2);
     cancellation(0, 0) = 0x1p18;
@@ -139,7 +139,7 @@ TEST(SpotCallSecondOrderTest, ReplaysAmplifiedCancellationAndNormalTail) {
     EXPECT_EQ(mixedRisk.Execution().method_, "NativeSpotCallMixedReplay");
 }
 
-TEST(SpotCallSecondOrderTest, IndependentEntryCannotFeedAnAmplifiedActiveDifference) {
+TEST(SpotCallSecondOrderTest, TestIndependentEntryCannotFeedAnAmplifiedActiveDifference) {
     Matrix_<> direction(1, 2);
     direction(0, 0) = 0.7;
     direction(0, 1) = -0.3;
@@ -160,7 +160,7 @@ TEST(SpotCallSecondOrderTest, IndependentEntryCannotFeedAnAmplifiedActiveDiffere
     EXPECT_NEAR(outer.HessianProducts()(0, 1), 0.0, 1e-7);
 }
 
-TEST(SpotCallSecondOrderTest, PreservesBothWeightsWhenAxesRepeatTheSameSlot) {
+TEST(SpotCallSecondOrderTest, TestPreservesBothWeightsWhenAxesRepeatTheSameSlot) {
     const FixedSpotCall_ linked(1.0, 1.7, 0.03, 0.01, {0, 0});
     const Vector_<> point{1.0};
     const Matrix_<> directions(1, 1, 0.4);
@@ -174,7 +174,7 @@ TEST(SpotCallSecondOrderTest, PreservesBothWeightsWhenAxesRepeatTheSameSlot) {
     EXPECT_NEAR(actual.HessianProducts()(0, 0), scalar.HessianProducts()(0, 0), 1e-14);
 }
 
-TEST(SpotCallSecondOrderTest, EnforcesExactCapsAndPreservesFirstFailureWhenCleanupAlsoFails) {
+TEST(SpotCallSecondOrderTest, TestEnforcesExactCapsAndPreservesFirstFailureWhenCleanupAlsoFails) {
     for (double seed : {1.0, 0x1p30}) {
         SCOPED_TRACE(seed);
         Matrix_<> direction(1, 2, 0.0);

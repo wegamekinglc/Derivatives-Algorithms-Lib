@@ -66,20 +66,20 @@ TEST(ScriptDelayedPaymentTest, TestParserAcceptsOnDateLiteral) {
 TEST(ScriptDelayedPaymentTest, TestParserRejectsMalformedOnClause) {
     {
         const ScriptProductData_ product("", {Cell_(Date_(2023, 2, 28))}, {"pay PAYS 100 ON"});
-        ASSERT_THROW(product.Product(), Dal::Exception_);
+        ASSERT_THROW((void)product.Product(), Dal::Exception_);
     }
     {
         const ScriptProductData_ product("", {Cell_(Date_(2023, 2, 28))}, {"pay PAYS 100 ON 28-08-2023"});
-        ASSERT_THROW(product.Product(), Dal::Exception_);
+        ASSERT_THROW((void)product.Product(), Dal::Exception_);
     }
     {
         const ScriptProductData_ product("", {Cell_(Date_(2023, 2, 28))}, {"pay PAYS 100 ON 2023-08-28 + 1"});
-        ASSERT_THROW(product.Product(), Dal::Exception_);
+        ASSERT_THROW((void)product.Product(), Dal::Exception_);
     }
     {
         //  ON is a reserved word: assignments to a variable named `on` stop parsing
         const ScriptProductData_ product("", {Cell_(Date_(2023, 2, 28))}, {"on = 1"});
-        ASSERT_THROW(product.Product(), Dal::Exception_);
+        ASSERT_THROW((void)product.Product(), Dal::Exception_);
     }
 }
 

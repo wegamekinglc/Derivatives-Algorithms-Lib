@@ -124,8 +124,8 @@ namespace Dal {
             }
 
             void Gradient(const Vector_<>& parameters, const Vector_<>& residuals, Matrix_<>* jacobian) const override {
-                FiniteDifferenceGradient(*this, quoteRiskRequested_ ? FdScheme_::CENTRAL : FdScheme_::FORWARD, 1.0e-6, parameters, residuals,
-                                         [&](const Vector_<>& bumped) { return F(bumped); }, jacobian);
+                const auto scheme = quoteRiskRequested_ ? FdScheme_::Value_::CENTRAL : FdScheme_::Value_::FORWARD;
+                FiniteDifferenceGradient(*this, scheme, 1.0e-6, parameters, residuals, [&](const Vector_<>& bumped) { return F(bumped); }, jacobian);
             }
 
             [[nodiscard]] Vector_<Dal::AAD::Number_> ComputeTemplatedResiduals(const Tape::JointCurveBlock_<Dal::AAD::Number_>& block) const {

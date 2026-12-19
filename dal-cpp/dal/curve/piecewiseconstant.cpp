@@ -11,12 +11,12 @@
 
 /*IF--------------------------------------------------------------------------
 storable PiecewiseConstant
-	Piecewise constant function of DateTime
+    Piecewise constant function of DateTime
 version 1
 &members
 knotDates is date[]
 fRight is number[]
-	Function value effective on-or-after the corresponding knot date
+    Function value effective on-or-after the corresponding knot date
 name is ?string
 -IF-------------------------------------------------------------------------*/
 

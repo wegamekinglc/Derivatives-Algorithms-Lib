@@ -15,9 +15,9 @@
 #include <dal-public/src/strict.hpp>
 
 ///***************************************************************************
-// File:	FRAMEWRK.C
+// File:    FRAMEWRK.C
 //
-// Purpose:	Framework library for Microsoft Excel.
+// Purpose: Framework library for Microsoft Excel.
 //
 //     This library provides some basic functions
 //     that help in writing Excel DLLs. It includes
@@ -107,7 +107,7 @@ namespace Dal {
     //
     // Comments:
     //
-    //	Algorithm:
+    //  Algorithm:
     //
     //      The memory allocation algorithm is extremely
     //      simple: on each call, allocate the next cBytes
@@ -928,7 +928,7 @@ namespace Dal {
     namespace {
         template <class T_>
         auto ReadVector(const OPER_* src, bool optional, T_ read_scalar) -> Vector_<decltype(read_scalar(src))> {
-            typedef decltype(read_scalar(src)) element_t;
+            using element_t = decltype(read_scalar(src));
             if (IsBlank(*src)) {
                 REQUIRE(optional, "Missing input vector");
                 return Vector_<element_t>();
@@ -1168,7 +1168,7 @@ namespace Dal {
             void operator()(int i) const {
                 dst_->xltype = xltypeNum;
                 dst_->val.num = i;
-            }	// allow promotion
+            }   // allow promotion
             void operator()(double d) const {
                 dst_->xltype = xltypeNum;
                 dst_->val.num = d;
@@ -1405,8 +1405,8 @@ namespace Dal {
                          const String_& arg_types,
                          const String_& arg_names,
                          const Vector_<String_>& arg_help,
-                         bool is_volatile) {
-        TheFunctions().emplace_back(dll_name, c_name, xl_name, help, arg_types, arg_names, arg_help, is_volatile);
+                         bool isVolatile) {
+        TheFunctions().emplace_back(dll_name, c_name, xl_name, help, arg_types, arg_names, arg_help, isVolatile);
     }
 
     void Excel::RegisterCommand(const String_& c_name,

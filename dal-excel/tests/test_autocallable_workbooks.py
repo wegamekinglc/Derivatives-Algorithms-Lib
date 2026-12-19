@@ -48,7 +48,7 @@ def test_committed_excel_contracts_match_python(number, case):
         assert formulas["A15"].text == "MONTECARLO.VALUEWITHSETTINGS(B2,B3,Inputs!B4,B4,B6)"
 
 
-@pytest.mark.parametrize("number,case", enumerate(examples.CASES.values(), 1), ids=lambda item: getattr(item, "slug", str(item)))
+@pytest.mark.parametrize("number,case", list(enumerate(examples.CASES.values(), 1)), ids=lambda item: getattr(item, "slug", str(item)))
 def test_generator_reproduces_committed_workbooks(number, case):
     directory = ROOT / "dal-excel/examples/autocallables"
     spec = importlib.util.spec_from_file_location("autocallable_workbook_generator", directory / "generate_workbooks.py")

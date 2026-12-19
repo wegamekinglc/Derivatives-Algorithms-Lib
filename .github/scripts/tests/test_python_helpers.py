@@ -207,6 +207,52 @@ class PythonHelpersTest(unittest.TestCase):
                         self.assertEqual(result.returncode, 42, result.stdout)
                         self.assertIn(f"--python {minor}", log.read_text(encoding="utf-8"))
 
+    def test_build_linux_without_uv_uses_requested_interpreter(self):
+        source_root = SCRIPT.parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            scripts = root / "dal-python" / "scripts"
+            scripts.mkdir(parents=True)
+            shutil.copy2(source_root / "build_linux.sh", root / "build_linux.sh")
+            shutil.copy2(SCRIPT, scripts / SCRIPT.name)
+
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            default_python = fake_bin / "python3"
+            default_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            default_python.chmod(0o755)
+            log = root / "python.log"
+            python = fake_bin / "python3.13"
+            python.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "$COMPAT_SCRIPT" ]; then exit 0; fi\n'
+                'printf "%s\\n" "$*" >> "$PYTHON_LOG"\n'
+                "exit 42\n",
+                encoding="utf-8",
+            )
+            python.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "COMPAT_SCRIPT": str(scripts / SCRIPT.name),
+                    "PYTHON_LOG": str(log),
+                }
+            )
+
+            result = subprocess.run(
+                ("bash", "build_linux.sh", "--python", "3.13"),
+                cwd=root,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 42, result.stdout)
+            self.assertIn("-m venv", log.read_text(encoding="utf-8"))
+
     def test_posix_helpers_preserve_rejected_reused_environment(self):
         source_root = SCRIPT.parents[2]
         # The reused environment wraps the host interpreter, so request a

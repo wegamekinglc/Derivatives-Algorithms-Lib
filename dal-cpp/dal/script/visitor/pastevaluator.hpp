@@ -24,7 +24,7 @@ namespace Dal::Script {
         using Base::dStack_;
 
         FORCE_INLINE void Visit(const NodePays_& node) {
-            //	Visit the RHS expression
+            //  Visit the RHS expression
             VisitNode(*node.arguments_[1]);
             dStack_.Pop();
         }

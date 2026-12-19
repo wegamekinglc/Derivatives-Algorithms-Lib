@@ -311,7 +311,7 @@ namespace {
     }
 } // namespace
 
-TEST(ScriptCompiledParityTest, TestParity_VanillaCall) {
+TEST(ScriptCompiledParityTest, TestParityVanillaCall) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Date_ exerciseDate(2024, 6, 21);
     VanillaProduct_ vanilla(exerciseDate, 11.0, "call pays MAX(spot() - STRIKE, 0.0)");
@@ -335,7 +335,7 @@ TEST(ScriptCompiledParityTest, TestParity_VanillaCall) {
     AssertAggregatedParityDouble(product, model, 4096);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_TreeWalkUnchangedAfterCompile) {
+TEST(ScriptCompiledParityTest, TestParityTreeWalkUnchangedAfterCompile) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Date_ exerciseDate(2024, 6, 21);
     VanillaProduct_ vanilla(exerciseDate, 11.0, "call pays MAX(spot() - STRIKE, 0.0)");
@@ -353,7 +353,7 @@ TEST(ScriptCompiledParityTest, TestParity_TreeWalkUnchangedAfterCompile) {
         << "tree-walk PV changed after Compile(); Compile() must not mutate the AST in a tree-walk-visible way";
 }
 
-TEST(ScriptCompiledParityTest, TestParity_ConstCompile_Artifact) {
+TEST(ScriptCompiledParityTest, TestParityConstCompileArtifact) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Date_ exerciseDate(2024, 6, 21);
     VanillaProduct_ vanilla(exerciseDate, 11.0, "call pays MAX(spot() - STRIKE, 0.0)");
@@ -380,7 +380,7 @@ TEST(ScriptCompiledParityTest, TestParity_ConstCompile_Artifact) {
     ASSERT_DOUBLE_EQ(defaulted.aggregated_, explicitCompiled.aggregated_);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_PastEvents_InitSeeding) {
+TEST(ScriptCompiledParityTest, TestParityPastEventsInitSeeding) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Vector_<Cell_> eventDates;
     Vector_<String_> events;
@@ -399,7 +399,7 @@ TEST(ScriptCompiledParityTest, TestParity_PastEvents_InitSeeding) {
     AssertAggregatedParityDouble(product, model, 2048);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_IfElse_ConsecutiveBothTrue) {
+TEST(ScriptCompiledParityTest, TestParityIfElseConsecutiveBothTrue) {
     Global::Dates_::SetEvaluationDate(Date_(2023, 1, 1));
     Vector_<Cell_> eventDates{Cell_(Date_(2023, 1, 28))};
     Vector_<String_> events{R"(
@@ -422,7 +422,7 @@ TEST(ScriptCompiledParityTest, TestParity_IfElse_ConsecutiveBothTrue) {
     AssertPerPathParity(product, 5.0);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_IfElse_NestedInTrueBranch) {
+TEST(ScriptCompiledParityTest, TestParityIfElseNestedInTrueBranch) {
     Global::Dates_::SetEvaluationDate(Date_(2023, 1, 1));
     Vector_<Cell_> eventDates{Cell_(Date_(2023, 1, 28))};
     Vector_<String_> events{R"(
@@ -442,7 +442,7 @@ TEST(ScriptCompiledParityTest, TestParity_IfElse_NestedInTrueBranch) {
     AssertPerPathParity(product, 5.0);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_And_Or_EagerBothSides) {
+TEST(ScriptCompiledParityTest, TestParityAndOrEagerBothSides) {
     Global::Dates_::SetEvaluationDate(Date_(2023, 1, 1));
     Vector_<Cell_> eventDates{Cell_(Date_(2023, 1, 28))};
     Vector_<String_> events{R"(
@@ -474,7 +474,7 @@ TEST(ScriptCompiledParityTest, TestParity_And_Or_EagerBothSides) {
     }
 }
 
-TEST(ScriptCompiledParityTest, TestParity_SupEqual_ConstFold_TinyNegative) {
+TEST(ScriptCompiledParityTest, TestParitySupEqualConstFoldTinyNegative) {
     Global::Dates_::SetEvaluationDate(Date_(2023, 1, 1));
     Vector_<Cell_> eventDates{Cell_(Date_(2023, 1, 28))};
     Vector_<String_> events{R"(
@@ -491,7 +491,7 @@ TEST(ScriptCompiledParityTest, TestParity_SupEqual_ConstFold_TinyNegative) {
     AssertPerPathParity(product, 5.0);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Number_NotEqual_Fuzzy) {
+TEST(ScriptCompiledParityTest, TestParityNumberNotEqualFuzzy) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Date_ exerciseDate(2024, 6, 21);
     Vector_<Cell_> eventDates{Cell_(String_("K")), Cell_(exerciseDate)};
@@ -516,7 +516,7 @@ TEST(ScriptCompiledParityTest, TestParity_Number_NotEqual_Fuzzy) {
         ASSERT_NEAR(compiled.risks_[j], treeWalk.risks_[j], 1e-8) << "risk index " << j;
 }
 
-TEST(ScriptCompiledParityTest, TestParity_CompileNotCalled_GuardsThrow) {
+TEST(ScriptCompiledParityTest, TestParityCompileNotCalledGuardsThrow) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Date_ exerciseDate(2024, 6, 21);
     VanillaProduct_ vanilla(exerciseDate, 11.0, "call pays MAX(spot() - STRIKE, 0.0)");
@@ -537,7 +537,7 @@ TEST(ScriptCompiledParityTest, TestSimResultsLookupRejectsUnknownName) {
     ASSERT_THROW(static_cast<void>(results[String_("missing")]), Dal::Exception_);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Number_ConstVarRisks) {
+TEST(ScriptCompiledParityTest, TestParityNumberConstVarRisks) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Date_ exerciseDate(2024, 6, 21);
     Vector_<Cell_> eventDates{Cell_(String_("STRIKE")), Cell_(exerciseDate)};
@@ -557,7 +557,7 @@ TEST(ScriptCompiledParityTest, TestParity_Number_ConstVarRisks) {
         << ") vs tree-walk (" << treeWalk.risks_[nParams] << ")";
 }
 
-TEST(ScriptCompiledParityTest, TestParity_ConstVarVals_MutationSeam) {
+TEST(ScriptCompiledParityTest, TestParityConstVarValsMutationSeam) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Date_ exerciseDate(2024, 6, 21);
     Vector_<Cell_> eventDates{Cell_(String_("STRIKE")), Cell_(exerciseDate)};
@@ -583,7 +583,7 @@ TEST(ScriptCompiledParityTest, TestParity_ConstVarVals_MutationSeam) {
     ASSERT_NEAR(compiledPayoff, treePayoff, 1e-8);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_ConstCondProcessed_Collect) {
+TEST(ScriptCompiledParityTest, TestParityConstCondProcessedCollect) {
     Global::Dates_::SetEvaluationDate(Date_(2023, 1, 1));
     Vector_<Cell_> eventDates{Cell_(Date_(2023, 1, 28))};
     Vector_<String_> events{R"(
@@ -596,7 +596,7 @@ TEST(ScriptCompiledParityTest, TestParity_ConstCondProcessed_Collect) {
     AssertPerPathParity(product, 5.0);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Number_ConstCondition_WithinEps) {
+TEST(ScriptCompiledParityTest, TestParityNumberConstConditionWithinEps) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Vector_<Cell_> eventDates{Cell_(String_("K")), Cell_(Date_(2024, 6, 21))};
     Vector_<String_> events{"11.0", R"(
@@ -618,7 +618,7 @@ TEST(ScriptCompiledParityTest, TestParity_Number_ConstCondition_WithinEps) {
     AssertAggregatedParityNumber(product, model, 2048, maxNested, 0.5);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Barrier_Sup) {
+TEST(ScriptCompiledParityTest, TestParityBarrierSup) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     ScriptProduct_ product = FixedBarrierProduct();
     product.PreProcess(false, false);
@@ -632,7 +632,7 @@ TEST(ScriptCompiledParityTest, TestParity_Barrier_Sup) {
     AssertAggregatedParityDouble(product, model, 4096);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Digital_Equal) {
+TEST(ScriptCompiledParityTest, TestParityDigitalEqual) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Vector_<Cell_> eventDates{Cell_(String_("K")), Cell_(Date_(2024, 6, 21))};
     Vector_<String_> events{"11.0", R"(
@@ -652,7 +652,7 @@ TEST(ScriptCompiledParityTest, TestParity_Digital_Equal) {
     }
 }
 
-TEST(ScriptCompiledParityTest, TestParity_NestedIf) {
+TEST(ScriptCompiledParityTest, TestParityNestedIf) {
     Global::Dates_::SetEvaluationDate(Date_(2023, 1, 1));
     Vector_<Cell_> eventDates{Cell_(Date_(2023, 1, 28))};
     Vector_<String_> events{R"(
@@ -684,7 +684,7 @@ TEST(ScriptCompiledParityTest, TestParity_NestedIf) {
     }
 }
 
-TEST(ScriptCompiledParityTest, TestParity_MultiEvent) {
+TEST(ScriptCompiledParityTest, TestParityMultiEvent) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Vector_<Cell_> eventDates;
     Vector_<String_> events;
@@ -712,7 +712,7 @@ TEST(ScriptCompiledParityTest, TestParity_MultiEvent) {
     AssertAggregatedParityDouble(product, model, 2048);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Number_Barrier_Fuzzy) {
+TEST(ScriptCompiledParityTest, TestParityNumberBarrierFuzzy) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     ScriptProduct_ product = FixedBarrierProduct();
     const int maxNested = static_cast<int>(product.PreProcess(true, false));
@@ -721,7 +721,7 @@ TEST(ScriptCompiledParityTest, TestParity_Number_Barrier_Fuzzy) {
     AssertAggregatedParityNumber(product, model, 4096, maxNested, 0.01);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Number_Digital_Fuzzy) {
+TEST(ScriptCompiledParityTest, TestParityNumberDigitalFuzzy) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Vector_<Cell_> eventDates{Cell_(String_("K")), Cell_(Date_(2024, 6, 21))};
     Vector_<String_> events{"11.0", R"(
@@ -741,7 +741,7 @@ TEST(ScriptCompiledParityTest, TestParity_Number_Digital_Fuzzy) {
     AssertAggregatedParityNumber(product, model, 2048, maxNested, 1.0);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Number_NestedIf_Fuzzy) {
+TEST(ScriptCompiledParityTest, TestParityNumberNestedIfFuzzy) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Vector_<Cell_> eventDates{Cell_(Date_(2023, 6, 21))};
     Vector_<String_> events{R"(
@@ -769,7 +769,7 @@ TEST(ScriptCompiledParityTest, TestParity_Number_NestedIf_Fuzzy) {
     AssertAggregatedParityNumber(product, model, 2048, maxNested, 2.0);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Number_MultiEvent_Fuzzy) {
+TEST(ScriptCompiledParityTest, TestParityNumberMultiEventFuzzy) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     Vector_<Cell_> eventDates;
     Vector_<String_> events;
@@ -792,7 +792,7 @@ TEST(ScriptCompiledParityTest, TestParity_Number_MultiEvent_Fuzzy) {
     AssertAggregatedParityNumber(product, model, 2048, maxNested, 0.5);
 }
 
-TEST(ScriptCompiledParityTest, TestGolden_FixedBarrier_PV_Risks) {
+TEST(ScriptCompiledParityTest, TestGoldenFixedBarrierPVRisks) {
     Global::Dates_::SetEvaluationDate(Date_(2022, 6, 22));
     ScriptProduct_ product = FixedBarrierProduct();
     const int maxNested = static_cast<int>(product.PreProcess(true, false));
@@ -1052,13 +1052,13 @@ TEST(ScriptCompiledParityTest, TestExerciseCompiledStreamEmitsRecordingOpcodes) 
     ASSERT_EQ(seen.count(PaysConst), 0u) << "recording streams must not carry the plain PaysConst opcode";
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Exercise_Bermudan) {
+TEST(ScriptCompiledParityTest, TestParityExerciseBermudan) {
     const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2022, 6, 22));
     const auto model = StandardBSModel(100.0, 0.20, 0.05, 0.0);
     AssertExerciseParity(BermudanPutProduct(WeeklyExerciseDates(12)), model, 1u << 14);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Exercise_CouponsAndCondition) {
+TEST(ScriptCompiledParityTest, TestParityExerciseCouponsAndCondition) {
     const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2022, 6, 22));
     const auto model = StandardBSModel(100.0, 0.20, 0.05, 0.02);
     { //  coupons around the exercise dates plus a conditional exercise (S4 boundaries)
@@ -1071,7 +1071,7 @@ TEST(ScriptCompiledParityTest, TestParity_Exercise_CouponsAndCondition) {
     }
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Exercise_PublicMCPath) {
+TEST(ScriptCompiledParityTest, TestParityExercisePublicMCPath) {
     const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2022, 6, 22));
     const auto model = StandardBSModel(100.0, 0.20, 0.05, 0.0);
     MonteCarloSettings_ treeWalk;
@@ -1081,7 +1081,7 @@ TEST(ScriptCompiledParityTest, TestParity_Exercise_PublicMCPath) {
     ASSERT_NEAR(compiledResults.aggregated_, treeResults.aggregated_, 1e-8);
 }
 
-TEST(ScriptCompiledParityTest, TestParity_Exercise_GoldenPdeAnchored) {
+TEST(ScriptCompiledParityTest, TestParityExerciseGoldenPdeAnchored) {
     //  Golden coverage of the compiled path: the T2 Bermudan anchor (mid + maturity
     //  exercise) re-run through the compiled evaluator must stay inside the PDE band
     const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2022, 6, 22));
@@ -1100,7 +1100,7 @@ TEST(ScriptCompiledParityTest, TestParity_Exercise_GoldenPdeAnchored) {
 
 //  S11 AAD row for EXERCISE products: the fuzzy drivers agree on PV and d_<param>
 //  within the parity tolerance (association noise, no bitwise promise)
-TEST(ScriptCompiledParityTest, TestParity_Exercise_Aad) {
+TEST(ScriptCompiledParityTest, TestParityExerciseAad) {
     const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2022, 6, 22));
     const auto model = StandardBSModel(100.0, 0.20, 0.05, 0.02);
     MonteCarloSettings_ simulation;
@@ -1115,7 +1115,7 @@ TEST(ScriptCompiledParityTest, TestParity_Exercise_Aad) {
         ASSERT_NEAR(compiled.risks_[j], treeWalk.risks_[j], 1e-8) << "risk " << treeWalk.names_[j];
 }
 
-TEST(ScriptCompiledParityTest, TestOpcodeCoverage_AllReachableOpcodesExercised) {
+TEST(ScriptCompiledParityTest, TestOpcodeCoverageAllReachableOpcodesExercised) {
     Global::Dates_::SetEvaluationDate(Date_(2023, 1, 1));
     std::set<int> seen;
 

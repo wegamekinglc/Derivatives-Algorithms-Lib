@@ -62,7 +62,7 @@ namespace Dal {
             return std::make_unique<Interp1Linear_>(name, x, f);
         }
     } // namespace Interp
-    
+
     void Interp1Linear_::Write(Archive::Store_& dst) const {
         Interp1Linear_v1::XWrite(dst, name_, x_, f_);
     }

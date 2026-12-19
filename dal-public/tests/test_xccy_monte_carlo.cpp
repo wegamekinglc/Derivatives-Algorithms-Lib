@@ -74,7 +74,7 @@ TEST(PublicXccyMonteCarloTest, TestIndependentFlagsBudgetAndOwnedInputFailures) 
     request.phase_ = XccyMonteCarloPhase_::Value_::HeldOut;
     const auto held = ValueXccyInstrumentByMonteCarlo(instrument, model, request);
     ASSERT_NE(XccyMonteCarloDetails(held).reservation_.identity_, XccyMonteCarloDetails(value).reservation_.identity_);
-    ASSERT_THROW(ValidateXccyMonteCarlo(held, reference, precision), CalibrationError_);
+    ASSERT_THROW((void)ValidateXccyMonteCarlo(held, reference, precision), CalibrationError_);
     request.sampling_.batches_ = 1024;
     request.sampling_.pathsPerBatch_ = 2048;
     try {
@@ -118,6 +118,6 @@ TEST(PublicXccyMonteCarloTest, TestRawPartialsFastAndCapabilityBoundaries) {
     ASSERT_TRUE(capabilities->Data().plans_[0].admitted_);
     ASSERT_FALSE(capabilities->Data().plans_[1].admitted_);
     ASSERT_EQ(capabilities->Data().plans_[1].reasonCode_, "DerivativeUnavailable");
-    ASSERT_THROW(XccyMonteCarloDetails({}), CalibrationError_);
-    ASSERT_THROW(XccyInstrumentResultGaussianModel({}), CalibrationError_);
+    ASSERT_THROW((void)XccyMonteCarloDetails({}), CalibrationError_);
+    ASSERT_THROW((void)XccyInstrumentResultGaussianModel({}), CalibrationError_);
 }

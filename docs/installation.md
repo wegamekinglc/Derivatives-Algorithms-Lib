@@ -162,9 +162,9 @@ On first configuration, `DAL_PUBLIC_BUILD_EXAMPLES` defaults to the current
 build. It is then an independent cache option. Disable both example options
 explicitly when reconfiguring an existing build without examples.
 
-`DAL_PUBLIC_BUILD_BENCHMARKS=ON` enables `compounded_ois_audit_perf`, which
-links `DAL::public` independently of core benchmark targets. See the
-[audit timing and resource contract](../dal-public/benchmarks/README.md).
+`DAL_PUBLIC_BUILD_BENCHMARKS=ON` enables `valuation_perf` and
+`compounded_ois_audit_perf`, which link `DAL::public` independently of core
+benchmark targets. See the [public projection benchmark contracts](../dal-public/benchmarks/README.md).
 
 ### Native AAD configuration
 

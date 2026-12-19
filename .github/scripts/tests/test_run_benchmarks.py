@@ -19,7 +19,7 @@ PROFILE_ARGS = ["--compiled-soa", "weekly", "32", "65", "1", "steady"]
 
 @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest"), "requires CMake and CTest")
 class RunBenchmarksTest(unittest.TestCase):
-    def configure(self, root, build, failure=False, empty=False):
+    def configure(self, root, build, failure=False, empty=False, negative=False, negative_succeeds=False):
         source = root / "fixture source"
         source.mkdir()
         working = root / "case working directory"
@@ -42,6 +42,12 @@ add_test(NAME ordinary_perf COMMAND {command} {"--fail" if failure else ""})
 add_test(NAME script_mc_compiled_soa_profile COMMAND {command} {" ".join(PROFILE_ARGS)})
 set_tests_properties(ordinary_perf script_mc_compiled_soa_profile PROPERTIES
     LABELS "benchmark" WORKING_DIRECTORY "{working.as_posix()}")
+"""
+        if negative:
+            cases += f"""
+add_test(NAME negative_perf COMMAND {command} {"" if negative_succeeds else "--fail"})
+set_tests_properties(negative_perf PROPERTIES
+    LABELS "benchmark" WILL_FAIL TRUE WORKING_DIRECTORY "{working.as_posix()}")
 """
         (source / "CMakeLists.txt").write_text(
             "cmake_minimum_required(VERSION 3.20)\n"
@@ -113,6 +119,24 @@ set_tests_properties(ordinary_perf script_mc_compiled_soa_profile PROPERTIES
             self.assertIn("fixture stderr", (results / "ordinary_perf.txt").read_text())
             self.assert_profile(results, working)
             self.assertIn("`ordinary_perf` (exit code 23)", (results / "summary.md").read_text())
+
+    def test_will_fail_uses_ctest_status_semantics_and_preserves_raw_exit(self):
+        for succeeds, expected_cli, expected_status, raw_status in (
+            (False, 0, "0\n", "23\n"),
+            (True, 1, "1\n", "0\n"),
+        ):
+            with self.subTest(succeeds=succeeds), tempfile.TemporaryDirectory(prefix="dal benchmark negative ") as directory:
+                root = Path(directory)
+                build = root / "build"
+                self.configure(root, build, negative=True, negative_succeeds=succeeds)
+                completed = self.run_cli(root, build)
+                self.assertEqual(completed.returncode, expected_cli, completed.stdout + completed.stderr)
+                results = root / "results"
+                self.assertEqual((results / "negative_perf.status").read_text(), expected_status)
+                self.assertEqual((results / "negative_perf.raw.status").read_text(), raw_status)
+                self.assertIn("fixture stderr", (results / "negative_perf.txt").read_text())
+                summary = (results / "summary.md").read_text()
+                self.assertEqual("Benchmarks that did not exit cleanly" in summary, succeeds)
 
     def test_empty_inventory_fails_without_a_success_summary(self):
         with tempfile.TemporaryDirectory(prefix="dal benchmark empty ") as directory:
