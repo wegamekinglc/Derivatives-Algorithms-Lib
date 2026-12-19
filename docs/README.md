@@ -95,6 +95,8 @@ The [portfolio P&L example](yield-curves/rate-portfolio-pnl.md) separates
 a change in the curve grid from published fixings and market moves.
 The [CCP basis example](yield-curves/ccp-basis.md) compares the fixed rate
 spread at two clearing houses with the cost of funding both margin balances.
+The [quote hedge example](yield-curves/quote-hedge.md) measures DV01 on
+scripted coupons, applies trading limits and checks the residual by refitting.
 The [noncash collateral guide](yield-curves/asset-collateral.md) prices a delayed
 script payment and checks its rate and gearing sensitivities.
 The [cash collateral schedule](ccy-curves/scheduled-collateral.md) shows when

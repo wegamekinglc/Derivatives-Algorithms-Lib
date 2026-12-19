@@ -53,6 +53,7 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [meeting_turn_fit](curves/meeting_turn_fit/)                           | `meeting_turn_fit`              | Joint fit of meeting dates and temporary spreads with AADET quote risk    |
 | [rate_portfolio_pnl](curves/rate_portfolio_pnl/)                       | `rate_portfolio_pnl`            | Two closing marks, settlement cash and AADET quote attribution            |
 | [ccp_basis](curves/ccp_basis/)                                         | `ccp_basis`                     | Clearing basis, funding of initial margin and scripted AADET risk         |
+| [quote_hedge](curves/quote_hedge/)                                     | `quote_hedge`                   | Bounded hedge quantities and residual DV01 from scripted coupons          |
 | [underdetermined](curves/underdetermined/)                             | `underdetermined`               | Yield-curve calibration with underdetermined search                       |
 | [asset_collateral](curves/asset_collateral/)                           | `asset_collateral`              | Single-asset collateral, delayed script payments and AADET sensitivities  |
 | [xccy_cash_collateral](curves/xccy_cash_collateral/)                   | `xccy_cash_collateral`          | Compare GBP and USD collateral with script payments and AADET deltas    |
