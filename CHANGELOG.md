@@ -16,6 +16,11 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-20
+
+- [Explain CCP basis](docs/yield-curves/ccp-basis.md) with separate discount and
+  projection curves, initial margin funding costs and scripted AADET sensitivities.
+
 ## 2026-12-19
 
 - [Explain term portfolio P&L](docs/yield-curves/rate-portfolio-pnl.md) across

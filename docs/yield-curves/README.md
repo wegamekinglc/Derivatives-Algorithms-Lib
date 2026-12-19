@@ -25,6 +25,8 @@ Examples use C++ unless a guide explicitly points to the dedicated
     single-period OIS, term forwards and AADET quote risk.
 11. [Explain portfolio P&L](rate-portfolio-pnl.md) — reconcile two closing marks,
     settlement cash and signed contributions from changes in market rates.
+12. [CCP basis and initial margin](ccp-basis.md) — separate quote, discount
+    and projection effects and solve for the break-even fixed rate spread.
 
 For exchange settlement, see [overnight futures](overnight-futures.md).
 The example recovers a forward from price points and computes variation
