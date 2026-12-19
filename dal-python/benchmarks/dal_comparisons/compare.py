@@ -17,7 +17,15 @@ from .evidence import (
     timings,
     write_json,
 )
-from .scenarios import PYTHON_CONVENTIONS, cases, expected, method, unsupported_reason
+from .scenarios import (
+    PAYMENT_NOTE,
+    PYTHON_CONVENTIONS,
+    cases,
+    expected,
+    method,
+    payment_profile,
+    unsupported_reason,
+)
 from .suite import BACKENDS
 
 
@@ -39,7 +47,7 @@ def arguments(argv=None):
     require("dal" in args.backends, "DAL backend is required")
     args.backends = ["dal"] + [backend for backend in args.backends if backend != "dal"]
     require(len(set(args.case)) == len(args.case), "duplicate comparison case")
-    inventory = {case["name"]: case for case in cases(args.smoke)}
+    inventory = {case["name"]: case for case in cases(args.smoke, args.case)}
     unknown = set(args.case) - set(inventory)
     require(not unknown, f"unknown comparison case: {sorted(unknown)}")
     if args.smoke:
@@ -165,10 +173,7 @@ def third_party_ratios(backends, case, measurements):
 
 def aggregate(reports, smoke, selected_backends=None, selected_case_names=None):
     backends = selected_backends or BACKENDS
-    inventory = cases(smoke)
-    if selected_case_names:
-        selected = set(selected_case_names)
-        inventory = [case for case in inventory if case["name"] in selected]
+    inventory = cases(smoke, selected_case_names)
     rows = []
     for case in inventory:
         measurements = {
@@ -185,7 +190,18 @@ def aggregate(reports, smoke, selected_backends=None, selected_case_names=None):
     return rows
 
 
-def summary(report):
+def summary_intro(report):
+    if payment_profile(report):
+        return [
+            "# Python payment comparison",
+            "",
+            f"Status: {report['status']}; smoke: {report['smoke']}.",
+            "",
+            PAYMENT_NOTE,
+            "",
+            "Timings are informational. Use the separate DAL regression gate for release decisions.",
+            "",
+        ]
     lines = [
         "# Python third-party comparison",
         "",
@@ -256,15 +272,27 @@ def summary(report):
         "native builds or failed supported cases fail the comparison.",
         "",
     ]
+    return lines
+
+
+def summary(report):
+    lines = summary_intro(report)
     if report["status"] != "passed":
         lines += [f"Error: {report['error']}", "See the retained worker logs.", ""]
         return "\n".join(lines)
+    lines += timing_table(report)
+    if not payment_profile(report):
+        lines += exercise_values_summary(report)
+    return "\n".join(lines) + "\n"
+
+
+def timing_table(report):
     backends = report.get("backends", BACKENDS)
     labels = {"dal": "DAL", "quantlib": "QuantLib", "rateslib": "rateslib"}
     ratio_labels = {"quantlib": "QL", "rateslib": "RL"}
     columns = [f"{labels[backend]} min ms" for backend in backends]
     columns += [f"{ratio_labels[backend]} / DAL" for backend in backends[1:]]
-    lines += [
+    lines = [
         "Ratio = third-party minimum / DAL minimum; >1 means DAL took less time.",
         "",
         "| Round | Case | Pricing N | Training M | " + " | ".join(columns) + " |",
@@ -272,25 +300,22 @@ def summary(report):
     ]
     for index, result in enumerate(report["rounds"], 1):
         for row in result["cases"]:
-            values = row["backends"]
-            times = " | ".join(
-                (
-                    f"{values[backend]['min_ns'] / 1e6:.4f}"
-                    if "min_ns" in values[backend]
-                    else "N/A"
-                )
-                for backend in backends
-            )
-            ratios = row["third_party_over_dal"]
-            ratio_text = " | ".join(
-                f"{ratios[backend]:.4g}" if backend in ratios else "N/A"
-                for backend in backends[1:]
-            )
-            lines.append(
-                f"| {index} | {row['workload']['name']} | {path_counts(row['workload'])} | {times} | {ratio_text} |"
-            )
-    lines += exercise_values_summary(report)
-    return "\n".join(lines) + "\n"
+            lines.append(timing_row(index, row, backends))
+    return lines
+
+
+def timing_row(index, row, backends):
+    values = row["backends"]
+    times = " | ".join(
+        f"{values[backend]['min_ns'] / 1e6:.4f}" if "min_ns" in values[backend] else "N/A"
+        for backend in backends
+    )
+    ratios = row["third_party_over_dal"]
+    ratio_text = " | ".join(
+        f"{ratios[backend]:.4g}" if backend in ratios else "N/A"
+        for backend in backends[1:]
+    )
+    return f"| {index} | {row['workload']['name']} | {path_counts(row['workload'])} | {times} | {ratio_text} |"
 
 
 def path_counts(case):

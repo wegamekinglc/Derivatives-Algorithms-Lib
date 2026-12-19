@@ -356,6 +356,9 @@ Only Linux runs the paired Python performance gate.
 
 ## Third-party comparison
 
+For a focused comparison on identical payment schedules, see
+[coupon payments](#coupon-payments) and the [worked example (中文)](../../docs/valuation-comparisons.zh-CN.md).
+
 The `Linux benchmarks` job also runs 43 workloads against DAL,
 QuantLib-Python and rateslib. Every supported backend/case pair must execute and pass
 its independent oracle. Only declared unsupported capabilities are reported as
@@ -636,6 +639,33 @@ provenance, and includes 300 worker invocations and 252,960 validated values.
 run, only the merged suite summary. The scheduled Linux workflow uses this to
 show the native table in the GitHub Actions step summary. Single-case schemas
 remain unchanged. Joint and XCCY calibrations are outside this entry point.
+
+### Coupon payments
+
+Pass any combination of these optional selectors to either comparison
+controller. The scheduled Python inventory and default native query stay
+unchanged. A full case returns 4,096 values. Python smoke runs return four.
+
+| Selector | Discount factors per result | Output |
+| --- | --- | --- |
+| `--case known_payment_pv` | Payment | 91 times the payment discount factor |
+| `--case term_coupon_pv` | Start, end, payment | Simple unit-notional forward coupon paid two days after accrual ends |
+| `--case term_coupon_delay_change` | Start, end, payment | Delayed coupon PV less the same coupon paid at accrual end |
+
+Use the log-linear USD discount curve below. Accrual starts
+`1 + (1777 * i) % 7500` days after the anchor for zero-based row `i`.
+Add 91 calendar days to get the end and two more to get the payment date.
+The payment lag overrides the zero-lag IRS convention. All dates are
+unadjusted. A simple ACT/365F forward times accrual equals `D(start)/D(end) - 1`.
+The oracle starts with `D(start) - D(end)` and discounts from end to payment.
+Every output is checked with absolute tolerance 2e-12 and relative tolerance 1e-10.
+
+The timed operation includes discount calls on prepared curves, arithmetic
+and output allocation. Python includes intermediate lists of discount factors.
+C++ and C# call the curves inside their own payout loops. Compare within
+each controller. The [step-by-step guide](../../docs/valuation-comparisons.zh-CN.md)
+includes both command lines, first-row results and further selectors for
+recalibration, scenario pricing and Bermudan exercise.
 
 ### Discount and IRS pricing
 

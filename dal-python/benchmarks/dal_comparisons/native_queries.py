@@ -19,22 +19,17 @@ SCHEMA = "dal.native-query-comparison/1"
 FIXTURE_SCHEMA = "dal.native-query-fixture/1"
 WORKER_SCHEMA = "dal.native-query-worker/1"
 BACKENDS = ("dal", "quantlib", "infine")
-CASES = (
-    "discount_queries",
-    "calibration_single_5",
-    "calibration_single_15",
-    "calibration_multi_staged_5",
-    "calibration_multi_staged_15",
-)
+QUERY_CASES = ("discount_queries", *scenarios.PAYMENT_CASES)
 CALIBRATION_CASES = {
     "calibration_single_5": ("single", 5),
     "calibration_single_15": ("single", 15),
     "calibration_multi_staged_5": ("multi_staged", 5),
     "calibration_multi_staged_15": ("multi_staged", 15),
 }
-SCHEMAS = {CASES[0]: SCHEMA, **{case: "dal.native-calibration-comparison/1" for case in CALIBRATION_CASES}}
-FIXTURE_SCHEMAS = {CASES[0]: FIXTURE_SCHEMA, **{case: "dal.native-calibration-fixture/1" for case in CALIBRATION_CASES}}
-WORKER_SCHEMAS = {CASES[0]: WORKER_SCHEMA, **{case: "dal.native-calibration-worker/1" for case in CALIBRATION_CASES}}
+CASES = (*QUERY_CASES, *CALIBRATION_CASES)
+SCHEMAS = {**dict.fromkeys(QUERY_CASES, SCHEMA), **dict.fromkeys(CALIBRATION_CASES, "dal.native-calibration-comparison/1")}
+FIXTURE_SCHEMAS = {**dict.fromkeys(QUERY_CASES, FIXTURE_SCHEMA), **dict.fromkeys(CALIBRATION_CASES, "dal.native-calibration-fixture/1")}
+WORKER_SCHEMAS = {**dict.fromkeys(QUERY_CASES, WORKER_SCHEMA), **dict.fromkeys(CALIBRATION_CASES, "dal.native-calibration-worker/1")}
 
 
 def calibration_methods(kind):
@@ -46,12 +41,13 @@ def calibration_methods(kind):
     }
 
 
+QUERY_METHODS = {
+    "dal": "DAL C++ DiscountLogDF",
+    "quantlib": "QuantLib C++ DiscountCurve",
+    "infine": "InFine C# InterpolatedDiscountCurve",
+}
 METHODS = {
-    "discount_queries": {
-        "dal": "DAL C++ DiscountLogDF",
-        "quantlib": "QuantLib C++ DiscountCurve",
-        "infine": "InFine C# InterpolatedDiscountCurve",
-    },
+    **{case: QUERY_METHODS.copy() for case in QUERY_CASES},
     **{case: calibration_methods(kind) for case, (kind, _) in CALIBRATION_CASES.items()},
 }
 QUANTLIB_REVISION = "6b57206e04598f092efee66e3b367efc84771995"
@@ -465,6 +461,17 @@ def aggregate(reports):
 
 
 def summary_style(report):
+    if scenarios.payment_profile(report):
+        return [
+            "# Native C++/.NET payment comparison", "", f"Status: {report['status']}.", "",
+            scenarios.PAYMENT_NOTE, "",
+            "DAL and QuantLib run C++ and InFine runs C#. Each process measures one sample after three checked warmups. "
+            "Startup, JSON and validation are outside timing. Third-party minimum / DAL minimum is informational.", "",
+        ]
+    return curve_summary_style(report)
+
+
+def curve_summary_style(report):
     suite = len(report.get("case", [])) > 1
     case_name = report.get("workload", {}).get("name", "discount_queries")
     calibration = case_name in CALIBRATION_CASES and not suite

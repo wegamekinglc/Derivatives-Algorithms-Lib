@@ -6,6 +6,7 @@ from dal_benchmarks.harness import Workload
 from .scenarios import (
     BUMP,
     expected,
+    payment_dates,
     queries,
     tolerance,
     trades,
@@ -43,7 +44,25 @@ def prepare(backend, case):
     )
 
 
+def payment_runner(adapter, case):
+    query = adapter.discount_runner(payment_dates(case))
+    if case["kind"] == "fixed":
+        return lambda: [91.0 * df for df in query()]
+    delay = case["kind"] == "delay"
+
+    def run():
+        dfs = query()
+        return [
+            (dfs[i] / dfs[i + 1] - 1) * (dfs[i + 2] - dfs[i + 1] if delay else dfs[i + 2])
+            for i in range(0, len(dfs), 3)
+        ]
+
+    return run
+
+
 def rate_runner(adapter, case):
+    if case["operation"] == "payment":
+        return payment_runner(adapter, case)
     if case["operation"] == "discount":
         run = adapter.discount_runner(queries(case["size"]))
     elif case["operation"] == "pv":
