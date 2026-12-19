@@ -157,6 +157,18 @@ TEST(CcpBasisTest, TestRejectInconsistentInputs) {
 }
 
 namespace {
+    double BumpedRisk(size_t i, bool breakEven) {
+        const auto reprice = [&](const Vector_<>& x) {
+            const auto pv = ValueCcpBasis(Irregular(), SplitMarket(x));
+            return breakEven ? pv.breakEvenBasis_ : pv.netPv_;
+        };
+        const double h = i < 8 ? 1.e-6 : 1.;
+        auto up = INPUTS, down = INPUTS;
+        up[i] += h;
+        down[i] -= h;
+        return (reprice(up) - reprice(down)) / (2. * h);
+    }
+
     template <class F_> void CheckRisk(const F_& value, bool breakEven) {
         namespace AAD = Dal::AAD;
         AAD::RecordingScope_ recording;
@@ -170,17 +182,9 @@ namespace {
         ASSERT_NEAR(AAD::Value(output), breakEven ? -.000081833582713 : -2674.079788677, breakEven ? 1.e-13 : 1.e-7);
         AAD::Adjoint(output) = 1.;
         recording.Reverse();
-        const auto reprice = [&](const Vector_<>& x) {
-            const auto pv = ValueCcpBasis(Irregular(), SplitMarket(x));
-            return breakEven ? pv.breakEvenBasis_ : pv.netPv_;
-        };
         for (size_t i = 0; i < inputs.size(); ++i) {
-            const double h = i < 8 ? 1.e-6 : 1.;
             const double unit = i < 8 ? 1.e-4 : 1.;
-            auto up = INPUTS, down = INPUTS;
-            up[i] += h;
-            down[i] -= h;
-            const double fd = (reprice(up) - reprice(down)) * unit / (2. * h);
+            const double fd = BumpedRisk(i, breakEven) * unit;
             ASSERT_NEAR(AAD::Adjoint(inputs[i]) * unit, fd, breakEven ? 1.e-11 : 1.e-6) << "Input " << i;
         }
     }
