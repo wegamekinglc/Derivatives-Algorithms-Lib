@@ -11,32 +11,48 @@
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal {
-    PreparedEventCurve_::PreparedEventCurve_(const Date_& horizon, const Vector_<ForwardLevel_>& levels, const Vector_<ForwardTurn_>& turns) {
-        REQUIRE(!levels.empty(), "Expected an initial forward level");
-        REQUIRE(horizon.IsValid(), "Expected a valid forward curve horizon");
-        std::set<Date_> dates{horizon};
-        Date_ previous;
-        for (const auto& level : levels) {
-            REQUIRE(level.effective_.IsValid() && previous < level.effective_ && level.effective_ < horizon,
-                    "Expected increasing forward dates before the horizon at " + level.id_);
-            previous = level.effective_;
-            dates.insert(level.effective_);
-            parameterIds_.push_back(level.id_);
-        }
-        for (const auto& turn : turns) {
-            REQUIRE(levels.front().effective_ <= turn.start_ && turn.start_ < turn.end_ && turn.end_ <= horizon,
-                    "Expected a nonempty turn within the curve horizon at " + turn.id_);
-            dates.insert(turn.start_);
-            dates.insert(turn.end_);
-            parameterIds_.push_back(turn.id_);
-        }
-        std::set<String_> ids;
-        for (const auto& id : parameterIds_) {
-            REQUIRE(id.find_first_not_of(" \t\n\r\v\f") != String_::npos, "Expected a nonblank forward parameter identifier");
-            REQUIRE(ids.insert(id).second, "Duplicate forward parameter " + id);
+    namespace {
+        Vector_<Date_> EventKnots(const Date_& horizon, const Vector_<ForwardLevel_>& levels, const Vector_<ForwardTurn_>& turns) {
+            REQUIRE(!levels.empty(), "Expected an initial forward level");
+            REQUIRE(horizon.IsValid(), "Expected a valid forward curve horizon");
+            std::set<Date_> dates{horizon};
+            Date_ previous;
+            for (const auto& level : levels) {
+                REQUIRE(level.effective_.IsValid() && previous < level.effective_ && level.effective_ < horizon,
+                        "Expected increasing forward dates before the horizon at " + level.id_);
+                previous = level.effective_;
+                dates.insert(level.effective_);
+            }
+            for (const auto& turn : turns) {
+                REQUIRE(levels.front().effective_ <= turn.start_ && turn.start_ < turn.end_ && turn.end_ <= horizon,
+                        "Expected a nonempty turn within the curve horizon at " + turn.id_);
+                dates.insert(turn.start_);
+                dates.insert(turn.end_);
+            }
+            return Vector_<Date_>(dates.begin(), dates.end());
         }
 
-        knotDates_.Append(dates);
+        Vector_<String_> EventIds(const Vector_<ForwardLevel_>& levels, const Vector_<ForwardTurn_>& turns) {
+            std::set<String_> ids;
+            Vector_<String_> result;
+            result.reserve(levels.size() + turns.size());
+            const auto add = [&](const String_& id) {
+                REQUIRE(id.find_first_not_of(" \t\n\r\v\f") != String_::npos, "Expected a nonblank forward parameter identifier");
+                REQUIRE(ids.insert(id).second, "Duplicate forward parameter " + id);
+                result.push_back(id);
+            };
+            for (const auto& level : levels)
+                add(level.id_);
+            for (const auto& turn : turns)
+                add(turn.id_);
+            return result;
+        }
+    } // namespace
+
+    PreparedEventCurve_::PreparedEventCurve_(const Date_& horizon, const Vector_<ForwardLevel_>& levels, const Vector_<ForwardTurn_>& turns)
+        : parameterIds_(EventIds(levels, turns)), knotDates_(EventKnots(horizon, levels, turns)) {
+        levels_.reserve(knotDates_.size());
+        turns_.reserve(turns.size());
         size_t level = 0;
         for (const auto& date : knotDates_) {
             if (level + 1 < levels.size() && levels[level + 1].effective_ == date)
