@@ -94,4 +94,4 @@ each affected interval contributes to the same input adjoint. Scale
 by $10^{-4}$ for USD per bp. The example checks each derivative against
 a central difference with a 0.01 bp shift on either side. These are
 parameter sensitivities with all other rates fixed. Market quote risk
-requires a [calibration Jacobian](joint-quote-risk.md).
+for this example is available through the [joint fit](meeting-turn-fit.md).

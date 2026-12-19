@@ -29,6 +29,7 @@ namespace Dal {
         // Parameters follow declaration order, levels first and turns second.
         [[nodiscard]] const Vector_<String_>& ParameterIds() const { return parameterIds_; }
         [[nodiscard]] const Vector_<Date_>& KnotDates() const { return knotDates_; }
+        [[nodiscard]] Vector_<> IntegralWeights(const Date_& from, const Date_& to) const;
 
         template <class T_> [[nodiscard]] Vector_<T_> Forwards(const Vector_<T_>& parameters) const;
 
