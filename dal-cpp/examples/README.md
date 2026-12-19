@@ -13,6 +13,7 @@ Structured payoffs and their script representation, pricing and sensitivities.
 | [autocallables](products/autocallables/)                 | `autocallables` (builds ten)  | Ten structures with double prices, AAD Greeks and selected second-order risk |
 | [average_option_script](products/average_option_script/) | `average_option_script`       | Arithmetic-average call: conditional quadrature, Monte Carlo and AAD |
 | [basket_mc](products/basket_mc/)                         | `basket_mc`                   | Two-asset basket call and a conditional Black reference              |
+| [fixing_window](products/fixing_window/)                 | `fixing_window`               | Scheduled extrema, collars and a missing daily observation           |
 | [bermudan_swaption](products/bermudan_swaption/)         | `bermudan_swaption`            | Physically settled European and Bermudan payer swaptions under GSR    |
 | [digital](products/digital/)                             | `digital`                     | Digital option pricing and sensitivities                             |
 | [script](products/script/)                               | `script`                      | Scripted product definition and evaluation                           |

@@ -110,6 +110,7 @@ full-risk tables and a boundary PARTIAL result with per-row availability.
 | Program                                                                    | Shows                                                                          |
 |----------------------------------------------------------------------------|--------------------------------------------------------------------------------|
 | [aad_public_risk](examples/aad_public_risk/)                               | Owning weighted-risk results and reporting coordinates                         |
+| [valuation_lab_public](examples/valuation_lab/)                            | Ten [valuation examples (中文)](../docs/valuation-examples.zh-CN.md) with Python and Excel checks |
 | [script_calibration](examples/script_calibration/)                         | Deposit calibration, fixed coupon pricing and explicit parameter rebinding     |
 | [script_curve_quote_risk](examples/script_curve_quote_risk/)               | Explicit snapshot admission, fixed-contract Price/raw/DV01 and owning failures |
 | [compounded_ois_script](examples/compounded_ois_script/)                   | Mixed historical/future OIS, explicit holiday, delayed payment and native AAD  |
