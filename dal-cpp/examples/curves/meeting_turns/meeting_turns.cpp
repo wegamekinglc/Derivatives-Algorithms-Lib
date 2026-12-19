@@ -4,34 +4,17 @@
 #include <iomanip>
 #include <iostream>
 
-#include <dal/curve/eventcurve.hpp>
-#include <dal/curve/termcurves.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/platform/initall.hpp>
 
 #include "../../floatformat.hpp"
+#include "../meetingmarket.hpp"
 
 using namespace Dal;
+using namespace Dal::MeetingExample;
 
 namespace {
-    const Date_ TODAY(2029, 12, 3), START(2029, 12, 12), END(2030, 1, 14), PAY(2030, 1, 16);
-    const Ccy_ USD("USD");
-    const TermCollateral_ CSA{USD, CollateralType_("OIS"), "CSA1"};
-    const TermIndex_ BASE{USD, "BASE", PeriodLength_("1M")}, TERM{USD, "TERM1", PeriodLength_("1M")};
-    const TermCoupon_ COUPON{CSA, TERM, {}, START, START, END, PAY, DayBasis_("ACT_360"), 1.e7, .043};
-    const PreparedEventCurve_
-        DISCOUNT(PAY, {{"Before", TODAY}, {"After", Date_(2029, 12, 19)}}, {{"YearEnd", Date_(2029, 12, 31), Date_(2030, 1, 2)}});
-    const PreparedEventCurve_ SPREAD(PAY, {{"Spread1", TODAY}, {"Spread2", Date_(2029, 12, 27)}});
     const Vector_<> OVERNIGHT{.041, .0385, .0125}, SPREADS{.0012, .0018};
-
-    TermCurveBook_ Market(double turn) {
-        const auto discount = DISCOUNT.Build<double>("OIS", "USD", {OVERNIGHT[0], OVERNIGHT[1], turn});
-        TermCurveBook_ book;
-        book.AddDiscount(CSA, discount);
-        book.AddProjection(CSA, BASE, discount);
-        book.AddSpreadProjection(CSA, TERM, BASE, SPREAD.Build("spread", "USD", SPREADS));
-        return book;
-    }
 
     void PrintFactors(const TermCurveBook_& book) {
         const auto& knots = DISCOUNT.KnotDates();
@@ -69,24 +52,17 @@ namespace {
         }
     }
 
-    CurveInstrumentGeometry_ Geometry(const PreparedEventCurve_& plan) {
-        CurveInstrumentGeometry_ geometry;
-        geometry.today_ = TODAY;
-        geometry.knotDates_ = plan.KnotDates();
-        geometry.parameterization_ = CurveParameterization_::Value_::PIECEWISE_CONSTANT_FWD;
-        return geometry;
-    }
 } // namespace
 
 int main() {
     RegisterAll_::Init();
-    const auto book = Market(OVERNIGHT[2]);
+    const auto book = Market(OVERNIGHT, SPREADS);
     PrintFactors(book);
     const auto contract = LoadCalibrationInstrumentJson(DumpCalibrationInstrumentJson(NewTermCouponScriptInstrument("1M", COUPON)));
     const auto spec = book.Bind(CSA, {}, Geometry(DISCOUNT));
     const PreparedTermScript_ discount(contract, spec), spread(contract, book.Bind(CSA, TERM, Geometry(SPREAD)));
     const double pv = book.Price(COUPON, spec.valuation_);
-    const double change = pv - Market(0.).Price(COUPON, spec.valuation_);
+    const double change = pv - Market({OVERNIGHT[0], OVERNIGHT[1], 0.}, SPREADS).Price(COUPON, spec.valuation_);
     REQUIRE(std::abs(pv + 1983.807750901) < 1.e-6 && std::abs(change - 684.348869417) < 1.e-6, "Unexpected coupon value");
     std::cout << "\nReceive 1M and pay 4.30%, USD 10 million\n"
                  "Method                    PV (USD)\n"

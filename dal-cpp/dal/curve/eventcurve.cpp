@@ -66,6 +66,20 @@ namespace Dal {
             turns_.push_back({index(turn.start_), index(turn.end_)});
     }
 
+    Vector_<> PreparedEventCurve_::IntegralWeights(const Date_& from, const Date_& to) const {
+        REQUIRE(knotDates_.front() <= from && from <= to && to <= knotDates_.back(), "Expected an ordered interval within the event curve");
+        const auto overlap = [&](size_t begin, size_t end) { return std::max(0, std::min(to, knotDates_[end]) - std::max(from, knotDates_[begin])); };
+        Vector_<> weights(parameterIds_.size(), 0.);
+        for (size_t i = 1; i < knotDates_.size(); ++i)
+            weights[levels_[i - 1]] += overlap(i - 1, i);
+        size_t input = weights.size() - turns_.size();
+        for (const auto& turn : turns_)
+            weights[input++] = overlap(turn.begin_, turn.end_);
+        for (auto& w : weights)
+            w /= DAYS_PER_YEAR;
+        return weights;
+    }
+
     template <class T_> Vector_<T_> PreparedEventCurve_::Forwards(const Vector_<T_>& parameters) const {
         REQUIRE(parameters.size() == parameterIds_.size(), "Expected one rate per forward level and turn");
         for (size_t i = 0; i < parameters.size(); ++i)

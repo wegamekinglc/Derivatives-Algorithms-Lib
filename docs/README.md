@@ -89,6 +89,8 @@ The [PTIRDS replication note](yield-curves/ptirds-replication.md) compares
 supported curve behavior with an external benchmark.
 The [meeting date and year-end example](yield-curves/meeting-turns.md) shows
 how a temporary spread affects both discounting and term projection.
+The [joint event curve fit](yield-curves/meeting-turn-fit.md) recovers
+the same rates from market quotes and checks risk by refitting.
 The [noncash collateral guide](yield-curves/asset-collateral.md) prices a delayed
 script payment and checks its rate and gearing sensitivities.
 The [cash collateral schedule](ccy-curves/scheduled-collateral.md) shows when
