@@ -55,6 +55,7 @@ set(DAL_EXAMPLE_TARGETS
     quote_risk
     strict_curve_routing
     term_projection_keys
+    meeting_turns
     asset_collateral
     xccy_cash_collateral
     xccy_cash_switch

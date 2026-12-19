@@ -19,6 +19,8 @@ Examples use C++ unless a guide explicitly points to the dedicated
    collateral agreement, shared curves and script quote risk.
 8. [Noncash collateral](asset-collateral.md) — effective discounting, delayed
    script payments and risk for a single designated asset.
+9. [Meeting dates and year-end turns](meeting-turns.md) — dated forward
+   levels, temporary spreads and scripted parameter sensitivities.
 
 For exchange settlement, see [overnight futures](overnight-futures.md).
 The example recovers a forward from price points and computes variation
