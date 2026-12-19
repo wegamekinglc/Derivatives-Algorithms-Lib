@@ -22,7 +22,16 @@
 #include <dal/time/daybasis.hpp>
 #include <dal/time/schedules.hpp>
 
+/*IF--------------------------------------------------------------------------
+enumeration FdScheme
+    Finite-difference scheme for calibration Jacobians
+switchable
+alternative FORWARD
+alternative CENTRAL
+-IF-------------------------------------------------------------------------*/
+
 namespace Dal {
+#include <dal/auto/MG_FdScheme_enum.hpp>
 
     // Internal observation seam shared across the DAL library boundary. Test/benchmark support
     // only: the counter is process-global, so observers must run in a quiescent process.
@@ -378,8 +387,6 @@ namespace Dal {
     // everything else keeps the Underdetermined::Function_ finite-difference default. The
     // scheme and the bump size stay call-site axes. The qualified base-class call is
     // deliberate -- an unqualified call would virtually dispatch back into the override.
-    enum class FdScheme_ { FORWARD, CENTRAL };
-
     template <class ResidualFunction_>
     void FiniteDifferenceGradient(const Underdetermined::Function_& function,
                                   FdScheme_ scheme,
@@ -388,7 +395,7 @@ namespace Dal {
                                   const Vector_<>& residuals,
                                   const ResidualFunction_& residualFunction,
                                   Matrix_<>* jacobian) {
-        if (scheme != FdScheme_::CENTRAL) {
+        if (scheme != FdScheme_::Value_::CENTRAL) {
             function.Underdetermined::Function_::Gradient(parameters, residuals, jacobian);
             return;
         }
