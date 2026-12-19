@@ -110,3 +110,22 @@ def test_native_worker_rejects_incomplete_accrual(tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         native_queries.invoke_cpp(args, "dal", tmp_path, payload, "term_coupon_pv")
     assert "Native query width changed" in (tmp_path / "worker.log").read_text()
+
+
+@pytest.mark.parametrize("invalid_kind", [True, False])
+def test_infine_rejects_invalid_payment_inputs(tmp_path, invalid_kind):
+    build = os.environ.get("DAL_INFINE_BUILD")
+    if not build:
+        pytest.skip("set DAL_INFINE_BUILD to run native integration tests")
+    args = SimpleNamespace(infine_build=Path(build), timeout=60)
+    shared = infine.fixtures(False, ["term_coupon_pv"])
+    case = shared["cases"][0]
+    if invalid_kind:
+        case["workload"]["kind"] = None
+        message = "Invalid payment kind"
+    else:
+        case["queries"].pop()
+        message = "Invalid payment schedule"
+    with pytest.raises(subprocess.CalledProcessError):
+        native_queries.invoke_infine(args, tmp_path, shared, "term_coupon_pv")
+    assert message in (tmp_path / "infine-native.log").read_text()
