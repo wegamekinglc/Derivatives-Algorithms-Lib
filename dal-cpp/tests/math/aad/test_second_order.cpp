@@ -32,7 +32,7 @@ namespace {
     const SecondOrderFunction_ square = [](const auto& x) -> SecondOrderNumber_ { return x[0] * x[0]; };
 } // namespace
 
-TEST(AADSecondOrderTest, ReturnsOwningGradientAndProductsInOneSweepPerDirection) {
+TEST(AADSecondOrderTest, TestReturnsOwningGradientAndProductsInOneSweepPerDirection) {
     Matrix_<> directions(2, 2, 0.0);
     directions(0, 0) = 1.0;
     directions(1, 0) = -2.0;
@@ -53,7 +53,7 @@ TEST(AADSecondOrderTest, ReturnsOwningGradientAndProductsInOneSweepPerDirection)
     EXPECT_EQ(risk.Execution().safePathActivations_, 0U);
 }
 
-TEST(AADSecondOrderTest, MaterializesScalarProductsBeforeRebindingAndPreservesOperandErrors) {
+TEST(AADSecondOrderTest, TestMaterializesScalarProductsBeforeRebindingAndPreservesOperandErrors) {
     const Matrix_<> seed(1, 1, 2.0);
     const auto risk = EvaluateSecondOrder(
         [](const auto& x) -> SecondOrderNumber_ {
@@ -83,7 +83,7 @@ TEST(AADSecondOrderTest, MaterializesScalarProductsBeforeRebindingAndPreservesOp
     EXPECT_DOUBLE_EQ(EvaluateSecondOrder(square, {2.0}, seed).Value(), 4.0);
 }
 
-TEST(AADSecondOrderTest, RejectsAFailedRightSubtreeAfterPreparingTheLeftSubtree) {
+TEST(AADSecondOrderTest, TestRejectsAFailedRightSubtreeAfterPreparingTheLeftSubtree) {
     const Matrix_<> seed(1, 1, 1.0);
     const SecondOrderFunction_ evaluate = [](const auto& x) -> SecondOrderNumber_ {
         try {
@@ -101,7 +101,7 @@ TEST(AADSecondOrderTest, RejectsAFailedRightSubtreeAfterPreparingTheLeftSubtree)
     EXPECT_DOUBLE_EQ(risk.HessianProducts()(0, 0), 12.0);
 }
 
-TEST(AADSecondOrderTest, PreservesTermsThroughCancellationAndExtremeAdjoints) {
+TEST(AADSecondOrderTest, TestPreservesTermsThroughCancellationAndExtremeAdjoints) {
     for (double c : {-1e16, 1e308}) {
         const Vector_<> point{0.5, -c};
         Matrix_<> seed(1, 2, 0.5);
@@ -137,7 +137,7 @@ TEST(AADSecondOrderTest, PreservesTermsThroughCancellationAndExtremeAdjoints) {
     EXPECT_DOUBLE_EQ(cancelled.DirectionalDerivatives()[0], 1.0);
 }
 
-TEST(AADSecondOrderTest, PreservesRepresentableTailAndSubnormalDirection) {
+TEST(AADSecondOrderTest, TestPreservesRepresentableTailAndSubnormalDirection) {
     const auto tail = EvaluateSecondOrder([](const auto& x) -> SecondOrderNumber_ { return erfc(x[0]); }, {28.0}, Matrix_<>(1, 1, 1e308));
     EXPECT_EQ(tail.Value(), 0.0);
     EXPECT_EQ(tail.Gradient()[0], 0.0);
@@ -151,7 +151,7 @@ TEST(AADSecondOrderTest, PreservesRepresentableTailAndSubnormalDirection) {
     EXPECT_EQ(subnormal.HessianProducts()(0, 0), 2.0 * seed);
 }
 
-TEST(AADSecondOrderTest, RoundsProtectedDerivativesDirectlyToTheSubnormalGrid) {
+TEST(AADSecondOrderTest, TestRoundsProtectedDerivativesDirectlyToTheSubnormalGrid) {
     constexpr double grid = std::numeric_limits<double>::denorm_min();
     constexpr double low = 0x1p-55;
     struct RoundingCase_ {
@@ -176,7 +176,7 @@ TEST(AADSecondOrderTest, RoundsProtectedDerivativesDirectlyToTheSubnormalGrid) {
     }
 }
 
-TEST(AADSecondOrderTest, RejectsProtectedFiniteRangeOverflowHiddenInTheLowLimb) {
+TEST(AADSecondOrderTest, TestRejectsProtectedFiniteRangeOverflowHiddenInTheLowLimb) {
     constexpr double maximum = std::numeric_limits<double>::max();
     constexpr double low = 0x1p968;
     const Matrix_<> seed(1, 1, 1.0);
@@ -207,7 +207,7 @@ TEST(AADSecondOrderTest, RejectsProtectedFiniteRangeOverflowHiddenInTheLowLimb) 
     }
 }
 
-TEST(AADSecondOrderTest, CountsForwardAndReverseProtectionAndBudgetsProtectedScratch) {
+TEST(AADSecondOrderTest, TestCountsForwardAndReverseProtectionAndBudgetsProtectedScratch) {
     const auto forward =
         EvaluateSecondOrder([](const auto& x) -> SecondOrderNumber_ { return x[0] * 1e8 + x[1] * 1e8; }, {1.0, 1.0}, Matrix_<>(1, 2, 1e8));
     EXPECT_DOUBLE_EQ(forward.DirectionalDerivatives()[0], 2e16);
@@ -232,7 +232,7 @@ TEST(AADSecondOrderTest, CountsForwardAndReverseProtectionAndBudgetsProtectedScr
     TestSupport::CheckTapeBudgetFailure(reverse, protectedRisk.Execution().peakTapeBytes_, Stage::REVERSE);
 }
 
-TEST(AADSecondOrderTest, ValidatesRequestedZeroDirectionsAndTrueOverflow) {
+TEST(AADSecondOrderTest, TestValidatesRequestedZeroDirectionsAndTrueOverflow) {
     const SecondOrderFunction_ logPrice = [](const auto& x) -> SecondOrderNumber_ { return log(x[0]); };
     const auto zero = EvaluateSecondOrder(logPrice, {1e-200}, Matrix_<>(1, 1, -0.0));
     EXPECT_DOUBLE_EQ(zero.Value(), std::log(1e-200));
@@ -252,7 +252,7 @@ TEST(AADSecondOrderTest, ValidatesRequestedZeroDirectionsAndTrueOverflow) {
     EXPECT_EQ(gradient.Execution().reverseSweeps_, 1U);
 }
 
-TEST(AADSecondOrderTest, ValidatesDomainsAndKeepsPowerAndNormalOperationsDifferentiable) {
+TEST(AADSecondOrderTest, TestValidatesDomainsAndKeepsPowerAndNormalOperationsDifferentiable) {
     const auto fixed = EvaluateSecondOrder([](const auto& x) -> SecondOrderNumber_ { return pow(x[0], 3.0); }, {-2.0}, Matrix_<>(1, 1, 2.0));
     EXPECT_DOUBLE_EQ(fixed.Value(), -8.0);
     EXPECT_DOUBLE_EQ(fixed.Gradient()[0], 12.0);
@@ -275,7 +275,7 @@ TEST(AADSecondOrderTest, ValidatesDomainsAndKeepsPowerAndNormalOperationsDiffere
                Reason::OUTSIDE_DOMAIN, Stage::RECORDING, 0);
 }
 
-TEST(AADSecondOrderTest, SeparatesBudgetAdmissionAndGrowthOverlap) {
+TEST(AADSecondOrderTest, TestSeparatesBudgetAdmissionAndGrowthOverlap) {
     const auto longPrice = [](const auto& x) -> SecondOrderNumber_ {
         auto sum = x[0];
         for (int i = 0; i < 12000; ++i)
@@ -316,7 +316,7 @@ TEST(AADSecondOrderTest, SeparatesBudgetAdmissionAndGrowthOverlap) {
     });
 }
 
-TEST(AADSecondOrderTest, RejectsStaleHandlesBeforeReadingSlots) {
+TEST(AADSecondOrderTest, TestRejectsStaleHandlesBeforeReadingSlots) {
     std::optional<SecondOrderNumber_> old;
     const auto capture = [&](const auto& x) {
         old = x[0];
@@ -349,7 +349,7 @@ TEST(AADSecondOrderTest, RejectsStaleHandlesBeforeReadingSlots) {
     EXPECT_DOUBLE_EQ(EvaluateSecondOrder(square, {3.0}, seed).Value(), 9.0);
 }
 
-TEST(AADSecondOrderTest, PreservesLegacyGraphAndMutuallyExcludesRecording) {
+TEST(AADSecondOrderTest, TestPreservesLegacyGraphAndMutuallyExcludesRecording) {
     Clear(*Tape());
     Number_ legacy = 2.0;
     PutOnTape(legacy);
@@ -379,7 +379,7 @@ TEST(AADSecondOrderTest, PreservesLegacyGraphAndMutuallyExcludesRecording) {
     EXPECT_DOUBLE_EQ(result.Gradient()[0], 4.0);
 }
 
-TEST(AADSecondOrderTest, AppliesTheSmallRetentionTierAtTheExactLogicalBoundary) {
+TEST(AADSecondOrderTest, TestAppliesTheSmallRetentionTierAtTheExactLogicalBoundary) {
     std::async(std::launch::async, [] {
         const auto evaluate = [](int nodes) {
             return EvaluateSecondOrder(
@@ -403,7 +403,7 @@ TEST(AADSecondOrderTest, AppliesTheSmallRetentionTierAtTheExactLogicalBoundary) 
     }).get();
 }
 
-TEST(AADSecondOrderTest, PreservesCallbackExceptionsWhenCleanupAlsoFails) {
+TEST(AADSecondOrderTest, TestPreservesCallbackExceptionsWhenCleanupAlsoFails) {
     struct UserFailure_ {};
     const Matrix_<> seed(1, 1, 1.0);
     SecondOrderDetail::SetSecondOrderCleanupFailureForTest(true);
@@ -414,7 +414,7 @@ TEST(AADSecondOrderTest, PreservesCallbackExceptionsWhenCleanupAlsoFails) {
     EXPECT_DOUBLE_EQ(EvaluateSecondOrder(square, {2.0}, seed).Value(), 4.0);
 }
 
-TEST(AADSecondOrderTest, ExclusiveDuringCallableCopyAndDestructionAndResultFailure) {
+TEST(AADSecondOrderTest, TestExclusiveDuringCallableCopyAndDestructionAndResultFailure) {
     struct Reenter_ {
         std::function<void()> check_;
         bool copied_ = false;
@@ -445,7 +445,7 @@ TEST(AADSecondOrderTest, ExclusiveDuringCallableCopyAndDestructionAndResultFailu
     EXPECT_DOUBLE_EQ(EvaluateSecondOrder(price, {3.0}, seed).Value(), 3.0);
 }
 
-TEST(AADSecondOrderTest, RejectsAHandleAfterPoisonRecoveryWithSlotAndGenerationReuse) {
+TEST(AADSecondOrderTest, TestRejectsAHandleAfterPoisonRecoveryWithSlotAndGenerationReuse) {
     std::async(std::launch::async, [] {
         const Matrix_<> seed(1, 1, 1.0);
         SecondOrderNumber_ stale;

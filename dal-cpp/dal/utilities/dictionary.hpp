@@ -56,5 +56,5 @@ namespace Dal {
 
     template<class T_> class StoreAsDictionary_ {
 
-    };	// no content
+    };  // no content
 } // namespace Dal

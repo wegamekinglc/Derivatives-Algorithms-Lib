@@ -60,7 +60,7 @@ namespace Dal::Script {
     struct CompNode_ : public BoolNode_ {
         // Fuzzying stuff
         bool isDiscrete_ = false; // Continuous or isDiscrete_
-        double eps_ = 0.0;        //	Continuous eps
+        double eps_ = 0.0;        //    Continuous eps
         // Discrete butterfly bounds
         double lb_ = 0.0;
         double rb_ = 0.0;
@@ -72,7 +72,7 @@ namespace Dal::Script {
 
     struct NodeSupEqual_ : public Visitable_<CompNode_, NodeSupEqual_, VISITORS> {};
 
-    //	And/or/not
+    //  And/or/not
 
     struct NodeAnd_ : public Visitable_<BoolNode_, NodeAnd_, VISITORS> {};
 
@@ -80,7 +80,7 @@ namespace Dal::Script {
 
     struct NodeNot_ : public Visitable_<BoolNode_, NodeNot_, VISITORS> {};
 
-    //	Market access
+    //  Market access
     struct NodeSpot_ : public Visitable_<ExprNode_, NodeSpot_, VISITORS> {
         std::optional<size_t> observationId_;
         SourceLocation_ source_;
@@ -183,7 +183,7 @@ namespace Dal::Script {
         int index_ = -1;
     };
 
-    //	Assign, Pays
+    //  Assign, Pays
 
     struct NodeAssign_ : public Visitable_<ActNode_, NodeAssign_, VISITORS> {
         SourceLocation_ source_;
@@ -209,23 +209,23 @@ namespace Dal::Script {
         SourceLocation_ source_;
     };
 
-    //	Exercise: early exercise of the whole contract. arguments_[0] is the exercise value,
-    //	the optional arguments_[1] is the condition restricting exercisable paths. The fuzzy
-    //	metadata mirrors CompNode_: eps_ carries the condition's ;eps option (-1 falls back
-    //	to the simulation smoothing width) and serves both condition and decision smoothing.
+    //  Exercise: early exercise of the whole contract. arguments_[0] is the exercise value,
+    //  the optional arguments_[1] is the condition restricting exercisable paths. The fuzzy
+    //  metadata mirrors CompNode_: eps_ carries the condition's ;eps option (-1 falls back
+    //  to the simulation smoothing width) and serves both condition and decision smoothing.
     struct NodeExercise_ : public Visitable_<ActNode_, NodeExercise_, VISITORS> {
         double eps_ = -1.0;
         SourceLocation_ source_;
     };
 
-    //	If
+    //  If
     struct NodeIf_ : public Visitable_<ActNode_, NodeIf_, VISITORS> {
         // -1 means no else branch; prefer HasElse() over testing firstElse_ == -1
         int firstElse_ = -1;
-        //	For fuzzy eval: indices of variables affected in statements, including nested
+        //  For fuzzy eval: indices of variables affected in statements, including nested
         Vector_<size_t> affectedVars_;
         Vector_<size_t> affectedVectors_;
-        //	Always true/false as per domain processor
+        //  Always true/false as per domain processor
         bool alwaysTrue_ = false;
         bool alwaysFalse_ = false;
 
@@ -233,10 +233,10 @@ namespace Dal::Script {
         [[nodiscard]] size_t LastTrueIndex() const { return HasElse() ? static_cast<size_t>(firstElse_) - 1 : arguments_.size() - 1; }
     };
 
-    //	Collection of statements
+    //  Collection of statements
     struct NodeCollect_ : public Visitable_<ActNode_, NodeCollect_, VISITORS> {};
 
-    //	Utilities
+    //  Utilities
 
     //  Downcast Node_ to concrete type, crashes if used on another Node_ type
 
@@ -264,7 +264,7 @@ namespace Dal::Script {
         top.arguments_[1] = std::move(rhs);
     }
 
-    //	Build binary concrete, and set its arguments_ to lhs and rhs
+    //  Build binary concrete, and set its arguments_ to lhs and rhs
     template <class NodeType_> std::unique_ptr<NodeType_> MakeBinary(ExprTree_& lhs, ExprTree_& rhs) {
         auto top = MakeNode<NodeType_>();
         SetBinaryArgs(*top, lhs, rhs);

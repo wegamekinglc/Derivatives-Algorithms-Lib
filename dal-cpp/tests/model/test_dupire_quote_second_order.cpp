@@ -99,7 +99,7 @@ namespace {
     }
 } // namespace
 
-TEST(DupireQuoteSecondOrderTest, CanonicalizesQuoteZeroButRetainsDirectionZero) {
+TEST(DupireQuoteSecondOrderTest, TestCanonicalizesQuoteZeroButRetainsDirectionZero) {
     const auto positive = Snapshot(false, false, 0.0);
     const auto negative = Snapshot(false, false, -0.0);
     const auto positivePlan = PrepareDupireEuropeanCallQuoteRisk(positive, Call(), {0.8, 81, 64});
@@ -129,7 +129,7 @@ TEST(DupireQuoteSecondOrderTest, CanonicalizesQuoteZeroButRetainsDirectionZero) 
     EXPECT_TRUE(std::signbit(negative.Inputs().quoteSpreads_(1, 0)));
 }
 
-TEST(DupireQuoteSecondOrderTest, RejectsSubnormalSpreadsBeforeRecordingWithOrWithoutDaz) {
+TEST(DupireQuoteSecondOrderTest, TestRejectsSubnormalSpreadsBeforeRecordingWithOrWithoutDaz) {
     const RestoreFloatingEnvironment_ restore;
     ASSERT_TRUE(restore.Saved());
     ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
@@ -168,7 +168,7 @@ TEST(DupireQuoteSecondOrderTest, RejectsSubnormalSpreadsBeforeRecordingWithOrWit
 #endif
 }
 
-TEST(DupireQuoteSecondOrderTest, RejectsOtherRoundingModesBeforeRecordingAndKeepsThePlan) {
+TEST(DupireQuoteSecondOrderTest, TestRejectsOtherRoundingModesBeforeRecordingAndKeepsThePlan) {
     const RestoreFloatingEnvironment_ restore;
     ASSERT_TRUE(restore.Saved());
     const auto snapshot = Snapshot();
@@ -199,7 +199,7 @@ TEST(DupireQuoteSecondOrderTest, RejectsOtherRoundingModesBeforeRecordingAndKeep
     }
 }
 
-TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreeks) {
+TEST(DupireQuoteSecondOrderTest, TestPublicEntryReturnsOwningPointwiseAndSharedGreeks) {
     const auto run = [](int rows) {
         const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
         auto axis = plan.InputAxis();
@@ -255,7 +255,7 @@ TEST(DupireQuoteSecondOrderTest, PublicEntryReturnsOwningPointwiseAndSharedGreek
     }
 }
 
-TEST(DupireQuoteSecondOrderTest, FixedSingleDirectionFitsReducedTapeBudget) {
+TEST(DupireQuoteSecondOrderTest, TestFixedSingleDirectionFitsReducedTapeBudget) {
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     Matrix_<> direction(1, 6, 0.0);
     direction(0, 3) = 1.0;
@@ -311,7 +311,7 @@ TEST(DupireQuoteSecondOrderTest, TestSharedRowsFitReducedGraphAcrossBlockAndTail
     }
 }
 
-TEST(DupireQuoteSecondOrderTest, ThomasRepeatsFactorsWithAnActiveBoundary) {
+TEST(DupireQuoteSecondOrderTest, TestThomasRepeatsFactorsWithAnActiveBoundary) {
     using namespace DupireSecondOrderDetail::Thomas;
     using Number = SecondOrderNumber_;
     const Vector_<> point{0.125, -0.25};
@@ -362,7 +362,7 @@ TEST(DupireQuoteSecondOrderTest, TestThomasDistinguishesLostTermsAtBinary64Spaci
     ASSERT_STREQ(SecondOrderDetail::LastSecondOrderProtection(), "Dupire Thomas derivative cancellation");
 }
 
-TEST(DupireQuoteSecondOrderTest, ThomasReplaysAnExactlyCancelledBoundaryTangent) {
+TEST(DupireQuoteSecondOrderTest, TestThomasReplaysAnExactlyCancelledBoundaryTangent) {
     using namespace DupireSecondOrderDetail::Thomas;
     using Number = SecondOrderNumber_;
     const auto value = EvaluateSecondOrder(
@@ -391,7 +391,7 @@ TEST(DupireQuoteSecondOrderTest, ThomasReplaysAnExactlyCancelledBoundaryTangent)
     EXPECT_STREQ(Tape::LastSecondOrderProtection(), "Dupire Thomas derivative cancellation");
 }
 
-TEST(DupireQuoteSecondOrderTest, ThomasTangentEliminationReplaysBeforeLosingTheProductResidual) {
+TEST(DupireQuoteSecondOrderTest, TestThomasTangentEliminationReplaysBeforeLosingTheProductResidual) {
     using namespace DupireSecondOrderDetail::Thomas;
     using Number = SecondOrderNumber_;
     constexpr double epsilon = 0x1p-27, coupling = 1.0 + epsilon;
@@ -456,7 +456,7 @@ namespace {
     }
 } // namespace
 
-TEST(DupireQuoteSecondOrderTest, ThomasBackSubstitutionAndBothTransposeSubstitutionsProtectResiduals) {
+TEST(DupireQuoteSecondOrderTest, TestThomasBackSubstitutionAndBothTransposeSubstitutionsProtectResiduals) {
     using namespace DupireSecondOrderDetail::Thomas;
     using Number = SecondOrderNumber_;
     constexpr double eps = 0x1p-27, coupling = 1.0 + eps;
@@ -501,7 +501,7 @@ TEST(DupireQuoteSecondOrderTest, ThomasBackSubstitutionAndBothTransposeSubstitut
     }
 }
 
-TEST(DupireQuoteSecondOrderTest, ThomasTransposeReplayPreservesAnOtherwiseZeroHessianProduct) {
+TEST(DupireQuoteSecondOrderTest, TestThomasTransposeReplayPreservesAnOtherwiseZeroHessianProduct) {
     using namespace DupireSecondOrderDetail::Thomas;
     using Number = SecondOrderNumber_;
     constexpr double eps = 0x1p-27, coupling = 1.0 + eps;
@@ -543,7 +543,7 @@ TEST(DupireQuoteSecondOrderTest, ThomasTransposeReplayPreservesAnOtherwiseZeroHe
     }
 }
 
-TEST(DupireQuoteSecondOrderTest, ThomasMatchesAllPrimalStepsAndPointwiseWork) {
+TEST(DupireQuoteSecondOrderTest, TestThomasMatchesAllPrimalStepsAndPointwiseWork) {
     using namespace DupireSecondOrderDetail;
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     const auto& kernel = PlanAccess_::Kernel(plan);
@@ -597,7 +597,7 @@ TEST(DupireQuoteSecondOrderTest, ThomasMatchesAllPrimalStepsAndPointwiseWork) {
     }
 }
 
-TEST(DupireQuoteSecondOrderTest, ThomasRangeProtectionAndBudgetRecovery) {
+TEST(DupireQuoteSecondOrderTest, TestThomasRangeProtectionAndBudgetRecovery) {
     using namespace DupireSecondOrderDetail;
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     const auto& kernel = PlanAccess_::Kernel(plan);
@@ -647,7 +647,7 @@ TEST(DupireQuoteSecondOrderTest, ThomasRangeProtectionAndBudgetRecovery) {
     EXPECT_EQ(evaluate(direction).Risk().Value(), kernel(nullptr, point));
 }
 
-TEST(DupireQuoteSecondOrderTest, ThomasChecksFiniteSeedScaleAndFixedPlanCancellation) {
+TEST(DupireQuoteSecondOrderTest, TestThomasChecksFiniteSeedScaleAndFixedPlanCancellation) {
     using namespace DupireSecondOrderDetail;
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     const double cancellation = -Reference::VEGA[3] / Reference::VEGA[2];
@@ -693,7 +693,7 @@ TEST(DupireQuoteSecondOrderTest, ThomasChecksFiniteSeedScaleAndFixedPlanCancella
     checkProtection(1.0, belowMinimum, 1, 1, "Dupire Thomas direction range");
 }
 
-TEST(DupireQuoteSecondOrderTest, RejectsNonregisteredInputsAndMisidentifiedAxesBeforeRecording) {
+TEST(DupireQuoteSecondOrderTest, TestRejectsNonregisteredInputsAndMisidentifiedAxesBeforeRecording) {
     const auto calibration = Snapshot();
     const auto call = Call();
     CheckValidation([&] { (void)PrepareDupireEuropeanCallQuoteRisk(Snapshot(true), call, {0.8, 81, 64}); }, Reason::OUTSIDE_DOMAIN, "quote:0");
@@ -720,7 +720,7 @@ TEST(DupireQuoteSecondOrderTest, RejectsNonregisteredInputsAndMisidentifiedAxesB
     CheckValidation([&] { (void)EvaluateDupireQuoteSecondOrder(plan, axis, directions); }, Reason::INVALID_INPUT, "column 0");
 }
 
-TEST(DupireQuoteSecondOrderTest, PrivateQualificationRejectsBadBoundaryAndUnresolvedMargins) {
+TEST(DupireQuoteSecondOrderTest, TestPrivateQualificationRejectsBadBoundaryAndUnresolvedMargins) {
     using namespace DupireSecondOrderDetail;
     const double epsilon = std::numeric_limits<double>::epsilon();
     CheckValidation([] { (void)Kernel_(120.0, 0.1); }, Reason::OUTSIDE_DOMAIN, "right discounted boundary margin is nonpositive at PDE time step 0");
@@ -751,7 +751,7 @@ namespace {
     }
 } // namespace
 
-TEST(DupireQuoteSecondOrderTest, IncludesBothCalibrationAndPricingCurvature) {
+TEST(DupireQuoteSecondOrderTest, TestIncludesBothCalibrationAndPricingCurvature) {
     using namespace DupireSecondOrderDetail;
     const auto plan = PrepareDupireEuropeanCallQuoteRisk(Snapshot(), Call(), {0.8, 81, 64});
     const auto& kernel = PlanAccess_::Kernel(plan);

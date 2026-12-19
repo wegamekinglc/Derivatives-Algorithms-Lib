@@ -95,12 +95,17 @@ if [[ $BUILD_PYTHON == true ]]; then
             else
                 uv venv "$venv_dir" --python ">=3.9,<3.15"
             fi
-        elif command -v python3 >/dev/null 2>&1; then
-            python3 "$compat_script" "${compat_args[@]}"
-            python3 -m venv "$venv_dir"
         else
-            echo "Python bindings requested, but neither uv nor python3 is available." >&2
-            exit 1
+            python_cmd=python3
+            if [[ $PYTHON_REQUESTED == true ]] && command -v "python$PYTHON_VERSION" >/dev/null 2>&1; then
+                python_cmd="python$PYTHON_VERSION"
+            fi
+            if ! command -v "$python_cmd" >/dev/null 2>&1; then
+                echo "Python bindings requested, but neither uv nor $python_cmd is available." >&2
+                exit 1
+            fi
+            "$python_cmd" "$compat_script" "${compat_args[@]}"
+            "$python_cmd" -m venv "$venv_dir"
         fi
     fi
     "$python_bin" "$compat_script" "${compat_args[@]}"

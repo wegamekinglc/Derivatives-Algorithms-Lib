@@ -1,7 +1,3 @@
-//
-// Created by dal-spec-writer on 2026/6/20.
-//
-
 #include <cmath>
 #include <iomanip>
 #include <iostream>

@@ -439,14 +439,14 @@ typedef struct _fmlainfo {
 typedef struct _mouseinfo
 {
 // input section
-HWND hwnd;		// window to get info on
-POINT pt;		// mouse position to get info on
+HWND hwnd;      // window to get info on
+POINT pt;       // mouse position to get info on
 
 // output section
-int dt;			// document(page) type
-int ht;			// hit test code
-int rw;			// row @ mouse (-1 if #n/a)
-int col;		// col @ mouse (-1 if #n/a)
+int dt;         // document(page) type
+int ht;         // hit test code
+int rw;         // row @ mouse (-1 if #n/a)
+int col;        // col @ mouse (-1 if #n/a)
 } MOUSEINFO;
 */
 

@@ -34,34 +34,34 @@ namespace Dal::Script {
 
         // Visitors
         void Visit(NodeIf_& node) {
-            //	Increase nested if level
+            //  Increase nested if level
             ++nestedIfLvl_;
             if (nestedIfLvl_ > maxNestedIfs_)
                 maxNestedIfs_ = nestedIfLvl_;
 
-            //	Put new element on the stack
+            //  Put new element on the stack
             varStack_.Push(std::set<size_t>());
             vectorStack_.Push(std::set<size_t>());
 
-            //	Visit arguments_, excluding condition
+            //  Visit arguments_, excluding condition
             for (size_t i = 1; i < node.arguments_.size(); ++i)
                 node.arguments_[i]->Accept(*this);
 
-            //	Copy the Top of the stack into the node
+            //  Copy the Top of the stack into the node
             node.affectedVars_.clear();
             copy(varStack_.Top().begin(), varStack_.Top().end(), back_inserter(node.affectedVars_));
             node.affectedVectors_.clear();
             copy(vectorStack_.Top().begin(), vectorStack_.Top().end(), back_inserter(node.affectedVectors_));
 
-            //	Pop
+            //  Pop
             varStack_.Pop();
             vectorStack_.Pop();
 
-            //	Decrease nested if level
+            //  Decrease nested if level
             --nestedIfLvl_;
 
-            //	If not out-most if, copy changed vars into the immediately outer if
-            //	Variables changed in a nested if are also changed in the encompassing if
+            //  If not out-most if, copy changed vars into the immediately outer if
+            //  Variables changed in a nested if are also changed in the encompassing if
             if (nestedIfLvl_) {
                 copy(node.affectedVars_.begin(), node.affectedVars_.end(), inserter(varStack_.Top(), varStack_.Top().end()));
                 copy(node.affectedVectors_.begin(), node.affectedVectors_.end(), inserter(vectorStack_.Top(), vectorStack_.Top().end()));
@@ -85,7 +85,7 @@ namespace Dal::Script {
         }
 
         void Visit(NodeVar_& node) {
-            //	Insert the var idx
+            //  Insert the var idx
             if (nestedIfLvl_)
                 varStack_.Top().insert(node.index_);
         }

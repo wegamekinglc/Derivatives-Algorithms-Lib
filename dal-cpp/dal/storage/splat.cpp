@@ -184,7 +184,7 @@ namespace Dal {
             const String_& operator()(const String_& s) const { return s; }
             const String_& operator()(std::monostate) const {
                 static const String_ EMPTY; return EMPTY;
-            }	// should only occur in the interior of a table
+            }   // should only occur in the interior of a table
             template<class T_> const String_& operator()(T_) const { THROW("Can't create a string from cell"); }
         };
         String_ ExtractString(const Cell_& src) {
@@ -195,7 +195,7 @@ namespace Dal {
         struct ExtractDate_ {
             Date_ operator()(const String_& s) const { return Date::FromString(s); }
             Date_ operator()(const Date_& dt) const { return dt; }
-            Date_ operator()(std::monostate) const { return Date_(); }	// should only occur in the interior of a table
+            Date_ operator()(std::monostate) const { return Date_(); }  // should only occur in the interior of a table
             template<class T_> Date_ operator()(T_) const { THROW("Can't create a date from cell"); }
         };
         Date_ ExtractDate(const Cell_& src) {
@@ -205,9 +205,9 @@ namespace Dal {
 
         struct ExtractDateTime_ {
             DateTime_ operator()(const String_& s) const { return DateTime::FromString(s); }
-            DateTime_ operator()(const Date_& dt) const { return DateTime_(dt, 0.0); }	// allow promotion
+            DateTime_ operator()(const Date_& dt) const { return DateTime_(dt, 0.0); }  // allow promotion
             DateTime_ operator()(const DateTime_& dt) const { return dt; }
-            DateTime_ operator()(std::monostate) const { return DateTime_(); }	// should only occur in the interior of a table
+            DateTime_ operator()(std::monostate) const { return DateTime_(); }  // should only occur in the interior of a table
             template<class T_> DateTime_ operator()(T_) const { THROW("Can't create a datetime from cell"); }
         };
         DateTime_ ExtractDateTime(const Cell_& src) {

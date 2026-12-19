@@ -12,7 +12,7 @@ using Dal::Date_;
 using Dal::DayBasis_;
 using Dal::DayBasis::Context_;
 
-TEST(DayBasisTest, TestAct_365F) {
+TEST(DayBasisTest, TestAct365F) {
     Date_ from(2008, 2, 1);
     Date_ to(2009, 5, 31);
 
@@ -28,7 +28,7 @@ TEST(DayBasisTest, TestBond) {
     ASSERT_NEAR(basis(from, to, nullptr), 1.33333, 1e-4);
 }
 
-TEST(DayBasisTest, TestAct_360) {
+TEST(DayBasisTest, TestAct360) {
     Date_ from(2008, 2, 1);
     Date_ to(2009, 5, 31);
 
@@ -36,7 +36,7 @@ TEST(DayBasisTest, TestAct_360) {
     ASSERT_NEAR(basis(from, to, nullptr), 1.34722, 1e-4);
 }
 
-TEST(DayBasisTest, TestAct_Act) {
+TEST(DayBasisTest, TestActAct) {
     Date_ from(2008, 2, 1);
     Date_ to(2009, 5, 31);
 
@@ -90,7 +90,7 @@ TEST(DayBasisTest, TestThirty360AliasesAgree) {
     ASSERT_STREQ(DayBasis_("30_360_US").String(), "THIRTY_360_US");
 }
 
-TEST(DayBasisTest, TestAct_365LAnnualCoupons) {
+TEST(DayBasisTest, TestAct365LAnnualCoupons) {
     const DayBasis_ basis("ACT_365L");
     const auto annual = [&basis](const Date_& from, const Date_& to) {
         const Context_ context(true, from, to, 12);
@@ -106,13 +106,13 @@ TEST(DayBasisTest, TestAct_365LAnnualCoupons) {
     ASSERT_NEAR(annual(Date_(2021, 1, 1), Date_(2025, 1, 1)), 1461.0 / 366.0, 1e-10);
 }
 
-TEST(DayBasisTest, TestAct_365LAnnualUsesNominalEnd) {
+TEST(DayBasisTest, TestAct365LAnnualUsesNominalEnd) {
     const DayBasis_ basis("ACT_365L");
     const Context_ context(true, Date_(2023, 6, 15), Date_(2024, 6, 15), 12);
     ASSERT_NEAR(basis(Date_(2023, 6, 15), Date_(2023, 12, 15), &context), 183.0 / 366.0, 1e-10);
 }
 
-TEST(DayBasisTest, TestAct_365LNonAnnualCoupons) {
+TEST(DayBasisTest, TestAct365LNonAnnualCoupons) {
     const DayBasis_ basis("ACT_365L");
     const Context_ leapEnd(false, Date_(2023, 12, 1), Date_(2024, 3, 1), 3);
     ASSERT_NEAR(basis(Date_(2023, 12, 1), Date_(2024, 3, 1), &leapEnd), 91.0 / 366.0, 1e-10);
@@ -121,7 +121,7 @@ TEST(DayBasisTest, TestAct_365LNonAnnualCoupons) {
     ASSERT_NEAR(basis(Date_(2024, 12, 1), Date_(2025, 3, 1), &plainEnd), 90.0 / 365.0, 1e-10);
 }
 
-TEST(DayBasisTest, TestAct_365LRequiresContext) {
+TEST(DayBasisTest, TestAct365LRequiresContext) {
     ASSERT_THROW(DayBasis_("ACT_365L")(Date_(2024, 1, 1), Date_(2024, 7, 1), nullptr), Dal::Exception_);
 }
 
@@ -142,7 +142,7 @@ TEST(DayBasisTest, TestYearBasedCountsNearUpperBound) {
     ASSERT_NEAR(DayBasis_("ACT_365L")(Date_(2148, 6, 5), to, &annual), 365.0 / 365.0, 1e-10);
 }
 
-TEST(DayBasisTest, TestAct_ActReversedPeriodsAreAntisymmetric) {
+TEST(DayBasisTest, TestActActReversedPeriodsAreAntisymmetric) {
     const DayBasis_ basis("ACT_ACT");
     // Reference values from QuantLib ActualActual(ISDA)
     ASSERT_NEAR(basis(Date_(2019, 1, 1), Date_(2015, 1, 1), nullptr), -4.0, 1e-12);

@@ -97,10 +97,10 @@ TEST(AADWeightedRootTest, TestInvalidWeightsRejectBeforeRecording) {
     recording.StartRecording();
     const Vector_<Number_> outputs = {x};
     const auto before = Tape()->nodes_.End();
-    ASSERT_THROW(WeightedPayoffRoot({}, {}), Exception_);
+    ASSERT_THROW((void)WeightedPayoffRoot({}, {}), Exception_);
     const Vector_<Vector_<double>> invalid = {{}, {1.0, 2.0}, {std::numeric_limits<double>::quiet_NaN()}, {std::numeric_limits<double>::infinity()}};
     for (const auto& weights : invalid) {
-        ASSERT_THROW(WeightedPayoffRoot(outputs, weights), Exception_);
+        ASSERT_THROW((void)WeightedPayoffRoot(outputs, weights), Exception_);
         ASSERT_TRUE(Tape()->nodes_.End() == before);
     }
 }
@@ -113,7 +113,7 @@ TEST(AADWeightedRootTest, TestZeroWeightStillRejectsNonfiniteComponent) {
     for (const double invalid : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
         const Vector_<Number_> outputs = {x, Number_(invalid)};
         const auto before = Tape()->nodes_.End();
-        ASSERT_THROW(WeightedPayoffRoot(outputs, {1.0, 0.0}), Exception_);
+        ASSERT_THROW((void)WeightedPayoffRoot(outputs, {1.0, 0.0}), Exception_);
         ASSERT_TRUE(Tape()->nodes_.End() == before);
     }
 }
@@ -125,7 +125,7 @@ TEST(AADWeightedRootTest, TestOverflowRejectsAndSuffixRestoreRecovers) {
     recording.StartRecording();
     const auto checkpoint = recording.MakeCheckpoint();
     const double maximum = std::numeric_limits<double>::max();
-    ASSERT_THROW(WeightedPayoffRoot({Number_(maximum), Number_(maximum)}, {1.0, 1.0}), Exception_);
+    ASSERT_THROW((void)WeightedPayoffRoot({Number_(maximum), Number_(maximum)}, {1.0, 1.0}), Exception_);
     recording.Restore(checkpoint);
     Number_ root = WeightedPayoffRoot({x}, {1.0});
     ASSERT_DOUBLE_EQ(Value(root), 2.0);

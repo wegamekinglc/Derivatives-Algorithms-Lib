@@ -207,14 +207,11 @@ namespace Dal {
             Vector_<XccyCashflowPlan_> plans_;
             Vector_<> marketRates_;
             // The domestic/foreign blocks depend only on each plan's conventions.
-            // Build each numeric family lazily so a finite-difference calibration
-            // does not pay for AAD blocks (and vice versa).
-            mutable Vector_<TypedBlockStorage_<double>> domesticBlocks_;
-            mutable Vector_<TypedBlockStorage_<double>> foreignBlocks_;
-            mutable Vector_<TypedBlockStorage_<AAD::Number_>> domesticAadBlocks_;
-            mutable Vector_<TypedBlockStorage_<AAD::Number_>> foreignAadBlocks_;
-            mutable bool doubleBlocksBuilt_ = false;
-            mutable bool aadBlocksBuilt_ = false;
+            // Build each numeric family once, omitting AAD storage for bumped Jacobians.
+            Vector_<TypedBlockStorage_<double>> domesticBlocks_;
+            Vector_<TypedBlockStorage_<double>> foreignBlocks_;
+            Vector_<TypedBlockStorage_<AAD::Number_>> domesticAadBlocks_;
+            Vector_<TypedBlockStorage_<AAD::Number_>> foreignAadBlocks_;
             CurveDefinition_ basisDefinition_;
             CurveJacobianMode_ jacobianMode_;
             double bumpSize_;
@@ -228,20 +225,6 @@ namespace Dal {
                     const auto& convention = plan.config_.convention_;
                     domestic.push_back(BuildTypedBlock<T_>(*domesticBlock_, convention.domesticIndex_));
                     foreign.push_back(BuildTypedBlock<T_>(*foreignBlock_, convention.foreignIndex_));
-                }
-            }
-
-            template <class T_> void EnsureBlocks() const {
-                if constexpr (std::is_same_v<T_, double>) {
-                    if (doubleBlocksBuilt_)
-                        return;
-                    BuildBlocks(domesticBlocks_, foreignBlocks_);
-                    doubleBlocksBuilt_ = true;
-                } else {
-                    if (aadBlocksBuilt_)
-                        return;
-                    BuildBlocks(domesticAadBlocks_, foreignAadBlocks_);
-                    aadBlocksBuilt_ = true;
                 }
             }
 
@@ -260,7 +243,6 @@ namespace Dal {
             }
 
             template <class T_> Vector_<T_> Residuals(const Vector_<T_>& parameters) const {
-                EnsureBlocks<T_>();
                 const auto basis = BuildDiscountCurveT<T_>(basisDefinition_, parameters);
                 Vector_<T_> result(plans_.size());
                 for (int i = 0; i < static_cast<int>(plans_.size()); ++i) {
@@ -294,11 +276,14 @@ namespace Dal {
                   domesticBlock_(spec.domesticCurveBlock_), foreignBlock_(spec.foreignCurveBlock_), fxSpot_(spec.fxSpot_), fixings_(fixings),
                   plans_(plans), basisDefinition_(basisDefinition), jacobianMode_(jacobianMode),
                   bumpSize_(spec.solveMode_ == CurveSolveMode_::Value_::EXACT ? 1.0e-6 : 1.0e-4),
-                  fdScheme_(spec.solveMode_ == CurveSolveMode_::Value_::EXACT ? FdScheme_::CENTRAL : FdScheme_::FORWARD),
+                  fdScheme_(spec.solveMode_ == CurveSolveMode_::Value_::EXACT ? FdScheme_::Value_::CENTRAL : FdScheme_::Value_::FORWARD),
                   evaluationCount_(evaluationCount) {
                 marketRates_.reserve(spec.instruments_.size());
                 for (const auto& instrument : spec.instruments_)
                     marketRates_.push_back(instrument->MarketRate());
+                BuildBlocks<double>(domesticBlocks_, foreignBlocks_);
+                if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC)
+                    BuildBlocks<AAD::Number_>(domesticAadBlocks_, foreignAadBlocks_);
             }
 
             [[nodiscard]] double BumpSize() const override { return bumpSize_; }
