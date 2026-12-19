@@ -59,6 +59,7 @@ set(DAL_EXAMPLE_TARGETS
     meeting_turn_fit
     rate_portfolio_pnl
     ccp_basis
+    quote_hedge
     asset_collateral
     xccy_cash_collateral
     xccy_cash_switch

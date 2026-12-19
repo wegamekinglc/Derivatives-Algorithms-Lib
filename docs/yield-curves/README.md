@@ -27,6 +27,8 @@ Examples use C++ unless a guide explicitly points to the dedicated
     settlement cash and signed contributions from changes in market rates.
 12. [CCP basis and initial margin](ccp-basis.md) — separate quote, discount
     and projection effects and solve for the break-even fixed rate spread.
+13. [Hedge a portfolio of quote sensitivities](quote-hedge.md) — choose bounded
+    hedge quantities and measure the remaining risk by quote and by group.
 
 For exchange settlement, see [overnight futures](overnight-futures.md).
 The example recovers a forward from price points and computes variation

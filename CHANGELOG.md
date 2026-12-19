@@ -18,6 +18,8 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-20
 
+- [Hedge a portfolio of quote sensitivities](docs/yield-curves/quote-hedge.md)
+  with grouped risks, quantity bounds and AADET derivatives for stable solutions.
 - [Explain CCP basis](docs/yield-curves/ccp-basis.md) with separate discount and
   projection curves, initial margin funding costs and scripted AADET sensitivities.
 
