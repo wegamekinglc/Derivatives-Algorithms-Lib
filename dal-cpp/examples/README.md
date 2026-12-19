@@ -13,6 +13,7 @@ Structured payoffs and their script representation, pricing and sensitivities.
 | [autocallables](products/autocallables/)                 | `autocallables` (builds ten)  | Ten structures with double prices, AAD Greeks and selected second-order risk |
 | [average_option_script](products/average_option_script/) | `average_option_script`       | Arithmetic-average call: conditional quadrature, Monte Carlo and AAD |
 | [basket_mc](products/basket_mc/)                         | `basket_mc`                   | Two-asset basket call and a conditional Black reference              |
+| [fixing_window](products/fixing_window/)                 | `fixing_window`               | Scheduled extrema, collars and a missing daily observation           |
 | [bermudan_swaption](products/bermudan_swaption/)         | `bermudan_swaption`            | Physically settled European and Bermudan payer swaptions under GSR    |
 | [digital](products/digital/)                             | `digital`                     | Digital option pricing and sensitivities                             |
 | [script](products/script/)                               | `script`                      | Scripted product definition and evaluation                           |
@@ -48,12 +49,16 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 | [quote_risk](curves/quote_risk/)                                       | `quote_risk`                    | Single-curve quote risk and coordinate reporting                          |
 | [strict_curve_routing](curves/strict_curve_routing/)                   | `strict_curve_routing`          | Explicit USD and EUR routes, script par spread and native AAD             |
 | [term_projection_keys](curves/term_projection_keys/)                   | `term_projection_keys`          | Two USD 3M indices, collateral agreements, script pricing and quote DV01   |
+| [meeting_turns](curves/meeting_turns/)                                 | `meeting_turns`                 | Meeting dates, year-end spreads and scripted AADET parameter risk         |
+| [meeting_turn_fit](curves/meeting_turn_fit/)                           | `meeting_turn_fit`              | Joint fit of meeting dates and temporary spreads with AADET quote risk    |
+| [rate_portfolio_pnl](curves/rate_portfolio_pnl/)                       | `rate_portfolio_pnl`            | Two closing marks, settlement cash and AADET quote attribution            |
 | [underdetermined](curves/underdetermined/)                             | `underdetermined`               | Yield-curve calibration with underdetermined search                       |
 | [asset_collateral](curves/asset_collateral/)                           | `asset_collateral`              | Single-asset collateral, delayed script payments and AADET sensitivities  |
 | [xccy_cash_collateral](curves/xccy_cash_collateral/)                   | `xccy_cash_collateral`          | Compare GBP and USD collateral with script payments and AADET deltas    |
 | [xccy_cash_switch](curves/xccy_cash_switch/)                           | `xccy_cash_switch`              | Scheduled collateral changes, FX forwards and four AADET curve risks      |
 | [xccy_rfr](curves/xccy_rfr/)                                           | `xccy_rfr`                      | Two overnight calendars, payment-date FX and scripted AADET sensitivities |
 | [xccy_rfr_reset](curves/xccy_rfr_reset/)                               | `xccy_rfr_reset`                | FX resets, overnight observation weights and AADET spot and spread risk |
+| [xccy_rfr_calibration](curves/xccy_rfr_calibration/)                   | `xccy_rfr_calibration`          | Fit foreign discounts and compare AADET quote risk with bump and refit |
 | [xccy_curve_calibration](curves/xccy_curve_calibration/)               | `xccy_curve_calibration`        | Staged cross-currency basis calibration                                   |
 | [xccy_mtm_calibration](curves/xccy_mtm_calibration/)                   | `xccy_mtm_calibration`          | Joint domestic, foreign and resettable cross-currency calibration         |
 | [xccy_mtm_principal](curves/xccy_mtm_principal/)                       | `xccy_mtm_principal`            | Rolling principal exchanges and native versus script PV                  |

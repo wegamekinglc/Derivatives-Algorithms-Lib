@@ -55,11 +55,15 @@ set(DAL_EXAMPLE_TARGETS
     quote_risk
     strict_curve_routing
     term_projection_keys
+    meeting_turns
+    meeting_turn_fit
+    rate_portfolio_pnl
     asset_collateral
     xccy_cash_collateral
     xccy_cash_switch
     xccy_rfr
     xccy_rfr_reset
+    xccy_rfr_calibration
     xccy_curve_calibration
     xccy_mtm_calibration
     xccy_mtm_principal
@@ -67,6 +71,7 @@ set(DAL_EXAMPLE_TARGETS
     american_put_mc
     average_option_script
     basket_mc
+    fixing_window
     bermudan_swaption
     european_mc
     european_fd

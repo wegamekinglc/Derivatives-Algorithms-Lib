@@ -30,10 +30,15 @@ internal static class Rates
             dates.Select((d, i) => dfs[i] * Math.Exp(-shift * (node < 0 || node == i ? 1 : 0) * Dc.YearFraction(today, d))).ToArray(),
             CurveInterpolation.LogLinearDiscount);
         var baseCurve = Curve();
-        if (operation == "discount")
+        if (operation is "discount" or "payment")
         {
             var queries = Program.Dates(fixture.GetProperty("queries")); // nosemgrep: codacy.csharp.security.null-dereference
-            return () => queries.Select(d => baseCurve.DiscountFactor(d)).ToArray();
+            if (operation == "discount")
+            {
+                return () => queries.Select(d => baseCurve.DiscountFactor(d)).ToArray();
+            }
+            var kind = workload.GetProperty("kind").GetString();
+            return PreparePayments(baseCurve, queries, kind, workload.GetProperty("size").GetInt32());
         }
         var terms = fixture.GetProperty("trades").EnumerateArray().ToArray(); // nosemgrep: codacy.csharp.security.null-dereference
         var instruments = terms.Select(Trade).ToArray();
@@ -46,6 +51,46 @@ internal static class Rates
             return () => terms.Select(t => Trade(t).Npv(baseCurve)).ToArray();
         }
         return PrepareRisk(inputs, operation, instruments, Curve, dates.Length); // nosemgrep: codacy.csharp.security.null-dereference
+    }
+
+    private static int DatesPerPayment(string? kind) => kind switch
+    {
+        "fixed" => 1,
+        "term" or "delay" => 3,
+        _ => throw new InvalidOperationException("Invalid payment kind")
+    };
+
+    private static Func<double[]> PreparePayments(IYieldCurve curve, DateOnly[] dates, string? kind, int count)
+    {
+        if (curve == null)
+        {
+            throw new ArgumentNullException(nameof(curve));
+        }
+        if (dates == null)
+        {
+            throw new ArgumentNullException(nameof(dates));
+        }
+        if (dates.Length != checked(count * DatesPerPayment(kind)))
+        {
+            throw new InvalidOperationException("Invalid payment schedule");
+        }
+        if (kind == "fixed")
+        {
+            return () => dates.Select(date => 91.0 * curve.DiscountFactor(date)).ToArray();
+        }
+        bool delay = kind == "delay";
+        return () =>
+        {
+            var values = new double[count];
+            for (int i = 0; i < count; ++i)
+            {
+                double start = curve.DiscountFactor(dates[3 * i]);
+                double end = curve.DiscountFactor(dates[3 * i + 1]);
+                double payment = curve.DiscountFactor(dates[3 * i + 2]);
+                values[i] = (start / end - 1.0) * (delay ? payment - end : payment);
+            }
+            return values;
+        };
     }
 
     private static Func<double[]> PrepareRisk(JsonElement inputs, string operation, VanillaSwap[] instruments,

@@ -18,6 +18,16 @@ TIMES = [(date - TODAY).days / 365 for date in NODES]
 LOG_DFS = [-(0.02 + 0.0005 * i) * t for i, t in enumerate(TIMES)]
 BUMP = 1e-4
 NODE_BUMP = 1e-6
+PAYMENT_CASES = {
+    "known_payment_pv": "fixed",
+    "term_coupon_pv": "term",
+    "term_coupon_delay_change": "delay",
+}
+PAYMENT_NOTE = (
+    "Payment cases time prebuilt curve queries, coupon arithmetic and output allocation. "
+    "A fixed payment of 91 and a unit-notional 91-day forward coupon settle two days after accrual ends. "
+    "The delay change is delayed PV less same-day PV."
+)
 RISK_METHODS = {
     "dal": "reverse AAD",
     "quantlib": "central finite difference",
@@ -32,6 +42,13 @@ PYTHON_CONVENTIONS = {
     "adjustment": "unadjusted",
     "fixed_and_float_frequency_months": 12,
     "payment_and_fixing_lag_days": 0,
+    "payment_cases": {
+        "schedule": "unadjusted 91-day accrual, payment two days after accrual end",
+        "fixed": "known amount 91 per payment",
+        "term": "unit notional, simple ACT/365F forward times accrual",
+        "delay": "delayed term coupon PV less same-day settlement PV",
+        "boundary": "prebuilt curve and dates, timed discount queries, payoff arithmetic and output lists",
+    },
     "interpolation": "log-linear discount factors",
     "discount_and_forecast": "same curve",
     "risk": "(PV(zero + 1bp) - PV(zero - 1bp)) / 2",
@@ -66,7 +83,24 @@ CONVENTIONS = dict(
 )
 
 
-def cases(smoke=False):
+def payment_profile(report):
+    selected = set(report.get("case", ()))
+    return bool(selected.intersection(PAYMENT_CASES)) and selected.issubset({"discount_queries", *PAYMENT_CASES})
+
+
+def cases(smoke=False, case_names=None):
+    inventory = default_cases(smoke)
+    if not case_names:
+        return inventory
+    selected = set(case_names)
+    inventory.extend(
+        dict(name=name, operation="payment", kind=kind, size=4 if smoke else 4096)
+        for name, kind in PAYMENT_CASES.items()
+    )
+    return [case for case in inventory if case["name"] in selected]
+
+
+def default_cases(smoke):
     result = [{"name": "discount_queries", "operation": "discount", "size": 4096}]
     for operation in (
         "pv",
@@ -115,6 +149,28 @@ def unsupported_reason(backend, case):
 def queries(size):
     # Distinct dates, including off-node dates, in a deterministic permuted order.
     return [TODAY + timedelta(days=1 + (i * 1777) % 7665) for i in range(size)]
+
+
+def payment_dates(case):
+    offsets = (93,) if case["kind"] == "fixed" else (0, 91, 93)
+    return [
+        TODAY + timedelta(days=1 + (i * 1777) % 7500 + offset)
+        for i in range(case["size"])
+        for offset in offsets
+    ]
+
+
+def payment_expected(case):
+    dates = payment_dates(case)
+    if case["kind"] == "fixed":
+        return [91.0 * discount(pay) for pay in dates]
+    result = []
+    for start, end, pay in zip(dates[::3], dates[1::3], dates[2::3]):
+        # Value at the accrual end by telescoping, then roll to the payment date.
+        on_time = discount(start) - discount(end)
+        delayed = on_time * discount(pay) / discount(end)
+        result.append(delayed - on_time if case["kind"] == "delay" else delayed)
+    return result
 
 
 def trades(size):
@@ -200,7 +256,7 @@ def tolerance(case, backend=None):
         return option_scenarios.tolerance(case)
     if case["operation"] == "calibration":
         return 2e-8
-    return {"discount": 2e-12, "node_dv01": 2e-6}.get(case["operation"], 2e-7)
+    return {"discount": 2e-12, "payment": 2e-12, "node_dv01": 2e-6}.get(case["operation"], 2e-7)
 
 
 def expected(case):
@@ -214,6 +270,8 @@ def expected(case):
 
 
 def rate_expected(case):
+    if case["operation"] == "payment":
+        return payment_expected(case)
     if case["operation"] == "discount":
         return [discount(date) for date in queries(case["size"])]
     if case["operation"] == "market_update_pv":

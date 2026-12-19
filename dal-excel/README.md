@@ -5,6 +5,11 @@
 products, models, Monte Carlo valuation, random generation, calendars,
 interpolation, curve calibration, and repository management.
 
+The [valuation workbook](examples/015.valuation_lab.xlsx) includes five
+live XLL sheets and two formula-based checks. The
+[walkthrough (中文)](../docs/valuation-examples.zh-CN.md) connects each sheet
+to its C++ and Python examples.
+
 ## Build
 
 Run the Windows preset from an x64 Visual Studio 2022 or 2026 developer shell with Ninja available.

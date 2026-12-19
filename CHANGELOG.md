@@ -18,6 +18,14 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-19
 
+- [Explain term portfolio P&L](docs/yield-curves/rate-portfolio-pnl.md) across
+  two closes using synthetic forward quotes, published fixings and scripted AADET risk.
+- [Fit meeting dates and year-end spreads jointly](docs/yield-curves/meeting-turn-fit.md)
+  to single-period overnight and term rates and compute scripted AADET quote risk.
+- Model [meeting dates and year-end turns](docs/yield-curves/meeting-turns.md)
+  with named forward levels, temporary spreads and AADET risk on scripted coupons.
+- Fit [foreign discount curves to overnight cross-currency par spreads](docs/ccy-curves/rfr-calibration.md)
+  and propagate scripted prices back to the market quotes with AADET.
 - Price [resettable and mark-to-market overnight cross-currency swaps](docs/ccy-curves/compounded-rfr-xccy.md)
   with independent lookback, observation shift and lockout rules, script replay and AADET risk.
 

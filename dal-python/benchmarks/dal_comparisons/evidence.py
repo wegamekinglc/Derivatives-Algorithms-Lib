@@ -100,10 +100,7 @@ def check_report(report, backend, smoke, hashes, case_names=None):
     )
     conventions = CONVENTIONS if backend == "infine" else PYTHON_CONVENTIONS
     require(report["conventions"] == conventions, "comparison conventions changed")
-    inventory = cases(smoke)
-    if case_names:
-        selected = set(case_names)
-        inventory = [case for case in inventory if case["name"] in selected]
+    inventory = cases(smoke, case_names)
     require(
         [row["name"] for row in report["results"]]
         == [case["name"] for case in inventory],

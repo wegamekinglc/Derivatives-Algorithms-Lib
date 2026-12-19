@@ -15,6 +15,11 @@ for legal seeds, zero dimensions, path positions and failure behavior.
 
 ## Pricing methods and ordered shocks
 
+Open the [valuation workbook](../../dal-excel/examples/015.valuation_lab.xlsx)
+with the XLL loaded. Engines, Settlement, Orders, Policy and Delivery call
+the add-in. Controls and Window use spreadsheet formulas alone. See the
+[walkthrough (中文)](../valuation-examples.zh-CN.md) for expected values.
+
 Use these worksheet functions with existing model, rate market and IRS
 handles. The [pricing rules](../public-api.md#choosing-a-pricing-method)
 and [scenario rules](../public-api.md#portfolio-changes-under-market-shocks)

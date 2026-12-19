@@ -8,6 +8,8 @@ the dedicated Python and Excel chapters, examples use C++ by default.
 
 - [Installation](installation.md) — build profiles, staged installs, and package setup.
 - [Architecture](architecture.md) — component boundaries and valuation flows.
+- [Valuation examples (中文)](valuation-examples.zh-CN.md) reproduces pricing and risk results in C++, Python and Excel.
+- [Payment benchmarks (中文)](valuation-comparisons.zh-CN.md) compares known and floating payments across DAL, QuantLib, rateslib and InFine.
 - [Hyer’s *Derivatives Algorithms, Volume 1* and DAL (中文)](hyer-bones-vs-dal.zh-CN.md) compares
   the book’s design with DAL and shows how to reproduce the pricing and risk checks.
 - [C++ public API](public-api.md) — facade headers, construction, pricing, and risk.
@@ -85,12 +87,20 @@ core GSR Monte Carlo opt-in, recording ownership and memory limits.
 
 The [PTIRDS replication note](yield-curves/ptirds-replication.md) compares
 supported curve behavior with an external benchmark.
+The [meeting date and year-end example](yield-curves/meeting-turns.md) shows
+how a temporary spread affects both discounting and term projection.
+The [joint event curve fit](yield-curves/meeting-turn-fit.md) recovers
+the same rates from market quotes and checks risk by refitting.
+The [portfolio P&L example](yield-curves/rate-portfolio-pnl.md) separates
+a change in the curve grid from published fixings and market moves.
 The [noncash collateral guide](yield-curves/asset-collateral.md) prices a delayed
 script payment and checks its rate and gearing sensitivities.
 The [cash collateral schedule](ccy-curves/scheduled-collateral.md) shows when
 risk transfers between two agreements on a cross-currency swap.
 The [dual overnight swap example](ccy-curves/compounded-rfr-xccy.md) traces
 independent fixing calendars, overnight weights, FX resets and scripted curve risk.
+The [RFR calibration example](ccy-curves/rfr-calibration.md) recovers foreign
+discounts from par spreads and checks quote sensitivities by refitting.
 
 ## Documentation Conventions
 
