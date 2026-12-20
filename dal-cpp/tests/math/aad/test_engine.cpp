@@ -77,6 +77,29 @@ TEST(AadEngineTest, TestJitRegistersAndPrimalReusePreserveReverseInputsAndGuards
     }
 }
 
+TEST(AadEngineTest, TestJitExpAndLogPreserveDistinctPathLanes) {
+    using namespace AAD::Jit;
+    if (!Available())
+        GTEST_SKIP();
+    Graph_ graph{1, 1};
+    const auto x = graph.Input(0), shock = graph.Input(1);
+    graph.root_ = (Exp(x + shock) + Log(x - shock)).slot_;
+    const auto kernel = Compile(graph);
+    std::vector<Pack_> space(kernel.workspacePacks_);
+    space[0].fill(2.0);
+    const Pack_ shocks{-2.0, -1.0, 0.25, 1.5};
+    space[1] = shocks;
+    space[kernel.primalPacks_ + graph.Seed()].fill(1.0);
+    kernel.Prepare(space.data());
+    kernel.run_(space.data());
+    for (size_t lane = 0; lane < shocks.size(); ++lane) {
+        const double growth = std::exp(2.0 + shocks[lane]);
+        const double divisor = 2.0 - shocks[lane];
+        ASSERT_DOUBLE_EQ(space[kernel.payoff_][lane], growth + std::log(divisor)) << lane;
+        ASSERT_DOUBLE_EQ(space[kernel.primalPacks_][lane], growth + 1.0 / divisor) << lane;
+    }
+}
+
 TEST(AadEngineTest, TestJitAdditionChainHasBoundedWorkspace) {
     using namespace AAD::Jit;
     if (!Available())

@@ -12,15 +12,6 @@
 namespace Dal::AAD::Jit {
 #ifdef DAL_AAD_JIT_X64
     namespace {
-        // System V passes a YMM argument and result. Keep the AVX2 requirement local to packed helpers.
-        template <bool LOG_> __attribute__((target("avx2"))) __m256d Unary(__m256d x) {
-            Pack_ values;
-            _mm256_storeu_pd(values.data(), x);
-            for (auto& v : values)
-                v = LOG_ ? std::log(v) : std::exp(v);
-            return _mm256_loadu_pd(values.data());
-        }
-
         __attribute__((target("avx2"))) __m256d NonFinite(__m256d value) {
             const auto magnitude = _mm256_andnot_pd(_mm256_set1_pd(-0.0), value);
             return _mm256_cmp_pd(magnitude, _mm256_set1_pd(std::numeric_limits<double>::infinity()), _CMP_NLT_UQ);
@@ -260,7 +251,7 @@ namespace Dal::AAD::Jit {
             }
 
             void ForwardUnary(Op_ op) {
-                mov(rax, reinterpret_cast<uintptr_t>(op == Op_::EXP ? &Unary<false> : &Unary<true>));
+                mov(rax, UnaryAddress(op));
                 call(rax);
             }
 

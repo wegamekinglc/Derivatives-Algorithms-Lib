@@ -150,6 +150,10 @@ if(DAL_ENABLE_AAD_JIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PR
     set_source_files_properties(dal/math/aad/jit.cpp dal/math/aad/tapejit.cpp PROPERTIES
         COMPILE_DEFINITIONS DAL_AAD_JIT_X64
         INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/externals/xbyak")
+    # Clang selects the calling convention for YMM arguments from the translation unit's target.
+    set_source_files_properties(dal/math/aad/jitmathavx2.cpp PROPERTIES
+        COMPILE_DEFINITIONS DAL_AAD_JIT_X64
+        COMPILE_OPTIONS "-mavx2")
     message(STATUS "AAD JIT: x86-64 with runtime AVX2 detection")
 else()
     message(STATUS "AAD JIT unavailable: using AADET")

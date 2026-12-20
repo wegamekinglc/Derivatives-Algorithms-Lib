@@ -145,6 +145,9 @@ namespace Dal::AAD::Jit {
         void Validate(const Pack_* space, size_t lanes) const;
     };
 
+#ifdef DAL_AAD_JIT_X64
+    [[nodiscard]] std::uintptr_t UnaryAddress(Op_ op);
+#endif
     [[nodiscard]] bool Available();
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
 } // namespace Dal::AAD::Jit
