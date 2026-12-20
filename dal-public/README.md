@@ -177,11 +177,26 @@ schedule/source construction is outside that timer. See
 [timing and memory limits](benchmarks/README.md).
 
 Public tests register `ScriptApiConsumer` for legacy and typed calls.
-Core examples register `ScriptSettingsExample` independently. For standalone
-public tests against installed core, supply Google Test, RapidJSON, matching
-curve fixtures, the quote-risk fixture source and the script observer headers.
-Disabling public tests removes these requirements.
-See [standalone setup](../docs/installation.md#standalone-public-facade-and-test-dependencies).
+Core examples register `ScriptSettingsExample` independently.
+
+### Standalone builds
+
+Building the facade against a matching installed `DAL::cpp` always requires
+RapidJSON. `DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR` must point to the directory
+containing `rapidjson/document.h`.
+
+- **`DAL_PUBLIC_BUILD_TESTS=OFF`** — With those dependencies, you can build
+  the library from a copy of `dal-public/` alone. Leave examples and benchmarks
+  off. CMake skips Google Test, test fixtures and repository test scripts.
+- **`DAL_PUBLIC_BUILD_TESTS=ON` (default)** — Use a full checkout and supply
+  Google Test. The tests look up RapidJSON separately through
+  `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR`, which can point to the same headers.
+  They also use core curve and script fixtures, the quote-risk fixture source
+  and script observer headers. Relative paths to the
+  [basket fixture](../dal-cpp/tests/script/xccymcbasketfixture.hpp) and
+  [boundary test](../tests/binding-boundary/run.cmake) require the repository layout.
+
+See the [standalone commands and CMake variables](../docs/installation.md#standalone-public-facade-and-test-dependencies).
 
 ## Bindings
 

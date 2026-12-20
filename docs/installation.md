@@ -402,21 +402,43 @@ core and the public sources must be from compatible revisions and use matching
 compiler/runtime settings. The public facade exposes core types and does not
 isolate their ABI.
 
-From a full checkout with the core staged under `build/stage/core-dev` and an
-installed Google Test package:
+Building the library always requires RapidJSON. [CMake](../dal-public/CMakeLists.txt)
+searches for `rapidjson/document.h` using `dal-cpp/externals/rapidjson/include`
+as a hint. If needed, set `DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR` to the directory
+containing that header path. This include directory is private to the library.
+
+**Library only (`DAL_PUBLIC_BUILD_TESTS=OFF`).** A copy of `dal-public/`
+with its original directory name is sufficient alongside the installed core
+and RapidJSON headers. Run from its parent directory, replacing the two
+dependency paths with local paths. This skips Google Test, the separate
+test RapidJSON lookup, shared test fixtures and repository test scripts.
 
 ```bash
-cmake -S dal-public -B build/public-standalone \
+cmake -S dal-public -B build/public-library -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_PREFIX_PATH=/path/to/core/install" \
+  "-DDAL_PUBLIC_RAPIDJSON_INCLUDE_DIR=/path/to/rapidjson/include" \
+  -DDAL_PUBLIC_BUILD_TESTS=OFF -DDAL_PUBLIC_BUILD_EXAMPLES=OFF \
+  -DDAL_PUBLIC_BUILD_BENCHMARKS=OFF
+cmake --build build/public-library --parallel
+```
+
+**With tests (`DAL_PUBLIC_BUILD_TESTS=ON`, the default).** Run from the
+root of a full checkout with submodules initialized, the matching core staged
+under `build/stage/core-dev` and a compatible Google Test package installed.
+Replace the Google Test prefix with its local installation path.
+
+```bash
+cmake -S dal-public -B build/public-standalone -DCMAKE_BUILD_TYPE=Release \
   "-DCMAKE_PREFIX_PATH=$PWD/build/stage/core-dev;/path/to/gtest/install" \
   -DDAL_PUBLIC_BUILD_TESTS=ON
 cmake --build build/public-standalone --parallel
 ctest --test-dir build/public-standalone --output-on-failure
 ```
 
-Replace the Google Test prefix with a compatible local installation. Public
-tests use `GTest::gtest_main` from that package unless the workspace already
-provides Google Test targets. They also require two private include locations,
-a shared quote-risk fixture source, and a shared script observer directory:
+The standalone tests require `GTest::gtest_main` and the four inputs below.
+The tests look up RapidJSON separately. For a custom RapidJSON location,
+point both `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR` and
+`DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR` at the same directory.
 
 | CMake variable                              | Required content                                           | Full-checkout hint                    |
 |---------------------------------------------|------------------------------------------------------------|---------------------------------------|
@@ -425,15 +447,13 @@ a shared quote-risk fixture source, and a shared script observer directory:
 | `DAL_PUBLIC_TEST_QUOTE_RISK_FIXTURE_SOURCE` | `quoteriskbenchfixtures.cpp`                               | `dal-cpp/benchmarks/rate_risk_perf`   |
 | `DAL_PUBLIC_TEST_SUPPORT_DIR`               | `script_test_observers.hpp`                                | `dal-cpp/test-support`                |
 
-In a detached public-source build, supply these as explicit `-D...=/path/...`
-arguments using RapidJSON headers and the matching core curve-test fixture,
-quote-risk fixture, and test-support directories. They are test sources, not part
-of the installed DAL headers.
-Configuration fails with the relevant variable when a required include
-location is missing. Public test include directories and Google Test linkage
-are private to `dal_public_tests`; `DAL::cpp` and `DAL::public` exports do not
-require them. With `DAL_PUBLIC_BUILD_TESTS=OFF`, these test dependencies are
-neither discovered nor required.
+For `DAL_PUBLIC_TEST_QUOTE_RISK_FIXTURE_SOURCE`, supply the full path to the
+source file. The other three variables take directories. Even with all four
+set, a copy of `dal-public/` alone cannot run the suite. The
+[basket test](../dal-public/tests/test_xccy_monte_carlo_basket.cpp) includes
+[`dal-cpp/tests/script/xccymcbasketfixture.hpp`](../dal-cpp/tests/script/xccymcbasketfixture.hpp)
+by relative path, and CTest runs [`tests/binding-boundary/run.cmake`](../tests/binding-boundary/run.cmake)
+from the same checkout.
 
 In a workspace build, `DAL_CPP_BUILD_EXAMPLES=ON` builds the core C++ examples
 under `dal-cpp/examples/` using core APIs and `DAL::cpp`. They also build with

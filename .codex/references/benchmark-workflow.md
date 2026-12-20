@@ -264,9 +264,12 @@ directory. Test names identify evidence files; they need not match executable na
 The retained `ctest-tests.json` records the discovered commands. The runner
 uses build-tree binaries, saves each test's output and verdict in `.txt` and
 `.status` files, and finishes the remaining cases before failing the step.
-For a `WILL_FAIL` test it also saves the original exit code in `.raw.status`.
-A normal nonzero exit passes that test. A zero exit, timeout or launch error
-fails it.
+For a `WILL_FAIL` test the runner saves the status before inversion in
+`.raw.status`. A positive return code passes the test. Zero or negative
+return codes fail it, as do timeouts and launch errors caught directly by
+the runner. With `--resource-usage`, the runner sees the return code from
+`/usr/bin/time`. If that wrapper cannot start the benchmark and returns 127,
+the `WILL_FAIL` test passes.
 
 The scheduled native gate enables `--retry-identical-binaries`. It records executable
 SHA-256 identities before and after sampling. When both CMake caches confirm
