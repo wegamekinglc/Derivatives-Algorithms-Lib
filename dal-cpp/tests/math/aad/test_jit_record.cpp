@@ -1,0 +1,742 @@
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+#include <dal/curve/detail/swapgraph.hpp>
+#include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
+#include <dal/math/aad/recording.hpp>
+#include <dal/math/distribution/black.hpp>
+#include <dal/math/operators.hpp>
+#include <dal/protocol/optiontype.hpp>
+#include <dal/time/daybasis.hpp>
+
+#include "jitcurve.hpp"
+
+namespace AAD = Dal::AAD;
+namespace Jit = Dal::AAD::Jit;
+
+namespace {
+    struct AadEval_ {
+        double value_;
+        std::vector<double> grad_;
+    };
+
+    template <class Fn_> AadEval_ EvalWithAad(const std::vector<double>& x, Fn_ fn) {
+        AAD::RecordingScope_ scope;
+        std::vector<AAD::Number_> inputs(x.size());
+        for (size_t i = 0; i < x.size(); ++i)
+            scope.RegisterInput(inputs[i], x[i]);
+        scope.StartRecording();
+        AAD::Number_ out = fn(inputs);
+        scope.FinishRecording();
+        AAD::Adjoint(out) = 1.0;
+        scope.Reverse();
+        std::vector<double> grad(x.size());
+        for (size_t i = 0; i < x.size(); ++i)
+            grad[i] = AAD::Adjoint(inputs[i]);
+        return {AAD::Value(out), std::move(grad)};
+    }
+
+    template <class T_> T_ MathOpsExpression(const std::vector<T_>& x) {
+        using namespace Dal;
+        const T_ a = x[0], b = x[1], c = x[2];
+        const T_ s = sqrt(abs(a) + 0.5);
+        const T_ n = NCDF(b) + 2.0 * NPDF(c) + 0.5 * erfc(b * 0.7);
+        const T_ p = pow(abs(a) + 1.25, c * 0.4 + 1.1) + pow(a, 2.0) + pow(b, 1.0);
+        return -a + s * n + p;
+    }
+
+    template <class T_> T_ BranchlessPayoff(const std::vector<T_>& x) {
+        const auto cond1 = (x[0] > x[1]) && (x[2] >= 0.0);
+        const auto cond2 = (x[0] <= 1.5) || (x[1] != 2.0);
+        const auto cond3 = !(x[2] < -1.0);
+        const auto eqMask = (x[0] == x[1]);
+        const T_ branchA = Jit::Select(cond1, x[0] * x[2] + 1.0, x[1] * 2.0 - x[0]);
+        const T_ branchB = Jit::Select(cond2 && cond3, branchA + x[2], branchA - x[1]);
+        const T_ same = Jit::Select(eqMask, branchB, branchB);
+        return Jit::Select(eqMask, same + x[0], same);
+    }
+
+    struct ReferenceBranchless_ {
+        static std::pair<double, std::array<double, 3>> Eval(double x0, double x1, double x2) {
+            const bool c1 = (x0 > x1) && (x2 >= 0.0);
+            const bool c2 = (x0 <= 1.5) || (x1 != 2.0);
+            const bool c3 = !(x2 < -1.0);
+            const bool eq = (x0 == x1);
+            AAD::RecordingScope_ scope;
+            AAD::Number_ a, b, c;
+            scope.RegisterInput(a, x0);
+            scope.RegisterInput(b, x1);
+            scope.RegisterInput(c, x2);
+            scope.StartRecording();
+            const AAD::Number_ branchA = c1 ? AAD::Number_(a * c + 1.0) : AAD::Number_(b * 2.0 - a);
+            const AAD::Number_ branchB = (c2 && c3) ? AAD::Number_(branchA + c) : AAD::Number_(branchA - b);
+            const AAD::Number_ out = eq ? AAD::Number_(branchB + a) : branchB;
+            scope.FinishRecording();
+            AAD::Adjoint(out) = 1.0;
+            scope.Reverse();
+            return {AAD::Value(out), {AAD::Adjoint(a), AAD::Adjoint(b), AAD::Adjoint(c)}};
+        }
+    };
+
+    template <class T_> std::vector<T_> MultiOutputModel(const std::vector<T_>& a, const std::vector<T_>& v) {
+        using namespace Dal;
+        const T_ u = a[0] * exp(v[0]) + sqrt(a[1] + 1.0);
+        const T_ w = log(a[2] + 2.0) * (a[3] + v[1]);
+        const T_ y0 = u + w;
+        const T_ y1 = u * w - a[0];
+        const T_ y2 = NCDF(u - w);
+        const T_ y3 = NPDF(v[0] + a[1]);
+        const T_ y4 = pow(a[1] + 1.5, a[3] * 0.5 + 1.0) + erfc(a[2] * 0.3);
+        const T_ y5 = abs(a[0] - a[2]) + y0 * 0.25;
+        return {y0, y1, y2, y3, y4, y5};
+    }
+
+    template <class T_> class TestLogLinearCurve_ final : public Dal::CurveWithBase_<Dal::Tape::DiscountCurve_<T_>, Dal::DiscountCurve_> {
+        Dal::Date_ anchor_;
+        Dal::Vector_<> times_;
+        Dal::Vector_<T_> logDf_;
+        Dal::DayBasis_ basis_;
+
+        [[nodiscard]] T_ LogDfAt(double t) const {
+            if (t <= 0.0)
+                return T_(0.0);
+            for (size_t i = 1; i < times_.size(); ++i) {
+                if (t <= times_[i] || i + 1 == times_.size()) {
+                    const double w = (t - times_[i - 1]) / (times_[i] - times_[i - 1]);
+                    return logDf_[i - 1] * (1.0 - w) + logDf_[i] * w;
+                }
+            }
+            return logDf_.back();
+        }
+
+    public:
+        TestLogLinearCurve_(const Dal::Date_& anchor,
+                            const Dal::Vector_<Dal::Date_>& dates,
+                            const Dal::Vector_<T_>& logDf,
+                            const Dal::DayBasis_& basis)
+            : Dal::CurveWithBase_<Dal::Tape::DiscountCurve_<T_>, Dal::DiscountCurve_>("test_log_linear", "USD", Dal::Handle_<Dal::DiscountCurve_>()),
+              anchor_(anchor), logDf_(logDf), basis_(basis) {
+            times_.reserve(dates.size());
+            for (const auto& d : dates)
+                times_.push_back(basis_(anchor_, d, nullptr));
+        }
+
+        T_ operator()(const Dal::Date_& from, const Dal::Date_& to) const override {
+            using Dal::exp;
+            const double t0 = basis_(anchor_, from, nullptr);
+            const double t1 = basis_(anchor_, to, nullptr);
+            return exp(LogDfAt(t1) - LogDfAt(t0));
+        }
+
+        void Write(Dal::Archive::Store_&) const override {}
+
+        [[nodiscard]] std::unique_ptr<Dal::YCComponent_> Clone(const Dal::String_&, const Dal::YCComponent_::substitutions_t&) const override {
+            return {};
+        }
+    };
+
+    void AssertNearOrNan(double actual, double expected) {
+        if (std::isnan(expected))
+            ASSERT_TRUE(std::isnan(actual));
+        else
+            ASSERT_NEAR(actual, expected, std::max(1e-12, 1e-13 * std::abs(expected)));
+    }
+
+    void CheckPowZeroBaseLane(
+        double b, double exponent, bool activeBase, bool activeExp, const Jit::Kernel_& kernel, const std::vector<Jit::Pack_>& space, size_t lane) {
+        AAD::RecordingScope_ scope;
+        AAD::Number_ ab(b), ae(exponent);
+        if (activeBase)
+            scope.RegisterInput(ab, b);
+        if (activeExp)
+            scope.RegisterInput(ae, exponent);
+        scope.StartRecording();
+        const AAD::Number_ y = Dal::pow(ab, ae);
+        scope.FinishRecording();
+        AAD::Adjoint(y) = 1.0;
+        scope.Reverse();
+        AssertNearOrNan(space[kernel.outputs_[0]][lane], AAD::Value(y));
+        if (activeBase)
+            AssertNearOrNan(space[kernel.primalPacks_][lane], AAD::Adjoint(ab));
+        if (activeExp) {
+            const size_t idx = activeBase ? 1U : 0U;
+            AssertNearOrNan(space[kernel.primalPacks_ + idx][lane], AAD::Adjoint(ae));
+        }
+    }
+
+    void CheckPowZeroBaseCase(double exponent, bool activeBase, bool activeExp) {
+        Jit::RecordScope_ rec;
+        const Jit::RecordNumber_ base = activeBase ? rec.MarkInput(2.0) : Jit::RecordNumber_(2.0);
+        const Jit::RecordNumber_ expVal = activeExp ? rec.MarkInput(exponent) : Jit::RecordNumber_(exponent);
+        rec.MarkOutput(Jit::pow(base, expVal));
+        const auto kernel = rec.Compile();
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        if (activeBase)
+            space[0] = {0.0, 2.0, 0.0, 3.0};
+        if (activeExp)
+            space[activeBase ? 1U : 0U].fill(exponent);
+        kernel.Prepare(space.data());
+        kernel.Forward(space.data());
+        kernel.ClearAdjoints(space.data());
+        kernel.ClearSeeds(space.data());
+        space[kernel.outputSeeds_[0]].fill(1.0);
+        kernel.Reverse(space.data());
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const double b = activeBase ? space[0][lane] : 2.0;
+            ASSERT_NO_FATAL_FAILURE(CheckPowZeroBaseLane(b, exponent, activeBase, activeExp, kernel, space, lane));
+        }
+    }
+
+    void CheckSpecialTails(Jit::Op_ op, const Jit::Pack_& inputs) {
+        Jit::Graph_ g{1, 0};
+        g.AddOutput(Jit::Unary(op, g.Input(0)).slot_);
+        const auto kernel = Jit::Compile(g);
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        space[0] = inputs;
+        kernel.Forward(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.outputSeeds_[0]].fill(1.0);
+        kernel.Reverse(space.data());
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto ref = EvalWithAad({inputs[lane]}, [&](const auto& v) -> AAD::Number_ {
+                if (op == Jit::Op_::NCDF)
+                    return Dal::NCDF(v[0]);
+                if (op == Jit::Op_::NPDF)
+                    return Dal::NPDF(v[0]);
+                if (op == Jit::Op_::ERFC)
+                    return Dal::erfc(v[0]);
+                return Dal::abs(v[0]);
+            });
+            const double valTol = std::max(1e-13, 1e-13 * std::abs(ref.value_));
+            const double gradTol = std::max(1e-13, 1e-13 * std::abs(ref.grad_[0]));
+            ASSERT_NEAR(space[kernel.outputs_[0]][lane], ref.value_, valTol) << lane;
+            ASSERT_NEAR(space[kernel.primalPacks_][lane], ref.grad_[0], gradTol) << lane;
+        }
+    }
+
+    std::vector<std::vector<double>> ExtractBatchedJacobian(const Jit::Kernel_& kernel, std::vector<Jit::Pack_>* space) {
+        const size_t numOutputs = kernel.outputs_.size();
+        const size_t numInputs = kernel.activeInputs_;
+        std::vector<std::vector<double>> jac(numOutputs, std::vector<double>(numInputs, 0.0));
+        for (size_t base = 0; base < numOutputs; base += 4) {
+            kernel.ClearAdjoints(space->data());
+            kernel.ClearSeeds(space->data());
+            const size_t width = std::min<size_t>(4, numOutputs - base);
+            for (size_t lane = 0; lane < width; ++lane)
+                (*space)[kernel.outputSeeds_[base + lane]][lane] = 1.0;
+            kernel.Reverse(space->data());
+            for (size_t lane = 0; lane < width; ++lane)
+                for (size_t i = 0; i < numInputs; ++i)
+                    jac[base + lane][i] = (*space)[kernel.primalPacks_ + i][lane];
+        }
+        return jac;
+    }
+
+    void CheckJacobianMatchesAad(const Jit::Kernel_& kernel, const std::array<double, 4>& activeVals, const std::array<double, 2>& varyingVals) {
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t i = 0; i < 4; ++i)
+            space[i].fill(activeVals[i]);
+        for (size_t j = 0; j < 2; ++j)
+            space[4 + j].fill(varyingVals[j]);
+        kernel.Prepare(space.data());
+        kernel.Forward(space.data());
+        const auto jac = ExtractBatchedJacobian(kernel, &space);
+
+        for (size_t k = 0; k < kernel.outputs_.size(); ++k) {
+            const auto ref = EvalWithAad({activeVals[0], activeVals[1], activeVals[2], activeVals[3]}, [&](const auto& a) {
+                std::vector<AAD::Number_> v{AAD::Number_(varyingVals[0]), AAD::Number_(varyingVals[1])};
+                return MultiOutputModel(a, v)[k];
+            });
+            ASSERT_NEAR(space[kernel.outputs_[k]][0], ref.value_, std::max(1e-13, 1e-13 * std::abs(ref.value_))) << k;
+            for (size_t i = 0; i < 4; ++i)
+                ASSERT_NEAR(jac[k][i], ref.grad_[i], std::max(1e-12, 1e-13 * std::abs(ref.grad_[i]))) << k << "," << i;
+        }
+    }
+
+    std::vector<Jit::Pack_> MakeTwoNormalBatch(size_t packs) {
+        std::vector<Jit::Pack_> normals(packs * 2);
+        for (size_t p = 0; p < packs; ++p) {
+            for (size_t l = 0; l < 4; ++l) {
+                normals[p * 2][l] = -0.7 + 0.11 * static_cast<double>(p * 4 + l);
+                normals[p * 2 + 1][l] = 0.5 - 0.09 * static_cast<double>(p * 4 + l);
+            }
+        }
+        return normals;
+    }
+
+    void AccumulateSinglePackRef(const Jit::Kernel_& kernel,
+                                 const std::vector<Jit::Pack_>& normals,
+                                 const std::vector<Jit::Pack_>& fwdOut,
+                                 std::array<Jit::Pack_, 3>* refAcc,
+                                 std::array<Jit::Pack_, 2>* refGrad) {
+        std::vector<Jit::Pack_> refSpace(kernel.workspacePacks_);
+        refSpace[0].fill(1.5);
+        refSpace[1].fill(0.4);
+        kernel.Prepare(refSpace.data());
+        refSpace[kernel.outputSeeds_[0]].fill(1.0);
+        refSpace[kernel.outputSeeds_[1]].fill(0.5);
+        refSpace[kernel.outputSeeds_[2]].fill(2.0);
+        const size_t packs = normals.size() / 2;
+        for (size_t p = 0; p < packs; ++p) {
+            refSpace[2] = normals[p * 2];
+            refSpace[3] = normals[p * 2 + 1];
+            kernel.run_(refSpace.data());
+            for (size_t k = 0; k < 3; ++k) {
+                for (size_t l = 0; l < 4; ++l) {
+                    ASSERT_DOUBLE_EQ(fwdOut[p * 3 + k][l], refSpace[kernel.outputs_[k]][l]) << p << "," << k << "," << l;
+                    (*refAcc)[k][l] += refSpace[kernel.outputs_[k]][l];
+                }
+            }
+            for (size_t i = 0; i < 2; ++i)
+                for (size_t l = 0; l < 4; ++l)
+                    (*refGrad)[i][l] += refSpace[kernel.primalPacks_ + i][l];
+        }
+    }
+
+    void CheckBatchMatchesSinglePack(const Jit::Kernel_& kernel,
+                                     const std::vector<Jit::Pack_>& normals,
+                                     const std::vector<Jit::Pack_>& fwdOut,
+                                     const std::array<Jit::Pack_, 3>& batchAcc,
+                                     const std::vector<Jit::Pack_>& batchSpace) {
+        std::array<Jit::Pack_, 3> refAcc{};
+        std::array<Jit::Pack_, 2> refGrad{};
+        for (auto& pack : refAcc)
+            pack.fill(0.0);
+        for (auto& pack : refGrad)
+            pack.fill(0.0);
+        ASSERT_NO_FATAL_FAILURE(AccumulateSinglePackRef(kernel, normals, fwdOut, &refAcc, &refGrad));
+        for (size_t k = 0; k < 3; ++k)
+            for (size_t l = 0; l < 4; ++l)
+                ASSERT_NEAR(batchAcc[k][l], refAcc[k][l], 1e-12) << k << "," << l;
+        for (size_t i = 0; i < 2; ++i)
+            for (size_t l = 0; l < 4; ++l)
+                ASSERT_NEAR(batchSpace[kernel.primalPacks_ + i][l], refGrad[i][l], 1e-12) << i << "," << l;
+    }
+
+    void VerifySwapJacobianAgainstAad(const Dal::CurveCalibrationSpec_& spec,
+                                      const Dal::Tape::SwapGraph_& swapGraph,
+                                      const Dal::Vector_<>& quotes,
+                                      const Dal::Vector_<>& evalLogDf,
+                                      const Jit::Kernel_& kernel,
+                                      const std::vector<Jit::Pack_>& space,
+                                      const std::vector<std::vector<double>>& jitJac) {
+        const size_t nKnots = evalLogDf.size();
+        const size_t nSwaps = quotes.size();
+        AAD::RecordingScope_ scope;
+        Dal::Vector_<AAD::Number_> aadLogDf(nKnots);
+        for (size_t i = 0; i < nKnots; ++i)
+            scope.RegisterInput(aadLogDf[i], evalLogDf[i]);
+        scope.StartRecording();
+        const TestLogLinearCurve_<AAD::Number_> aadCurve(spec.today_, spec.knotDates_, aadLogDf, spec.liborBasis_);
+        auto aadResiduals = swapGraph.Evaluate(aadCurve, quotes);
+        scope.FinishRecording();
+        for (size_t row = 0; row < nSwaps; ++row) {
+            ASSERT_NEAR(space[kernel.outputs_[row]][0], AAD::Value(aadResiduals[row]), 1e-13) << row;
+            scope.ClearAdjoints();
+            AAD::Adjoint(aadResiduals[row]) = 1.0;
+            scope.Reverse();
+            for (size_t j = 0; j < nKnots; ++j)
+                ASSERT_NEAR(jitJac[row][j], AAD::Adjoint(aadLogDf[j]), 1e-12) << row << "," << j;
+        }
+    }
+
+    template <class OptFn_> void CheckOptionTemplate(OptFn_ optFn, const Dal::OptionType_& type, const std::array<std::array<double, 3>, 4>& cases) {
+        Jit::RecordScope_ rec;
+        const auto fwd = rec.MarkInput(cases[0][0]);
+        const auto vol = rec.MarkInput(cases[0][1]);
+        const auto strike = rec.MarkInput(cases[0][2]);
+        rec.MarkOutput(optFn(fwd, vol, strike, type));
+        const auto kernel = rec.Compile();
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t lane = 0; lane < 4; ++lane) {
+            space[0][lane] = cases[lane][0];
+            space[1][lane] = cases[lane][1];
+            space[2][lane] = cases[lane][2];
+        }
+        kernel.Forward(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.outputSeeds_[0]].fill(1.0);
+        kernel.Reverse(space.data());
+
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto ref =
+                EvalWithAad({cases[lane][0], cases[lane][1], cases[lane][2]}, [&](const auto& v) { return optFn(v[0], v[1], v[2], type); });
+            ASSERT_NEAR(space[kernel.outputs_[0]][lane], ref.value_, std::max(1e-12, 1e-13 * std::abs(ref.value_))) << lane;
+            for (size_t i = 0; i < 3; ++i)
+                ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], std::max(1e-12, 1e-13 * std::abs(ref.grad_[i]))) << lane << "," << i;
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestUnaryAndBinaryMathOpsMatchAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::RecordScope_ rec;
+    const std::vector<Jit::RecordNumber_> x{rec.MarkInput(1.5), rec.MarkInput(-0.4), rec.MarkInput(0.8)};
+    rec.MarkOutput(MathOpsExpression(x));
+    const auto kernel = rec.Compile();
+
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    space[0] = {-2.25, -0.5, 0.75, 3.1};
+    space[1] = {-3.5, -0.25, 0.0, 4.2};
+    space[2] = {-1.8, 0.0, 0.9, 2.7};
+    kernel.Forward(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.outputSeeds_[0]].fill(1.0);
+    kernel.Reverse(space.data());
+
+    for (size_t lane = 0; lane < 4; ++lane) {
+        const auto ref = EvalWithAad({space[0][lane], space[1][lane], space[2][lane]}, [](const auto& v) { return MathOpsExpression(v); });
+        ASSERT_NEAR(space[kernel.outputs_[0]][lane], ref.value_, std::max(1e-12, 1e-13 * std::abs(ref.value_))) << lane;
+        for (size_t i = 0; i < 3; ++i)
+            ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], std::max(1e-12, 1e-13 * std::abs(ref.grad_[i]))) << lane << "," << i;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(CheckSpecialTails(Jit::Op_::NCDF, {-9.0, -7.0, 0.0, 8.5}));
+    ASSERT_NO_FATAL_FAILURE(CheckSpecialTails(Jit::Op_::NPDF, {-12.0, -10.0, 2.5, 11.5}));
+    ASSERT_NO_FATAL_FAILURE(CheckSpecialTails(Jit::Op_::ERFC, {-6.5, -2.0, 3.0, 6.2}));
+    ASSERT_NO_FATAL_FAILURE(CheckSpecialTails(Jit::Op_::ABS, {-3.5, -0.0, 0.0, 4.25}));
+
+    ASSERT_NO_FATAL_FAILURE(CheckPowZeroBaseCase(1.0, true, false));
+    ASSERT_NO_FATAL_FAILURE(CheckPowZeroBaseCase(3.0, true, true));
+    ASSERT_NO_FATAL_FAILURE(CheckPowZeroBaseCase(0.5, true, true));
+    ASSERT_NO_FATAL_FAILURE(CheckPowZeroBaseCase(-1.0, true, true));
+}
+
+TEST(JitRecordTest, TestCompareMaskAndSelectBranchless) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::RecordScope_ rec;
+    const std::vector<Jit::RecordNumber_> x{rec.MarkInput(2.0), rec.MarkInput(1.0), rec.MarkInput(0.5)};
+    rec.MarkOutput(BranchlessPayoff(x));
+    const auto kernel = rec.Compile();
+
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    // Each lane exercises a distinct combination of comparison predicates and Select branches.
+    space[0] = {3.0, 1.0, 2.0, 0.5};
+    space[1] = {1.0, 2.0, 2.0, 1.5};
+    space[2] = {0.75, -0.5, -2.0, 0.0};
+    kernel.Forward(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.outputSeeds_[0]].fill(1.0);
+    kernel.Reverse(space.data());
+
+    for (size_t lane = 0; lane < 4; ++lane) {
+        const auto [refVal, refGrad] = ReferenceBranchless_::Eval(space[0][lane], space[1][lane], space[2][lane]);
+        ASSERT_DOUBLE_EQ(space[kernel.outputs_[0]][lane], refVal) << lane;
+        for (size_t i = 0; i < 3; ++i)
+            ASSERT_DOUBLE_EQ(space[kernel.primalPacks_ + i][lane], refGrad[i]) << lane << "," << i;
+    }
+}
+
+TEST(JitRecordTest, TestDecoupledForwardReverseAndBatchedJacobian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::RecordScope_ rec;
+    // Deliberately interleave MarkInput and MarkInputNoDiff to verify slot remapping.
+    const auto a0 = rec.MarkInput(1.2);
+    const auto v0 = rec.MarkInputNoDiff(0.3);
+    const auto a1 = rec.MarkInput(0.8);
+    const auto a2 = rec.MarkInput(1.5);
+    const auto v1 = rec.MarkInputNoDiff(-0.4);
+    const auto a3 = rec.MarkInput(0.6);
+    const auto outs = MultiOutputModel(std::vector<Jit::RecordNumber_>{a0, a1, a2, a3}, std::vector<Jit::RecordNumber_>{v0, v1});
+    for (const auto& y : outs)
+        rec.MarkOutput(y);
+    ASSERT_EQ(rec.ActiveInputCount(), 4U);
+    ASSERT_EQ(rec.VaryingInputCount(), 2U);
+    ASSERT_EQ(rec.OutputCount(), 6U);
+
+    const auto kernel = rec.Compile();
+    ASSERT_EQ(kernel.activeInputs_, 4U);
+    ASSERT_EQ(kernel.outputs_.size(), 6U);
+    ASSERT_EQ(kernel.outputSeeds_.size(), 6U);
+    ASSERT_NO_FATAL_FAILURE(CheckJacobianMatchesAad(kernel, {1.2, 0.8, 1.5, 0.6}, {0.3, -0.4}));
+    ASSERT_NO_FATAL_FAILURE(CheckJacobianMatchesAad(kernel, {0.4, 2.1, -0.7, 1.9}, {-0.6, 1.25}));
+}
+
+TEST(JitRecordTest, TestMultiOutputAliasingAndEdgeCases) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::RecordScope_ rec;
+    const auto x0 = rec.MarkInput(2.0);
+    const auto x1 = rec.MarkInput(3.0);
+    const auto z0 = rec.MarkInputNoDiff(0.5);
+    const auto y0 = x0 * x1 + z0;
+    const auto y1 = y0 * 2.0 + x1;
+    // Duplicate output (y0 twice), chained output (y0 -> y1), active input alias (x0), constant (7.25), passive (z0).
+    rec.MarkOutput(y0);
+    rec.MarkOutput(y0);
+    rec.MarkOutput(y1);
+    rec.MarkOutput(x0);
+    rec.MarkOutput(Jit::RecordNumber_(7.25));
+    rec.MarkOutput(z0);
+
+    const auto kernel = rec.Compile();
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    space[0] = {2.0, 1.5, -1.0, 4.0};
+    space[1] = {3.0, 2.5, 0.5, -2.0};
+    space[2] = {0.5, -0.25, 1.0, 0.75};
+    kernel.Prepare(space.data());
+    kernel.Forward(space.data());
+    kernel.ClearAdjoints(space.data());
+    const std::array<double, 6> seeds{1.0, 2.0, 3.0, 5.0, 7.0, 11.0};
+    for (size_t k = 0; k < 6; ++k)
+        space[kernel.outputSeeds_[k]].fill(seeds[k]);
+    kernel.Reverse(space.data());
+
+    for (size_t lane = 0; lane < 4; ++lane) {
+        const double a = space[0][lane], b = space[1][lane], z = space[2][lane];
+        const double v0 = a * b + z;
+        const double v1 = 2.0 * v0 + b;
+        ASSERT_DOUBLE_EQ(space[kernel.outputs_[0]][lane], v0);
+        ASSERT_DOUBLE_EQ(space[kernel.outputs_[1]][lane], v0);
+        ASSERT_DOUBLE_EQ(space[kernel.outputs_[2]][lane], v1);
+        ASSERT_DOUBLE_EQ(space[kernel.outputs_[3]][lane], a);
+        ASSERT_DOUBLE_EQ(space[kernel.outputs_[4]][lane], 7.25);
+        ASSERT_DOUBLE_EQ(space[kernel.outputs_[5]][lane], z);
+        // Seed combination: (1 + 2 + 2*3) * d(y0) + 3 * d(x1) + 5 * d(x0)
+        ASSERT_DOUBLE_EQ(space[kernel.primalPacks_][lane], 9.0 * b + 5.0);
+        ASSERT_DOUBLE_EQ(space[kernel.primalPacks_ + 1][lane], 9.0 * a + 3.0);
+    }
+
+    // Calling run_ must match decoupled Forward + Reverse with the same seeds intact.
+    kernel.run_(space.data());
+    for (size_t lane = 0; lane < 4; ++lane) {
+        const double a = space[0][lane], b = space[1][lane];
+        ASSERT_DOUBLE_EQ(space[kernel.primalPacks_][lane], 9.0 * b + 5.0);
+        ASSERT_DOUBLE_EQ(space[kernel.primalPacks_ + 1][lane], 9.0 * a + 3.0);
+    }
+}
+
+TEST(JitRecordTest, TestForwardBatchAndMultiOutputRunBatch) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::RecordScope_ rec;
+    const auto x0 = rec.MarkInput(1.5);
+    const auto x1 = rec.MarkInput(0.4);
+    const auto z0 = rec.MarkInputNoDiff(0.2);
+    const auto z1 = rec.MarkInputNoDiff(-0.1);
+    const auto out0 = x0 * Jit::exp(x1 * z0);
+    const auto out1 = Jit::Select(z1 > 0.0, out0 + z1, x0 - z1);
+    const auto out2 = Jit::NCDF(z0 + z1) * x1;
+    rec.MarkOutput(out0);
+    rec.MarkOutput(out1);
+    rec.MarkOutput(out2);
+    const auto kernel = rec.Compile();
+
+    constexpr size_t PACKS = 8;
+    auto normals = MakeTwoNormalBatch(PACKS);
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    space[0].fill(1.5);
+    space[1].fill(0.4);
+    kernel.Prepare(space.data());
+
+    std::vector<Jit::Pack_> fwdOut(PACKS * 3);
+    kernel.forwardBatch_(space.data(), normals.data(), 0, fwdOut.data());
+    kernel.forwardBatch_(space.data(), normals.data(), PACKS, fwdOut.data());
+
+    std::array<Jit::Pack_, 3> batchAcc{};
+    for (auto& pack : batchAcc)
+        pack.fill(0.0);
+    kernel.ClearAdjoints(space.data());
+    space[kernel.outputSeeds_[0]].fill(1.0);
+    space[kernel.outputSeeds_[1]].fill(0.5);
+    space[kernel.outputSeeds_[2]].fill(2.0);
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), PACKS, batchAcc.data()), 0U);
+    ASSERT_NO_FATAL_FAILURE(CheckBatchMatchesSinglePack(kernel, normals, fwdOut, batchAcc, space));
+
+    // Non-finite second output must fail batch guard at the exact offending pack index (1-based).
+    normals[3 * 2 + 1][2] = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), PACKS, batchAcc.data()), 4U);
+    ASSERT_THROW(kernel.Validate(space.data(), 4), Jit::Unsupported_);
+}
+
+TEST(JitRecordTest, TestNestedRecordScopeAndLiveFpPreservation) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    ASSERT_EQ(Jit::RecordScope_::Current(), nullptr);
+    {
+        Jit::RecordScope_ outer;
+        ASSERT_EQ(Jit::RecordScope_::Current(), &outer);
+        ASSERT_THROW((void)outer.BuildGraph(), Jit::Unsupported_);
+        const auto ox = outer.MarkInput(2.0);
+        {
+            Jit::RecordScope_ inner;
+            ASSERT_EQ(Jit::RecordScope_::Current(), &inner);
+            const auto ix = inner.MarkInput(3.0);
+            ASSERT_THROW((void)(ox + ix), Jit::Unsupported_);
+            inner.MarkOutput(ix * ix);
+            ASSERT_EQ(inner.BuildGraph().OutputCount(), 1U);
+        }
+        ASSERT_EQ(Jit::RecordScope_::Current(), &outer);
+        outer.MarkOutput(Jit::NCDF(ox) + Jit::erfc(ox) + Jit::pow(ox, 1.5));
+        const auto kernel = outer.Compile();
+
+        double live0 = 1.125, live1 = -2.375, live2 = 3.625, live3 = -4.875;
+        double live4 = 5.0625, live5 = -6.1875, live6 = 7.3125, live7 = -8.4375;
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        space[0] = {-9.0, 0.0, 2.0, 9.0};
+        kernel.Forward(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.outputSeeds_[0]].fill(1.0);
+        kernel.Reverse(space.data());
+        Jit::Pack_ out{};
+        kernel.forwardBatch_(space.data(), nullptr, 1, &out);
+
+        ASSERT_DOUBLE_EQ(live0, 1.125);
+        ASSERT_DOUBLE_EQ(live1, -2.375);
+        ASSERT_DOUBLE_EQ(live2, 3.625);
+        ASSERT_DOUBLE_EQ(live3, -4.875);
+        ASSERT_DOUBLE_EQ(live4, 5.0625);
+        ASSERT_DOUBLE_EQ(live5, -6.1875);
+        ASSERT_DOUBLE_EQ(live6, 7.3125);
+        ASSERT_DOUBLE_EQ(live7, -8.4375);
+    }
+    ASSERT_EQ(Jit::RecordScope_::Current(), nullptr);
+    Jit::RecordNumber_ dangling;
+    {
+        Jit::RecordScope_ temp;
+        dangling = temp.MarkInput(1.0);
+    }
+    ASSERT_THROW((void)(dangling + 1.0), Jit::Unsupported_);
+}
+
+TEST(JitRecordTest, TestRecordsRealDalBlackAndBachelierTemplates) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::array<std::array<double, 3>, 4> blackCases{{{100.0, 0.20, 95.0}, {100.0, 0.35, 110.0}, {85.0, 0.15, 85.0}, {120.0, 0.50, 90.0}}};
+    const std::array<std::array<double, 3>, 4> bachelierCases{
+        {{0.03, 0.008, 0.025}, {0.03, 0.012, 0.02}, {0.025, 0.005, 0.022}, {0.04, 0.010, 0.035}}};
+    const auto blackFn = [](const auto& f, const auto& v, const auto& k, const Dal::OptionType_& t) {
+        return Dal::Distribution::BlackOpt(f, v, k, t);
+    };
+    const auto bachelierFn = [](const auto& f, const auto& v, const auto& k, const Dal::OptionType_& t) {
+        return Dal::Distribution::BachelierOpt(f, v, k, t);
+    };
+    for (const auto typeVal : {Dal::OptionType_::Value_::CALL, Dal::OptionType_::Value_::PUT, Dal::OptionType_::Value_::STRADDLE}) {
+        const Dal::OptionType_ type(typeVal);
+        ASSERT_NO_FATAL_FAILURE(CheckOptionTemplate(blackFn, type, blackCases));
+        ASSERT_NO_FATAL_FAILURE(CheckOptionTemplate(bachelierFn, type, bachelierCases));
+    }
+}
+
+TEST(JitRecordTest, TestRecordsRealDalSwapGraphCalibrationJacobian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto spec = Dal::JitCases::SwapCurve();
+    Dal::Vector_<Dal::Handle_<Dal::YCInstrument_::Rate_>> rates;
+    Dal::Vector_<> quotes;
+    for (const auto& inst : spec.instruments_) {
+        rates.push_back(inst->Precompute(Dal::Handle_<Dal::YieldCurve_>()));
+        quotes.push_back(inst->MarketRate());
+    }
+    const auto swapGraph = Dal::Tape::SwapGraph_::Build(rates, spec.targetCollateral_);
+    const size_t nKnots = spec.knotDates_.size();
+    const size_t nSwaps = quotes.size();
+    ASSERT_EQ(swapGraph.outputs_.size(), nSwaps);
+
+    Dal::Vector_<> logDfInit(nKnots);
+    for (size_t i = 0; i < nKnots; ++i)
+        logDfInit[i] = -0.025 * static_cast<double>(i);
+
+    Jit::RecordScope_ rec;
+    Dal::Vector_<Jit::RecordNumber_> recLogDf;
+    recLogDf.reserve(nKnots);
+    for (size_t i = 0; i < nKnots; ++i)
+        recLogDf.push_back(rec.MarkInput(logDfInit[i]));
+    const TestLogLinearCurve_<Jit::RecordNumber_> recCurve(spec.today_, spec.knotDates_, recLogDf, spec.liborBasis_);
+    const auto recResiduals = swapGraph.Evaluate(recCurve, quotes);
+    for (const auto& r : recResiduals)
+        rec.MarkOutput(r);
+    const auto kernel = rec.Compile();
+
+    // Evaluate at a DIFFERENT curve state than recorded to prove graph reuse across solver iterations.
+    Dal::Vector_<> evalLogDf(nKnots);
+    for (size_t i = 0; i < nKnots; ++i)
+        evalLogDf[i] = -0.032 * static_cast<double>(i) - 0.0004 * static_cast<double>(i * i);
+
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (size_t i = 0; i < nKnots; ++i)
+        space[i].fill(evalLogDf[i]);
+    kernel.Forward(space.data());
+    const auto jitJac = ExtractBatchedJacobian(kernel, &space);
+    ASSERT_NO_FATAL_FAILURE(VerifySwapJacobianAgainstAad(spec, swapGraph, quotes, evalLogDf, kernel, space, jitJac));
+}
+
+TEST(JitRecordTest, TestReverseStubsPreserveLiveAdjointRegistersAndSpills) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t COUNT = 16;
+    const auto evalExpr = [](const auto& x) {
+        using namespace Dal;
+        using Scalar_ = std::decay_t<decltype(x[0])>;
+        const Scalar_ base = x[0];
+        const Scalar_ expo = x[1];
+        std::vector<Scalar_> terms;
+        terms.reserve(COUNT);
+        for (size_t i = 0; i < COUNT; ++i) {
+            const double c = 0.1 * static_cast<double>(i + 1);
+            terms.emplace_back(base * (1.0 + c) + expo * (0.5 - 0.02 * static_cast<double>(i)));
+        }
+        Scalar_ acc = pow(base, expo) + NCDF(terms[0]) + erfc(terms[1]);
+        for (size_t i = 2; i < COUNT; ++i)
+            acc = acc + terms[i] * NCDF(terms[i] * 0.25) + erfc(terms[i] * 0.15);
+        return acc;
+    };
+
+    Jit::RecordScope_ rec;
+    const std::vector<Jit::RecordNumber_> rx{rec.MarkInput(1.5), rec.MarkInput(2.5)};
+    rec.MarkOutput(evalExpr(rx));
+    const auto kernel = rec.Compile();
+
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    // Lane 0 triggers cold POW(0, 3) fallback while 16 reverse adjoints are live in ymm3..ymm15 + spill slots.
+    space[0] = {0.0, 1.2, 2.3, 0.7};
+    space[1] = {3.0, 1.5, 2.2, 0.8};
+    kernel.Forward(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.outputSeeds_[0]].fill(1.0);
+    kernel.Reverse(space.data());
+
+    for (size_t lane = 0; lane < 4; ++lane) {
+        const auto ref = EvalWithAad({space[0][lane], space[1][lane]}, [&](const auto& v) { return evalExpr(v); });
+        ASSERT_NEAR(space[kernel.outputs_[0]][lane], ref.value_, std::max(1e-12, 1e-13 * std::abs(ref.value_))) << lane;
+        for (size_t i = 0; i < 2; ++i)
+            ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], std::max(1e-11, 1e-12 * std::abs(ref.grad_[i]))) << lane << "," << i;
+    }
+}
+
+TEST(JitRecordTest, TestCacheDistinguishesMultiOutputGraphs) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::Graph_ g1{2, 0};
+    const auto a1 = g1.Input(0) + g1.Input(1);
+    const auto b1 = g1.Input(0) * g1.Input(1);
+    const auto c1 = g1.Input(0) - g1.Input(1);
+    g1.AddOutput(a1.slot_);
+    g1.AddOutput(b1.slot_);
+
+    Jit::Graph_ g2 = g1;
+    g2.outputs_[1] = c1.slot_;
+
+    Jit::Graph_ g3 = g1;
+    g3.outputs_.clear();
+    g3.root_ = a1.slot_;
+
+    const auto k1 = Jit::Compile(g1);
+    const auto k2 = Jit::Compile(g2);
+    const auto k3 = Jit::Compile(g3);
+    ASSERT_NE(k1.forward_, k2.forward_);
+    ASSERT_NE(k1.forward_, k3.forward_);
+    ASSERT_TRUE(Jit::Compile(g1).cacheHit_);
+    ASSERT_TRUE(Jit::Compile(g2).cacheHit_);
+    ASSERT_EQ(k1.outputs_.size(), 2U);
+    ASSERT_EQ(k2.outputs_.size(), 2U);
+    ASSERT_EQ(k3.outputs_.size(), 1U);
+}
