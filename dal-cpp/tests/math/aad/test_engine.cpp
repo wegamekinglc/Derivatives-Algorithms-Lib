@@ -457,100 +457,100 @@ TEST(AadEngineTest, TestJitSharedCacheRetainsMultipleGraphsAndEvictsCleanly) {
     ASSERT_TRUE(Compile(a).cacheHit_);
 }
 
-TEST(AadEngineTest, TestJitBatchedOuterLoopMatchesSinglePackAndReportsFailingPack) {
-    using namespace AAD::Jit;
-    if (!Available())
-        GTEST_SKIP();
-    // 1. Multi-pack batched runBatch_ matches repeated single-pack run_.
-    Graph_ graph{2, 2};
-    const auto s0 = graph.Input(0), rate = graph.Input(1), z0 = graph.Input(2), z1 = graph.Input(3);
-    const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
-    const auto spot = s0 * Exp((rate - 0.02) + z0 * 0.2);
-    graph.guards_.spots_.push_back(spot.slot_);
-    const auto denom = s0 + z1 * 100.0;
-    graph.guards_.denominators_.push_back(denom.slot_);
-    const auto deg = Min(one, Max(zero, (denom - 95.0) / 20.0));
-    graph.guards_.degrees_.push_back(deg.slot_);
-    const auto payoff = (deg * (spot - 90.0) + (one - deg) * (spot / denom)) * Exp(rate * -0.5);
-    graph.root_ = payoff.slot_;
-    const auto kernel = Compile(graph);
-
-    constexpr size_t PACKS = 16;
-    std::vector<Pack_> normals(PACKS * graph.normals_);
-    for (size_t p = 0; p < PACKS; ++p)
-        for (size_t lane = 0; lane < 4; ++lane) {
-            const double t = 0.05 * static_cast<double>(p * 4 + lane) - 1.5;
-            normals[p * 2][lane] = 0.35 * std::sin(t);
-            normals[p * 2 + 1][lane] = 0.25 * std::cos(1.3 * t);
-        }
-
-    std::vector<Pack_> batchSpace(kernel.workspacePacks_);
-    auto* batchAdj = batchSpace.data() + kernel.primalPacks_;
-    batchSpace[0].fill(100.0);
-    batchSpace[1].fill(0.03);
-    kernel.Prepare(batchSpace.data());
-    batchAdj[graph.active_].fill(1.0);
-    for (size_t i = 0; i < graph.active_; ++i)
-        batchAdj[i].fill(0.0);
-
-    // Zero packs is a no-op returning 0.
-    Pack_ payoffAcc{};
-    payoffAcc.fill(0.0);
-    ASSERT_EQ(kernel.runBatch_(batchSpace.data(), normals.data(), 0, &payoffAcc), 0U);
-    ASSERT_EQ(payoffAcc[0], 0.0);
-    ASSERT_EQ(batchAdj[0][0], 0.0);
-
-    ASSERT_EQ(kernel.runBatch_(batchSpace.data(), normals.data(), PACKS, &payoffAcc), 0U);
-
-    // Reference: 16 single-pack run_ calls.
-    std::vector<Pack_> refSpace(kernel.workspacePacks_);
-    auto* refAdj = refSpace.data() + kernel.primalPacks_;
-    refSpace[0].fill(100.0);
-    refSpace[1].fill(0.03);
-    kernel.Prepare(refSpace.data());
-    refAdj[graph.Seed()].fill(1.0);
-    Pack_ refPayoff{};
-    refPayoff.fill(0.0);
-    std::array<Pack_, 2> refGrad{};
-    for (auto& g : refGrad)
-        g.fill(0.0);
-    for (size_t p = 0; p < PACKS; ++p) {
-        refSpace[2] = normals[p * 2];
-        refSpace[3] = normals[p * 2 + 1];
-        kernel.run_(refSpace.data());
-        ASSERT_NO_THROW(kernel.Validate(refSpace.data(), 4));
-        for (size_t lane = 0; lane < 4; ++lane) {
-            refPayoff[lane] += refSpace[kernel.payoff_][lane];
-            refGrad[0][lane] += refAdj[0][lane];
-            refGrad[1][lane] += refAdj[1][lane];
-        }
-    }
-    for (size_t lane = 0; lane < 4; ++lane) {
-        ASSERT_NEAR(payoffAcc[lane], refPayoff[lane], 1e-12) << lane;
-        ASSERT_NEAR(batchAdj[0][lane], refGrad[0][lane], 1e-12) << lane;
-        ASSERT_NEAR(batchAdj[1][lane], refGrad[1][lane], 1e-12) << lane;
+namespace {
+    AAD::Jit::Graph_ MakeGuardedBatchGraph() {
+        using namespace AAD::Jit;
+        Graph_ graph{2, 2};
+        const auto s0 = graph.Input(0), rate = graph.Input(1), z0 = graph.Input(2), z1 = graph.Input(3);
+        const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
+        const auto spot = s0 * Exp((rate - 0.02) + z0 * 0.2);
+        graph.guards_.spots_.push_back(spot.slot_);
+        const auto denom = s0 + z1 * 100.0;
+        graph.guards_.denominators_.push_back(denom.slot_);
+        const auto deg = Min(one, Max(zero, (denom - 95.0) / 20.0));
+        graph.guards_.degrees_.push_back(deg.slot_);
+        const auto payoff = (deg * (spot - 90.0) + (one - deg) * (spot / denom)) * Exp(rate * -0.5);
+        graph.root_ = payoff.slot_;
+        return graph;
     }
 
-    // 2. Guard failures in pack #5 return 6 (1-based) and leave failing state in batchSpace for Validate().
-    const auto checkGuardFailure = [&](auto mutate, const char* expectedReason) {
-        SCOPED_TRACE(expectedReason);
-        auto badNormals = normals;
-        mutate(&badNormals);
-        payoffAcc.fill(0.0);
+    std::vector<AAD::Jit::Pack_> MakeBatchNormals(size_t packs) {
+        std::vector<AAD::Jit::Pack_> normals(packs * 2);
+        for (size_t p = 0; p < packs; ++p)
+            for (size_t lane = 0; lane < 4; ++lane) {
+                const double t = 0.05 * static_cast<double>(p * 4 + lane) - 1.5;
+                normals[p * 2][lane] = 0.35 * std::sin(t);
+                normals[p * 2 + 1][lane] = 0.25 * std::cos(1.3 * t);
+            }
+        return normals;
+    }
+
+    void PrepareBatchSpace(const AAD::Jit::Graph_& graph, const AAD::Jit::Kernel_& kernel, std::vector<AAD::Jit::Pack_>* space) {
+        space->assign(kernel.workspacePacks_, AAD::Jit::Pack_{});
+        (*space)[0].fill(100.0);
+        (*space)[1].fill(0.03);
+        kernel.Prepare(space->data());
+        auto* adj = space->data() + kernel.primalPacks_;
+        adj[graph.active_].fill(1.0);
         for (size_t i = 0; i < graph.active_; ++i)
-            batchAdj[i].fill(0.0);
-        ASSERT_EQ(kernel.runBatch_(batchSpace.data(), badNormals.data(), PACKS, &payoffAcc), 6U);
+            adj[i].fill(0.0);
+    }
+
+    void RunSinglePackReference(const AAD::Jit::Graph_& graph,
+                                const AAD::Jit::Kernel_& kernel,
+                                const std::vector<AAD::Jit::Pack_>& normals,
+                                size_t packs,
+                                AAD::Jit::Pack_* refPayoff,
+                                std::array<AAD::Jit::Pack_, 2>* refGrad) {
+        std::vector<AAD::Jit::Pack_> refSpace(kernel.workspacePacks_);
+        auto* refAdj = refSpace.data() + kernel.primalPacks_;
+        refSpace[0].fill(100.0);
+        refSpace[1].fill(0.03);
+        kernel.Prepare(refSpace.data());
+        refAdj[graph.Seed()].fill(1.0);
+        refPayoff->fill(0.0);
+        (*refGrad)[0].fill(0.0);
+        (*refGrad)[1].fill(0.0);
+        for (size_t p = 0; p < packs; ++p) {
+            refSpace[2] = normals[p * 2];
+            refSpace[3] = normals[p * 2 + 1];
+            kernel.run_(refSpace.data());
+            ASSERT_NO_THROW(kernel.Validate(refSpace.data(), 4));
+            for (size_t lane = 0; lane < 4; ++lane) {
+                (*refPayoff)[lane] += refSpace[kernel.payoff_][lane];
+                (*refGrad)[0][lane] += refAdj[0][lane];
+                (*refGrad)[1][lane] += refAdj[1][lane];
+            }
+        }
+    }
+
+    void CheckBatchGuardFailure(const AAD::Jit::Graph_& graph,
+                                const AAD::Jit::Kernel_& kernel,
+                                const std::vector<AAD::Jit::Pack_>& normals,
+                                size_t packs,
+                                size_t packIndex,
+                                size_t dimIndex,
+                                size_t lane,
+                                double value,
+                                const char* expectedReason) {
+        SCOPED_TRACE(expectedReason);
+        std::vector<AAD::Jit::Pack_> space;
+        PrepareBatchSpace(graph, kernel, &space);
+        auto badNormals = normals;
+        badNormals[packIndex * 2 + dimIndex][lane] = value;
+        AAD::Jit::Pack_ payoffAcc{};
+        payoffAcc.fill(0.0);
+        ASSERT_EQ(kernel.runBatch_(space.data(), badNormals.data(), packs, &payoffAcc), packIndex + 1);
         try {
-            kernel.Validate(batchSpace.data(), 4);
+            kernel.Validate(space.data(), 4);
             FAIL() << "Expected Validate() to reject failing pack";
-        } catch (const Unsupported_& err) {
+        } catch (const AAD::Jit::Unsupported_& err) {
             ASSERT_STREQ(err.reason_, expectedReason);
         }
-    };
-    checkGuardFailure([](auto* n) { (*n)[5 * 2][2] = std::numeric_limits<double>::infinity(); }, "Non-finite model path");
-    checkGuardFailure([](auto* n) { (*n)[5 * 2 + 1][1] = -1.0; }, "Invalid division");
-    checkGuardFailure([](auto* n) { (*n)[5 * 2 + 1][3] = (-5.0 + 10.0 * Dal::EPSILON) / 100.0; }, "Branch near smoothing boundary");
-    {
+    }
+
+    void CheckNonFinitePayoffGuard() {
+        using namespace AAD::Jit;
         Graph_ payGraph{1, 1};
         payGraph.root_ = (payGraph.Input(0) * Exp(payGraph.Input(1))).slot_;
         const auto pk = Compile(payGraph);
@@ -575,8 +575,8 @@ TEST(AadEngineTest, TestJitBatchedOuterLoopMatchesSinglePackAndReportsFailingPac
         }
     }
 
-    // 3. Trivial roots (both raw input root and simplified-to-input root) work in both run_ and runBatch_.
-    for (bool rawTrivial : {true, false}) {
+    void CheckTrivialRootBatchAndSingle(bool rawTrivial) {
+        using namespace AAD::Jit;
         Graph_ trivial{2, 1};
         const auto x = trivial.Input(0);
         trivial.root_ = rawTrivial ? x.slot_ : (x * 1.0 + 0.0).slot_;
@@ -606,6 +606,44 @@ TEST(AadEngineTest, TestJitBatchedOuterLoopMatchesSinglePackAndReportsFailingPac
             ASSERT_DOUBLE_EQ(tadj[1][lane], 0.0);
         }
     }
+} // namespace
+
+TEST(AadEngineTest, TestJitBatchedOuterLoopMatchesSinglePackAndReportsFailingPack) {
+    using namespace AAD::Jit;
+    if (!Available())
+        GTEST_SKIP();
+    constexpr size_t PACKS = 16;
+    const auto graph = MakeGuardedBatchGraph();
+    const auto kernel = Compile(graph);
+    const auto normals = MakeBatchNormals(PACKS);
+
+    std::vector<Pack_> batchSpace;
+    PrepareBatchSpace(graph, kernel, &batchSpace);
+    auto* batchAdj = batchSpace.data() + kernel.primalPacks_;
+    Pack_ payoffAcc{};
+    payoffAcc.fill(0.0);
+    ASSERT_EQ(kernel.runBatch_(batchSpace.data(), normals.data(), 0, &payoffAcc), 0U);
+    ASSERT_EQ(payoffAcc[0], 0.0);
+    ASSERT_EQ(batchAdj[0][0], 0.0);
+    ASSERT_EQ(kernel.runBatch_(batchSpace.data(), normals.data(), PACKS, &payoffAcc), 0U);
+
+    Pack_ refPayoff{};
+    std::array<Pack_, 2> refGrad{};
+    ASSERT_NO_FATAL_FAILURE(RunSinglePackReference(graph, kernel, normals, PACKS, &refPayoff, &refGrad));
+    for (size_t lane = 0; lane < 4; ++lane) {
+        ASSERT_NEAR(payoffAcc[lane], refPayoff[lane], 1e-12) << lane;
+        ASSERT_NEAR(batchAdj[0][lane], refGrad[0][lane], 1e-12) << lane;
+        ASSERT_NEAR(batchAdj[1][lane], refGrad[1][lane], 1e-12) << lane;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        CheckBatchGuardFailure(graph, kernel, normals, PACKS, 5, 0, 2, std::numeric_limits<double>::infinity(), "Non-finite model path"));
+    ASSERT_NO_FATAL_FAILURE(CheckBatchGuardFailure(graph, kernel, normals, PACKS, 5, 1, 1, -1.0, "Invalid division"));
+    ASSERT_NO_FATAL_FAILURE(
+        CheckBatchGuardFailure(graph, kernel, normals, PACKS, 5, 1, 3, (-5.0 + 10.0 * Dal::EPSILON) / 100.0, "Branch near smoothing boundary"));
+    ASSERT_NO_FATAL_FAILURE(CheckNonFinitePayoffGuard());
+    ASSERT_NO_FATAL_FAILURE(CheckTrivialRootBatchAndSingle(true));
+    ASSERT_NO_FATAL_FAILURE(CheckTrivialRootBatchAndSingle(false));
 }
 
 TEST(AadEngineTest, TestSelectionRestoresNestedScopesAndTravelsWithTasks) {

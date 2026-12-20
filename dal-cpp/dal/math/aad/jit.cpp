@@ -218,7 +218,7 @@ namespace Dal::AAD::Jit {
             return stubs.Address(op);
         }
 
-        double FoldConstant(Op_ op, double lv, double rv) {
+        double FoldArithmetic(Op_ op, double lv, double rv) {
             switch (op) {
             case Op_::ADD:
                 return lv + rv;
@@ -228,197 +228,253 @@ namespace Dal::AAD::Jit {
                 return lv * rv;
             case Op_::DIV:
                 return rv != 0.0 ? lv / rv : std::numeric_limits<double>::quiet_NaN();
-            case Op_::MAX:
-                return rv > lv ? rv : lv;
-            case Op_::MIN:
-                return rv < lv ? rv : lv;
-            case Op_::EXP:
-                return std::exp(lv);
-            case Op_::LOG:
-                return lv > 0.0 ? std::log(lv) : std::numeric_limits<double>::quiet_NaN();
             default:
                 return std::numeric_limits<double>::quiet_NaN();
             }
         }
 
-        Graph_ Simplify(const Graph_& raw) {
-            const size_t first = raw.Inputs();
-            const size_t rawSlots = raw.Slots();
-            Admit(rawSlots <= MAX_SLOTS && raw.root_ < rawSlots, "Invalid JIT graph");
+        double FoldUnary(Op_ op, double lv) {
+            if (op == Op_::EXP)
+                return std::exp(lv);
+            if (op == Op_::LOG)
+                return lv > 0.0 ? std::log(lv) : std::numeric_limits<double>::quiet_NaN();
+            return std::numeric_limits<double>::quiet_NaN();
+        }
 
-            std::vector<bool> degreeGuarded(rawSlots, false);
-            for (auto s : raw.guards_.degrees_) {
-                Admit(s < rawSlots, "Invalid JIT output");
-                degreeGuarded[s] = true;
+        double FoldExtremum(Op_ op, double lv, double rv) {
+            if (op == Op_::MAX)
+                return rv > lv ? rv : lv;
+            return rv < lv ? rv : lv;
+        }
+
+        double FoldConstant(Op_ op, double lv, double rv) {
+            if (op == Op_::EXP || op == Op_::LOG)
+                return FoldUnary(op, lv);
+            if (op == Op_::MAX || op == Op_::MIN)
+                return FoldExtremum(op, lv, rv);
+            return FoldArithmetic(op, lv, rv);
+        }
+
+        class Simplifier_ {
+            const Graph_& raw_;
+            Graph_ out_;
+            std::vector<size_t> remap_;
+            std::vector<bool> isConst_;
+            std::vector<double> constVal_;
+            std::vector<bool> isActive_;
+            std::vector<bool> isMarket_;
+            std::vector<bool> isBoundedFinite_;
+            std::vector<bool> degreeGuarded_;
+            std::unordered_map<std::uint64_t, size_t> constMap_;
+            std::unordered_map<std::uint64_t, size_t> passiveCse_;
+
+            static std::uint64_t PassiveKey(Op_ op, size_t l, size_t r) {
+                if ((op == Op_::ADD || op == Op_::MUL) && l > r)
+                    std::swap(l, r);
+                const std::uint64_t rhs = r == NO_OPERAND ? 0xFFFFFULL : static_cast<std::uint64_t>(r);
+                return (static_cast<std::uint64_t>(op) << 40) | (static_cast<std::uint64_t>(l) << 20) | rhs;
             }
-            for (auto s : raw.guards_.spots_)
-                Admit(s < rawSlots, "Invalid JIT output");
-            for (auto s : raw.guards_.denominators_)
-                Admit(s < rawSlots, "Invalid JIT output");
 
-            Graph_ out{raw.active_, raw.normals_};
-            out.nodes_.reserve(raw.nodes_.size());
-
-            std::vector<size_t> remap(rawSlots, NO_OPERAND);
-            std::vector<bool> isConst(first, false);
-            std::vector<double> constVal(first, 0.0);
-            std::vector<bool> isActive(first, false);
-            std::vector<bool> isMarket(first, false);
-            std::vector<bool> isBoundedFinite(first, false);
-            for (size_t i = 0; i < first; ++i) {
-                remap[i] = i;
-                isActive[i] = i < raw.active_;
-                isMarket[i] = i < raw.active_;
+            void ValidateGuards(size_t rawSlots) {
+                for (auto s : raw_.guards_.degrees_) {
+                    Admit(s < rawSlots, "Invalid JIT output");
+                    degreeGuarded_[s] = true;
+                }
+                for (auto s : raw_.guards_.spots_)
+                    Admit(s < rawSlots, "Invalid JIT output");
+                for (auto s : raw_.guards_.denominators_)
+                    Admit(s < rawSlots, "Invalid JIT output");
             }
 
-            std::unordered_map<std::uint64_t, size_t> constMap;
-            std::unordered_map<std::uint64_t, size_t> passiveCse;
-            constMap.reserve(64);
-            passiveCse.reserve(raw.nodes_.size() + 16);
+            void InitInputs(size_t first) {
+                for (size_t i = 0; i < first; ++i) {
+                    remap_[i] = i;
+                    isActive_[i] = i < raw_.active_;
+                    isMarket_[i] = i < raw_.active_;
+                }
+            }
 
-            const auto pushConst = [&](double v) -> size_t {
+            size_t PushConst(double v) {
                 std::uint64_t bits;
                 std::memcpy(&bits, &v, sizeof(bits));
-                const auto it = constMap.find(bits);
-                if (it != constMap.end())
+                const auto it = constMap_.find(bits);
+                if (it != constMap_.end())
                     return it->second;
-                const size_t slot = out.Push({Op_::CONSTANT, NO_OPERAND, NO_OPERAND, v}).slot_;
-                isConst.push_back(true);
-                constVal.push_back(v);
-                isActive.push_back(false);
-                isMarket.push_back(true);
-                isBoundedFinite.push_back(std::isfinite(v));
-                constMap.emplace(bits, slot);
+                const size_t slot = out_.Push({Op_::CONSTANT, NO_OPERAND, NO_OPERAND, v}).slot_;
+                isConst_.push_back(true);
+                constVal_.push_back(v);
+                isActive_.push_back(false);
+                isMarket_.push_back(true);
+                isBoundedFinite_.push_back(std::isfinite(v));
+                constMap_.emplace(bits, slot);
                 return slot;
-            };
-
-            const auto emitNode = [&](Op_ op, size_t l, size_t r, bool bounded) -> size_t {
-                const bool active = isActive[l] || (r != NO_OPERAND && isActive[r]);
-                if (!active) {
-                    size_t cl = l, cr = r;
-                    if ((op == Op_::ADD || op == Op_::MUL) && cl > cr)
-                        std::swap(cl, cr);
-                    const std::uint64_t key = (static_cast<std::uint64_t>(op) << 40) | (static_cast<std::uint64_t>(cl) << 20) |
-                                              (cr == NO_OPERAND ? 0xFFFFFULL : static_cast<std::uint64_t>(cr));
-                    const auto it = passiveCse.find(key);
-                    if (it != passiveCse.end()) {
-                        if (bounded)
-                            isBoundedFinite[it->second] = true;
-                        return it->second;
-                    }
-                    const size_t slot = out.Push({op, l, r}).slot_;
-                    isConst.push_back(false);
-                    constVal.push_back(0.0);
-                    isActive.push_back(false);
-                    isMarket.push_back(isMarket[l] && (r == NO_OPERAND || isMarket[r]));
-                    isBoundedFinite.push_back(bounded);
-                    passiveCse.emplace(key, slot);
-                    return slot;
-                }
-                const size_t slot = out.Push({op, l, r}).slot_;
-                isConst.push_back(false);
-                constVal.push_back(0.0);
-                isActive.push_back(true);
-                isMarket.push_back(isMarket[l] && (r == NO_OPERAND || isMarket[r]));
-                isBoundedFinite.push_back(bounded);
-                return slot;
-            };
-
-            const auto isZero = [&](size_t s) { return isConst[s] && constVal[s] == 0.0 && !std::signbit(constVal[s]); };
-            const auto isOne = [&](size_t s) { return isConst[s] && constVal[s] == 1.0; };
-
-            for (size_t i = first; i < rawSlots; ++i) {
-                const auto& node = raw.nodes_[i - first];
-                if (node.op_ == Op_::CONSTANT) {
-                    Admit(node.left_ == NO_SLOT && node.right_ == NO_SLOT, "Invalid JIT constant");
-                    remap[i] = pushConst(node.literal_);
-                    continue;
-                }
-                const bool unary = node.op_ == Op_::LOG || node.op_ == Op_::EXP;
-                Admit(node.left_ < i && (unary ? node.right_ == NO_SLOT : node.right_ < i), "Invalid JIT operand");
-                const size_t l = remap[node.left_];
-                const size_t r = unary ? NO_OPERAND : remap[node.right_];
-                if (degreeGuarded[node.left_])
-                    isBoundedFinite[l] = true;
-                if (!unary && degreeGuarded[node.right_])
-                    isBoundedFinite[r] = true;
-
-                if (isConst[l] && (unary || isConst[r])) {
-                    const double folded = FoldConstant(node.op_, constVal[l], unary ? 0.0 : constVal[r]);
-                    if (std::isfinite(folded)) {
-                        remap[i] = pushConst(folded);
-                        continue;
-                    }
-                }
-
-                if (node.op_ == Op_::ADD) {
-                    if (isZero(l)) {
-                        remap[i] = r;
-                        continue;
-                    }
-                    if (isZero(r)) {
-                        remap[i] = l;
-                        continue;
-                    }
-                } else if (node.op_ == Op_::SUB) {
-                    if (isZero(r)) {
-                        remap[i] = l;
-                        continue;
-                    }
-                } else if (node.op_ == Op_::MUL) {
-                    if (isOne(l)) {
-                        remap[i] = r;
-                        continue;
-                    }
-                    if (isOne(r)) {
-                        remap[i] = l;
-                        continue;
-                    }
-                    if ((isZero(l) && isBoundedFinite[r]) || (isZero(r) && isBoundedFinite[l])) {
-                        remap[i] = pushConst(0.0);
-                        continue;
-                    }
-                } else if (node.op_ == Op_::DIV) {
-                    if (isOne(r)) {
-                        remap[i] = l;
-                        continue;
-                    }
-                    if (isConst[r] && std::isfinite(constVal[r]) && constVal[r] != 0.0) {
-                        const double inv = 1.0 / constVal[r];
-                        if (std::isfinite(inv)) {
-                            remap[i] = emitNode(Op_::MUL, l, pushConst(inv), false);
-                            continue;
-                        }
-                    }
-                    // Hoist market-only reciprocals into prepare_ so path_ multiplies instead of dividing.
-                    if (raw.normals_ && isMarket[r] && !isMarket[l] && !isConst[r]) {
-                        const size_t inv = emitNode(Op_::DIV, pushConst(1.0), r, false);
-                        remap[i] = emitNode(Op_::MUL, l, inv, false);
-                        continue;
-                    }
-                }
-
-                const bool bounded = (node.op_ == Op_::MAX || node.op_ == Op_::MIN) && isBoundedFinite[l] && isBoundedFinite[r];
-                remap[i] = emitNode(node.op_, l, r, bounded);
             }
 
-            out.root_ = remap[raw.root_];
-            const auto remapGuards = [&](const std::vector<size_t>& src, std::vector<size_t>* dst) {
+            size_t AppendNode(Op_ op, size_t l, size_t r, bool active, bool bounded) {
+                const size_t slot = out_.Push({op, l, r}).slot_;
+                isConst_.push_back(false);
+                constVal_.push_back(0.0);
+                isActive_.push_back(active);
+                isMarket_.push_back(isMarket_[l] && (r == NO_OPERAND || isMarket_[r]));
+                isBoundedFinite_.push_back(bounded);
+                return slot;
+            }
+
+            size_t EmitNode(Op_ op, size_t l, size_t r, bool bounded) {
+                if (isActive_[l] || (r != NO_OPERAND && isActive_[r]))
+                    return AppendNode(op, l, r, true, bounded);
+                const std::uint64_t key = PassiveKey(op, l, r);
+                const auto it = passiveCse_.find(key);
+                if (it != passiveCse_.end()) {
+                    if (bounded)
+                        isBoundedFinite_[it->second] = true;
+                    return it->second;
+                }
+                const size_t slot = AppendNode(op, l, r, false, bounded);
+                passiveCse_.emplace(key, slot);
+                return slot;
+            }
+
+            [[nodiscard]] bool IsZero(size_t s) const { return isConst_[s] && constVal_[s] == 0.0 && !std::signbit(constVal_[s]); }
+            [[nodiscard]] bool IsOne(size_t s) const { return isConst_[s] && constVal_[s] == 1.0; }
+            [[nodiscard]] bool IsBoundedZeroPair(size_t a, size_t b) const { return IsZero(a) && isBoundedFinite_[b]; }
+
+            size_t TryFold(Op_ op, size_t l, size_t r, bool unary) {
+                if (!isConst_[l] || (!unary && !isConst_[r]))
+                    return NO_OPERAND;
+                const double folded = FoldConstant(op, constVal_[l], unary ? 0.0 : constVal_[r]);
+                return std::isfinite(folded) ? PushConst(folded) : NO_OPERAND;
+            }
+
+            size_t TrySimplifyAddSub(Op_ op, size_t l, size_t r) const {
+                if (op == Op_::ADD && IsZero(l))
+                    return r;
+                if ((op == Op_::ADD || op == Op_::SUB) && IsZero(r))
+                    return l;
+                return NO_OPERAND;
+            }
+
+            size_t TrySimplifyMul(size_t l, size_t r) {
+                if (IsOne(l))
+                    return r;
+                if (IsOne(r))
+                    return l;
+                if (IsBoundedZeroPair(l, r) || IsBoundedZeroPair(r, l))
+                    return PushConst(0.0);
+                return NO_OPERAND;
+            }
+
+            size_t TryConstReciprocal(size_t l, size_t r) {
+                if (!isConst_[r] || !std::isfinite(constVal_[r]) || constVal_[r] == 0.0)
+                    return NO_OPERAND;
+                const double inv = 1.0 / constVal_[r];
+                return std::isfinite(inv) ? EmitNode(Op_::MUL, l, PushConst(inv), false) : NO_OPERAND;
+            }
+
+            size_t TrySimplifyDiv(size_t l, size_t r) {
+                if (IsOne(r))
+                    return l;
+                const size_t scaled = TryConstReciprocal(l, r);
+                if (scaled != NO_OPERAND)
+                    return scaled;
+                // Hoist market-only reciprocals into prepare_ so path_ multiplies instead of dividing.
+                if (raw_.normals_ && isMarket_[r] && !isMarket_[l] && !isConst_[r]) {
+                    const size_t inv = EmitNode(Op_::DIV, PushConst(1.0), r, false);
+                    return EmitNode(Op_::MUL, l, inv, false);
+                }
+                return NO_OPERAND;
+            }
+
+            size_t TrySimplifyAlgebraic(Op_ op, size_t l, size_t r) {
+                if (op == Op_::ADD || op == Op_::SUB)
+                    return TrySimplifyAddSub(op, l, r);
+                if (op == Op_::MUL)
+                    return TrySimplifyMul(l, r);
+                if (op == Op_::DIV)
+                    return TrySimplifyDiv(l, r);
+                return NO_OPERAND;
+            }
+
+            void MarkBoundedInputs(const Node_& node, size_t l, size_t r, bool unary) {
+                if (degreeGuarded_[node.left_])
+                    isBoundedFinite_[l] = true;
+                if (!unary && degreeGuarded_[node.right_])
+                    isBoundedFinite_[r] = true;
+            }
+
+            void ValidateNodeOperands(const Node_& node, size_t i, bool unary) const {
+                const bool validRight = unary ? node.right_ == NO_SLOT : node.right_ < i;
+                Admit(node.left_ < i && validRight, "Invalid JIT operand");
+            }
+
+            bool IsBoundedExtremum(Op_ op, size_t l, size_t r) const {
+                if (op != Op_::MAX && op != Op_::MIN)
+                    return false;
+                return isBoundedFinite_[l] && isBoundedFinite_[r];
+            }
+
+            size_t SimplifyNonConstant(size_t i, const Node_& node) {
+                const bool unary = node.op_ == Op_::LOG || node.op_ == Op_::EXP;
+                ValidateNodeOperands(node, i, unary);
+                const size_t l = remap_[node.left_];
+                const size_t r = unary ? NO_OPERAND : remap_[node.right_];
+                MarkBoundedInputs(node, l, r, unary);
+                if (const size_t folded = TryFold(node.op_, l, r, unary); folded != NO_OPERAND)
+                    return folded;
+                if (const size_t reduced = TrySimplifyAlgebraic(node.op_, l, r); reduced != NO_OPERAND)
+                    return reduced;
+                return EmitNode(node.op_, l, r, IsBoundedExtremum(node.op_, l, r));
+            }
+
+            size_t SimplifyNode(size_t i, size_t first) {
+                const auto& node = raw_.nodes_[i - first];
+                if (node.op_ == Op_::CONSTANT) {
+                    Admit(node.left_ == NO_SLOT && node.right_ == NO_SLOT, "Invalid JIT constant");
+                    return PushConst(node.literal_);
+                }
+                return SimplifyNonConstant(i, node);
+            }
+
+            void RemapGuards(const std::vector<size_t>& src, std::vector<size_t>* dst) const {
                 dst->reserve(src.size());
-                std::vector<bool> seen(out.Slots(), false);
+                std::vector<bool> seen(out_.Slots(), false);
                 for (auto s : src) {
-                    const size_t mapped = remap[s];
+                    const size_t mapped = remap_[s];
                     if (!seen[mapped]) {
                         seen[mapped] = true;
                         dst->push_back(mapped);
                     }
                 }
-            };
-            remapGuards(raw.guards_.spots_, &out.guards_.spots_);
-            remapGuards(raw.guards_.denominators_, &out.guards_.denominators_);
-            remapGuards(raw.guards_.degrees_, &out.guards_.degrees_);
-            return out;
-        }
+            }
+
+        public:
+            explicit Simplifier_(const Graph_& raw)
+                : raw_(raw), out_{raw.active_, raw.normals_}, remap_(raw.Slots(), NO_OPERAND), isConst_(raw.Inputs(), false),
+                  constVal_(raw.Inputs(), 0.0), isActive_(raw.Inputs(), false), isMarket_(raw.Inputs(), false), isBoundedFinite_(raw.Inputs(), false),
+                  degreeGuarded_(raw.Slots(), false) {
+                const size_t rawSlots = raw_.Slots();
+                Admit(rawSlots <= MAX_SLOTS && raw_.root_ < rawSlots, "Invalid JIT graph");
+                out_.nodes_.reserve(raw_.nodes_.size());
+                constMap_.reserve(64);
+                passiveCse_.reserve(raw_.nodes_.size() + 16);
+                ValidateGuards(rawSlots);
+                InitInputs(raw_.Inputs());
+            }
+
+            Graph_ Run() {
+                const size_t first = raw_.Inputs();
+                const size_t rawSlots = raw_.Slots();
+                for (size_t i = first; i < rawSlots; ++i)
+                    remap_[i] = SimplifyNode(i, first);
+                out_.root_ = remap_[raw_.root_];
+                RemapGuards(raw_.guards_.spots_, &out_.guards_.spots_);
+                RemapGuards(raw_.guards_.denominators_, &out_.guards_.denominators_);
+                RemapGuards(raw_.guards_.degrees_, &out_.guards_.degrees_);
+                return std::move(out_);
+            }
+        };
+
+        Graph_ Simplify(const Graph_& raw) { return Simplifier_(raw).Run(); }
 
         // Logical slots are stable cache keys. Only values read by reverse or by the caller survive the forward sweep.
         struct Primals_ {
@@ -466,25 +522,33 @@ namespace Dal::AAD::Jit {
                 PinUnaryAndBinary(g, i, node, pin);
             }
 
+            template <class F_> void PinDiv(const Graph_& g, size_t i, const Node_& node, const F_& pin) const {
+                if (IsReciprocal(g, node)) {
+                    if (Active(node.right_))
+                        pin(i);
+                    return;
+                }
+                if (!IsInlineConst(g, node.right_))
+                    pin(node.right_);
+                if (Active(node.right_))
+                    pin(i);
+            }
+
+            template <class F_> void PinExtremum(const Graph_& g, const Node_& node, const F_& pin) const {
+                if (!IsInlineConst(g, node.left_))
+                    pin(node.left_);
+                if (!IsInlineConst(g, node.right_))
+                    pin(node.right_);
+            }
+
             template <class F_> void PinUnaryAndBinary(const Graph_& g, size_t i, const Node_& node, const F_& pin) const {
                 switch (node.op_) {
                 case Op_::DIV:
-                    if (IsReciprocal(g, node)) {
-                        if (Active(node.right_))
-                            pin(i);
-                        break;
-                    }
-                    if (!IsInlineConst(g, node.right_))
-                        pin(node.right_);
-                    if (Active(node.right_))
-                        pin(i);
+                    PinDiv(g, i, node, pin);
                     break;
                 case Op_::MIN:
                 case Op_::MAX:
-                    if (!IsInlineConst(g, node.left_))
-                        pin(node.left_);
-                    if (!IsInlineConst(g, node.right_))
-                        pin(node.right_);
+                    PinExtremum(g, node, pin);
                     break;
                 case Op_::LOG:
                     if (!IsInlineConst(g, node.left_))
@@ -789,32 +853,50 @@ namespace Dal::AAD::Jit {
                 }
             }
 
+            static bool IsUnaryOp(Op_ op) { return op == Op_::EXP || op == Op_::LOG; }
+            static bool IsExtremumOp(Op_ op) { return op == Op_::MAX || op == Op_::MIN; }
+            static bool IsCommutativeOp(Op_ op) { return op == Op_::ADD || op == Op_::MUL; }
+
+            void ForwardUnary(
+                const Node_& node, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals, bool toFReg, const Xbyak::Ymm& dst) {
+                LoadOperandInto(ymm0, node.left_, g, plan, ymm0Node, streamNormals);
+                mov(rax, FastUnaryAddress(node.op_));
+                call(rax);
+                if (toFReg)
+                    vmovapd(dst, ymm0);
+            }
+
+            void ForwardOrderedBinary(
+                const Node_& node, const Xbyak::Ymm& dst, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals) {
+                Slot_ l = node.left_;
+                Slot_ r = node.right_;
+                if (IsCommutativeOp(node.op_) && !InReg(l, plan, ymm0Node) && InReg(r, plan, ymm0Node))
+                    std::swap(l, r);
+                ForwardBinaryPair(node.op_, l, r, dst, g, plan, ymm0Node, streamNormals);
+            }
+
+            void ForwardValue(
+                const Node_& node, const Xbyak::Ymm& dst, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals, bool toFReg) {
+                if (node.op_ == Op_::CONSTANT) {
+                    vbroadcastsd(dst, ptr[rip + ConstLabel(node.literal_)]);
+                } else if (IsUnaryOp(node.op_)) {
+                    ForwardUnary(node, g, plan, ymm0Node, streamNormals, toFReg, dst);
+                } else if (IsExtremumOp(node.op_)) {
+                    // Script extrema select the left operand on ties: vmaxpd(dst, right, left).
+                    ForwardBinaryPair(node.op_, node.right_, node.left_, dst, g, plan, ymm0Node, streamNormals);
+                } else {
+                    ForwardOrderedBinary(node, dst, g, plan, ymm0Node, streamNormals);
+                }
+            }
+
             void Forward(size_t output, const Node_& node, const Graph_& g, const Primals_& plan, size_t* ymm0Node, bool streamNormals) {
                 const bool toFReg = plan.freg_[output] != Primals_::NO_REG;
                 const Xbyak::Ymm dst = toFReg ? FReg(plan.freg_[output]) : ymm0;
-
-                if (node.op_ == Op_::CONSTANT) {
-                    vbroadcastsd(dst, ptr[rip + ConstLabel(node.literal_)]);
-                } else if (node.op_ == Op_::EXP || node.op_ == Op_::LOG) {
-                    LoadOperandInto(ymm0, node.left_, g, plan, *ymm0Node, streamNormals);
-                    mov(rax, FastUnaryAddress(node.op_));
-                    call(rax);
-                    if (toFReg)
-                        vmovapd(dst, ymm0);
-                } else if (node.op_ == Op_::MAX || node.op_ == Op_::MIN) {
-                    // Script extrema select the left operand on ties: vmaxpd(dst, right, left).
-                    ForwardBinaryPair(node.op_, node.right_, node.left_, dst, g, plan, *ymm0Node, streamNormals);
-                } else {
-                    Slot_ l = node.left_;
-                    Slot_ r = node.right_;
-                    if ((node.op_ == Op_::ADD || node.op_ == Op_::MUL) && !InReg(l, plan, *ymm0Node) && InReg(r, plan, *ymm0Node))
-                        std::swap(l, r);
-                    ForwardBinaryPair(node.op_, l, r, dst, g, plan, *ymm0Node, streamNormals);
-                }
-
+                ForwardValue(node, dst, g, plan, *ymm0Node, streamNormals, toFReg);
                 if (plan.address_[output] != NO_SLOT)
                     vmovapd(Address(plan.address_[output]), dst);
-                *ymm0Node = (dst == ymm0 || node.op_ == Op_::EXP || node.op_ == Op_::LOG) ? output : NO_OPERAND;
+                const bool keepsYmm0 = dst == ymm0 || IsUnaryOp(node.op_);
+                *ymm0Node = keepsYmm0 ? output : NO_OPERAND;
             }
 
             void LoadPrimal(const Xbyak::Ymm& dst, Slot_ slot, const Graph_& g, const Primals_& plan) {
@@ -916,76 +998,161 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void Partial(size_t output, const Node_& node, const Graph_& g, const Primals_& plan, bool right, const Xbyak::Ymm& part) {
-                switch (node.op_) {
-                case Op_::MUL: {
-                    const Slot_ other = right ? node.left_ : node.right_;
-                    if (plan.IsInlineConst(g, other)) {
-                        LoadPrimal(ymm2, other, g, plan);
-                        vmulpd(part, ymm0, ymm2);
-                    } else {
-                        vmulpd(part, ymm0, PrimalAddress(other, g, plan, true));
-                    }
-                    break;
+            void PartialMul(const Node_& node, const Graph_& g, const Primals_& plan, bool right, const Xbyak::Ymm& part) {
+                const Slot_ other = right ? node.left_ : node.right_;
+                if (plan.IsInlineConst(g, other)) {
+                    LoadPrimal(ymm2, other, g, plan);
+                    vmulpd(part, ymm0, ymm2);
+                } else {
+                    vmulpd(part, ymm0, PrimalAddress(other, g, plan, true));
                 }
-                case Op_::DIV: {
-                    if (right && Primals_::IsReciprocal(g, node)) {
-                        vmulpd(ymm2, ymm0, Address(plan.address_[output]));
-                        vmulpd(ymm2, ymm2, Address(plan.address_[output]));
-                        vxorpd(part, part, part);
-                        vsubpd(part, part, ymm2);
-                        break;
-                    }
-                    if (plan.IsInlineConst(g, node.right_)) {
-                        LoadPrimal(ymm2, node.right_, g, plan);
-                        vdivpd(part, ymm0, ymm2);
-                    } else {
-                        vdivpd(part, ymm0, PrimalAddress(node.right_, g, plan, true));
-                    }
-                    if (right) {
-                        vmulpd(part, part, Address(plan.address_[output]));
-                        vxorpd(ymm2, ymm2, ymm2);
-                        vsubpd(part, ymm2, part);
-                    }
-                    break;
+            }
+
+            void PartialDivBy(Slot_ denom, const Graph_& g, const Primals_& plan, const Xbyak::Ymm& part) {
+                if (plan.IsInlineConst(g, denom)) {
+                    LoadPrimal(ymm2, denom, g, plan);
+                    vdivpd(part, ymm0, ymm2);
+                } else {
+                    vdivpd(part, ymm0, PrimalAddress(denom, g, plan, true));
                 }
-                case Op_::LOG:
-                    if (plan.IsInlineConst(g, node.left_)) {
-                        LoadPrimal(ymm2, node.left_, g, plan);
-                        vdivpd(part, ymm0, ymm2);
-                    } else {
-                        vdivpd(part, ymm0, PrimalAddress(node.left_, g, plan, true));
-                    }
-                    break;
-                case Op_::MIN:
-                case Op_::MAX: {
-                    LoadPrimal(part, node.left_, g, plan);
-                    const int cmp = node.op_ == Op_::MAX ? (right ? _CMP_LT_OQ : _CMP_GE_OQ) : (right ? _CMP_GT_OQ : _CMP_LE_OQ);
-                    if (plan.IsInlineConst(g, node.right_)) {
-                        LoadPrimal(ymm2, node.right_, g, plan);
-                        vcmppd(part, part, ymm2, cmp);
-                    } else {
-                        vcmppd(part, part, PrimalAddress(node.right_, g, plan, true), cmp);
-                    }
-                    vandpd(part, ymm0, part);
-                    break;
+            }
+
+            void PartialDiv(size_t output, const Node_& node, const Graph_& g, const Primals_& plan, bool right, const Xbyak::Ymm& part) {
+                if (right && Primals_::IsReciprocal(g, node)) {
+                    vmulpd(ymm2, ymm0, Address(plan.address_[output]));
+                    vmulpd(ymm2, ymm2, Address(plan.address_[output]));
+                    vxorpd(part, part, part);
+                    vsubpd(part, part, ymm2);
+                    return;
                 }
-                case Op_::EXP:
-                    vmulpd(part, ymm0, Address(plan.address_[output]));
-                    break;
-                case Op_::SUB:
-                    if (right) {
-                        vxorpd(part, part, part);
-                        vsubpd(part, part, ymm0);
-                        break;
-                    }
-                    [[fallthrough]];
-                case Op_::ADD:
+                PartialDivBy(node.right_, g, plan, part);
+                if (right) {
+                    vmulpd(part, part, Address(plan.address_[output]));
+                    vxorpd(ymm2, ymm2, ymm2);
+                    vsubpd(part, ymm2, part);
+                }
+            }
+
+            static int ExtremumCompareCode(Op_ op, bool right) {
+                if (op == Op_::MAX)
+                    return right ? _CMP_LT_OQ : _CMP_GE_OQ;
+                return right ? _CMP_GT_OQ : _CMP_LE_OQ;
+            }
+
+            void PartialExtremum(const Node_& node, const Graph_& g, const Primals_& plan, bool right, const Xbyak::Ymm& part) {
+                LoadPrimal(part, node.left_, g, plan);
+                const int cmp = ExtremumCompareCode(node.op_, right);
+                if (plan.IsInlineConst(g, node.right_)) {
+                    LoadPrimal(ymm2, node.right_, g, plan);
+                    vcmppd(part, part, ymm2, cmp);
+                } else {
+                    vcmppd(part, part, PrimalAddress(node.right_, g, plan, true), cmp);
+                }
+                vandpd(part, ymm0, part);
+            }
+
+            void PartialSub(bool right, const Xbyak::Ymm& part) {
+                if (right) {
+                    vxorpd(part, part, part);
+                    vsubpd(part, part, ymm0);
+                } else {
                     vmovapd(part, ymm0);
-                    break;
-                default:
-                    throw Unsupported_{"Invalid JIT reverse operation"};
                 }
+            }
+
+            void PartialNonlinear(size_t output, const Node_& node, const Graph_& g, const Primals_& plan, bool right, const Xbyak::Ymm& part) {
+                if (node.op_ == Op_::MUL) {
+                    PartialMul(node, g, plan, right, part);
+                    return;
+                }
+                if (node.op_ == Op_::DIV) {
+                    PartialDiv(output, node, g, plan, right, part);
+                    return;
+                }
+                if (node.op_ == Op_::LOG) {
+                    PartialDivBy(node.left_, g, plan, part);
+                    return;
+                }
+                if (IsExtremumOp(node.op_)) {
+                    PartialExtremum(node, g, plan, right, part);
+                    return;
+                }
+                throw Unsupported_{"Invalid JIT reverse operation"};
+            }
+
+            void Partial(size_t output, const Node_& node, const Graph_& g, const Primals_& plan, bool right, const Xbyak::Ymm& part) {
+                if (node.op_ == Op_::ADD) {
+                    vmovapd(part, ymm0);
+                    return;
+                }
+                if (node.op_ == Op_::SUB) {
+                    PartialSub(right, part);
+                    return;
+                }
+                if (node.op_ == Op_::EXP) {
+                    vmulpd(part, ymm0, Address(plan.address_[output]));
+                    return;
+                }
+                PartialNonlinear(output, node, g, plan, right, part);
+            }
+
+            void AccumulateAdd(Slot_ address) {
+                if (address < Scratch_::REGISTERS) {
+                    vaddpd(Register(address), Register(address), ymm0);
+                } else {
+                    vaddpd(ymm1, ymm0, AdjointSlot(address));
+                    vmovapd(AdjointSlot(address), ymm1);
+                }
+            }
+
+            static bool IsAdditiveReverse(Op_ op, bool right) { return op == Op_::ADD || (op == Op_::SUB && !right); }
+
+            bool TryFastReverseOperand(
+                size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, bool right, Slot_ address, bool accumulate) {
+                if (accumulate && IsAdditiveReverse(node.op_, right)) {
+                    AccumulateAdd(address);
+                    return true;
+                }
+                if (accumulate && node.op_ == Op_::SUB) {
+                    StoreSubtracted(address, ymm0, true);
+                    return true;
+                }
+                if (right && Primals_::IsReciprocal(graph, node)) {
+                    vmulpd(ymm1, ymm0, Address(plan.address_[output]));
+                    vmulpd(ymm1, ymm1, Address(plan.address_[output]));
+                    StoreSubtracted(address, ymm1, accumulate);
+                    return true;
+                }
+                return false;
+            }
+
+            void ReverseOperand(size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, bool right, Scratch_* scratch) {
+                const auto target = right ? node.right_ : node.left_;
+                if (!plan.Active(target))
+                    return;
+                auto& address = scratch->addresses_[target];
+                const bool accumulate = address != NO_SLOT;
+                if (!accumulate)
+                    address = scratch->Allocate(target, graph.active_);
+                if (TryFastReverseOperand(output, node, graph, plan, right, address, accumulate))
+                    return;
+                const auto part = PartialRegister(accumulate, address);
+                Partial(output, node, graph, plan, right, part);
+                StorePartial(address, part, accumulate);
+            }
+
+            bool TryReverseDual(size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, Scratch_* scratch) {
+                if (!plan.Active(node.left_) || !plan.Active(node.right_))
+                    return false;
+                if (node.op_ == Op_::DIV) {
+                    ReverseDualDiv(output, node, graph, plan, scratch);
+                    return true;
+                }
+                if (IsExtremumOp(node.op_)) {
+                    ReverseDualExtremum(node, graph, plan, scratch);
+                    return true;
+                }
+                return false;
             }
 
             void Reverse(size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, Scratch_* scratch) {
@@ -996,49 +1163,10 @@ namespace Dal::AAD::Jit {
                     vmovapd(ymm0, AdjointSlot(source));
                 if (output != graph.root_)
                     scratch->free_.push_back(source);
-
-                if (node.op_ == Op_::DIV && plan.Active(node.left_) && plan.Active(node.right_)) {
-                    ReverseDualDiv(output, node, graph, plan, scratch);
+                if (TryReverseDual(output, node, graph, plan, scratch))
                     return;
-                }
-                if ((node.op_ == Op_::MAX || node.op_ == Op_::MIN) && plan.Active(node.left_) && plan.Active(node.right_)) {
-                    ReverseDualExtremum(node, graph, plan, scratch);
-                    return;
-                }
-
-                for (bool right : {false, true}) {
-                    const auto target = right ? node.right_ : node.left_;
-                    if (!plan.Active(target))
-                        continue;
-                    auto& address = scratch->addresses_[target];
-                    const bool accumulate = address != NO_SLOT;
-                    if (!accumulate)
-                        address = scratch->Allocate(target, graph.active_);
-
-                    if (accumulate && (node.op_ == Op_::ADD || (node.op_ == Op_::SUB && !right))) {
-                        if (address < Scratch_::REGISTERS) {
-                            vaddpd(Register(address), Register(address), ymm0);
-                        } else {
-                            vaddpd(ymm1, ymm0, AdjointSlot(address));
-                            vmovapd(AdjointSlot(address), ymm1);
-                        }
-                        continue;
-                    }
-                    if (accumulate && node.op_ == Op_::SUB && right) {
-                        StoreSubtracted(address, ymm0, true);
-                        continue;
-                    }
-                    if (right && Primals_::IsReciprocal(graph, node)) {
-                        vmulpd(ymm1, ymm0, Address(plan.address_[output]));
-                        vmulpd(ymm1, ymm1, Address(plan.address_[output]));
-                        StoreSubtracted(address, ymm1, accumulate);
-                        continue;
-                    }
-
-                    const auto part = PartialRegister(accumulate, address);
-                    Partial(output, node, graph, plan, right, part);
-                    StorePartial(address, part, accumulate);
-                }
+                ReverseOperand(output, node, graph, plan, false, scratch);
+                ReverseOperand(output, node, graph, plan, true, scratch);
             }
 
             void EmitBatchGuards(const Graph_& graph, const Primals_& plan, Xbyak::Label* batchFail) {
@@ -1128,6 +1256,74 @@ namespace Dal::AAD::Jit {
                 }
             }
 
+            void EmitPrepareEntry(const Graph_& graph, const Primals_& plan) {
+                if (plan.market_.empty())
+                    return;
+                const auto first = graph.Inputs();
+                endbr64();
+                push(rbx);
+                mov(rbx, rdi);
+                size_t ymm0Node = NO_OPERAND;
+                for (auto i : plan.market_)
+                    Forward(i, graph.nodes_[i - first], graph, plan, &ymm0Node, false);
+                vzeroupper();
+                pop(rbx);
+                ret();
+                runOffset_ = getSize();
+            }
+
+            void EmitEpilogue() {
+                vzeroupper();
+                pop(r15);
+                pop(r14);
+                pop(r13);
+                pop(r12);
+                pop(rbx);
+                ret();
+            }
+
+            void EmitBatchFailure(const Graph_& graph) {
+                if (graph.normals_) {
+                    Xbyak::Label copyNormals;
+                    mov(r8, r12);
+                    lea(r9, ptr[rbx + graph.active_ * sizeof(Pack_)]);
+                    mov(ecx, static_cast<std::uint32_t>(graph.normals_));
+                    L(copyNormals);
+                    vmovapd(ymm0, ptr[r8]);
+                    vmovapd(ptr[r9], ymm0);
+                    add(r8, sizeof(Pack_));
+                    add(r9, sizeof(Pack_));
+                    dec(ecx);
+                    jnz(copyNormals);
+                }
+                lea(rax, ptr[r14 + 1]);
+                EmitEpilogue();
+            }
+
+            void EmitPathAndReverse(const Graph_& raw, const Graph_& graph, const Primals_& plan, Xbyak::Label* batchFail) {
+                const auto first = graph.Inputs();
+                const auto slots = graph.Slots();
+                size_t ymm0Node = NO_OPERAND;
+                for (auto i : plan.path_)
+                    Forward(i, graph.nodes_[i - first], graph, plan, &ymm0Node, true);
+                Xbyak::Label skipGuards;
+                test(r15, r15);
+                jz(skipGuards, T_NEAR);
+                EmitBatchGuards(graph, plan, batchFail);
+                vmovapd(ymm0, ptr[r15]);
+                vaddpd(ymm0, ymm0, PrimalAddress(static_cast<Slot_>(graph.root_), graph, plan, true));
+                vmovapd(ptr[r15], ymm0);
+                L(skipGuards);
+
+                Scratch_ scratch(graph, raw.Seed(), true);
+                EmitTrivialRootSeed(raw, graph);
+                for (size_t i = slots; i-- > first;) {
+                    if (plan.use_[i].reverse_)
+                        Reverse(i, graph.nodes_[i - first], graph, plan, &scratch);
+                }
+                workspacePacks_ = primalPacks_ + scratch.count_;
+            }
+
         public:
             explicit Code_(const Graph_& raw) : CodeGenerator(4096, Xbyak::AutoGrow) {
                 const Graph_ graph = Simplify(raw);
@@ -1137,21 +1333,9 @@ namespace Dal::AAD::Jit {
                 const Primals_ plan(graph, &guards_);
                 primalPacks_ = plan.count_;
                 payoff_ = plan.address_[graph.root_];
-                const auto first = graph.Inputs();
-                if (!plan.market_.empty()) {
-                    endbr64();
-                    push(rbx);
-                    mov(rbx, rdi);
-                    size_t ymm0Node = NO_OPERAND;
-                    for (auto i : plan.market_)
-                        Forward(i, graph.nodes_[i - first], graph, plan, &ymm0Node, false);
-                    vzeroupper();
-                    pop(rbx);
-                    ret();
-                    runOffset_ = getSize();
-                }
+                EmitPrepareEntry(graph, plan);
 
-                Xbyak::Label batchBody, batchLoop, batchDone, batchFail, skipGuards;
+                Xbyak::Label batchBody, batchLoop, batchDone, batchFail;
                 EmitSinglePackEntry(raw, graph, &batchBody);
 
                 batchOffset_ = getSize();
@@ -1172,28 +1356,7 @@ namespace Dal::AAD::Jit {
                 jz(batchDone, T_NEAR);
 
                 L(batchLoop);
-                {
-                    size_t ymm0Node = NO_OPERAND;
-                    for (auto i : plan.path_)
-                        Forward(i, graph.nodes_[i - first], graph, plan, &ymm0Node, true);
-                }
-                test(r15, r15);
-                jz(skipGuards, T_NEAR);
-                EmitBatchGuards(graph, plan, &batchFail);
-                vmovapd(ymm0, ptr[r15]);
-                vaddpd(ymm0, ymm0, PrimalAddress(static_cast<Slot_>(graph.root_), graph, plan, true));
-                vmovapd(ptr[r15], ymm0);
-                L(skipGuards);
-
-                Scratch_ scratch(graph, raw.Seed(), true);
-                EmitTrivialRootSeed(raw, graph);
-                for (size_t i = slots; i-- > first;) {
-                    const auto& node = graph.nodes_[i - first];
-                    if (plan.use_[i].reverse_)
-                        Reverse(i, node, graph, plan, &scratch);
-                }
-                workspacePacks_ = primalPacks_ + scratch.count_;
-
+                EmitPathAndReverse(raw, graph, plan, &batchFail);
                 if (graph.normals_)
                     add(r12, static_cast<std::int32_t>(graph.normals_ * sizeof(Pack_)));
                 inc(r14);
@@ -1202,36 +1365,10 @@ namespace Dal::AAD::Jit {
 
                 L(batchDone);
                 xor_(eax, eax);
-                vzeroupper();
-                pop(r15);
-                pop(r14);
-                pop(r13);
-                pop(r12);
-                pop(rbx);
-                ret();
+                EmitEpilogue();
 
                 L(batchFail);
-                if (graph.normals_) {
-                    Xbyak::Label copyNormals;
-                    mov(r8, r12);
-                    lea(r9, ptr[rbx + graph.active_ * sizeof(Pack_)]);
-                    mov(ecx, static_cast<std::uint32_t>(graph.normals_));
-                    L(copyNormals);
-                    vmovapd(ymm0, ptr[r8]);
-                    vmovapd(ptr[r9], ymm0);
-                    add(r8, sizeof(Pack_));
-                    add(r9, sizeof(Pack_));
-                    dec(ecx);
-                    jnz(copyNormals);
-                }
-                lea(rax, ptr[r14 + 1]);
-                vzeroupper();
-                pop(r15);
-                pop(r14);
-                pop(r13);
-                pop(r12);
-                pop(rbx);
-                ret();
+                EmitBatchFailure(graph);
 
                 EmitConstPool();
                 readyRE();

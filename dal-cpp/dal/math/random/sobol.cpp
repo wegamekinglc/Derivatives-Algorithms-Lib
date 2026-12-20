@@ -21414,6 +21414,30 @@ const uint_least32_t* const DIRECTIONS[21201] = {
                 }
             }
         }
+        void FillSobolNormalBlock(double* dst, size_t total, bool precise, bool polish) {
+            if (!polish && total >= 32) {
+                Math::InverseNCDFBlock(dst, total, precise, polish);
+                return;
+            }
+            for (size_t i = 0; i < total; ++i)
+                dst[i] = InverseNCDF(dst[i], precise, polish);
+        }
+
+        template <bool Shifted_> void FillSobolUniformPacks(SobolSet_* sobol, double* dst, size_t nPacks, size_t nDim) {
+            auto* const state = sobol->state_.data();
+            const auto* const shifts = Shifted_ ? sobol->shifts_.data() : nullptr;
+            for (size_t pack = 0; pack < nPacks; ++pack) {
+                const int k0 = TrailingZeros(++sobol->iPath_);
+                const int k1 = TrailingZeros(++sobol->iPath_);
+                const int k2 = TrailingZeros(++sobol->iPath_);
+                const int k3 = TrailingZeros(++sobol->iPath_);
+                const auto* const r0 = &*sobol->directions_.Row(k0).begin();
+                const auto* const r1 = &*sobol->directions_.Row(k1).begin();
+                const auto* const r2 = &*sobol->directions_.Row(k2).begin();
+                const auto* const r3 = &*sobol->directions_.Row(k3).begin();
+                FillSobolPackRows<Shifted_>(state, shifts, r0, r1, r2, r3, nDim, dst + pack * nDim * 4);
+            }
+        }
     } // namespace
 
     bool Detail::TryFillSobolNormalPacks(Random_* rsg, double* dst, size_t nPacks) {
@@ -21424,40 +21448,16 @@ const uint_least32_t* const DIRECTIONS[21201] = {
         if (nDim == 0)
             return true;
         sobol->CheckCapacity(nPacks * 4);
-        auto* const state = sobol->state_.data();
-        const bool shifted = !sobol->shifts_.empty();
-        const auto* const shifts = shifted ? sobol->shifts_.data() : nullptr;
-        for (size_t pack = 0; pack < nPacks; ++pack) {
-            const int k0 = TrailingZeros(++sobol->iPath_);
-            const int k1 = TrailingZeros(++sobol->iPath_);
-            const int k2 = TrailingZeros(++sobol->iPath_);
-            const int k3 = TrailingZeros(++sobol->iPath_);
-            const auto* const r0 = &*sobol->directions_.Row(k0).begin();
-            const auto* const r1 = &*sobol->directions_.Row(k1).begin();
-            const auto* const r2 = &*sobol->directions_.Row(k2).begin();
-            const auto* const r3 = &*sobol->directions_.Row(k3).begin();
-            double* const out = dst + pack * nDim * 4;
-            if (shifted)
-                FillSobolPackRows<true>(state, shifts, r0, r1, r2, r3, nDim, out);
-            else
-                FillSobolPackRows<false>(state, nullptr, r0, r1, r2, r3, nDim, out);
-        }
-        const size_t total = nPacks * nDim * 4;
-        if (!sobol->polish_ && total >= 32) {
-            Math::InverseNCDFBlock(dst, total, sobol->precise_, sobol->polish_);
-        } else {
-            for (size_t i = 0; i < total; ++i)
-                dst[i] = InverseNCDF(dst[i], sobol->precise_, sobol->polish_);
-        }
+        if (sobol->shifts_.empty())
+            FillSobolUniformPacks<false>(sobol, dst, nPacks, nDim);
+        else
+            FillSobolUniformPacks<true>(sobol, dst, nPacks, nDim);
+        FillSobolNormalBlock(dst, nPacks * nDim * 4, sobol->precise_, sobol->polish_);
         return true;
     }
 
-    void SobolRSG_::Write(Archive::Store_& dst) const {
-        SobolRSG_v1::XWrite(dst, name_, i_path_, ndim_, precise_, polish_);
-    }
-    void SobolRSG_::FillUniform(Vector_<>* deviates) const {
-        rsg_->FillUniform(deviates);
-    }
+    void SobolRSG_::Write(Archive::Store_& dst) const { SobolRSG_v1::XWrite(dst, name_, i_path_, ndim_, precise_, polish_); }
+    void SobolRSG_::FillUniform(Vector_<>* deviates) const { rsg_->FillUniform(deviates); }
     void SobolRSG_::FillNormal(Vector_<>* deviates) const { rsg_->FillNormal(deviates); }
     size_t SobolRSG_::NDim() const { return rsg_->NDim(); }
 } // namespace Dal
