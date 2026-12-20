@@ -41,7 +41,7 @@ The change of USD 3239.191890 comes from the two sets of discount curves.
 The curve columns show the first-order change for an upward 1 bp move in
 one rate. Spot delta is USD per unit of USD/EUR with all curves fixed.
 The example verifies native and scripted PV against the formula and
-differentiates the bytecode with AADET.
+differentiates the bytecode with AAD.
 
 ## Bind the agreement and curves
 

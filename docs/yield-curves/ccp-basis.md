@@ -73,7 +73,7 @@ The funding equivalent is 2.611757 bp. The curve contributions add
 USD 2,219.58 and USD 26,227.50, reducing the break-even spread to
 −0.713323 bp. The 2.50 bp quote then gives **USD 27,490.97** net PV.
 
-## Script Engine and AADET
+## Script Engine and AAD
 
 ```cpp
 const auto archive = JSON::WriteString(*NewCcpBasisScript(swap));

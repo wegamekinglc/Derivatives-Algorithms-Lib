@@ -22,7 +22,7 @@ Examples use C++ unless a guide explicitly points to the dedicated
 9. [Meeting dates and year-end turns](meeting-turns.md) — dated forward
    levels, temporary spreads and scripted parameter sensitivities.
 10. [Joint calibration of meeting dates and turns](meeting-turn-fit.md) —
-    single-period OIS, term forwards and AADET quote risk.
+    single-period OIS, term forwards and AAD quote risk.
 11. [Explain portfolio P&L](rate-portfolio-pnl.md) — reconcile two closing marks,
     settlement cash and signed contributions from changes in market rates.
 12. [CCP basis and initial margin](ccp-basis.md) — separate quote, discount
