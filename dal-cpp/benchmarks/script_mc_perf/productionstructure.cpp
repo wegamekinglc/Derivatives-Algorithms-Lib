@@ -15,22 +15,23 @@ namespace {
         const auto& tape = *AAD::Tape();
         const auto statistics = AAD::MeasureTape(tape);
         REQUIRE(statistics.reverseEvents_ == 0, "structure leaf classification requires a scalar graph without reverse operators");
-        size_t leaves = 0;
+        size_t leaves = 0, storedEdges = 0;
         auto node = tape.nodes_.Begin();
         for (size_t index = 0; index < statistics.nodes_; ++index) {
             const bool leaf = node->NumArguments() == 0;
             REQUIRE(index > inputs || leaf, "structure independent-root ordering differs");
             leaves += leaf;
+            storedEdges += node->StoredEdges();
             if (index + 1 < statistics.nodes_)
                 ++node;
         }
         REQUIRE(leaves >= inputs + 1, "structure independent roots missing");
         std::cout << "{\"record\":\"structure\",\"stage\":\"" << stage << "\",\"path\":" << path << ",\"nodes\":" << statistics.nodes_
-                  << ",\"edges\":" << statistics.edges_ << ",\"leaves\":" << leaves << ",\"risk_input_leaves\":" << inputs
-                  << ",\"payoff_zero_leaves\":1,\"constant_leaf_candidates\":" << leaves - inputs - 1 << ",\"node_bytes\":" << sizeof(AAD::TapNode_)
-                  << ",\"edge_bytes\":" << sizeof(double) + sizeof(double*) << ",\"tape_live_bytes\":" << statistics.liveBytes_
-                  << ",\"tape_occupied_bytes\":" << statistics.occupiedBytes_ << ",\"tape_capacity_bytes\":" << statistics.capacityBytes_
-                  << ",\"tape_blocks\":" << statistics.blocks_ << "}\n";
+                  << ",\"edges\":" << statistics.edges_ << ",\"stored_edges\":" << storedEdges << ",\"leaves\":" << leaves
+                  << ",\"risk_input_leaves\":" << inputs << ",\"payoff_zero_leaves\":1,\"constant_leaf_candidates\":" << leaves - inputs - 1
+                  << ",\"node_bytes\":" << sizeof(AAD::TapNode_) << ",\"edge_bytes\":" << sizeof(AAD::TapeEdge_)
+                  << ",\"tape_live_bytes\":" << statistics.liveBytes_ << ",\"tape_occupied_bytes\":" << statistics.occupiedBytes_
+                  << ",\"tape_capacity_bytes\":" << statistics.capacityBytes_ << ",\"tape_blocks\":" << statistics.blocks_ << "}\n";
     }
 
     struct StructureCollector_ : Script::Detail::ScalarPayoffCollector_ {
