@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import weakref
 
 import pytest
 
@@ -32,10 +33,12 @@ def excel():
     app.AskToUpdateLinks = False
     try:
         assert app.RegisterXLL(str(Path(os.environ["DAL_EXCEL_XLL"]).resolve()))
-        yield app
+        # Keep the COM reference in the fixture through shutdown.
+        yield weakref.proxy(app)
     finally:
         gc.collect()
         app.Quit()
+        del app
 
 
 def read_result(sheet, address):
@@ -53,7 +56,7 @@ def assert_formula_results(book):
         assert sheet.Evaluate(f"SUMPRODUCT(--ISERROR({address}))") == 0, sheet.Name
 
 
-@pytest.mark.parametrize("number,case", enumerate(examples.CASES.values(), 1), ids=lambda item: getattr(item, "slug", str(item)))
+@pytest.mark.parametrize("number,case", list(enumerate(examples.CASES.values(), 1)), ids=lambda item: getattr(item, "slug", str(item)))
 def test_native_workbook_recalculation(excel, number, case, record_property):
     path = ROOT / "dal-excel/examples/autocallables" / f"{number:03d}.{case.slug}.xlsx"
     original = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -66,7 +69,7 @@ def test_native_workbook_recalculation(excel, number, case, record_property):
         for address in ("B2", "B3", "B4", "B5", "B6"):
             assert isinstance(pricing.Range(address).Value2, str), (address, pricing.Range(address).Text)
         paths = int(inputs.Range("B4").Value2)
-        expected = examples.value(case, paths)
+        expected = examples.value(case, paths, second_order=False)
         aad_range = "A15:B22" if case.worst_of else "A15:B19"
         plain = read_result(pricing, "A10:B10")
         aad = read_result(pricing, aad_range)

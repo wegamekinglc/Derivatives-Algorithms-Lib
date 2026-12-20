@@ -44,6 +44,25 @@ TEST(HybridExcelContractTest, TestTypedFactoriesValueNamedEquities) {
         ASSERT_NEAR(Dal::ValueByMonteCarlo(product, model, 16).at("PV"), 320.0, 1.0e-10);
 }
 
+TEST(HybridExcelContractTest, TestLocalVolGridPricesSpotWithAad) {
+    Dal::InitGlobalData(1);
+    Dal::Excel::ScriptTestInitialize(1);
+    const Dal::Date_ today(2026, 9, 27);
+    const auto restore = Dal::XGLOBAL::SetEvaluationDateInScope(today);
+    const ExcelDateScope_ restoreExcel(today);
+    const auto base = Dal::NewBSModelData("base", 100.0, 0.15, 0.0, 0.0);
+    Dal::Handle_<Dal::LocalVolSurfaceData_> surface;
+    Dal::LocalVolSurfaceData_New("grid", {80.0, 120.0}, {0.0, 1.0}, Dal::Matrix_<>(2, 2, 0.15), &surface);
+    Dal::Handle_<Dal::ModelData_> model;
+    Dal::BSLocalVolModelData_New("local", "EQ[UOC]", "USD", "W_EQ", base, surface, 1.0 / 12.0, &model);
+    const auto product = Dal::NewScriptProduct("spot", {Dal::Cell_(Dal::Date_(2027, 9, 27))}, {"pay PAYS SPOT()"});
+    const auto result = Dal::ValueByMonteCarlo(product, model, 32, "sobol", false, true);
+    ASSERT_NEAR(result.at("PV"), Dal::ValueByMonteCarlo(product, model, 32).at("PV"), 1.0e-10);
+    ASSERT_NEAR(result.at("d_spot:EQ[UOC]"), result.at("PV") / 100.0, 1.0e-10);
+    ASSERT_TRUE(std::isfinite(result.at("d_lvol:EQ[UOC]:1:1")));
+    ASSERT_THROW(Dal::BSLocalVolModelData_New("invalid", "EQ[UOC]", "USD", "W_EQ", model, surface, 1.0 / 12.0, &model), std::exception);
+}
+
 TEST(HybridExcelContractTest, TestGsrFactoriesValueDatedBondObservation) {
     Dal::InitGlobalData(1);
     Dal::Excel::ScriptTestInitialize(1);
