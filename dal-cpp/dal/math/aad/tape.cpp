@@ -6,6 +6,7 @@
 #include <thread>
 #include <vector>
 
+#include <dal/math/aad/detail/tapejit.hpp>
 #include <dal/math/aad/expr.hpp>
 #include <dal/math/aad/reverseevent.hpp>
 #include <dal/math/aad/tape.hpp>
@@ -246,6 +247,25 @@ namespace Dal::AAD {
 
         // ForEachReverse handles empty windows, including equivalent positions across a block boundary.
         FORCE_INLINE void PropagateWindow(Tape_& tape, Tape_::Iterator_ propagateEnd, Tape_::Iterator_ propagateTo) {
+            if (propagateEnd == propagateTo)
+                return;
+            const auto sweep = Jit::ResolveSweep(tape.multi_, tape.numAdj_);
+            Jit::CountSweep(sweep != nullptr);
+            if (sweep) {
+                auto block = propagateEnd.currBlock_;
+                auto last = propagateEnd.currSpace_;
+                for (;;) {
+                    const bool final = block == propagateTo.currBlock_;
+                    const auto first = final ? propagateTo.currSpace_ : block->begin();
+                    if (first != last) {
+                        TapNode_* const nodes = std::addressof(*first);
+                        sweep(nodes, nodes + (last - first), tape.numAdj_);
+                    }
+                    if (final)
+                        return;
+                    last = (--block)->end();
+                }
+            }
             const Position_ end(propagateEnd.currBlock_, propagateEnd.currSpace_);
             const Position_ begin(propagateTo.currBlock_, propagateTo.currSpace_);
             if (tape.multi_)
@@ -257,8 +277,7 @@ namespace Dal::AAD {
         template <class F_> void ForEachBlock(Tape_& tape, F_&& fn) {
             if (tape.multi_)
                 fn(tape.adjointsMulti_);
-            fn(tape.ders_);
-            fn(tape.argPtrs_);
+            fn(tape.edges_);
             fn(tape.nodes_);
         }
 
@@ -266,8 +285,7 @@ namespace Dal::AAD {
         // to non-multi (SetNumResultsForAAD) does not retain stale adjoints.
         template <class F_> void ForEachBlockAll(Tape_& tape, F_&& fn) {
             fn(tape.adjointsMulti_);
-            fn(tape.ders_);
-            fn(tape.argPtrs_);
+            fn(tape.edges_);
             fn(tape.nodes_);
         }
     } // namespace
@@ -313,7 +331,12 @@ namespace Dal::AAD {
         tape.eventScratchPeakBytes_ = 0;
         tape.constantSink_ = nullptr;
         tape.markedConstantSink_ = nullptr;
-        ForEachBlockAll(tape, [](auto& block) { block.Clear(); });
+        tape.adjointsMulti_.Clear();
+        tape.edges_.Clear();
+        if (TapeCapacityActive())
+            tape.nodes_.Clear();
+        else
+            tape.nodes_.ClearForOverwrite();
         tape.reverseFailed_ = false;
         tape.UpdateThreadEventValidation();
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)

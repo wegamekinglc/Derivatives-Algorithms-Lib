@@ -117,6 +117,7 @@ namespace Dal::Script::Detail {
                                       AADBlockBatchResult_* result,
                                       BufferCapacityBudget_* scratchBudget = nullptr,
                                       AAD::TapeCapacityBudget_* tapeBudget = nullptr) {
+        const AAD::EngineScope_ selected(product.Simulation().aadEngine_);
         ValidateAADBlockBatch(settings, block, outputs, selectedInputs.size(), result);
         product.RequireExecutable();
         REQUIRE2(product.Simulation().enableAad_ && !product.AllExpired() && !product.Product().ContainsExercise(),

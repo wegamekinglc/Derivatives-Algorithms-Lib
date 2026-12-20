@@ -11,8 +11,9 @@
  */
 
 #pragma once
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/expr.hpp>
-#include <memory>
+#include <utility>
 
 namespace Dal::AAD {
 
@@ -22,10 +23,19 @@ namespace Dal::AAD {
         Tape_* tape_;
         bool oldMulti_;
         size_t oldNumAdj_;
-        NumResultsResetterForAAD_(Tape_* tape, bool oldMulti, size_t oldNumAdj) : tape_(tape), oldMulti_(oldMulti), oldNumAdj_(oldNumAdj) {}
-        ~NumResultsResetterForAAD_() {
-            tape_->multi_ = oldMulti_;
-            tape_->numAdj_ = oldNumAdj_;
+        NumResultsResetterForAAD_(Tape_* tape, bool oldMulti, size_t oldNumAdj) noexcept : tape_(tape), oldMulti_(oldMulti), oldNumAdj_(oldNumAdj) {}
+        NumResultsResetterForAAD_(const NumResultsResetterForAAD_&) = delete;
+        NumResultsResetterForAAD_& operator=(const NumResultsResetterForAAD_&) = delete;
+        NumResultsResetterForAAD_(NumResultsResetterForAAD_&& other) noexcept
+            : NumResultsResetterForAAD_(std::exchange(other.tape_, nullptr), other.oldMulti_, other.oldNumAdj_) {}
+        ~NumResultsResetterForAAD_() { reset(); }
+
+        void reset() noexcept {
+            if (tape_) {
+                tape_->multi_ = oldMulti_;
+                tape_->numAdj_ = oldNumAdj_;
+                tape_ = nullptr;
+            }
         }
     };
 
@@ -34,14 +44,13 @@ namespace Dal::AAD {
         REQUIRE(numResults > 0 && numResults <= ADJ_SIZE, "SetNumResultsForAAD: numResults out of range");
         RequireRecordingModeChangeAllowed();
         Tape_* tape = Tape();
-        REQUIRE((tape->multi_ == multi && tape->numAdj_ == numResults) ||
-                    (tape->nodes_.OccupiedSlots() == 0 && !tape->HasReverseEventState()),
+        REQUIRE((tape->multi_ == multi && tape->numAdj_ == numResults) || (tape->nodes_.OccupiedSlots() == 0 && !tape->HasReverseEventState()),
                 "SetNumResultsForAAD: mode must be selected before recording nodes");
-        bool oldMulti = tape->multi_;
-        size_t oldNumAdj = tape->numAdj_;
+        const bool oldMulti = tape->multi_;
+        const size_t oldNumAdj = tape->numAdj_;
         tape->multi_ = multi;
         tape->numAdj_ = numResults;
-        return std::make_unique<NumResultsResetterForAAD_>(tape, oldMulti, oldNumAdj);
+        return NumResultsResetterForAAD_(tape, oldMulti, oldNumAdj);
     }
 
     template <class IT_> FORCE_INLINE void PutOnTape(IT_ begin, IT_ end) {
@@ -63,14 +72,17 @@ namespace Dal::AAD {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
         tape.RequireLiveGraph("Tape.ZeroAdjoints");
 #endif
-        // Clear toward the tail where the next reverse sweep starts.
-        if (tape.multi_)
+        // Widths that tile every retained block have no gaps, even after a change of width.
+        if (tape.multi_ && tape.numAdj_ && ADJ_BLOCK_INCREMENT % tape.numAdj_ != 0) {
             tape.nodes_.ForEachForward([width = tape.numAdj_](TapNode_& node) {
                 node.Adjoint() = 0.0;
                 std::fill_n(&node.Adjoint(0), width, 0.0);
             });
-        else
-            tape.nodes_.ForEachForward([](TapNode_& node) { node.Adjoint() = 0.0; });
+            return;
+        }
+        tape.nodes_.ForEachForward([](TapNode_& node) { node.Adjoint() = 0.0; });
+        if (tape.multi_)
+            tape.adjointsMulti_.ForEachForward([](double& lane) { lane = 0.0; });
     }
 
 } // namespace Dal::AAD

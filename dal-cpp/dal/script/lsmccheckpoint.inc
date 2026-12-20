@@ -48,9 +48,8 @@ size_t RetainedTrainingTapeBytes() {
         return 0;
     size_t bytes = sizeof(*tape);
     bytes = TrainingAdd(bytes, TrainingMultiply(tape->nodes_.AllocatedBlocks(), AAD::BLOCK_SIZE * sizeof(AAD::TapNode_)));
-    bytes = TrainingAdd(bytes, TrainingMultiply(tape->ders_.AllocatedBlocks(), AAD::DATA_SIZE * sizeof(double)));
-    bytes = TrainingAdd(bytes, TrainingMultiply(tape->argPtrs_.AllocatedBlocks(), AAD::DATA_SIZE * sizeof(double*)));
-    bytes = TrainingAdd(bytes, TrainingMultiply(tape->adjointsMulti_.AllocatedBlocks(), AAD::ADJ_SIZE * sizeof(double)));
+    bytes = TrainingAdd(bytes, TrainingMultiply(tape->edges_.CapacitySlots(), sizeof(AAD::TapeEdge_)));
+    bytes = TrainingAdd(bytes, TrainingMultiply(tape->adjointsMulti_.CapacitySlots(), sizeof(double)));
     return TrainingAdd(bytes, tape->ReverseEventCapacityBytes());
 }
 

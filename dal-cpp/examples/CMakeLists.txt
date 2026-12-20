@@ -152,5 +152,9 @@ foreach(example_target IN LISTS DAL_EXAMPLE_TARGETS)
     set_tests_properties(${example_test_name} PROPERTIES LABELS ${example_label})
 endforeach()
 
+add_test(NAME aad_explicit_aadet COMMAND aad)
+set_tests_properties(aad_explicit_aadet PROPERTIES LABELS examples ENVIRONMENT "DAL_AAD_ENGINE=AADET"
+    FAIL_REGULAR_EXPRESSION "Native AAD \\(JIT\\)")
+
 add_test(NAME american_put_mc_compare COMMAND american_put_mc --compare)
 set_tests_properties(american_put_mc_compare PROPERTIES LABELS examples TIMEOUT 60)

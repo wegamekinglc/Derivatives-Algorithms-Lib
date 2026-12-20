@@ -22,6 +22,25 @@ Only add a heading when a qualifying change ships. Do not create empty future he
   with grouped risks, quantity bounds and AADET derivatives for stable solutions.
 - [Explain CCP basis](docs/yield-curves/ccp-basis.md) with separate discount and
   projection curves, initial margin funding costs and scripted AADET sensitivities.
+- Prefer the [JIT AAD engine](docs/methodology/aad/engines.md) for scripted
+  valuation, calibration and general derivatives, with selectable AADET execution.
+- Store up to three scalar [tape edges](docs/methodology/aad/tape-storage.md)
+  inside each eligible node and use a single `edges_` stream for other edges.
+  Eligible vector updates at widths 4, 8 and 16 store two weights in one slot.
+  Store one 32-bit end index per pointwise second-order statement. Raw tape
+  users must migrate from `ders_` and `argPtrs_`. Use `AAD::MAX_NODE_EDGES`
+  for the 65,536-operand limit. `AAD::DATA_SIZE` now denotes the ordinary
+  block size of 8,192 entries. The types of `Tape_::nodes_` and
+  `Tape_::adjointsMulti_` have changed. Use `AAD::BLOCK_SIZE` for the
+  2,048-node blocks, `AAD::ADJ_BLOCK_SIZE` for ordinary 8,192-double
+  blocks and `AAD::ADJ_SIZE` for the 32,768-lane limit. Rebuild binaries using AAD
+  headers, including clients of `TapeCapacityBudget_` and `TapeCapacityScope_`.
+- Return the [AAD mode guard](docs/methodology/aad/recording.md#adjoint-mode-and-lifetimes)
+  by value. Keep the result of `SetNumResultsForAAD` in an `auto` variable.
+  Replace explicit `std::unique_ptr` declarations and recompile C++ callers.
+- Specialize [segmented path replay](docs/methodology/aad/segmented-paths.md)
+  for the kernel type. Code taking the address of `ExecuteSegmentedPath`
+  can select the `SegmentedPathKernel_` specialization for virtual dispatch.
 
 ## 2026-12-19
 

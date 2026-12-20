@@ -6,13 +6,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <dal/math/aad/engine.hpp>
+#include <dal/math/aad/native.hpp>
+#include <dal/math/aad/recording.hpp>
+#include <dal/platform/platform.hpp>
+#include <dal/utilities/timer.hpp>
 #include <iomanip>
 #include <iostream>
 #include <string>
-#include <dal/platform/platform.hpp>
-#include <dal/math/aad/native.hpp>
-#include <dal/math/aad/recording.hpp>
-#include <dal/utilities/timer.hpp>
 
 namespace {
     template <class T_> T_ BlackTest(const T_& fwd, const T_& vol, const T_& numeraire, const T_& strike, const T_& expiry, bool isCall) {
@@ -45,6 +46,15 @@ namespace {
                 undiscounted,
                 -numeraire * omega * cdfMinus,
                 numeraire * fwd * pdfPlus * vol / (2.0 * sqrtTime)};
+    }
+
+    const char* SweepLabel(const Dal::AAD::SweepStatistics_& before) {
+        const auto after = Dal::AAD::SweepStatistics();
+        REQUIRE(after.jit_ > before.jit_ || after.aadet_ > before.aadet_, "Expected an AAD sweep");
+        if (after.jit_ == before.jit_)
+            return "Native AAD (AADET)";
+        REQUIRE(Dal::AAD::CurrentEngine() == "JIT", "Unexpected JIT sweep");
+        return "Native AAD (JIT)";
     }
 
     void PrintResult(const char* method, const std::array<double, 6>& values, int elapsed, bool hasRisk = true) {
@@ -85,6 +95,7 @@ int main() {
     PrintResult("Passive", {totalPrice / rounds, 0.0, 0.0, 0.0, 0.0, 0.0}, static_cast<int>(timer.Elapsed<std::chrono::milliseconds>()), false);
 
     Dal::AAD::Clear(*Dal::AAD::Tape());
+    const auto before = Dal::AAD::SweepStatistics();
     timer.Reset();
     std::array<double, 6> values{};
     {
@@ -111,7 +122,8 @@ int main() {
             values[i + 1] = Dal::AAD::NativeOperations_::ReadAdjoint(*inputs[i]) / rounds;
         scope.Close();
     }
-    PrintResult("Native AAD", values, static_cast<int>(timer.Elapsed<std::chrono::milliseconds>()));
+    const auto elapsed = static_cast<int>(timer.Elapsed<std::chrono::milliseconds>());
+    PrintResult(SweepLabel(before), values, elapsed);
     const auto reference = AnalyticBlack(fwd, vol, numeraire, strike, expiry, isCall);
     PrintResult("Analytic", reference, 0);
     for (size_t i = 0; i < values.size(); ++i)

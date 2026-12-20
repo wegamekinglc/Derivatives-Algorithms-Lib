@@ -26,13 +26,41 @@
 #define DAL_AAD_RESTRICT_
 #endif
 namespace Dal::AAD {
+    struct TapeEdge_ {
+        double derivative_;
+        union {
+            double* destination_;
+            double secondDerivative_;
+        };
+    };
+
+    // Odd tags denote entirely inline scalar expressions. Untagged offsets are byte aligned.
+    namespace NodeDetail {
+        constexpr int SUM = 1;
+        constexpr int VECTOR_UNIT_LAST = 2;
+        constexpr int PAIR = 3;
+        constexpr int UNIT_LAST = 5;
+        constexpr int UNIT_FIRST = 7;
+        constexpr int TAG_MASK = 7;
+
+        constexpr bool PackedWidth(size_t width) { return width == 4 || width == 8 || width == 16; }
+    } // namespace NodeDetail
+
     class TapNode_ {
-        const size_t n_;
+        // Weighted pairs reuse the arity word for a second nonzero displacement.
+        alignas(8) std::uint32_t countOrOffset_;
+        std::int32_t firstOffset_ = 0;
 
         double adjoint_ = 0;
-        double* pDerivatives_ = nullptr;
-        double* pAdjoints_ = nullptr;
-        double** pAdjPtrs_ = nullptr;
+        union {
+            TapeEdge_* edges_ = nullptr;
+            double* secondDestination_;
+            double secondDerivative_;
+        };
+        union {
+            double* pAdjoints_ = nullptr;
+            double inlineDerivative_;
+        };
 
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
         std::uint64_t lifetimeOrdinal_ = 0;
@@ -79,96 +107,169 @@ namespace Dal::AAD {
         static void PropagateNonFiniteResults(double* destination, const double* source, double derivative, size_t numAdj);
 
         // The three destinations may alias one another. Only the source is independent across all edges.
-        template <size_t R_>
-        static void PropagateThree(double** destinations, const double* derivatives, const double* DAL_AAD_RESTRICT_ source) {
-            PropagateResults<false>(destinations[0], source, derivatives[0], R_);
-            PropagateResults<false>(destinations[1], source, derivatives[1], R_);
-            PropagateResults<false>(destinations[2], source, derivatives[2], R_);
+        template <size_t R_> static void PropagateThree(const TapeEdge_* edges, const double* DAL_AAD_RESTRICT_ source) {
+            PropagateResults<false>(edges[0].destination_, source, edges[0].derivative_, R_);
+            PropagateResults<false>(edges[1].destination_, source, edges[1].derivative_, R_);
+            PropagateResults<false>(edges[2].destination_, source, edges[2].derivative_, R_);
+        }
+
+        [[nodiscard]] bool PackedVector() const { return (firstOffset_ & NodeDetail::TAG_MASK) == NodeDetail::VECTOR_UNIT_LAST; }
+
+        static void PropagateWeight(double* destination, const double* source, double derivative, size_t width) {
+            if (std::isfinite(derivative))
+                PropagateResults<false>(destination, source, derivative, width);
+            else
+                PropagateNonFiniteResults(destination, source, derivative, width);
+        }
+
+        void PropagatePackedVector(size_t width) const {
+            const auto base = reinterpret_cast<std::uintptr_t>(this);
+            auto* first = reinterpret_cast<const TapNode_*>(base - sizeof(TapNode_));
+            auto* second = reinterpret_cast<const TapNode_*>(base + (firstOffset_ - NodeDetail::VECTOR_UNIT_LAST));
+            auto* unit = reinterpret_cast<const TapNode_*>(base + static_cast<std::int32_t>(countOrOffset_));
+            PropagateWeight(first->pAdjoints_, pAdjoints_, edges_->derivative_, width);
+            PropagateWeight(second->pAdjoints_, pAdjoints_, edges_->secondDerivative_, width);
+            PropagateResults<false>(unit->pAdjoints_, pAdjoints_, 1.0, width);
+        }
+
+        void PropagateInline(double seed) const {
+            const auto base = reinterpret_cast<std::uintptr_t>(&adjoint_);
+            const auto tag = firstOffset_ & NodeDetail::TAG_MASK;
+            auto* target = reinterpret_cast<double*>(base + (firstOffset_ - tag));
+            if (tag == NodeDetail::SUM) {
+                *target += seed;
+                *secondDestination_ += seed * inlineDerivative_;
+                return;
+            }
+            auto* other = reinterpret_cast<double*>(base + static_cast<std::int32_t>(countOrOffset_));
+            if (tag == NodeDetail::UNIT_FIRST)
+                *other += seed;
+            // The first weighted operand in a three-input node is the adjacent predecessor.
+            auto* first = tag == NodeDetail::PAIR ? other : reinterpret_cast<double*>(base - sizeof(TapNode_));
+            *first += seed * inlineDerivative_;
+            *target += seed * secondDerivative_;
+            if (tag == NodeDetail::UNIT_LAST)
+                *other += seed;
+        }
+
+        template <bool Vector_> void Scatter(double* seed, std::uint32_t count) const {
+            const auto* edges = edges_;
+            const auto scatter = [&](size_t i) { *edges[i].destination_ += Vector_ ? edges[i].derivative_ * *seed : *seed * edges[i].derivative_; };
+            switch (count) {
+            case 0:
+                break;
+            case 1:
+                scatter(0);
+                break;
+            case 2:
+                scatter(0);
+                scatter(1);
+                break;
+            case 3:
+                scatter(0);
+                scatter(1);
+                scatter(2);
+                break;
+            default:
+                for (size_t i = 0; i < count; ++i)
+                    scatter(i);
+            }
+        }
+
+        bool PropagateSparse(size_t numAdj) const {
+            if (numAdj < 32 || (IsNonZero(pAdjoints_[0]) && IsNonZero(pAdjoints_[1])))
+                return false;
+            // Only positive zeros can be left untouched when consuming a sparse seed.
+            auto* end = pAdjoints_ + numAdj;
+            auto* first = std::find_if(pAdjoints_, end, HasBits<false>);
+            if (first == end)
+                return true;
+            if (IsNonZero(*first) && std::none_of(first + 1, end, HasBits<false>)) {
+                const auto lane = first - pAdjoints_;
+                for (size_t i = 0; i < countOrOffset_; ++i)
+                    edges_[i].destination_[lane] += edges_[i].derivative_ * *first;
+                *first = 0.0;
+                return true;
+            }
+            return false;
+        }
+
+        bool ThreeFinite() const {
+            return countOrOffset_ == 3 && std::isfinite(edges_[0].derivative_) && std::isfinite(edges_[1].derivative_) &&
+                   std::isfinite(edges_[2].derivative_);
+        }
+
+        template <size_t R_> void PropagateDense(size_t numAdj) const {
+            if constexpr (!R_ || NodeDetail::PackedWidth(R_)) {
+                if (PackedVector())
+                    return PropagatePackedVector(numAdj);
+            }
+            if constexpr (R_ >= 8 && R_ <= 16) {
+                if (ThreeFinite())
+                    return PropagateThree<R_>(edges_, pAdjoints_);
+            }
+            for (size_t i = 0; i < countOrOffset_; ++i)
+                PropagateWeight(edges_[i].destination_, pAdjoints_, edges_[i].derivative_, numAdj);
         }
 
         template <bool Vector_> void PropagateSingle(double* seed) {
             if (IsNonZero(*seed)) {
-                double** destinations = pAdjPtrs_;
-                const double* derivatives = pDerivatives_;
-                const auto scatter = [&](size_t i) { *destinations[i] += Vector_ ? derivatives[i] * *seed : *seed * derivatives[i]; };
-                switch (n_) {
-                case 1:
-                    scatter(0);
-                    break;
-                case 2:
-                    scatter(0);
-                    scatter(1);
-                    break;
-                case 3:
-                    scatter(0);
-                    scatter(1);
-                    scatter(2);
-                    break;
-                default:
-                    for (size_t i = 0; i < n_; ++i)
-                        scatter(i);
+                auto count = countOrOffset_;
+                if constexpr (!Vector_) {
+                    if (firstOffset_ & 1) {
+                        PropagateInline(*seed);
+                        *seed = 0.0;
+                        return;
+                    }
+                    if (firstOffset_) {
+                        const auto address = reinterpret_cast<std::uintptr_t>(seed) + firstOffset_;
+                        *reinterpret_cast<double*>(address) += *seed * inlineDerivative_;
+                        --count;
+                    }
                 }
+                Scatter<Vector_>(seed, count);
             }
             *seed = 0.0;
         }
 
     public:
-        explicit TapNode_(size_t n = 0) : n_(n) {}
+        explicit TapNode_(std::uint32_t n = 0) : countOrOffset_(n) {}
 
-        [[nodiscard]] size_t NumArguments() const { return n_; }
+        [[nodiscard]] size_t NumArguments() const {
+            if (firstOffset_ & 1)
+                return (firstOffset_ & NodeDetail::TAG_MASK) >= NodeDetail::UNIT_LAST ? 3 : 2;
+            return PackedVector() ? 3 : countOrOffset_;
+        }
+        [[nodiscard]] size_t StoredEdges() const {
+            if (firstOffset_ & 1)
+                return 0;
+            return PackedVector() ? 1 : countOrOffset_ - (firstOffset_ != 0);
+        }
 
         double& Adjoint() { return adjoint_; }
 
         double& Adjoint(size_t n) { return pAdjoints_[n]; }
 
         void PropagateOne() {
-            if (n_)
+            if (countOrOffset_)
                 PropagateSingle<false>(&adjoint_);
         }
 
         template <size_t R_ = 0> void PropagateAll(size_t numAdj) {
             if constexpr (R_ != 0)
                 numAdj = R_;
-            if (!n_)
+            const auto count = countOrOffset_;
+            if (!count)
                 return;
             // One seed needs just one zero check, including for non-finite derivatives.
             if constexpr (R_ == 1)
                 return PropagateSingle<true>(pAdjoints_);
-            if (numAdj >= 32 && !(IsNonZero(pAdjoints_[0]) && IsNonZero(pAdjoints_[1]))) {
-                // Only positive zeros can be left untouched when consuming a sparse seed.
-                auto* end = pAdjoints_ + numAdj;
-                auto* first = std::find_if(pAdjoints_, end, HasBits<false>);
-                if (first == end)
-                    return;
-                if (IsNonZero(*first) && std::none_of(first + 1, end, HasBits<false>)) {
-                    const auto lane = first - pAdjoints_;
-                    for (size_t i = 0; i < n_; ++i)
-                        pAdjPtrs_[i][lane] += pDerivatives_[i] * *first;
-                    *first = 0.0;
-                    return;
-                }
-            }
-            if (std::any_of(pAdjoints_, pAdjoints_ + numAdj, IsNonZero)) {
-                double** destinations = pAdjPtrs_;
-                const double* derivatives = pDerivatives_;
-                const double* source = pAdjoints_;
-                if constexpr (R_ >= 8 && R_ <= 16) {
-                    if (n_ == 3 && std::isfinite(derivatives[0]) && std::isfinite(derivatives[1]) && std::isfinite(derivatives[2])) {
-                        PropagateThree<R_>(destinations, derivatives, source);
-                        std::fill_n(pAdjoints_, R_, 0.0);
-                        return;
-                    }
-                }
-                for (size_t i = 0; i < n_; ++i) {
-                    const double derivative = derivatives[i];
-                    if (std::isfinite(derivative))
-                        PropagateResults<false>(destinations[i], source, derivative, numAdj);
-                    else
-                        PropagateNonFiniteResults(destinations[i], source, derivative, numAdj);
-                }
-            }
+            if (PropagateSparse(numAdj))
+                return;
+            if (std::any_of(pAdjoints_, pAdjoints_ + numAdj, IsNonZero))
+                PropagateDense<R_>(numAdj);
             // Same consumed-adjoint zeroing as PropagateOne: repeated sweeps must
-            // not re-propagate stale slots. Leaves (n_ == 0) retain theirs for harvest.
+            // not re-propagate stale slots. Leaves retain theirs for harvest.
             if constexpr (R_ == 32) {
                 // Fixed groups keep the dense clear inline alongside the vector updates.
                 for (size_t j = 0; j < R_; j += 8)

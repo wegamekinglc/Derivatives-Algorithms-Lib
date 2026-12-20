@@ -13,7 +13,7 @@
 
 namespace Dal::AAD {
     namespace {
-        constexpr size_t TAPE_LISTS = 5;
+        constexpr size_t TAPE_LISTS = 4;
         thread_local TapeCapacityScope_* activeScope = nullptr;
 
         size_t PayloadBytes(size_t blocks, size_t blockBytes) {
@@ -32,9 +32,8 @@ namespace Dal::AAD {
 
         std::array<size_t, TAPE_LISTS> TapePayloads(const Tape_& tape) {
             return {PayloadBytes(tape.nodes_.AllocatedBlocks(), sizeof(std::array<TapNode_, BLOCK_SIZE>)),
-                    PayloadBytes(tape.ders_.AllocatedBlocks(), sizeof(std::array<double, DATA_SIZE>)),
-                    PayloadBytes(tape.argPtrs_.AllocatedBlocks(), sizeof(std::array<double*, DATA_SIZE>)),
-                    PayloadBytes(tape.adjointsMulti_.AllocatedBlocks(), sizeof(std::array<double, ADJ_SIZE>)), tape.ReverseEventCapacityBytes()};
+                    PayloadBytes(tape.edges_.CapacitySlots(), sizeof(TapeEdge_)), PayloadBytes(tape.adjointsMulti_.CapacitySlots(), sizeof(double)),
+                    tape.ReverseEventCapacityBytes()};
         }
 
         void RequireCapacity(size_t current, size_t extra, size_t limit) {
@@ -46,159 +45,146 @@ namespace Dal::AAD {
         }
     } // namespace
 
-    struct TapeCapacityBudget_::Impl_ {
-        const size_t limitBytes_;
-        size_t capacityBytes_ = 0;
-        size_t peakBytes_ = 0;
-        size_t activeScopes_ = 0;
-        size_t cleanupBytes_ = 0;
-        std::mutex mutex_;
-        std::map<const Tape_*, std::array<size_t, TAPE_LISTS>> tapes_;
-
-        explicit Impl_(size_t limit) : limitBytes_(limit) {}
-    };
-
-    struct TapeCapacityScope_::Attachment_ {
-        TapeCapacityBudget_::Impl_* budget_;
-        std::array<size_t, TAPE_LISTS> initialSizes_{};
-        std::array<size_t, TAPE_LISTS>* sizes_ = &initialSizes_;
-        std::array<const void*, TAPE_LISTS> lists_{};
-        size_t cleanupBytes_ = 0;
-        std::thread::id owner_ = std::this_thread::get_id();
-
-        explicit Attachment_(TapeCapacityBudget_::Impl_* budget) : budget_(budget) {}
-    };
-
-    TapeCapacityBudget_::TapeCapacityBudget_(size_t limitBytes) : impl_(std::make_unique<Impl_>(limitBytes)) {}
+    TapeCapacityBudget_::TapeCapacityBudget_(size_t limitBytes) : limitBytes_(limitBytes) {}
 
     TapeCapacityBudget_::~TapeCapacityBudget_() noexcept {
-        if (impl_->activeScopes_ != 0)
+        if (activeScopes_ != 0)
             std::terminate();
     }
 
-    size_t TapeCapacityBudget_::LimitBytes() const { return impl_->limitBytes_; }
+    size_t TapeCapacityBudget_::LimitBytes() const { return limitBytes_; }
 
     size_t TapeCapacityBudget_::CapacityBytes() const {
-        const std::lock_guard<std::mutex> lock(impl_->mutex_);
-        return impl_->capacityBytes_;
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return capacityBytes_;
     }
 
     size_t TapeCapacityBudget_::PeakCapacityBytes() const {
-        const std::lock_guard<std::mutex> lock(impl_->mutex_);
-        return impl_->peakBytes_;
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return peakBytes_;
     }
 
-    size_t TapeCleanupCapacityBytes() {
-        return std::max({sizeof(std::array<TapNode_, BLOCK_SIZE>), sizeof(std::array<double, DATA_SIZE>), sizeof(std::array<double*, DATA_SIZE>),
-                         sizeof(std::array<double, ADJ_SIZE>)});
-    }
+    // Edge and vector blocks keep their first allocation across Clear().
+    size_t TapeCleanupCapacityBytes() { return sizeof(std::array<TapNode_, BLOCK_SIZE>); }
 
     TapeCapacityScope_::TapeCapacityScope_(TapeCapacityBudget_* budget) : TapeCapacityScope_(budget, false) {}
 
-    TapeCapacityScope_::TapeCapacityScope_(TapeCapacityBudget_* budget, bool reserveCleanup) {
+    TapeCapacityScope_::TapeCapacityScope_(TapeCapacityBudget_* budget, bool reserveCleanup) : budget_(budget) {
         REQUIRE(budget != nullptr, "Tape capacity scope: budget must not be null");
         RequireRecordingModeChangeAllowed();
         REQUIRE(activeScope == nullptr, "Tape capacity scope: nested capacity scope is unsupported");
-        attachment_ = std::make_unique<Attachment_>(budget->impl_.get());
         try {
-            ReserveCleanup(reserveCleanup);
+            // A cold Tape() allocates under this scope. An existing tape can be charged and reserved atomically.
+            const bool coldCleanup = reserveCleanup && !NativeThread::retainedTape;
+            if (coldCleanup)
+                ReserveCleanup();
             activeScope = this;
-            AdmitTape();
+            AdmitTape(reserveCleanup && !coldCleanup);
         } catch (...) {
             CancelAdmission();
             throw;
         }
     }
 
-    void TapeCapacityScope_::ReserveCleanup(bool reserveCleanup) {
-        if (!reserveCleanup)
-            return;
-        auto& ledger = *attachment_->budget_;
+    void TapeCapacityScope_::ReserveCleanup() {
+        auto& ledger = *budget_;
         const std::lock_guard<std::mutex> lock(ledger.mutex_);
         const auto bytes = TapeCleanupCapacityBytes();
         RequireCapacity(ledger.capacityBytes_, ledger.cleanupBytes_, ledger.limitBytes_);
         RequireCapacity(ledger.capacityBytes_ + ledger.cleanupBytes_, bytes, ledger.limitBytes_);
         ledger.cleanupBytes_ += bytes;
-        attachment_->cleanupBytes_ = bytes;
+        cleanupBytes_ = bytes;
     }
 
-    void TapeCapacityScope_::AdmitTape() {
+    void TapeCapacityScope_::AdmitTape(bool reserveCleanup) {
         auto* tape = Tape();
         const auto sizes = TapePayloads(*tape);
         const auto capacity = TotalBytes(sizes);
-        auto& ledger = *attachment_->budget_;
+        auto& ledger = *budget_;
         {
             const std::lock_guard<std::mutex> lock(ledger.mutex_);
-            const auto existing = ledger.tapes_.find(tape);
-            const auto prior = existing == ledger.tapes_.end() ? 0 : TotalBytes(existing->second);
-            const auto otherTapes = ledger.capacityBytes_ - prior - TotalBytes(attachment_->initialSizes_);
-            RequireCapacity(otherTapes, capacity, ledger.limitBytes_ - ledger.cleanupBytes_);
-            auto& entry = ledger.tapes_[tape];
-            entry = sizes;
-            attachment_->sizes_ = &entry;
-            attachment_->lists_ = {&tape->nodes_, &tape->ders_, &tape->argPtrs_, &tape->adjointsMulti_, tape};
+            const bool first = !ledger.firstTape_ || ledger.firstTape_ == tape;
+            size_t prior = 0;
+            if (first)
+                prior = TotalBytes(ledger.firstSizes_);
+            else if (const auto entry = ledger.otherTapes_.find(tape); entry != ledger.otherTapes_.end())
+                prior = TotalBytes(entry->second);
+            const auto otherTapes = ledger.capacityBytes_ - prior - TotalBytes(initialSizes_);
+            const auto available = ledger.limitBytes_ - ledger.cleanupBytes_;
+            RequireCapacity(otherTapes, capacity, available);
+            const auto cleanup = reserveCleanup ? TapeCleanupCapacityBytes() : 0;
+            if (cleanup)
+                RequireCapacity(otherTapes + capacity, cleanup, available);
+            if (first) {
+                ledger.firstTape_ = tape;
+                sizes_ = &ledger.firstSizes_;
+            } else
+                sizes_ = &ledger.otherTapes_[tape];
+            *sizes_ = sizes;
+            lists_ = {&tape->nodes_, &tape->edges_, &tape->adjointsMulti_, tape};
             ledger.capacityBytes_ = otherTapes + capacity;
+            ledger.cleanupBytes_ += cleanup;
+            cleanupBytes_ += cleanup;
             ledger.peakBytes_ = std::max(ledger.peakBytes_, ledger.capacityBytes_);
             ++ledger.activeScopes_;
         }
     }
 
     void TapeCapacityScope_::CancelAdmission() noexcept {
-        auto& ledger = *attachment_->budget_;
+        auto& ledger = *budget_;
         {
             const std::lock_guard<std::mutex> lock(ledger.mutex_);
-            for (const auto bytes : attachment_->initialSizes_)
+            for (const auto bytes : initialSizes_)
                 ledger.capacityBytes_ -= bytes;
-            ledger.cleanupBytes_ -= attachment_->cleanupBytes_;
+            ledger.cleanupBytes_ -= cleanupBytes_;
         }
         activeScope = nullptr;
-        attachment_.reset();
+        budget_ = nullptr;
     }
 
     TapeCapacityScope_::~TapeCapacityScope_() noexcept { Close(); }
 
     void TapeCapacityScope_::Close() {
-        if (!attachment_)
+        if (!budget_)
             return;
-        REQUIRE(attachment_->owner_ == std::this_thread::get_id(), "Tape capacity scope: close must run on the owning thread");
+        REQUIRE(owner_ == std::this_thread::get_id(), "Tape capacity scope: close must run on the owning thread");
         RequireRecordingModeChangeAllowed();
-        auto& ledger = *attachment_->budget_;
+        auto& ledger = *budget_;
         {
             const std::lock_guard<std::mutex> lock(ledger.mutex_);
             --ledger.activeScopes_;
-            ledger.cleanupBytes_ -= attachment_->cleanupBytes_;
+            ledger.cleanupBytes_ -= cleanupBytes_;
         }
         activeScope = nullptr;
-        attachment_.reset();
+        budget_ = nullptr;
     }
 
     size_t TapeCapacityScope_::Slot(const void* list) {
-        auto& lists = attachment_->lists_;
-        auto found = std::find(lists.begin(), lists.end(), list);
-        if (found == lists.end() && attachment_->sizes_ == &attachment_->initialSizes_) {
-            found = std::find(lists.begin(), lists.end(), nullptr);
-            if (found != lists.end())
+        auto found = std::find(lists_.begin(), lists_.end(), list);
+        if (found == lists_.end() && sizes_ == &initialSizes_) {
+            found = std::find(lists_.begin(), lists_.end(), nullptr);
+            if (found != lists_.end())
                 *found = list;
         }
-        return static_cast<size_t>(found - lists.begin());
+        return static_cast<size_t>(found - lists_.begin());
     }
 
     void TapeCapacityScope_::Reserve(size_t slot, size_t bytes, bool replacement) {
-        auto& ledger = *attachment_->budget_;
+        auto& ledger = *budget_;
         const std::lock_guard<std::mutex> lock(ledger.mutex_);
-        const bool cleanup = replacement && attachment_->cleanupBytes_ != 0;
+        const bool cleanup = replacement && cleanupBytes_ != 0;
         if (cleanup)
-            REQUIRE(bytes <= attachment_->cleanupBytes_, "Tape capacity: replacement exceeds reserved cleanup payload");
+            REQUIRE(bytes <= cleanupBytes_, "Tape capacity: replacement exceeds reserved cleanup payload");
         RequireCapacity(ledger.capacityBytes_, bytes, cleanup ? ledger.limitBytes_ : ledger.limitBytes_ - ledger.cleanupBytes_);
-        (*attachment_->sizes_)[slot] += bytes;
+        (*sizes_)[slot] += bytes;
         ledger.capacityBytes_ += bytes;
         ledger.peakBytes_ = std::max(ledger.peakBytes_, ledger.capacityBytes_);
     }
 
     void TapeCapacityScope_::Release(size_t slot, size_t bytes) noexcept {
-        auto& ledger = *attachment_->budget_;
+        auto& ledger = *budget_;
         const std::lock_guard<std::mutex> lock(ledger.mutex_);
-        auto& capacity = (*attachment_->sizes_)[slot];
+        auto& capacity = (*sizes_)[slot];
         if (bytes > capacity || bytes > ledger.capacityBytes_)
             std::terminate();
         capacity -= bytes;

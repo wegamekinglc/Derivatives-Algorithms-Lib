@@ -195,11 +195,11 @@ TEST(GSRSLVTest, TestRecursionFitsNodeAndEdgeBudgets) {
         Dal::AAD::NewRecording(*Dal::AAD::Tape());
         model.Init(timeline, definitions);
         const size_t nodes = Dal::AAD::Tape()->nodes_.OccupiedSlots();
-        const size_t edges = Dal::AAD::Tape()->ders_.OccupiedSlots();
+        const size_t edges = Dal::AAD::Tape()->edges_.OccupiedSlots();
         const auto state = model.StateAfter(Vector_<>(model.SimDim(), 0.2));
         ASSERT_GT(Dal::AAD::Value(state.variance_), 0.0);
         ASSERT_LE(Dal::AAD::Tape()->nodes_.OccupiedSlots() - nodes, factors == 1 ? 17U : 28U);
-        ASSERT_LE(Dal::AAD::Tape()->ders_.OccupiedSlots() - edges, factors == 1 ? 37U : 92U);
+        ASSERT_LE(Dal::AAD::Tape()->edges_.OccupiedSlots() - edges, factors == 1 ? 37U : 92U);
     }
 }
 

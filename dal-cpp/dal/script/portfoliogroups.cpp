@@ -7,7 +7,8 @@
 namespace Dal::Script::Detail {
     namespace {
         bool SameSimulation(const MonteCarloSettings_& lhs, const MonteCarloSettings_& rhs) {
-            return std::tie(lhs.rsg_, lhs.useBb_, lhs.enableAad_, lhs.smooth_, lhs.compiled_, lhs.lsmcBasisDegree_, lhs.lsmcTrainingPaths_,
+            return lhs.aadEngine_ == rhs.aadEngine_ &&
+                   std::tie(lhs.rsg_, lhs.useBb_, lhs.enableAad_, lhs.smooth_, lhs.compiled_, lhs.lsmcBasisDegree_, lhs.lsmcTrainingPaths_,
                             lhs.lsmcValidationPaths_, lhs.lsmcRqmcReplicates_, lhs.lsmcTrainingSeed_, lhs.lsmcPricingSeed_, lhs.lsmcPolicyRiskMode_,
                             lhs.lsmcPolicyBumpRelative_, lhs.normalPrecision_, lhs.lsmcCheckpointBlockEvents_, lhs.lsmcTrainingMemoryMb_) ==
                    std::tie(rhs.rsg_, rhs.useBb_, rhs.enableAad_, rhs.smooth_, rhs.compiled_, rhs.lsmcBasisDegree_, rhs.lsmcTrainingPaths_,

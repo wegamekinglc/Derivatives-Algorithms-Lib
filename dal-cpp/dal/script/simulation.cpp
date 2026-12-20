@@ -26,6 +26,7 @@ namespace Dal::Script {
                                      LsmcDiagnostics_* diagnostics,
                                      Vector_<AmcPvStats_>* pvDiagnostics,
                                      const std::function<void(const PreparedScript_&)>& onPrepared) {
+        const AAD::EngineScope_ selected(simulation.aadEngine_);
         const auto source = ParseAmcSource(product);
         REQUIRE2(source, "InvalidAmcSource: expected a STREAM declaration", ScriptError_);
         return MCAmericanCashflowSimulation(product, *source, modelData, nPaths, valuation, simulation, contract, diagnostics, pvDiagnostics,

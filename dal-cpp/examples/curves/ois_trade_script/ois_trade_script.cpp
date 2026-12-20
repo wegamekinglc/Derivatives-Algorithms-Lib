@@ -50,7 +50,7 @@ namespace {
         const auto native = RateTradeNodeSensitivities(trade, market, key);
         REQUIRE(native.eligible_ && std::abs(native.pv_ - script.values_[0]) < 1.e-6, "Native and script PV mismatch");
         const double delta = script.nativePartials_(0, 0) * 1.e-4;
-        REQUIRE(std::abs(native.gradient_[0] * 1.e-4 - delta) < 1.e-6, "AADET delta mismatch");
+        REQUIRE(std::abs(native.gradient_[0] * 1.e-4 - delta) < 1.e-6, "AAD delta mismatch");
         std::cout << key.c_str() << " delta " << ExampleFloat(delta, 8) << " USD/bp\n";
         return script;
     }

@@ -25,6 +25,7 @@
 #endif
 
 #include <dal/math/aad/detail/secondorderreplay.hpp>
+#include <dal/math/aad/detail/tapejit.hpp>
 #include <dal/math/aad/sharedsecondorder.hpp>
 #include <dal/math/aad/tape.hpp>
 
@@ -453,28 +454,37 @@ namespace Dal::AAD::SharedSecondOrderDetail {
                 gradient.high_[root] = 1.0;
         }
         product.Clear(lanes);
-        if (root) {
-            for (size_t i = tape.size_; i > 0; --i) {
-                const auto out = tape.inputs_ + i;
-                const auto& node = nodes[i - 1];
-                // The ordinary adjoint supplies the full curvature
-                // coefficient even when a later block reuses the gradient.
-                const auto bar = gradient.Read(out);
-                if (node.IsSubtractProduct()) {
-                    ReverseSubtractProduct<L_>(node, out, makeGradient, gradient, tangent, product, bar);
-                    continue;
-                }
-                const auto left = static_cast<size_t>(node.left_) * L_, right = static_cast<size_t>(node.right_) * L_;
-                if (makeGradient)
-                    AccumulateAdjoint(gradient, node.left_, node.dl_, bar);
-                if (node.right_) {
-                    if (makeGradient)
-                        AccumulateAdjoint(gradient, node.right_, node.rightWeightOrCurvature_, bar);
-                    ReverseBinary<L_>(node, out, left, right, tangent, product, bar);
-                } else {
-                    ReverseUnary<L_>(node, out, left, tangent, product, bar);
-                }
+        if (!root || !tape.size_)
+            return;
+        const auto propagate = [&](size_t i, auto kind) {
+            const auto out = tape.inputs_ + i;
+            const auto& node = nodes[i - 1];
+            // Later direction blocks reuse the first block's complete gradient.
+            const auto bar = gradient.Read(out);
+            if (kind == 2) {
+                ReverseSubtractProduct<L_>(node, out, makeGradient, gradient, tangent, product, bar);
+                return;
             }
+            const auto left = static_cast<size_t>(node.left_) * L_, right = static_cast<size_t>(node.right_) * L_;
+            if (makeGradient)
+                AccumulateAdjoint(gradient, node.left_, node.dl_, bar);
+            if (kind == 1) {
+                if (makeGradient)
+                    AccumulateAdjoint(gradient, node.right_, node.rightWeightOrCurvature_, bar);
+                ReverseBinary<L_>(node, out, left, right, tangent, product, bar);
+            } else {
+                ReverseUnary<L_>(node, out, left, tangent, product, bar);
+            }
+        };
+        const auto visit = Jit::ResolveVisit(true);
+        Jit::CountSweep(visit != nullptr);
+        if (visit) {
+            Jit::RunVisit(visit, nodes, tape.size_, propagate);
+            return;
+        }
+        for (size_t i = tape.size_; i > 0; --i) {
+            const auto& node = nodes[i - 1];
+            propagate(i, node.IsSubtractProduct() ? 2 : (node.right_ ? 1 : 0));
         }
     }
 

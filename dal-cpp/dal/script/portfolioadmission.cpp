@@ -93,6 +93,7 @@ namespace Dal::Script::Detail {
                                         const PortfolioAdmissionSettings_& settings) {
             constexpr bool BLOCKED = std::is_same_v<G_, Matrix_<double>>;
             REQUIRE2(!trades.empty(), "InvalidPortfolioAdmission: selected trades must not be empty", ScriptError_);
+            const AAD::EngineScope_ selected(trades.front()->Simulation().aadEngine_);
             const bool compiled = trades.front()->Simulation().compiled_.value_or(DEFAULT_COMPILED);
             const auto width = settings.width_;
             BufferCapacityBudget_ scratch(settings.scratchQuota_);

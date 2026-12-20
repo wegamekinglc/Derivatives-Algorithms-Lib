@@ -18,7 +18,10 @@
 #include <iterator>
 #include <limits>
 #include <list>
+#include <memory>
+#include <new>
 #include <type_traits>
+#include <utility>
 
 #include <dal/math/aad/blockallocation.hpp>
 #include <dal/math/aad/profilinghooks.hpp>
@@ -26,13 +29,57 @@
 
 namespace Dal::AAD {
 
-    template <class T_, size_t BLOCK_SIZE_> class BlockList_ {
+    template <class T_, size_t BLOCK_SIZE_, bool Overwrite_ = false, size_t MaxReserve_ = BLOCK_SIZE_, size_t Increment_ = BLOCK_SIZE_>
+    class BlockList_ {
     private:
-        std::list<std::array<T_, BLOCK_SIZE_>> data_;
-        using iterator = typename std::list<std::array<T_, BLOCK_SIZE_>>::iterator;
-        using const_iterator = typename std::list<std::array<T_, BLOCK_SIZE_>>::const_iterator;
-        using block_iter = typename std::array<T_, BLOCK_SIZE_>::iterator;
-        using const_block_iter = typename std::array<T_, BLOCK_SIZE_>::const_iterator;
+        static constexpr bool VARIABLE = MaxReserve_ > BLOCK_SIZE_;
+        static_assert(MaxReserve_ >= BLOCK_SIZE_ && (!VARIABLE || Overwrite_));
+        static_assert(Increment_ > 0 && BLOCK_SIZE_ % Increment_ == 0);
+
+        // The tape initializes live edges and vector lanes on append, including after a rewind.
+        struct UninitializedBlock_ : std::array<T_, BLOCK_SIZE_> {
+            UninitializedBlock_() noexcept {}
+        };
+
+        // An unusually wide node still needs a single contiguous range.
+        class VariableBlock_ {
+            static constexpr auto LANE_ALIGNMENT = std::align_val_t{64};
+            struct DeleteLanes_ {
+                void operator()(double* values) const noexcept { ::operator delete(values, LANE_ALIGNMENT); }
+            };
+            using Delete_ = std::conditional_t<std::is_same_v<T_, double>, DeleteLanes_, std::default_delete<T_[]>>;
+            std::unique_ptr<T_[], Delete_> values_;
+            size_t size_;
+
+            static T_* Allocate(size_t size) {
+                if constexpr (std::is_same_v<T_, double>) {
+                    // Keep each eight-lane row on a single cache line, including after block rollover.
+                    REQUIRE(size <= std::numeric_limits<size_t>::max() / sizeof(double), "BlockList: vector payload size overflow");
+                    auto* values = static_cast<double*>(::operator new(size * sizeof(double), LANE_ALIGNMENT));
+                    std::uninitialized_default_construct_n(values, size);
+                    return values;
+                } else
+                    return new T_[size];
+            }
+
+        public:
+            explicit VariableBlock_(size_t size) : values_(Allocate(size)), size_(size) {}
+            [[nodiscard]] size_t size() const { return size_; }
+            [[nodiscard]] const T_* data() const { return values_.get(); }
+            T_* begin() { return values_.get(); }
+            T_* end() { return begin() + size_; }
+            const T_* begin() const { return data(); }
+            const T_* end() const { return begin() + size_; }
+        };
+
+        using FixedBlock_ = std::conditional_t<Overwrite_, UninitializedBlock_, std::array<T_, BLOCK_SIZE_>>;
+        using Block_ = std::conditional_t<VARIABLE, VariableBlock_, FixedBlock_>;
+        static_assert(!Overwrite_ || std::is_trivial_v<T_>);
+        std::list<Block_> data_;
+        using iterator = typename std::list<Block_>::iterator;
+        using const_iterator = typename std::list<Block_>::const_iterator;
+        using block_iter = decltype(std::declval<Block_&>().begin());
+        using const_block_iter = decltype(std::declval<const Block_&>().begin());
 
         iterator currBlock_;
         iterator lastBlock_;
@@ -43,13 +90,34 @@ namespace Dal::AAD {
         iterator markedBlock_;
         block_iter markedSpace_;
 
-        void NewBlock() {
-            if (TapeCapacityActive()) {
-                NewBudgetedBlock();
-                return;
-            }
-            data_.emplace_back();
-            FinishNewBlock();
+        void AppendBlock(size_t size) {
+            if constexpr (VARIABLE)
+                data_.emplace_back(size);
+            else
+                data_.emplace_back();
+        }
+
+        static size_t BlockSize(size_t count) {
+            if constexpr (!VARIABLE)
+                return BLOCK_SIZE_;
+            if (count <= Increment_)
+                return BLOCK_SIZE_;
+            // Fit whole rows before rounding, so a row just over half a block does not waste the other half.
+            if (count < BLOCK_SIZE_)
+                count *= 1 + (BLOCK_SIZE_ - 1) / count;
+            return (1 + (count - 1) / Increment_) * Increment_;
+        }
+
+        void NewBlock(size_t count = 1) {
+            const size_t size = BlockSize(count);
+            if (TapeCapacityActive())
+                NewBudgetedBlock(size);
+            else
+                AppendBlock(size);
+#if defined(DAL_ENABLE_AAD_PROFILING)
+            RecordBlockAllocation(size * sizeof(T_));
+#endif
+            lastBlock_ = std::prev(data_.end());
         }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -57,18 +125,10 @@ namespace Dal::AAD {
 #elif defined(_MSC_VER)
         __declspec(noinline)
 #endif
-        void NewBudgetedBlock() {
-            BlockAllocationTicket_ allocation(this, sizeof(std::array<T_, BLOCK_SIZE_>));
-            data_.emplace_back();
+        void NewBudgetedBlock(size_t size) {
+            BlockAllocationTicket_ allocation(this, size * sizeof(T_));
+            AppendBlock(size);
             allocation.Commit();
-            FinishNewBlock();
-        }
-
-        void FinishNewBlock() {
-#if defined(DAL_ENABLE_AAD_PROFILING)
-            RecordBlockAllocation(sizeof(std::array<T_, BLOCK_SIZE_>));
-#endif
-            SetCurrentToLastBlock();
         }
 
         void SetCurrentToLastBlock() {
@@ -103,14 +163,46 @@ namespace Dal::AAD {
             ResetMark();
         }
 
-        void NextBlock() {
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((cold, noinline))
+#elif defined(_MSC_VER)
+        __declspec(noinline)
+#endif
+        void NextBlock(size_t count = 1) {
             if (currBlock_ == lastBlock_)
-                NewBlock();
-            else {
-                ++currBlock_;
-                nextSpace_ = currBlock_->begin();
-                lastSpace_ = currBlock_->end();
+                NewBlock(count);
+            else if constexpr (VARIABLE) {
+                if (count > BLOCK_SIZE_)
+                    PrepareWideBlock(count);
             }
+            ++currBlock_;
+            nextSpace_ = currBlock_->begin();
+            lastSpace_ = currBlock_->end();
+        }
+
+        void PrepareWideBlock(size_t count) {
+            const auto first = std::next(currBlock_);
+            auto next = first;
+            while (next != data_.end() && next->size() < count)
+                ++next;
+            if (next == data_.end()) {
+                NewBlock(count);
+                next = lastBlock_;
+            }
+            // A mark at the previous end must point at the row, even after reusing a narrower suffix.
+            if (first != next) {
+                data_.splice(first, data_, next);
+                lastBlock_ = std::prev(data_.end());
+            }
+        }
+
+        [[nodiscard]] size_t SlotsBefore(const_iterator position) const {
+            if constexpr (!VARIABLE)
+                return static_cast<size_t>(std::distance(data_.cbegin(), position)) * BLOCK_SIZE_;
+            size_t slots = 0;
+            for (auto it = data_.cbegin(); it != position; ++it)
+                slots += it->size();
+            return slots;
         }
 
     public:
@@ -124,17 +216,37 @@ namespace Dal::AAD {
 
         BlockList_() {
             NewBlock();
+            SetCurrentToLastBlock();
+            ResetMark();
+        }
+
+        // The next append must initialize every live slot, including the first block.
+        void ClearForOverwrite() {
+            static_assert(std::is_trivially_destructible_v<T_>);
+            if (data_.size() > 1) {
+                const size_t released = (CapacitySlots() - BLOCK_SIZE_) * sizeof(T_);
+                if constexpr (Overwrite_)
+                    data_.erase(std::next(data_.begin()), data_.end());
+                else
+                    // Retain the newest node block so later blocks can use nearby addresses.
+                    data_.erase(data_.begin(), lastBlock_);
+                ReleaseBlockAllocation(this, released);
+            }
+            SetCurrentToLastBlock();
             ResetMark();
         }
 
         void Clear() {
-            if (TapeCapacityActive()) {
+            if constexpr (Overwrite_) {
+                ClearForOverwrite();
+            } else if (TapeCapacityActive()) {
                 ClearBudgeted();
-                return;
+            } else {
+                data_.clear();
+                NewBlock();
+                SetCurrentToLastBlock();
+                ResetMark();
             }
-            data_.clear();
-            NewBlock();
-            ResetMark();
         }
 
         void Rewind() {
@@ -150,13 +262,14 @@ namespace Dal::AAD {
         }
 
         [[nodiscard]] size_t AllocatedBlocks() const { return data_.size(); }
+        [[nodiscard]] size_t CapacitySlots() const { return VARIABLE ? SlotsBefore(data_.cend()) : data_.size() * BLOCK_SIZE_; }
 
         [[nodiscard]] bool Contains(const T_* element) const {
             const auto less = std::less<const T_*>();
             for (auto block = data_.cbegin();; ++block) {
                 const bool current = block == const_iterator(currBlock_);
                 const T_* first = block->data();
-                const T_* last = current ? first + std::distance(currBlock_->begin(), nextSpace_) : first + BLOCK_SIZE_;
+                const T_* last = current ? first + std::distance(currBlock_->begin(), nextSpace_) : first + block->size();
                 if (!less(element, first) && less(element, last))
                     return true;
                 if (current)
@@ -176,7 +289,7 @@ namespace Dal::AAD {
             for (auto block = data_.cbegin();; ++block) {
                 const bool current = block == const_iterator(currBlock_);
                 const T_* first = block->data();
-                const T_* last = current ? first + std::distance(currBlock_->begin(), nextSpace_) : first + BLOCK_SIZE_;
+                const T_* last = current ? first + std::distance(currBlock_->begin(), nextSpace_) : first + block->size();
                 if (first != last)
                     visit(first, last);
                 if (current)
@@ -186,13 +299,12 @@ namespace Dal::AAD {
 
         // Includes unused tails skipped when a contiguous allocation moves to the next block.
         [[nodiscard]] size_t OccupiedSlots() const {
-            const size_t precedingBlocks = static_cast<size_t>(std::distance(data_.cbegin(), const_iterator(currBlock_)));
-            return precedingBlocks * BLOCK_SIZE_ + static_cast<size_t>(std::distance(currBlock_->begin(), nextSpace_));
+            return SlotsBefore(currBlock_) + static_cast<size_t>(std::distance(currBlock_->begin(), nextSpace_));
         }
 
         void Memset(unsigned char val) {
             for (auto& arr : data_)
-                std::memset(&arr[0], val, BLOCK_SIZE_ * sizeof(T_));
+                std::memset(&*arr.begin(), val, arr.size() * sizeof(T_));
         }
 
         template <typename... Args_> T_* EmplaceBack(Args_&&... args) {
@@ -212,18 +324,18 @@ namespace Dal::AAD {
         }
 
         template <size_t N_> T_* EmplaceBackMulti() {
-            static_assert(N_ > 0 && N_ <= BLOCK_SIZE_);
+            static_assert(N_ > 0 && N_ <= MaxReserve_);
             if (std::distance(nextSpace_, lastSpace_) < static_cast<int>(N_))
-                NextBlock();
+                NextBlock(N_);
             auto old_next = nextSpace_;
             nextSpace_ += N_;
             return &*old_next;
         }
 
         T_* EmplaceBackMulti(const size_t& n) {
-            REQUIRE(n > 0 && n <= BLOCK_SIZE_, "EmplaceBackMulti: n out of range");
+            REQUIRE(n > 0 && n <= MaxReserve_, "EmplaceBackMulti: n out of range");
             if (std::distance(nextSpace_, lastSpace_) < static_cast<int>(n))
-                NextBlock();
+                NextBlock(n);
             auto old_next = nextSpace_;
             nextSpace_ += n;
             return &*old_next;
@@ -294,7 +406,7 @@ namespace Dal::AAD {
                 return *this;
             }
 
-            reference operator*() const { return currSpace_ == lastSpace_ ? std::next(currBlock_)->front() : *currSpace_; }
+            reference operator*() const { return currSpace_ == lastSpace_ ? *std::next(currBlock_)->begin() : *currSpace_; }
             pointer operator->() const { return &operator*(); }
 
             bool operator==(const IteratorImpl_& rhs) {

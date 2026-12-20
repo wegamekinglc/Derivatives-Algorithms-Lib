@@ -65,7 +65,7 @@ The main core namespaces live under `dal-cpp/dal/`:
 | Area                    | Contents                                                                                                     |
 |-------------------------|--------------------------------------------------------------------------------------------------------------|
 | `math/`                 | Vectors, matrices, interpolation, root finding, integration, optimization, random generation, PDE primitives |
-| `math/aad/`             | Built-in native reverse-mode AAD with scalar/vector adjoints                                                 |
+| `math/aad/`             | Selectable JIT and AADET reverse sweeps with scalar/vector adjoints                                                 |
 | `curve/`                | Discount/forward curves, calibration instruments, single- and multi-curve solvers                            |
 | `calibration/`          | Market quotes, observations, units, validation and calibration reports                                       |
 | `script/`               | Product preprocessing, parsing, domain analysis, tree-walk/compiled evaluation, Monte Carlo                  |
@@ -161,7 +161,7 @@ queue has been reset.
 ### AAD tape policy
 
 An AAD number belongs to the tape and recording frame in which it was created.
-Do not transfer live AAD expressions between threads. Monte Carlo constructs the
+Do not transfer live AAD expressions between threads. Tape-based Monte Carlo constructs the
 active model on its executing thread and owns the model, path, evaluator,
 random-generator, and tape activity per worker. Curve calibration uses
 `TapeGuard_` to rewind the current thread's tape on entry and exit, including
@@ -185,8 +185,9 @@ C++ / Python / Excel caller
 
 `numPath` must be positive at the public valuation boundary. The script
 compiled evaluator is the default; explicit `compiled=false` selects tree-walk
-execution with the same payoff/risk contract. AAD simulations use a separate recording
-for each worker's path batch.
+execution with the same payoff/risk contract. The [AAD engine](methodology/aad/engines.md)
+can compile a complete scalar path and share its code across workers. General
+tape execution uses a separate recording for each worker's path batch.
 
 Public C++ settings select the script default index, date/policy, and
 immutable fixing snapshot; model-sourced FIX observations bind to the model's

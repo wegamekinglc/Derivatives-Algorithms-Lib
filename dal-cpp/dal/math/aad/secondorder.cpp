@@ -5,6 +5,7 @@
 #include <string>
 
 #include <dal/math/aad/detail/secondorderreplay.hpp>
+#include <dal/math/aad/detail/tapejit.hpp>
 #include <dal/math/aad/secondorder.hpp>
 #include <dal/math/aad/tape.hpp>
 
@@ -249,7 +250,57 @@ namespace Dal::AAD {
             }
 #endif
 
-            template <class T_> void Reverse(Arena_& arena, Slot_ root) {
+            Slot_ ReverseDouble(const Statement_* statements,
+                                Slot_ remaining,
+                                const Weight_<double>* weights,
+                                const Slot_* targets,
+                                Weight_<double>* adjoints,
+                                const Weight_<double>* outputs) {
+                const auto kernel = Jit::ResolveDual();
+                Jit::CountSweep(kernel != nullptr);
+                if (kernel) {
+                    const auto resume = kernel(statements, remaining, weights, targets, adjoints, outputs + remaining);
+                    if (!resume)
+                        return 0;
+                    remaining = static_cast<Slot_>(resume >> 32);
+                    const auto statement = statements[remaining - 1];
+                    const auto outgoing = outputs[remaining - 1];
+                    for (auto edge = static_cast<Slot_>(resume); edge < statement.end_; ++edge)
+                        Propagate(adjoints[targets[edge]], outgoing, weights[edge]);
+                    --remaining;
+                }
+                return remaining;
+            }
+
+            template <class T_>
+            void ReverseRows(const Statement_* statements,
+                             Slot_ remaining,
+                             const Weight_<T_>* weights,
+                             const Slot_* targets,
+                             Weight_<T_>* adjoints,
+                             const Weight_<T_>* outputs) {
+                const auto propagate = [&](size_t row, auto) {
+                    const auto statement = statements[row - 1];
+                    const auto outgoing = outputs[row - 1];
+                    if (Zero(outgoing.value_) && Zero(outgoing.tangent_))
+                        return;
+                    const Slot_ begin = row == 1 ? 0 : statements[row - 2].end_;
+                    for (Slot_ edge = begin; edge < statement.end_; ++edge)
+                        Propagate(adjoints[targets[edge]], outgoing, weights[edge]);
+                };
+                if constexpr (!std::is_same_v<T_, double>) {
+                    const auto visit = Jit::ResolveVisit(false);
+                    Jit::CountSweep(visit != nullptr);
+                    if (visit) {
+                        Jit::RunVisit(visit, statements, remaining, propagate);
+                        return;
+                    }
+                }
+                for (auto row = remaining; row > 0; --row)
+                    propagate(row, 0);
+            }
+
+            template <class T_> void Reverse(Arena_& arena, Slot_ root, size_t inputs) {
                 auto& buffer = arena.Adjoints<T_>();
                 arena.Ensure(buffer, 0, arena.slots_);
                 arena.AccountLogical<T_>(true);
@@ -263,16 +314,17 @@ namespace Dal::AAD {
                 const auto* const statements = arena.statement_.Data();
                 const auto* const weights = arena.Weights<T_>().Data();
                 const auto* const targets = arena.rhs_.Data();
-                for (auto row = arena.statements_; row > 0; --row) {
-                    const auto statement = statements[row - 1];
-                    const auto outgoing = adjoints[statement.lhs_];
-                    if (Zero(outgoing.value_) && Zero(outgoing.tangent_))
-                        continue;
-                    const Slot_ begin = row == 1 ? 0 : statements[row - 2].end_;
-                    for (Slot_ edge = begin; edge < statement.end_; ++edge) {
-                        Propagate(adjoints[targets[edge]], outgoing, weights[edge]);
-                    }
+                auto remaining = arena.statements_;
+                if (!remaining)
+                    return;
+                // Outputs follow inputs in row order. A manually seeded solver root can follow the last row.
+                const auto* const outputs = adjoints + inputs;
+                if constexpr (std::is_same_v<T_, double>) {
+                    remaining = ReverseDouble(statements, remaining, weights, targets, adjoints, outputs);
+                    if (!remaining)
+                        return;
                 }
+                ReverseRows(statements, remaining, weights, targets, adjoints, outputs);
             }
 
             double Publish(double value) { return FinitePrimal(value); }
@@ -403,7 +455,7 @@ namespace Dal::AAD {
                 arena.liveDirection_ = false;
                 arena.stage_ = Stage::REVERSE;
                 ++output.work_.reverseSweeps_;
-                Reverse<T_>(arena, slot);
+                Reverse<T_>(arena, slot, point.size());
                 arithmetic.Check();
                 arena.stage_ = Stage::RESULT;
                 PublishDirection(arena, directions.Rows() != 0, row, point.size(), zero, publishGradient, tangent, output);

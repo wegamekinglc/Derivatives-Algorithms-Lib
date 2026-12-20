@@ -2281,6 +2281,7 @@ namespace Dal::Script {
     }
 
     SimResults_ MCLsmcAadSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths) {
+        const AAD::EngineScope_ selected(prepared.Simulation().aadEngine_);
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
         const auto& product = prepared.Product();
         const auto& simulation = prepared.Simulation();
@@ -2310,17 +2311,30 @@ namespace Dal::Script {
 
         const ScriptCompiled_* fuzzyCompiled = simulation.compiled_.value_or(DEFAULT_COMPILED) ? &prepared.CompiledProgram(true) : nullptr;
         SimResults_ results(Vector::Join(doubleModel->ParameterLabels(), product.ConstVarNames()));
-        Vector_<> riskTotals(results.risks_.size(), 0.0);
-        for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
-            const std::optional<uint64_t> pricingKey =
-                counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate))
-                                       : std::nullopt;
-            AccumulateFuzzyReplicate(prepared, modelData, scan, trained.regressions_, fuzzyCompiled, batchPlan,
-                                     counts.pricingOffset_ + replicate * nPaths, pricingKey, &results, &riskTotals);
+        results.aad_.engine_ = "AADET";
+        bool replayed = false;
+        if (simulation.aadEngine_ == "JIT") {
+            const Detail::AADBatchSettings_ settings{simulation.rsg_, simulation.useBb_, -1, simulation.smooth_, nPaths,
+                                                     doubleModel->Parameters().size(), product.ConstVarNames().size(), product.PayOffIdx(),
+                                                     simulation.normalPrecision_, simulation.usePassiveConstants_};
+            Detail::JitExercise_ exercise{trained.regressions_, scan.eventToExercise_, {}, counts.pricingOffset_};
+            for (const auto& day : scan.days_)
+                exercise.widths_.push_back(day.eps_);
+            replayed = Detail::TryJit(product, &prepared, *doubleModel, *modelData, fuzzyCompiled, settings, &results, &exercise);
         }
-        results.aggregated_ /= static_cast<double>(counts.replicates_);
-        for (size_t j = 0; j < results.risks_.size(); ++j)
-            results.risks_[j] = riskTotals[j] / static_cast<double>(counts.replicates_ * nPaths);
+        if (!replayed) {
+            Vector_<> riskTotals(results.risks_.size(), 0.0);
+            for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
+                const std::optional<uint64_t> pricingKey =
+                    counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate))
+                                           : std::nullopt;
+                AccumulateFuzzyReplicate(prepared, modelData, scan, trained.regressions_, fuzzyCompiled, batchPlan,
+                                         counts.pricingOffset_ + replicate * nPaths, pricingKey, &results, &riskTotals);
+            }
+            results.aggregated_ /= static_cast<double>(counts.replicates_);
+            for (size_t j = 0; j < results.risks_.size(); ++j)
+                results.risks_[j] = riskTotals[j] / static_cast<double>(counts.replicates_ * nPaths);
+        }
         if (simulation.lsmcPolicyRiskMode_ == "RetrainedBump") {
             std::optional<TrainingGaussians_> gaussians;
             if (!simulation.lsmcTrainingMemoryMb_ && SupportsTrainingGaussianCache(*modelData))
@@ -2332,6 +2346,7 @@ namespace Dal::Script {
     }
 
     SimResults_ MCLsmcSecondOrderSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths) {
+        const AAD::EngineScope_ selected(prepared.Simulation().aadEngine_);
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
         const auto& simulation = prepared.Simulation();
         const auto& product = prepared.Product();

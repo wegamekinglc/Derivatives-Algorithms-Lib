@@ -3,6 +3,7 @@
 #include <atomic>
 #include <limits>
 
+#include <dal/math/aad/blockallocation.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/aad/reverseevent.hpp>
 #include <dal/platform/platform.hpp>
@@ -111,9 +112,17 @@ namespace Dal::AAD {
         RequireState(State_::REGISTERING, "RecordingScope.EnablePassiveConstants");
         REQUIRE(!tape_->HasReverseEventState(), "RecordingScope.EnablePassiveConstants: reverse events are unsupported");
         REQUIRE(tape_->nodes_.OccupiedSlots() == 0, "RecordingScope.EnablePassiveConstants: enable before registering inputs");
-        if (tape_->nodes_.AllocatedBlocks() > 1 || tape_->ders_.AllocatedBlocks() > 1 || tape_->argPtrs_.AllocatedBlocks() > 1 ||
-            tape_->adjointsMulti_.AllocatedBlocks() > 1)
-            Apply(static_cast<Reset_>(&AAD::Clear), State_::REGISTERING);
+        if (tape_->nodes_.AllocatedBlocks() > 1 || tape_->edges_.AllocatedBlocks() > 1 || tape_->adjointsMulti_.AllocatedBlocks() > 1) {
+            Apply(
+                [](Tape_& tape) {
+                    const bool refreshNodes = tape.nodes_.AllocatedBlocks() > 1 && !TapeCapacityActive();
+                    AAD::Clear(tape);
+                    // Keep the shared constant sink near subsequent blocks for compact offsets.
+                    if (refreshNodes)
+                        tape.nodes_ = {};
+                },
+                State_::REGISTERING);
+        }
         tape_->passiveConstants_ = true;
     }
 

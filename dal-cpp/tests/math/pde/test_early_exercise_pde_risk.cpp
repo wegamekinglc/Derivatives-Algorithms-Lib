@@ -470,8 +470,7 @@ TEST(EarlyExercisePdeRiskTest, TestExistingRecordingAndReadyGraphSurviveSuccessA
     scope.StartRecording();
     Number_ square = x * x;
     const auto nodes = Tape()->nodes_.OccupiedSlots();
-    const auto ders = Tape()->ders_.OccupiedSlots();
-    const auto args = Tape()->argPtrs_.OccupiedSlots();
+    const auto edges = Tape()->edges_.OccupiedSlots();
     const auto request = RiskRequest();
     ASSERT_TRUE(EvaluateEarlyExercisePdeRisk(request).PriceAvailable());
     ASSERT_EQ(Tape()->nodes_.OccupiedSlots(), nodes);
@@ -496,8 +495,7 @@ TEST(EarlyExercisePdeRiskTest, TestExistingRecordingAndReadyGraphSurviveSuccessA
         }
     }
     ASSERT_EQ(Tape()->nodes_.OccupiedSlots(), finishedNodes);
-    ASSERT_EQ(Tape()->ders_.OccupiedSlots(), ders + 2);
-    ASSERT_EQ(Tape()->argPtrs_.OccupiedSlots(), args + 2);
+    ASSERT_EQ(Tape()->edges_.OccupiedSlots(), edges + 2);
     ASSERT_EQ(Tape()->numAdj_, 2);
     ASSERT_TRUE(Tape()->multi_);
     ASSERT_EQ(NativeOperations_::ReadAdjoint(cube, 1), 3);

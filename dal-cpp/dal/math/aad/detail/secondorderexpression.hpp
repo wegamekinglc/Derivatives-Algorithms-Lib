@@ -396,7 +396,7 @@ namespace Dal::AAD::SecondOrderDetail {
             arena.wideTangent_.Data()[slot] = result.tangent_;
         }
         arena.edges_ += edges.size_;
-        arena.statement_.Data()[arena.statements_++] = {arena.edges_, slot};
+        arena.statement_.Data()[arena.statements_++] = {arena.edges_};
         ++arena.slots_;
         return Access_::Bind(arena, slot, result.value_, tangent);
     }

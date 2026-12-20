@@ -2356,8 +2356,7 @@ TEST(RateCashflowPricingTest, TestXccyFxSpotDeltaRewindsSameTapeAfterSuccessAndF
         ASSERT_EQ(Dal::AAD::Tape(), tape);
         ASSERT_FALSE(Dal::AAD::HasCallerRecording());
         ASSERT_EQ(tape->nodes_.OccupiedSlots(), 0u);
-        ASSERT_EQ(tape->ders_.OccupiedSlots(), 0u);
-        ASSERT_EQ(tape->argPtrs_.OccupiedSlots(), 0u);
+        ASSERT_EQ(tape->edges_.OccupiedSlots(), 0u);
     };
     const auto first = Dal::XccyFxSpotDelta(trade, market);
     ASSERT_EQ(first.status_, "OK") << first.error_;

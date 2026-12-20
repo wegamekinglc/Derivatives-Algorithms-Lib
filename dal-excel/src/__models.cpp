@@ -28,6 +28,47 @@ model is handle ModelData
 -IF-------------------------------------------------------------------------*/
 
 /*IF--------------------------------------------------------------------------
+public LocalVolSurfaceData_New
+    Create a local volatility surface from a spot and time grid
+&inputs
+name is string
+    Surface name
+spots is number[]
+    Strictly increasing positive spot levels
+times is number[]
+    Strictly increasing nonnegative model times in years
+vols is number[][]
+    Local volatilities in decimal units with spot rows and time columns
+&outputs
+surface is handle LocalVolSurfaceData
+    Local volatility surface
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public BSLocalVolModelData_New
+    Use a local volatility surface with Black-Scholes spot and carry
+&inputs
+name is string
+    Model name
+index is string
+    Equity index name
+currency is string
+    Domestic currency
+factor is string
+    Brownian factor name
+bs is handle ModelData
+    Black-Scholes model providing spot, rate and dividend yield
+surface is handle LocalVolSurfaceData
+    Local volatility surface
+&optional
+maxStep is number (0.08333333333333333)
+    Maximum model time step in years
+&outputs
+model is handle ModelData
+    Single-equity local volatility model
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
 public CorrelatedBSModelData_New
     Create correlated multi-equity Black-Scholes model data
 &inputs
@@ -338,6 +379,24 @@ namespace Dal {
 
     } // namespace
 
+    void LocalVolSurfaceData_New(
+        const String_& name, const Vector_<>& spots, const Vector_<>& times, const Matrix_<>& vols, Handle_<LocalVolSurfaceData_>* surface) {
+        NewLocalVolSurfaceData(name, spots, times, vols).swap(*surface);
+    }
+
+    void BSLocalVolModelData_New(const String_& name,
+                                 const String_& index,
+                                 const String_& currency,
+                                 const String_& factor,
+                                 const Handle_<ModelData_>& bs,
+                                 const Handle_<LocalVolSurfaceData_>& surface,
+                                 double maxStep,
+                                 Handle_<ModelData_>* model) {
+        const auto* base = dynamic_cast<const BSModelData_*>(bs.get());
+        REQUIRE(base && surface, "InvalidLocalVolModel: BS model and local-vol surface are required");
+        NewBSLocalVolModelData(name, index, currency, factor, *base, surface, maxStep).swap(*model);
+    }
+
     void CorrelatedBSModelData_New(const String_& name,
                                    const Vector_<String_>& indices,
                                    const Vector_<>& spots,
@@ -474,6 +533,7 @@ namespace Dal {
         NewGSRSLVModelData(name, gaussian, leverage, SLVSettings(settings, varianceCorrelations)).swap(*model);
     }
 #ifdef _WIN32
+#include <dal-excel/auto/MG_BSLocalVolModelData_New_public.inc>
 #include <dal-excel/auto/MG_BSModelData_New_public.inc>
 #include <dal-excel/auto/MG_CorrelatedBSModelData_New_public.inc>
 #include <dal-excel/auto/MG_GSRCurveDataFromCurveBlock_New_public.inc>
@@ -488,6 +548,7 @@ namespace Dal {
 #include <dal-excel/auto/MG_HybridLogDfRateDataFromCurve_New_public.inc>
 #include <dal-excel/auto/MG_HybridLogDfRateData_New_public.inc>
 #include <dal-excel/auto/MG_HybridModelData_New_public.inc>
+#include <dal-excel/auto/MG_LocalVolSurfaceData_New_public.inc>
 #include <dal-excel/auto/MG_MultiFactorGSRModelData_New_public.inc>
 #include <dal-excel/auto/MG_MultiFactorGSRVolData_New_public.inc>
 #endif

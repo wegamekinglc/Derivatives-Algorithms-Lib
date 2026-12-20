@@ -57,7 +57,12 @@ python -m pytest dal-excel/tests/test_autocallable_excel.py -q
 ```
 
 The test opens all ten committed workbooks read-only in a separate Excel
-instance, recalculates their default 16384 paths, and compares every double/AAD
-output with Python to an absolute tolerance of `1e-10`. It checks worksheet
-errors, bumps and restores spot A, and verifies that source file hashes stay
-unchanged. Without Windows and `DAL_EXCEL_XLL`, this opt-in test is skipped.
+instance, recalculates their default 16384 paths, and compares every price and
+first-order AAD output with Python to an absolute tolerance of `1e-10`.
+Both sides use linear barrier smoothing. The standalone Python examples also
+request second derivatives and use cubic barrier smoothing, which can change
+the price and first derivatives near a barrier.
+
+The test checks worksheet errors, bumps and restores spot A, and verifies
+that source file hashes stay unchanged. Without Windows and `DAL_EXCEL_XLL`,
+this opt-in test is skipped.
