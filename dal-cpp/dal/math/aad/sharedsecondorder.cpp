@@ -479,7 +479,7 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         const auto visit = Jit::ResolveVisit(true);
         Jit::CountSweep(visit != nullptr);
         if (visit) {
-            Jit::Visitors_<decltype(propagate)>{propagate, {}}.Run(visit, nodes, tape.size_);
+            Jit::RunVisit(visit, nodes, tape.size_, propagate);
             return;
         }
         for (size_t i = tape.size_; i > 0; --i) {

@@ -20,12 +20,12 @@ namespace Dal::AAD {
         Visit_ ResolveVisit(bool shared);
 
         // Checked arithmetic can raise a retry. Never unwind through generated code.
-        template <class F_> struct Visitors_ {
+        template <class F_> struct Visitor_ {
             const F_& fn_;
-            std::exception_ptr error_;
+            std::exception_ptr& error_;
 
             template <int Kind_> static bool Apply(void* opaque, size_t row) noexcept {
-                auto& context = *static_cast<Visitors_*>(opaque);
+                auto& context = *static_cast<Visitor_*>(opaque);
                 try {
                     context.fn_(row, std::integral_constant<int, Kind_>{});
                     return true;
@@ -34,13 +34,16 @@ namespace Dal::AAD {
                     return false;
                 }
             }
-
-            void Run(Visit_ visit, const void* nodes, size_t count) {
-                const Operation_ operations[]{&Apply<0>, &Apply<1>, &Apply<2>};
-                visit(nodes, count, this, operations);
-                if (error_)
-                    std::rethrow_exception(error_);
-            }
         };
+
+        template <class F_> void RunVisit(Visit_ visit, const void* nodes, size_t count, const F_& fn) {
+            using V_ = Visitor_<F_>;
+            std::exception_ptr error;
+            V_ context{fn, error};
+            const Operation_ operations[]{&V_::template Apply<0>, &V_::template Apply<1>, &V_::template Apply<2>};
+            visit(nodes, count, &context, operations);
+            if (error)
+                std::rethrow_exception(error);
+        }
     } // namespace Jit
 } // namespace Dal::AAD

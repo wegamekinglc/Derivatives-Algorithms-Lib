@@ -292,7 +292,7 @@ namespace Dal::AAD {
                     const auto visit = Jit::ResolveVisit(false);
                     Jit::CountSweep(visit != nullptr);
                     if (visit) {
-                        Jit::Visitors_<decltype(propagate)>{propagate, {}}.Run(visit, statements, remaining);
+                        Jit::RunVisit(visit, statements, remaining, propagate);
                         return;
                     }
                 }
