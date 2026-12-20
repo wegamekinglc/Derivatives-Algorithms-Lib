@@ -143,7 +143,7 @@ Spot is 1.10 USD per EUR. This example exchanges interest only.
 | Receive EUR | 1,000,000 | 15 Jan | +313.557921 |
 
 The net PV is **−277.269394 USD**. The par spread on the USD leg is
-**−171.525204 bp**. The AADET changes for a +1 bp move are
+**−171.525204 bp**. The AAD changes for a +1 bp move are
 +0.000324 and −0.000258 USD for the USD and EUR discount rates,
 −0.301462 and +0.301394 USD for the forecasts, and −1.527443 USD for
 the spread. Spot delta is +285.052656 USD per unit of USD/EUR.
@@ -172,7 +172,7 @@ lookback applies the 7 and 8 January rates for four and one days respectively.
 Observation shift weights the same rates by one and four days. Lockout
 uses the 8 January rate for both intervals.
 
-| Mode | PV in USD | Par spread in bp | AADET spot delta in USD per unit |
+| Mode | PV in USD | Par spread in bp | AAD spot delta in USD per unit |
 |---|---:|---:|---:|
 | Ordinary | −339.954642 | −69.786508 | 1,000,200.033562 |
 | Lookback | −288.739264 | −57.766386 | 1,000,167.699411 |

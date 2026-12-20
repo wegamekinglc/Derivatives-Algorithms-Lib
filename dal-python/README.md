@@ -1285,6 +1285,7 @@ uv run --no-sync python -c "import dal; print(dal.__version__)"
 ## License
 
 MIT License. See the repository [LICENSE](https://github.com/wegamekinglc/Derivatives-Algorithms-Lib/blob/master/LICENSE).
+Wheels carry the [DAL](LICENSE) and [Xbyak](Xbyak.txt) notices in their `.dist-info/licenses/` directory.
 
 ## Contributing
 

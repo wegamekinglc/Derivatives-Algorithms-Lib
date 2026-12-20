@@ -54,7 +54,7 @@ The [strict routing example](../../dal-cpp/examples/curves/strict_curve_routing/
 first requests USD 3M from an OIS-only block. Default routing returns
 4.020232%, while the strict block reports the missing tenor. Adding USD 3M
 and EUR 6M projections gives a native par spread of −10.861320 bp. The
-reloaded script produces the same quote. Its AADET derivative with respect
+reloaded script produces the same quote. Its AAD derivative with respect
 to the basis curve's constant forward rate agrees with native central
 differences at −0.99986943 bp/bp.
 

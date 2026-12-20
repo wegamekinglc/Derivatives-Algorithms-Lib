@@ -346,13 +346,13 @@ class CiWorkflowFastPathTest(unittest.TestCase):
 
     def test_benchmark_jobs_persist_environment_and_results(self):
         workflow = self.workflow("benchmarks.yml")
-        for job_id in ("linux", "windows"):
+        for job_id, engine in (("linux", "jit"), ("windows", "aadet")):
             with self.subTest(job_id=job_id):
                 benchmark = self.job(workflow, job_id)
                 self.assertIn("write_benchmark_metadata.py", benchmark)
                 self.assertIn("--head-sha", benchmark)
                 self.assertIn("--base-sha", benchmark)
-                self.assertIn("--aad-backend aadet", benchmark)
+                self.assertIn(f"--aad-backend {engine}", benchmark)
                 self.assertIn("--threads 4", benchmark)
                 self.assertIn("actions/upload-artifact@", benchmark)
                 self.assertIn("if: always()", benchmark)

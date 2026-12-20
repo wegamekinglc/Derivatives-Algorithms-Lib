@@ -86,7 +86,7 @@ changes for a parallel +1 bp move. The last column is USD per unit of ratio.
 | 1 | 3.40% | 966,571.50 | −96.66 | −96.66 | −28,997.15 |
 | 1.05 | 3.55% | 965,122.73 | −101.34 | −96.51 | −28,953.68 |
 
-For AADET, register the two rates and ratio in one recording. Build the
+For AAD, register the two rates and ratio in one recording. Build the
 active input curves and pass the ratio as the fifth constructor argument to
 `Tape::AssetCollateralCurve_<AAD::Number_>`. Its value must match the
 agreement. Omitting the fifth argument holds the ratio constant.

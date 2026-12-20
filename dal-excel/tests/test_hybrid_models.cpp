@@ -60,7 +60,7 @@ TEST(HybridExcelContractTest, TestLocalVolGridPricesSpotWithAad) {
     ASSERT_NEAR(result.at("PV"), Dal::ValueByMonteCarlo(product, model, 32).at("PV"), 1.0e-10);
     ASSERT_NEAR(result.at("d_spot:EQ[UOC]"), result.at("PV") / 100.0, 1.0e-10);
     ASSERT_TRUE(std::isfinite(result.at("d_lvol:EQ[UOC]:1:1")));
-    ASSERT_THROW(Dal::BSLocalVolModelData_New("invalid", "EQ[UOC]", "USD", "W_EQ", model, surface, 1.0 / 12.0, &model), std::exception);
+    ASSERT_THROW(Dal::BSLocalVolModelData_New("invalid", "EQ[UOC]", "USD", "W_EQ", model, surface, 1.0 / 12.0, &model), Dal::Exception_);
 }
 
 TEST(HybridExcelContractTest, TestGsrFactoriesValueDatedBondObservation) {

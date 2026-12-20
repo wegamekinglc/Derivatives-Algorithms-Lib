@@ -226,7 +226,7 @@ Both `FIX` on a term rate and the floating coupons of `FIX` on a par swap
 use the mapping. OIS discount observations and payment bonds retain their
 original loadings. Model and script archives support JSON replay with either
 the interpreter or bytecode. The model exposes curve nodes, all `g` segments
-and OIS `H` segments to AADET. Zero spread-factor `H` entries are fixed.
+and OIS `H` segments to AAD. Zero spread-factor `H` entries are fixed.
 Correlations are passive. Use the same factor order and Gaussian grid when
 comparing bumps. Treat singular volatility boundaries separately.
 
@@ -249,7 +249,7 @@ correlation requires additional observations.
 
 For $N$ of USD 1 million, the USD 2.183146 quote implies 15 bp of annualized
 log-spread volatility. The example holds the curves and correlation fixed.
-With 65,536 Sobol paths both script modes give about USD 2.182925. AADET
+With 65,536 Sobol paths both script modes give about USD 2.182925. AAD
 and the common-path central difference give USD 0.291057 per bp of spread
 volatility, against USD 0.291086 analytically.
 

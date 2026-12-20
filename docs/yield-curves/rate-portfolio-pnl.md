@@ -68,7 +68,7 @@ surprise, moving this break can change a coupon value.
    **interpolation**.
 3. Replace those forecasts with published fixings on the same synthetic
    curves. This gives **fixing**. Earlier observations remain historical.
-4. Use AADET to differentiate the held portfolio after fixing at the
+4. Use AAD to differentiate the held portfolio after fixing at the
    synthetic quotes. Multiply each signed sensitivity per positive bp by
    the closing rate less its synthetic rate in bp. Sum to obtain **quote
    delta**. Reprice on actual closing quotes and subtract the synthetic
@@ -102,7 +102,7 @@ mark empty for payments due at the close.
 The native term book values the scenarios. Quote risk uses the same
 coupon scripts in compiled mode by default. Pass `false` as the final
 argument for the interpreter. Both bindings of a projected coupon feed
-one AADET reverse pass through calibration. Fixed coupons retain discount
+one AAD reverse pass through calibration. Fixed coupons retain discount
 risk until payment. Call outside an active recording.
 
 Use consecutive end-of-day snapshots with all due fixings published.
