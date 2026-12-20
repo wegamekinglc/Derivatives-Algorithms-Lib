@@ -297,3 +297,40 @@ TEST(ScriptJitTest, TestBrownianBridgePreservesPreparedDraws) {
     };
     Check(run("JIT"), run("AADET"), 2051);
 }
+
+TEST(ScriptJitTest, TestPortfolioRoundRobinReusesCachedKernels) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const std::array<std::string_view, 4> names{"call", "asian", "upout", "gsr"};
+    for (auto name : names) {
+        const auto cold = Price(name, "JIT", 257);
+        ASSERT_TRUE(cold.aad_.fallback_.empty());
+    }
+    for (auto name : names) {
+        const auto warm = Price(name, "JIT", 257);
+        ASSERT_TRUE(warm.aad_.fallback_.empty());
+        ASSERT_TRUE(warm.aad_.cacheHit_) << std::string(name);
+    }
+}
+
+TEST(ScriptJitTest, TestBatchedJitIsBitwiseStableAcrossWorkerCounts) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    auto* pool = Dal::ThreadPool_::GetInstance();
+    const size_t saved = pool->NumThreads();
+    struct RestoreThreads_ {
+        Dal::ThreadPool_* pool_;
+        size_t count_;
+        ~RestoreThreads_() { pool_->Start(count_, true); }
+    } restore{pool, saved};
+    for (auto name : {"call", "upout", "gsr3"}) {
+        SCOPED_TRACE(std::string(name));
+        pool->Start(1, true);
+        const auto single = Price(name, "JIT", 2051);
+        pool->Start(4, true);
+        const auto multi = Price(name, "JIT", 2051);
+        ASSERT_EQ(single.aggregated_, multi.aggregated_);
+        ASSERT_EQ(single.risks_, multi.risks_);
+        Check(multi, Price(name, "AADET", 2051), 2051);
+    }
+}

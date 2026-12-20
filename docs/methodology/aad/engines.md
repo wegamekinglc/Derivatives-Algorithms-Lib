@@ -83,26 +83,38 @@ that exchange settings or simulation results across binary boundaries.
   risks. This keeps active tape objects out of parallel path evaluation.
   Eligible single-state LSMC uses the same frozen base replay for both
   policy modes. Retrained risk adds its policy bumps separately. Training
-  still runs on the original disjoint paths. Each worker evaluates four paths per call.
-  The compiler tracks dependence on market inputs separately from dependence
-  on random draws. A correlated shock with fixed loadings needs a forward
-  value but no adjoint. Values used in reverse or checked after execution
-  keep their slots. Identical market calculations that stay live across
-  batches can share a value while retaining their separate gradient updates.
-  The reverse sweep uses up to 13 AVX2 registers for intermediate adjoints
-  and reuses workspace slots when more are live at once.
-  The seed and input gradients have dedicated storage. Each instruction
-  stores 16-bit operand indices and a double-precision literal.
-  The calling thread caches one exact graph including literals and the
-  locations of model, division and branch checks.
+  still runs on the original disjoint paths. Before emission, the compiler
+  simplifies the recorded graph by folding finite constants, eliminating
+  algebraic identities, hoisting market-only divisors into reciprocals
+  computed once during preparation, and sharing identical passive
+  subexpressions. The compiler tracks dependence on market inputs separately
+  from dependence on random draws. A correlated shock with fixed loadings
+  needs a forward value but no adjoint. Values used in reverse or checked
+  after execution keep their 32-byte aligned four-lane slots, while short-lived
+  forward intermediates stay in up to 10 AVX2 registers and inline literals
+  load from a RIP-relative constant pool. Identical market calculations that
+  stay live across batches can share a value while retaining their separate
+  gradient updates. Forward `exp` and `log` operations invoke shared AVX2+FMA
+  vector stubs that preserve live forward registers and fall back to scalar
+  `libm` evaluation for out-of-range or nonfinite lanes. The reverse sweep
+  uses up to 13 AVX2 registers for intermediate adjoints, reuses workspace
+  slots when more are live at once, and accumulates input gradients directly
+  across packed iterations. Each instruction stores 16-bit operand indices
+  and a double-precision literal. A process-shared 64-entry LRU cache keys
+  compiled kernels on the full graph, including literals and the locations
+  of model, division and branch checks.
   Each worker binds market inputs once and evaluates the part of the graph
   independent of the random draws. The path kernel reuses these values and
-  still differentiates through the market calculations. Model, denominator,
-  branch and payoff checks run on four lanes together. Only live lanes in
-  the final batch can trigger fallback. Workers accumulate
-  results locally in path order and publish completed chunks for ordered
-  reduction. The limits are 512 time samples, 8,192 graph slots and 64 MiB
-  of aggregate lane and risk storage.
+  still differentiates through the market calculations. Workers generate
+  tiles of four-lane Sobol normal draws directly in structure-of-arrays
+  layout (allowing batched SIMD inverse-normal conversion across small path
+  dimensions) and invoke a unified batched kernel that loops over all packs
+  in the tile while checking model, denominator, branch and payoff guards
+  inline on all four lanes. Only live lanes in the final tail pack can
+  trigger fallback. Workers accumulate results locally in chunk order and
+  publish completed chunks for ordered reduction. The limits are 512 time
+  samples, 8,192 graph slots and 64 MiB of aggregate lane, tile and risk
+  storage.
   The raw script API uses general sweeps to preserve the exact
   summation order of direct batch collectors. Unsupported operations, other
   models, branch guard failures and explicit profiling also use the general

@@ -13,7 +13,8 @@
 namespace Dal::AAD::Jit {
     constexpr size_t NO_OPERAND = std::numeric_limits<size_t>::max();
     constexpr size_t MAX_SLOTS = 8192;
-    using Pack_ = std::array<double, 4>;
+    struct alignas(32) Pack_ : std::array<double, 4> {};
+    static_assert(sizeof(Pack_) == 32 && alignof(Pack_) == 32);
 
     struct Unsupported_ {
         const char* reason_;
@@ -132,8 +133,10 @@ namespace Dal::AAD::Jit {
 
     struct Kernel_ {
         using Entry_ = void (*)(Pack_*);
+        using BatchEntry_ = size_t (*)(Pack_*, const Pack_*, size_t, Pack_*);
         std::shared_ptr<const void> owner_;
         Entry_ prepare_, run_;
+        BatchEntry_ runBatch_;
         size_t codeBytes_, workspacePacks_, primalPacks_, payoff_;
         const Guards_* guards_;
         bool cacheHit_;

@@ -6,6 +6,7 @@
 #include <dal/math/matrix/matrixs.hpp>
 #include <dal/math/random/quasirandom.hpp>
 #include <dal/math/random/sobol.hpp>
+#include <dal/math/random/sobolbatch_internal.hpp>
 #include <dal/math/random/validation_internal.hpp>
 #include <dal/math/specialfunctions.hpp>
 #include <dal/math/simdkernels.hpp>
@@ -21370,6 +21371,85 @@ const uint_least32_t* const DIRECTIONS[21201] = {
 
     void Detail::CheckSobolCapacity(const SobolRSG_& generator, size_t numPaths) {
         static_cast<const SobolSet_&>(*generator.rsg_).CheckCapacity(numPaths);
+    }
+
+    namespace {
+        int TrailingZeros(size_t value) {
+#if defined(__GNUC__) || defined(__clang__)
+            return __builtin_ctzll(value);
+#else
+            int count = 0;
+            for (size_t j = value; !(j & 1U); j >>= 1U, ++count)
+                ;
+            return count;
+#endif
+        }
+
+        template <bool Shifted_>
+        void FillSobolPackRows(uint_least32_t* state,
+                               const uint_least32_t* shifts,
+                               const uint_least32_t* r0,
+                               const uint_least32_t* r1,
+                               const uint_least32_t* r2,
+                               const uint_least32_t* r3,
+                               size_t nDim,
+                               double* out) {
+            for (size_t d = 0; d < nDim; ++d) {
+                const uint_least32_t s0 = state[d] ^ r0[d];
+                const uint_least32_t s1 = s0 ^ r1[d];
+                const uint_least32_t s2 = s1 ^ r2[d];
+                const uint_least32_t s3 = s2 ^ r3[d];
+                state[d] = s3;
+                if constexpr (Shifted_) {
+                    const uint_least32_t sh = shifts[d];
+                    out[4 * d + 0] = (static_cast<double>(s0 ^ sh) + 0.5) * MUL;
+                    out[4 * d + 1] = (static_cast<double>(s1 ^ sh) + 0.5) * MUL;
+                    out[4 * d + 2] = (static_cast<double>(s2 ^ sh) + 0.5) * MUL;
+                    out[4 * d + 3] = (static_cast<double>(s3 ^ sh) + 0.5) * MUL;
+                } else {
+                    out[4 * d + 0] = MUL * static_cast<double>(s0);
+                    out[4 * d + 1] = MUL * static_cast<double>(s1);
+                    out[4 * d + 2] = MUL * static_cast<double>(s2);
+                    out[4 * d + 3] = MUL * static_cast<double>(s3);
+                }
+            }
+        }
+    } // namespace
+
+    bool Detail::TryFillSobolNormalPacks(Random_* rsg, double* dst, size_t nPacks) {
+        auto* sobol = dynamic_cast<SobolSet_*>(rsg);
+        if (!sobol || nPacks == 0)
+            return false;
+        const size_t nDim = sobol->NDim();
+        if (nDim == 0)
+            return true;
+        sobol->CheckCapacity(nPacks * 4);
+        auto* const state = sobol->state_.data();
+        const bool shifted = !sobol->shifts_.empty();
+        const auto* const shifts = shifted ? sobol->shifts_.data() : nullptr;
+        for (size_t pack = 0; pack < nPacks; ++pack) {
+            const int k0 = TrailingZeros(++sobol->iPath_);
+            const int k1 = TrailingZeros(++sobol->iPath_);
+            const int k2 = TrailingZeros(++sobol->iPath_);
+            const int k3 = TrailingZeros(++sobol->iPath_);
+            const auto* const r0 = &*sobol->directions_.Row(k0).begin();
+            const auto* const r1 = &*sobol->directions_.Row(k1).begin();
+            const auto* const r2 = &*sobol->directions_.Row(k2).begin();
+            const auto* const r3 = &*sobol->directions_.Row(k3).begin();
+            double* const out = dst + pack * nDim * 4;
+            if (shifted)
+                FillSobolPackRows<true>(state, shifts, r0, r1, r2, r3, nDim, out);
+            else
+                FillSobolPackRows<false>(state, nullptr, r0, r1, r2, r3, nDim, out);
+        }
+        const size_t total = nPacks * nDim * 4;
+        if (!sobol->polish_ && total >= 32) {
+            Math::InverseNCDFBlock(dst, total, sobol->precise_, sobol->polish_);
+        } else {
+            for (size_t i = 0; i < total; ++i)
+                dst[i] = InverseNCDF(dst[i], sobol->precise_, sobol->polish_);
+        }
+        return true;
     }
 
     void SobolRSG_::Write(Archive::Store_& dst) const {

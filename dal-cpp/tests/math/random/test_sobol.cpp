@@ -10,8 +10,10 @@
 
 #include <dal/platform/platform.hpp>
 #include <dal/math/operators.hpp>
+#include <dal/math/random/pseudorandom.hpp>
 #include <dal/math/random/quasirandom.hpp>
 #include <dal/math/random/sobol.hpp>
+#include <dal/math/random/sobolbatch_internal.hpp>
 #include <dal/math/specialfunctions.hpp>
 #include <dal/math/vectors.hpp>
 #include <dal/storage/json.hpp>
@@ -342,5 +344,57 @@ TEST(RandomTest, TestDigitallyShiftedSobolTakeAwayPreservesCoordinates) {
         ASSERT_DOUBLE_EQ(all[0], left[0]);
         ASSERT_DOUBLE_EQ(all[1], left[1]);
         ASSERT_DOUBLE_EQ(all[2], right[0]);
+    }
+}
+
+TEST(RandomTest, TestSobolBatchedNormalPacksMatchScalarDraws) {
+    constexpr uint64_t KEY = 0x123456789abcdef0ULL;
+    for (const bool shifted : {false, true}) {
+        for (const bool precise : {false, true}) {
+            const bool polish = precise;
+            for (const size_t dim : {size_t{1}, size_t{3}, size_t{12}, size_t{53}}) {
+                for (const size_t offset : {size_t{0}, size_t{2048}, size_t{8193}}) {
+                    for (const size_t nPacks : {size_t{1}, size_t{4}, size_t{16}}) {
+                        auto batched = shifted ? NewDigitallyShiftedSobol(static_cast<int>(dim), offset, KEY, precise, polish)
+                                               : NewSobol(static_cast<int>(dim), offset, precise, polish);
+                        auto scalar = shifted ? NewDigitallyShiftedSobol(static_cast<int>(dim), offset, KEY, precise, polish)
+                                              : NewSobol(static_cast<int>(dim), offset, precise, polish);
+                        Vector_<> buf(nPacks * dim * 4);
+                        ASSERT_TRUE(Detail::TryFillSobolNormalPacks(batched.get(), buf.data(), nPacks));
+                        Vector_<> draw(dim);
+                        for (size_t pack = 0; pack < nPacks; ++pack) {
+                            for (size_t lane = 0; lane < 4; ++lane) {
+                                scalar->FillNormal(&draw);
+                                for (size_t k = 0; k < dim; ++k)
+                                    ASSERT_EQ(buf[(pack * dim + k) * 4 + lane], draw[k]);
+                            }
+                        }
+                        auto cloned = batched->Clone();
+                        Vector_<> nextBatched, nextScalar, nextClone;
+                        batched->FillNormal(&nextBatched);
+                        scalar->FillNormal(&nextScalar);
+                        cloned->FillNormal(&nextClone);
+                        ASSERT_EQ(nextBatched, nextScalar);
+                        ASSERT_EQ(nextClone, nextScalar);
+                    }
+                }
+            }
+        }
+    }
+    // Non-Sobol generators and empty pack counts decline the fast path cleanly.
+    std::unique_ptr<Random_> mrg(New(RNGType_("MRG32"), 12345, 4));
+    Vector_<> tmp(16);
+    ASSERT_FALSE(Detail::TryFillSobolNormalPacks(mrg.get(), tmp.data(), 1));
+    auto sobol = NewSobol(4, 0);
+    ASSERT_FALSE(Detail::TryFillSobolNormalPacks(sobol.get(), tmp.data(), 0));
+    // Exhaustion throws RandomSequenceExhausted without corrupting subsequent recovery.
+    const size_t maximum = std::numeric_limits<uint32_t>::max();
+    auto nearEnd = NewSobol(2, maximum - 2);
+    Vector_<> small(8);
+    try {
+        Detail::TryFillSobolNormalPacks(nearEnd.get(), small.data(), 1);
+        FAIL() << "Expected Sobol exhaustion";
+    } catch (const Exception_& error) {
+        ASSERT_NE(String_(error.what()).find("RandomSequenceExhausted"), String_::npos);
     }
 }
