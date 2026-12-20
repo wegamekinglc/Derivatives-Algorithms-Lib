@@ -1,16 +1,29 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
-#include <memory>
+#include <map>
+#include <mutex>
+#include <thread>
 
 namespace Dal::AAD {
+    class Tape_;
     class BlockAllocationTicket_;
     class TapeCapacityScope_;
     [[nodiscard]] size_t TapeCleanupCapacityBytes();
 
     class TapeCapacityBudget_ {
-        struct Impl_;
-        std::unique_ptr<Impl_> impl_;
+        using Sizes_ = std::array<size_t, 4>;
+        const size_t limitBytes_;
+        size_t capacityBytes_ = 0;
+        size_t peakBytes_ = 0;
+        size_t activeScopes_ = 0;
+        size_t cleanupBytes_ = 0;
+        mutable std::mutex mutex_;
+        // Keep the first worker inline. Additional entries need stable addresses during concurrent admission.
+        const Tape_* firstTape_ = nullptr;
+        Sizes_ firstSizes_{};
+        std::map<const Tape_*, Sizes_> otherTapes_;
         friend class TapeCapacityScope_;
 
     public:
@@ -26,11 +39,15 @@ namespace Dal::AAD {
     // The request budget outlives all scopes; close recordings before closing their capacity scope.
     // Detached worker tapes remain charged until budget destruction or their next admission.
     class TapeCapacityScope_ {
-        struct Attachment_;
-        std::unique_ptr<Attachment_> attachment_;
+        TapeCapacityBudget_* budget_;
+        TapeCapacityBudget_::Sizes_ initialSizes_{};
+        TapeCapacityBudget_::Sizes_* sizes_ = &initialSizes_;
+        std::array<const void*, std::tuple_size_v<TapeCapacityBudget_::Sizes_>> lists_{};
+        size_t cleanupBytes_ = 0;
+        std::thread::id owner_ = std::this_thread::get_id();
 
-        void AdmitTape();
-        void ReserveCleanup(bool reserveCleanup);
+        void AdmitTape(bool reserveCleanup);
+        void ReserveCleanup();
         void CancelAdmission() noexcept;
         size_t Slot(const void* list);
         void Reserve(size_t slot, size_t bytes, bool replacement);

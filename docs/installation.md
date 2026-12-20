@@ -151,6 +151,7 @@ in the build configuration.
 | `DAL_ENABLE_NATIVE_ARCH`              | `OFF`        | Tune Release code for the build machine                                               |
 | `DAL_ENABLE_SANITIZERS`               | `""`         | Semicolon-separated sanitizer list for all targets (GCC/Clang only)                   |
 | `DAL_USE_EIGEN`                       | `ON`         | Use Eigen for dense matrix products; `OFF` selects the built-in kernel                |
+| `DAL_ENABLE_AAD_JIT`                  | `ON`         | Enable native JIT kernels on Linux x86-64 with GCC or Clang and runtime AVX2 detection |
 | `DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS` | `OFF`        | Check native active-number ownership, recording epochs and reused slots               |
 | `DAL_ENABLE_AAD_PROFILING`            | `OFF`        | Enable explicit native request, task, phase and storage profiling                     |
 | `MSVC_RUNTIME`                        | `dynamic`    | MSVC-only C++ runtime: `static` for `/MT` (`/MTd` in Debug), otherwise `/MD` (`/MDd`) |
@@ -175,6 +176,10 @@ explicitly when reconfiguring an existing build without examples.
 benchmark targets. See the [public projection benchmark contracts](../dal-public/benchmarks/README.md).
 
 ### Native AAD configuration
+
+DAL prefers [JIT](methodology/aad/engines.md) for AAD. Set `DAL_AAD_ENGINE=AADET`
+before starting a process to use AADET. Builds with `DAL_ENABLE_AAD_JIT=OFF`
+and machines without the required instruction set use AADET automatically.
 
 On Linux, a shared DAL core owns one default AADET tape per thread. Link each
 extension to the same `DAL::cpp` target so that inline arithmetic and calls

@@ -155,6 +155,32 @@ TEST(AADTest, TestBlockListEmplaceBackMultiRejectsOversizedN) {
     ASSERT_THROW(blocks.EmplaceBackMulti(0), Dal::Exception_);
 }
 
+TEST(AADTest, TestBlockListReusesWideSuffixAcrossNearbyWidths) {
+    BlockList_<double, 4, true, 16> blocks;
+    blocks.EmplaceBackMulti(4);
+    blocks.SetMark();
+    auto* row = blocks.EmplaceBackMulti(5);
+    ASSERT_EQ(blocks.CapacitySlots(), 12U);
+    ASSERT_EQ(blocks.OccupiedSlots(), 9U);
+    blocks.RewindToMark();
+    ASSERT_EQ(blocks.EmplaceBackMulti<8>(), row);
+    ASSERT_EQ(blocks.OccupiedSlots(), 12U);
+    ASSERT_TRUE(blocks.Contains(row + 7));
+    blocks.EmplaceBack();
+    blocks.RewindToMark();
+    auto* wider = blocks.EmplaceBackMulti(13);
+    ASSERT_EQ(blocks.OccupiedSlots(), 17U);
+    ASSERT_EQ(blocks.CapacitySlots(), 32U);
+    ASSERT_EQ(&*blocks.Mark(), wider);
+    blocks.RewindToMark();
+    ASSERT_EQ(blocks.EmplaceBackMulti(16), wider);
+    ASSERT_EQ(blocks.EmplaceBackMulti(7), row);
+    ASSERT_EQ(blocks.CapacitySlots(), 32U);
+    blocks.Clear();
+    ASSERT_EQ(blocks.CapacitySlots(), 4U);
+    ASSERT_TRUE(blocks.Begin() == blocks.Mark());
+}
+
 TEST(AADTest, TestBlockListMarkDefaultsToStart) {
     BlockList_<double, 4> blocks;
     ASSERT_TRUE(blocks.Mark() == blocks.Begin());

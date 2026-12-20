@@ -28,6 +28,10 @@ namespace Dal {
         constexpr int DEFAULT_LSMC_BASIS_DEGREE = 3;
         constexpr double DEFAULT_LSMC_POLICY_BUMP_RELATIVE = 1e-3;
 
+        [[nodiscard]] String_ DefaultAadEngine();
+        [[nodiscard]] bool JitAvailable();
+        void ValidateAadEngine(const String_& engine);
+
         struct ScriptProductSettings_ {
             String_ defaultIndex_;
             Vector_<String_> regressionFeatures_;
@@ -61,6 +65,7 @@ namespace Dal {
             bool usePassiveConstants_ = false;
             Vector_<String_> secondOrderInputs_;
             std::optional<size_t> lsmcSecondOrderRecordingCapacityBudgetBytes_;
+            String_ aadEngine_ = DefaultAadEngine();
         };
 
         struct ScriptValuationSettings_ {

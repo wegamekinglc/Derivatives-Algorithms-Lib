@@ -29,11 +29,17 @@ namespace Dal::AAD {
 #endif
     }
 
+    struct OPAdd_;
+    struct OPSub_;
+
     template <class E_> struct Expression_ {
+        static constexpr int inlineTag_ = 0;
         template <class EE_>
         friend double Value(const Expression_<EE_>&);
 
         explicit operator double() const { return Value(*this); }
+        [[nodiscard]] const TapNode_* FirstOperand() const { return static_cast<const E_&>(*this).template Operand<0>(); }
+        template <size_t I_> [[nodiscard]] const TapNode_* Operand() const { return nullptr; }
     };
 
     template <class LHS_, class RHS_, class OP_>
@@ -51,6 +57,25 @@ namespace Dal::AAD {
         friend double Value(const BinaryExpression_<L_, R_, O_>&);
 
         static constexpr int numNumbers_ = static_cast<int>(LHS_::numNumbers_) + static_cast<int>(RHS_::numNumbers_);
+
+        static constexpr int inlineTag_ = [] {
+            if constexpr (std::is_same_v<LHS_, Number_> && (std::is_same_v<OP_, OPAdd_> || std::is_same_v<OP_, OPSub_>)) {
+                if constexpr (numNumbers_ == 2)
+                    return NodeDetail::SUM;
+                if constexpr (numNumbers_ == 3)
+                    return NodeDetail::UNIT_FIRST;
+            }
+            if constexpr (numNumbers_ == 3 && std::is_same_v<RHS_, Number_> && std::is_same_v<OP_, OPAdd_>)
+                return NodeDetail::UNIT_LAST;
+            return 0;
+        }();
+
+        template <size_t I_> [[nodiscard]] const TapNode_* Operand() const {
+            if constexpr (I_ < LHS_::numNumbers_)
+                return lhs_.template Operand<I_>();
+            else
+                return rhs_.template Operand<I_ - LHS_::numNumbers_>();
+        }
 
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
         void ValidateOperands(Tape_* tape, const char* operation) const {
@@ -187,6 +212,8 @@ namespace Dal::AAD {
         friend double Value(const UnaryExpression_<A_, O_>&);
 
         static constexpr int numNumbers_ = ARG_::numNumbers_;
+
+        template <size_t I_> [[nodiscard]] const TapNode_* Operand() const { return arg_.template Operand<I_>(); }
 
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
         void ValidateOperands(Tape_* tape, const char* operation) const { arg_.ValidateOperands(tape, operation); }
@@ -509,12 +536,38 @@ namespace Dal::AAD {
             return CreateMultiNode<0>();
         }
 
-        template <class E_> void FromExpr(const Expression_<E_>& e, Tape_* tape = Tape()) {
+        // Keep ordinary pair recording out of loops that also record sums.
+        template <class E_>
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((noinline))
+#elif defined(_MSC_VER)
+        __declspec(noinline)
+#endif
+        static TapNode_* RecordPair(Tape_* tape, const E_& expression) {
+            auto* node = tape->AllocateNode<2, NodeDetail::PAIR>(expression.FirstOperand(), expression.template Operand<1>());
+            expression.template PushAdjoint<2, 0>(*node, 1.0, tape);
+            return node;
+        }
+
+        // Let the compiler choose the inlining budget for expressions outside the common sum loops.
+        template <class E_> void RecordGeneral(const Expression_<E_>& e) { FromExpr(e, Tape()); }
+
+        template <class E_> FORCE_INLINE void FromExpr(const Expression_<E_>& e, Tape_* tape) {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             static_cast<const E_&>(e).ValidateOperands(tape, "Number.Materialize");
 #endif
-            auto* node = tape->RecordNode<E_::numNumbers_>();
-            static_cast<const E_&>(e).template PushAdjoint<E_::numNumbers_, 0>(*node, 1.0, tape);
+            const auto& expression = static_cast<const E_&>(e);
+            TapNode_* node;
+            if constexpr (E_::numNumbers_ == 2 && !E_::inlineTag_)
+                node = RecordPair(tape, expression);
+            else {
+                if constexpr (E_::numNumbers_ == 3 && E_::inlineTag_)
+                    node = tape->AllocateNode<3, E_::inlineTag_>(expression.FirstOperand(), expression.template Operand<1>(),
+                                                                expression.template Operand<2>());
+                else
+                    node = tape->AllocateNode<E_::numNumbers_, E_::inlineTag_>(expression.FirstOperand());
+                expression.template PushAdjoint<E_::numNumbers_, 0>(*node, 1.0, tape);
+            }
             node_ = node;
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             binding_ = tape->CaptureBinding(node);
@@ -523,6 +576,10 @@ namespace Dal::AAD {
 
     public:
         static constexpr int numNumbers_ = 1;
+        template <size_t I_> [[nodiscard]] const TapNode_* Operand() const {
+            static_assert(I_ == 0);
+            return node_;
+        }
 
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
         void ValidateOperands(Tape_* tape, const char* operation) const {
@@ -538,10 +595,41 @@ namespace Dal::AAD {
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             ValidateOperands(tape, "Number.PushAdjoint");
 #endif
-            // For multiple inputs, reading the tape mode avoids reloading the vector pointer after each edge write.
-            const bool multi = N_ == 1 ? exprNode.pAdjoints_ != nullptr : tape->multi_;
-            exprNode.pAdjPtrs_[n_] = multi ? node_->pAdjoints_ : &node_->adjoint_;
-            exprNode.pDerivatives_[n_] = adjoint;
+            if constexpr (N_ == 3) {
+                if (exprNode.firstOffset_ && tape->multi_) {
+                    if constexpr (n_ == 0)
+                        exprNode.edges_->derivative_ = adjoint;
+                    else if constexpr (n_ == 1)
+                        exprNode.edges_->secondDerivative_ = adjoint;
+                    return;
+                }
+            }
+            if constexpr (n_ == 0) {
+                if (exprNode.firstOffset_) {
+                    exprNode.inlineDerivative_ = adjoint;
+                    return;
+                }
+            }
+            if constexpr (n_ > 0 && (N_ == 2 || N_ == 3)) {
+                if (exprNode.firstOffset_ & 1) {
+                    const auto tag = exprNode.firstOffset_ & NodeDetail::TAG_MASK;
+                    if constexpr (N_ == 2) {
+                        if (tag == NodeDetail::SUM)
+                            exprNode.secondDestination_ = &node_->adjoint_;
+                    }
+                    if constexpr (n_ == 1) {
+                        if (tag == NodeDetail::SUM || tag == NodeDetail::UNIT_FIRST)
+                            exprNode.inlineDerivative_ = adjoint;
+                        else
+                            exprNode.secondDerivative_ = adjoint;
+                    } else if (tag == NodeDetail::UNIT_FIRST)
+                        exprNode.secondDerivative_ = adjoint;
+                    return;
+                }
+            }
+            auto& edge = exprNode.edges_[n_ - (exprNode.firstOffset_ != 0)];
+            edge.destination_ = tape->multi_ ? node_->pAdjoints_ : &node_->adjoint_;
+            edge.derivative_ = adjoint;
         }
 
         Number_(): value_(0.0), node_(nullptr) {}
@@ -558,7 +646,10 @@ namespace Dal::AAD {
 
         template <class E_>
         FORCE_INLINE Number_(const Expression_<E_>& e) : value_(Value(e)) {
-            FromExpr<E_>(static_cast<const E_&>(e));
+            if constexpr (E_::inlineTag_ == NodeDetail::UNIT_LAST || E_::inlineTag_ == NodeDetail::SUM)
+                FromExpr(e, Tape());
+            else
+                RecordGeneral(e);
         }
 
         template <class E_>

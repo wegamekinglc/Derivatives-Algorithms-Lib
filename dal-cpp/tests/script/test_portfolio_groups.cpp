@@ -125,6 +125,7 @@ TEST(PortfolioGroupingTest, TestSimulationContractsCannotBeMergedByGeometryAlone
     const auto prepared = PrepareScript(product, &model, valuation, base);
     const auto first = View(prepared, 0, model);
     for (const auto& change : Vector_<std::function<void(MonteCarloSettings_*)>>{
+             [](auto* x) { x->aadEngine_ = x->aadEngine_ == "JIT" ? "AADET" : "JIT"; },
              [](auto* x) { x->rsg_ = "mrg32"; }, [](auto* x) { x->useBb_ = true; }, [](auto* x) { x->enableAad_ = false; },
              [](auto* x) { x->smooth_ = 0.02; }, [](auto* x) { x->compiled_ = true; }, [](auto* x) { x->lsmcBasisDegree_ = 2; },
              [](auto* x) { x->lsmcTrainingPaths_ = 10; }, [](auto* x) { x->lsmcValidationPaths_ = 10; }, [](auto* x) { x->lsmcRqmcReplicates_ = 2; },

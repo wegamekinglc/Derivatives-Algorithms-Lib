@@ -24,6 +24,13 @@ namespace {
     void ClearDuringReverse() { Dal::AAD::Clear(*Dal::AAD::Tape()); }
 
     void RecurseDuringReverse() { Dal::AAD::PropagateToStart(*Dal::AAD::Tape()); }
+
+    void CheckRecordingRecovery() {
+        // A raw tape reset leaves the failed scope's thread-local recovery pending.
+        Dal::AAD::RecordingScope_ next;
+        ASSERT_FALSE(Dal::AAD::LastRecordingCleanupFailure());
+        next.Close();
+    }
 } // namespace
 
 TEST(AADReverseEventTest, TestAdjointResetDuringReverseInvalidatesGraph) {
@@ -42,6 +49,7 @@ TEST(AADReverseEventTest, TestAdjointResetDuringReverseInvalidatesGraph) {
     ASSERT_THROW(static_cast<void>(NativeOperations_::ReadAdjoint(input)), Dal::Exception_);
     scope.Close();
     Clear(*Tape());
+    CheckRecordingRecovery();
 }
 
 TEST(AADReverseEventTest, TestRecordResetAndRecursiveReverseInvalidateGraph) {
@@ -68,4 +76,5 @@ TEST(AADReverseEventTest, TestRecordResetAndRecursiveReverseInvalidateGraph) {
     PropagateToStart(*Tape());
     ASSERT_DOUBLE_EQ(NativeOperations_::ReadAdjoint(input), 6.0);
     Clear(*Tape());
+    CheckRecordingRecovery();
 }

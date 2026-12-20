@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <dal/concurrency/concurrentqueue.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/utilities/exceptions.hpp>
 #include <future>
 #include <mutex>
@@ -96,7 +97,10 @@ namespace Dal {
         ThreadPool_& operator=(ThreadPool_&& rhs) = delete;
 
         template <class C_> TaskHandle_ SpawnTask(C_ c) {
-            Task_ t(std::move(c));
+            Task_ t([selection = AAD::CaptureEngine(), work = std::move(c)]() mutable {
+                const AAD::EngineScope_ scope(selection);
+                return work();
+            });
             TaskHandle_ f = t.get_future();
             std::unique_lock<std::mutex> lock(lifecycleMutex_);
             REQUIRE(!stopping_, "cannot submit a task while the thread pool is stopping");

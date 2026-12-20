@@ -61,7 +61,7 @@ namespace {
         AAD::SegmentedPathDimensions_ Dimensions() const override { return {1, 2, 0}; }
         template <class T_> Vector_<T_> Initial(const Vector_<T_>& p) const { return {p[0], p[0]}; }
         template <class T_> AAD::SegmentedPathTransition_<T_> Step(size_t, const Vector_<T_>& state, const Vector_<T_>&, const Vector_<>&) const {
-            return {{state[0], state[0]}, large_ ? T_(0.0) : state[0], {}};
+            return {{state[0], state[0]}, large_ && AAD::Value(state[0]) != 0.0 ? T_(0.0) : state[0], {}};
         }
         template <class T_> T_ Payoff(const Vector_<T_>& state, const Vector_<T_>& p) const {
             return large_ ? T_((state[0] - state[1]) * 1e200) : T_(state[0] + state[1] + p[0]);
@@ -185,6 +185,22 @@ TEST(AADSegmentedPathTest, TestIndependentThreeStepOracleAcrossSegmentLengths) {
     }
 }
 
+TEST(AADSegmentedPathTest, TestConcreteAndVirtualKernelsShareResultsAndWork) {
+    const CashflowPath_ path;
+    const AAD::SegmentedPathKernel_& kernel = path;
+    AAD::SegmentedPathSettings_ settings;
+    settings.segmentSteps_ = 1;
+    const auto concrete = AAD::ExecuteSegmentedPath(path, {2.0, 1.0}, {1.0, -1.0}, settings);
+    const auto dynamic = AAD::ExecuteSegmentedPath(kernel, {2.0, 1.0}, {1.0, -1.0}, settings);
+    ASSERT_DOUBLE_EQ(concrete.Value(), dynamic.Value());
+    ASSERT_EQ(concrete.Gradient(), dynamic.Gradient());
+    ASSERT_EQ(concrete.Execution().passiveSteps_, dynamic.Execution().passiveSteps_);
+    ASSERT_EQ(concrete.Execution().recomputedSteps_, dynamic.Execution().recomputedSteps_);
+    ASSERT_EQ(concrete.Execution().reverseSweeps_, dynamic.Execution().reverseSweeps_);
+    ASSERT_EQ(concrete.Execution().checkpointBytes_, dynamic.Execution().checkpointBytes_);
+    ASSERT_EQ(concrete.Execution().peakTapeBytes_, dynamic.Execution().peakTapeBytes_);
+}
+
 TEST(AADSegmentedPathTest, TestMultistateCashflowsAndFreshParameterPoints) {
     const CashflowPath_ path;
     for (const size_t length : {1u, 2u, 5u}) {
@@ -211,6 +227,8 @@ TEST(AADSegmentedPathTest, TestAliasedOutputsAndFiniteSeedsWithoutWeightedPrimal
     const auto large = AAD::ExecuteSegmentedPath(AliasPath_(true), {1e200}, {});
     ASSERT_DOUBLE_EQ(large.Value(), 0.0);
     ASSERT_DOUBLE_EQ(large.Gradient()[0], 0.0);
+    const auto zero = AAD::ExecuteSegmentedPath(AliasPath_(true), {0.0}, {});
+    ASSERT_DOUBLE_EQ(zero.Gradient()[0], 1.0);
 }
 
 TEST(AADSegmentedPathTest, TestZeroStepsStateAndParameters) {
@@ -339,6 +357,24 @@ TEST(AADSegmentedPathTest, TestConcurrentRequestsOwnDetachedResults) {
     AAD::Clear(*AAD::Tape());
     ASSERT_DOUBLE_EQ(a.Value(), 46.0);
     ASSERT_DOUBLE_EQ(b.Value(), 14.0);
+}
+
+TEST(AADSegmentedPathTest, TestJitSegmentFitsTwoNodesPerStepWithoutCashflowSumTape) {
+    if (!AAD::JitAvailable())
+        GTEST_SKIP();
+    const auto run = [](const String_& name) {
+        const AAD::EngineScope_ engine(name);
+        const size_t steps = 3 * AAD::BLOCK_SIZE / 8;
+        AAD::Clear(*AAD::Tape());
+        AAD::SegmentedPathSettings_ settings;
+        settings.segmentSteps_ = steps;
+        return AAD::ExecuteSegmentedPath(LongPath_(steps), {2.0, 1.0}, Vector_<>(steps, 1.0 / steps), settings);
+    };
+    const auto reference = run("AADET");
+    const auto result = run("JIT");
+    ASSERT_DOUBLE_EQ(result.Value(), reference.Value());
+    ASSERT_EQ(result.Gradient(), reference.Gradient());
+    ASSERT_LT(result.Execution().peakTapeBytes_, reference.Execution().peakTapeBytes_);
 }
 
 TEST(AADSegmentedPathTest, TestLongPathRecomputesEveryStepWithBoundedSegmentTape) {

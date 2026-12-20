@@ -30,7 +30,12 @@ back to another estimator, model or execution mode.
 
 ## Recording and Compatibility
 
-Each admitted worker enables sharing within its owned `RecordingScope_`, before
+For [whole-path JIT](engines.md), the compiled kernel keeps constants separate
+from active contract inputs. Both settings share the same kernel. The calling
+thread enables sharing for the model initialization recording when requested.
+It skips passive leaves when propagating coefficient sensitivities.
+
+For general sweeps each admitted worker enables sharing within its owned `RecordingScope_`, before
 creating the active model. Model parameters, script constants used as inputs
 and the payoff zero still get distinct explicit independent registrations.
 Implicit double construction and double assignment then share one lazily
@@ -64,8 +69,10 @@ uses normal tape reset and capacity-budget admission; it does not bypass
 budgets. A failed reset poisons the recording through the existing recovery
 path. Already minimal tapes retain their allocation.
 
-Memory savings depend on graph size and block boundaries. Other event schedules
-can save occupied payload without releasing a block. Do not multiply a
+Memory savings depend on graph size, block boundaries and addresses. If
+the shared sink lies outside a node's signed 32-bit displacement range,
+the recorder may need extra [edge slots](tape-storage.md#native-tape-storage).
+Some event schedules save occupied payload without releasing a block. Do not multiply a
 per-worker tape saving by path count or equate tape capacity with process RSS.
 
 The production profile accepts `--passive-constants` after its positional

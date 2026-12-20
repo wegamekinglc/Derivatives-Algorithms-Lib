@@ -27,6 +27,7 @@
 
 namespace Dal::AAD {
     template <class T_ = double> class GSR_ final : public Model_<T_> {
+        friend struct GsrJitAccess_;
         struct Step_ {
             Matrix_<T_> lower_;
             Vector_<T_> loading_;

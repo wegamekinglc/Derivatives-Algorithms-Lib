@@ -18,21 +18,21 @@ namespace Dal::AAD {
     // Explicit scalar scan; owned event storage is measured at allocation boundaries.
     inline TapeStatistics_ MeasureTape(const Tape_& tape) {
         TapeStatistics_ result;
+        size_t storedEdges = 0;
         tape.nodes_.ForEachLiveRange([&](const TapNode_* first, const TapNode_* last) {
             result.nodes_ += static_cast<size_t>(last - first);
-            for (auto node = first; node != last; ++node)
+            for (auto node = first; node != last; ++node) {
                 result.edges_ += node->NumArguments();
+                storedEdges += node->StoredEdges();
+            }
         });
         const size_t width = tape.multi_ ? tape.numAdj_ : 0;
-        result.liveBytes_ =
-            result.nodes_ * sizeof(TapNode_) + result.edges_ * (sizeof(double) + sizeof(double*)) + result.nodes_ * width * sizeof(double);
-        result.occupiedBytes_ = result.nodes_ * sizeof(TapNode_) + tape.ders_.OccupiedSlots() * sizeof(double) +
-                                tape.argPtrs_.OccupiedSlots() * sizeof(double*) + tape.adjointsMulti_.OccupiedSlots() * sizeof(double);
-        result.blocks_ =
-            tape.nodes_.AllocatedBlocks() + tape.ders_.AllocatedBlocks() + tape.argPtrs_.AllocatedBlocks() + tape.adjointsMulti_.AllocatedBlocks();
-        result.capacityBytes_ =
-            tape.nodes_.AllocatedBlocks() * BLOCK_SIZE * sizeof(TapNode_) + tape.ders_.AllocatedBlocks() * DATA_SIZE * sizeof(double) +
-            tape.argPtrs_.AllocatedBlocks() * DATA_SIZE * sizeof(double*) + tape.adjointsMulti_.AllocatedBlocks() * ADJ_SIZE * sizeof(double);
+        result.liveBytes_ = result.nodes_ * sizeof(TapNode_) + storedEdges * sizeof(TapeEdge_) + result.nodes_ * width * sizeof(double);
+        result.occupiedBytes_ =
+            result.nodes_ * sizeof(TapNode_) + tape.edges_.OccupiedSlots() * sizeof(TapeEdge_) + tape.adjointsMulti_.OccupiedSlots() * sizeof(double);
+        result.blocks_ = tape.nodes_.AllocatedBlocks() + tape.edges_.AllocatedBlocks() + tape.adjointsMulti_.AllocatedBlocks();
+        result.capacityBytes_ = tape.nodes_.AllocatedBlocks() * BLOCK_SIZE * sizeof(TapNode_) + tape.edges_.CapacitySlots() * sizeof(TapeEdge_) +
+                                tape.adjointsMulti_.CapacitySlots() * sizeof(double);
         result.reverseEvents_ = tape.ReverseEventCount();
         result.reverseEventCapacityBytes_ = tape.ReverseEventCapacityBytes();
         result.reverseScratchPeakBytes_ = tape.ReverseScratchPeakBytes();

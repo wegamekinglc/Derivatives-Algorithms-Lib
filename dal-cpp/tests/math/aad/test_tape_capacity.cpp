@@ -18,8 +18,7 @@ using namespace Dal::AAD;
 
 TEST(AADTapeCapacityTest, TestColdWorkerReservesBeforeInitialTapeAllocation) {
     const size_t nodeBytes = sizeof(std::array<TapNode_, BLOCK_SIZE>);
-    const size_t initial =
-        nodeBytes + sizeof(std::array<double, DATA_SIZE>) + sizeof(std::array<double*, DATA_SIZE>) + sizeof(std::array<double, ADJ_SIZE>);
+    const size_t initial = nodeBytes + sizeof(std::array<TapeEdge_, DATA_SIZE>) + sizeof(std::array<double, ADJ_BLOCK_SIZE>);
     // A fresh std::thread guarantees a cold thread-local tape; std::async may
     // reuse an implementation thread that already carries cached capacity.
     std::packaged_task<std::tuple<bool, size_t, size_t, size_t>()> task([initial] {
@@ -56,6 +55,28 @@ TEST(AADTapeCapacityTest, TestColdWorkerReservesBeforeInitialTapeAllocation) {
     ASSERT_EQ(std::get<1>(result), 0);
     ASSERT_EQ(std::get<2>(result), initial - nodeBytes);
     ASSERT_EQ(std::get<3>(result), initial);
+}
+
+TEST(AADTapeCapacityTest, TestColdCleanupIsReservedBeforeFirstBlockAndRefundedOnFailure) {
+    const size_t nodeBytes = BLOCK_SIZE * sizeof(TapNode_);
+    const size_t otherBytes = ADJ_BLOCK_SIZE * sizeof(double) + DATA_SIZE * sizeof(TapeEdge_);
+    TapeCapacityBudget_ budget(otherBytes + nodeBytes + TapeCleanupCapacityBytes() - 1);
+    std::packaged_task<bool()> task([&budget] {
+        try {
+            TapeCapacityScope_ capacity(&budget, true);
+            return false;
+        } catch (const Exception_&) {
+            if (budget.CapacityBytes() != 0 || budget.PeakCapacityBytes() != ADJ_BLOCK_SIZE * sizeof(double) + DATA_SIZE * sizeof(TapeEdge_))
+                return false;
+        }
+        TapeCapacityScope_ retry(&budget);
+        return true;
+    });
+    auto result = task.get_future();
+    std::thread worker(std::move(task));
+    worker.join();
+    ASSERT_TRUE(result.get());
+    ASSERT_EQ(budget.CapacityBytes(), otherBytes + nodeBytes);
 }
 
 TEST(AADTapeCapacityTest, TestRejectsBeforeAllocationAndRecovers) {
@@ -98,8 +119,8 @@ TEST(AADTapeCapacityTest, TestRejectsBeforeAllocationAndRecovers) {
 TEST(AADTapeCapacityTest, TestCleanupReservationSurvivesInputAllocationFailure) {
     Clear(*Tape());
     const auto initial = MeasureTape(*Tape()).capacityBytes_;
-    const size_t cleanup = std::max({sizeof(std::array<TapNode_, BLOCK_SIZE>), sizeof(std::array<double, DATA_SIZE>),
-                                     sizeof(std::array<double*, DATA_SIZE>), sizeof(std::array<double, ADJ_SIZE>)});
+    const size_t cleanup = sizeof(std::array<TapNode_, BLOCK_SIZE>);
+    ASSERT_EQ(TapeCleanupCapacityBytes(), cleanup);
     TapeCapacityBudget_ budget(initial + cleanup);
     TapeCapacityScope_ capacity(&budget, true);
     {
@@ -140,7 +161,7 @@ TEST(AADTapeCapacityTest, TestGrowthCannotBorrowCleanupSpaceDuringReplacement) {
     {
         BlockAllocationTicket_ replacement(&Tape()->nodes_, cleanup, true);
         ASSERT_EQ(budget.CapacityBytes(), budget.LimitBytes());
-        ASSERT_THROW(BlockAllocationTicket_ growth(&Tape()->adjointsMulti_, ADJ_SIZE * sizeof(double)), Exception_);
+        ASSERT_THROW(BlockAllocationTicket_ growth(&Tape()->adjointsMulti_, ADJ_BLOCK_SIZE * sizeof(double)), Exception_);
         ASSERT_EQ(budget.CapacityBytes(), budget.LimitBytes());
     }
     ASSERT_EQ(budget.CapacityBytes(), initial);
@@ -148,8 +169,8 @@ TEST(AADTapeCapacityTest, TestGrowthCannotBorrowCleanupSpaceDuringReplacement) {
 }
 
 TEST(AADTapeCapacityTest, TestConcurrentCleanupReservationsProtectEveryWorker) {
-    const size_t initial = sizeof(std::array<TapNode_, BLOCK_SIZE>) + sizeof(std::array<double, DATA_SIZE>) + sizeof(std::array<double*, DATA_SIZE>) +
-                           sizeof(std::array<double, ADJ_SIZE>);
+    const size_t initial =
+        sizeof(std::array<TapNode_, BLOCK_SIZE>) + sizeof(std::array<TapeEdge_, DATA_SIZE>) + sizeof(std::array<double, ADJ_BLOCK_SIZE>);
     const auto cleanup = TapeCleanupCapacityBytes();
     TapeCapacityBudget_ budget(2 * (initial + cleanup));
     std::promise<void> start, exit;
@@ -191,32 +212,36 @@ TEST(AADTapeCapacityTest, TestConcurrentCleanupReservationsProtectEveryWorker) {
 TEST(AADTapeCapacityTest, TestAccountsAllListsAndSkippedTails) {
     Clear(*Tape());
     const auto initial = MeasureTape(*Tape()).capacityBytes_;
-    const size_t dataBlock = DATA_SIZE * sizeof(double);
+    const size_t dataBlock = DATA_SIZE * sizeof(TapeEdge_);
     {
         TapeCapacityBudget_ budget(initial + dataBlock - 1);
         TapeCapacityScope_ capacity(&budget);
-        Tape()->ders_.EmplaceBackMulti(DATA_SIZE);
-        ASSERT_THROW(Tape()->ders_.EmplaceBackMulti(1), Exception_);
-        ASSERT_EQ(Tape()->ders_.AllocatedBlocks(), 1);
+        Tape()->edges_.EmplaceBackMulti(DATA_SIZE);
+        ASSERT_THROW(Tape()->edges_.EmplaceBackMulti(1), Exception_);
+        ASSERT_EQ(Tape()->edges_.AllocatedBlocks(), 1);
         ASSERT_EQ(budget.CapacityBytes(), initial);
     }
     Clear(*Tape());
     {
-        TapeCapacityBudget_ budget(initial + DATA_SIZE * sizeof(double*) - 1);
+        TapeCapacityBudget_ budget(initial + dataBlock);
         TapeCapacityScope_ capacity(&budget);
-        Tape()->argPtrs_.EmplaceBackMulti(DATA_SIZE);
-        ASSERT_THROW(Tape()->argPtrs_.EmplaceBackMulti(1), Exception_);
-        ASSERT_EQ(Tape()->argPtrs_.AllocatedBlocks(), 1);
+        Tape()->edges_.EmplaceBackMulti(DATA_SIZE - 1);
+        Tape()->edges_.EmplaceBackMulti(2);
+        ASSERT_EQ(Tape()->edges_.OccupiedSlots(), DATA_SIZE + 2);
+        ASSERT_EQ(budget.CapacityBytes(), initial + dataBlock);
+        Tape()->edges_.Clear();
+        ASSERT_EQ(Tape()->edges_.AllocatedBlocks(), 1);
+        ASSERT_EQ(Tape()->edges_.OccupiedSlots(), 0);
         ASSERT_EQ(budget.CapacityBytes(), initial);
     }
     Clear(*Tape());
-    const size_t adjointBlock = ADJ_SIZE * sizeof(double);
+    const size_t adjointBlock = ADJ_BLOCK_SIZE * sizeof(double);
     TapeCapacityBudget_ budget(initial + adjointBlock);
     {
         TapeCapacityScope_ capacity(&budget);
-        Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_SIZE - 1);
+        Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_BLOCK_SIZE - 1);
         Tape()->adjointsMulti_.EmplaceBackMulti(2);
-        ASSERT_EQ(Tape()->adjointsMulti_.OccupiedSlots(), ADJ_SIZE + 2);
+        ASSERT_EQ(Tape()->adjointsMulti_.OccupiedSlots(), ADJ_BLOCK_SIZE + 2);
         ASSERT_EQ(budget.CapacityBytes(), initial + adjointBlock);
         ASSERT_THROW(Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_SIZE), Exception_);
         ASSERT_EQ(Tape()->adjointsMulti_.AllocatedBlocks(), 2);
@@ -235,6 +260,68 @@ TEST(AADTapeCapacityTest, TestAccountsAllListsAndSkippedTails) {
     ASSERT_EQ(smaller.CapacityBytes(), 0);
     ASSERT_EQ(Tape()->adjointsMulti_.AllocatedBlocks(), 2);
     Clear(*Tape());
+}
+
+TEST(AADTapeCapacityTest, TestMaximumAdjointWidthRespectsCapacityAndReusesWideStorage) {
+    auto& tape = *Tape();
+    Clear(tape);
+    const size_t initial = MeasureTape(tape).capacityBytes_;
+    constexpr size_t width = 32768;
+    constexpr size_t bytes = width * sizeof(double);
+    {
+        TapeCapacityBudget_ shortBudget(initial + bytes - 1);
+        TapeCapacityScope_ scope(&shortBudget);
+        ASSERT_THROW(tape.adjointsMulti_.EmplaceBackMulti(width), Exception_);
+        ASSERT_EQ(tape.adjointsMulti_.OccupiedSlots(), 0U);
+        ASSERT_EQ(shortBudget.CapacityBytes(), initial);
+    }
+    TapeCapacityBudget_ exact(initial + bytes);
+    double* row;
+    {
+        TapeCapacityScope_ scope(&exact);
+        row = tape.adjointsMulti_.EmplaceBackMulti(width);
+        row[width - 1] = 42.0;
+        ASSERT_EQ(exact.PeakCapacityBytes(), exact.LimitBytes());
+        ASSERT_EQ(MeasureTape(tape).capacityBytes_, exact.LimitBytes());
+    }
+    TapeCapacityScope_ readmit(&exact);
+    ASSERT_EQ(exact.CapacityBytes(), exact.LimitBytes());
+    tape.adjointsMulti_.Rewind();
+    ASSERT_EQ(tape.adjointsMulti_.EmplaceBackMulti<width>(), row);
+    ASSERT_EQ(row[width - 1], 42.0);
+    tape.adjointsMulti_.Clear();
+    ASSERT_EQ(exact.CapacityBytes(), initial);
+}
+
+TEST(AADTapeCapacityTest, TestWideEdgesRespectReservationAndReadmission) {
+    auto& tape = *Tape();
+    Clear(tape);
+    const size_t initial = MeasureTape(tape).capacityBytes_;
+    constexpr size_t bytes = 65536 * sizeof(TapeEdge_);
+    {
+        TapeCapacityBudget_ tooSmall(initial + bytes - 1);
+        TapeCapacityScope_ scope(&tooSmall);
+        ASSERT_THROW(tape.edges_.EmplaceBackMulti(65536), Exception_);
+        ASSERT_EQ(tape.edges_.OccupiedSlots(), 0U);
+        ASSERT_EQ(tooSmall.CapacityBytes(), initial);
+    }
+    TapeCapacityBudget_ exact(initial + bytes);
+    TapeEdge_* row = nullptr;
+    {
+        TapeCapacityScope_ scope(&exact);
+        row = tape.edges_.EmplaceBackMulti<65536>();
+        ASSERT_EQ(exact.CapacityBytes(), exact.LimitBytes());
+        ASSERT_EQ(MeasureTape(tape).capacityBytes_, exact.LimitBytes());
+        ASSERT_THROW(tape.edges_.EmplaceBackMulti(65537), Exception_);
+    }
+    Rewind(tape);
+    TapeCapacityBudget_ readmit(initial + bytes);
+    TapeCapacityScope_ scope(&readmit);
+    ASSERT_EQ(readmit.CapacityBytes(), readmit.LimitBytes());
+    ASSERT_EQ(tape.edges_.EmplaceBackMulti(65536), row);
+    tape.edges_.Clear();
+    ASSERT_EQ(readmit.CapacityBytes(), initial);
+    ASSERT_EQ(tape.edges_.OccupiedSlots(), 0U);
 }
 
 TEST(AADTapeCapacityTest, TestClearReservesTransientOverlapAndPreservesGraphOnRejection) {
@@ -256,37 +343,37 @@ TEST(AADTapeCapacityTest, TestClearReservesTransientOverlapAndPreservesGraphOnRe
         ASSERT_DOUBLE_EQ(AdjointValue(input), 8.0);
         recording.Close();
     }
-    const size_t adjointBlock = ADJ_SIZE * sizeof(double);
-    TapeCapacityBudget_ budget(initial + 2 * adjointBlock);
+    const size_t adjointBlock = ADJ_BLOCK_SIZE * sizeof(double);
+    TapeCapacityBudget_ budget(initial + adjointBlock);
     {
         TapeCapacityScope_ capacity(&budget);
-        Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_SIZE);
+        Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_BLOCK_SIZE);
         Tape()->adjointsMulti_.EmplaceBack();
         ASSERT_EQ(budget.CapacityBytes(), initial + adjointBlock);
         Tape()->adjointsMulti_.Clear();
         ASSERT_EQ(Tape()->adjointsMulti_.AllocatedBlocks(), 1);
         ASSERT_EQ(Tape()->adjointsMulti_.OccupiedSlots(), 0);
         ASSERT_EQ(budget.CapacityBytes(), initial);
-        ASSERT_EQ(budget.PeakCapacityBytes(), initial + 2 * adjointBlock);
+        ASSERT_EQ(budget.PeakCapacityBytes(), initial + adjointBlock);
     }
 }
 
 TEST(AADTapeCapacityTest, TestRefundsFailedAllocationAndChecksOverflow) {
     Clear(*Tape());
     const auto initial = MeasureTape(*Tape()).capacityBytes_;
-    const size_t bytes = DATA_SIZE * sizeof(double);
+    const size_t bytes = DATA_SIZE * sizeof(TapeEdge_);
     TapeCapacityBudget_ budget(std::numeric_limits<size_t>::max());
     TapeCapacityScope_ capacity(&budget);
     ASSERT_THROW(
         {
-            BlockAllocationTicket_ allocation(&Tape()->ders_, bytes);
+            BlockAllocationTicket_ allocation(&Tape()->edges_, bytes);
             ASSERT_EQ(budget.CapacityBytes(), initial + bytes);
             throw std::bad_alloc();
         },
         std::bad_alloc);
     ASSERT_EQ(budget.CapacityBytes(), initial);
-    ASSERT_EQ(Tape()->ders_.AllocatedBlocks(), 1);
-    ASSERT_THROW(BlockAllocationTicket_ allocation(&Tape()->ders_, std::numeric_limits<size_t>::max()), Exception_);
+    ASSERT_EQ(Tape()->edges_.AllocatedBlocks(), 1);
+    ASSERT_THROW(BlockAllocationTicket_ allocation(&Tape()->edges_, std::numeric_limits<size_t>::max()), Exception_);
     ASSERT_EQ(budget.CapacityBytes(), initial);
 }
 
@@ -323,10 +410,87 @@ TEST(AADTapeCapacityTest, TestRejectsNestedRecordingAndForeignCloseWithoutChangi
     ASSERT_EQ(budget.CapacityBytes(), initial);
 }
 
+TEST(AADTapeCapacityTest, TestPassiveSwitchTrimsNodeBlocksWithinCleanupReservation) {
+    auto& tape = *Tape();
+    Clear(tape);
+    const auto initial = MeasureTape(tape).capacityBytes_;
+    for (size_t i = 0; i <= BLOCK_SIZE; ++i)
+        tape.RecordNode<0>();
+    const auto grown = MeasureTape(tape).capacityBytes_;
+    TapeCapacityBudget_ budget(grown + TapeCleanupCapacityBytes());
+    TapeCapacityScope_ capacity(&budget, true);
+    RecordingScope_ recording;
+    recording.EnablePassiveConstants();
+    ASSERT_EQ(budget.PeakCapacityBytes(), budget.LimitBytes());
+    ASSERT_EQ(budget.CapacityBytes(), initial);
+    Number_ first(1.0), second(2.0);
+    ASSERT_TRUE(first.IsPassive());
+    ASSERT_TRUE(second.IsPassive());
+    ASSERT_EQ(MeasureTape(tape).nodes_, 1U);
+}
+
+TEST(AADTapeCapacityTest, TestReadmissionReservesCleanupAgainstCurrentTapeSize) {
+    auto& tape = *Tape();
+    Clear(tape);
+    const size_t initial = MeasureTape(tape).capacityBytes_;
+    const size_t cleanup = TapeCleanupCapacityBytes();
+    TapeCapacityBudget_ budget(initial + cleanup);
+    {
+        TapeCapacityScope_ grow(&budget);
+        for (size_t i = 0; i <= BLOCK_SIZE; ++i)
+            tape.RecordNode<0>();
+    }
+    ASSERT_EQ(budget.CapacityBytes(), budget.LimitBytes());
+    ASSERT_THROW(TapeCapacityScope_ rejected(&budget, true), Exception_);
+    ASSERT_EQ(budget.CapacityBytes(), budget.LimitBytes());
+    Clear(tape);
+    ASSERT_EQ(budget.CapacityBytes(), budget.LimitBytes());
+    {
+        TapeCapacityScope_ readmit(&budget, true);
+        ASSERT_EQ(budget.CapacityBytes(), initial);
+        ASSERT_THROW(BlockAllocationTicket_ growth(&tape.nodes_, cleanup), Exception_);
+        Clear(tape);
+    }
+    ASSERT_EQ(budget.CapacityBytes(), initial);
+    ASSERT_EQ(budget.PeakCapacityBytes(), budget.LimitBytes());
+}
+
+TEST(AADTapeCapacityTest, TestReadmissionRefreshesOnlyTheReturningTape) {
+    Clear(*Tape());
+    const auto initial = MeasureTape(*Tape()).capacityBytes_;
+    const size_t extra = ADJ_BLOCK_SIZE * sizeof(double);
+    TapeCapacityBudget_ budget(2 * (initial + extra));
+    const auto grow = [&budget] {
+        TapeCapacityScope_ capacity(&budget);
+        Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_BLOCK_SIZE);
+        Tape()->adjointsMulti_.EmplaceBack();
+    };
+
+    grow();
+    ASSERT_EQ(budget.CapacityBytes(), initial + extra);
+    auto worker = std::async(std::launch::async, [&] {
+        Clear(*Tape());
+        grow();
+        Clear(*Tape());
+        const auto detached = budget.CapacityBytes();
+        TapeCapacityScope_ readmit(&budget);
+        return std::make_pair(detached, budget.CapacityBytes());
+    });
+    const auto secondary = worker.get();
+    ASSERT_EQ(secondary.first, budget.LimitBytes());
+    ASSERT_EQ(secondary.second, 2 * initial + extra);
+
+    Clear(*Tape());
+    ASSERT_EQ(budget.CapacityBytes(), 2 * initial + extra);
+    TapeCapacityScope_ readmit(&budget);
+    ASSERT_EQ(budget.CapacityBytes(), 2 * initial);
+    ASSERT_EQ(budget.PeakCapacityBytes(), budget.LimitBytes());
+}
+
 TEST(AADTapeCapacityTest, TestConcurrentWorkersKeepDetachedCachedCapacityCharged) {
     Clear(*Tape());
     const auto initial = MeasureTape(*Tape()).capacityBytes_;
-    const size_t adjointBlock = ADJ_SIZE * sizeof(double);
+    const size_t adjointBlock = ADJ_BLOCK_SIZE * sizeof(double);
     TapeCapacityBudget_ budget(2 * initial + adjointBlock);
     std::promise<void> grow;
     const auto growGate = grow.get_future().share();
@@ -342,7 +506,7 @@ TEST(AADTapeCapacityTest, TestConcurrentWorkersKeepDetachedCachedCapacityCharged
                 TapeCapacityScope_ capacity(&budget);
                 admitted[i].set_value();
                 growGate.wait();
-                Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_SIZE);
+                Tape()->adjointsMulti_.EmplaceBackMulti(ADJ_BLOCK_SIZE);
                 try {
                     Tape()->adjointsMulti_.EmplaceBack();
                     grew = true;

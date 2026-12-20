@@ -9,6 +9,7 @@
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveblock.hpp>
 #include <dal/curve/curveparameterization.hpp>
+#include <dal/curve/detail/swapgraph.hpp>
 #include <dal/curve/piecewiseconstant.hpp>
 #include <dal/curve/piecewiselinear.hpp>
 #include <dal/curve/quoteriskmapping.hpp>
@@ -300,6 +301,7 @@ namespace Dal {
             Vector_<Handle_<YCInstrument_>> instruments_;
             Vector_<Handle_<YCInstrument_::Rate_>> rates_;
             AnalyticRates_* analyticRates_;
+            Tape::SwapGraph_ swapGraph_;
             Vector_<> marketRates_;
             std::map<CollateralType_, Handle_<DiscountCurve_>> discountCurves_;
             std::map<PeriodLength_, Handle_<DiscountCurve_>> forwardCurves_;
@@ -347,6 +349,8 @@ namespace Dal {
                 if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC)
                     analyticEligibility_ =
                         EligibleForAnalyticJacobian() ? AnalyticEligibility_::Value_::ELIGIBLE : AnalyticEligibility_::Value_::INELIGIBLE;
+                if (Eligible() && !baseCurve_ && rates_.size() >= 2 && AAD::CaptureEngine().jit_ && AAD::JitAvailable())
+                    swapGraph_ = Tape::SwapGraph_::Build(rates_, targetCollateral_);
             }
 
             // Exact quote-risk diagnostics need the oracle bump; approximate solves retain their historical linearization.
@@ -354,6 +358,8 @@ namespace Dal {
 
             [[nodiscard]] Vector_<> F(const Vector_<>& x) const override {
                 Handle_<DiscountCurve_> dc(BuildDiscountCurveUniqueT<double>(definition_, x, baseCurve_).release());
+                if (!swapGraph_.outputs_.empty())
+                    return swapGraph_.Evaluate(*dc, marketRates_);
                 CurveBlock_ yc = YieldCurveWith(dc);
 
                 Vector_<> result(instruments_.size());
@@ -407,10 +413,12 @@ namespace Dal {
             const CurveParameterLayout_ layout = BuildCurveParameterLayout(definition_);
             REQUIRE(static_cast<int>(x.size()) == layout.parameterCount_, "AnalyticJacobian: x vector length must equal the curve parameter count");
             // The solve owns the schedules. An initial fit without diagnostics never needs them.
-            if (analyticRates_->empty())
+            if (swapGraph_.outputs_.empty() && analyticRates_->empty())
                 *analyticRates_ = PrepareAnalyticRates(instruments_);
             return TapeResidualJacobian(x, [&](const Vector_<Dal::AAD::Number_>& parameters) {
                 auto dc = BuildDiscountCurveUniqueT<Dal::AAD::Number_>(definition_, parameters, baseCurve_);
+                if (!swapGraph_.outputs_.empty())
+                    return swapGraph_.Evaluate(*dc, marketRates_);
                 Tape::YCCtx_<Dal::AAD::Number_> ctx(*dc);
 
                 const int nRows = static_cast<int>(instruments_.size());

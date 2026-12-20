@@ -19,6 +19,12 @@ Numerical protection may repeat a recording using a wider internal range.
 `Execution()` reports actual callback evaluations, recordings, reverse sweeps
 and safe-path activations. See [the pointwise API](../../../dal-cpp/dal/math/aad/secondorder.hpp).
 
+Each active statement stores one 32-bit end index into the edge arrays.
+Output slots follow the input slots in recording order. Reverse propagation
+uses the input count and statement position to find the corresponding dual
+adjoint. A solver can seed an extra terminal slot without shifting those
+positions. The narrow and protected arithmetic paths share this layout.
+
 ## Shared Primal Recording
 
 `AAD::EvaluateSharedSecondOrder` requires at least two direction rows and a
@@ -44,6 +50,11 @@ $\mathrm{sizeof}(\mathrm{double})\,(1+2n+m+2mn)$.
 `SecondOrderOptions_` also accepts a separate recording-capacity limit.
 Execution metadata reports tape peak and retention separately from result
 payload.
+
+The pointwise arena grows weights before the two index arrays. Trivial
+arrays can grow in place with `realloc`. The capacity check still covers
+the full replacement while the previous allocation is live. Protected
+values with nontrivial construction use typed array storage.
 
 For exactly two rows, shared propagation uses ten `double` values per tape
 slot. If `recordingCapacityBudgetBytes_` cannot accommodate that allocation,

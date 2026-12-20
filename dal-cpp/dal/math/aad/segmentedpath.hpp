@@ -96,15 +96,25 @@ namespace Dal::AAD {
             RequireFinite(state);
         }
 
+        [[noreturn]]
+#if defined(__GNUC__) || defined(__clang__)
+        __attribute__((cold, noinline))
+#endif
+        inline void InvalidTransition(size_t step, const char* reason) {
+            THROW("SegmentedPath: invalid transition; step=" + String_(std::to_string(step)) + "; SegmentedPath: " + reason);
+        }
+
         template <class T_>
-        void RequireTransition(const SegmentedPathTransition_<T_>& transition, const SegmentedPathDimensions_& dimensions, size_t step) {
-            try {
-                RequireState(transition.state_, dimensions.stateSize_);
-                REQUIRE(transition.branchTrace_.size() == dimensions.traceSlots_, "SegmentedPath: branch trace shape mismatch");
-                REQUIRE(std::isfinite(Value(transition.contribution_)), "SegmentedPath: nonfinite direct contribution");
-            } catch (const Exception_& error) {
-                THROW("SegmentedPath: invalid transition; step=" + String_(std::to_string(step)) + "; " + error.what());
-            }
+        FORCE_INLINE void RequireTransition(const SegmentedPathTransition_<T_>& transition, const SegmentedPathDimensions_& dimensions, size_t step) {
+            if (transition.state_.size() != dimensions.stateSize_)
+                InvalidTransition(step, "state shape mismatch");
+            for (const auto& value : transition.state_)
+                if (!std::isfinite(Value(value)))
+                    InvalidTransition(step, "nonfinite state or input");
+            if (transition.branchTrace_.size() != dimensions.traceSlots_)
+                InvalidTransition(step, "branch trace shape mismatch");
+            if (!std::isfinite(Value(transition.contribution_)))
+                InvalidTransition(step, "nonfinite direct contribution");
         }
 
         inline void RequireMatch(double actual, double expected, const char* kind) {
@@ -149,33 +159,39 @@ namespace Dal::AAD {
             return bytes;
         }
 
-        inline Workspace_ Forward(const SegmentedPathKernel_& kernel,
+        template <class Kernel_>
+        inline Workspace_ Forward(const Kernel_& path,
                                   const SegmentedPathDimensions_& dimensions,
                                   const Vector_<>& parameters,
                                   const Vector_<>& drivers,
                                   const SegmentedPathSettings_& settings,
                                   SegmentedPathExecution_* execution) {
+            const SegmentedPathKernel_& kernel = path;
             Workspace_ work(execution->segments_, dimensions);
             execution->checkpointBytes_ = work.CapacityBytes();
             RequireCheckpointBudget(execution->checkpointBytes_, settings);
             auto state = kernel.InitialState(parameters);
             RequireState(state, dimensions.stateSize_);
             work.states_[0] = state;
+            // Plan checked the full trace product before entering either step loop.
             size_t step = 0;
             for (size_t segment = 0; segment < execution->segments_; ++segment) {
                 const auto end = step + std::min(settings.segmentSteps_, dimensions.steps_ - step);
+                double contribution = 0.0;
                 for (; step < end; ++step) {
                     auto next = kernel.Advance(step, state, parameters, drivers);
                     RequireTransition(next, dimensions, step);
-                    if (dimensions.traceSlots_ != 0)
-                        std::copy(next.branchTrace_.begin(), next.branchTrace_.end(), work.traces_.begin() + Product(step, dimensions.traceSlots_));
-                    work.contributions_[segment] += next.contribution_;
+                    const auto offset = step * dimensions.traceSlots_;
+                    for (size_t i = 0; i < dimensions.traceSlots_; ++i)
+                        work.traces_[offset + i] = next.branchTrace_[i];
+                    contribution += next.contribution_;
                     state = std::move(next.state_);
-                    ++execution->passiveSteps_;
                 }
                 work.states_[segment + 1] = state;
-                work.value_ += work.contributions_[segment];
+                work.contributions_[segment] = contribution;
+                work.value_ += contribution;
             }
+            execution->passiveSteps_ = step;
             work.terminal_ = kernel.Terminal(state, parameters);
             RequireMatch(work.terminal_, work.terminal_, "terminal");
             work.value_ += work.terminal_;
@@ -226,7 +242,8 @@ namespace Dal::AAD {
             return stateSeeds;
         }
 
-        inline Targets_ Recompute(const SegmentedPathKernel_& kernel,
+        template <class Kernel_>
+        inline Targets_ Recompute(const Kernel_& path,
                                   const SegmentedPathDimensions_& dimensions,
                                   const Workspace_& work,
                                   const SegmentedPathSettings_& settings,
@@ -235,19 +252,24 @@ namespace Dal::AAD {
                                   const Vector_<Number_>& parameters,
                                   const Vector_<>& drivers,
                                   SegmentedPathExecution_* execution) {
+            const SegmentedPathKernel_& kernel = path;
             const auto first = Product(segment, settings.segmentSteps_);
             const auto end = first + std::min(settings.segmentSteps_, dimensions.steps_ - first);
             Number_ contribution(0.0);
+            const size_t inputs = state.size() + parameters.size();
+            const auto* prefix = &*Tape()->nodes_.Begin();
+            const bool skipZeros = CaptureEngine().jit_ && JitAvailable() && inputs <= BLOCK_SIZE && Tape()->nodes_.OccupiedSlots() == inputs + 1;
             for (size_t step = first; step < end; ++step) {
                 auto next = kernel.Advance(step, state, parameters, drivers);
                 RequireTransition(next, dimensions, step);
-                const auto offset = Product(step, dimensions.traceSlots_);
+                const auto offset = step * dimensions.traceSlots_;
                 REQUIRE(dimensions.traceSlots_ == 0 || std::equal(next.branchTrace_.begin(), next.branchTrace_.end(), work.traces_.begin() + offset),
                         "SegmentedPath: replay mismatch; kind=branch; step=" + String_(std::to_string(step)));
-                contribution += next.contribution_;
+                if (!skipZeros || !NativeOperations_::IsUnconnectedZero(next.contribution_, prefix, inputs))
+                    contribution += next.contribution_;
                 state = std::move(next.state_);
-                ++execution->recomputedSteps_;
             }
+            execution->recomputedSteps_ += end - first;
             try {
                 RequireMatches(state, work.states_[segment + 1]);
                 RequireMatch(Value(contribution), work.contributions_[segment], "contribution");
@@ -258,11 +280,14 @@ namespace Dal::AAD {
         }
     } // namespace SegmentedPathDetail
 
-    [[nodiscard]] inline SegmentedPathResult_ ExecuteSegmentedPath(const SegmentedPathKernel_& kernel,
+    // Keep the concrete kernel type available for devirtualizing the step loops.
+    template <class Kernel_>
+    [[nodiscard]] inline SegmentedPathResult_ ExecuteSegmentedPath(const Kernel_& path,
                                                                    const Vector_<>& parameters,
                                                                    const Vector_<>& drivers,
                                                                    const SegmentedPathSettings_& settings = {}) {
         using namespace SegmentedPathDetail;
+        const SegmentedPathKernel_& kernel = path;
         RequireRecordingModeChangeAllowed();
         REQUIRE(settings.segmentSteps_ > 0, "SegmentedPath: segment length must be positive");
         RequireFinite(parameters);
@@ -276,7 +301,7 @@ namespace Dal::AAD {
         TapeCapacityScope_ capacity(&budget, true);
         const Vector_<> fixedParameters = parameters;
         const Vector_<> fixedDrivers = drivers;
-        const auto work = Forward(kernel, dimensions, fixedParameters, fixedDrivers, settings, &execution);
+        const auto work = Forward(path, dimensions, fixedParameters, fixedDrivers, settings, &execution);
         Vector_<> gradient(parameters.size(), 0.0);
         auto seeds = Reverse(
             work.states_.back(), fixedParameters, {},
@@ -291,7 +316,7 @@ namespace Dal::AAD {
             seeds = Reverse(
                 work.states_[index], fixedParameters, seeds,
                 [&](const auto& state, const auto& inputs) {
-                    return Recompute(kernel, dimensions, work, settings, index, state, inputs, fixedDrivers, &execution);
+                    return Recompute(path, dimensions, work, settings, index, state, inputs, fixedDrivers, &execution);
                 },
                 &gradient, &execution);
         }

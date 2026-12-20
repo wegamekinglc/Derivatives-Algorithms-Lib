@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
+#include <type_traits>
 
 #if LDBL_MAX_EXP == DBL_MAX_EXP
 #include <dal/math/aad/detail/secondorderwidelimb.hpp>
@@ -93,14 +97,40 @@ namespace Dal::AAD::SecondOrderDetail {
     }
 
     struct Statement_ {
-        Slot_ end_, lhs_;
+        Slot_ end_;
     };
 
     template <class T_> struct Block_ {
-        std::unique_ptr<T_[]> data_;
+        static constexpr bool RESIZABLE = std::is_trivial_v<T_> && alignof(T_) <= alignof(std::max_align_t);
+        struct Free_ {
+            void operator()(T_* ptr) const noexcept { std::free(ptr); }
+        };
+
+        std::unique_ptr<T_[], std::conditional_t<RESIZABLE, Free_, std::default_delete<T_[]>>> data_;
         size_t capacity_ = 0;
 
         [[nodiscard]] T_* Data() const { return data_.get(); }
+
+    private:
+        friend struct Arena_;
+
+        void Grow(size_t used, size_t next) {
+            if constexpr (RESIZABLE) {
+                // Keep the old allocation on failure. The budget already covers a full move.
+                auto* old = data_.release();
+                auto* resized = static_cast<T_*>(std::realloc(old, next * sizeof(T_)));
+                if (!resized) {
+                    data_.reset(old);
+                    throw std::bad_alloc();
+                }
+                data_.reset(resized);
+            } else {
+                auto memory = std::unique_ptr<T_[]>(new T_[next]);
+                if (used)
+                    std::copy_n(Data(), used, memory.get());
+                data_ = std::move(memory);
+            }
+        }
     };
 
     struct Arena_ {
@@ -160,10 +190,11 @@ namespace Dal::AAD::SecondOrderDetail {
         __attribute__((noinline, cold))
 #endif
         void GrowStatement(Slot_ end) {
-            Ensure(statement_, statements_, statements_ + 1);
-            Ensure(rhs_, edges_, end);
+            // Release the old weights before admitting larger index arrays.
             auto& weights = Weights<T_>();
             Ensure(weights, edges_, end);
+            Ensure(rhs_, edges_, end);
+            Ensure(statement_, statements_, statements_ + 1);
             edgeCapacity_ = std::min(rhs_.capacity_, weights.capacity_);
         }
 
@@ -172,12 +203,9 @@ namespace Dal::AAD::SecondOrderDetail {
                 return;
             const auto next = Growth(block.capacity_, needed, sizeof(T_));
             try {
-                auto memory = std::unique_ptr<T_[]>(new T_[next]);
-                if (used)
-                    std::copy_n(block.Data(), used, memory.get());
+                block.Grow(used, next);
                 live_ += (next - block.capacity_) * sizeof(T_);
                 admittedTemporary_ = 0;
-                block.data_ = std::move(memory);
                 block.capacity_ = next;
             } catch (...) {
                 RecordFailure();

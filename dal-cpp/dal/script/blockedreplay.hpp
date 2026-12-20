@@ -66,8 +66,8 @@ namespace Dal::Script::Detail {
     }
 
     inline size_t ReplayMinimumTapeBytes(size_t workers) {
-        const size_t resident = sizeof(std::array<AAD::TapNode_, AAD::BLOCK_SIZE>) + sizeof(std::array<double, AAD::DATA_SIZE>) +
-                                sizeof(std::array<double*, AAD::DATA_SIZE>) + sizeof(std::array<double, AAD::ADJ_SIZE>);
+        const size_t resident = sizeof(std::array<AAD::TapNode_, AAD::BLOCK_SIZE>) + sizeof(std::array<AAD::TapeEdge_, AAD::DATA_SIZE>) +
+                                sizeof(std::array<double, AAD::ADJ_BLOCK_SIZE>);
         return ReplayExtentProduct(workers, ReplayExtentSum(resident, AAD::TapeCleanupCapacityBytes()));
     }
 
