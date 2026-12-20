@@ -2,58 +2,43 @@
 // Created by wegam on 2020/12/21.
 //
 
-#include <iostream>
-#include <string>
-#include <dal/time/dateincrement.hpp>
-#include <dal/script/event.hpp>
-#include <dal/model/blackscholes.hpp>
-#include <dal/storage/globals.hpp>
-#include <dal/utilities/timer.hpp>
-#include <dal/script/simulation.hpp>
-#include <dal/math/distribution/black.hpp>
+#include <chrono>
+#include <cmath>
 #include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
 
+#include <dal/math/distribution/black.hpp>
+#include <dal/model/blackscholes.hpp>
+#include <dal/platform/initall.hpp>
+#include <dal/script/event.hpp>
+#include <dal/script/simulation.hpp>
+#include <dal/storage/globals.hpp>
 
-using namespace std;
+#include "../../floatformat.hpp"
+
 using namespace Dal;
 using namespace Dal::Script;
-using Dal::AAD::Model_;
-using Dal::AAD::BlackScholes_;
-
-
-namespace {
-    Vector_<String_> SecondOrderInputs(bool compiled) {
-        if (!compiled)
-            return {};
-        return {"spot", "vol"};
-    }
-} // namespace
 
 int main() {
     RegisterAll_::Init();
 
     Global::Dates_::SetEvaluationDate(Date_(2022, 9, 25));
-    Timer_ timer;
-
-    using Real_ = Number_;
 
     const double spot = 100.0;
     const double vol = 0.15;
     const double rate = 0.05;
     const double div = 0.03;
     const double strike = 120.0;
-    const String_ rsg = "sobol";
     const Date_ maturity(2025, 9, 24);
     const double t = (maturity - Global::Dates_::EvaluationDate()) / 365.0;
-
-    timer.Reset();
 
     Vector_<Cell_> eventDates(1, Cell_("STRIKE"));
     Vector_<String_> events(1, ToString(strike));
     eventDates.push_back(Cell_(maturity));
     events.push_back("call pays MAX(spot() - STRIKE, 0.0)");
 
-    Vector_<int> widths = {14, 20, 14, 14, 14, 14, 14, 14, 14, 14};
     double discounts = std::exp(-rate * t);
     double fwd = std::exp((rate - div) * t) * spot;
     double volStd = std::sqrt(t) * vol;
@@ -62,58 +47,39 @@ int main() {
     Handle_<ModelData_> modelData(new BSModelData_("bsmodel", spot, vol, rate, div));
     ScriptProduct_ product(eventDates, events, "call");
     product.PreProcess(true, true);
-    const int tableWidth = 132 + 14 * static_cast<int>(modelData->parameterLabels_.size() + product.ConstVarNames().size());
+
+    constexpr int WIDTH = 14;
+    std::ostringstream header;
+    header << std::left << std::setw(WIDTH) << "Method" << std::right << std::setw(WIDTH) << "Paths"
+           << std::setw(WIDTH) << "Initial spot" << std::setw(WIDTH) << "MC PV" << std::setw(WIDTH) << "Black PV";
+    for (const auto& name : Vector::Join(modelData->parameterLabels_, product.ConstVarNames()))
+        header << std::setw(WIDTH) << "dPV/d" + name;
+    header << std::setw(WIDTH) << "vs Black (bp)" << std::setw(WIDTH) << "Elapsed (ms)";
+    const std::string separator(header.str().size(), '-');
     std::cout << '\n' << std::string(70, '=') << "\n  European call Monte Carlo comparison\n"
-              << std::string(70, '=') << "\n\n";
-    std::cout << std::setw(widths[0]) << std::left << "Method"
-              << std::setw(widths[1]) << std::right << "# of pathes"
-              << std::setw(widths[2]) << std::right << "spot"
-              << std::setw(widths[3]) << std::right << "price"
-              << std::setw(widths[4]) << std::right << "benchmark";
+              << std::string(70, '=') << "\n\n" << header.str() << '\n' << separator << '\n';
 
-    for (const auto& s: modelData->parameterLabels_)
-        std::cout << std::setw(widths[5]) << std::right << s;
-
-    for (const auto& s: product.ConstVarNames())
-        std::cout << std::setw(widths[5]) << std::right << s;
-    std::cout << std::setw(widths[5]) << std::right << "gamma" << std::setw(widths[5]) << std::right << "volga";
-    std::cout << std::setw(widths[6]) << std::right << "Diff (bps)"
-              << std::setw(widths[7]) << std::right << "Elapsed (ms)"
-              << std::endl;
-    std::cout << std::string(tableWidth, '-') << '\n';
-
+    MonteCarloSettings_ settings;
+    settings.rsg_ = "sobol";
+    settings.smooth_ = 0.25;
     for (int i = 12; i <= 20; ++i) {
-        int numPaths = std::pow(2, i);
-        for (int compiledFlag = 0; compiledFlag < 2; ++compiledFlag) {
-            const bool compiled = compiledFlag != 0;
-            timer.Reset();
-            MonteCarloSettings_ settings;
-            settings.rsg_ = rsg;
+        const int numPaths = 1 << i;
+        for (const bool compiled : {false, true}) {
             settings.compiled_ = compiled;
-            settings.smooth_ = 0.25;
-            settings.secondOrderInputs_ = SecondOrderInputs(compiled);
-            SimResults_ results = MCSimulation<Real_>(product, modelData, numPaths, settings);
+            const auto start = std::chrono::steady_clock::now();
+            const auto results = MCSimulation<AAD::Number_>(product, modelData, numPaths, settings);
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
 
-            auto calculated = results.aggregated_ / static_cast<double>(numPaths);
-            std::cout << std::setw(widths[0]) << std::left << (compiled ? "AAD Comp" : "AAD")
-                      << std::setw(widths[1]) << std::right << numPaths
-                      << std::fixed
-                      << std::setprecision(6)
-                      << std::setw(widths[2]) << std::right << spot
-                      << std::setw(widths[3]) << std::right << calculated
-                      << std::setw(widths[4]) << std::right << benchmark;
-            for (const auto& s: results.names_)
-                std::cout << std::setw(widths[5]) << std::right << results[s];
-            if (compiled)
-                std::cout << std::setw(widths[5]) << std::right << results.SecondOrder("spot") << std::setw(widths[5]) << std::right
-                          << results.SecondOrder("vol");
-            else
-                std::cout << std::setw(widths[5]) << std::right << "-" << std::setw(widths[5]) << std::right << "-";
-            std::cout << std::setw(widths[6]) << std::right << (calculated - benchmark) / benchmark * 10000
-                      << std::setw(widths[7]) << std::right << int(timer.Elapsed<milliseconds>())
-                      << std::endl;
+            const double calculated = results.aggregated_ / numPaths;
+            std::cout << std::left << std::setw(WIDTH) << (compiled ? "AAD Comp" : "AAD") << std::right << std::setw(WIDTH) << numPaths
+                      << std::setw(WIDTH) << ExampleFloat(spot, 6) << std::setw(WIDTH) << ExampleFloat(calculated, 6)
+                      << std::setw(WIDTH) << ExampleFloat(benchmark, 6);
+            for (const auto& name : results.names_)
+                std::cout << std::setw(WIDTH) << ExampleFloat(results[name], 6);
+            std::cout << std::setw(WIDTH) << ExampleFloat((calculated - benchmark) / benchmark * 10000, 6)
+                      << std::setw(WIDTH) << ExampleFloat(elapsed.count(), 3) << '\n';
         }
     }
-    std::cout << std::string(tableWidth, '-') << "\n\n";
+    std::cout << separator << "\n\n";
     return 0;
 }
