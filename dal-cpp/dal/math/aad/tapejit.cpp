@@ -360,8 +360,8 @@ namespace Dal::AAD {
                     L(regular);
                 }
 
-                void Vector(size_t width) {
-                    Xbyak::Label check, scan, active, edge, exceptional, advance, clear, zero, seeds;
+                void LoadSeeds(size_t width, Xbyak::Label& clear, Xbyak::Label& seeds) {
+                    Xbyak::Label check, scan, active;
                     mov(r10, ptr[rsi + LAYOUT.vector_]);
                     if (!width || width >= 32) {
                         cmp(rdx, 32);
@@ -390,21 +390,29 @@ namespace Dal::AAD {
                         jmp(clear);
                         L(active);
                     }
+                }
+
+                void TryFixedEdges(size_t width, Xbyak::Label& clear, Xbyak::Label& seeds, Xbyak::Label& edge) {
+                    if (width != 8)
+                        for (size_t i = 0; i + 4 <= width; i += 4)
+                            vmovupd(Xbyak::Ymm(static_cast<int>(3 + i / 4)), ptr[r10 + i * 8]);
+                    if (NodeDetail::PackedWidth(width))
+                        PackedVector(width, clear, seeds);
+                    cmp(rcx, 3);
+                    jne(edge);
+                    for (size_t i = 0; i < 3; ++i)
+                        CheckFinite(i * 16, edge);
+                    for (size_t i = 0; i < 3; ++i)
+                        FixedEdge(width, i);
+                    jmp(clear);
+                }
+
+                void Vector(size_t width) {
+                    Xbyak::Label edge, exceptional, advance, clear, zero, seeds;
+                    LoadSeeds(width, clear, seeds);
                     LoadEdges();
-                    if (width >= 4 && width <= 16) {
-                        if (width != 8)
-                            for (size_t i = 0; i + 4 <= width; i += 4)
-                                vmovupd(Xbyak::Ymm(static_cast<int>(3 + i / 4)), ptr[r10 + i * 8]);
-                        if (NodeDetail::PackedWidth(width))
-                            PackedVector(width, clear, seeds);
-                        cmp(rcx, 3);
-                        jne(edge);
-                        for (size_t i = 0; i < 3; ++i)
-                            CheckFinite(i * 16, edge);
-                        for (size_t i = 0; i < 3; ++i)
-                            FixedEdge(width, i);
-                        jmp(clear);
-                    }
+                    if (width >= 4 && width <= 16)
+                        TryFixedEdges(width, clear, seeds, edge);
                     L(edge);
                     // A nonfinite derivative must never contaminate an unseeded output.
                     CheckFinite(0, exceptional);
@@ -617,11 +625,7 @@ namespace Dal::AAD {
             return shared ? Build<VisitCode_, Visit_, true>() : Build<VisitCode_, Visit_, false>();
         }
 
-        Sweep_ ResolveSweep(bool multi, size_t width) {
-            if (!CaptureEngine().jit_ || !JitAvailable())
-                return nullptr;
-            if (!multi)
-                return Kernel<false, 1>();
+        static Sweep_ NarrowSweep(size_t width) {
             switch (width) {
             case 1:
                 return Kernel<true, 1>();
@@ -631,6 +635,13 @@ namespace Dal::AAD {
                 return Kernel<true, 3>();
             case 4:
                 return Kernel<true, 4>();
+            default:
+                return nullptr;
+            }
+        }
+
+        static Sweep_ WideSweep(size_t width) {
+            switch (width) {
             case 8:
                 return Kernel<true, 8>();
             case 10:
@@ -642,8 +653,16 @@ namespace Dal::AAD {
             case 64:
                 return Kernel<true, 64>();
             default:
-                return width ? Kernel<true, 0>() : nullptr;
+                return Kernel<true, 0>();
             }
+        }
+
+        Sweep_ ResolveSweep(bool multi, size_t width) {
+            if (!CaptureEngine().jit_ || !JitAvailable())
+                return nullptr;
+            if (!multi)
+                return Kernel<false, 1>();
+            return width <= 4 ? NarrowSweep(width) : WideSweep(width);
         }
 #else
         Sweep_ ResolveSweep(bool, size_t) { return nullptr; }

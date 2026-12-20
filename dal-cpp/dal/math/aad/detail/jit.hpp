@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -95,7 +96,8 @@ namespace Dal::AAD::Jit {
                     slot = Push({Op_::CONSTANT, NO_OPERAND, NO_OPERAND, x}).slot_;
                 return {this, slot};
             }
-            for (size_t i = 0; i < recent_.size() && i < literals_; ++i) {
+            const auto count = std::min(recent_.size(), literals_);
+            for (size_t i = 0; i < count; ++i) {
                 const auto slot = recent_[i];
                 if (std::memcmp(&x, &nodes_[slot - Inputs()].literal_, sizeof(x)) == 0)
                     return {this, slot};

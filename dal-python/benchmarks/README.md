@@ -72,6 +72,11 @@ All these target mappings are marked `partial`: the timed boundary is the Python
 interface, and some native-only subcases remain inaccessible. This is not a claim
 of full native case parity.
 
+Python simulation and calibration exercise the native AAD engine indirectly.
+Set `DAL_AAD_ENGINE=JIT` or `DAL_AAD_ENGINE=AADET` before launching the runner.
+Use [jit_perf](../../dal-cpp/benchmarks/jit_perf/README.md) to check kernel
+selection and compare compilation time, generated code size and worker memory.
+
 ## Second-order Greeks
 
 Run the compiled Frozen LSMC Bermudan put and one-factor GSR swaption through

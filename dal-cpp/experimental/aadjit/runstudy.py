@@ -9,8 +9,9 @@ import os
 from pathlib import Path
 import platform
 import statistics
-import subprocess
 import time
+
+from script.measure import capture, compiler_path, cpu_model
 
 
 ENGINES = ("adept", "aadet", "jit")
@@ -25,13 +26,6 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def capture(*args, env=None):
-    process = subprocess.run(args, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if process.returncode:
-        raise RuntimeError(f"Failed command {args}\n{process.stdout}")
-    return process.stdout
-
-
 def metadata(build):
     cache = (build / "CMakeCache.txt").read_text()
     for expected in ("CMAKE_BUILD_TYPE:STRING=Release", "CMAKE_GENERATOR:INTERNAL=Ninja",
@@ -39,15 +33,15 @@ def metadata(build):
         if expected not in cache.splitlines():
             raise ValueError(f"Expected {expected}")
     files = [*SOURCE.glob("*.cpp"), *SOURCE.glob("*.hpp"), SOURCE / "CMakeLists.txt", Path(__file__),
-             SOURCE.parent / "primalreplay" / "replaygraph.hpp"]
-    compiler = next(line.split("=", 1)[1] for line in cache.splitlines() if line.startswith("CMAKE_CXX_COMPILER:"))
+             SOURCE.parent / "primalreplay" / "replaygraph.hpp", SOURCE / "script" / "measure.py"]
+    compiler = compiler_path(cache.splitlines())
     return {
         "revision": capture("git", "-C", SOURCE, "rev-parse", "HEAD").strip(),
         "sources": {f.name: digest(f) for f in files},
         "build": str(build), "source": str(SOURCE), "kernel": platform.release(),
         "compiler": capture(compiler, "--version").splitlines()[0],
         "cmake": capture("cmake", "--version").splitlines()[0],
-        "cpu": next(line for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")),
+        "cpu": cpu_model(),
         "affinity": sorted(os.sched_getaffinity(0)), "threads": "per sample", "places": os.environ["OMP_PLACES"],
         "binaries": {arm: digest(build / f"{arm}_study") for arm in ENGINES},
         "libraries": {p.name: digest(p) for p in (build / "libadept_scalar.a", build / "dal/dal-cpp/libdal_cpp.a")},
@@ -61,7 +55,7 @@ def compile_sample(build, arm, raw):
     # Invalidate only this consumer, keeping the prebuilt DAL and Adept libraries.
     (build / "CMakeFiles" / f"{target}.dir" / "study.cpp.o").unlink()
     start = time.perf_counter_ns()
-    log = capture("/usr/bin/time", "-f", "%M", "cmake", "--build", build, "--target", target, "-j1")
+    log = capture("/usr/bin/time", "-f", "%M", "cmake", "--build", build, "--target", target, "-j1", merge_errors=True)
     elapsed = time.perf_counter_ns() - start
     raw.write_text(log)
     return {"build_ns": elapsed, "compiler_kib": int(log.splitlines()[-1])}
@@ -91,6 +85,33 @@ def compare(triples):
     return error
 
 
+def collect_triple(build, folder, case, identities, workers, i, order):
+    triple = {}
+    for arm in (order if i % 2 == 0 else reversed(order)):
+        path = folder / f"{i:02d}-{arm}.txt"
+        if case:
+            triple[arm] = run_sample(build, arm, path, *case, workers)
+        else:
+            triple[arm] = compile_sample(build, arm, path)
+            if digest(build / f"{arm}_study") != identities[arm]:
+                raise RuntimeError(f"Binary changed for {arm}")
+    return triple
+
+
+def check_round(results, names):
+    reference = results[names[1]]["samples"][0]
+    error = compare([reference, *(data["samples"][-1] for data in results.values())])
+    for data in results.values():
+        data["max_error"] = max(data["max_error"], error)
+        data["load_average"] = os.getloadavg()
+        for arm in ENGINES:
+            first, last = reference[arm], data["samples"][-1][arm]
+            if last["code_bytes"] != first["code_bytes"]:
+                raise ValueError("Generated code size changed with worker count")
+            if arm == "jit" and last["used_bytes"] != first["code_bytes"] + last["threads"] * (first["used_bytes"] - first["code_bytes"]):
+                raise ValueError("Expected one JIT code buffer and one workspace per worker")
+
+
 def collect(build, output, case, identities, counts):
     names = {}
     results = {}
@@ -105,33 +126,43 @@ def collect(build, output, case, identities, counts):
         shift = i % len(counts)
         for workers in counts[shift:] + counts[:shift]:
             name = names[workers]
-            triple = {}
-            for arm in (order if i % 2 == 0 else reversed(order)):
-                path = output / "raw" / name / f"{i:02d}-{arm}.txt"
-                if case:
-                    triple[arm] = run_sample(build, arm, path, *case, workers)
-                else:
-                    triple[arm] = compile_sample(build, arm, path)
-                    if digest(build / f"{arm}_study") != identities[arm]:
-                        raise RuntimeError(f"Binary changed for {arm}")
+            triple = collect_triple(build, output / "raw" / name, case, identities, workers, i, order)
             results[name]["samples"].append(triple)
         if case:
-            reference = results[names[1]]["samples"][0]
-            error = compare([reference, *(data["samples"][-1] for data in results.values())])
-            for data in results.values():
-                data["max_error"] = max(data["max_error"], error)
-                data["load_average"] = os.getloadavg()
-                for arm in ENGINES:
-                    first, last = reference[arm], data["samples"][-1][arm]
-                    if last["code_bytes"] != first["code_bytes"]:
-                        raise ValueError("Generated code size changed with worker count")
-                    if arm == "jit" and last["used_bytes"] != first["code_bytes"] + last["threads"] * (first["used_bytes"] - first["code_bytes"]):
-                        raise ValueError("Expected one JIT code buffer and one workspace per worker")
+            check_round(results, names)
     return results
 
 
 def minima(rows, arm, key):
     return [min(row[arm][key] for row in rows[i:i + SAMPLES]) for i in range(0, len(rows), SAMPLES)]
+
+
+def report_memory(lines, name, rows):
+    for arm in ENGINES:
+        first = rows[0][arm]
+        rss = [r[arm]["compiler_kib" if name == "build" else "peak_rss_kib"] for r in rows]
+        memory = f"peak RSS median {statistics.median(rss):g} KiB, maximum {max(rss)} KiB"
+        if name != "build":
+            memory += (f", payload {first['used_bytes']} B, capacity {first['reserved_bytes']} B, "
+                       f"code within payload {first['code_bytes']} B, object {first['object_bytes']} B")
+        lines.append(f"- {arm} {memory}.")
+    lines.append("")
+
+
+def report_time(lines, rows, key):
+    best = {arm: minima(rows, arm, key) for arm in ENGINES}
+    lines.append(f"**{key}**")
+    lines.append("")
+    for arm, times in best.items():
+        if min(times) <= 0:
+            continue
+        lines.append(f"- {arm} {min(times):.1f} ns overall, rounds {times[0]:.1f} and {times[1]:.1f}.")
+        if arm != "jit":
+            delta = [(j / a - 1) * 100 for a, j in zip(times, best["jit"])]
+            verdict = "faster" if max(delta) < -4 else "slower" if min(delta) > 4 else "inconclusive"
+            lines.append(f"  Relative speed of the JIT arm {min(times) / min(best['jit']):.3f}x, "
+                         f"round deltas {delta[0]:+.2f}% and {delta[1]:+.2f}% ({verdict}).")
+    lines.append("")
 
 
 def report(results):
@@ -144,28 +175,9 @@ def report(results):
         lines.extend([f"## {name}", ""])
         if name != "build":
             lines.extend([f"Maximum absolute difference across price and risks is {data['max_error']:.3g}.", ""])
-        for arm in ENGINES:
-            first = rows[0][arm]
-            rss = [r[arm]["compiler_kib" if name == "build" else "peak_rss_kib"] for r in rows]
-            memory = f"peak RSS median {statistics.median(rss):g} KiB, maximum {max(rss)} KiB"
-            if name != "build":
-                memory += (f", payload {first['used_bytes']} B, capacity {first['reserved_bytes']} B, "
-                           f"code within payload {first['code_bytes']} B, object {first['object_bytes']} B")
-            lines.append(f"- {arm} {memory}.")
-        lines.append("")
+        report_memory(lines, name, rows)
         for key in (("build_ns",) if name == "build" else ("setup_ns", "emit_ns", "cold_ns", "warm_ns")):
-            best = {arm: minima(rows, arm, key) for arm in ENGINES}
-            lines.append(f"**{key}**")
-            lines.append("")
-            for arm, times in best.items():
-                if min(times) > 0:
-                    lines.append(f"- {arm} {min(times):.1f} ns overall, rounds {times[0]:.1f} and {times[1]:.1f}.")
-                if arm != "jit" and min(times) > 0:
-                    delta = [(j / a - 1) * 100 for a, j in zip(times, best["jit"])]
-                    verdict = "faster" if max(delta) < -4 else "slower" if min(delta) > 4 else "inconclusive"
-                    lines.append(f"  Relative speed of the JIT arm {min(times) / min(best['jit']):.3f}x, "
-                                 f"round deltas {delta[0]:+.2f}% and {delta[1]:+.2f}% ({verdict}).")
-            lines.append("")
+            report_time(lines, rows, key)
     return "\n".join(lines)
 
 

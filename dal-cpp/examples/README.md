@@ -4,6 +4,17 @@ Examples are grouped by their primary purpose. Every program uses core DAL APIs
 and links `DAL::cpp` (or its legacy `dal_library` alias). Public-facade examples
 have their own [catalog](../../dal-public/README.md#examples) and build option.
 
+AAD examples use the [native engine selection](../../docs/methodology/aad/engines.md).
+On Linux x86-64 with AVX2, the default build prefers JIT. Other hosts use
+AADET. The `aad` program prints the engine that ran its reverse sweeps.
+Run both modes against the same set of examples, including the slow cases,
+after building all example targets.
+
+```bash
+DAL_AAD_ENGINE=JIT ctest --test-dir build/Release-linux -L examples --output-on-failure
+DAL_AAD_ENGINE=AADET ctest --test-dir build/Release-linux -L examples --output-on-failure
+```
+
 ## Products
 
 Structured payoffs and their script representation, pricing and sensitivities.
@@ -38,29 +49,29 @@ Yield-curve construction, interpolation, calibration and risk, including cross-c
 |------------------------------------------------------------------------|---------------------------------|---------------------------------------------------------------------------|
 | [curve_calibration](curves/curve_calibration/)                         | `curve_calibration`             | Single- and multi-curve construction and instrument repricing             |
 | [compounded_ois](curves/compounded_ois/)                               | `compounded_ois`                | Four modes, same-source calibration, Price/ParRate, AAD/FD and quote DV01 |
-| [ois_trade_script](curves/ois_trade_script/)                           | `ois_trade_script`              | Convert an OIS with a holiday and a published fixing, verify AADET deltas |
+| [ois_trade_script](curves/ois_trade_script/)                           | `ois_trade_script`              | Convert an OIS with a holiday and a published fixing, verify AAD deltas   |
 | [euribor3m_curve](curves/euribor3m_curve/)                             | `euribor3m_curve`               | Euribor 3M curve construction                                             |
 | [interpolate_curve](curves/interpolate_curve/)                         | `interpolate_curve`             | Compare log-discount interpolation schemes                                |
 | [joint_multi_curve_calibration](curves/joint_multi_curve_calibration/) | `joint_multi_curve_calibration` | Joint multi-curve calibration                                             |
 | [joint_basis_script](curves/joint_basis_script/)                       | `joint_basis_script`            | Joint tenor-basis calibration and quote DV01 against staged script refits  |
 | [nanoql_multi_curve](curves/nanoql_multi_curve/)                       | `nanoql_multi_curve`            | €STR discounting and Euribor 6M forecasting                               |
-| [overnight_future](curves/overnight_future/)                           | `overnight_future`              | Average and compounded settlement, script margin and AADET risk           |
-| [overnight_convexity](curves/overnight_convexity/)                     | `overnight_convexity`           | Hull-White futures convexity, script volatility fit and AADET quote risk  |
+| [overnight_future](curves/overnight_future/)                           | `overnight_future`              | Average and compounded settlement, script margin and AAD risk             |
+| [overnight_convexity](curves/overnight_convexity/)                     | `overnight_convexity`           | Hull-White futures convexity, script volatility fit and AAD quote risk    |
 | [quote_risk](curves/quote_risk/)                                       | `quote_risk`                    | Single-curve quote risk and coordinate reporting                          |
 | [strict_curve_routing](curves/strict_curve_routing/)                   | `strict_curve_routing`          | Explicit USD and EUR routes, script par spread and native AAD             |
 | [term_projection_keys](curves/term_projection_keys/)                   | `term_projection_keys`          | Two USD 3M indices, collateral agreements, script pricing and quote DV01   |
-| [meeting_turns](curves/meeting_turns/)                                 | `meeting_turns`                 | Meeting dates, year-end spreads and scripted AADET parameter risk         |
-| [meeting_turn_fit](curves/meeting_turn_fit/)                           | `meeting_turn_fit`              | Joint fit of meeting dates and temporary spreads with AADET quote risk    |
-| [rate_portfolio_pnl](curves/rate_portfolio_pnl/)                       | `rate_portfolio_pnl`            | Two closing marks, settlement cash and AADET quote attribution            |
-| [ccp_basis](curves/ccp_basis/)                                         | `ccp_basis`                     | Clearing basis, funding of initial margin and scripted AADET risk         |
+| [meeting_turns](curves/meeting_turns/)                                 | `meeting_turns`                 | Meeting dates, year-end spreads and scripted AAD parameter risk           |
+| [meeting_turn_fit](curves/meeting_turn_fit/)                           | `meeting_turn_fit`              | Joint fit of meeting dates and temporary spreads with AAD quote risk      |
+| [rate_portfolio_pnl](curves/rate_portfolio_pnl/)                       | `rate_portfolio_pnl`            | Two closing marks, settlement cash and AAD quote attribution              |
+| [ccp_basis](curves/ccp_basis/)                                         | `ccp_basis`                     | Clearing basis, funding of initial margin and scripted AAD risk           |
 | [quote_hedge](curves/quote_hedge/)                                     | `quote_hedge`                   | Bounded hedge quantities and residual DV01 from scripted coupons          |
 | [underdetermined](curves/underdetermined/)                             | `underdetermined`               | Yield-curve calibration with underdetermined search                       |
-| [asset_collateral](curves/asset_collateral/)                           | `asset_collateral`              | Single-asset collateral, delayed script payments and AADET sensitivities  |
-| [xccy_cash_collateral](curves/xccy_cash_collateral/)                   | `xccy_cash_collateral`          | Compare GBP and USD collateral with script payments and AADET deltas    |
-| [xccy_cash_switch](curves/xccy_cash_switch/)                           | `xccy_cash_switch`              | Scheduled collateral changes, FX forwards and four AADET curve risks      |
-| [xccy_rfr](curves/xccy_rfr/)                                           | `xccy_rfr`                      | Two overnight calendars, payment-date FX and scripted AADET sensitivities |
-| [xccy_rfr_reset](curves/xccy_rfr_reset/)                               | `xccy_rfr_reset`                | FX resets, overnight observation weights and AADET spot and spread risk |
-| [xccy_rfr_calibration](curves/xccy_rfr_calibration/)                   | `xccy_rfr_calibration`          | Fit foreign discounts and compare AADET quote risk with bump and refit |
+| [asset_collateral](curves/asset_collateral/)                           | `asset_collateral`              | Single-asset collateral, delayed script payments and AAD sensitivities    |
+| [xccy_cash_collateral](curves/xccy_cash_collateral/)                   | `xccy_cash_collateral`          | Compare GBP and USD collateral with script payments and AAD deltas      |
+| [xccy_cash_switch](curves/xccy_cash_switch/)                           | `xccy_cash_switch`              | Scheduled collateral changes, FX forwards and four AAD curve risks        |
+| [xccy_rfr](curves/xccy_rfr/)                                           | `xccy_rfr`                      | Two overnight calendars, payment-date FX and scripted AAD sensitivities   |
+| [xccy_rfr_reset](curves/xccy_rfr_reset/)                               | `xccy_rfr_reset`                | FX resets, overnight observation weights and AAD spot and spread risk   |
+| [xccy_rfr_calibration](curves/xccy_rfr_calibration/)                   | `xccy_rfr_calibration`          | Fit foreign discounts and compare AAD quote risk with bump and refit   |
 | [xccy_curve_calibration](curves/xccy_curve_calibration/)               | `xccy_curve_calibration`        | Staged cross-currency basis calibration                                   |
 | [xccy_mtm_calibration](curves/xccy_mtm_calibration/)                   | `xccy_mtm_calibration`          | Joint domestic, foreign and resettable cross-currency calibration         |
 | [xccy_mtm_principal](curves/xccy_mtm_principal/)                       | `xccy_mtm_principal`            | Rolling principal exchanges and native versus script PV                  |
@@ -86,7 +97,7 @@ Complex model construction, calibration and pricing with GSR, SLV and hybrid com
 | [dupire_quote_second_order](models/dupire_quote_second_order/) | `dupire_quote_second_order` | Fixed-plan European call PV, quote Vega, Volga and HVPs           |
 | [gsr_slv_calibration](models/gsr_slv_calibration/)              | `gsr_slv_calibration`       | Multi-factor GSR and stochastic-local-volatility calibration     |
 | [gsr_swap_swaption](models/gsr_swap_swaption/)                  | `gsr_swap_swaption`         | GSR swap and swaption pricing                                    |
-| [gsr_tenor_basis](models/gsr_tenor_basis/)                    | `gsr_tenor_basis`           | Stochastic tenor spreads, a variance quote and AADET risk        |
+| [gsr_tenor_basis](models/gsr_tenor_basis/)                    | `gsr_tenor_basis`           | Stochastic tenor spreads, a variance quote and AAD risk          |
 | [hybrid_script](models/hybrid_script/)                         | `dal_hybrid_script_example` | Hybrid model composition with scripted rate and exercise payoffs |
 
 ## Methods

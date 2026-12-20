@@ -340,7 +340,7 @@ namespace {
 
     void CheckRecording(size_t width, bool jit) {
         const AAD::EngineScope_ select(jit ? "JIT" : "AADET");
-        const auto mode = AAD::SetNumResultsForAAD(width > 0, width ? width : 1);
+        const auto mode = AAD::SetNumResultsForAAD(width > 0, std::max<size_t>(1, width));
         AAD::RecordingScope_ scope;
         AAD::Number_ x;
         scope.RegisterInput(x, 3.0);
@@ -351,7 +351,7 @@ namespace {
         for (size_t i = 0; i < AAD::BLOCK_SIZE + 3; ++i)
             z = z + x;
         scope.FinishRecording();
-        const size_t lanes = width ? width : 1;
+        const size_t lanes = std::max<size_t>(1, width);
         for (bool dense : {true, false}) {
             const auto seed = [&](size_t i) { return dense || i == lanes - 1 ? 1.0 + i : 0.0; };
             scope.ClearAdjoints();
@@ -561,6 +561,37 @@ TEST(AadEngineTest, TestProcessDefaultAndExceptionRestoration) {
     ASSERT_EQ(AAD::CurrentEngine(), original);
 }
 
+namespace {
+    void CheckChain(AAD::RecordingScope_& scope,
+                    const AAD::Number_& x,
+                    const AAD::Number_& factor,
+                    const AAD::Number_& bias,
+                    AAD::Number_& previous,
+                    AAD::Number_& root,
+                    bool aliasFactor,
+                    bool aliasBias,
+                    double weight) {
+        for (const auto* engine : {"AADET", "JIT"}) {
+            const AAD::EngineScope_ select(engine);
+            scope.ClearAdjoints();
+            AAD::NativeOperations_::SetSeed(previous, -weight, 0);
+            AAD::NativeOperations_::SetSeed(previous, 7.0, 6);
+            AAD::NativeOperations_::SetSeed(root, 1.0, 0);
+            AAD::NativeOperations_::SetSeed(root, -2.0, 7);
+            scope.Reverse();
+            ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(x, 0), 0.0);
+            ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(x, 6), 14.0);
+            ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(x, 7), -4.0 * weight);
+            ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(factor, 0), aliasFactor ? 0.0 : 2.0);
+            ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(bias, 0), aliasBias ? 0.0 : 1.0);
+            for (size_t i = 0; i < 8; ++i) {
+                ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(previous, i), 0.0);
+                ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(root, i), 0.0);
+            }
+        }
+    }
+} // namespace
+
 TEST(AadEngineTest, TestEightLaneChainUsesFinalAccumulatedPredecessor) {
     const auto mode = AAD::SetNumResultsForAAD(true, 8);
     for (bool aliasFactor : {false, true}) {
@@ -576,24 +607,7 @@ TEST(AadEngineTest, TestEightLaneChainUsesFinalAccumulatedPredecessor) {
             scope.FinishRecording();
             ASSERT_EQ(std::prev(AAD::Tape()->nodes_.End())->StoredEdges(), 1U);
             const double weight = (aliasFactor ? 4.0 : 3.0) + (aliasBias ? 1.0 : 0.0);
-            for (const auto* engine : {"AADET", "JIT"}) {
-                const AAD::EngineScope_ select(engine);
-                scope.ClearAdjoints();
-                AAD::NativeOperations_::SetSeed(previous, -weight, 0);
-                AAD::NativeOperations_::SetSeed(previous, 7.0, 6);
-                AAD::NativeOperations_::SetSeed(root, 1.0, 0);
-                AAD::NativeOperations_::SetSeed(root, -2.0, 7);
-                scope.Reverse();
-                ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(x, 0), 0.0);
-                ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(x, 6), 14.0);
-                ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(x, 7), -4.0 * weight);
-                ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(factor, 0), aliasFactor ? 0.0 : 2.0);
-                ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(bias, 0), aliasBias ? 0.0 : 1.0);
-                for (size_t i = 0; i < 8; ++i) {
-                    ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(previous, i), 0.0);
-                    ASSERT_DOUBLE_EQ(AAD::NativeOperations_::ReadAdjoint(root, i), 0.0);
-                }
-            }
+            CheckChain(scope, x, factor, bias, previous, root, aliasFactor, aliasBias, weight);
         }
     }
 }
@@ -671,6 +685,21 @@ TEST(AadEngineTest, TestNonFiniteDerivativeLeavesUnseededLanesClear) {
     }
 }
 
+namespace {
+    void
+    CheckSingularLanes(size_t width, bool first, const AAD::Number_& x, const AAD::Number_& y, const AAD::Number_& bias, const AAD::Number_& root) {
+        for (size_t i = 0; i < width; ++i) {
+            const bool active = i + 1 == width;
+            const double singular = AAD::NativeOperations_::ReadAdjoint(first ? x : y, i);
+            ASSERT_EQ(singular, active ? std::numeric_limits<double>::infinity() : 0.0);
+            ASSERT_EQ(AAD::NativeOperations_::ReadAdjoint(first ? y : x, i), 0.0);
+            ASSERT_EQ(AAD::NativeOperations_::ReadAdjoint(bias, i), active ? 1.0 : 0.0);
+            ASSERT_EQ(AAD::NativeOperations_::ReadAdjoint(root, i), 0.0);
+            ASSERT_FALSE(std::signbit(AAD::NativeOperations_::ReadAdjoint(root, i)));
+        }
+    }
+} // namespace
+
 TEST(AadEngineTest, TestVectorWeightedSumSkipsZeroLanesForEitherSingularWeight) {
     for (size_t width : {4U, 8U, 16U}) {
         const auto mode = AAD::SetNumResultsForAAD(true, width);
@@ -696,15 +725,7 @@ TEST(AadEngineTest, TestVectorWeightedSumSkipsZeroLanesForEitherSingularWeight) 
                 const auto before = AAD::SweepStatistics();
                 scope.Reverse();
                 CheckSweep(before, jit);
-                for (size_t i = 0; i < width; ++i) {
-                    const bool active = i + 1 == width;
-                    const double singular = AAD::NativeOperations_::ReadAdjoint(first ? x : y, i);
-                    ASSERT_EQ(singular, active ? std::numeric_limits<double>::infinity() : 0.0);
-                    ASSERT_EQ(AAD::NativeOperations_::ReadAdjoint(first ? y : x, i), 0.0);
-                    ASSERT_EQ(AAD::NativeOperations_::ReadAdjoint(bias, i), active ? 1.0 : 0.0);
-                    ASSERT_EQ(AAD::NativeOperations_::ReadAdjoint(root, i), 0.0);
-                    ASSERT_FALSE(std::signbit(AAD::NativeOperations_::ReadAdjoint(root, i)));
-                }
+                CheckSingularLanes(width, first, x, y, bias, root);
             }
         }
     }

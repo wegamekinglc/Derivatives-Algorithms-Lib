@@ -14,6 +14,18 @@ using namespace Dal;
 using namespace Dal::JitStudy;
 using namespace Dal::JitStudy::Mc;
 
+TEST(ScriptJitTest, TestAadetIgnoresJitDefault) {
+    const auto today = XGLOBAL::SetEvaluationDateInScope(Date_(2024, 1, 2));
+    const AAD::EngineScope_ requested("JIT");
+    const Contract_ contract("asian");
+    const auto before = AAD::SweepStatistics();
+    MakeAadet(contract, MARKET, 1).evaluate_(0, 5, 0);
+    const auto after = AAD::SweepStatistics();
+    ASSERT_EQ(before.jit_, after.jit_);
+    ASSERT_GT(after.aadet_, before.aadet_);
+    ASSERT_EQ(AAD::CurrentEngine(), "JIT");
+}
+
 TEST(ScriptJitTest, TestCompiledContractsMatchSimulation) {
     const auto today = XGLOBAL::SetEvaluationDateInScope(Date_(2024, 1, 2));
     const std::set<std::string_view> names(PRODUCTS.begin(), PRODUCTS.end());

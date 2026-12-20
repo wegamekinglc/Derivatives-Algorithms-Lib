@@ -6,11 +6,19 @@ import json
 import os
 from pathlib import Path
 import shlex
-import subprocess
 from tempfile import TemporaryDirectory
 import time
 
 from measure import ENGINES, ORDERS, ROUNDS, SAMPLES, SOURCE, capture, digest, environment
+
+
+def link_command(build, suite, arm):
+    lines = capture("ninja", "-C", build, "-t", "commands", f"{suite}_{arm}").splitlines()
+    link = shlex.split(next(line for line in lines if f" -o {suite}/{suite}_{arm} " in line))
+    if link[:2] != [":", "&&"] or link[-2:] != ["&&", ":"]:
+        raise ValueError("Unexpected Ninja linker command")
+    link = [s for s in link[2:-2] if not s.startswith("-Wl,--dependency-file=")]
+    return link
 
 
 def commands(build, meta, arm, scratch):
@@ -20,11 +28,7 @@ def commands(build, meta, arm, scratch):
     compile_args = shlex.split(unit["command"])
     obj = str(scratch / f"{arm}.cpp.o")
     compile_args[compile_args.index("-o") + 1] = obj
-    lines = capture("ninja", "-C", build, "-t", "commands", f"{suite}_{arm}").splitlines()
-    link = shlex.split(next(line for line in lines if f" -o {suite}/{suite}_{arm} " in line))
-    if link[:2] != [":", "&&"] or link[-2:] != ["&&", ":"]:
-        raise ValueError("Unexpected Ninja linker command")
-    link = [s for s in link[2:-2] if not s.startswith("-Wl,--dependency-file=")]
+    link = link_command(build, suite, arm)
     exe = scratch / f"{suite}_{arm}"
     link[link.index("-o") + 1] = str(exe)
     # Each archive contains exactly the backend object. Keep the measured build untouched.
@@ -47,7 +51,7 @@ def run_lane(cpu, lane, build, meta, output):
                     for key, command in (("compile_ns", compile_args), ("link_ns", link)):
                         start = time.perf_counter_ns()
                         log = capture("taskset", "-c", str(cpu), "/usr/bin/time", "-f", "%M", *command,
-                                      cwd=build, env=env, stderr=subprocess.STDOUT)
+                                      cwd=build, env=env, merge_errors=True)
                         sample[key] = time.perf_counter_ns() - start
                         sample[key + "_log"] = log
                         peak = max(peak, int(log.splitlines()[-1]))

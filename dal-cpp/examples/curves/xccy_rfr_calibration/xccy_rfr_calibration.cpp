@@ -94,8 +94,8 @@ namespace {
         REQUIRE(std::abs(AAD::Value(pv) - native) < 1.e-6, "Replayed RFR PV differs from native PV");
         std::cout << (trade.notionalMode_ == XccyNotionalMode_::Value_::FIXED ? "\nFixed principal    " : "\nMark to market     ")
                   << Date::ToString(trade.domestic_.boundaries_.front()) << " to " << Date::ToString(trade.domestic_.boundaries_.back())
-                  << "    Native USD " << ExampleFloat(native, 6) << "    Bytecode AADET USD " << ExampleFloat(AAD::Value(pv), 6) << '\n'
-                  << "Pillar                AADET USD/bp            Refit USD/bp\n"
+                  << "    Native USD " << ExampleFloat(native, 6) << "    Bytecode AAD USD " << ExampleFloat(AAD::Value(pv), 6) << '\n'
+                  << "Pillar                  AAD USD/bp            Refit USD/bp\n"
                   << std::string(58, '-') << '\n';
         for (size_t i = 0; i < quotes.size(); ++i) {
             const double risk = AAD::AdjointValue(inputs[i]) * 1.e-4;

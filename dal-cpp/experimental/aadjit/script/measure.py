@@ -8,7 +8,8 @@ import math
 import os
 from pathlib import Path
 import platform
-import subprocess
+import shutil
+import subprocess  # nosec B404
 import time
 
 SOURCE = Path(__file__).resolve().parent
@@ -23,8 +24,30 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def capture(*args, **kw):
-    return subprocess.check_output(args, text=True, **kw)
+def capture(*args, env=None, cwd=None, merge_errors=False):
+    program = Path(args[0])
+    if not program.is_absolute():
+        if str(program) not in {"git", "taskset", "ctest", "ninja", "cmake"}:
+            raise ValueError(f"Unknown study tool {program}")
+        program = Path(shutil.which(str(program)) or "").resolve()
+    if not program.is_file() or not os.access(program, os.X_OK):
+        raise ValueError(f"Missing executable {program}")
+    # The user selects a trusted build. Pass its tools and study binaries as argv.
+    command = [str(program), *args[1:]]
+    errors = subprocess.STDOUT if merge_errors else None
+    return subprocess.check_output(command, cwd=cwd, env=env, text=True, stderr=errors, shell=False)  # nosec B603  # nosemgrep
+
+
+def compiler_path(cache):
+    return next(row.split("=", 1)[1] for row in cache if row.startswith("CMAKE_CXX_COMPILER:"))
+
+
+def cpu_model():
+    return next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name"))
+
+
+def file_hashes(files):
+    return {str(p): digest(p) for p in files}
 
 
 def environment(build, suite="script"):
@@ -45,12 +68,12 @@ def environment(build, suite="script"):
     binaries = {arm: digest(build / suite / f"{suite}_{arm}") for arm in ENGINES}
     commands = [row for row in json.loads((build / "compile_commands.json").read_text())
                 if Path(row["file"]).parent == source]
-    compiler = next(row.split("=", 1)[1] for row in cache if row.startswith("CMAKE_CXX_COMPILER:"))
+    compiler = compiler_path(cache)
     return dict(suite=suite, revision=capture("git", "-C", SOURCE, "rev-parse", "HEAD").strip(),
-                sources={str(p): digest(p) for p in files}, binaries=binaries, commands=commands,
-                libraries={str(p): digest(p) for p in libraries},
+                sources=file_hashes(files), binaries=binaries, commands=commands,
+                libraries=file_hashes(libraries),
                 compiler=capture(compiler, "--version").splitlines()[0], kernel=platform.release(),
-                cpu=next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name")),
+                cpu=cpu_model(),
                 affinity=sorted(os.sched_getaffinity(0)), build=str(build))
 
 
@@ -68,6 +91,26 @@ def sample(build, case, paths, threads, cpus, arm, suite):
     return raw, row
 
 
+def check_outputs(triple, reference, output, suite, case):
+    for arm in ENGINES:
+        row = triple[arm]
+        for actual, expected in zip(row["result"], reference["aadet"]["result"]):
+            if abs(actual - expected) > 2e-10 * max(1.0, abs(actual), abs(expected)):
+                raise ValueError(f"PV or Greek mismatch {output} {arm} {actual} vs {expected}")
+        if row["steps"] != reference["aadet"]["steps"]:
+            raise ValueError("Inconsistent simulation dimensions")
+        if suite == "extended" and (row["training_ns"] > 0) != case.startswith("berm"):
+            raise ValueError("Unexpected LSMC training measurement")
+
+
+def check_memory(reference, triple, threads):
+    code = reference["jit"]["code_bytes"]
+    workspace = reference["jit"]["used_bytes"] - code
+    if (code <= 0 or workspace <= 0 or triple["jit"]["code_bytes"] != code or
+            triple["jit"]["used_bytes"] != code + threads * workspace):
+        raise ValueError("Expected one JIT program and separate workspaces")
+
+
 def collect(build, output, cpus, case, paths, suite):
     rows = []
     reference = None
@@ -83,23 +126,21 @@ def collect(build, output, cpus, case, paths, suite):
                 triple[arm] = row
             if reference is None:
                 reference = triple
-            for arm in ENGINES:
-                row = triple[arm]
-                for actual, expected in zip(row["result"], reference["aadet"]["result"]):
-                    if abs(actual - expected) > 2e-10 * max(1.0, abs(actual), abs(expected)):
-                        raise ValueError(f"PV or Greek mismatch {output} {arm} {actual} vs {expected}")
-                if row["steps"] != reference["aadet"]["steps"]:
-                    raise ValueError("Inconsistent simulation dimensions")
-                if suite == "extended" and (row["training_ns"] > 0) != case.startswith("berm"):
-                    raise ValueError("Unexpected LSMC training measurement")
-            code = reference["jit"]["code_bytes"]
-            workspace = reference["jit"]["used_bytes"] - code
-            if (code <= 0 or workspace <= 0 or triple["jit"]["code_bytes"] != code or
-                    triple["jit"]["used_bytes"] != code + threads * workspace):
-                raise ValueError("Expected one JIT program and separate workspaces")
+            check_outputs(triple, reference, output, suite, case)
+            check_memory(reference, triple, threads)
             rows.append(dict(index=i, threads=threads, engines=triple, load=os.getloadavg()))
         orders = orders[1:] + orders[:1]
     return rows
+
+
+def run_tests(build, suite, cpus):
+    pattern = "^(AadJitTest|ScriptJitTest|ExtendedJitTest)" if suite == "extended" else "^(AadJitTest|ScriptJitTest)"
+    tests = capture("ctest", "--test-dir", build, "-R", pattern, "-V", "--no-tests=error")
+    if suite == "extended":
+        for threads in (1, 8):
+            tests += capture("taskset", "-c", ",".join(map(str, cpus[:threads])),
+                             build / "extended/extended_jit_tests", env=dict(os.environ, DAL_NUM_THREADS=str(threads)))
+    return tests
 
 
 def main():
@@ -119,12 +160,7 @@ def main():
         raise ValueError("Expected at least ten distinct products")
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "environment.json").write_text(json.dumps(before, indent=2))
-    pattern = "^(AadJitTest|ScriptJitTest|ExtendedJitTest)" if suite == "extended" else "^(AadJitTest|ScriptJitTest)"
-    tests = capture("ctest", "--test-dir", build, "-R", pattern, "-V", "--no-tests=error")
-    if suite == "extended":
-        for threads in (1, 8):
-            tests += capture("taskset", "-c", ",".join(map(str, cpus[:threads])),
-                             build / "extended/extended_jit_tests", env=dict(os.environ, DAL_NUM_THREADS=str(threads)))
+    tests = run_tests(build, suite, cpus)
     (args.output / "tests.txt").write_text(tests)
     jobs = [(c, 16384) for c in cases]
     if suite == "script":

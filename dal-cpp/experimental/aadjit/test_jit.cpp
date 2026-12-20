@@ -8,6 +8,17 @@
 
 using namespace Dal::JitStudy;
 
+TEST(AadJitTest, TestAadetIgnoresJitDefault) {
+    const Dal::AAD::EngineScope_ requested("JIT");
+    Aadet_ engine(12);
+    const auto before = Dal::AAD::SweepStatistics();
+    engine.Evaluate(MARKET, Normals(5, 12));
+    const auto after = Dal::AAD::SweepStatistics();
+    ASSERT_EQ(before.jit_, after.jit_);
+    ASSERT_GT(after.aadet_, before.aadet_);
+    ASSERT_EQ(Dal::AAD::CurrentEngine(), "JIT");
+}
+
 TEST(AadJitTest, TestSingleObservationAnalyticGreeks) {
     const Inputs_ inputs{100.0, 0.2, 0.03, 0.01};
     const double terminal = 100.0 * std::exp(0.2);

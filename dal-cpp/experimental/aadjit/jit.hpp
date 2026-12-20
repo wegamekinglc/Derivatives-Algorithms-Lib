@@ -46,11 +46,8 @@ namespace Dal::JitStudy {
             }
         }
 
-        void Forward(size_t output, const Node_& node) {
-            Load(ymm0, node.left_);
-            if (node.op_ != Op_::EXP && node.op_ != Op_::LOG && node.op_ != Op_::LEAF)
-                Load(ymm1, node.right_);
-            switch (node.op_) {
+        void Binary(Op_ op) {
+            switch (op) {
             case Op_::ADD:
                 vaddpd(ymm0, ymm0, ymm1);
                 break;
@@ -59,8 +56,6 @@ namespace Dal::JitStudy {
                 break;
             case Op_::MUL:
                 vmulpd(ymm0, ymm0, ymm1);
-                break;
-            case Op_::LEAF:
                 break;
             case Op_::DIV:
                 vdivpd(ymm0, ymm0, ymm1);
@@ -71,6 +66,16 @@ namespace Dal::JitStudy {
             case Op_::SCRIPT_MIN:
                 vminpd(ymm0, ymm1, ymm0);
                 break;
+            default:
+                throw std::logic_error("Unsupported operation in the recorded payoff");
+            }
+        }
+
+        void Forward(size_t output, const Node_& node) {
+            Load(ymm0, node.left_);
+            switch (node.op_) {
+            case Op_::LEAF:
+                break;
             case Op_::EXP:
             case Op_::LOG:
                 mov(rax, reinterpret_cast<uintptr_t>(node.op_ == Op_::EXP ? &Unary<false> : &Unary<true>));
@@ -79,12 +84,62 @@ namespace Dal::JitStudy {
             case Op_::MAX:
                 if (node.right_.slot_ != LITERAL || node.right_.literal_ != 0.0)
                     throw std::logic_error("Only the positive part is supported");
+                Load(ymm1, node.right_);
                 vmaxpd(ymm0, ymm0, ymm1);
                 break;
             default:
-                throw std::logic_error("Unsupported operation in the recorded payoff");
+                Load(ymm1, node.right_);
+                Binary(node.op_);
             }
             vmovupd(Slot(output), ymm0);
+        }
+
+        void Extremum(const Node_& node, bool right) {
+            // DAL script extrema select the left argument on ties.
+            Load(ymm1, node.left_);
+            Load(ymm2, node.right_);
+            if (node.op_ == Op_::SCRIPT_MAX)
+                vcmppd(ymm1, ymm1, ymm2, right ? _CMP_LT_OQ : _CMP_GE_OQ);
+            else
+                vcmppd(ymm1, ymm1, ymm2, right ? _CMP_GT_OQ : _CMP_LE_OQ);
+            vandpd(ymm1, ymm0, ymm1);
+        }
+
+        void Quotient(size_t output, const Node_& node, bool right) {
+            Load(ymm1, node.op_ == Op_::DIV ? node.right_ : node.left_);
+            vdivpd(ymm1, ymm0, ymm1);
+            if (right) {
+                vmulpd(ymm1, ymm1, Slot(output));
+                vxorpd(ymm2, ymm2, ymm2);
+                vsubpd(ymm1, ymm2, ymm1);
+            }
+        }
+
+        void SimplePartial(size_t output, const Node_& node, bool right) {
+            if (node.op_ == Op_::EXP) {
+                vmulpd(ymm1, ymm0, Slot(output));
+            } else if (node.op_ == Op_::MAX) {
+                vxorpd(ymm1, ymm1, ymm1);
+                vcmppd(ymm1, ymm1, Slot(output), _CMP_LT_OQ);
+                vandpd(ymm1, ymm0, ymm1);
+            } else if (node.op_ == Op_::SUB && right) {
+                vxorpd(ymm1, ymm1, ymm1);
+                vsubpd(ymm1, ymm1, ymm0);
+            } else {
+                vmovapd(ymm1, ymm0);
+            }
+        }
+
+        void Partial(size_t output, const Node_& node, bool right) {
+            if (node.op_ == Op_::MUL) {
+                Load(ymm1, right ? node.left_ : node.right_);
+                vmulpd(ymm1, ymm0, ymm1);
+            } else if (node.op_ == Op_::DIV || node.op_ == Op_::LOG)
+                Quotient(output, node, right);
+            else if (node.op_ == Op_::SCRIPT_MAX || node.op_ == Op_::SCRIPT_MIN)
+                Extremum(node, right);
+            else
+                SimplePartial(output, node, right);
         }
 
         void Reverse(size_t output, const Node_& node, std::vector<bool>* written) {
@@ -94,38 +149,7 @@ namespace Dal::JitStudy {
                 if (target == LITERAL || (target >= MARKET.size() && target < MARKET.size() + steps_))
                     continue;
                 const auto destination = Slot(slots_ + target);
-                if (node.op_ == Op_::MUL) {
-                    Load(ymm1, right ? node.left_ : node.right_);
-                    vmulpd(ymm1, ymm0, ymm1);
-                } else if (node.op_ == Op_::DIV || node.op_ == Op_::LOG) {
-                    Load(ymm1, node.op_ == Op_::DIV ? node.right_ : node.left_);
-                    vdivpd(ymm1, ymm0, ymm1);
-                    if (right) {
-                        vmulpd(ymm1, ymm1, Slot(output));
-                        vxorpd(ymm2, ymm2, ymm2);
-                        vsubpd(ymm1, ymm2, ymm1);
-                    }
-                } else if (node.op_ == Op_::SCRIPT_MAX || node.op_ == Op_::SCRIPT_MIN) {
-                    // DAL script extrema select the left argument on ties.
-                    Load(ymm1, node.left_);
-                    Load(ymm2, node.right_);
-                    if (node.op_ == Op_::SCRIPT_MAX)
-                        vcmppd(ymm1, ymm1, ymm2, right ? _CMP_LT_OQ : _CMP_GE_OQ);
-                    else
-                        vcmppd(ymm1, ymm1, ymm2, right ? _CMP_GT_OQ : _CMP_LE_OQ);
-                    vandpd(ymm1, ymm0, ymm1);
-                } else if (node.op_ == Op_::EXP) {
-                    vmulpd(ymm1, ymm0, Slot(output));
-                } else if (node.op_ == Op_::MAX) {
-                    vxorpd(ymm1, ymm1, ymm1);
-                    vcmppd(ymm1, ymm1, Slot(output), _CMP_LT_OQ);
-                    vandpd(ymm1, ymm0, ymm1);
-                } else if (node.op_ == Op_::SUB && right) {
-                    vxorpd(ymm1, ymm1, ymm1);
-                    vsubpd(ymm1, ymm1, ymm0);
-                } else {
-                    vmovapd(ymm1, ymm0);
-                }
+                Partial(output, node, right);
                 // The first contribution overwrites the previous batch's adjoint.
                 if ((*written)[target])
                     vaddpd(ymm1, ymm1, destination);

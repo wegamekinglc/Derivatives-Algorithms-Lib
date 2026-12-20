@@ -1,6 +1,7 @@
 #pragma once
 
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/statistics.hpp>
 
 #include "workload.hpp"
@@ -17,6 +18,7 @@ namespace Dal::JitStudy {
         Aadet_& operator=(const Aadet_&) = delete;
 
         Result_ Evaluate(const Inputs_& inputs, const std::vector<double>& shocks) {
+            const AAD::EngineScope_ selected("AADET");
             const size_t count = Paths(steps_, shocks);
             Rewind(*tape_);
             std::array<AAD::Number_, 4> x;

@@ -257,8 +257,10 @@ namespace Dal::AAD {
                 for (;;) {
                     const bool final = block == propagateTo.currBlock_;
                     const auto first = final ? propagateTo.currSpace_ : block->begin();
-                    if (first != last)
-                        sweep(std::addressof(*first), std::addressof(*first) + (last - first), tape.numAdj_);
+                    if (first != last) {
+                        TapNode_* const nodes = std::addressof(*first);
+                        sweep(nodes, nodes + (last - first), tape.numAdj_);
+                    }
                     if (final)
                         return;
                     last = (--block)->end();

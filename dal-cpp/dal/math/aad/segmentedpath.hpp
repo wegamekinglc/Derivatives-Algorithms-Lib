@@ -242,6 +242,10 @@ namespace Dal::AAD {
             return stateSeeds;
         }
 
+        inline bool CanSkipUnconnectedZeros(size_t inputs) {
+            return CaptureEngine().jit_ && JitAvailable() && inputs <= BLOCK_SIZE && Tape()->nodes_.OccupiedSlots() == inputs + 1;
+        }
+
         template <class Kernel_>
         inline Targets_ Recompute(const Kernel_& path,
                                   const SegmentedPathDimensions_& dimensions,
@@ -258,7 +262,7 @@ namespace Dal::AAD {
             Number_ contribution(0.0);
             const size_t inputs = state.size() + parameters.size();
             const auto* prefix = &*Tape()->nodes_.Begin();
-            const bool skipZeros = CaptureEngine().jit_ && JitAvailable() && inputs <= BLOCK_SIZE && Tape()->nodes_.OccupiedSlots() == inputs + 1;
+            const bool skipZeros = CanSkipUnconnectedZeros(inputs);
             for (size_t step = first; step < end; ++step) {
                 auto next = kernel.Advance(step, state, parameters, drivers);
                 RequireTransition(next, dimensions, step);

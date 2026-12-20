@@ -33,18 +33,22 @@ namespace Dal::AAD {
                         for (size_t j = 0; j <= k; ++j)
                             bind(step.lower_(k, j));
                 }
-                for (const auto& bond : model.bonds_[i]) {
-                    bind(bond.intercept_);
-                    for (const auto& loading : bond.loading_)
-                        bind(loading);
-                }
-                for (const auto& request : model.observations_[i]) {
-                    if (const auto* f = std::get_if<typename GSR_<T_>::LiborObservation_>(&request))
-                        bind(f->scale_);
-                    else if (const auto* swap = std::get_if<typename GSR_<T_>::SwapObservation_>(&request))
-                        for (const auto& coupon : swap->floating_)
-                            bind(coupon.fixing_.scale_);
-                }
+                VisitObservations(model, i, bind);
+            }
+        }
+
+        template <class T_, class F_> static void VisitObservations(const GSR_<T_>& model, size_t i, const F_& bind) {
+            for (const auto& bond : model.bonds_[i]) {
+                bind(bond.intercept_);
+                for (const auto& loading : bond.loading_)
+                    bind(loading);
+            }
+            for (const auto& request : model.observations_[i]) {
+                if (const auto* f = std::get_if<typename GSR_<T_>::LiborObservation_>(&request))
+                    bind(f->scale_);
+                else if (const auto* swap = std::get_if<typename GSR_<T_>::SwapObservation_>(&request))
+                    for (const auto& coupon : swap->floating_)
+                        bind(coupon.fixing_.scale_);
             }
         }
 
@@ -130,8 +134,47 @@ namespace Dal::Script {
                 Graph_ graph_;
                 std::vector<Sample_> samples_;
 
+                using Access_ = AAD::GsrJitAccess_;
+
+                template <class F_> Values_ BondPrices(const AAD::GSR_<double>& model, size_t i, const Values_& state, const F_& bind) {
+                    Values_ prices;
+                    for (const auto& bond : Access_::Bonds(model, i)) {
+                        auto exponent = bind(bond.intercept_);
+                        for (size_t j = 0; j < state.size(); ++j)
+                            exponent = exponent - bind(bond.loading_[j]) * state[j];
+                        prices.push_back(AAD::Jit::Exp(exponent));
+                        graph_.guards_.denominators_.push_back(prices.back().slot_);
+                    }
+                    return prices;
+                }
+
+                template <class F_>
+                void Observe(const AAD::GSR_<double>& model, size_t i, const Values_& prices, Scalar_ zero, const F_& bind, Sample_* sample) {
+                    const auto price = [&](const auto& bond) { return prices.at(bond.index_); };
+                    const auto libor = [&](const Access_::Libor_& f) {
+                        return (bind(f.scale_) * price(f.start_) / price(f.end_) - 1.0) / f.accrual_;
+                    };
+                    for (const auto& request : Access_::Observations(model, i)) {
+                        if (const auto* df = std::get_if<Access_::Discount_>(&request))
+                            sample->observations_.push_back(price(df->end_) / price(df->start_));
+                        else if (const auto* f = std::get_if<Access_::Libor_>(&request))
+                            sample->observations_.push_back(libor(*f));
+                        else {
+                            const auto& swap = std::get<Access_::Swap_>(request);
+                            auto annuity = zero, floating = zero;
+                            for (const auto& c : swap.fixed_)
+                                annuity = annuity + price(c.payment_) * c.accrual_;
+                            graph_.guards_.denominators_.push_back(annuity.slot_);
+                            for (const auto& c : swap.floating_)
+                                floating = floating + libor(c.fixing_) * c.accrual_ * price(c.payment_);
+                            sample->observations_.push_back(floating / annuity);
+                        }
+                    }
+                    for (const auto& bond : Access_::Discounts(model, i))
+                        sample->discounts_.push_back(price(bond));
+                }
+
                 void BuildRates(const AAD::GSR_<double>& model, const Vector_<>& coefficients, size_t constants) {
-                    using Access_ = AAD::GsrJitAccess_;
                     const size_t n = model.NumFactors();
                     graph_.active_ = coefficients.size() + constants;
                     Admit(graph_.Inputs() <= MAX_SLOTS, "GSR coefficient limit");
@@ -162,39 +205,66 @@ namespace Dal::Script {
                         }
                         Sample_ sample{{zero}, AAD::Jit::Exp(logNumeraire), {}, {}};
                         graph_.guards_.denominators_.push_back(sample.numeraire_.slot_);
-                        Values_ prices;
-                        for (const auto& bond : Access_::Bonds(model, i)) {
-                            auto exponent = bind(bond.intercept_);
-                            for (size_t j = 0; j < n; ++j)
-                                exponent = exponent - bind(bond.loading_[j]) * state[j];
-                            prices.push_back(AAD::Jit::Exp(exponent));
-                            graph_.guards_.denominators_.push_back(prices.back().slot_);
-                        }
-                        const auto price = [&](const auto& bond) { return prices.at(bond.index_); };
-                        const auto libor = [&](const Access_::Libor_& f) {
-                            return (bind(f.scale_) * price(f.start_) / price(f.end_) - 1.0) / f.accrual_;
-                        };
-                        for (const auto& request : Access_::Observations(model, i)) {
-                            if (const auto* df = std::get_if<Access_::Discount_>(&request))
-                                sample.observations_.push_back(price(df->end_) / price(df->start_));
-                            else if (const auto* f = std::get_if<Access_::Libor_>(&request))
-                                sample.observations_.push_back(libor(*f));
-                            else {
-                                const auto& swap = std::get<Access_::Swap_>(request);
-                                auto annuity = zero, floating = zero;
-                                for (const auto& c : swap.fixed_)
-                                    annuity = annuity + price(c.payment_) * c.accrual_;
-                                graph_.guards_.denominators_.push_back(annuity.slot_);
-                                for (const auto& c : swap.floating_)
-                                    floating = floating + libor(c.fixing_) * c.accrual_ * price(c.payment_);
-                                sample.observations_.push_back(floating / annuity);
-                            }
-                        }
-                        for (const auto& bond : Access_::Discounts(model, i))
-                            sample.discounts_.push_back(price(bond));
+                        const auto prices = BondPrices(model, i, state, bind);
+                        Observe(model, i, prices, zero, bind, &sample);
                         samples_.push_back(std::move(sample));
                     }
                     Admit(random == graph_.Inputs() && bound == coefficients.size(), "Inconsistent GSR path dimension");
+                }
+
+                struct Equity_ {
+                    Values_ initial_, logs_, vols_, drifts_;
+                };
+
+                Equity_ EquityInputs(bool single, Scalar_ rate) {
+                    Equity_ values;
+                    for (size_t i = 0; i < (single ? 1U : 2U); ++i) {
+                        values.initial_.push_back(graph_.Input(i * 3));
+                        values.logs_.push_back(AAD::Jit::Log(values.initial_.back()));
+                        const auto vol = graph_.Input(i * 3 + 1);
+                        values.vols_.push_back(vol);
+                        values.drifts_.push_back((rate - graph_.Input(single ? 3 : i * 3 + 2)) - vol * 0.5 * vol);
+                    }
+                    return values;
+                }
+
+                void BuildEquity(const Vector_<>& times, const CorrelatedBSModelData_* pair, Scalar_ rate) {
+                    const auto single = pair == nullptr;
+                    auto values = EquityInputs(single, rate);
+                    double l00 = 1.0, l10 = 0.0, l11 = 1.0;
+                    if (!single) {
+                        l00 = std::sqrt(pair->correlations_(0, 0));
+                        l10 = pair->correlations_(1, 0) / l00;
+                        l11 = std::sqrt(pair->correlations_(1, 1) - l10 * l10);
+                    }
+                    double previous = 0.0;
+                    size_t random = graph_.active_;
+                    for (double t : times) {
+                        const double dt = t - previous;
+                        Admit(ValidTime(t, dt), "Unsupported JIT timeline");
+                        Sample_ sample{values.initial_, AAD::Jit::Exp(rate * t), {}, {}};
+                        if (dt > 0.0) {
+                            const auto z = graph_.Input(random++);
+                            for (size_t i = 0; i < values.initial_.size(); ++i) {
+                                const auto shock = single ? z : CorrelatedDraw(i, z, l00, l10, l11, &random);
+                                values.logs_[i] = values.logs_[i] + (values.drifts_[i] * dt + (values.vols_[i] * std::sqrt(dt)) * shock);
+                                sample.spots_[i] = AAD::Jit::Exp(values.logs_[i]);
+                                graph_.guards_.spots_.push_back(sample.spots_[i].slot_);
+                            }
+                        }
+                        samples_.push_back(std::move(sample));
+                        previous = t;
+                    }
+                    Admit(random == graph_.Inputs(), "Inconsistent JIT path dimension");
+                }
+
+                bool ValidTime(double t, double dt) const { return dt > 0.0 || (samples_.empty() && t == 0.0); }
+                Scalar_ CorrelatedDraw(size_t i, Scalar_ z, double l00, double l10, double l11, size_t* random) {
+                    return i == 0 ? z * l00 : z * l10 + graph_.Input((*random)++) * l11;
+                }
+
+                static bool SupportedPair(const AAD::Model_<double>& model, const CorrelatedBSModelData_* pair) {
+                    return pair && pair->indices_.size() == 2 && typeid(model) == typeid(AAD::CorrelatedBlackScholes_<double>);
                 }
 
                 Path_(const AADBatchSettings_& settings,
@@ -210,44 +280,10 @@ namespace Dal::Script {
                     }
                     const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&data);
                     const bool single = typeid(model) == typeid(AAD::BlackScholes_<double>);
-                    Admit(single || (pair && pair->indices_.size() == 2 && typeid(model) == typeid(AAD::CorrelatedBlackScholes_<double>)),
-                          "Unsupported JIT model");
+                    Admit(single || SupportedPair(model, pair), "Unsupported JIT model");
                     Admit(settings.nParams_ == (single ? 4U : 7U) && graph_.Inputs() <= MAX_SLOTS && times.size() <= 512,
                           "Unsupported JIT dimensions");
-                    const auto rate = graph_.Input(single ? 2 : 6);
-                    Values_ initial, logs, vols, drifts;
-                    for (size_t i = 0; i < (single ? 1U : 2U); ++i) {
-                        initial.push_back(graph_.Input(i * 3));
-                        logs.push_back(AAD::Jit::Log(initial.back()));
-                        const auto vol = graph_.Input(i * 3 + 1);
-                        vols.push_back(vol);
-                        drifts.push_back((rate - graph_.Input(single ? 3 : i * 3 + 2)) - vol * 0.5 * vol);
-                    }
-                    double l00 = 1.0, l10 = 0.0, l11 = 1.0;
-                    if (!single) {
-                        l00 = std::sqrt(pair->correlations_(0, 0));
-                        l10 = pair->correlations_(1, 0) / l00;
-                        l11 = std::sqrt(pair->correlations_(1, 1) - l10 * l10);
-                    }
-                    double previous = 0.0;
-                    size_t random = graph_.active_;
-                    for (double t : times) {
-                        const double dt = t - previous;
-                        Admit(dt > 0.0 || (samples_.empty() && t == 0.0), "Unsupported JIT timeline");
-                        Sample_ sample{initial, AAD::Jit::Exp(rate * t), {}, {}};
-                        if (dt > 0.0) {
-                            const auto z = graph_.Input(random++);
-                            for (size_t i = 0; i < initial.size(); ++i) {
-                                const auto shock = single ? z : i == 0 ? z * l00 : z * l10 + graph_.Input(random++) * l11;
-                                logs[i] = logs[i] + (drifts[i] * dt + (vols[i] * std::sqrt(dt)) * shock);
-                                sample.spots_[i] = AAD::Jit::Exp(logs[i]);
-                                graph_.guards_.spots_.push_back(sample.spots_[i].slot_);
-                            }
-                        }
-                        samples_.push_back(std::move(sample));
-                        previous = t;
-                    }
-                    Admit(random == graph_.Inputs(), "Inconsistent JIT path dimension");
+                    BuildEquity(times, single ? nullptr : pair, graph_.Input(single ? 2 : 6));
                 }
             };
 
@@ -296,165 +332,239 @@ namespace Dal::Script {
                     return end;
                 }
 
-                void Lower(size_t pc, size_t end, State_* state, size_t depth = 0) {
-                    auto& stack = state->stack_;
-                    const auto next = [&]() {
-                        Admit(pc < end, "Truncated JIT instruction");
-                        return ops_[pc++];
-                    };
-                    const auto scalar = [&]() { return constants_[next()]; };
-                    const auto literal = [&]() { return path_->graph_.Literal(scalar()); };
-                    while (pc < end) {
-                        const int op = next();
-                        switch (op) {
-                        case Spot:
-                            stack.push_back(sample_.spots_[0]);
-                            break;
-                        case LoadObservation:
-                            stack.push_back(Observation(next()));
-                            break;
-                        case Const:
-                            stack.push_back(literal());
-                            break;
-                        case ConstVar:
-                            stack.push_back(path_->graph_.Input(path_->graph_.active_ - settings_.nConstVars_ + next()));
-                            break;
-                        case Var:
-                            stack.push_back(state->vars_.at(next()));
-                            break;
-                        case Assign:
-                            state->vars_.at(next()) = state->Pop();
-                            break;
-                        case AssignConst: {
-                            const auto x = literal();
-                            state->vars_.at(next()) = x;
-                            break;
-                        }
-                        case Pays:
-                        case PaysConst:
-                        case LsmcFuzzyPays:
-                        case LsmcFuzzyPaysConst: {
-                            const auto amount = (op == Pays || op == LsmcFuzzyPays) ? state->Pop() : literal();
-                            const auto slot = next();
-                            if (exercise_) {
-                                Admit(static_cast<size_t>(slot) == settings_.payoffIndex_, "Unsupported LSMC payment");
-                                payment_ = payment_ + amount;
-                            } else {
-                                auto& value = state->vars_.at(slot);
-                                value = value + amount / sample_.numeraire_;
-                            }
-                            break;
-                        }
-                        case PaysOn:
-                        case PaysOnConst: {
-                            Admit(!exercise_ && !sample_.discounts_.empty(), "Unsupported delayed payment");
-                            const auto amount = op == PaysOn ? state->Pop() : literal();
-                            const auto discount = sample_.discounts_.at(next());
-                            auto& value = state->vars_.at(next());
-                            value = value + amount * discount / sample_.numeraire_;
-                            break;
-                        }
-                        case LsmcFuzzyExercise:
-                            Admit(exercise_ && next() == 0, "Conditional exercise");
-                            intrinsic_ = state->Pop();
-                            break;
-                        case MultiAddConst: {
-                            const auto factor = scalar();
-                            stack.back() = stack.back() * factor + scalar();
-                            break;
-                        }
-                        case AddConst:
-                            stack.back() = stack.back() + scalar();
-                            break;
-                        case SubConst:
-                            stack.back() = stack.back() - scalar();
-                            break;
-                        case ConstSub:
-                            stack.back() = scalar() - stack.back();
-                            break;
-                        case MultiConst:
-                            stack.back() = stack.back() * scalar();
-                            break;
-                        case DivConst: {
-                            const auto divisor = scalar();
-                            Admit(divisor != 0.0, "Zero divisor");
-                            stack.back() = stack.back() / divisor;
-                            break;
-                        }
-                        case UMinus:
-                            stack.back() = zero_ - stack.back();
-                            break;
-                        case Min2Const:
-                            stack.back() = Min(stack.back(), literal());
-                            break;
-                        case Max2Const:
-                            stack.back() = Max(stack.back(), literal());
-                            break;
-                        case ConstMin2:
-                            stack.back() = Min(literal(), stack.back());
-                            break;
-                        case ConstMax2:
-                            stack.back() = Max(literal(), stack.back());
-                            break;
-                        case Add:
-                        case Sub:
-                        case Multi:
-                        case Div:
-                        case FuzzyAnd:
-                        case Max2:
-                        case Min2: {
-                            const auto b = state->Pop();
-                            if (op == Div)
-                                path_->graph_.guards_.denominators_.push_back(b.slot_);
-                            const auto kind = op == Add    ? Op_::ADD
-                                              : op == Sub  ? Op_::SUB
-                                              : op == Div  ? Op_::DIV
-                                              : op == Min2 ? Op_::MIN
-                                              : op == Max2 ? Op_::MAX
-                                                           : Op_::MUL;
-                            stack.back() = Binary(kind, stack.back(), b);
-                            break;
-                        }
-                        case FuzzySub:
-                        case FuzzySubConst:
-                        case FuzzyConstSub: {
-                            Admit(next() == FuzzyComp, "Unsupported JIT comparison");
-                            const int strike = next();
-                            const double eps = scalar();
-                            next();
-                            const double width = eps < 0.0 ? settings_.eps_ : eps;
-                            Admit(width > 0.0, "Invalid JIT smoothing width");
-                            const auto b = op == FuzzySub ? state->Pop() : path_->graph_.Literal(constants_[strike]);
-                            const auto diff = op == FuzzyConstSub ? b - stack.back() : stack.back() - b;
-                            stack.back() = Min(Max((diff + 0.5 * width) / width, zero_), one_);
-                            break;
-                        }
-                        case FuzzyNot:
-                            stack.back() = one_ - stack.back();
-                            break;
-                        case FuzzyIf:
-                            pc = Branch(pc - 1, state, depth);
-                            break;
-                        case VectorAppend:
-                            state->vectors_.at(next()).push_back(state->Pop());
-                            break;
-                        case VectorReduce: {
-                            const auto& values = state->vectors_.at(next());
-                            const auto kind = static_cast<NodeVectorReduce_::Kind_>(next());
-                            Admit(kind == NodeVectorReduce_::Kind_::Sum || (kind == NodeVectorReduce_::Kind_::Average && !values.empty()),
-                                  "Unsupported JIT vector reduction");
-                            auto sum = zero_;
-                            for (const auto& v : values)
-                                sum = sum + v;
-                            stack.push_back(kind == NodeVectorReduce_::Kind_::Average ? sum / static_cast<double>(values.size()) : sum);
-                            pc += 3;
-                            break;
-                        }
-                        default:
-                            throw Unsupported_{"Unsupported script instruction"};
-                        }
+                struct Cursor_ {
+                    EventProgram_& event_;
+                    size_t pc_, end_;
+
+                    int Next() {
+                        Admit(pc_ < end_, "Truncated JIT instruction");
+                        return event_.ops_[pc_++];
                     }
-                    Admit(pc == end && stack.empty(), "Unbalanced JIT event");
+                    double Scalar() { return event_.constants_[Next()]; }
+                    Scalar_ Literal() { return event_.path_->graph_.Literal(Scalar()); }
+                };
+
+                bool LoadOrAssign(int op, Cursor_* cursor, State_* state) {
+                    auto& stack = state->stack_;
+                    switch (op) {
+                    case Spot:
+                        stack.push_back(sample_.spots_[0]);
+                        return true;
+                    case LoadObservation:
+                        stack.push_back(Observation(cursor->Next()));
+                        return true;
+                    case Const:
+                        stack.push_back(cursor->Literal());
+                        return true;
+                    case ConstVar:
+                        stack.push_back(path_->graph_.Input(path_->graph_.active_ - settings_.nConstVars_ + cursor->Next()));
+                        return true;
+                    case Var:
+                        stack.push_back(state->vars_.at(cursor->Next()));
+                        return true;
+                    case Assign:
+                        state->vars_.at(cursor->Next()) = state->Pop();
+                        return true;
+                    case AssignConst: {
+                        const auto x = cursor->Literal();
+                        state->vars_.at(cursor->Next()) = x;
+                        return true;
+                    }
+                    default:
+                        return false;
+                    }
+                }
+
+                bool Pay(int op, Cursor_* cursor, State_* state) {
+                    switch (op) {
+                    case Pays:
+                    case PaysConst:
+                    case LsmcFuzzyPays:
+                    case LsmcFuzzyPaysConst: {
+                        const auto amount = (op == Pays || op == LsmcFuzzyPays) ? state->Pop() : cursor->Literal();
+                        const auto slot = cursor->Next();
+                        if (exercise_) {
+                            Admit(static_cast<size_t>(slot) == settings_.payoffIndex_, "Unsupported LSMC payment");
+                            payment_ = payment_ + amount;
+                        } else {
+                            auto& value = state->vars_.at(slot);
+                            value = value + amount / sample_.numeraire_;
+                        }
+                        return true;
+                    }
+                    default:
+                        return false;
+                    }
+                }
+
+                bool ExerciseOrDelay(int op, Cursor_* cursor, State_* state) {
+                    switch (op) {
+                    case PaysOn:
+                    case PaysOnConst: {
+                        Admit(!exercise_ && !sample_.discounts_.empty(), "Unsupported delayed payment");
+                        const auto amount = op == PaysOn ? state->Pop() : cursor->Literal();
+                        const auto discount = sample_.discounts_.at(cursor->Next());
+                        auto& value = state->vars_.at(cursor->Next());
+                        value = value + amount * discount / sample_.numeraire_;
+                        return true;
+                    }
+                    case LsmcFuzzyExercise:
+                        Admit(exercise_ && cursor->Next() == 0, "Conditional exercise");
+                        intrinsic_ = state->Pop();
+                        return true;
+                    default:
+                        return false;
+                    }
+                }
+
+                bool Arithmetic(int op, Cursor_* cursor, State_* state) {
+                    auto& stack = state->stack_;
+                    switch (op) {
+                    case MultiAddConst: {
+                        const auto factor = cursor->Scalar();
+                        stack.back() = stack.back() * factor + cursor->Scalar();
+                        return true;
+                    }
+                    case AddConst:
+                        stack.back() = stack.back() + cursor->Scalar();
+                        return true;
+                    case SubConst:
+                        stack.back() = stack.back() - cursor->Scalar();
+                        return true;
+                    case ConstSub:
+                        stack.back() = cursor->Scalar() - stack.back();
+                        return true;
+                    case MultiConst:
+                        stack.back() = stack.back() * cursor->Scalar();
+                        return true;
+                    case DivConst: {
+                        const auto divisor = cursor->Scalar();
+                        Admit(divisor != 0.0, "Zero divisor");
+                        stack.back() = stack.back() / divisor;
+                        return true;
+                    }
+                    default:
+                        return false;
+                    }
+                }
+
+                bool ExtremaAndNegation(int op, Cursor_* cursor, State_* state) {
+                    auto& stack = state->stack_;
+                    switch (op) {
+                    case UMinus:
+                        stack.back() = zero_ - stack.back();
+                        return true;
+                    case Min2Const:
+                        stack.back() = Min(stack.back(), cursor->Literal());
+                        return true;
+                    case Max2Const:
+                        stack.back() = Max(stack.back(), cursor->Literal());
+                        return true;
+                    case ConstMin2:
+                        stack.back() = Min(cursor->Literal(), stack.back());
+                        return true;
+                    case ConstMax2:
+                        stack.back() = Max(cursor->Literal(), stack.back());
+                        return true;
+                    case FuzzyNot:
+                        stack.back() = one_ - stack.back();
+                        return true;
+                    default:
+                        return false;
+                    }
+                }
+
+                static Op_ BinaryOp(int op) {
+                    switch (op) {
+                    case Add:
+                        return Op_::ADD;
+                    case Sub:
+                        return Op_::SUB;
+                    case Div:
+                        return Op_::DIV;
+                    case Min2:
+                        return Op_::MIN;
+                    case Max2:
+                        return Op_::MAX;
+                    case Multi:
+                    case FuzzyAnd:
+                        return Op_::MUL;
+                    default:
+                        throw Unsupported_{"Unsupported script instruction"};
+                    }
+                }
+
+                void Combine(int op, State_* state) {
+                    const auto kind = BinaryOp(op);
+                    const auto b = state->Pop();
+                    if (kind == Op_::DIV)
+                        path_->graph_.guards_.denominators_.push_back(b.slot_);
+                    auto& a = state->stack_.back();
+                    a = Binary(kind, a, b);
+                }
+
+                void Compare(int op, Cursor_* cursor, State_* state) {
+                    auto& stack = state->stack_;
+                    Admit(cursor->Next() == FuzzyComp, "Unsupported JIT comparison");
+                    const int strike = cursor->Next();
+                    const double eps = cursor->Scalar();
+                    cursor->Next();
+                    const double width = eps < 0.0 ? settings_.eps_ : eps;
+                    Admit(width > 0.0, "Invalid JIT smoothing width");
+                    const auto b = op == FuzzySub ? state->Pop() : path_->graph_.Literal(constants_[strike]);
+                    const auto diff = op == FuzzyConstSub ? b - stack.back() : stack.back() - b;
+                    stack.back() = Min(Max((diff + 0.5 * width) / width, zero_), one_);
+                }
+
+                bool VectorOperation(int op, Cursor_* cursor, State_* state) {
+                    auto& stack = state->stack_;
+                    switch (op) {
+                    case VectorAppend:
+                        state->vectors_.at(cursor->Next()).push_back(state->Pop());
+                        return true;
+                    case VectorReduce: {
+                        const auto& values = state->vectors_.at(cursor->Next());
+                        const auto kind = static_cast<NodeVectorReduce_::Kind_>(cursor->Next());
+                        Admit(kind == NodeVectorReduce_::Kind_::Sum || (kind == NodeVectorReduce_::Kind_::Average && !values.empty()),
+                              "Unsupported JIT vector reduction");
+                        auto sum = zero_;
+                        for (const auto& v : values)
+                            sum = sum + v;
+                        stack.push_back(kind == NodeVectorReduce_::Kind_::Average ? sum / static_cast<double>(values.size()) : sum);
+                        cursor->pc_ += 3;
+                        return true;
+                    }
+                    default:
+                        return false;
+                    }
+                }
+
+                void Lower(size_t pc, size_t end, State_* state, size_t depth = 0) {
+                    Cursor_ cursor{*this, pc, end};
+                    while (cursor.pc_ < end) {
+                        const int op = cursor.Next();
+                        if (LoadOrAssign(op, &cursor, state) || Arithmetic(op, &cursor, state) || ExtremaAndNegation(op, &cursor, state))
+                            continue;
+                        LowerControl(op, &cursor, state, depth);
+                    }
+                    Admit(cursor.pc_ == end && state->stack_.empty(), "Unbalanced JIT event");
+                }
+
+                void LowerControl(int op, Cursor_* cursor, State_* state, size_t depth) {
+                    if (Pay(op, cursor, state) || ExerciseOrDelay(op, cursor, state) || VectorOperation(op, cursor, state))
+                        return;
+                    switch (op) {
+                    case FuzzyIf:
+                        cursor->pc_ = Branch(cursor->pc_ - 1, state, depth);
+                        break;
+                    case FuzzySub:
+                    case FuzzySubConst:
+                    case FuzzyConstSub:
+                        Compare(op, cursor, state);
+                        break;
+                    default:
+                        Combine(op, state);
+                    }
                 }
             };
 
@@ -473,6 +583,24 @@ namespace Dal::Script {
                 }
                 const auto d = Min(Max((h - continuation + 0.5 * width) / width, zero), one) * Min(Max(h / width, zero), one);
                 return d * h + (one - d) * hold;
+            }
+
+            Scalar_ ExerciseValue(const JitExercise_& exercise,
+                                  const Values_& pays,
+                                  const Values_& intrinsics,
+                                  const Values_& spots,
+                                  const Values_& numeraires,
+                                  Scalar_ zero) {
+                auto value = zero;
+                for (size_t i = pays.size(); i-- > 0;) {
+                    if (i + 1 < pays.size())
+                        value = value * (numeraires[i] / numeraires[i + 1]);
+                    value = value + pays[i];
+                    const size_t day = exercise.eventToExercise_[i];
+                    if (day != NO_OPERAND)
+                        value = Blend(spots[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day]);
+                }
+                return value / numeraires.front();
             }
 
             void Record(const ScriptProduct_& product,
@@ -506,16 +634,27 @@ namespace Dal::Script {
                     graph.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                     return;
                 }
-                auto value = zero;
-                for (size_t i = pays.size(); i-- > 0;) {
-                    if (i + 1 < pays.size())
-                        value = value * (numeraires[i] / numeraires[i + 1]);
-                    value = value + pays[i];
-                    const size_t day = exercise->eventToExercise_[i];
-                    if (day != NO_OPERAND)
-                        value = Blend(spots[i], intrinsics[i], value, exercise->fits_[day], exercise->widths_[day]);
+                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, spots, numeraires, zero).slot_;
+            }
+
+            FORCE_INLINE void FillLanes(const Graph_& graph, size_t lanes, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* space) {
+                for (size_t lane = 0; lane < lanes && random; ++lane) {
+                    random->FillNormal(draws);
+                    for (size_t k = 0; k < graph.normals_; ++k)
+                        space[graph.active_ + k][lane] = (*draws)[k];
                 }
-                graph.root_ = (value / numeraires.front()).slot_;
+                for (size_t lane = lanes; lane < 4; ++lane)
+                    for (size_t k = graph.active_; k < graph.Inputs(); ++k)
+                        space[k][lane] = space[k][0];
+            }
+
+            FORCE_INLINE void SumLanes(size_t count, size_t lanes, const AAD::Jit::Pack_* adjoints, Vector_<>* risks) {
+                for (size_t i = 0; i < count; ++i) {
+                    double sum = (*risks)[i];
+                    for (size_t lane = 0; lane < lanes; ++lane)
+                        sum += adjoints[i][lane];
+                    (*risks)[i] = sum;
+                }
             }
 
             void Evaluate(const Path_& path,
@@ -547,24 +686,12 @@ namespace Dal::Script {
                             random->SkipNormalTo(offset + batch.firstPath_);
                         for (size_t p = 0; p < batch.pathCount_; p += 4) {
                             const size_t lanes = std::min<size_t>(4, batch.pathCount_ - p);
-                            for (size_t lane = 0; lane < lanes && random; ++lane) {
-                                random->FillNormal(&draws);
-                                for (size_t k = 0; k < graph.normals_; ++k)
-                                    space[graph.active_ + k][lane] = draws[k];
-                            }
-                            for (size_t lane = lanes; lane < 4; ++lane)
-                                for (size_t k = graph.active_; k < graph.Inputs(); ++k)
-                                    space[k][lane] = space[k][0];
+                            FillLanes(graph, lanes, random.get(), &draws, space.data());
                             kernel.run_(space.data());
                             kernel.Validate(space.data(), lanes);
                             for (size_t lane = 0; lane < lanes; ++lane)
                                 total += space[kernel.payoff_][lane];
-                            for (size_t i = 0; i < graph.active_; ++i) {
-                                double sum = risks[i];
-                                for (size_t lane = 0; lane < lanes; ++lane)
-                                    sum += adjoints[i][lane];
-                                risks[i] = sum;
-                            }
+                            SumLanes(graph.active_, lanes, adjoints, &risks);
                         }
                         values->aggregated_ = total;
                         for (size_t i = 0; i < graph.active_; ++i) {
@@ -579,6 +706,41 @@ namespace Dal::Script {
                         result->risks_[i] += partial.risks_[i];
                 });
             }
+
+            bool SupportsExercise(const PreparedScript_& prepared, const AAD::Model_<double>& model) {
+                const auto& s = prepared.Simulation();
+                return !s.lsmcRqmcReplicates_ && !s.lsmcTrainingMemoryMb_ && s.rsg_ == "sobol" && prepared.Plan().RegressionFeatures().empty() &&
+                       typeid(model) == typeid(AAD::BlackScholes_<double>);
+            }
+
+            Vector_<> BindCoefficients(const AAD::GSR_<double>* rates, size_t dates) {
+                Vector_<> inputs;
+                if (rates) {
+                    Admit(dates <= 512, "Unsupported GSR timeline");
+                    AAD::GsrJitAccess_::Visit(*rates, [&](double x) {
+                        Admit(inputs.size() < MAX_SLOTS, "GSR coefficient limit");
+                        inputs.push_back(x);
+                    });
+                }
+                return inputs;
+            }
+
+            void CheckPath(const ScriptProduct_& product,
+                           const PreparedScript_* prepared,
+                           const AAD::Model_<double>& model,
+                           const ScriptCompiled_* program,
+                           const AADBatchSettings_& settings,
+                           const JitExercise_* exercise) {
+                Admit(JitAvailable(), "Native JIT unavailable");
+                Admit(program != nullptr, "Tree evaluation");
+                // The raw API shares its exact reduction order with direct batch collectors.
+                Admit(prepared != nullptr, "Raw script collector order");
+                Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
+                Admit(settings.rsg_ != "irn", "Unsupported JIT settings");
+                Admit(product.PastEvents().empty(), "Historical replay");
+                if (exercise)
+                    Admit(SupportsExercise(*prepared, model), "Unsupported LSMC policy");
+            }
         } // namespace
 
         bool TryJit(const ScriptProduct_& product,
@@ -591,30 +753,11 @@ namespace Dal::Script {
                     const JitExercise_* exercise) {
             using namespace AAD::Jit;
             try {
-                Admit(JitAvailable(), "Native JIT unavailable");
-                Admit(program != nullptr, "Tree evaluation");
-                // The raw API shares its exact reduction order with direct batch collectors.
-                Admit(prepared != nullptr, "Raw script collector order");
-                Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
-                Admit(settings.rsg_ != "irn", "Unsupported JIT settings");
-                Admit(product.PastEvents().empty(), "Historical replay");
-                if (exercise) {
-                    const auto& s = prepared->Simulation();
-                    Admit(!s.lsmcRqmcReplicates_ && !s.lsmcTrainingMemoryMb_ && s.rsg_ == "sobol" && prepared->Plan().RegressionFeatures().empty() &&
-                              typeid(model) == typeid(AAD::BlackScholes_<double>),
-                          "Unsupported LSMC policy");
-                }
+                CheckPath(product, prepared, model, program, settings, exercise);
                 const auto start = std::chrono::steady_clock::now();
-                const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
-                Vector_<> inputs;
+                const auto& times = prepared->TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
-                if (rates) {
-                    Admit(times.size() <= 512, "Unsupported GSR timeline");
-                    AAD::GsrJitAccess_::Visit(*rates, [&](double x) {
-                        Admit(inputs.size() < MAX_SLOTS, "GSR coefficient limit");
-                        inputs.push_back(x);
-                    });
-                }
+                auto inputs = BindCoefficients(rates, times.size());
                 Path_ path(settings, model, data, times, rates, inputs);
                 Record(product, prepared, data, *program, settings, exercise, &path);
                 const auto& graph = path.graph_;

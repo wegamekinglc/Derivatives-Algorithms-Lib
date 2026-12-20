@@ -71,7 +71,7 @@ namespace {
         REQUIRE(std::abs(AAD::Value(pv) - expected) < 1.e-6, "Active script PV mismatch");
         AAD::Adjoint(pv) = 1.;
         recording.Reverse();
-        std::cout << "\nNet sensitivity       AADET (USD/bp)    Bump (USD/bp)\n"
+        std::cout << "\nNet sensitivity         AAD (USD/bp)    Bump (USD/bp)\n"
                      "-----------------------------------------------------\n";
         for (size_t i = 0; i < x.size(); ++i) {
             auto up = RATES, down = RATES;

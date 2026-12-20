@@ -15,6 +15,25 @@ namespace Dal::JitStudy::Extended {
     template <class T_> T_ Lesser(const T_& a, const T_& b) { return a > b ? b : a; }
     template <class T_> T_ Constant(const T_&, double x) { return T_(x); }
 
+    template <class T_> void ApplyConstant(const Instruction_& op, T_* value) {
+        switch (op.op_) {
+        case Script::Max2Const:
+            (*value) = Greater((*value), Constant((*value), op.value_));
+            break;
+        case Script::SubConst:
+            (*value) = (*value) - op.value_;
+            break;
+        case Script::ConstSub:
+            (*value) = op.value_ - (*value);
+            break;
+        case Script::MultiConst:
+            (*value) = (*value) * op.value_;
+            break;
+        default:
+            THROW("Unexpected decoded operation");
+        }
+    }
+
     template <class T_> T_ Amount(const Event_& e, const std::array<T_, 4>& observations) {
         std::array<T_, 4> stack;
         size_t n = 0;
@@ -40,20 +59,8 @@ namespace Dal::JitStudy::Extended {
                 stack[n - 2] = Lesser(stack[n - 2], stack[n - 1]);
                 --n;
                 break;
-            case Script::Max2Const:
-                stack[n - 1] = Greater(stack[n - 1], Constant(stack[n - 1], op.value_));
-                break;
-            case Script::SubConst:
-                stack[n - 1] = stack[n - 1] - op.value_;
-                break;
-            case Script::ConstSub:
-                stack[n - 1] = op.value_ - stack[n - 1];
-                break;
-            case Script::MultiConst:
-                stack[n - 1] = stack[n - 1] * op.value_;
-                break;
             default:
-                THROW("Unexpected decoded operation");
+                ApplyConstant(op, &stack[n - 1]);
             }
         }
         return stack[0];
@@ -132,26 +139,31 @@ namespace Dal::JitStudy::Extended {
             }
         }
 
+        template <class Z_> T_ ExercisePath(const Z_* z) const {
+            using std::exp;
+            std::array<T_, 4> obs;
+            std::array<T_, 8> spots, amounts;
+            T_ level = a_;
+            for (size_t i = 0; i < steps_.size(); ++i) {
+                level = level + (steps_[i].drift_ + steps_[i].vol_ * z[i]);
+                spots[i] = exp(level);
+                obs[0] = spots[i];
+                amounts[i] = Amount(contract_.events_[i], obs);
+            }
+            T_ value = amounts[steps_.size() - 1];
+            for (size_t i = steps_.size() - 1; i-- > 0;) {
+                const T_ hold = value * (steps_[i].numeraire_ / steps_[i + 1].numeraire_);
+                value = Exercise(contract_.policy_[i], spots[i], amounts[i], hold);
+            }
+            return value / steps_[0].numeraire_;
+        }
+
         template <class Z_> T_ operator()(const Z_* z) const {
             using std::exp;
             const auto& events = contract_.events_;
             std::array<T_, 4> obs;
-            if (contract_.family_ == Family_::EXERCISE) {
-                std::array<T_, 8> spots, amounts;
-                T_ level = a_;
-                for (size_t i = 0; i < steps_.size(); ++i) {
-                    level = level + (steps_[i].drift_ + steps_[i].vol_ * z[i]);
-                    spots[i] = exp(level);
-                    obs[0] = spots[i];
-                    amounts[i] = Amount(events[i], obs);
-                }
-                T_ value = amounts[steps_.size() - 1];
-                for (size_t i = steps_.size() - 1; i-- > 0;) {
-                    const T_ hold = value * (steps_[i].numeraire_ / steps_[i + 1].numeraire_);
-                    value = Exercise(contract_.policy_[i], spots[i], amounts[i], hold);
-                }
-                return value / steps_[0].numeraire_;
-            }
+            if (contract_.family_ == Family_::EXERCISE)
+                return ExercisePath(z);
             const bool rates = contract_.family_ == Family_::RATES;
             const double rho = rates ? GSR_RHO : EQUITY_RHO;
             T_ a = rates ? zero_ : a_, b = rates ? zero_ : b_, logN = zero_, value = zero_;

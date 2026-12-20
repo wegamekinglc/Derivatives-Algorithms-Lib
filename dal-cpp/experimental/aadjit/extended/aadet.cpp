@@ -1,3 +1,4 @@
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/recording.hpp>
 
 #include "path.hpp"
@@ -5,6 +6,7 @@
 namespace Dal::JitStudy::Extended {
     Mc::Engine_ MakeAadet(const Contract_& c, const Inputs_& x, size_t) {
         return {[&c, x](size_t first, size_t count, size_t) {
+            const AAD::EngineScope_ selected("AADET");
             auto rng = Draws(c, first);
             Vector_<> draws(c.steps_);
             AAD::RecordingScope_ scope;

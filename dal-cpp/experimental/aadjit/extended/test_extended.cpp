@@ -25,6 +25,18 @@ double Dal::JitStudy::Extended::DoublePrice(const Contract_& c, const Inputs_& x
     return sum / paths;
 }
 
+TEST(ExtendedJitTest, TestAadetIgnoresJitDefault) {
+    const auto today = XGLOBAL::SetEvaluationDateInScope(Date_(2024, 1, 2));
+    const AAD::EngineScope_ requested("JIT");
+    const Contract_ contract("basket");
+    const auto before = AAD::SweepStatistics();
+    MakeAadet(contract, contract.inputs_, 1).evaluate_(0, 5, 0);
+    const auto after = AAD::SweepStatistics();
+    ASSERT_EQ(before.jit_, after.jit_);
+    ASSERT_GT(after.aadet_, before.aadet_);
+    ASSERT_EQ(AAD::CurrentEngine(), "JIT");
+}
+
 TEST(ExtendedJitTest, TestNativePricesAndGreeks) {
     const auto today = XGLOBAL::SetEvaluationDateInScope(Date_(2024, 1, 2));
     auto* pool = ThreadPool_::GetInstance();

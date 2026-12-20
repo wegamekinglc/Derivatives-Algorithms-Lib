@@ -64,7 +64,7 @@ namespace {
         REQUIRE(std::abs(recovered - .04) < 1.e-10, "Failed to recover the forward from price points");
         const double delta = ScriptRisk(script, definition);
         const auto bump = [&](double f) { return future.Evaluate(*BuildDiscountCurveT<double>(definition, {f})).margin_; };
-        REQUIRE(std::abs(delta - 5. * (bump(.04001) - bump(.03999))) < 1.e-6, "AADET margin sensitivity mismatch");
+        REQUIRE(std::abs(delta - 5. * (bump(.04001) - bump(.03999))) < 1.e-6, "AAD margin sensitivity mismatch");
         const PreparedOvernightFuture_ settled(s, LAST_RELEASE, history);
         const auto finalValue = settled.Evaluate(*curve);
         REQUIRE(std::abs(PreparedOvernightFutureScript_(settled, *restored).Evaluate(*curve, true).margin_ - finalValue.margin_) < 1.e-6,

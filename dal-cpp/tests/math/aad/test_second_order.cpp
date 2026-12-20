@@ -292,7 +292,7 @@ TEST(AADSecondOrderTest, TestValidatesDomainsAndKeepsPowerAndNormalOperationsDif
 }
 
 TEST(AADSecondOrderTest, TestLongTernaryGrowthFitsBoundedOverlap) {
-    constexpr size_t STEPS = 65536;
+    static constexpr size_t STEPS = 65536;
     static constexpr size_t LIMIT = STEPS * 100;
     const auto result = TestSupport::RunOnFreshThread([] {
         return EvaluateSecondOrder(

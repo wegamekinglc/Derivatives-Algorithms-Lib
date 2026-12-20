@@ -53,107 +53,152 @@ namespace Dal::JitStudy::Mc {
                 return end;
             }
 
-            void Lower(size_t first, size_t end, State_* state) const {
+            struct Cursor_ {
+                const Event_& event_;
+                size_t pc_, end_;
+                int Next() {
+                    REQUIRE(pc_ < end_, "Truncated Script JIT instruction");
+                    return event_.ops_[pc_++];
+                }
+                double Scalar() { return event_.constants_[Next()]; }
+            };
+
+            bool Access(int op, Cursor_* cursor, State_* state) const {
                 auto& stack = state->stack_;
-                size_t pc = first;
-                const auto next = [&] { return ops_[pc++]; };
-                const auto scalar = [&] { return constants_[next()]; };
-                while (pc < end) {
-                    const int op = next();
-                    switch (op) {
-                    case Spot:
-                        stack.push_back(spot_);
-                        break;
-                    case Var:
-                        stack.push_back(state->vars_.at(next()));
-                        break;
-                    case Const:
-                        stack.push_back(Constant(spot_, scalar()));
-                        break;
-                    case Assign:
-                        state->vars_.at(next()) = state->Pop();
-                        break;
-                    case AssignConst: {
-                        const auto value = Constant(spot_, scalar());
-                        state->vars_.at(next()) = value;
-                        break;
-                    }
-                    case Pays:
-                    case PaysConst: {
-                        const auto amount = op == Pays ? state->Pop() : Constant(spot_, scalar());
-                        auto& pay = state->vars_.at(next());
-                        pay = pay + amount / numeraire_;
-                        break;
-                    }
-                    case Add:
-                    case Sub:
-                    case Multi:
-                    case FuzzyAnd:
-                    case Div:
-                    case Max2:
-                    case Min2: {
+                switch (op) {
+                case Spot:
+                    stack.push_back(spot_);
+                    return true;
+                case Var:
+                    stack.push_back(state->vars_.at(cursor->Next()));
+                    return true;
+                case Const:
+                    stack.push_back(Constant(spot_, cursor->Scalar()));
+                    return true;
+                case Assign:
+                    state->vars_.at(cursor->Next()) = state->Pop();
+                    return true;
+                case AssignConst: {
+                    const auto value = Constant(spot_, cursor->Scalar());
+                    state->vars_.at(cursor->Next()) = value;
+                    return true;
+                }
+                default:
+                    return false;
+                }
+            }
+
+            bool PaymentOrVector(int op, Cursor_* cursor, State_* state) const {
+                auto& stack = state->stack_;
+                switch (op) {
+                case Pays:
+                case PaysConst: {
+                    const auto amount = op == Pays ? state->Pop() : Constant(spot_, cursor->Scalar());
+                    auto& pay = state->vars_.at(cursor->Next());
+                    pay = pay + amount / numeraire_;
+                    return true;
+                }
+                case VectorAppend:
+                    state->vectors_.at(cursor->Next()).push_back(state->Pop());
+                    return true;
+                case VectorReduce: {
+                    const auto& values = state->vectors_.at(cursor->Next());
+                    REQUIRE(cursor->Next() == static_cast<int>(NodeVectorReduce_::Kind_::Average) && !values.empty(), "Expected nonempty AVERAGE");
+                    auto sum = values.front();
+                    for (size_t i = 1; i < values.size(); ++i)
+                        sum = sum + values[i];
+                    stack.push_back(sum / static_cast<double>(values.size()));
+                    cursor->pc_ += 3;
+                    return true;
+                }
+                default:
+                    return false;
+                }
+            }
+
+            bool Arithmetic(int op, Cursor_* cursor, State_* state) const {
+                auto& stack = state->stack_;
+                switch (op) {
+                case AddConst:
+                    stack.back() = stack.back() + cursor->Scalar();
+                    return true;
+                case SubConst:
+                    stack.back() = stack.back() - cursor->Scalar();
+                    return true;
+                case ConstSub:
+                    stack.back() = cursor->Scalar() - stack.back();
+                    return true;
+                case MultiConst:
+                    stack.back() = stack.back() * cursor->Scalar();
+                    return true;
+                case DivConst:
+                    stack.back() = stack.back() / cursor->Scalar();
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            bool Compare(int op, Cursor_* cursor, State_* state) const {
+                auto& stack = state->stack_;
+                switch (op) {
+                case FuzzyNot:
+                    stack.back() = 1.0 - stack.back();
+                    return true;
+                case Max2Const:
+                case Min2Const:
+                    stack.back() = Apply(op == Max2Const ? Op_::SCRIPT_MAX : Op_::SCRIPT_MIN, stack.back(),
+                                         {std::numeric_limits<size_t>::max(), cursor->Scalar()});
+                    return true;
+                case FuzzySubConst:
+                case FuzzyConstSub: {
+                    REQUIRE(cursor->Next() == FuzzyComp, "Unsupported comparison in Script JIT");
+                    const double level = cursor->Scalar(), width = cursor->Scalar();
+                    cursor->Next();
+                    stack.back() = Ramp(op == FuzzySubConst ? stack.back() - level : level - stack.back(), width);
+                    return true;
+                }
+                default:
+                    return false;
+                }
+            }
+
+            static Op_ BinaryOp(int op) {
+                switch (op) {
+                case Add:
+                    return Op_::ADD;
+                case Sub:
+                    return Op_::SUB;
+                case Div:
+                    return Op_::DIV;
+                case Max2:
+                    return Op_::SCRIPT_MAX;
+                case Min2:
+                    return Op_::SCRIPT_MIN;
+                case Multi:
+                case FuzzyAnd:
+                    return Op_::MUL;
+                default:
+                    THROW("Unsupported Script JIT opcode " + std::to_string(op));
+                }
+            }
+
+            void Lower(size_t first, size_t end, State_* state) const {
+                Cursor_ cursor{*this, first, end};
+                auto& stack = state->stack_;
+                while (cursor.pc_ < end) {
+                    const int op = cursor.Next();
+                    if (Access(op, &cursor, state) || Arithmetic(op, &cursor, state) || Compare(op, &cursor, state))
+                        continue;
+                    if (op == FuzzyIf)
+                        cursor.pc_ = Branch(cursor.pc_ - 1, state);
+                    else if (!PaymentOrVector(op, &cursor, state)) {
+                        const auto kind = BinaryOp(op);
                         const auto rhs = state->Pop();
-                        const auto kind = op == Add    ? Op_::ADD
-                                          : op == Sub  ? Op_::SUB
-                                          : op == Div  ? Op_::DIV
-                                          : op == Max2 ? Op_::SCRIPT_MAX
-                                          : op == Min2 ? Op_::SCRIPT_MIN
-                                                       : Op_::MUL;
                         stack.back() = Apply(kind, stack.back(), rhs.Operand());
-                        break;
-                    }
-                    case AddConst:
-                        stack.back() = stack.back() + scalar();
-                        break;
-                    case SubConst:
-                        stack.back() = stack.back() - scalar();
-                        break;
-                    case ConstSub:
-                        stack.back() = scalar() - stack.back();
-                        break;
-                    case MultiConst:
-                        stack.back() = stack.back() * scalar();
-                        break;
-                    case DivConst:
-                        stack.back() = stack.back() / scalar();
-                        break;
-                    case Max2Const:
-                    case Min2Const:
-                        stack.back() =
-                            Apply(op == Max2Const ? Op_::SCRIPT_MAX : Op_::SCRIPT_MIN, stack.back(), {std::numeric_limits<size_t>::max(), scalar()});
-                        break;
-                    case FuzzySubConst:
-                    case FuzzyConstSub: {
-                        REQUIRE(next() == FuzzyComp, "Unsupported comparison in Script JIT");
-                        const double level = scalar(), width = scalar();
-                        ++pc;
-                        stack.back() = Ramp(op == FuzzySubConst ? stack.back() - level : level - stack.back(), width);
-                        break;
-                    }
-                    case FuzzyNot:
-                        stack.back() = 1.0 - stack.back();
-                        break;
-                    case FuzzyIf:
-                        pc = Branch(pc - 1, state);
-                        break;
-                    case VectorAppend:
-                        state->vectors_.at(next()).push_back(state->Pop());
-                        break;
-                    case VectorReduce: {
-                        const auto& values = state->vectors_.at(next());
-                        REQUIRE(next() == static_cast<int>(NodeVectorReduce_::Kind_::Average) && !values.empty(), "Expected nonempty AVERAGE");
-                        auto sum = values.front();
-                        for (size_t i = 1; i < values.size(); ++i)
-                            sum = sum + values[i];
-                        stack.push_back(sum / static_cast<double>(values.size()));
-                        pc += 3;
-                        break;
-                    }
-                    default:
-                        THROW("Unsupported Script JIT opcode " + std::to_string(op));
                     }
                 }
-                REQUIRE(pc == end && stack.empty(), "Unbalanced Script JIT event");
+                REQUIRE(cursor.pc_ == end && stack.empty(), "Unbalanced Script JIT event");
             }
         };
 

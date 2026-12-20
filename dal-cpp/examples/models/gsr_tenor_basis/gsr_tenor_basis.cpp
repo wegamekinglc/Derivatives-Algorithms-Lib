@@ -86,11 +86,11 @@ int main() {
     REQUIRE(std::abs(compiled - MARKET) < .005 && std::abs(risk - exact) < .001, "Spread variance outside sampling budget");
     REQUIRE(std::abs(risk - fd) < 1.e-7, "Basis risk differs from common-path bumps");
     std::cout << "\n3M spread variance, " << PATHS << " Sobol paths, fixed curves and correlation\n"
-              << "  Vol (bp)    Quote USD   Interpreted     Compiled        AADET     Error USD\n"
+              << "  Vol (bp)    Quote USD   Interpreted     Compiled          AAD     Error USD\n"
               << "-----------------------------------------------------------------------------\n"
               << std::setw(10) << ExampleFloat(sigma * 1.e4) << std::setw(13) << ExampleFloat(MARKET, 6) << std::setw(14)
               << ExampleFloat(interpreted, 6) << std::setw(13) << ExampleFloat(compiled, 6) << std::setw(13)
               << ExampleFloat(aad.aggregated_ / PATHS, 6) << std::setw(14) << ExampleFloat(compiled - MARKET, 6)
-              << "\nBasis volatility sensitivity (USD/bp)    Analytic " << ExampleFloat(exact, 6) << "    AADET " << ExampleFloat(risk, 6)
+              << "\nBasis volatility sensitivity (USD/bp)    Analytic " << ExampleFloat(exact, 6) << "      AAD " << ExampleFloat(risk, 6)
               << "    Bump " << ExampleFloat(fd, 6) << '\n';
 }

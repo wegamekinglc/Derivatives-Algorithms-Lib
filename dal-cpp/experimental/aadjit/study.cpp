@@ -1,3 +1,4 @@
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <fstream>
@@ -48,15 +49,53 @@ namespace {
         }
         throw std::runtime_error("VmHWM missing from /proc/self/status");
     }
+
+    Dal::JitStudy::Result_ Combine(const std::vector<Worker_>& state) {
+        Dal::JitStudy::Result_ sum{};
+        for (const auto& entry : state)
+            for (size_t j = 0; j < sum.size(); ++j)
+                sum[j] += entry.result_[j];
+        return Dal::JitStudy::Mean(sum, state.size());
+    }
+
+#ifndef STUDY_JIT
+    void SumMemory(const std::vector<Worker_>& state, Dal::JitStudy::Memory_* memory) {
+        for (const auto& entry : state) {
+            memory->used_ += entry.memory_.used_;
+            memory->reserved_ += entry.memory_.reserved_;
+        }
+    }
+#endif
+
+    void PrintCpus(const std::vector<Worker_>& state) {
+        for (size_t i = 0; i < state.size(); ++i)
+            std::cout << (i ? "," : "") << state[i].cpu_;
+    }
+
+    void PrintValues(const Dal::JitStudy::Result_& first, const Dal::JitStudy::Result_& sums, size_t repeats) {
+        for (size_t i = 0; i < first.size(); ++i) {
+            const double mean = sums[i] / repeats;
+            if (!std::isfinite(first[i]) || !std::isfinite(mean) || std::abs(mean - first[i]) > 1e-10 * std::max(1.0, std::abs(first[i])))
+                throw std::runtime_error("Warm and first executions differ");
+            std::cout << (i ? "," : "") << first[i];
+        }
+        std::cout << "]}\n";
+    }
+
+    std::array<size_t, 3> Arguments(int argc, char** argv) {
+        if (argc != 3 && argc != 4)
+            throw std::invalid_argument("Expected steps, paths and an optional worker count");
+        const size_t steps = Parse(argv[1], 252);
+        const size_t paths = Parse(argv[2], 8388608 / steps);
+        const size_t workers = argc == 4 ? Parse(argv[3], 256) : 1;
+        return {steps, paths, workers};
+    }
 } // namespace
 
 int main(int argc, char** argv) try {
     using namespace Dal::JitStudy;
-    if (argc != 3 && argc != 4)
-        throw std::invalid_argument("Expected steps, paths and an optional worker count");
-    const size_t steps = Parse(argv[1], 252);
-    const size_t paths = Parse(argv[2], 8388608 / steps);
-    const size_t workers = argc == 4 ? Parse(argv[3], 256) : 1;
+    const auto args = Arguments(argc, argv);
+    const size_t steps = args[0], paths = args[1], workers = args[2];
     const auto shocks = NormalBatches(paths, steps, workers);
     const size_t repeats = std::max<size_t>(1, 1048576 / (paths * steps));
     std::vector<Worker_> state(workers);
@@ -94,11 +133,7 @@ int main(int argc, char** argv) try {
 #pragma omp barrier
 #pragma omp master
             {
-                Result_ sum{};
-                for (const auto& entry : state)
-                    for (size_t j = 0; j < sum.size(); ++j)
-                        sum[j] += entry.result_[j];
-                const auto mean = Mean(sum, workers);
+                const auto mean = Combine(state);
                 if (r == 0) {
                     first = mean;
                     end = Clock_::now();
@@ -121,27 +156,17 @@ int main(int argc, char** argv) try {
     memory = engine.Memory();
 #else
     objectBytes *= workers;
-    for (const auto& entry : state) {
-        memory.used_ += entry.memory_.used_;
-        memory.reserved_ += entry.memory_.reserved_;
-    }
+    SumMemory(state, &memory);
 #endif
     const double warmNs = Nanoseconds(end, finish) / repeats;
     std::cout << "{\"threads\":" << workers << ",\"cpus\":[";
-    for (size_t i = 0; i < workers; ++i)
-        std::cout << (i ? "," : "") << state[i].cpu_;
+    PrintCpus(state);
     std::cout << std::setprecision(17) << "],\"steps\":" << steps << ",\"paths\":" << paths << ",\"repeats\":" << repeats
               << ",\"setup_ns\":" << Nanoseconds(start, ready) << ",\"emit_ns\":" << emitNs << ",\"cold_ns\":" << Nanoseconds(start, end)
               << ",\"warm_ns\":" << warmNs << ",\"peak_rss_kib\":" << PeakRssKiB() << ",\"used_bytes\":" << memory.used_
               << ",\"reserved_bytes\":" << memory.reserved_ << ",\"code_bytes\":" << memory.code_ << ",\"object_bytes\":" << objectBytes
               << ",\"result\":[";
-    for (size_t i = 0; i < first.size(); ++i) {
-        const double mean = sums[i] / repeats;
-        if (!std::isfinite(first[i]) || !std::isfinite(mean) || std::abs(mean - first[i]) > 1e-10 * std::max(1.0, std::abs(first[i])))
-            throw std::runtime_error("Warm and first executions differ");
-        std::cout << (i ? "," : "") << first[i];
-    }
-    std::cout << "]}\n";
+    PrintValues(first, sums, repeats);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

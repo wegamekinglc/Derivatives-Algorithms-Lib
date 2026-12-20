@@ -29,6 +29,25 @@ namespace {
         }
         THROW("Expected Linux process high-water mark");
     }
+
+    size_t ParsePaths(std::string_view text) {
+        size_t paths = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, paths);
+        REQUIRE(parsed.ec == std::errc{} && parsed.ptr == end && paths > 0 && paths <= 1048576, "Invalid path count");
+        return paths;
+    }
+
+    void CheckMean(const Dal::JitStudy::Result_& mean, const Dal::JitStudy::Result_& cold) {
+        for (size_t k = 0; k < mean.size(); ++k)
+            REQUIRE(std::isfinite(mean[k]) && std::isfinite(cold[k]) && std::abs(mean[k] - cold[k]) <= 1e-10 * std::max(1.0, std::abs(cold[k])),
+                    "Inconsistent first and warm valuations");
+    }
+    void PrintValues(const Dal::JitStudy::Result_& cold) {
+        for (size_t i = 0; i < cold.size(); ++i)
+            std::cout << (i ? "," : "") << cold[i];
+        std::cout << "]}\n";
+    }
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -45,11 +64,8 @@ int main(int argc, char** argv) try {
         return 0;
     }
     REQUIRE(argc == 3, "Expected product and total paths");
-    const std::string_view name(argv[1]), text(argv[2]);
-    size_t paths = 0;
-    const auto end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, paths);
-    REQUIRE(parsed.ec == std::errc{} && parsed.ptr == end && paths > 0 && paths <= 1048576, "Invalid path count");
+    const std::string_view name(argv[1]);
+    const auto paths = ParsePaths(argv[2]);
     const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2024, 1, 2));
     auto* pool = ThreadPool_::GetInstance();
     const size_t workers = pool->NumThreads();
@@ -75,17 +91,13 @@ int main(int argc, char** argv) try {
     }
     const auto finish = Clock_::now();
     const auto mean = Mean(sum, repeats);
-    for (size_t k = 0; k < mean.size(); ++k)
-        REQUIRE(std::isfinite(mean[k]) && std::isfinite(cold[k]) && std::abs(mean[k] - cold[k]) <= 1e-10 * std::max(1.0, std::abs(cold[k])),
-                "Inconsistent first and warm valuations");
+    CheckMean(mean, cold);
     std::cout << std::setprecision(17) << "{\"product\":\"" << name << "\",\"threads\":" << workers << ",\"paths\":" << paths
               << ",\"steps\":" << contract.steps_ << ",\"repeats\":" << repeats << ",\"script_ns\":" << Ns(start, compiled)
               << ",\"training_ns\":" << training << ",\"prepare_ns\":" << Ns(compiled, ready) << ",\"emit_ns\":" << engine.emitNs_
               << ",\"cold_ns\":" << Ns(start, first) << ",\"warm_ns\":" << Ns(first, finish) / repeats << ",\"peak_rss_kib\":" << PeakKiB()
               << ",\"code_bytes\":" << engine.jitMemory_.code_ << ",\"used_bytes\":" << engine.jitMemory_.used_ << ",\"result\":[";
-    for (size_t i = 0; i < cold.size(); ++i)
-        std::cout << (i ? "," : "") << cold[i];
-    std::cout << "]}\n";
+    PrintValues(cold);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

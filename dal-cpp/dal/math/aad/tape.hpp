@@ -182,14 +182,22 @@ namespace Dal::AAD {
         }
 
         template <int Tag_> FORCE_INLINE void PackWeights(TapNode_* node, const TapNode_* first, const TapNode_* second, const TapNode_* third) {
-            const auto* weighted = Tag_ == NodeDetail::UNIT_FIRST ? second : first;
+            if constexpr (Tag_ == NodeDetail::UNIT_FIRST) {
+                PackOrdered<Tag_>(node, second, third, first);
+            } else if constexpr (Tag_ == NodeDetail::PAIR) {
+                PackOrdered<Tag_>(node, nullptr, second, first);
+            } else {
+                PackOrdered<Tag_>(node, first, second, third);
+            }
+        }
+
+        template <int Tag_> FORCE_INLINE void PackOrdered(TapNode_* node, const TapNode_* adjacent, const TapNode_* weighted, const TapNode_* extra) {
             if constexpr (Tag_ != NodeDetail::PAIR) {
-                if (reinterpret_cast<std::uintptr_t>(weighted) != reinterpret_cast<std::uintptr_t>(node) - sizeof(TapNode_))
+                if (reinterpret_cast<std::uintptr_t>(adjacent) != reinterpret_cast<std::uintptr_t>(node) - sizeof(TapNode_))
                     return;
             }
-            const auto target = Offset(node, Tag_ == NodeDetail::UNIT_FIRST ? third : second);
-            constexpr bool TRAILING = Tag_ == NodeDetail::UNIT_LAST || Tag_ == NodeDetail::VECTOR_UNIT_LAST;
-            const auto other = Offset(node, TRAILING ? third : first);
+            const auto target = Offset(node, weighted);
+            const auto other = Offset(node, extra);
             if (!target || !other)
                 return;
             node->firstOffset_ = target + Tag_;
@@ -204,6 +212,35 @@ namespace Dal::AAD {
             return result;
         }
 
+        template <int Tag_> FORCE_INLINE void AllocateAdjoints(TapNode_* node, const TapNode_* first, const TapNode_* second, const TapNode_* third) {
+            if (Tag_ == NodeDetail::UNIT_LAST && NodeDetail::PackedWidth(numAdj_)) {
+                node->pAdjoints_ = numAdj_ == 8 ? NewVector<8>() : (numAdj_ == 4 ? NewVector<4>() : NewVector<16>());
+                PackWeights<NodeDetail::VECTOR_UNIT_LAST>(node, first, second, third);
+            } else {
+                node->pAdjoints_ = adjointsMulti_.EmplaceBackMulti(numAdj_);
+                std::fill_n(node->pAdjoints_, numAdj_, 0.0);
+            }
+        }
+
+        template <size_t N_, int Tag_>
+        FORCE_INLINE void AllocateEdges(TapNode_* node, const TapNode_* first, const TapNode_* second, const TapNode_* third) {
+            if constexpr (Tag_ >= NodeDetail::PAIR) {
+                if (!multi_)
+                    PackWeights<Tag_>(node, first, second, third);
+            }
+            if (!node->firstOffset_) {
+                if (!multi_)
+                    node->firstOffset_ = Offset(node, first);
+                if (!node->firstOffset_)
+                    node->edges_ = edges_.EmplaceBackMulti<N_>();
+                else if constexpr (Tag_ == NodeDetail::SUM) {
+                    static_assert(N_ == 2);
+                    node->firstOffset_ += NodeDetail::SUM;
+                } else if constexpr (N_ > 1)
+                    node->edges_ = edges_.EmplaceBackMulti<N_ - 1>();
+            }
+        }
+
         template <size_t N_, int Tag_ = 0>
         FORCE_INLINE TapNode_* AllocateNode(const TapNode_* first, const TapNode_* second = nullptr, const TapNode_* third = nullptr) {
             static_assert(N_ <= MAX_NODE_EDGES);
@@ -212,33 +249,10 @@ namespace Dal::AAD {
             try {
 #endif
                 TapNode_* node = nodes_.EmplaceBack(static_cast<std::uint32_t>(N_));
-                if (multi_) {
-                    if (Tag_ == NodeDetail::UNIT_LAST && NodeDetail::PackedWidth(numAdj_)) {
-                        node->pAdjoints_ = numAdj_ == 8 ? NewVector<8>() : (numAdj_ == 4 ? NewVector<4>() : NewVector<16>());
-                        PackWeights<NodeDetail::VECTOR_UNIT_LAST>(node, first, second, third);
-                    } else {
-                        node->pAdjoints_ = adjointsMulti_.EmplaceBackMulti(numAdj_);
-                        std::fill_n(node->pAdjoints_, numAdj_, 0.0);
-                    }
-                }
-
-                if constexpr (N_ != 0) {
-                    if constexpr (Tag_ >= NodeDetail::PAIR) {
-                        if (!multi_)
-                            PackWeights<Tag_>(node, first, second, third);
-                    }
-                    if (!node->firstOffset_) {
-                        if (!multi_)
-                            node->firstOffset_ = Offset(node, first);
-                        if (!node->firstOffset_)
-                            node->edges_ = edges_.EmplaceBackMulti<N_>();
-                        else if constexpr (Tag_ == NodeDetail::SUM) {
-                            static_assert(N_ == 2);
-                            node->firstOffset_ += NodeDetail::SUM;
-                        } else if constexpr (N_ > 1)
-                            node->edges_ = edges_.EmplaceBackMulti<N_ - 1>();
-                    }
-                }
+                if (multi_)
+                    AllocateAdjoints<Tag_>(node, first, second, third);
+                if constexpr (N_ != 0)
+                    AllocateEdges<N_, Tag_>(node, first, second, third);
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
                 if (liveNodes_ == 0) {
                     graphMulti_ = multi_;
