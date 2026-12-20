@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <future>
 
@@ -71,6 +72,20 @@ namespace {
         for (size_t i = 0; i < result.risks_.size(); ++i)
             ASSERT_NEAR(result.risks_[i], reference.risks_[i], 1e-8) << result.names_[i].c_str();
     }
+
+    void CheckRecordedReplay(const Script::SimResults_& replay, const Script::SimResults_& reference) {
+        ASSERT_EQ(reference.aad_.engine_, "AADET");
+        ASSERT_EQ(replay.aad_.engine_, Script::JitAvailable() ? "JIT" : "AADET");
+        ASSERT_FALSE(replay.aad_.fallback_.empty());
+        ASSERT_EQ(replay.aad_.codeBytes_, 0U);
+        ASSERT_EQ(replay.aggregated_, reference.aggregated_);
+        ASSERT_EQ(replay.names_, reference.names_);
+        ASSERT_EQ(replay.risks_.size(), reference.risks_.size());
+        // The recorded path can still use distinct reverse kernels with different multiply-add rounding.
+        const double relative = replay.aad_.engine_ == reference.aad_.engine_ ? 0.0 : 1e-13;
+        for (size_t i = 0; i < reference.risks_.size(); ++i)
+            ASSERT_NEAR(replay.risks_[i], reference.risks_[i], relative * std::abs(reference.risks_[i])) << reference.names_[i].c_str();
+    }
 } // namespace
 
 TEST(ScriptJitTest, TestAllProductPricesAndAllNamedGreeks) {
@@ -128,12 +143,9 @@ TEST(ScriptJitTest, TestFallbackAndInvalidSettings) {
     settings.compiled_ = true;
     const Script::ScriptProductData_ product("unsupported", {Cell_(TODAY.AddDays(365))}, {"pay PAYS SQRT(SPOT())"});
     const auto fallback = Script::MCSimulation<Number_>(product, Cases::Model("call"), 129, Cases::Valuation(), settings);
-    ASSERT_EQ(fallback.aad_.engine_, Script::JitAvailable() ? "JIT" : "AADET");
-    ASSERT_FALSE(fallback.aad_.fallback_.empty());
     settings.aadEngine_ = "AADET";
     const auto native = Script::MCSimulation<Number_>(product, Cases::Model("call"), 129, Cases::Valuation(), settings);
-    ASSERT_EQ(fallback.aggregated_, native.aggregated_);
-    ASSERT_EQ(fallback.risks_, native.risks_);
+    CheckRecordedReplay(fallback, native);
     ASSERT_THROW(Call(Cases::Settings("JIT"), 0), Dal::ScriptError_);
     ASSERT_THROW(Call(Cases::Settings("JIT"), 100, -1.0), Dal::Exception_);
 }
@@ -147,10 +159,7 @@ TEST(ScriptJitTest, TestRawPreparedAndPassiveCalls) {
     const auto settings = Cases::Settings("JIT");
     const auto reference = Script::MCSimulation<Number_>(raw, model, 259, Cases::Settings("AADET"));
     const auto recorded = Script::MCSimulation<Number_>(raw, model, 259, settings);
-    ASSERT_EQ(recorded.aad_.engine_, Script::JitAvailable() ? "JIT" : "AADET");
-    ASSERT_FALSE(recorded.aad_.fallback_.empty());
-    ASSERT_EQ(recorded.aggregated_, reference.aggregated_);
-    ASSERT_EQ(recorded.risks_, reference.risks_);
+    CheckRecordedReplay(recorded, reference);
     auto metadata = Dal::CreateModel<double>(model);
     const auto prepared = Script::PrepareScript(product, metadata.get(), Cases::Valuation(), settings);
     Check(Script::MCSimulation<Number_>(prepared, model, 259, settings.rsg_, false, true, -1, settings.smooth_), reference, 259);
@@ -233,9 +242,7 @@ TEST(ScriptJitTest, TestGsrUnsupportedOperationPreservesRiskAndNextRecording) {
     };
     const auto reference = run("AADET");
     const auto replay = run("JIT");
-    ASSERT_FALSE(replay.aad_.fallback_.empty());
-    ASSERT_EQ(reference.aggregated_, replay.aggregated_);
-    ASSERT_EQ(reference.risks_, replay.risks_);
+    CheckRecordedReplay(replay, reference);
     Check(Price("cap", "JIT", 257), Price("cap", "AADET", 257), 257);
 }
 
@@ -279,9 +286,7 @@ TEST(ScriptJitTest, TestGuardedOutDivisionReplaysWithoutDuplicatingContributions
     const auto reference = run("AADET");
     const auto actual = run("JIT");
     ASSERT_GT(reference.aggregated_, 0);
-    ASSERT_FALSE(actual.aad_.fallback_.empty());
-    ASSERT_EQ(actual.aggregated_, reference.aggregated_);
-    ASSERT_EQ(actual.risks_, reference.risks_);
+    CheckRecordedReplay(actual, reference);
 }
 
 TEST(ScriptJitTest, TestBrownianBridgePreservesPreparedDraws) {

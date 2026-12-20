@@ -1560,12 +1560,33 @@ TEST(ScriptExerciseLSMCTest, TestAadGate) {
 }
 
 #if defined(DAL_ENABLE_AAD_PROFILING)
+namespace {
+    void CheckProfiledFrozenReplay(const SimResults_& actual, const SimResults_& expected) {
+        ASSERT_EQ(actual.aad_.engine_, expected.aad_.engine_);
+        ASSERT_EQ(actual.aad_.codeBytes_, 0U);
+        ASSERT_EQ(BitsOf(actual.aggregated_), BitsOf(expected.aggregated_));
+        ASSERT_EQ(actual.names_, expected.names_);
+        ASSERT_EQ(actual.risks_.size(), expected.risks_.size());
+        // Profiling records each path even when the unprofiled replay used four-lane code.
+        if (expected.aad_.codeBytes_ != 0) {
+            ASSERT_FALSE(actual.aad_.fallback_.empty());
+            for (size_t i = 0; i < actual.risks_.size(); ++i)
+                ASSERT_DOUBLE_EQ(actual.risks_[i], expected.risks_[i]) << actual.names_[i];
+        } else {
+            for (size_t i = 0; i < actual.risks_.size(); ++i)
+                ASSERT_EQ(BitsOf(actual.risks_[i]), BitsOf(expected.risks_[i])) << actual.names_[i];
+        }
+    }
+} // namespace
+
 TEST(ScriptExerciseLSMCTest, TestExplicitAadProfilingSeparatesTrainingAndReplayWithoutChangingFrozenRisk) {
     const auto date = XGLOBAL::SetEvaluationDateInScope(EvalDate());
     const auto product = ExerciseOnlyProduct({Date_(2027, 9, 20), Date_(2028, 3, 20)});
     constexpr size_t N_PATHS = 64;
-    for (const bool compiled : {false, true}) {
+    for (const auto& [compiled, engine] : {std::pair{false, "AADET"}, {true, "AADET"}, {false, "JIT"}, {true, "JIT"}}) {
+        SCOPED_TRACE(::testing::Message() << engine << " compiled=" << compiled);
         auto settings = AadSettings(compiled, 2.0);
+        settings.aadEngine_ = engine;
         settings.lsmcTrainingPaths_ = 128;
         const auto expected = MCSimulation<AAD::Number_>(product, StandardModel(), N_PATHS, {}, settings);
         AAD::ProfilingData_ data;
@@ -1577,11 +1598,7 @@ TEST(ScriptExerciseLSMCTest, TestExplicitAadProfilingSeparatesTrainingAndReplayW
         ASSERT_EQ(data.Phase(AAD::AADProfilingPhase_::Value_::PREPARE).calls_, 3);
         ASSERT_GE(data.memory_.regressionArrays_.liveBytes_, 4 * 128 * sizeof(double));
         ASSERT_GT(data.memory_.resultArrays_.liveBytes_, 0);
-        ASSERT_EQ(BitsOf(actual.aggregated_), BitsOf(expected.aggregated_));
-        ASSERT_EQ(actual.names_, expected.names_);
-        ASSERT_EQ(actual.risks_.size(), expected.risks_.size());
-        for (size_t i = 0; i < actual.risks_.size(); ++i)
-            ASSERT_EQ(BitsOf(actual.risks_[i]), BitsOf(expected.risks_[i]));
+        CheckProfiledFrozenReplay(actual, expected);
         const auto& training = data.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN);
         const auto& regression = data.Phase(AAD::AADProfilingPhase_::Value_::LSM_REGRESS);
         ASSERT_EQ(training.calls_, 1);
