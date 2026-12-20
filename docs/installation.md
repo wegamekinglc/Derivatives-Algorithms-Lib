@@ -151,7 +151,7 @@ in the build configuration.
 | `DAL_ENABLE_NATIVE_ARCH`              | `OFF`        | Tune Release code for the build machine                                               |
 | `DAL_ENABLE_SANITIZERS`               | `""`         | Semicolon-separated sanitizer list for all targets (GCC/Clang only)                   |
 | `DAL_USE_EIGEN`                       | `ON`         | Use Eigen for dense matrix products; `OFF` selects the built-in kernel                |
-| `DAL_ENABLE_AAD_JIT`                  | `ON`         | Enable native JIT kernels on Linux x86-64 with GCC or Clang and runtime AVX2 detection |
+| `DAL_ENABLE_AAD_JIT`                  | `ON`         | Enable native JIT kernels on Linux and Windows x86-64 with runtime AVX2 detection     |
 | `DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS` | `OFF`        | Check native active-number ownership, recording epochs and reused slots               |
 | `DAL_ENABLE_AAD_PROFILING`            | `OFF`        | Enable explicit native request, task, phase and storage profiling                     |
 | `MSVC_RUNTIME`                        | `dynamic`    | MSVC-only C++ runtime: `static` for `/MT` (`/MTd` in Debug), otherwise `/MD` (`/MDd`) |

@@ -1,27 +1,72 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <unordered_map>
 
 #ifdef DAL_AAD_JIT_X64
 #include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include <xbyak/xbyak.h>
 #endif
 
 #include <dal/math/aad/detail/jit.hpp>
 #include <dal/platform/consts.hpp>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define DAL_JIT_TARGET_AVX2
+#else
+#define DAL_JIT_TARGET_AVX2 __attribute__((target("avx2")))
+#endif
+
 namespace Dal::AAD::Jit {
 #ifdef DAL_AAD_JIT_X64
     namespace {
+#ifdef _MSC_VER
+        struct CpuFeatures_ {
+            bool avx2_ = false;
+            bool fma_ = false;
+        };
+
+        CpuFeatures_ DetectCpuFeatures() {
+            int info[4];
+            __cpuid(info, 1);
+            if ((info[2] & 0x18000000) != 0x18000000 || (_xgetbv(0) & 6) != 6)
+                return {};
+            const bool fma = (info[2] & 0x1000) != 0;
+            __cpuidex(info, 7, 0);
+            return {(info[1] & 0x20) != 0, fma};
+        }
+
+        const CpuFeatures_& Features() {
+            static const CpuFeatures_ features = DetectCpuFeatures();
+            return features;
+        }
+
+        bool HasAvx2() { return Features().avx2_; }
+        bool HasFma() { return Features().fma_; }
+#else
+        bool HasAvx2() {
+            static const bool supported = __builtin_cpu_supports("avx2");
+            return supported;
+        }
+
         bool HasFma() {
             static const bool supported = __builtin_cpu_supports("fma");
             return supported;
         }
+#endif
 
-        __attribute__((target("avx2"))) __m256d NonFinite(__m256d value) {
+        DAL_JIT_TARGET_AVX2 __m256d NonFinite(__m256d value) {
             const auto magnitude = _mm256_andnot_pd(_mm256_set1_pd(-0.0), value);
             return _mm256_cmp_pd(magnitude, _mm256_set1_pd(std::numeric_limits<double>::infinity()), _CMP_NLT_UQ);
         }
@@ -47,6 +92,21 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitSlowFallback(Op_ op) {
+#ifdef _WIN32
+                // On entry rsp % 16 == 8; 392B gives 16B alignment, 32B shadow space, 32B lane buffer, and 320B for ymm6..15.
+                sub(rsp, 392);
+                vmovupd(ptr[rsp + 32], ymm0);
+                for (int r = 6; r < 16; ++r)
+                    vmovupd(ptr[rsp + 64 + (r - 6) * 32], Xbyak::Ymm(r));
+                lea(rcx, ptr[rsp + 32]);
+                mov(rax, UnaryAddress(op));
+                vzeroupper();
+                call(rax);
+                vmovupd(ymm0, ptr[rsp + 32]);
+                for (int r = 6; r < 16; ++r)
+                    vmovupd(Xbyak::Ymm(r), ptr[rsp + 64 + (r - 6) * 32]);
+                add(rsp, 392);
+#else
                 // On entry rsp % 16 == 8; reserve 328 bytes so rsp is 16-byte aligned and ymm6..15 fit in 320 bytes.
                 sub(rsp, 328);
                 for (int r = 6; r < 16; ++r)
@@ -56,6 +116,7 @@ namespace Dal::AAD::Jit {
                 for (int r = 6; r < 16; ++r)
                     vmovupd(Xbyak::Ymm(r), ptr[rsp + (r - 6) * 32]);
                 add(rsp, 328);
+#endif
                 ret();
             }
 
@@ -200,11 +261,12 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            VectorMathStubs_() : CodeGenerator(4096) {
+            VectorMathStubs_() : CodeGenerator(4096, Xbyak::DontSetProtectRWE) {
                 const bool fma = HasFma();
                 EmitExp(fma);
                 EmitLog(fma);
-                readyRE();
+                ready();
+                setProtectModeRE();
             }
 
             [[nodiscard]] std::uintptr_t Address(Op_ op) const {
@@ -1215,14 +1277,19 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitSinglePackEntry(const Graph_& raw, const Graph_& graph, Xbyak::Label* batchBody) {
+#ifdef _WIN32
+                const auto& arg1 = rcx;
+#else
+                const auto& arg1 = rdi;
+#endif
                 endbr64();
                 if (graph.active_ > 0) {
                     Xbyak::Label zeroLoop;
                     const bool preserveSeed = raw.root_ < graph.active_;
                     if (preserveSeed)
-                        vmovapd(ymm1, ptr[rdi + (primalPacks_ + raw.root_) * sizeof(Pack_)]);
+                        vmovapd(ymm1, ptr[arg1 + (primalPacks_ + raw.root_) * sizeof(Pack_)]);
                     vxorpd(ymm0, ymm0, ymm0);
-                    lea(r8, ptr[rdi + primalPacks_ * sizeof(Pack_)]);
+                    lea(r8, ptr[arg1 + primalPacks_ * sizeof(Pack_)]);
                     mov(eax, static_cast<std::uint32_t>(graph.active_));
                     L(zeroLoop);
                     vmovapd(ptr[r8], ymm0);
@@ -1230,11 +1297,17 @@ namespace Dal::AAD::Jit {
                     dec(eax);
                     jnz(zeroLoop);
                     if (preserveSeed)
-                        vmovapd(ptr[rdi + (primalPacks_ + raw.root_) * sizeof(Pack_)], ymm1);
+                        vmovapd(ptr[arg1 + (primalPacks_ + raw.root_) * sizeof(Pack_)], ymm1);
                 }
+#ifdef _WIN32
+                lea(rdx, ptr[rcx + graph.active_ * sizeof(Pack_)]);
+                mov(r8d, 1);
+                xor_(r9d, r9d);
+#else
                 lea(rsi, ptr[rdi + graph.active_ * sizeof(Pack_)]);
                 mov(edx, 1);
                 xor_(ecx, ecx);
+#endif
                 jmp(*batchBody);
             }
 
@@ -1262,7 +1335,11 @@ namespace Dal::AAD::Jit {
                 const auto first = graph.Inputs();
                 endbr64();
                 push(rbx);
+#ifdef _WIN32
+                mov(rbx, rcx);
+#else
                 mov(rbx, rdi);
+#endif
                 size_t ymm0Node = NO_OPERAND;
                 for (auto i : plan.market_)
                     Forward(i, graph.nodes_[i - first], graph, plan, &ymm0Node, false);
@@ -1272,7 +1349,35 @@ namespace Dal::AAD::Jit {
                 runOffset_ = getSize();
             }
 
+            void EmitBatchPrologue() {
+                // 5 pushes (40B) + 8B return address keep rsp 16-byte aligned for exp/log stub calls.
+                push(rbx);
+                push(r12);
+                push(r13);
+                push(r14);
+                push(r15);
+#ifdef _WIN32
+                sub(rsp, 160);
+                for (int r = 6; r < 16; ++r)
+                    vmovdqu(ptr[rsp + (r - 6) * 16], Xbyak::Xmm(r));
+                mov(rbx, rcx);
+                mov(r12, rdx);
+                mov(r13, r8);
+                mov(r15, r9);
+#else
+                mov(rbx, rdi);
+                mov(r12, rsi);
+                mov(r13, rdx);
+                mov(r15, rcx);
+#endif
+            }
+
             void EmitEpilogue() {
+#ifdef _WIN32
+                for (int r = 6; r < 16; ++r)
+                    vmovdqu(Xbyak::Xmm(r), ptr[rsp + (r - 6) * 16]);
+                add(rsp, 160);
+#endif
                 vzeroupper();
                 pop(r15);
                 pop(r14);
@@ -1341,16 +1446,7 @@ namespace Dal::AAD::Jit {
                 batchOffset_ = getSize();
                 endbr64();
                 L(batchBody);
-                // 5 pushes (40B) + 8B return address keep rsp 16-byte aligned for exp/log stub calls.
-                push(rbx);
-                push(r12);
-                push(r13);
-                push(r14);
-                push(r15);
-                mov(rbx, rdi);
-                mov(r12, rsi);
-                mov(r13, rdx);
-                mov(r15, rcx);
+                EmitBatchPrologue();
                 xor_(r14d, r14d);
                 test(r13, r13);
                 jz(batchDone, T_NEAR);
@@ -1476,9 +1572,9 @@ namespace Dal::AAD::Jit {
         };
     } // namespace
 
-    bool Available() { return __builtin_cpu_supports("avx2"); }
+    bool Available() { return HasAvx2(); }
 
-    __attribute__((target("avx2"))) void Kernel_::Validate(const Pack_* space, size_t lanes) const {
+    DAL_JIT_TARGET_AVX2 void Kernel_::Validate(const Pack_* space, size_t lanes) const {
         const auto zero = _mm256_setzero_pd();
         auto spots = zero, divisions = zero;
         auto valid = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
@@ -1502,7 +1598,7 @@ namespace Dal::AAD::Jit {
         const unsigned failed = (~_mm256_movemask_pd(valid) | _mm256_movemask_pd(invalid)) & ((1U << lanes) - 1);
         if (failed) {
             // Preserve lane order and the first failing check within that lane.
-            const unsigned first = failed & -failed;
+            const unsigned first = failed & (~failed + 1U);
             Admit(!(first & _mm256_movemask_pd(spots)), "Non-finite model path");
             Admit(!(first & _mm256_movemask_pd(divisions)), "Invalid division");
             Admit(first & _mm256_movemask_pd(valid), "Branch near smoothing boundary");

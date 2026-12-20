@@ -121,8 +121,8 @@ that exchange settings or simulation results across binary boundaries.
   recording path. A discarded attempt contributes no partial amounts to the
   recomputation.
 
-Native emission requires a Linux x86-64 build with GCC or Clang, AVX2 at
-runtime and permission to make generated code executable. Set
+Native emission requires a Linux or Windows x86-64 build (GCC, Clang or MSVC),
+AVX2 at runtime and permission to make generated code executable. Set
 `DAL_ENABLE_AAD_JIT=OFF` in CMake for a portable AADET build. If native code
 cannot be generated, AADET remains available. Explicit AADET skips compilation.
 Passive pricing, finite differences and hand-written analytical formulas keep
