@@ -153,7 +153,7 @@ gh pr view --json number,title,body 2>/dev/null
 - Use imperative mood (e.g., "feat: add log-linear interpolation" not "feat: adds log-linear interpolation").
 - Start with a category prefix — this is mandatory. Choose from: `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `style:`, `perf:`, `ci:`.
 - Describe the change at a high level, not implementation details.
-- If the PR is still in progress, prefix with `WIP:` (before the category prefix) or open it as a draft.
+- For unfinished work, keep the category prefix and open a draft PR with `gh pr create --draft`.
 
 #### If no PR exists — create one
 

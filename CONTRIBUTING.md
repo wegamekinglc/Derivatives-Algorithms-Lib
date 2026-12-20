@@ -20,8 +20,8 @@ bash ./build_linux.sh
 
 This builds core/public C++, examples, and portable Excel binding tests when
 Google Test is available, stages the install under `build/stage/Release-linux`,
-and runs CTest. Use `--full` when Python and
-benchmarks are in scope, `--benchmarks` for benchmark targets, and `--generate`
+and runs CTest with `-LE "benchmark|examples"`. Use `--full` for Python and
+core benchmarks, `--benchmarks` to add core benchmarks without Python, and `--generate`
 only when Machinist output must be refreshed.
 
 Before editing, inspect `git status` and leave unrelated work intact. Do not mix
@@ -99,7 +99,7 @@ bash ./build_linux.sh --benchmarks
 The scheduled Linux benchmark workflow runs at 06:00 and 18:00 Asia/Shanghai.
 It compares the current `master` commit with its first parent on the same
 runner with GCC 14, Release mode, native CPU tuning, the native AAD backend, and
-`DAL_NUM_THREADS=4`. The gate runs two independent rounds of ten interleaved
+`DAL_NUM_THREADS=4`. The native gate runs two independent rounds of ten interleaved
 process-level samples per side. A comparable case fails only when the head
 best-of-N minimum is more than `4%` above the base minimum in both rounds.
 For relative timing failures with byte-identical static executables, the
@@ -108,10 +108,17 @@ case must exceed the limit in both rounds of both attempts to fail.
 Base-only cases fail as removals or renames.
 Head-only cases are reported as new informational coverage; the explicit Sobol
 precise-policy migration remains validated separately, and the head Sobol
-precise/fast ratio has a `10x` ceiling. The Windows benchmark job runs the
-targets without a base/head comparison. Benchmark results and failures appear
-in the separate workflow summary and artifacts; they do not block pull-request
-or push CI.
+precise/fast ratio has a `10x` ceiling.
+
+For Python-facing changes, check the affected groups in the separate
+[Python gate](dal-python/benchmarks/README.md#ci-regression-gate). In both
+rounds, the head minimum must exceed the base minimum by more than 4%
+and at least nine of the ten matched process pairs must exceed the same
+threshold to confirm a timing regression.
+
+The Windows benchmark job runs the targets without a base/head comparison.
+The separate workflow publishes results and failures in its summary and
+artifacts without blocking pull-request or push CI.
 
 To reproduce the comparator after building separate base and head trees:
 
@@ -179,6 +186,14 @@ boundary. Even an apparently internal type change can affect downstream source
 compatibility.
 
 ## Documentation Ownership
+
+Use Python 3.11 or newer to run the documentation checks from the repository root.
+
+```bash
+python3 .github/scripts/check_docs.py
+python3 -m unittest discover -s .github/scripts/tests -p test_check_docs.py
+git diff --check
+```
 
 Documentation describes the current library only.
 

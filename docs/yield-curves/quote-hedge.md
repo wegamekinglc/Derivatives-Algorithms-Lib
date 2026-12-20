@@ -11,9 +11,9 @@ change for a 1 bp increase in each market quote. Both interpreted and
 compiled scripts feed the same hedge calculation.
 
 | Coupon | Unconstrained quantity | Quantity with B limited |
-| --- | ---: | ---: |
-| A | −0.053977 | −0.192301 |
-| B | −1.046092 | −0.600000 |
+|--------|-----------------------:|------------------------:|
+| A      |              −0.053977 |               −0.192301 |
+| B      |              −1.046092 |               −0.600000 |
 
 The limit changes both trades because the objective penalizes their combined
 term exposure. The remaining DV01 of the second term quote falls from
@@ -25,16 +25,20 @@ fixed, bumps each market rate by ±0.01 bp and refits the curves.
 
 Use [`HedgeQuoteRisk`](../../dal-cpp/dal/risk/quotehedge.hpp) with a
 `QuoteDv01_` for the portfolio and a `QuoteHedge_` for each instrument.
-Each instrument carries a unique ID, its DV01 per unit and optional lower
-and upper quantity limits. Negative quantities reverse the trade. Equal
-limits fix the quantity. All risks must use the same reporting currency,
-quote IDs, order and shock unit. Convert to that currency before calling.
+Supply at least one quote and one instrument. Each instrument carries a
+unique ID, its DV01 per unit and optional lower and upper quantity limits.
+Negative quantities reverse the trade. The defaults are negative infinity
+for `lower_` and positive infinity for `upper_`. Equal finite limits fix
+the quantity and set both bound flags. All risks must use the same reporting
+currency, ordered list of unique quote IDs and shock unit. Convert to that
+currency before calling.
 
 Let $p$ be the portfolio DV01 vector. Each column of $H$ holds the DV01
 of one hedge. For quantities $q$, the remaining risk is $r=p+Hq$. Choose
-a matrix $W$ with one column per quote. Each row defines an exposure to
-penalize. The objective follows Henrard, *Interest Rate Modelling in the
-Multi-Curve Framework*, second edition, §8.5, with additional box constraints.
+a matrix $W$ with one column per quote and at least one row. Each row
+defines an exposure to penalize. The objective adds box constraints to
+the formulation in Henrard, *Interest Rate Modelling in the Multi-Curve
+Framework*, second edition, §8.5.
 
 $$
 \min_{l \leq q \leq u} \; \lVert W(p + Hq)\rVert_2^2
@@ -61,7 +65,7 @@ const auto result = HedgeQuoteRisk(portfolio, hedges, w);
 ```
 
 The optimum has A at −2 and B at +1.246838. Read the quantities and bound
-flags from `positions_`, the original quote residuals from `residual_`,
+flags from `positions_`, the residuals in quote order from `residual_.dv01_`,
 the grouped vector $Wr$ from `weighted_` and its squared norm from
 `objective_`. Continuous quantities allow fractional trades. Lot sizes
 and transaction costs are outside this objective.
@@ -74,8 +78,9 @@ and resolves the remaining quantities. A bound can be released when moving
 back inside the feasible range improves the objective. The weighted columns
 of all instruments with unequal limits must be independent. A normalized
 column with remaining norm at or below $10^{-8}$ after orthogonalization
-is rejected. Inconsistent limits, nonfinite inputs and failed convergence
-also raise an exception.
+is rejected. The solver also rejects nonfinite DV01s or weights, NaN limits,
+a lower limit of positive infinity, an upper limit of negative infinity and
+any lower limit above its upper limit. Failure to converge raises an exception.
 
 Use `QuoteDv01_<AAD::Number_>` and `QuoteHedge_<AAD::Number_>` to differentiate
 the optimum with respect to portfolio and instrument DV01 inputs. Limits and

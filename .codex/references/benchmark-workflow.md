@@ -14,6 +14,7 @@ substitute for correctness review.
 - [Paired measurement](#paired-measurement)
 - [Scheduled workflow reproduction](#scheduled-workflow-reproduction)
 - [Python A/A timing controls](#python-aa-timing-controls)
+- [Manual DAL-469 diagnostic](#manual-dal-469-diagnostic)
 - [Threshold and verdict](#threshold-and-verdict)
 - [Report contract](#report-contract)
 - [Coverage advisory](#coverage-advisory)
@@ -23,13 +24,16 @@ substitute for correctness review.
 
 - DAL is a C++17 quantitative-finance library with Automatic Adjoint Differentiation.
 - `dal-cpp/benchmarks/` contains standalone executables, one directory per target.
-- The targets are registered with CTest under the `benchmark` label, but the normal
-  `build_linux.sh` test pass excludes that label and does not execute them.
-- `DAL_CPP_BUILD_BENCHMARKS` defaults to `ON` in `dal-cpp/CMakeLists.txt`, but the shared `base`
-  CMake preset overrides it to `OFF`. Every preset-based performance build must therefore pass
-  `-DDAL_CPP_BUILD_BENCHMARKS=ON` explicitly.
-- The scheduled Linux benchmark job builds and smoke-runs all current benchmark targets.
-  Its paired regression gate is the nine-target closed set in
+- CTest registers the core benchmark suite under the `benchmark` label, which
+  `build_linux.sh` excludes from its normal test pass. The separate
+  [native comparison worker](../../dal-cpp/benchmarks/native_query_comparison/CMakeLists.txt)
+  runs through `dal-python/benchmarks/run_native_queries.py`.
+- `DAL_CPP_BUILD_BENCHMARKS` defaults to `ON` in `dal-cpp/CMakeLists.txt`. The
+  `base` preset disables it and `full-dev` enables it. Set it explicitly to `ON`
+  for paired core builds. The [facade benchmarks](../../dal-public/benchmarks/README.md)
+  have their own option, `DAL_PUBLIC_BUILD_BENCHMARKS`.
+- The scheduled Linux job smoke-runs the core suite on the head build.
+  Its paired native regression gate covers the nine targets in
   `.github/scripts/check_benchmark_regressions.py`.
 - Installed binaries under `build/stage/.../bin/` change only after `cmake --install`. They can
   be stale after a rebuild and are not valid for branch-versus-baseline comparison.
@@ -96,12 +100,13 @@ rules. Native-only coverage does not replace Python evidence for Python-facing p
 
 ## Baseline And Isolation
 
-Use the merge-base of the branch under test and `master`, unless the user names a specific
-baseline. Capture immutable commit IDs before building:
+Unless the user names a specific baseline, use the merge base of the branch
+under test and the latest remote `master`. Capture both commit IDs before building.
 
 ```bash
+git fetch origin master || exit 1
 head_ref=$(git rev-parse HEAD)
-baseline_ref=$(git merge-base "$head_ref" master)
+baseline_ref=$(git merge-base "$head_ref" FETCH_HEAD)
 ```
 
 If the user supplies a baseline, resolve it with `git rev-parse <baseline>` and record that SHA
@@ -256,9 +261,15 @@ Both jobs use `.github/scripts/run_benchmarks.py` to discover smoke cases throug
 JSON inventory and execute each registered command, including its arguments and working
 directory. Test names identify evidence files; they need not match executable names. The
 `script_mc_compiled_soa_profile` case runs `script_mc_perf --compiled-soa weekly 32 65 1 steady`.
-The retained `ctest-tests.json` records the discovered commands. Smoke runs
-use build-tree binaries on both platforms, retain each test's output and exit status, and
-continue through remaining cases after a process failure before failing the step.
+The retained `ctest-tests.json` records the discovered commands. The runner
+uses build-tree binaries, saves each test's output and verdict in `.txt` and
+`.status` files, and finishes the remaining cases before failing the step.
+For a `WILL_FAIL` test the runner saves the status before inversion in
+`.raw.status`. A positive return code passes the test. Zero or negative
+return codes fail it, as do timeouts and launch errors caught directly by
+the runner. With `--resource-usage`, the runner sees the return code from
+`/usr/bin/time`. If that wrapper cannot start the benchmark and returns 127,
+the `WILL_FAIL` test passes.
 
 The scheduled native gate enables `--retry-identical-binaries`. It records executable
 SHA-256 identities before and after sampling. When both CMake caches confirm
@@ -341,17 +352,15 @@ one retry for eligible relative timing failures with byte-identical native modul
 
 ## Manual DAL-469 Diagnostic
 
-The existing `benchmarks.yml` workflow also provides a closed manual mode for
-the historical DAL-469 comparison. After review, invoke its version on the
-task branch without merging it:
+The [benchmark workflow](../../.github/workflows/benchmarks.yml) has a
+manual mode for the historical DAL-469 comparison. When authorized to
+start this remote diagnostic, use the workflow on `master`.
 
 ```bash
-gh workflow run benchmarks.yml --ref agent/dal-implementer/ae51bbf718d9 -f mode=dal-469
+gh workflow run benchmarks.yml --ref master -f mode=dal-469
 ```
 
-The workflow is already registered on the default branch; [`--ref` selects the
-branch containing the workflow version](https://cli.github.com/manual/gh_workflow_run).
-This command starts remote work; do not run it as a local validation check.
+[`--ref` selects the workflow version](https://cli.github.com/manual/gh_workflow_run).
 Scheduled runs and manual `mode=scheduled` retain the full Linux/Windows jobs.
 The diagnostic job runs separately on `ubuntu-24.04` and fixes both sources to
 `72b3d15e04a9a42859b3f3b264b0f4ea635ddb20` and

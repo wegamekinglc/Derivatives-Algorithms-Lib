@@ -5,18 +5,19 @@ at clearing house R and pay fixed at P. The quoted basis is the fixed rate at
 R minus the fixed rate at P. How much of this spread remains after funding the
 initial margin posted at **both** clearing houses?
 
-The [C++ example](../../dal-cpp/examples/curves/ccp_basis/ccp_basis.cpp) uses
-USD 10 million, a 2.50 bp quoted basis and 365-day periods. First it sets
+The [C++ example](../../dal-cpp/examples/curves/ccp_basis/ccp_basis.cpp) labels
+the receive-fixed venue R as `A` and the pay-fixed venue P as `B`.
+It uses USD 10 million, a 2.50 bp quoted basis and 365-day periods. First it sets
 discount factors to one and uses the same projection at both venues. At each
 venue the initial balance starts at 0.5% of notional per year of maturity,
 declines linearly to zero and costs 50 bp a year to fund. The period average
 is the balance at the midpoint.
 
 | Years | Combined funding cost (USD) | Break-even basis (bp) | Net PV (USD) |
-| ---: | ---: | ---: | ---: |
-| 5 | 6,250 | 1.25 | 6,250 |
-| 10 | 25,000 | 2.50 | 0 |
-| 30 | 225,000 | 7.50 | −150,000 |
+|------:|----------------------------:|----------------------:|-------------:|
+|     5 |                       6,250 |                  1.25 |        6,250 |
+|    10 |                      25,000 |                  2.50 |            0 |
+|    30 |                     225,000 |                  7.50 |     −150,000 |
 
 Doubling the maturity doubles the starting balance and the time spent
 funding it. The fixed leg annuity only doubles. The resulting break-even
@@ -50,11 +51,11 @@ $$
 three contributions. Replacing discounting first assigns the interaction
 between the two curve moves to projection.
 
-| Result field | Amount in trade currency |
-| --- | --- |
-| `quotePv_` | $A_R (K_R-K_P)$ |
-| `discountPv_` | $V_{PR}(K_P)-V_{RR}(K_P)$ |
-| `projectionPv_` | $V_{PP}(K_P)-V_{PR}(K_P)$ |
+| Result field                         | Amount in trade currency             |
+|--------------------------------------|--------------------------------------|
+| `quotePv_`                           | $A_R (K_R-K_P)$                      |
+| `discountPv_`                        | $V_{PR}(K_P)-V_{RR}(K_P)$            |
+| `projectionPv_`                      | $V_{PP}(K_P)-V_{PR}(K_P)$            |
 | `receiveFundingPv_`, `payFundingPv_` | $C_R$, $C_P$, deducted from gross PV |
 
 Hold the pay quote, curves and funding inputs fixed. Divide both costs
