@@ -918,6 +918,23 @@ TEST(AadEngineTest, TestBothSecondOrderRecordingsUseSelectedReverseEngine) {
     }
 }
 
+TEST(AadEngineTest, TestDualKernelReturnsResumePairOnThreshold) {
+    const AAD::EngineScope_ selection("JIT");
+    const auto kernel = AAD::Jit::ResolveDual();
+    if (!kernel)
+        GTEST_SKIP();
+    const std::uint32_t statements[2]{2U, 5U};
+    const std::uint32_t targets[5]{0U, 0U, 2U, 1U, 2U};
+    const double weights[10]{3.0, 1.0, 3.0, 1.0, 1.0, 0.0, 0x1p30, 0.0, 1.0, 0.0};
+    double adjoints[8]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    const AAD::Jit::DualArgs_ args{statements, 2U, weights, targets, adjoints, adjoints + 8};
+    const auto resume = kernel(&args);
+    ASSERT_EQ(resume >> 32, 2ULL);
+    ASSERT_EQ(resume & 0xffffffffULL, 3ULL);
+    ASSERT_DOUBLE_EQ(adjoints[4], 1.0);
+    ASSERT_DOUBLE_EQ(adjoints[5], 0.0);
+}
+
 TEST(AadEngineTest, TestSecondOrderResumeAfterOneCommittedEdge) {
     for (const auto* engine : {"JIT", "AADET"}) {
         const AAD::EngineScope_ selection(engine);

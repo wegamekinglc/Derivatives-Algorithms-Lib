@@ -259,7 +259,8 @@ namespace Dal::AAD {
                 const auto kernel = Jit::ResolveDual();
                 Jit::CountSweep(kernel != nullptr);
                 if (kernel) {
-                    const auto resume = kernel(statements, remaining, weights, targets, adjoints, outputs + remaining);
+                    const Jit::DualArgs_ args{statements, remaining, weights, targets, adjoints, outputs + remaining};
+                    const auto resume = kernel(&args);
                     if (!resume)
                         return 0;
                     remaining = static_cast<Slot_>(resume >> 32);

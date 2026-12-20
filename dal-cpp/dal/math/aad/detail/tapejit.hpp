@@ -12,7 +12,15 @@ namespace Dal::AAD {
         using Sweep_ = void (*)(TapNode_*, TapNode_*, size_t);
         Sweep_ ResolveSweep(bool multi, size_t width);
         void CountSweep(bool jit);
-        using Dual_ = std::uint64_t (*)(const void*, size_t, const void*, const std::uint32_t*, void*, const void*);
+        struct DualArgs_ {
+            const void* statements_;
+            size_t remaining_;
+            const void* weights_;
+            const std::uint32_t* targets_;
+            void* adjoints_;
+            const void* outputs_;
+        };
+        using Dual_ = std::uint64_t (*)(const DualArgs_*);
         Dual_ ResolveDual();
 
         using Operation_ = bool (*)(void*, size_t) noexcept;

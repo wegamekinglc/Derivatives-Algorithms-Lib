@@ -505,23 +505,20 @@ namespace Dal::AAD {
 #ifdef _WIN32
                     push(rdi);
                     push(rsi);
-                    sub(rsp, 40);
-                    vmovdqu(ptr[rsp], xmm6);
-                    vmovdqu(ptr[rsp + 16], xmm7);
-                    mov(rdi, rcx);
-                    mov(rsi, rdx);
-                    mov(rdx, r8);
-                    mov(rcx, r9);
-                    mov(r8, ptr[rsp + 96]);
-                    mov(r9, ptr[rsp + 104]);
+                    mov(rax, rcx);
+#else
+                    mov(rax, rdi);
 #endif
+                    mov(rdi, ptr[rax + offsetof(DualArgs_, statements_)]);
+                    mov(rsi, ptr[rax + offsetof(DualArgs_, remaining_)]);
+                    mov(rdx, ptr[rax + offsetof(DualArgs_, weights_)]);
+                    mov(rcx, ptr[rax + offsetof(DualArgs_, targets_)]);
+                    mov(r8, ptr[rax + offsetof(DualArgs_, adjoints_)]);
+                    mov(r9, ptr[rax + offsetof(DualArgs_, outputs_)]);
                 }
 
                 void EmitEpilogue() {
 #ifdef _WIN32
-                    vmovdqu(xmm6, ptr[rsp]);
-                    vmovdqu(xmm7, ptr[rsp + 16]);
-                    add(rsp, 40);
                     pop(rsi);
                     pop(rdi);
 #endif
@@ -533,7 +530,7 @@ namespace Dal::AAD {
                     using namespace SecondOrderDetail;
                     static_assert(sizeof(Statement_) == 4 && offsetof(Statement_, end_) == 0);
                     static_assert(sizeof(Weight_<double>) == 16 && offsetof(Weight_<double>, tangent_) == 8);
-                    Xbyak::Label row, next, edge, first, checked, done, exit;
+                    Xbyak::Label row, next, edge, first, checked, done;
                     setDefaultJmpNEAR(true);
                     endbr64();
                     EmitPrologue();
@@ -541,11 +538,11 @@ namespace Dal::AAD {
                     test(rsi, rsi);
                     jz(done);
                     mov(rax, 0x7fffffffffffffffULL);
-                    vmovq(xmm6, rax);
-                    vunpcklpd(xmm6, xmm6, xmm6);
+                    vmovq(xmm4, rax);
+                    vunpcklpd(xmm4, xmm4, xmm4);
                     mov(rax, 0x41b0000000000000ULL); // 2^28, above which sums need the checked helper
-                    vmovq(xmm7, rax);
-                    vunpcklpd(xmm7, xmm7, xmm7);
+                    vmovq(xmm5, rax);
+                    vunpcklpd(xmm5, xmm5, xmm5);
                     L(row);
                     sub(r9, 16);
                     vmovupd(xmm0, ptr[r9]);
@@ -571,10 +568,10 @@ namespace Dal::AAD {
                     vunpckhpd(xmm3, xmm1, xmm1);
                     vaddsd(xmm3, xmm3, xmm2);
                     vunpcklpd(xmm3, xmm1, xmm3);
-                    vandpd(xmm1, xmm1, xmm6);
-                    vandpd(xmm2, xmm3, xmm6);
+                    vandpd(xmm1, xmm1, xmm4);
+                    vandpd(xmm2, xmm3, xmm4);
                     vmaxpd(xmm1, xmm1, xmm2);
-                    vcmppd(xmm1, xmm7, xmm1, 1);
+                    vcmppd(xmm1, xmm5, xmm1, 1);
                     vptest(xmm1, xmm1);
                     jnz(checked);
                     vmovupd(ptr[r8 + rax], xmm3);
@@ -586,14 +583,13 @@ namespace Dal::AAD {
                     jnz(row);
                     L(done);
                     xor_(eax, eax);
-                    jmp(exit);
+                    EmitEpilogue();
                     L(checked);
                     // Resume at the uncommitted edge without repeating any contribution.
                     mov(rax, rsi);
                     shl(rax, 32);
                     shr(r10, 1);
                     or_(rax, r10);
-                    L(exit);
                     EmitEpilogue();
                     readyRE();
                 }
