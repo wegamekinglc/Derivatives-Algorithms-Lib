@@ -574,6 +574,43 @@ namespace Dal::AAD {
 #endif
         }
 
+        template <size_t n_> static FORCE_INLINE void StoreVectorWeight(TapNode_& exprNode, double adjoint) {
+            if constexpr (n_ == 0)
+                exprNode.edges_->derivative_ = adjoint;
+            else if constexpr (n_ == 1)
+                exprNode.edges_->secondDerivative_ = adjoint;
+        }
+
+        template <size_t N_, size_t n_> FORCE_INLINE void StoreTaggedWeight(TapNode_& exprNode, double adjoint) const {
+            const auto tag = exprNode.firstOffset_ & NodeDetail::TAG_MASK;
+            if constexpr (N_ == 2) {
+                if (tag == NodeDetail::SUM)
+                    exprNode.secondDestination_ = &node_->adjoint_;
+            }
+            if constexpr (n_ == 1) {
+                if (tag == NodeDetail::SUM || tag == NodeDetail::UNIT_FIRST)
+                    exprNode.inlineDerivative_ = adjoint;
+                else
+                    exprNode.secondDerivative_ = adjoint;
+            } else if (tag == NodeDetail::UNIT_FIRST)
+                exprNode.secondDerivative_ = adjoint;
+        }
+
+        template <size_t N_, size_t n_> FORCE_INLINE bool StoreInlineWeight(TapNode_& exprNode, double adjoint) const {
+            if constexpr (n_ == 0) {
+                if (exprNode.firstOffset_) {
+                    exprNode.inlineDerivative_ = adjoint;
+                    return true;
+                }
+            } else if constexpr (N_ == 2 || N_ == 3) {
+                if (exprNode.firstOffset_ & 1) {
+                    StoreTaggedWeight<N_, n_>(exprNode, adjoint);
+                    return true;
+                }
+            }
+            return false;
+        }
+
     public:
         static constexpr int numNumbers_ = 1;
         template <size_t I_> [[nodiscard]] const TapNode_* Operand() const {
@@ -596,37 +633,11 @@ namespace Dal::AAD {
             ValidateOperands(tape, "Number.PushAdjoint");
 #endif
             if constexpr (N_ == 3) {
-                if (exprNode.firstOffset_ && tape->multi_) {
-                    if constexpr (n_ == 0)
-                        exprNode.edges_->derivative_ = adjoint;
-                    else if constexpr (n_ == 1)
-                        exprNode.edges_->secondDerivative_ = adjoint;
-                    return;
-                }
+                if (exprNode.firstOffset_ && tape->multi_)
+                    return StoreVectorWeight<n_>(exprNode, adjoint);
             }
-            if constexpr (n_ == 0) {
-                if (exprNode.firstOffset_) {
-                    exprNode.inlineDerivative_ = adjoint;
-                    return;
-                }
-            }
-            if constexpr (n_ > 0 && (N_ == 2 || N_ == 3)) {
-                if (exprNode.firstOffset_ & 1) {
-                    const auto tag = exprNode.firstOffset_ & NodeDetail::TAG_MASK;
-                    if constexpr (N_ == 2) {
-                        if (tag == NodeDetail::SUM)
-                            exprNode.secondDestination_ = &node_->adjoint_;
-                    }
-                    if constexpr (n_ == 1) {
-                        if (tag == NodeDetail::SUM || tag == NodeDetail::UNIT_FIRST)
-                            exprNode.inlineDerivative_ = adjoint;
-                        else
-                            exprNode.secondDerivative_ = adjoint;
-                    } else if (tag == NodeDetail::UNIT_FIRST)
-                        exprNode.secondDerivative_ = adjoint;
-                    return;
-                }
-            }
+            if (StoreInlineWeight<N_, n_>(exprNode, adjoint))
+                return;
             auto& edge = exprNode.edges_[n_ - (exprNode.firstOffset_ != 0)];
             edge.destination_ = tape->multi_ ? node_->pAdjoints_ : &node_->adjoint_;
             edge.derivative_ = adjoint;

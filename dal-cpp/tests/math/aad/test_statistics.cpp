@@ -83,6 +83,20 @@ TEST(AADTapeStatisticsTest, TestInlineAliasedWeightsKeepUnitOperandOrderAcrossRe
     Clear(tape);
 }
 
+namespace {
+    struct RootPartials_ {
+        double v_, factor_, bias_;
+    };
+
+    RootPartials_ RootPartials(int shape, double v, double factor) {
+        if (shape == 0)
+            return {2.0 * v, 0.0, 1.0};
+        if (shape == 1)
+            return {factor + 1.0, v, 0.0};
+        return {factor, v, 1.0};
+    }
+} // namespace
+
 TEST(AADTapeStatisticsTest, TestAdjacentReverseStopsOnAliasesCancellationAndMarks) {
     auto& tape = *Tape();
     Clear(tape);
@@ -102,24 +116,24 @@ TEST(AADTapeStatisticsTest, TestAdjacentReverseStopsOnAliasesCancellationAndMark
         else
             root = v * factor + bias;
         ASSERT_EQ(tape.edges_.OccupiedSlots(), 0U);
-        const double weight = shape == 0 ? 2.0 * Value(v) : Value(factor) + (shape == 1 ? 1.0 : 0.0);
+        const auto partials = RootPartials(shape, Value(v), Value(factor));
         for (const auto* engine : {"AADET", "JIT"}) {
             const EngineScope_ scope(engine);
-            for (double seed : {-weight, 0.5}) {
+            for (double seed : {-partials.v_, 0.5}) {
                 ZeroAdjoints(tape);
                 Adjoint(v) = seed;
                 Adjoint(u) = 0.25;
                 Adjoint(prefix) = 5.0;
                 Adjoint(root) = 1.0;
                 PropagateToMark(tape);
-                const double dv = seed + weight;
+                const double dv = seed + partials.v_;
                 const double du = 0.25 + dv * Value(factor);
                 ASSERT_EQ(Adjoint(v), 0.0);
                 ASSERT_EQ(Adjoint(u), 0.0);
                 ASSERT_EQ(Adjoint(x), 0.0);
                 ASSERT_EQ(Adjoint(prefix), 5.0 + du * Value(factor));
-                ASSERT_EQ(Adjoint(factor), (shape == 0 ? 0.0 : Value(v)) + dv * Value(u) + du * Value(prefix));
-                ASSERT_EQ(Adjoint(bias), (shape == 1 ? 0.0 : 1.0) + dv + du);
+                ASSERT_EQ(Adjoint(factor), partials.factor_ + dv * Value(u) + du * Value(prefix));
+                ASSERT_EQ(Adjoint(bias), partials.bias_ + dv + du);
                 PropagateMarkToStart(tape);
                 ASSERT_EQ(Adjoint(x), (5.0 + du * Value(factor)) * Value(factor));
             }

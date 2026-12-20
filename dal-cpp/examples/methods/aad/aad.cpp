@@ -48,6 +48,15 @@ namespace {
                 numeraire * fwd * pdfPlus * vol / (2.0 * sqrtTime)};
     }
 
+    const char* SweepLabel(const Dal::AAD::SweepStatistics_& before) {
+        const auto after = Dal::AAD::SweepStatistics();
+        REQUIRE(after.jit_ > before.jit_ || after.aadet_ > before.aadet_, "Expected an AAD sweep");
+        if (after.jit_ == before.jit_)
+            return "Native AAD (AADET)";
+        REQUIRE(Dal::AAD::CurrentEngine() == "JIT", "Unexpected JIT sweep");
+        return "Native AAD (JIT)";
+    }
+
     void PrintResult(const char* method, const std::array<double, 6>& values, int elapsed, bool hasRisk = true) {
         std::cout << std::setw(25) << std::left << method << std::fixed << std::setprecision(6);
         for (size_t i = 0; i < values.size(); ++i) {
@@ -114,11 +123,7 @@ int main() {
         scope.Close();
     }
     const auto elapsed = static_cast<int>(timer.Elapsed<std::chrono::milliseconds>());
-    const auto after = Dal::AAD::SweepStatistics();
-    REQUIRE(after.jit_ > before.jit_ || after.aadet_ > before.aadet_, "Expected an AAD sweep");
-    const bool jit = after.jit_ > before.jit_;
-    REQUIRE(!jit || Dal::AAD::CurrentEngine() == "JIT", "Unexpected JIT sweep");
-    PrintResult(jit ? "Native AAD (JIT)" : "Native AAD (AADET)", values, elapsed);
+    PrintResult(SweepLabel(before), values, elapsed);
     const auto reference = AnalyticBlack(fwd, vol, numeraire, strike, expiry, isCall);
     PrintResult("Analytic", reference, 0);
     for (size_t i = 0; i < values.size(); ++i)

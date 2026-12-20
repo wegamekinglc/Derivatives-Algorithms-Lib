@@ -314,6 +314,10 @@ namespace Dal {
             double bumpSize_;
             AnalyticEligibility_ analyticEligibility_ = AnalyticEligibility_::Value_::UNKNOWN;
 
+            [[nodiscard]] bool CanBuildSwapGraph() const {
+                return Eligible() && !baseCurve_ && rates_.size() >= 2 && AAD::CaptureEngine().jit_ && AAD::JitAvailable();
+            }
+
         public:
             YieldCurveCalibrationFunc_(const String_& ccy,
                                        const String_& curveName,
@@ -349,7 +353,7 @@ namespace Dal {
                 if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC)
                     analyticEligibility_ =
                         EligibleForAnalyticJacobian() ? AnalyticEligibility_::Value_::ELIGIBLE : AnalyticEligibility_::Value_::INELIGIBLE;
-                if (Eligible() && !baseCurve_ && rates_.size() >= 2 && AAD::CaptureEngine().jit_ && AAD::JitAvailable())
+                if (CanBuildSwapGraph())
                     swapGraph_ = Tape::SwapGraph_::Build(rates_, targetCollateral_);
             }
 
