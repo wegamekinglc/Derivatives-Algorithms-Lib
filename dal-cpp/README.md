@@ -12,7 +12,7 @@ generation, storage, and concurrency.
 | `tests/`        | Google Test coverage for core behavior and numerical methods |
 | `test-support/` | Test-only helpers shared across suites                       |
 | `examples/`     | Runnable C++ examples                                        |
-| `benchmarks/`   | Opt-in native performance executables                        |
+| `benchmarks/`   | Native performance executables                               |
 | `config/`       | Machinist interface and generation configuration             |
 | `cmake/`        | Platform options and installed package configuration         |
 | `externals/`    | Build, test, serialization and numeric dependencies          |
@@ -38,8 +38,10 @@ Run a focused core test from the build tree:
 build/core-dev/dal-cpp/dal_cpp_tests --gtest_filter=CalibrationTest.*
 ```
 
-Benchmarks are opt-in with `--benchmarks` on `build_linux.sh` or
-`DAL_CPP_BUILD_BENCHMARKS=ON`. Machine-specific CPU tuning is separately opt-in
+The `core-dev` preset and the default Linux script disable core benchmarks.
+Use `bash ./build_linux.sh --benchmarks` or the `full-dev` preset to build them.
+Standalone core builds enable them by default. Pass `-DDAL_CPP_BUILD_BENCHMARKS=OFF`
+to omit them. Machine-specific CPU tuning is separately opt-in
 with `DAL_ENABLE_NATIVE_ARCH=ON`; portable builds leave it off.
 
 ## AAD and Concurrency

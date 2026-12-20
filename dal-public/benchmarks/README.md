@@ -14,11 +14,15 @@ DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_
 DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf portfolio
 ```
 
-| Mode | Timed operations | Inputs built before timing |
-| --- | --- | --- |
-| `history` | Historical maximum and owning fixing snapshot construction | One or 250 observations |
-| `preparation` | Script preparation with a future fixing or a known but unpaid amount | Product, model, valuation date and fixing history |
-| `portfolio` | Linear estimate and full revaluation under simultaneous curve and spot shifts | One or 32 pairs of IRS and equity puts |
+| Mode          | Timed operations                                                              | Inputs built before timing                        |
+|---------------|-------------------------------------------------------------------------------|---------------------------------------------------|
+| `history`     | Historical maximum and owning fixing snapshot construction                    | One or 250 observations                           |
+| `preparation` | Script preparation with a future fixing or a known but unpaid amount          | Product, model, valuation date and fixing history |
+| `portfolio`   | Linear estimate and full revaluation under simultaneous curve and spot shifts | One or 32 pairs of IRS and equity puts            |
+
+The CTest filter also selects `valuation_perf_invalid`, which passes when
+`valuation_perf unknown` rejects the mode with a nonzero exit. This
+`WILL_FAIL` test contributes no timing samples.
 
 Each mode checks its inputs or reconciles the two scenario results before
 timing. It retains three warmups and ten samples per process. Use the same

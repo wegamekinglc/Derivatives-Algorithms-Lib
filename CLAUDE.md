@@ -9,7 +9,7 @@ This file is the agent-facing source of truth for build/test commands, workspace
 ```bash
 # Default Linux build (configures core + public C++ + examples and portable
 # Excel tests when GTest is available via the Release-linux preset, installs
-# into build/stage/Release-linux, and runs CTest).
+# into build/stage/Release-linux, and runs CTest excluding benchmarks and examples).
 # Pass --full for Python plus benchmarks, --benchmarks for benchmarks only, or
 # --generate to regenerate Machinist sources.
 bash ./build_linux.sh
@@ -41,7 +41,7 @@ The top-level `CMakeLists.txt` is a thin workspace that selects sub-projects via
 
 - `DAL_CPP_BUILD_TESTS` (default `ON`) — build the `dal-cpp` test suite
 - `DAL_PUBLIC_BUILD_TESTS` (default `ON`) — build the `dal-public` test suite
-- `DAL_CPP_BUILD_BENCHMARKS` (CMake option default `ON`, but the `base` preset in `CMakePresets.json` overrides it to `off`, so preset-driven builds — including `build_linux.sh` without `--benchmarks`/`--full` — disable benchmarks) — build the `dal-cpp` benchmark programs
+- `DAL_CPP_BUILD_BENCHMARKS` — build the core benchmarks. The CMake default is `ON`, the `base` preset sets it to `OFF`, and `full-dev` enables it. Use `--benchmarks` or `--full` with `build_linux.sh`.
 - `DAL_BUILD_PYTHON` (default `OFF`) — build `dal-python` (pybind11 + Python package)
 - `DAL_PUBLIC_BUILD_EXAMPLES` — build facade examples; defaults to `DAL_CPP_BUILD_EXAMPLES` in a workspace
 - `DAL_PUBLIC_BUILD_BENCHMARKS` (default `OFF`) — build facade projection benchmarks
@@ -54,7 +54,7 @@ CMake installs into a per-preset stage directory (`CMAKE_INSTALL_PREFIX=${source
 
 ## Running Tests
 
-Tests are driven through CTest at the workspace level. Each sub-project registers its own GoogleTest binary:
+CTest runs the enabled workspace tests. The main Google Test executables include
 
 - `dal_cpp_tests` — core library tests (built from `dal-cpp/tests/`)
 - `dal_public_tests` — public-API tests (built from `dal-public/tests/`)
@@ -79,6 +79,10 @@ ctest --test-dir build/Release-linux --output-on-failure
 # Focused script tree-walk/compiled evaluator parity checks
 ./build/Release-linux/dal-cpp/dal_cpp_tests --gtest_filter='ScriptCompiledParityTest.*:ScriptCompiledParityFuzzTest.*'
 ```
+
+With Python bindings and tests enabled, CTest runs `dal_python_pytest` with
+the configured interpreter and build-tree package. See the
+[verification commands](docs/installation.md#verification).
 
 CTest also registers configuration-script tests that are not part of the GoogleTest binaries: `dal_native_aad_configuration`, `dal_aad_profiling_configuration`, and `dal_optional_excel_configuration` (top-level `tests/`). The installed-consumer check under `tests/installed-consumer/` is driven by CI.
 
@@ -123,13 +127,14 @@ The dependency graph is `dal-cpp ← dal-public ← {dal-python, dal-excel}`. Ea
 - `dal-cpp/dal/script/` — expression scripting engine using visitor pattern (parser → AST nodes → simulation/evaluation), with compiled evaluation by default, explicit `compiled=false` for tree-walk evaluation, and legacy-text, JSON, and Unicode-tree debug dumps
 - `dal-cpp/dal/model/` — financial models
 - `dal-cpp/dal/curve/` — yield/discount curve handling
+- `dal-cpp/dal/calibration/` — market quotes, observations, units, validation and calibration reports
 - `dal-cpp/dal/time/` — dates, calendars, schedules, and day-count bases
 - `dal-cpp/dal/protocol/` — market and contract conventions (accrual, payment, coupon, option types, collateral)
 - `dal-cpp/dal/currency/` — currency definitions and static data
 - `dal-cpp/dal/indice/` — index interfaces, fixing stores and immutable snapshots, and name-driven parsers
-- `dal-cpp/dal/risk/` — risk report types and aggregation
+- `dal-cpp/dal/risk/` — risk reports, aggregation and bounded quote hedging
 - `dal-cpp/dal/concurrency/` — thread pool and concurrent queue
-- `dal-cpp/dal/storage/` — storable objects, archives, and persistence (files matching `_repository.*` are excluded from the build)
+- `dal-cpp/dal/storage/` — storable objects, archives and persistence. CMake excludes `dal-cpp/dal/storage/_repository.cpp` from the source list because `dal-cpp/dal/storage/globals.cpp` includes it directly.
 - `dal-cpp/dal/platform/` — compile-time configuration, constants, host and process initialization
 - `dal-cpp/dal/io/` — Excel driver/import helpers
 - `dal-cpp/dal/string/`, `dal-cpp/dal/utilities/` — string type plus algorithms, dictionary, and environment/composite helpers
