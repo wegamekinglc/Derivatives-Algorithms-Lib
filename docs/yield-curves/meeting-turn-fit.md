@@ -84,7 +84,7 @@ of a turn contributes no information about that turn.
 
 ## Verify the quote risk
 
-Register the decimal quotes with AADET, start recording and call
+Register the decimal quotes with AAD, start recording and call
 `plan.Record(&recording, quotes)`. It evaluates the log factors and
 records a single linear solve. For parameter gradient $g$, the reverse
 sweep solves $A^T y=g$. The sensitivity in USD per bp is

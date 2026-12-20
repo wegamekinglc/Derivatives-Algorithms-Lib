@@ -163,7 +163,7 @@ reference is 96 points. A published 3.6% fixing covers four days from
 1 January 2027. The last day uses a 4% continuously compounded forecast
 until the final 5.4% fixing is published. The program recovers the
 forecast node from the projected price, checks both script execution
-modes and compares the compiled AADET delta with a central difference.
+modes and compares the compiled AAD delta with a central difference.
 
 ```bash
 cmake --build build/Release-linux --target overnight_future

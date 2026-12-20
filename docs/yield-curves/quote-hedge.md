@@ -6,7 +6,7 @@ most 0.60 units. How much of A should it trade instead?
 
 The [C++ example](../../dal-cpp/examples/curves/quote_hedge/quote_hedge.cpp)
 uses a five-quote [joint calibration](meeting-turn-fit.md). It reloads each
-coupon from a Script Engine archive and uses AADET to obtain the signed USD
+coupon from a Script Engine archive and uses AAD to obtain the signed USD
 change for a 1 bp increase in each market quote. Both interpreted and
 compiled scripts feed the same hedge calculation.
 
@@ -70,7 +70,7 @@ the grouped vector $Wr$ from `weighted_` and its squared norm from
 `objective_`. Continuous quantities allow fractional trades. Lot sizes
 and transaction costs are outside this objective.
 
-## Numerical checks and AADET
+## Numerical checks and AAD
 
 The solver scales the weighted columns and solves the free least-squares
 problem by QR with reorthogonalization. It steps to the first binding limit
@@ -84,7 +84,7 @@ any lower limit above its upper limit. Failure to converge raises an exception.
 
 Use `QuoteDv01_<AAD::Number_>` and `QuoteHedge_<AAD::Number_>` to differentiate
 the optimum with respect to portfolio and instrument DV01 inputs. Limits and
-weights stay fixed. The active set is chosen from the primal values. AADET
+weights stay fixed. The active set is chosen from the primal values. AAD
 records only the final free solve and the risk calculation. A binding limit
 with a strictly positive multiplier has zero quantity derivative.
 

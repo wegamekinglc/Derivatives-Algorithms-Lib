@@ -15,6 +15,8 @@
 *.inc  text eol=lf
 *.java text eol=lf
 *.py   text eol=lf
+dal-python/LICENSE text eol=lf
+dal-python/Xbyak.txt text eol=lf
 *.ts   text eol=lf
 *.tsx  text eol=lf
 

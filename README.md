@@ -39,7 +39,7 @@ Benchmark failures do not block pull-request or push CI.
 | Ubuntu (`ubuntu-latest`)   | Clang 20 | ✓          |
 | Windows (`windows-latest`) | MSVC     | ✓          |
 
-- The GCC 14 + AADet leg additionally runs gcov coverage, tracked by Coveralls.
+- The GCC 14 native AAD leg additionally runs gcov coverage, tracked by Coveralls.
 - Windows legs additionally build the `dal-python` bindings and the `dal-excel` add-in.
 - Separate Linux jobs cover native diagnostic OFF/ON and Python bindings with
   generated-source verification, documentation integrity, a warning-clean

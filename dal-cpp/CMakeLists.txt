@@ -268,6 +268,10 @@ install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/dal-cppConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/dal-cppConfigVersion.cmake
         DESTINATION ${DAL_CPP_CONFIG_INSTALL_DIR})
+install(FILES ${PROJECT_SOURCE_DIR}/../LICENSE
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/dal RENAME DAL.txt)
+install(FILES ${PROJECT_SOURCE_DIR}/externals/xbyak/COPYRIGHT
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/dal RENAME Xbyak.txt)
 
 # ---------------------------------------------------------------------------
 # Tests

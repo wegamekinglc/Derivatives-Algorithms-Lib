@@ -181,7 +181,7 @@ DAL prefers [JIT](methodology/aad/engines.md) for AAD. Set `DAL_AAD_ENGINE=AADET
 before starting a process to use AADET. Builds with `DAL_ENABLE_AAD_JIT=OFF`
 and machines without the required instruction set use AADET automatically.
 
-On Linux, a shared DAL core owns one default AADET tape per thread. Link each
+On Linux, a shared DAL core owns one default native AAD tape per thread. Link each
 extension to the same `DAL::cpp` target so that inline arithmetic and calls
 into the library use the same recording. The target propagates
 `DAL_AAD_SHARED_TLS` to consumers, including installed ones. If you compile
@@ -309,6 +309,8 @@ lib/cmake/dal-cpp/
 lib/cmake/dal-public/
 bin/                         # installed runtime/example targets when enabled
 ```
+
+License notices are installed under `share/licenses/dal/` as `DAL.txt` and `Xbyak.txt`.
 
 An out-of-tree consumer can use:
 

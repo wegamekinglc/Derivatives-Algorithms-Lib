@@ -26,6 +26,10 @@ PYTHON_TAG_RE = re.compile(r"cp[1-9][0-9]+")
 MANYLINUX_PLATFORM_RE = re.compile(r"manylinux_([0-9]+)_([0-9]+)_x86_64")
 MACOS_PLATFORM_RE = re.compile(r"macosx_([0-9]+)_([0-9]+)_(x86_64|arm64)")
 PLATFORM_FAMILIES = ("linux", "windows", "macos-x86_64", "macos-arm64")
+LICENSE_SOURCES = {
+    "LICENSE": PACKAGE_ROOT.parent / "LICENSE",
+    "Xbyak.txt": PACKAGE_ROOT.parent / "dal-cpp" / "externals" / "xbyak" / "COPYRIGHT",
+}
 
 
 def project_configuration() -> tuple[str, str, tuple[str, ...]]:
@@ -217,6 +221,19 @@ def validate_wheel_metadata(
         )
 
 
+def validate_license_notices(path: Path, archive: ZipFile, dist_info: str) -> None:
+    names = archive.namelist()
+    for filename, source in LICENSE_SOURCES.items():
+        member = f"{dist_info}/licenses/{filename}"
+        matches = [name for name in names if name.endswith(f".dist-info/licenses/{filename}")]
+        if matches != [member]:
+            raise ValueError(f"{path.name}: expected exactly one {member}, found {matches}")
+        actual = archive.read(member).decode("utf-8").replace("\r\n", "\n")
+        expected = source.read_text(encoding="utf-8")
+        if actual != expected:
+            raise ValueError(f"{path.name}: license notice {member} differs from {source}")
+
+
 def validate_wheel(
     path: Path, expected_version: str, expected_requires_python: str
 ) -> tuple[str, str, str]:
@@ -233,6 +250,7 @@ def validate_wheel(
         wheel_metadata = metadata_from_wheel(path, archive, dist_info, "WHEEL")
         validate_package_metadata(path, metadata, expected_version, expected_requires_python)
         validate_wheel_metadata(path, wheel_metadata, python_tag, abi_tag, platform_tag)
+        validate_license_notices(path, archive, dist_info)
 
     digest = sha256(path.read_bytes()).hexdigest()
     return python_tag, family, digest

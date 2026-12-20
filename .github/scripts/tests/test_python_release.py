@@ -74,6 +74,7 @@ class PythonReleaseTest(unittest.TestCase):
         wheel_files: int = 1,
         metadata_directory: str | None = None,
         wheel_directory: str | None = None,
+        license_notices: tuple[str, ...] = ("LICENSE", "Xbyak.txt"),
     ) -> Path:
         version, requires_python, _ = VERIFY_RELEASE.project_configuration()
         extension = "pyd" if platform_tag == "win_amd64" else "so"
@@ -112,6 +113,11 @@ class PythonReleaseTest(unittest.TestCase):
                 wheel_files,
                 wheel_text,
             )
+            for name in license_notices:
+                archive.writestr(
+                    f"{dist_info}/licenses/{name}",
+                    (SCRIPT.parents[1] / name).read_bytes(),
+                )
         return wheel
 
     def write_matrix(self, directory: Path, python_tags: tuple[str, ...]) -> None:
@@ -228,6 +234,27 @@ class PythonReleaseTest(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(ValueError, "Python and ABI|does not match"):
                     VERIFY_RELEASE.validate_wheel(wheel, version, requires_python)
+
+    def test_wheel_requires_native_license_notices(self):
+        version, requires_python, _ = VERIFY_RELEASE.project_configuration()
+        for omitted in ("LICENSE", "Xbyak.txt"):
+            with self.subTest(omitted=omitted), tempfile.TemporaryDirectory() as tmp:
+                notices = tuple(name for name in ("LICENSE", "Xbyak.txt") if name != omitted)
+                wheel = self.write_wheel(Path(tmp), "cp39", "win_amd64", license_notices=notices)
+                with self.assertRaisesRegex(ValueError, f"licenses/{omitted}"):
+                    VERIFY_RELEASE.validate_wheel(wheel, version, requires_python)
+
+    def test_packaged_license_notices_match_sources(self):
+        package_root = SCRIPT.parents[1]
+        repository_root = SCRIPT.parents[2]
+        for name, source in (
+            ("LICENSE", repository_root / "LICENSE"),
+            ("Xbyak.txt", repository_root / "dal-cpp/externals/xbyak/COPYRIGHT"),
+        ):
+            with self.subTest(name=name):
+                packaged = package_root / name
+                self.assertTrue(packaged.is_file())
+                self.assertEqual(packaged.read_text(encoding="utf-8"), source.read_text(encoding="utf-8"))
 
     def test_rejects_invalid_platform_components(self):
         version, requires_python, _ = VERIFY_RELEASE.project_configuration()

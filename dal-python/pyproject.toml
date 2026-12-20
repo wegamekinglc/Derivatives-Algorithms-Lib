@@ -9,6 +9,7 @@ description = "Python bindings for the DAL quantitative finance library"
 requires-python = ">=3.9,<3.15"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE", "Xbyak.txt"]
 authors = [
     { name = "The Derivatives Algorithms Group", email = "wegamekinglc@hotmail.com" },
 ]

@@ -4,6 +4,12 @@ if(NOT DEFINED DAL_INSTALL_PREFIX)
     message(FATAL_ERROR "DAL_INSTALL_PREFIX must name an installed DAL prefix")
 endif()
 
+foreach(license IN ITEMS DAL.txt Xbyak.txt)
+    if(NOT EXISTS "${DAL_INSTALL_PREFIX}/share/licenses/dal/${license}")
+        message(FATAL_ERROR "Installed DAL license notice is missing: ${license}")
+    endif()
+endforeach()
+
 if(NOT DEFINED DAL_CONSUMER_BINARY_DIR)
     set(DAL_CONSUMER_BINARY_DIR "${CMAKE_CURRENT_LIST_DIR}/build")
 endif()

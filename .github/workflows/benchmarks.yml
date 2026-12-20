@@ -81,7 +81,7 @@ jobs:
             --head-sha "$(git rev-parse HEAD)" \
             --base-sha "$resolved_base" \
             --compiler gcc-14 \
-            --aad-backend aadet \
+            --aad-backend jit \
             --threads 4 \
             --runner-image "${ImageOS:-unknown}/${ImageVersion:-unknown}"
 
@@ -191,7 +191,7 @@ jobs:
             --build-root build/benchmark-head \
             --results-dir benchmark-results \
             --summary-file "$GITHUB_STEP_SUMMARY" \
-            --configuration "gcc-14, native CPU tuning, AADet backend, Release." \
+            --configuration "gcc-14, native CPU tuning, JIT-preferred AAD, Release." \
             --resource-usage
 
       - name: Compare base and head Python performance
