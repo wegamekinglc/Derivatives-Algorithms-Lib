@@ -727,6 +727,10 @@ namespace Dal::AAD {
 
     FORCE_INLINE double Value(const double& num) { return num; }
 
+    template <class T_, class = decltype(std::declval<const T_&>().PrimalValue())> FORCE_INLINE double Value(const T_& num) {
+        return num.PrimalValue();
+    }
+
     template<class E_>
     FORCE_INLINE double Value(const Expression_<E_>& e) { return Value(*static_cast<const E_*>(&e)); }
 
