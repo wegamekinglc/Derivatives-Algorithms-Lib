@@ -17,6 +17,7 @@
 #include <dal/storage/globals.hpp>
 
 #include "../../floatformat.hpp"
+#include "../../mccomparison.hpp"
 
 using namespace Dal;
 using namespace Dal::Script;
@@ -45,6 +46,7 @@ int main() {
     const auto benchmark = discounts * Distribution::BlackOpt(fwd, volStd, strike, OptionType_::Value_::CALL);
 
     Handle_<ModelData_> modelData(new BSModelData_("bsmodel", spot, vol, rate, div));
+    const ScriptProductData_ data("call", eventDates, events);
     ScriptProduct_ product(eventDates, events, "call");
     product.PreProcess(true, true);
 
@@ -62,6 +64,8 @@ int main() {
     MonteCarloSettings_ settings;
     settings.rsg_ = "sobol";
     settings.smooth_ = 0.25;
+    Vector_<SimResults_> raw;
+    std::ostringstream execution;
     for (int i = 12; i <= 20; ++i) {
         const int numPaths = 1 << i;
         for (const bool compiled : {false, true}) {
@@ -78,8 +82,20 @@ int main() {
                 std::cout << std::setw(WIDTH) << ExampleFloat(results[name], 6);
             std::cout << std::setw(WIDTH) << ExampleFloat((calculated - benchmark) / benchmark * 10000, 6)
                       << std::setw(WIDTH) << ExampleFloat(elapsed.count(), 3) << '\n';
+            if (compiled)
+                Examples::CheckFirstOrder(raw.back(), results, numPaths);
+            else
+                raw.push_back(results);
+            if (i == 12)
+                execution << "Raw " << (compiled ? "compiled" : "tree") << " | " << Examples::Execution(results.aad_) << '\n';
         }
     }
     std::cout << separator << "\n\n";
+    std::cout << execution.str() << "\nCompiled script, including preparation in both timings\n";
+    for (int i = 12; i <= 20; ++i) {
+        const int paths = 1 << i;
+        const auto result = Examples::CompareFirstOrder("European call", data, modelData, paths, {}, settings);
+        Examples::CheckFirstOrder(raw[i - 12], result, paths);
+    }
     return 0;
 }

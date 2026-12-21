@@ -57,6 +57,26 @@ def test_example_runs_through_its_guards(name, env, marker):
     assert marker in result.stdout
 
 
+def test_first_order_comparison_reports_requested_engines_and_checks_risk():
+    example = EXAMPLES / "024.lsmc_second_order.py"
+    result = subprocess.run(
+        [sys.executable, str(EXAMPLES / "compare_aad.py"), str(example)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DAL_NUM_THREADS": "1", "PYTHONPATH": _PACKAGE_ROOT},
+        timeout=60,
+        check=True,
+    )
+    assert "Requested engines only" in result.stdout
+    assert "AADET (ms)" in result.stdout and "JIT (ms)" in result.stdout
+    assert "GSR Bermudan swaption (no path JIT)" in result.stdout
+    rows = [line.split() for line in result.stdout.splitlines() if "4096" in line]
+    assert len(rows) == 2
+    for row in rows:
+        assert float(row[-3]) <= 1e-8
+        assert float(row[-2]) > 0 and float(row[-1]) > 0
+
+
 @pytest.mark.parametrize("optimized", [False, True])
 @pytest.mark.parametrize("invalid_audit", [False, True])
 def test_compounded_ois_example_checks_survive_optimization(optimized, invalid_audit):

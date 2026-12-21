@@ -3,6 +3,7 @@
 #include <dal-public/src/pricingregistry.hpp>
 #include <dal-public/src/valuationsnapshot.hpp>
 
+#include "../../../dal-cpp/examples/mccomparison.hpp"
 #include "lab.hpp"
 
 using namespace Dal;
@@ -74,5 +75,14 @@ namespace Lab {
         Check("retrained_delta", spot.retrained_, spot.frozen_ + spot.policy_);
         Report("reprice_delta", report.differences_.front().gradient_);
         Check("mixed_spot_vol", report.hessian_(0, 1), report.hessian_(1, 0));
+
+        for (const auto& mode : {"Frozen", "RetrainedBump"}) {
+            request.simulation_.lsmcPolicyRiskMode_ = mode;
+            const auto first = Examples::CompareFirstOrder(String_(mode) + " (core MC)", *request.inputs_.product_, request.inputs_.model_,
+                                                           request.paths_, request.valuation_, request.simulation_);
+            REQUIRE(std::abs(first.aggregated_ / request.paths_ - report.smoothPrice_) <= 1e-9, "Policy price differs from MC");
+            const auto delta = request.simulation_.lsmcPolicyRiskMode_ == "Frozen" ? spot.frozen_ : spot.retrained_;
+            REQUIRE(std::abs(first["spot"] - delta) <= 1e-8, "Policy delta differs from MC");
+        }
     }
 } // namespace Lab

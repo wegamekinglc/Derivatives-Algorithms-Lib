@@ -272,41 +272,13 @@ const double price = discount * Distribution::BlackOpt(fwd, volStd, strike, Opti
 
 The `OptionType_::Value_::CALL` argument is the dispatch described in *The Black
 (Lognormal) Closed Form*; `PUT` and `STRADDLE` go through the same template. The
-European Monte Carlo program reuses this closed form as the convergence target
-of a quasi-Monte Carlo sweep on a `BSModelData_` model. See
-[`dal-cpp/examples/methods/european_mc/`](../../dal-cpp/examples/methods/european_mc); its
-per-path pricing loop is:
-
-```cpp
-// from dal-cpp/examples/methods/european_mc/euorpean_mc.cpp
-#include <dal/platform/platform.hpp>
-#include <dal/math/distribution/black.hpp>
-#include <dal/model/blackscholes.hpp>
-#include <dal/script/event.hpp>
-#include <dal/script/simulation.hpp>
-#include <dal/storage/globals.hpp>
-
-using namespace Dal;
-using namespace Dal::Script;
-using Dal::AAD::BlackScholes_;
-
-// Closed-form benchmark (de-annualized inputs), as in euorpean_mc.cpp.
-double discounts = std::exp(-rate * t);      // P(0, T), t = time to expiry in years
-double fwd       = std::exp((rate - div) * t) * spot;
-double volStd    = std::sqrt(t) * vol;
-const auto benchmark = discounts * Distribution::BlackOpt(fwd, volStd, strike, OptionType_::Value_::CALL);
-
-Handle_<ModelData_> modelData(new BSModelData_("bsmodel", spot, vol, rate, div));
-ScriptProduct_ product(eventDates, events, "call");
-int maxNested = product.PreProcess(true, true);
-
-for (int i = 12; i <= 30; ++i) {
-    const int numPaths = std::pow(2, i);
-    SimResults_ results = MCSimulation<Real_>(product, modelData, numPaths, rsg, false, compiled, maxNested);
-    const double calculated = results.aggregated_ / static_cast<double>(numPaths);
-    // calculated -> benchmark as numPaths grows
-}
-```
+[European Monte Carlo example](../../dal-cpp/examples/methods/european_mc/euorpean_mc.cpp)
+uses this price as its convergence target on nine Sobol grids from $2^{12}$
+to $2^{20}$ paths. It compares the raw tree and compiled scripts with identical
+first-order risk, then passes the same contract as `ScriptProductData_` to
+`MCSimulation<AAD::Number_>`. Both the AADET and JIT timings include script
+preparation. See the [comparison procedure](../../dal-cpp/examples/README.md#comparing-first-order-monte-carlo)
+for the distinction between a reverse sweep and a whole-path kernel.
 
 A finite-difference European pricer exercises the same closed form through
 explicit, implicit, and Crank-Nicolson $\theta$-schemes on the Black-Scholes

@@ -18,6 +18,8 @@
 #include <dal/storage/globals.hpp>
 #include <dal/time/dateincrement.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace Dal;
 
 namespace {
@@ -46,6 +48,7 @@ namespace {
         Script::MonteCarloSettings_ simulation;
         simulation.compiled_ = true;
         simulation.smooth_ = 0.0001;
+        Examples::CompareFirstOrder("Payer swaption", product, model, PATHS, valuation, simulation);
         simulation.secondOrderInputs_ = {"STRIKE"};
         return Script::MCSimulation<AAD::Number_>(product, model, PATHS, valuation, simulation);
     }
@@ -158,6 +161,9 @@ int main() {
     PrintScript("Cash-settled European payer swaption", swaption);
 
     const double swapPv = Price(swap, model);
+    Script::ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
+    Examples::CompareFirstOrder("Payer swap", swap, model, PATHS, valuation);
     const auto swaptionRisk = PriceWithSecondOrder(swaption, model);
     const double swaptionPv = swaptionRisk.aggregated_ / PATHS;
     REQUIRE(std::isfinite(swapPv) && swapPv < 0.0 && swaptionPv > 0.0, "Unexpected GSR swap or swaption price");

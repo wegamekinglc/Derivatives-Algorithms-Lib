@@ -107,7 +107,7 @@ def simulation_settings(case, aad, second_order):
     return settings
 
 
-def value(case, paths, *, second_order=True):
+def value(case, paths, *, second_order=True, compare=False):
     import dal
 
     dal.EvaluationDate_Set(dal.Date_(TODAY.year, TODAY.month, TODAY.day))
@@ -120,6 +120,10 @@ def value(case, paths, *, second_order=True):
         )
     else:
         model = dal.BSModelData_New(1.0, VOL, RATE, 0.0)
+    if compare:
+        from compare_aad import first_order
+
+        first_order(case.title, product, model, paths, smooth=SMOOTH)
     results = {}
     for name, aad in (("plain", False), ("aad", True)):
         simulation = simulation_settings(case, aad, second_order)
@@ -140,7 +144,7 @@ def run(slug):
     from float_format import format_float
 
     case = CASES[slug]
-    results = value(case, args.paths)
+    results = value(case, args.paths, compare=True)
     print(f"\n{case.title}; notional 1; ACT/365F; {args.paths} Sobol paths")
     print(f"{'Method / input derivative':<42}{'PV / derivative':>20}")
     print("-" * 62)

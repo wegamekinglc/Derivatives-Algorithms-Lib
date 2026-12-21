@@ -19,6 +19,8 @@
 #include <dal/storage/globals.hpp>
 #include <dal/utilities/timer.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace Dal;
 using namespace Dal::Script;
 
@@ -161,6 +163,7 @@ int main() {
         PrintRow(correlation, "MC AAD + d2", std::to_string(N_PATHS) + " paths", aadPv, reference, aadDeltaA, aadDeltaB, aadMs);
         std::cout << std::setw(18) << std::left << "  Second order" << std::right << "  Gamma_A=" << gammaA << ", Gamma_B=" << gammaB
                   << ", Volga_A=" << aad.SecondOrder("vol:EQ[AAA]") << '\n';
+        Examples::CompareFirstOrder("Basket call", product, Model(inputs), N_PATHS);
         std::cout << std::string(108, '-') << '\n';
     }
     std::cout << "Reference: condition on AAA, then apply the Black call formula and normal quadrature.\n"

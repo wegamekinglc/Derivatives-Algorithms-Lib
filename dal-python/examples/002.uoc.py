@@ -1,5 +1,8 @@
+import sys
+
 from dal import *
 import numpy as np
+from compare_aad import first_order
 
 start = Date_(2022, 9, 15)
 maturity = Date_(2025, 9, 15)
@@ -12,11 +15,11 @@ div = 0.00
 strike = 120.0
 barrier = 150.0
 
-n = int(input("Plz input # of paths (power of 2):"))
+n = int(sys.argv[1]) if len(sys.argv) == 3 else int(input("Plz input # of paths (power of 2):"))
 n_paths = 2**n
 use_bb = False
 rsg = "sobol"
-model_name = input("Plz input model name:")
+model_name = sys.argv[2] if len(sys.argv) == 3 else input("Plz input model name:")
 
 event_dates = ["STRIKE", "BARRIER", start]
 events = [f"{strike:.2f}", f"{barrier:.2f}", "alive = 1"]
@@ -30,6 +33,7 @@ product = Product_New(event_dates, events)
 
 if model_name == "bs":
     model = BSModelData_New(spot, vol, rate, div)
+    first_order("BS up-and-out call", product, model, n_paths, smooth=0.1)
 elif model_name == "local_vol":
     times = list(np.linspace(0.0, 5.0, 61))
     spots = list(np.linspace(50.0, 200.0, 31))

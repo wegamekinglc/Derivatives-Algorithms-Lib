@@ -249,6 +249,29 @@ Ten matching [autocallable examples](examples/autocallables/README.md) cover
 snowball, Phoenix, coupon memory, airbag, capital protection, participation and
 two-asset worst-of contracts, with double prices and smoothed AAD derivatives.
 
+### Comparing first-order script Monte Carlo
+
+Run the [comparison script](examples/compare_aad.py) from the repository root
+with a fixed thread count. Examples 001, 002 (BS), 003, 013, 014, 017, 024,
+025, 030 and all ten autocallables support this command.
+
+```bash
+export DAL_NUM_THREADS=4
+python dal-python/examples/compare_aad.py dal-python/examples/001.european.py
+python dal-python/examples/compare_aad.py dal-python/examples/002.uoc.py 12 bs
+python dal-python/examples/compare_aad.py dal-python/examples/autocallables/010.worst_of_phoenix.py --paths 16384
+```
+
+Each request runs in a fresh interpreter because DAL reads `DAL_AAD_ENGINE`
+at first use. Each interpreter warms up once per contract and measures four
+calls to `MonteCarlo_ValueWithSettings`, including preparation. The table
+shows the median times for **requested** engines, PV and the largest
+absolute first-derivative difference. The price map omits backend metadata.
+For example, the GSR exercise policy in 024 cannot use whole-path JIT.
+See the [core examples](../dal-cpp/examples/README.md#comparing-first-order-monte-carlo)
+for execution diagnostics. Run the individual scripts directly for their
+original results, including any selected second derivatives.
+
 ### Basic Pricing Example
 
 ```python

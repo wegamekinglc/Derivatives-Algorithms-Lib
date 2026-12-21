@@ -20,6 +20,8 @@
 #include <dal/storage/globals.hpp>
 #include <dal/utilities/timer.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace std;
 using namespace Dal;
 using namespace Dal::Script;
@@ -277,6 +279,7 @@ int main(int argc, char* argv[]) {
     const int64_t europeanMcMs = timer.Elapsed<milliseconds>();
     const double europeanMc = europeanMcRes.aggregated_ / static_cast<double>(nPaths);
 
+    Examples::CompareFirstOrder("Terminal put", europeanProduct, Model(), nPaths, {}, simulation);
     auto europeanSecondOrder = simulation;
     europeanSecondOrder.secondOrderInputs_ = {"spot", "vol"};
     timer.Reset();
@@ -308,6 +311,8 @@ int main(int argc, char* argv[]) {
     const SimResults_ aadRes = Simulate<AAD::Number_>(americanProduct, nPaths, simulation);
     const int64_t aadMs = timer.Elapsed<milliseconds>();
     const double americanAad = aadRes.aggregated_ / static_cast<double>(nPaths);
+    Examples::CompareFirstOrder("Bermudan put", bermudanProduct, Model(), nPaths, {}, simulation);
+    Examples::CompareFirstOrder("Weekly put", americanProduct, Model(), nPaths, {}, simulation);
 
     timer.Reset();
     const double pde = PutPde({}, 600);

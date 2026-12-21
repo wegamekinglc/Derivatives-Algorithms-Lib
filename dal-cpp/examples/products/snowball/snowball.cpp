@@ -9,6 +9,8 @@
 #include <dal/storage/globals.hpp>
 #include <dal/time/schedules.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace Dal;
 using namespace Dal::Script;
 
@@ -33,6 +35,7 @@ int main() {
     const auto plain = MCSimulation<double>(product, model, PATHS);
     MonteCarloSettings_ settings;
     settings.smooth_ = 0.001;
+    Examples::CompareFirstOrder("Snowball", product, model, PATHS, {}, settings);
     settings.secondOrderInputs_ = {"spot", "vol", "KI"};
     const auto risk = MCSimulation<AAD::Number_>(product, model, PATHS, {}, settings);
     const double pv = risk.aggregated_ / static_cast<double>(PATHS);

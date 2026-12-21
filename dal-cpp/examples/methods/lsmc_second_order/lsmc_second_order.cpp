@@ -7,6 +7,8 @@
 #include <dal/platform/initall.hpp>
 #include <dal/script/simulation.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace Dal;
 using namespace Dal::Script;
 
@@ -37,6 +39,8 @@ namespace {
         if (secondOrder)
             settings.secondOrderInputs_ = axes;
         constexpr size_t PATHS = 4096;
+        if (!profile && !secondOrder)
+            Examples::CompareFirstOrder(label, product, model, PATHS, valuation, settings);
         AAD::ProfilingData_ measurements;
         const auto result = [&] {
             if (profile) {
