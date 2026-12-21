@@ -853,3 +853,109 @@ TEST(ScriptJitTest, TestPortfolioWeightedAndJacobianJitMatchAadet) {
         ASSERT_NO_FATAL_FAILURE(CheckPortfolioJitParity(data, {1.0, 0.5, -1.0}, 515, 4));
     }
 }
+
+namespace {
+    void CheckLongPathJitMatchesAadet(const Script::ScriptProductData_& product,
+                                      const Handle_<ModelData_>& model,
+                                      size_t maxCodeBytes,
+                                      int paths = 515) {
+        auto sRef = Cases::Settings("AADET");
+        auto sJit = Cases::Settings("JIT");
+        sRef.usePassiveConstants_ = false;
+        sJit.usePassiveConstants_ = false;
+        const auto ref = Script::MCSimulation<Dal::AAD::Number_>(product, model, paths, Cases::Valuation(), sRef);
+        const auto jit = Script::MCSimulation<Dal::AAD::Number_>(product, model, paths, Cases::Valuation(), sJit);
+        ASSERT_EQ(jit.aad_.engine_, String_("JIT"));
+        ASSERT_TRUE(jit.aad_.fallback_.empty()) << jit.aad_.fallback_;
+        ASSERT_LT(jit.aad_.codeBytes_, maxCodeBytes);
+        ASSERT_NEAR(jit.aggregated_, ref.aggregated_, std::max(1e-7, 1e-9 * std::abs(ref.aggregated_)));
+        ASSERT_EQ(jit.risks_.size(), ref.risks_.size());
+        for (size_t i = 0; i < ref.risks_.size(); ++i)
+            ASSERT_NEAR(jit.risks_[i], ref.risks_[i], std::max(1e-7, 1e-8 * std::abs(ref.risks_[i]))) << i;
+        const auto cached = Script::MCSimulation<Dal::AAD::Number_>(product, model, paths, Cases::Valuation(), sJit);
+        ASSERT_TRUE(cached.aad_.cacheHit_);
+        ASSERT_NEAR(cached.aggregated_, jit.aggregated_, 1e-12);
+    }
+
+    Script::ScriptProductData_ MakeDailyBarrierProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("B"), Cell_("K"), Cell_(TODAY)};
+        Dal::Vector_<String_> events{"130.0", "100.0", "alive = 1"};
+        for (int d = 1; d <= days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("IF SPOT() >= B:0.5 THEN alive = 0 END");
+        }
+        events.back() += " pay PAYS alive * MAX(SPOT() - K, 0)";
+        return {"daily_barrier", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailyAsianProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("K")};
+        Dal::Vector_<String_> events{"100.0"};
+        for (int d = 1; d < days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("APPEND(fixings, SPOT())");
+        }
+        dates.push_back(Cell_(TODAY.AddDays(days)));
+        events.push_back("APPEND(fixings, SPOT()) pay PAYS MAX(AVERAGE(fixings) - K, 0)");
+        return {"daily_asian", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailyLookbackProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_(TODAY)};
+        Dal::Vector_<String_> events{"high = SPOT()"};
+        for (int d = 1; d < days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("high = MAX(high, SPOT())");
+        }
+        dates.push_back(Cell_(TODAY.AddDays(days)));
+        events.push_back("high = MAX(high, SPOT()) pay PAYS MAX(high - SPOT(), 0)");
+        return {"daily_lookback", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailySnowballProduct(int months, int daysPerMonth) {
+        Dal::Vector_<Cell_> dates{Cell_("KO"), Cell_("KI"), Cell_("COUPON"), Cell_("STRIKE"), Cell_(TODAY)};
+        Dal::Vector_<String_> events{"103.0", "80.0", "0.12", "100.0", "alive = 1 knockedIn = 0"};
+        int day = 0;
+        for (int m = 1; m <= months; ++m) {
+            for (int k = 1; k < daysPerMonth; ++k) {
+                ++day;
+                dates.push_back(Cell_(TODAY.AddDays(day)));
+                events.push_back("IF SPOT() <= KI:0.5 THEN knockedIn = 1 END");
+            }
+            ++day;
+            dates.push_back(Cell_(TODAY.AddDays(day)));
+            const String_ accrual = String_(std::to_string(static_cast<double>(m) / 12.0));
+            String_ ev = "IF SPOT() <= KI:0.5 THEN knockedIn = 1 END IF SPOT() >= KO:0.5 THEN pay PAYS alive * (1.0 + COUPON * " + accrual +
+                         ") alive = 0 END";
+            if (m == months)
+                ev += " pay PAYS alive * (1.0 - knockedIn * MAX(STRIKE - SPOT(), 0) / STRIKE)";
+            events.push_back(ev);
+        }
+        return {"daily_snowball", dates, events};
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const Handle_<ModelData_> bs(new BSModelData_("bs", 100.0, 0.22, 0.03, 0.01));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyBarrierProduct(1000), bs, 32768U));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyAsianProduct(1000), bs, 32768U));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyLookbackProduct(1000), bs, 32768U));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailySnowballProduct(36, 21), bs, 65536U));
+
+    // 2-asset 600-day CorrelatedBS basket Asian (1200 normals).
+    Dal::Matrix_<> corr(2, 2, 0.4);
+    corr(0, 0) = corr(1, 1) = 1.0;
+    const Handle_<ModelData_> cbs(
+        new Dal::CorrelatedBSModelData_("pair", {"EQ[A]", "EQ[B]"}, {100.0, 95.0}, {0.20, 0.26}, {0.01, 0.02}, 0.03, corr));
+    Dal::Vector_<Cell_> dates{Cell_("K")};
+    Dal::Vector_<String_> events{"97.0"};
+    for (int d = 1; d < 600; ++d) {
+        dates.push_back(Cell_(TODAY.AddDays(d)));
+        events.push_back("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B])))");
+    }
+    dates.push_back(Cell_(TODAY.AddDays(600)));
+    events.push_back("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B]))) pay PAYS MAX(AVERAGE(avg) - K, 0)");
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"basket_asian_600", dates, events}, cbs, 16384U));
+}

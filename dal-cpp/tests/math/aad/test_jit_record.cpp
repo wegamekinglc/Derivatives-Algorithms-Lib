@@ -783,3 +783,242 @@ TEST(JitRecordTest, TestCompiledSwapGraphCalibratesAllCurveParameterizations) {
     CheckCompiledSwapCalibration(Param_::PIECEWISE_CONSTANT_FWD, Scheme_::LOG_LINEAR);
     CheckCompiledSwapCalibration(Param_::PIECEWISE_LINEAR_FWD, Scheme_::LOG_LINEAR);
 }
+
+namespace {
+    Jit::LoopBody_ BuildGbmBarrierStepBody() {
+        // Invariants: [0]=drift, [1]=vol, [2]=barrier
+        // Carries:    [3]=logSpot, [4]=sumSpot, [5]=alive
+        // Params:     [6]=dt, [7]=sqrtDt
+        // Normals:    [8]=z
+        Jit::Graph_ b{6, 3};
+        const auto drift = b.Input(0);
+        const auto vol = b.Input(1);
+        const auto barrier = b.Input(2);
+        const auto logSpot = b.Input(3);
+        const auto sumSpot = b.Input(4);
+        const auto alive = b.Input(5);
+        const auto dt = b.Input(6);
+        const auto sqrtDt = b.Input(7);
+        const auto z = b.Input(8);
+        const auto nextLog = logSpot + drift * dt + vol * sqrtDt * z;
+        const auto spot = Jit::Exp(nextLog);
+        b.guards_.spots_.push_back(spot.slot_);
+        const auto nextSum = sumSpot + spot;
+        const auto deg = Jit::Min(b.Literal(1.0), Jit::Max(b.Literal(0.0), (spot - barrier + 0.5) / 1.0));
+        b.guards_.degrees_.push_back(deg.slot_);
+        const auto nextAlive = (b.Literal(1.0) - deg) * alive;
+        b.AddOutput(nextLog.slot_);
+        b.AddOutput(nextSum.slot_);
+        b.AddOutput(nextAlive.slot_);
+        return {3, 3, 2, 1, std::move(b)};
+    }
+
+    std::vector<double> MakeStepSchedule(size_t steps) {
+        std::vector<double> params(steps * 2);
+        for (size_t t = 0; t < steps; ++t) {
+            const double dt = (t % 5 == 4) ? (3.0 / 365.0) : (1.0 / 365.0);
+            params[2 * t] = dt;
+            params[2 * t + 1] = std::sqrt(dt);
+        }
+        return params;
+    }
+
+    AadEval_ EvalGbmBarrierLoopAad(const std::vector<double>& x, const std::vector<double>& z, size_t steps) {
+        const auto params = MakeStepSchedule(steps);
+        return EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) {
+            const auto spot0 = in[0], vol = in[1], rate = in[2], barrier = in[3];
+            const auto drift = rate - 0.5 * vol * vol;
+            AAD::Number_ logSpot = Dal::log(spot0);
+            AAD::Number_ sumSpot(0.0);
+            AAD::Number_ alive(1.0);
+            for (size_t t = 0; t < steps; ++t) {
+                logSpot = logSpot + drift * params[2 * t] + vol * params[2 * t + 1] * z[t];
+                const auto spot = Dal::exp(logSpot);
+                sumSpot = sumSpot + spot;
+                const auto deg = Dal::min(AAD::Number_(1.0), Dal::max(AAD::Number_(0.0), (spot - barrier + 0.5) / 1.0));
+                alive = (1.0 - deg) * alive;
+            }
+            return alive * (sumSpot / static_cast<double>(steps));
+        });
+    }
+    void FillSyntheticLoopNormals(size_t steps, std::vector<Jit::Pack_>* normals, std::array<std::vector<double>, 4>* laneZ) {
+        normals->resize(steps);
+        for (size_t lane = 0; lane < 4; ++lane)
+            (*laneZ)[lane].resize(steps);
+        for (size_t t = 0; t < steps; ++t) {
+            for (size_t lane = 0; lane < 4; ++lane) {
+                const double val = 0.03 * std::sin(0.17 * static_cast<double>(t + 1) + 1.3 * static_cast<double>(lane));
+                (*normals)[t][lane] = val;
+                (*laneZ)[lane][t] = val;
+            }
+        }
+    }
+
+    void CheckLoopLaneMatchesAad(const std::vector<double>& x,
+                                 const std::vector<double>& z,
+                                 size_t steps,
+                                 double actualVal,
+                                 const Jit::Pack_* adjoints,
+                                 size_t lane) {
+        const auto ref = EvalGbmBarrierLoopAad(x, z, steps);
+        ASSERT_NEAR(actualVal, ref.value_, 1e-10) << lane;
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(adjoints[i][lane], ref.grad_[i], std::max(1e-10, 1e-10 * std::abs(ref.grad_[i]))) << lane << "/" << i;
+    }
+
+    AadEval_ EvalChainedLoopAad(const std::vector<double>& x,
+                                const std::vector<double>& sched,
+                                const std::vector<double>& z,
+                                size_t half,
+                                bool second) {
+        return EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) {
+            const auto d = in[2] - 0.5 * in[1] * in[1];
+            AAD::Number_ ls = Dal::log(in[0]), sum(0.0), alive(1.0), bonus(0.0);
+            for (size_t seg = 0; seg < 2; ++seg) {
+                for (size_t t = 0; t < half; ++t) {
+                    ls = ls + d * sched[2 * t] + in[1] * sched[2 * t + 1] * z[seg * half + t];
+                    const auto s = Dal::exp(ls);
+                    sum = sum + s;
+                    const auto deg = Dal::min(AAD::Number_(1.0), Dal::max(AAD::Number_(0.0), (s - in[3] + 0.5) / 1.0));
+                    alive = (1.0 - deg) * alive;
+                }
+                if (seg == 0)
+                    bonus = alive * Dal::exp(ls) * 0.1;
+            }
+            return second ? AAD::Number_(Dal::exp(ls) * alive) : AAD::Number_(bonus + alive * (sum / static_cast<double>(2 * half)));
+        });
+    }
+
+    void CheckMultiOutputRowMatchesAad(const Jit::Kernel_& kernel,
+                                       std::vector<Jit::Pack_>* space,
+                                       size_t row,
+                                       const AadEval_& ref) {
+        kernel.ClearAdjoints(space->data());
+        kernel.ClearSeeds(space->data());
+        (*space)[kernel.outputSeeds_[row]].fill(1.0);
+        kernel.Reverse(space->data());
+        ASSERT_NEAR((*space)[kernel.outputs_[row]][0], ref.value_, 1e-10);
+        for (size_t i = 0; i < ref.grad_.size(); ++i)
+            ASSERT_NEAR((*space)[kernel.primalPacks_ + i][0], ref.grad_[i], std::max(1e-10, 1e-10 * std::abs(ref.grad_[i]))) << row << "/" << i;
+    }
+} // namespace
+
+TEST(JitRecordTest, TestLoopBlockLongPathMatchesAadetAndStaysCompact) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 1000;
+    Jit::Graph_ g{4, STEPS};
+    const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
+    const auto drift = rate - vol * vol * 0.5;
+    const auto initLog = Jit::Log(spot0);
+    const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+    const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                       {initLog.slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, MakeStepSchedule(STEPS), {}});
+    const auto payoff = out[2] * (out[1] / static_cast<double>(STEPS));
+    g.root_ = payoff.slot_;
+
+    const auto kernel = Jit::Compile(g);
+    ASSERT_TRUE(Jit::Compile(g).cacheHit_);
+    // Executable code + 16KB schedule stays compact instead of 200KB+ unrolled machine code.
+    ASSERT_LT(kernel.codeBytes_, 28000U);
+
+    const std::vector<double> x{100.0, 0.22, 0.04, 150.0};
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (size_t i = 0; i < 4; ++i)
+        space[i].fill(x[i]);
+    std::vector<Jit::Pack_> normals;
+    std::array<std::vector<double>, 4> laneZ;
+    FillSyntheticLoopNormals(STEPS, &normals, &laneZ);
+
+    kernel.Prepare(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.primalPacks_ + 4].fill(1.0);
+    Jit::Pack_ payoffAcc{};
+    payoffAcc.fill(0.0);
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &payoffAcc), 0U);
+    for (size_t lane = 0; lane < 4; ++lane)
+        ASSERT_NO_FATAL_FAILURE(CheckLoopLaneMatchesAad(x, laneZ[lane], STEPS, payoffAcc[lane], space.data() + kernel.primalPacks_, lane));
+}
+
+TEST(JitRecordTest, TestLoopBlockChainedCallsAndMultiOutputJacobian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t HALF = 30;
+    constexpr size_t STEPS = 2 * HALF;
+    Jit::Graph_ g{4, STEPS};
+    const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
+    const auto drift = rate - vol * vol * 0.5;
+    const auto initLog = Jit::Log(spot0);
+    const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+    ASSERT_EQ(Jit::AddLoopBody(&g, BuildGbmBarrierStepBody()), bodyId);
+    const auto sched = MakeStepSchedule(HALF);
+    const auto mid = Jit::AddLoop(&g, {bodyId, HALF, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                       {initLog.slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, sched, {}});
+    const auto midBonus = mid[2] * Jit::Exp(mid[0]) * 0.1;
+    const auto end = Jit::AddLoop(&g, {bodyId, HALF, HALF, {drift.slot_, vol.slot_, barrier.slot_},
+                                       {mid[0].slot_, mid[1].slot_, mid[2].slot_}, sched, {}});
+    const auto y0 = midBonus + end[2] * (end[1] / static_cast<double>(STEPS));
+    const auto y1 = Jit::Exp(end[0]) * end[2];
+    g.AddOutput(y0.slot_);
+    g.AddOutput(y1.slot_);
+
+    const auto kernel = Jit::Compile(g);
+    const std::vector<double> x{100.0, 0.2, 0.03, 140.0};
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (size_t i = 0; i < 4; ++i)
+        space[i].fill(x[i]);
+    std::vector<double> z(STEPS);
+    for (size_t t = 0; t < STEPS; ++t) {
+        z[t] = 0.05 * std::cos(0.31 * static_cast<double>(t + 1));
+        space[4 + t].fill(z[t]);
+    }
+    kernel.Prepare(space.data());
+    kernel.Forward(space.data());
+    for (size_t row = 0; row < 2; ++row)
+        ASSERT_NO_FATAL_FAILURE(CheckMultiOutputRowMatchesAad(kernel, &space, row, EvalChainedLoopAad(x, sched, z, HALF, row == 1)));
+}
+
+TEST(JitRecordTest, TestLoopBlockGuardsTriggerExactFailureReason) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 40;
+    Jit::Graph_ g{4, STEPS};
+    const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
+    const auto drift = rate - vol * vol * 0.5;
+    const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+    const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                       {Jit::Log(spot0).slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, MakeStepSchedule(STEPS), {}});
+    g.root_ = (out[2] * out[1]).slot_;
+    const auto kernel = Jit::Compile(g);
+
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    // Place barrier at 1.5 - 0.5 * EPSILON with spot = 1.0 (log(1) = 0, exp(0) = 1 exact) so deg lands in (0, EPSILON).
+    space[0].fill(1.0);
+    space[1].fill(0.0);
+    space[2].fill(0.0);
+    space[3].fill(1.5 - 0.5 * Dal::EPSILON);
+    std::vector<Jit::Pack_> normals(STEPS);
+    for (auto& n : normals)
+        n.fill(0.0);
+    kernel.Prepare(space.data());
+    space[kernel.primalPacks_ + 4].fill(1.0);
+    Jit::Pack_ acc{};
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &acc), 1U);
+    try {
+        kernel.Validate(space.data(), 4);
+        FAIL() << "Expected loop degree guard failure";
+    } catch (const Jit::Unsupported_& err) {
+        ASSERT_STREQ(err.reason_, "Branch near smoothing boundary");
+    }
+
+    // Trigger NaN spot guard on step 20.
+    space[3].fill(150.0);
+    normals[20][2] = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &acc), 1U);
+    try {
+        kernel.Validate(space.data(), 4);
+        FAIL() << "Expected loop spot guard failure";
+    } catch (const Jit::Unsupported_& err) {
+        ASSERT_STREQ(err.reason_, "Non-finite model path");
+    }
+}
