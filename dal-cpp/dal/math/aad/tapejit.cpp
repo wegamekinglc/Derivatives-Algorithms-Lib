@@ -522,6 +522,7 @@ namespace Dal::AAD {
                     pop(rsi);
                     pop(rdi);
 #endif
+                    vzeroupper();
                     ret();
                 }
 

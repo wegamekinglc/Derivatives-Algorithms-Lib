@@ -263,10 +263,16 @@ namespace Dal::AAD {
                     const auto resume = kernel(&args);
                     if (!resume)
                         return 0;
-                    remaining = static_cast<Slot_>(resume >> 32);
+                    const auto row = static_cast<Slot_>(resume >> 32);
+                    const auto startEdge = static_cast<Slot_>(resume);
+                    if (row == 0 || row > remaining || startEdge > statements[row - 1].end_)
+                        Access_::Fail(Reason::NUMERICAL_FAILURE, Stage::REVERSE, {},
+                                      "dual kernel resume mismatch: row=" + std::to_string(row) + " edge=" + std::to_string(startEdge) +
+                                          " remaining=" + std::to_string(remaining));
+                    remaining = row;
                     const auto statement = statements[remaining - 1];
                     const auto outgoing = outputs[remaining - 1];
-                    for (auto edge = static_cast<Slot_>(resume); edge < statement.end_; ++edge)
+                    for (auto edge = startEdge; edge < statement.end_; ++edge)
                         Propagate(adjoints[targets[edge]], outgoing, weights[edge]);
                     --remaining;
                 }
