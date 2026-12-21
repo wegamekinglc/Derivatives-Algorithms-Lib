@@ -1,6 +1,7 @@
 """Price two Bermudan products with frozen-policy native second-order risk."""
 
 import dal
+from compare_aad import first_order
 
 
 def bermudan_put():
@@ -47,6 +48,7 @@ def show(label, fixture):
         compiled=True, lsmc_policy_risk_mode="Frozen", smooth=width,
         lsmc_training_paths=4096, second_order_inputs=axes,
     )
+    first_order(label, product, model, 4096, valuation=valuation, smooth=width, lsmc_training_paths=4096)
     result = dal.MonteCarlo_ValueWithRisk(product, model, 4096, valuation=valuation, simulation=simulation)
     print(f"{label}   PV {result.legacy_values['PV']:.12g}")
     print(f"{'Risk coordinate':<26}{'First derivative':>18}{'Second derivative':>20}")
@@ -57,4 +59,5 @@ def show(label, fixture):
 
 if __name__ == "__main__":
     show("Black-Scholes Bermudan put", bermudan_put())
-    show("One-factor GSR Bermudan swaption", bermudan_swaption())
+    # Whole-path exercise requires Black-Scholes and the default regression features.
+    show("One-factor GSR Bermudan swaption (no path JIT)", bermudan_swaption())

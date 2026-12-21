@@ -2,6 +2,7 @@ import os
 
 import dal
 from float_format import format_float
+from compare_aad import first_order
 
 EVAL = dal.Date_(2026, 9, 20)
 MID = dal.Date_(2027, 9, 20)
@@ -30,6 +31,10 @@ simulation = dal.MonteCarloSettings_(
 def value(product):
     return dal.MonteCarlo_ValueWithSettings(product, model, NPATHS, simulation=simulation)["PV"]
 
+
+for label, contract in (("Terminal put", terminal_put), ("Maturity exercise", european),
+                        ("Bermudan put", bermudan), ("Weekly put", american)):
+    first_order(label, contract, model, NPATHS, lsmc_training_paths=simulation.lsmc_training_paths)
 
 european_pv = value(european)
 bermudan_pv = value(bermudan)

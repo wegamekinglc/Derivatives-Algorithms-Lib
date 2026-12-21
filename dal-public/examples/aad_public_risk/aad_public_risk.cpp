@@ -5,6 +5,7 @@
 #include <dal-public/src/script.hpp>
 #include <dal-public/src/value.hpp>
 
+#include "../../../dal-cpp/examples/mccomparison.hpp"
 #include "aadreport.hpp"
 
 using namespace Dal;
@@ -25,6 +26,8 @@ int main() {
     MonteCarloSettings_ secondOrder;
     secondOrder.secondOrderInputs_ = {"spot"};
     const auto curvature = ValueByMonteCarlo(quadratic, model, 33, valuation, secondOrder);
+    const auto first = Examples::CompareFirstOrder("Quadratic (core MC)", *quadratic, model, 33, valuation);
+    Examples::Compare("Quadratic Delta", first["spot"], curvature.at("d_spot"));
     Examples::Compare("Monte Carlo Gamma", curvature.at("d2_spot"), 2.0 * curvature.at("PV") / 10000.0);
     model = {};
     product = {};

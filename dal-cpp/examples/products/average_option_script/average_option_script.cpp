@@ -18,6 +18,8 @@
 #include <dal/storage/globals.hpp>
 #include <dal/utilities/timer.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace Dal;
 using namespace Dal::Script;
 
@@ -155,5 +157,7 @@ int main() {
     std::cout << std::string(100, '-') << "\n"
               << "Reference: condition on the first three fixings, then apply the Black call formula and normal quadrature.\n"
               << "The AAD row computes Delta, Gamma and Volga in one named-selection request.\n";
+    const Handle_<ModelData_> model(new BSModelData_("equity", inputs.spot_, inputs.vol_, inputs.rate_, 0.0));
+    Examples::CompareFirstOrder("Average call", product, model, N_PATHS);
     return 0;
 }

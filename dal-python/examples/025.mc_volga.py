@@ -3,6 +3,7 @@
 import math
 
 import dal
+from compare_aad import first_order
 
 
 def common_path_reference(point, time, strike, paths):
@@ -26,13 +27,15 @@ def main():
     maturity = dal.Date_(2027, 1, 2)
     point = (103.0, 0.24, 0.04, 0.01)
     strike, paths = 100.0, 4096
-    product = dal.Product_New(["K", maturity], [str(strike), "pay PAYS spot() ^ 2 / K"])
+    product = dal.Product_New(["K", maturity], [str(strike), "pay PAYS spot() * spot() / K"])
     model = dal.BSModelData_New(*point)
+    valuation = dal.ScriptValuationSettings_(evaluation_date=today)
+    first_order("Terminal quadratic", product, model, paths, valuation=valuation)
     result = dal.MonteCarlo_ValueWithSettings(
         product,
         model,
         paths,
-        valuation=dal.ScriptValuationSettings_(evaluation_date=today),
+        valuation=valuation,
         simulation=dal.MonteCarloSettings_(compiled=True, second_order_inputs=["vol"]),
     )
     volga = result["d2_vol"]

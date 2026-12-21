@@ -13,6 +13,7 @@
 #include <dal/script/simulation.hpp>
 
 #include "../../aadreport.hpp"
+#include "../../mccomparison.hpp"
 
 using namespace Dal;
 using Examples::Compare;
@@ -87,9 +88,10 @@ namespace {
 
     void MonteCarloSecondOrder() {
         const Script::ScriptProductData_ product("quadratic", {Cell_("SCALE"), Cell_(Date_(2027, 10, 10))},
-                                                 {"2", "pay PAYS SCALE * spot() ^ 2"});
+                                                 {"2", "pay PAYS SCALE * (spot() * spot())"});
         const Handle_<ModelData_> model(new BSModelData_("bs", 100.0, 0.2, 0.03, 0.01));
         auto settings = Simulation();
+        Examples::CompareFirstOrder("Quadratic", product, model, 33, Valuation(), settings);
         settings.secondOrderInputs_ = {"spot", "SCALE"};
         const auto risk = Script::MCSimulation<AAD::Number_>(product, model, 33, Valuation(), settings);
         const double value = risk.aggregated_ / 33.0;

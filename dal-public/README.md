@@ -136,6 +136,13 @@ budgets demonstrate interfaces; they do not establish full numerical acceptance
 or calibrated quote risk. See the [script calibration guide](../docs/methodology/script_calibration_contract.md)
 for supported execution modes and statistical limits, and the
 [native AAD guide](../docs/methodology/aad/examples.md#public-facade-and-owning-results) for the risk example.
+
+`aad_public_risk` and `valuation_lab_public policy` also run a
+[first-order comparison](../dal-cpp/examples/README.md#comparing-first-order-monte-carlo)
+on the same product and model handles. Rows marked `core MC` time the core
+simulation and identify the executed backend via `SimResults_::aad_`.
+The facade's price map exposes PV and derivatives only. The programs
+cross-check the core delta against the corresponding facade result.
 The [core examples](../dal-cpp/examples/README.md) retain their locations and
 depend only on `DAL::cpp`.
 

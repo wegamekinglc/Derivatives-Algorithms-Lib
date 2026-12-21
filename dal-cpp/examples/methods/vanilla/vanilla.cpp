@@ -10,6 +10,8 @@
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace Dal;
 using namespace Dal::Script;
 
@@ -37,6 +39,7 @@ int main() {
     const auto plain = MCSimulation<double>(product, model, PATHS);
     MonteCarloSettings_ settings;
     settings.smooth_ = 0.25;
+    Examples::CompareFirstOrder("Vanilla call", product, model, PATHS, {}, settings);
     settings.secondOrderInputs_ = {"spot", "vol"};
     const auto risk = MCSimulation<AAD::Number_>(product, model, PATHS, {}, settings);
     const double pv = risk.aggregated_ / static_cast<double>(PATHS);

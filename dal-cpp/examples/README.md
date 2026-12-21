@@ -5,10 +5,30 @@ and links `DAL::cpp` (or its legacy `dal_library` alias). Public-facade examples
 have their own [catalog](../../dal-public/README.md#examples) and build option.
 
 AAD examples use the [native engine selection](../../docs/methodology/aad/engines.md).
-On Linux x86-64 with AVX2, the default build prefers JIT. Other hosts use
-AADET. The `aad` program prints the engine that ran its reverse sweeps.
-Run both modes against the same set of examples, including the slow cases,
-after building all example targets.
+Native JIT requires Linux or Windows x86-64, AVX2 and executable memory.
+The `aad` program prints the engine that ran its reverse sweeps.
+
+## Comparing first-order Monte Carlo
+
+Run `european_mc` to see the difference between script compilation and AAD
+engine selection. Its first table keeps the raw tree and compiled scripts
+with the same five first derivatives at each path count. The raw API preserves
+collector order, which precludes whole-path compilation. The second table
+uses `ScriptProductData_` so that both engines prepare the same compiled
+contract on every call.
+
+[The comparison helper](mccomparison.hpp) explicitly requests AADET and JIT,
+warms each once, alternates which runs first for four rounds and reports
+median wall time. Timing includes preparation, simulation, differentiation
+and any policy training. It checks PV and every first derivative against
+AADET. A speed ratio appears only for a JIT path kernel with nonzero code
+size and no fallback. Small cases can favor AADET. Curvature and other
+risk requests retain separate results. Try `lsmc_second_order both --first-order`
+to compare eligible Black-Scholes exercise with the GSR policy fallback.
+
+`DAL_AAD_ENGINE` controls requests that use the process default. The explicit
+pairs always run both requests. These commands exercise both defaults
+after building the example targets.
 
 ```bash
 DAL_AAD_ENGINE=JIT ctest --test-dir build/Release-linux -L examples --output-on-failure

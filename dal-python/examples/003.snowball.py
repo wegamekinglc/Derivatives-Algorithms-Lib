@@ -1,6 +1,7 @@
 import datetime as dt
 from dal import *
 from float_format import format_float
+from compare_aad import first_order
 
 spot = 1.00
 vol = 0.15
@@ -64,6 +65,7 @@ model = BSModelData_New(spot, vol, rate, div)
 print("\n" + "=" * 70)
 print("  Product Evaluation")
 print("=" * 70 + "\n")
+first_order("Snowball", product, model, n_paths, smooth=0.001)
 now = dt.datetime.now()
 res = MonteCarlo_ValueWithSettings(product, model, n_paths)
 all_res = {"Non-AAD": [res["PV"], float("nan"), float("nan"), float("nan"), float("nan"), float("nan"), float("nan"),

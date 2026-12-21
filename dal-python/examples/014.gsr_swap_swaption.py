@@ -4,6 +4,7 @@
 import math
 
 import dal
+from compare_aad import first_order
 
 TODAY = dal.Date_(2026, 9, 28)
 EXPIRY = dal.Date_(2027, 9, 28)
@@ -136,6 +137,9 @@ def report_products(discount_curve, model):
     print_script("Standard forward payer swap", swap)
     print_script("Cash-settled European payer swaption", swaption)
 
+    valuation = dal.ScriptValuationSettings_(evaluation_date=TODAY)
+    first_order("Payer swap", swap, model, PATHS, valuation=valuation)
+    first_order("Payer swaption", swaption, model, PATHS, valuation=valuation, smooth=0.0001)
     swap_pv = price(swap, model)
     swaption_risk = price_second_order(swaption, model)
     swaption_pv = swaption_risk["PV"]

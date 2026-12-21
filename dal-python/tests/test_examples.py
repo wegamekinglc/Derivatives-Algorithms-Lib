@@ -57,6 +57,59 @@ def test_example_runs_through_its_guards(name, env, marker):
     assert marker in result.stdout
 
 
+@pytest.mark.parametrize(
+    "name,marker,paths",
+    [
+        ("014.gsr_swap_swaption.py", "Payer swaption", 65536),
+        ("024.lsmc_second_order.py", "GSR Bermudan swaption (no path JIT)", 4096),
+    ],
+)
+def test_first_order_comparison_reports_requested_engines_and_checks_risk(name, marker, paths):
+    example = EXAMPLES / name
+    result = subprocess.run(
+        [sys.executable, str(EXAMPLES / "compare_aad.py"), str(example)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DAL_AAD_ENGINE": "JIT", "DAL_NUM_THREADS": "1", "PYTHONPATH": _PACKAGE_ROOT},
+        timeout=60,
+        check=True,
+    )
+    preferences = [line for line in result.stdout.splitlines() if line.startswith("AAD preference:")]
+    assert preferences == ["AAD preference: AADET", "AAD preference: JIT"]
+    assert "Requested engines only" in result.stdout
+    assert "AADET (ms)" in result.stdout and "JIT (ms)" in result.stdout
+    assert marker in result.stdout
+    rows = [line.split() for line in result.stdout.splitlines() if str(paths) in line.split()]
+    assert len(rows) == 2
+    for row in rows:
+        assert float(row[-3]) <= 1e-8
+        assert float(row[-2]) > 0 and float(row[-1]) > 0
+
+
+def test_comparison_rejects_external_scripts_and_interpreter_options(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    import compare_aad
+
+    external = tmp_path / "001.european.py"
+    external.write_text("raise RuntimeError('unexpected script execution')", encoding="utf-8")
+    for args in ([str(external)], ["-c", "raise RuntimeError()"], ["-m", "sys"]):
+        with pytest.raises(SystemExit, match="Unsupported comparison example"):
+            compare_aad.main(args)
+
+
+def test_comparison_checks_all_first_order_values(monkeypatch):
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    import compare_aad
+
+    reference = {"PV": 5.0, "d_spot": 0.3, "d_vol": 59.0}
+    assert compare_aad.check_values(reference, dict(reference, d_vol=59.0 + 5e-9)) == pytest.approx(5e-9)
+    for change in ({"PV": 5.0 + 2e-9}, {"d_vol": 59.0 + 2e-8}, {"d_spot": float("nan")}, {"d2_spot": 0.0}):
+        with pytest.raises(RuntimeError):
+            compare_aad.check_values(reference, {**reference, **change})
+    with pytest.raises(RuntimeError):
+        compare_aad.check_values(reference, {"PV": 5.0, "d_spot": 0.3})
+
+
 @pytest.mark.parametrize("optimized", [False, True])
 @pytest.mark.parametrize("invalid_audit", [False, True])
 def test_compounded_ois_example_checks_survive_optimization(optimized, invalid_audit):

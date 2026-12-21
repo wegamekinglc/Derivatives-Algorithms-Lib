@@ -10,6 +10,7 @@
 #include <dal/storage/json.hpp>
 
 #include "../../floatformat.hpp"
+#include "../../mccomparison.hpp"
 
 using namespace Dal;
 
@@ -75,7 +76,11 @@ int main() {
     const auto script = handle_cast<Script::ScriptProductData_>(JSON::ReadString(JSON::WriteString(product), false));
     const auto pv = [&](double vol, bool compiled) { return Price<double>(*script, vol, compiled).aggregated_ / PATHS; };
     const double interpreted = pv(sigma, false), compiled = pv(sigma, true);
+    Script::ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
     const auto aad = Price<AAD::Number_>(*script, sigma, true);
+    const auto paired = Examples::CompareFirstOrder("3M spread variance", *script, handle_cast<ModelData_>(Model(sigma)), PATHS, valuation);
+    Examples::CheckFirstOrder(aad, paired, PATHS);
     const double risk = 1.e-4 * aad["g:basis3M:2026-09-28"];
     const double bump = 1.e-6;
     const double fd = 1.e-4 * (pv(sigma + bump, true) - pv(sigma - bump, true)) / (2. * bump);
