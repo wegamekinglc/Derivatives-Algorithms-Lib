@@ -1564,15 +1564,16 @@ namespace {
     void CheckProfiledFrozenReplay(const SimResults_& actual, const SimResults_& expected) {
         ASSERT_EQ(actual.aad_.engine_, expected.aad_.engine_);
         ASSERT_EQ(actual.aad_.codeBytes_, 0U);
-        ASSERT_EQ(BitsOf(actual.aggregated_), BitsOf(expected.aggregated_));
         ASSERT_EQ(actual.names_, expected.names_);
         ASSERT_EQ(actual.risks_.size(), expected.risks_.size());
         // Profiling records each path even when the unprofiled replay used four-lane code.
         if (expected.aad_.codeBytes_ != 0) {
             ASSERT_FALSE(actual.aad_.fallback_.empty());
+            ASSERT_DOUBLE_EQ(actual.aggregated_, expected.aggregated_);
             for (size_t i = 0; i < actual.risks_.size(); ++i)
                 ASSERT_DOUBLE_EQ(actual.risks_[i], expected.risks_[i]) << actual.names_[i];
         } else {
+            ASSERT_EQ(BitsOf(actual.aggregated_), BitsOf(expected.aggregated_));
             for (size_t i = 0; i < actual.risks_.size(); ++i)
                 ASSERT_EQ(BitsOf(actual.risks_[i]), BitsOf(expected.risks_[i])) << actual.names_[i];
         }

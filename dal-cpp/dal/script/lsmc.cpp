@@ -941,7 +941,8 @@ namespace Dal::Script {
         }
 
         bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
-            if (!AAD::CaptureEngine().jit_ || ctx.storage_.discountByEvent_.Rows() > 0)
+            const auto& simulation = ctx.prepared_.Simulation();
+            if (!simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || ctx.storage_.discountByEvent_.Rows() > 0)
                 return false;
             const Detail::JitLsmcTrainingRequest_ request{ctx.prepared_,
                                                           *ctx.model_,
