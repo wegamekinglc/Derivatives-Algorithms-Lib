@@ -6,6 +6,7 @@
 #include <dal/math/aad/detail/jit.hpp>
 #include <dal/math/aad/detail/tapejit.hpp>
 #include <dal/math/aad/native.hpp>
+#include <dal/math/random/sobolbatch_internal.hpp>
 #include <dal/model/correlatedblackscholes.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/platform/platform.hpp>
@@ -637,15 +638,34 @@ namespace Dal::Script {
                 graph.root_ = ExerciseValue(*exercise, pays, intrinsics, spots, numeraires, zero).slot_;
             }
 
-            FORCE_INLINE void FillLanes(const Graph_& graph, size_t lanes, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* space) {
-                for (size_t lane = 0; lane < lanes && random; ++lane) {
+            size_t MaxTilePacks(size_t normals) { return normals ? std::clamp<size_t>(256 / normals, 4, 64) : 64; }
+
+            FORCE_INLINE void FillNormalTile(size_t normals, size_t tilePacks, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* buf) {
+                if (!random || normals == 0)
+                    return;
+                if (Dal::Detail::TryFillSobolNormalPacks(random, buf->data(), tilePacks))
+                    return;
+                for (size_t pack = 0; pack < tilePacks; ++pack) {
+                    auto* dst = buf + pack * normals;
+                    for (size_t lane = 0; lane < 4; ++lane) {
+                        random->FillNormal(draws);
+                        for (size_t k = 0; k < normals; ++k)
+                            dst[k][lane] = (*draws)[k];
+                    }
+                }
+            }
+
+            FORCE_INLINE void FillTailPack(size_t normals, size_t lanes, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* dst) {
+                if (!random || normals == 0)
+                    return;
+                for (size_t lane = 0; lane < lanes; ++lane) {
                     random->FillNormal(draws);
-                    for (size_t k = 0; k < graph.normals_; ++k)
-                        space[graph.active_ + k][lane] = (*draws)[k];
+                    for (size_t k = 0; k < normals; ++k)
+                        dst[k][lane] = (*draws)[k];
                 }
                 for (size_t lane = lanes; lane < 4; ++lane)
-                    for (size_t k = graph.active_; k < graph.Inputs(); ++k)
-                        space[k][lane] = space[k][0];
+                    for (size_t k = 0; k < normals; ++k)
+                        dst[k][lane] = dst[k][0];
             }
 
             FORCE_INLINE void SumLanes(size_t count, size_t lanes, const AAD::Jit::Pack_* adjoints, Vector_<>* risks) {
@@ -665,6 +685,7 @@ namespace Dal::Script {
                           size_t offset,
                           AADBatchValues_* result) {
                 const auto& graph = path.graph_;
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
                 const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_) * sizeof(double));
                 OrderedChunkResults_<AADBatchValues_> partials(MakeSimulationPartials(capacity, [&] { return AADBatchValues_(graph.active_); }));
@@ -674,8 +695,10 @@ namespace Dal::Script {
                     // Adjacent chunk results can share cache lines. Publish only the completed sums.
                     Vector_<> risks(graph.active_);
                     std::vector<AAD::Jit::Pack_> space(kernel.workspacePacks_);
+                    std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
                     auto* adjoints = space.data() + kernel.primalPacks_;
-                    adjoints[graph.Seed()].fill(1.0);
+                    // Keep the unit seed in adjoints[active_] while adjoints[0..active_-1] accumulate across packs.
+                    adjoints[graph.active_].fill(1.0);
                     for (size_t i = 0; i < graph.active_; ++i)
                         space[i].fill(inputs[i]);
                     kernel.Prepare(space.data());
@@ -684,14 +707,40 @@ namespace Dal::Script {
                         std::fill(risks.begin(), risks.end(), 0.0);
                         if (random)
                             random->SkipNormalTo(offset + batch.firstPath_);
-                        for (size_t p = 0; p < batch.pathCount_; p += 4) {
-                            const size_t lanes = std::min<size_t>(4, batch.pathCount_ - p);
-                            FillLanes(graph, lanes, random.get(), &draws, space.data());
-                            kernel.run_(space.data());
-                            kernel.Validate(space.data(), lanes);
-                            for (size_t lane = 0; lane < lanes; ++lane)
-                                total += space[kernel.payoff_][lane];
-                            SumLanes(graph.active_, lanes, adjoints, &risks);
+                        const size_t fullPacks = batch.pathCount_ / 4;
+                        if (fullPacks > 0) {
+                            for (size_t i = 0; i < graph.active_; ++i)
+                                adjoints[i].fill(0.0);
+                            AAD::Jit::Pack_ payoffAcc{};
+                            payoffAcc.fill(0.0);
+                            for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                                const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                                FillNormalTile(graph.normals_, tilePacks, random.get(), &draws, normalsBuf.data());
+                                const size_t failed = kernel.runBatch_(space.data(), normalsBuf.data(), tilePacks, &payoffAcc);
+                                if (failed) {
+                                    kernel.Validate(space.data(), 4);
+                                    throw Unsupported_{"Invalid JIT batch"};
+                                }
+                            }
+                            for (size_t lane = 0; lane < 4; ++lane)
+                                total += payoffAcc[lane];
+                            SumLanes(graph.active_, 4, adjoints, &risks);
+                        }
+                        const size_t tail = batch.pathCount_ % 4;
+                        if (tail > 0) {
+                            for (size_t i = 0; i < graph.active_; ++i)
+                                adjoints[i].fill(0.0);
+                            AAD::Jit::Pack_ tailPayoff{};
+                            tailPayoff.fill(0.0);
+                            FillTailPack(graph.normals_, tail, random.get(), &draws, normalsBuf.data());
+                            const size_t failed = kernel.runBatch_(space.data(), normalsBuf.data(), 1, &tailPayoff);
+                            if (failed) {
+                                kernel.Validate(space.data(), tail);
+                                throw Unsupported_{"Invalid JIT tail"};
+                            }
+                            for (size_t lane = 0; lane < tail; ++lane)
+                                total += tailPayoff[lane];
+                            SumLanes(graph.active_, tail, adjoints, &risks);
                         }
                         values->aggregated_ = total;
                         for (size_t i = 0; i < graph.active_; ++i) {
@@ -763,7 +812,8 @@ namespace Dal::Script {
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const auto code = Compile(graph);
-                const auto bytes = code.workspacePacks_ * sizeof(AAD::Jit::Pack_) + graph.active_ * sizeof(double);
+                const auto bytes =
+                    (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * sizeof(AAD::Jit::Pack_) + graph.active_ * sizeof(double);
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 if (!rates) {
