@@ -1,0 +1,37 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+#include <dal/math/vectors.hpp>
+#include <dal/model/base.hpp>
+#include <dal/script/detail/traininggaussians.hpp>
+#include <dal/script/simulation.hpp>
+#include <dal/script/visitor/compiler.hpp>
+#include <dal/script/visitor/evalstate.hpp>
+
+namespace Dal::Script::Detail {
+    struct JitLsmcTrainingRequest_ {
+        const PreparedScript_& prepared_;
+        const AAD::Model_<double>& model_;
+        const ModelData_* modelData_;
+        const ScriptCompiled_* compiled_;
+        const Vector_<size_t>& eventToPays_;
+        const Vector_<size_t>& eventToExercise_;
+        const Vector_<size_t>& paysEventIds_;
+        size_t exerciseDayCount_;
+        bool anyConditional_;
+        const BatchPlan_& batchPlan_;
+        size_t pathOffset_;
+        std::optional<uint64_t> scrambleKey_;
+        const Vector_<>* constValues_;
+        TrainingGaussians_* gaussians_;
+        size_t gaussianOffset_;
+        LsmcRows_* pays_;
+        LsmcRows_* xByDay_;
+        LsmcRows_* hByDay_;
+    };
+
+    bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& request);
+} // namespace Dal::Script::Detail

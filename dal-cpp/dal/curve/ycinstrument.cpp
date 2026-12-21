@@ -7,6 +7,7 @@
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveblock.hpp>
 #include <dal/curve/discount.hpp>
+#include <dal/curve/detail/swapgraph.hpp>
 #include <dal/curve/jointrate.hpp>
 #include <dal/curve/yc.hpp>
 #include <dal/curve/ycinstrument.hpp>
@@ -107,13 +108,13 @@ namespace Dal {
             }
         };
 
-        class SwapRate_ : public YCInstrument_::Rate_ {
+        struct SwapRate_ final : YCInstrument_::Rate_ {
             Date_ tradeDate_;
             Vector_<CouponPeriod_> fixedPeriods_;
             Vector_<CouponPeriod_> floatPeriods_;
             RateIndexConvention_ floatIndexConvention_;
             Handle_<YieldCurve_> fallback_;
-        public:
+
             SwapRate_(const Date_& tradeDate,
                       const Vector_<CouponPeriod_>& fixedPeriods,
                       const Vector_<CouponPeriod_>& floatPeriods,
@@ -199,6 +200,82 @@ namespace Dal {
         };
 
     } // namespace
+
+    namespace {
+        thread_local Tape::SwapGraphStatistics_ swapGraphStatistics;
+
+        size_t EligibleCoupons(const Vector_<Handle_<YCInstrument_::Rate_>>& rates, const CollateralType_& collateral) {
+            size_t count = 0;
+            for (const auto& rate : rates) {
+                const auto* swap = dynamic_cast<const Dal::SwapRate_*>(rate.get());
+                if (!swap || swap->floatIndexConvention_.collateral_ != collateral || swap->floatIndexConvention_.useProjectionCurve_)
+                    return {};
+                count += swap->fixedPeriods_.size() + swap->floatPeriods_.size();
+                if (count > 32768)
+                    return {};
+            }
+            return count;
+        }
+
+        struct SwapGraphBuilder_ {
+            Tape::SwapGraph_ graph_;
+            std::map<std::pair<Date_, Date_>, size_t> discounts_;
+            std::map<std::tuple<size_t, size_t, size_t, double, double>, size_t> nodes_;
+
+            size_t Discount(const Date_& from, const Date_& to) {
+                const auto [entry, added] = discounts_.try_emplace({from, to}, discounts_.size() + 1);
+                if (added)
+                    graph_.discounts_.push_back(entry->first);
+                return entry->second;
+            }
+
+            size_t Leg(const SwapRate_& swap, const Vector_<CouponPeriod_>& periods, bool floating) {
+                size_t previous = 0;
+                for (const auto& period : periods) {
+                    const auto& s = period.schedule_;
+                    const size_t discount = Discount(swap.tradeDate_, s.paymentDate_);
+                    const size_t forecast = floating ? Discount(s.accrualStart_, s.accrualEnd_) : 0;
+                    const double accrual = period.accrual_.dcf_;
+                    const double basis =
+                        floating ? swap.floatIndexConvention_.dayBasis_(s.accrualStart_, s.accrualEnd_, s.dayCountContext_.get()) : 0.0;
+                    if (!std::isfinite(accrual) || !std::isfinite(basis))
+                        return size_t(0);
+                    // Include the previous sum to preserve the original coupon order, including stubs.
+                    const auto [node, added] = nodes_.try_emplace({previous, discount, forecast, accrual, basis}, nodes_.size() + 1);
+                    if (added)
+                        graph_.coupons_.push_back({previous, discount, forecast, accrual, basis});
+                    previous = node->second;
+                }
+                return previous;
+            }
+        };
+    } // namespace
+
+    Tape::SwapGraphStatistics_ Tape::SwapGraphStatistics() { return swapGraphStatistics; }
+
+    void Tape::SwapGraph_::CountEvaluation() { ++swapGraphStatistics.evaluations_; }
+
+    Tape::SwapGraph_ Tape::SwapGraph_::Build(const Vector_<Handle_<YCInstrument_::Rate_>>& rates, const CollateralType_& collateral) {
+        const auto count = EligibleCoupons(rates, collateral);
+        if (count == 0)
+            return {};
+        SwapGraphBuilder_ builder;
+        auto& graph = builder.graph_;
+        for (const auto& rate : rates) {
+            const auto& swap = static_cast<const Dal::SwapRate_&>(*rate);
+            const auto fixed = builder.Leg(swap, swap.fixedPeriods_, false);
+            const auto floating = builder.Leg(swap, swap.floatPeriods_, true);
+            if (!fixed || !floating)
+                return {};
+            graph.outputs_.push_back({fixed, floating});
+        }
+        if (builder.nodes_.size() == count)
+            return {};
+        ++swapGraphStatistics.builds_;
+        swapGraphStatistics.coupons_ += count;
+        swapGraphStatistics.nodes_ += builder.nodes_.size();
+        return std::move(builder.graph_);
+    }
 
     namespace Tape {
         // Curve-source policies for the templated rates: where the forecast and discount curves come

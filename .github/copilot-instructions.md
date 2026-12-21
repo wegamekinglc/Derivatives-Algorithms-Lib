@@ -12,7 +12,7 @@ is the published setup guide. The essentials:
 ```bash
 # Default Linux workflow (configures core + public C++ + examples and portable
 # Excel tests when GTest is available via the Release-linux preset, installs
-# into build/stage/Release-linux, runs CTest)
+# into build/stage/Release-linux, runs CTest excluding benchmarks and examples)
 bash ./build_linux.sh
 
 # Manual preset flow (Release-linux/Debug-linux declare no binaryDir, so pass -S/-B)
@@ -56,7 +56,7 @@ Dependency graph: `dal-cpp ← dal-public ← {dal-python, dal-excel}`. The publ
 | `dal-excel/`  | `.xll` add-in, Windows-only                                                       |
 
 Core modules: `math/` (interp, opt, PDE, RNG, matrix, `aad/`), `script/` (lexer → parser →
-AST → simulation), `model/`, `curve/`, `time/`, `protocol/`, `currency/`, `indice/`, `risk/`,
+AST → simulation), `model/`, `curve/`, `calibration/`, `time/`, `protocol/`, `currency/`, `indice/`, `risk/`,
 `concurrency/`, `storage/`, `platform/`, `io/`, `string/`, `utilities/`, `auto/`
 (Machinist-generated).
 

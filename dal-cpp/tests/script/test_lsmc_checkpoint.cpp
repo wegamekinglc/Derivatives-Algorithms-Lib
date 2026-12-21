@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/platform.hpp>
@@ -324,6 +326,30 @@ TEST(LsmcCheckpointTest, TestRetrainedHistoricalFixingAndConstantSeedParity) {
         ASSERT_EQ(CheckpointBits(actual.risks_[j]), CheckpointBits(expected.risks_[j])) << actual.names_[j];
 }
 
+TEST(LsmcCheckpointTest, TestRetainedPricingTapeFitsTwoMiBWithSmallTrainingSet) {
+    CheckpointThreads_ threads;
+    const auto compare = [] {
+        auto simulation = CheckpointSettings();
+        simulation.enableAad_ = true;
+        simulation.lsmcPolicyRiskMode_ = "RetrainedBump";
+        simulation.lsmcCheckpointBlockEvents_ = 8;
+        Dal::AAD::BlackScholes_<double> model(100.0, 0.2, 0.05, 0.02);
+        const Dal::Handle_<Dal::ModelData_> data(new Dal::BSModelData_("", 100.0, 0.2, 0.05, 0.02));
+        const auto product = CheckpointProduct();
+        const auto price = [&](int budget) {
+            simulation.lsmcTrainingMemoryMb_ = budget;
+            return Dal::Script::MCLsmcAadSimulation(CheckpointPrepare(product, &model, simulation), data, 17);
+        };
+        return std::pair{price(64), price(2)};
+    };
+    const auto [expected, actual] = std::async(std::launch::async, compare).get();
+    ASSERT_EQ(CheckpointBits(actual.aggregated_), CheckpointBits(expected.aggregated_));
+    ASSERT_EQ(actual.names_, expected.names_);
+    ASSERT_EQ(actual.risks_.size(), expected.risks_.size());
+    for (size_t j = 0; j < expected.risks_.size(); ++j)
+        ASSERT_EQ(CheckpointBits(actual.risks_[j]), CheckpointBits(expected.risks_[j])) << actual.names_[j];
+}
+
 TEST(LsmcCheckpointTest, TestRetainedPricingTapeCanRejectBumpedFitAndRecover) {
     CheckpointThreads_ threads;
     bool rejected = false, recovered = false, pricedBeforeRejection = false;
@@ -335,13 +361,15 @@ TEST(LsmcCheckpointTest, TestRetainedPricingTapeCanRejectBumpedFitAndRecover) {
             simulation.lsmcPolicyRiskMode_ = "RetrainedBump";
             simulation.lsmcCheckpointBlockEvents_ = 8;
             simulation.lsmcTrainingMemoryMb_ = 2;
+            // Base training fits, but retaining the pricing tape leaves too little for the bumped fit.
+            simulation.lsmcTrainingPaths_ = 641;
             Dal::AAD::BlackScholes_<double> model(100.0, 0.2, 0.05, 0.02);
             const Dal::Handle_<Dal::ModelData_> data(new Dal::BSModelData_("", 100.0, 0.2, 0.05, 0.02));
             const auto limited = CheckpointPrepare(CheckpointProduct(), &model, simulation);
             try {
                 static_cast<void>(Dal::Script::MCLsmcAadSimulation(limited, data, 17));
-            } catch (const Dal::ScriptError_&) {
-                rejected = true;
+            } catch (const Dal::ScriptError_& error) {
+                rejected = std::string(error.what()).find("LsmcTrainingBudget") != std::string::npos;
                 pricedBeforeRejection = Dal::AAD::NativeThread::retainedTape != nullptr;
             }
             simulation.lsmcTrainingMemoryMb_ = 64;

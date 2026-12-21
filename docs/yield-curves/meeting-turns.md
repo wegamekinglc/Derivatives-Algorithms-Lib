@@ -89,7 +89,7 @@ The two-day turn therefore adds **684.348869 USD**.
 | Spread1 | 12         | 41.051373  |
 | Spread2 | 18         | 49.261648  |
 
-Register the named rates with AADET before calling `Forwards` so that
+Register the named rates with AAD before calling `Forwards` so that
 each affected interval contributes to the same input adjoint. Scale
 by $10^{-4}$ for USD per bp. The example checks each derivative against
 a central difference with a 0.01 bp shift on either side. These are

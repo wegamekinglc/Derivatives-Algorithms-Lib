@@ -52,7 +52,7 @@ namespace {
             return Market(bumped.discount_, bumped.spread_).Price(COUPON, settings);
         };
         std::cout << "\n1M coupon quote risk (USD/bp)\n"
-                     "Quote           AADET     Bump and refit\n"
+                     "Quote             AAD     Bump and refit\n"
                      "----------------------------------------\n";
         for (size_t i = 0; i < quotes.size(); ++i) {
             auto up = QUOTES, down = QUOTES;
@@ -90,7 +90,7 @@ int main() {
     auto s = spread.Price(SPREAD.Forwards(active.spread_), true);
     recording.FinishRecording();
     REQUIRE(std::abs(pv + 1983.807750901) < 1.e-6 && std::abs(interpreted - pv) < 1.e-6, "Unexpected 1M coupon value");
-    REQUIRE(std::abs(AAD::Value(d) - pv) < 1.e-6 && std::abs(AAD::Value(s) - pv) < 1.e-6, "Unexpected AADET value");
+    REQUIRE(std::abs(AAD::Value(d) - pv) < 1.e-6 && std::abs(AAD::Value(s) - pv) < 1.e-6, "Unexpected AAD value");
     std::cout << "\n1M coupon             PV (USD)\n------------------------------\n"
               << "Native        " << std::setw(16) << ExampleFloat(pv, 6) << "\nInterpreter   " << std::setw(16) << ExampleFloat(interpreted, 6)
               << "\nBytecode AAD  " << std::setw(16) << ExampleFloat(AAD::Value(d), 6) << '\n';

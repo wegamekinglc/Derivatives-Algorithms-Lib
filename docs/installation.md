@@ -9,7 +9,7 @@ here instead of maintaining separate build recipes.
 |----------|-----------------------------------------------------------------------------|
 | Core C++ | Git with submodules, CMake 3.21+, a C++17 compiler, and a build tool        |
 | Linux    | GCC 13+ or Clang 18+; Make or Ninja                                         |
-| Windows  | Visual Studio 2022 or 2026 C++ toolchain and Ninja                         |
+| Windows  | Visual Studio 2022 or 2026 C++ toolchain and Ninja                          |
 | Python   | CPython 3.9-3.14 with development headers (`>=3.9,<3.15`); `uv` recommended |
 | Excel    | Windows and Microsoft Excel; build the XLL with `DAL_BUILD_EXCEL=ON`        |
 
@@ -62,11 +62,18 @@ bash ./build_linux.sh --generate
 BUILD_TYPE=Debug bash ./build_linux.sh
 ```
 
-When Python is requested, the script creates or reuses
-`dal-python/.venv`, installs `pytest` and `numpy` if needed, and configures CMake
-with that interpreter. `--python` accepts exactly 3.9, 3.10, 3.11, 3.12, 3.13, or
-3.14; without it, the script resolves CPython in `>=3.9,<3.15`. A reused
-environment must match the requested minor and is not replaced on a mismatch.
+The script uses `dal-python/.venv` for Python builds. It accepts CPython
+in `>=3.9,<3.15`. Pass `--python` with 3.9, 3.10, 3.11, 3.12, 3.13 or 3.14
+to select an exact minor. The script checks an existing environment and
+stops on a mismatch without replacing it.
+
+For a new environment the script prefers `uv`. If `uv` is unavailable,
+`--python 3.9` selects `python3.9` on `PATH` when present. Otherwise the
+script checks that `python3` matches the requested minor. With neither
+`uv` nor a selector, it checks `python3` against the supported range.
+The script installs `pybind11==3.1.0`, adds `pytest` and `numpy` if needed,
+and configures CMake with the environment's interpreter.
+
 Useful environment overrides are:
 
 | Variable                 | Meaning                                                          |
@@ -130,7 +137,7 @@ in the build configuration.
 | `DAL_BUILD_PUBLIC`                    | `ON`         | Build the public convenience facade                                                   |
 | `DAL_BUILD_PYTHON`                    | `OFF`        | Build the pybind11 module                                                             |
 | `DAL_PYTHON_BUILD_TESTS`              | `ON`         | Build Python binding tests when Python is enabled                                     |
-| `DAL_PYTHON_BUILD_WHEEL`              | `OFF`        | Build the Python wheel target when Python is enabled                                  |
+| `DAL_PYTHON_BUILD_WHEEL`              | `OFF`        | Unused cache option. Use the [wheel scripts](#python-bindings) to build a wheel       |
 | `DAL_BUILD_EXCEL`                     | `OFF`        | Build the Windows Excel add-in                                                        |
 | `DAL_BUILD_EXCEL_PORTABLE_TESTS`      | `ON`         | Include portable Excel binding tests on non-Windows hosts                             |
 | `DAL_EXCEL_BUILD_TESTS`               | `ON`         | Enable Excel component tests; portable tests also require Google Test                 |
@@ -139,23 +146,25 @@ in the build configuration.
 | `DAL_CPP_BUILD_EXAMPLES`              | `ON`         | Build core C++ examples independently of the public facade                            |
 | `DAL_PUBLIC_BUILD_EXAMPLES`           | `ON`         | Build separate public-facade examples; see initial default below                      |
 | `DAL_CPP_BUILD_BENCHMARKS`            | `OFF`        | Build benchmarks                                                                      |
-| `DAL_PUBLIC_BUILD_BENCHMARKS`         | `OFF`        | Build separate public projection benchmarks; requires the facade                       |
+| `DAL_PUBLIC_BUILD_BENCHMARKS`         | `OFF`        | Build separate public projection benchmarks; requires the facade                      |
 | `DAL_CPP_BUILD_NATIVE_COMPARISONS`    | `OFF`        | Build native third-party comparison workers; requires benchmarks and QuantLib         |
 | `DAL_ENABLE_NATIVE_ARCH`              | `OFF`        | Tune Release code for the build machine                                               |
 | `DAL_ENABLE_SANITIZERS`               | `""`         | Semicolon-separated sanitizer list for all targets (GCC/Clang only)                   |
 | `DAL_USE_EIGEN`                       | `ON`         | Use Eigen for dense matrix products; `OFF` selects the built-in kernel                |
+| `DAL_ENABLE_AAD_JIT`                  | `ON`         | Enable native JIT kernels on Linux and Windows x86-64 with runtime AVX2 detection     |
 | `DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS` | `OFF`        | Check native active-number ownership, recording epochs and reused slots               |
 | `DAL_ENABLE_AAD_PROFILING`            | `OFF`        | Enable explicit native request, task, phase and storage profiling                     |
 | `MSVC_RUNTIME`                        | `dynamic`    | MSVC-only C++ runtime: `static` for `/MT` (`/MTd` in Debug), otherwise `/MD` (`/MDd`) |
 
-`DAL_CPP_BUILD_BENCHMARKS` defaults to `ON` when `dal-cpp` is configured directly;
-the `base` preset and preset-derived builds override it to `OFF`. Pass
-`-DDAL_CPP_BUILD_BENCHMARKS=OFF` explicitly for minimal standalone core builds.
+`DAL_CPP_BUILD_BENCHMARKS` defaults to `ON` without a preset. The `base` preset
+sets it to `OFF` and `full-dev` turns it back on. Pass
+`-DDAL_CPP_BUILD_BENCHMARKS=OFF` for minimal standalone core builds.
 
 `DAL_CPP_BUILD_NATIVE_COMPARISONS=ON` additionally requires
-`DAL_CPP_BUILD_BENCHMARKS=ON` and a QuantLib CMake package. Set `QuantLib_DIR`
-to the directory containing `QuantLibConfig.cmake` and satisfy QuantLib's own
-Boost dependency. Ordinary DAL builds and benchmarks leave this option `OFF`.
+`DAL_CPP_BUILD_BENCHMARKS=ON` and the QuantLib 1.43 CMake package (exact
+version). Set `QuantLib_DIR` to the directory containing `QuantLibConfig.cmake`
+and satisfy QuantLib's own Boost dependency. Ordinary DAL builds and
+benchmarks leave this option `OFF`.
 
 On first configuration, `DAL_PUBLIC_BUILD_EXAMPLES` defaults to the current
 `DAL_CPP_BUILD_EXAMPLES` value when available, or `OFF` in a standalone public
@@ -168,7 +177,11 @@ benchmark targets. See the [public projection benchmark contracts](../dal-public
 
 ### Native AAD configuration
 
-On Linux, a shared DAL core owns one default AADET tape per thread. Link each
+DAL prefers [JIT](methodology/aad/engines.md) for AAD. Set `DAL_AAD_ENGINE=AADET`
+before starting a process to use AADET. Builds with `DAL_ENABLE_AAD_JIT=OFF`
+and machines without the required instruction set use AADET automatically.
+
+On Linux, a shared DAL core owns one default native AAD tape per thread. Link each
 extension to the same `DAL::cpp` target so that inline arithmetic and calls
 into the library use the same recording. The target propagates
 `DAL_AAD_SHARED_TLS` to consumers, including installed ones. If you compile
@@ -199,7 +212,8 @@ cmake --preset=Release-linux -S . -B build/Release-aad-profiling \
 cmake --build build/Release-aad-profiling --parallel
 ```
 
-XAD, CoDiPack and Adept are not supported. Old configurations that enable
+DAL uses native AAD for valuation. The optional [XAD comparison](../dal-cpp/benchmarks/tape_perf/README.md)
+links XAD only into `tape_perf`. Configurations that enable
 `DAL_USE_XAD_AAD`, `DAL_USE_CODIPACK_AAD` or `DAL_USE_ADEPT_AAD` fail with a
 migration error; old `OFF` values remain harmless. Remove those settings and
 configure a fresh native build tree. Rebuild both DAL and its consumers instead
@@ -295,6 +309,8 @@ lib/cmake/dal-cpp/
 lib/cmake/dal-public/
 bin/                         # installed runtime/example targets when enabled
 ```
+
+License notices are installed under `share/licenses/dal/` as `DAL.txt` and `Xbyak.txt`.
 
 An out-of-tree consumer can use:
 
@@ -393,38 +409,58 @@ core and the public sources must be from compatible revisions and use matching
 compiler/runtime settings. The public facade exposes core types and does not
 isolate their ABI.
 
-From a full checkout with the core staged under `build/stage/core-dev` and an
-installed Google Test package:
+Building the library always requires RapidJSON. [CMake](../dal-public/CMakeLists.txt)
+searches for `rapidjson/document.h` using `dal-cpp/externals/rapidjson/include`
+as a hint. If needed, set `DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR` to the directory
+containing that header path. This include directory is private to the library.
+
+**Library only (`DAL_PUBLIC_BUILD_TESTS=OFF`).** A copy of `dal-public/`
+with its original directory name is sufficient alongside the installed core
+and RapidJSON headers. Run from its parent directory, replacing the two
+dependency paths with local paths. This skips Google Test, the separate
+test RapidJSON lookup, shared test fixtures and repository test scripts.
 
 ```bash
-cmake -S dal-public -B build/public-standalone \
+cmake -S dal-public -B build/public-library -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_PREFIX_PATH=/path/to/core/install" \
+  "-DDAL_PUBLIC_RAPIDJSON_INCLUDE_DIR=/path/to/rapidjson/include" \
+  -DDAL_PUBLIC_BUILD_TESTS=OFF -DDAL_PUBLIC_BUILD_EXAMPLES=OFF \
+  -DDAL_PUBLIC_BUILD_BENCHMARKS=OFF
+cmake --build build/public-library --parallel
+```
+
+**With tests (`DAL_PUBLIC_BUILD_TESTS=ON`, the default).** Run from the
+root of a full checkout with submodules initialized, the matching core staged
+under `build/stage/core-dev` and a compatible Google Test package installed.
+Replace the Google Test prefix with its local installation path.
+
+```bash
+cmake -S dal-public -B build/public-standalone -DCMAKE_BUILD_TYPE=Release \
   "-DCMAKE_PREFIX_PATH=$PWD/build/stage/core-dev;/path/to/gtest/install" \
   -DDAL_PUBLIC_BUILD_TESTS=ON
 cmake --build build/public-standalone --parallel
 ctest --test-dir build/public-standalone --output-on-failure
 ```
 
-Replace the Google Test prefix with a compatible local installation. Public
-tests use `GTest::gtest_main` from that package unless the workspace already
-provides Google Test targets. They also require two private include locations,
-a shared quote-risk fixture source, and a shared script observer directory:
+The standalone tests require `GTest::gtest_main` and the four inputs below.
+The tests look up RapidJSON separately. For a custom RapidJSON location,
+point both `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR` and
+`DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR` at the same directory.
 
-| CMake variable                                | Required content                                           | Full-checkout hint                    |
-|-----------------------------------------------|------------------------------------------------------------|---------------------------------------|
-| `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR`       | `rapidjson/document.h`                                     | `dal-cpp/externals/rapidjson/include` |
-| `DAL_PUBLIC_TEST_FIXTURE_DIR`                 | `jointxccyquoteriskfixtures.hpp` and its companion headers | `dal-cpp/tests/curve`                 |
-| `DAL_PUBLIC_TEST_QUOTE_RISK_FIXTURE_SOURCE`   | `quoteriskbenchfixtures.cpp`                               | `dal-cpp/benchmarks/rate_risk_perf`   |
-| `DAL_PUBLIC_TEST_SUPPORT_DIR`                 | `script_test_observers.hpp`                                | `dal-cpp/test-support`                |
+| CMake variable                              | Required content                                           | Full-checkout hint                    |
+|---------------------------------------------|------------------------------------------------------------|---------------------------------------|
+| `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR`     | `rapidjson/document.h`                                     | `dal-cpp/externals/rapidjson/include` |
+| `DAL_PUBLIC_TEST_FIXTURE_DIR`               | `jointxccyquoteriskfixtures.hpp` and its companion headers | `dal-cpp/tests/curve`                 |
+| `DAL_PUBLIC_TEST_QUOTE_RISK_FIXTURE_SOURCE` | `quoteriskbenchfixtures.cpp`                               | `dal-cpp/benchmarks/rate_risk_perf`   |
+| `DAL_PUBLIC_TEST_SUPPORT_DIR`               | `script_test_observers.hpp`                                | `dal-cpp/test-support`                |
 
-In a detached public-source build, supply these as explicit `-D...=/path/...`
-arguments using RapidJSON headers and the matching core curve-test fixture,
-quote-risk fixture, and test-support directories. They are test sources, not part
-of the installed DAL headers.
-Configuration fails with the relevant variable when a required include
-location is missing. Public test include directories and Google Test linkage
-are private to `dal_public_tests`; `DAL::cpp` and `DAL::public` exports do not
-require them. With `DAL_PUBLIC_BUILD_TESTS=OFF`, these test dependencies are
-neither discovered nor required.
+For `DAL_PUBLIC_TEST_QUOTE_RISK_FIXTURE_SOURCE`, supply the full path to the
+source file. The other three variables take directories. Even with all four
+set, a copy of `dal-public/` alone cannot run the suite. The
+[basket test](../dal-public/tests/test_xccy_monte_carlo_basket.cpp) includes
+[`dal-cpp/tests/script/xccymcbasketfixture.hpp`](../dal-cpp/tests/script/xccymcbasketfixture.hpp)
+by relative path, and CTest runs [`tests/binding-boundary/run.cmake`](../tests/binding-boundary/run.cmake)
+from the same checkout.
 
 In a workspace build, `DAL_CPP_BUILD_EXAMPLES=ON` builds the core C++ examples
 under `dal-cpp/examples/` using core APIs and `DAL::cpp`. They also build with
@@ -505,7 +541,8 @@ release matrix.
 
 ## Verification
 
-The automated Linux script runs the configured CTest suite. For a manual build:
+The [Linux script](#linux-workspace-build) excludes benchmarks and examples.
+To run all registered tests after a manual `core-dev` build, use
 
 ```bash
 ctest --test-dir build/core-dev --output-on-failure
@@ -518,7 +555,14 @@ build/core-dev/dal-cpp/dal_cpp_tests --gtest_filter=CalibrationTest.*
 build/core-dev/dal-public/dal_public_tests --gtest_filter=PublicApiTest.*
 ```
 
-Python checks:
+For Python bindings built in the workspace with tests enabled, use the
+configured interpreter and build-tree package through CTest.
+
+```bash
+ctest --test-dir build/Release-linux -R '^dal_python_pytest$' --no-tests=error --output-on-failure
+```
+
+For an installed package, activate its environment and run
 
 ```bash
 (cd dal-python && python -m pytest tests -v)

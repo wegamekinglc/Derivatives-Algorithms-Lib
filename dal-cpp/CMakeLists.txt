@@ -26,6 +26,7 @@ option(DAL_ENABLE_NATIVE_ARCH "Optimize DAL for the build machine's CPU" OFF)
 
 option(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS "Check native AAD active-number ownership and lifetime" OFF)
 option(DAL_ENABLE_AAD_PROFILING "Enable explicit native AAD production profiling" OFF)
+option(DAL_ENABLE_AAD_JIT "Build the native AAD JIT where supported" ON)
 option(DAL_USE_EIGEN "Use Eigen for the dense matrix-matrix kernel" ON)
 
 # ---------------------------------------------------------------------------
@@ -61,7 +62,7 @@ foreach(removed_backend IN ITEMS DAL_USE_XAD_AAD DAL_USE_CODIPACK_AAD DAL_USE_AD
         message(FATAL_ERROR "${removed_backend} is no longer supported. Reconfigure and rebuild with native AAD; remove this option or set it to OFF.")
     endif()
 endforeach()
-message(STATUS "USE AAD framework: AADET (native)")
+message(STATUS "Native AAD with JIT preference and AADET fallback")
 
 if(DAL_USE_EIGEN)
     message(STATUS "USE dense matrix product: Eigen (externals/eigen)")
@@ -143,6 +144,26 @@ list(FILTER DAL_CPP_SOURCES EXCLUDE REGEX "${PROJECT_SOURCE_DIR}/dal/storage/_re
 
 add_library(dal_cpp ${DAL_CPP_SOURCES})
 add_library(DAL::cpp ALIAS dal_cpp)
+
+if(DAL_ENABLE_AAD_JIT AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
+   AND (MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU") AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set_source_files_properties(dal/math/aad/jit.cpp dal/math/aad/tapejit.cpp PROPERTIES
+        COMPILE_DEFINITIONS DAL_AAD_JIT_X64
+        INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/externals/xbyak")
+    if(WIN32)
+        set_source_files_properties(dal/math/aad/jitmathavx2.cpp PROPERTIES
+            COMPILE_DEFINITIONS DAL_AAD_JIT_X64)
+    else()
+        # Clang selects the calling convention for YMM arguments from the translation unit's target.
+        set_source_files_properties(dal/math/aad/jitmathavx2.cpp PROPERTIES
+            COMPILE_DEFINITIONS DAL_AAD_JIT_X64
+            COMPILE_OPTIONS "-mavx2")
+    endif()
+    message(STATUS "AAD JIT: x86-64 with runtime AVX2 detection")
+else()
+    message(STATUS "AAD JIT unavailable: using AADET")
+endif()
 
 # Propagate C++17 to consumers (dal-public, examples, tests).
 target_compile_features(dal_cpp PUBLIC cxx_std_17)
@@ -253,6 +274,10 @@ install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/dal-cppConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/dal-cppConfigVersion.cmake
         DESTINATION ${DAL_CPP_CONFIG_INSTALL_DIR})
+install(FILES ${PROJECT_SOURCE_DIR}/../LICENSE
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/dal RENAME DAL.txt)
+install(FILES ${PROJECT_SOURCE_DIR}/externals/xbyak/COPYRIGHT
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/dal RENAME Xbyak.txt)
 
 # ---------------------------------------------------------------------------
 # Tests

@@ -96,7 +96,18 @@ def build_events(case):
     return dates, events
 
 
-def value(case, paths):
+def simulation_settings(case, aad, second_order):
+    import dal
+
+    settings = dal.MonteCarloSettings_(method="sobol", use_bb=False, enable_aad=aad, smooth=SMOOTH, compiled=True)
+    if aad and second_order:
+        settings.second_order_inputs = (
+            ["spot:EQ[A]", "spot:EQ[B]", "vol:EQ[A]"] if case.worst_of else ["spot", "vol"]
+        )
+    return settings
+
+
+def value(case, paths, *, second_order=True, compare=False):
     import dal
 
     dal.EvaluationDate_Set(dal.Date_(TODAY.year, TODAY.month, TODAY.day))
@@ -109,13 +120,13 @@ def value(case, paths):
         )
     else:
         model = dal.BSModelData_New(1.0, VOL, RATE, 0.0)
+    if compare:
+        from compare_aad import first_order
+
+        first_order(case.title, product, model, paths, smooth=SMOOTH)
     results = {}
     for name, aad in (("plain", False), ("aad", True)):
-        simulation = dal.MonteCarloSettings_(method="sobol", use_bb=False, enable_aad=aad, smooth=SMOOTH, compiled=True)
-        if aad:
-            simulation.second_order_inputs = (
-                ["spot:EQ[A]", "spot:EQ[B]", "vol:EQ[A]"] if case.worst_of else ["spot", "vol"]
-            )
+        simulation = simulation_settings(case, aad, second_order)
         result = dal.MonteCarlo_ValueWithSettings(product, model, paths, simulation=simulation)
         if not all(math.isfinite(number) for number in result.values()):
             raise ValueError(f"{case.slug}: non-finite {name} result")
@@ -133,7 +144,7 @@ def run(slug):
     from float_format import format_float
 
     case = CASES[slug]
-    results = value(case, args.paths)
+    results = value(case, args.paths, compare=True)
     print(f"\n{case.title}; notional 1; ACT/365F; {args.paths} Sobol paths")
     print(f"{'Method / input derivative':<42}{'PV / derivative':>20}")
     print("-" * 62)

@@ -123,6 +123,7 @@ class ProductionProfileTest(unittest.TestCase):
                 structures = self.records(rows, "structure")
                 self.assertEqual([row["stage"] for row in structures], ["prefix", *(["payoff"] * 4)])
                 self.assertEqual([row["path"] for row in structures[1:]], list(range(4)))
+                self.assertTrue(any(row["stored_edges"] < row["edges"] for row in structures))
                 inputs = self.records(rows, "request")[0]["active_parameters"]
                 for row in structures:
                     self.assertEqual(row["risk_input_leaves"], inputs)
@@ -130,7 +131,10 @@ class ProductionProfileTest(unittest.TestCase):
                     self.assertGreaterEqual(row["nodes"], row["leaves"])
                     self.assertGreaterEqual(row["tape_capacity_bytes"], row["tape_occupied_bytes"])
                     self.assertGreaterEqual(row["tape_occupied_bytes"], row["tape_live_bytes"])
-                    self.assertEqual(row["tape_live_bytes"], row["nodes"] * row["node_bytes"] + row["edges"] * row["edge_bytes"])
+                    self.assertGreaterEqual(row["stored_edges"], 0)
+                    self.assertLessEqual(row["stored_edges"], row["edges"])
+                    payload = row["nodes"] * row["node_bytes"] + row["stored_edges"] * row["edge_bytes"]
+                    self.assertEqual(row["tape_live_bytes"], payload)
 
     def test_structure_rejects_unsupported_requests(self):
         for mode, paths, outputs, repeats in (("double", "4", "1", "1"), ("aad", "65", "1", "1"),

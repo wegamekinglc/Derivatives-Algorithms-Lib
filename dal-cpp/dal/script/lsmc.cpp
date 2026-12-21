@@ -23,6 +23,7 @@
 #include <dal/math/matrix/cholesky.hpp>
 #include <dal/math/matrix/squarematrix.hpp>
 #include <dal/model/gsr.hpp>
+#include <dal/script/detail/jittraining.hpp>
 #include <dal/script/detail/lsmcsecondorder.hpp>
 #include <dal/script/detail/traininggaussians.hpp>
 #include <dal/script/lsmc.hpp>
@@ -775,6 +776,7 @@ namespace Dal::Script {
             size_t gaussianOffset_ = 0;
             LsmcDiagnostics_* trainingDiagnostics_ = nullptr;
             bool policyBumpTraining_ = false;
+            const ModelData_* modelData_ = nullptr;
 
             const ScriptProduct_& Product() const { return prepared_.Product(); }
             const ObservationPlan_& Plan() const { return prepared_.Plan(); }
@@ -938,6 +940,31 @@ namespace Dal::Script {
 #endif
         }
 
+        bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
+            const auto& simulation = ctx.prepared_.Simulation();
+            if (!simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || ctx.storage_.discountByEvent_.Rows() > 0)
+                return false;
+            const Detail::JitLsmcTrainingRequest_ request{ctx.prepared_,
+                                                          *ctx.model_,
+                                                          ctx.modelData_,
+                                                          ctx.compiled_,
+                                                          ctx.scan_.eventToPays_,
+                                                          ctx.scan_.eventToExercise_,
+                                                          ctx.scan_.paysEventIds_,
+                                                          ctx.scan_.days_.size(),
+                                                          ctx.scan_.anyConditional_,
+                                                          batchPlan,
+                                                          pathOffset,
+                                                          ctx.scrambleKey_,
+                                                          ctx.constValues_,
+                                                          ctx.gaussians_,
+                                                          ctx.gaussianOffset_,
+                                                          &ctx.storage_.pays_,
+                                                          &ctx.storage_.xByDay_,
+                                                          &ctx.storage_.hByDay_};
+            return Detail::TryJitLsmcTraining(request);
+        }
+
         //  Phase A: forward storage over disjoint per-batch path slots
         void RunForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset = 0) {
             if (ctx.gaussians_) {
@@ -945,6 +972,8 @@ namespace Dal::Script {
                         "LSMC training Gaussian range exceeds its storage");
                 ctx.gaussianOffset_ = pathOffset;
             }
+            if (TryRunJitForwardPhase(ctx, batchPlan, pathOffset))
+                return;
             ThreadPool_* pool = ThreadPool_::GetInstance();
             Vector_<std::unique_ptr<ThreadState_>> threadStates(pool->NumThreads());
             SimulationTaskGroup_ tasks(pool, batchPlan.BatchCount());
@@ -1358,6 +1387,7 @@ namespace Dal::Script {
                 LsmcContext_ validationCtx{ctx.prepared_, ctx.model_, ctx.scan_, validationStorage, ctx.compiled_, nullptr, ctx.scrambleKey_};
                 validationCtx.constValues_ = ctx.constValues_;
                 validationCtx.gaussians_ = ctx.gaussians_;
+                validationCtx.modelData_ = ctx.modelData_;
                 RunForwardPhase(validationCtx, BatchPlan_(counts.validation_, 1), counts.training_);
             }
             auto regressions = RunBackwardPhase(ctx, eventNumeraire, counts.training_, ctx.prepared_.Simulation().lsmcBasisDegree_,
@@ -2281,6 +2311,7 @@ namespace Dal::Script {
     }
 
     SimResults_ MCLsmcAadSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths) {
+        const AAD::EngineScope_ selected(prepared.Simulation().aadEngine_);
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
         const auto& product = prepared.Product();
         const auto& simulation = prepared.Simulation();
@@ -2304,23 +2335,37 @@ namespace Dal::Script {
         const std::optional<uint64_t> trainingKey =
             counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(false, simulation.lsmcTrainingSeed_.value_or(0))) : std::nullopt;
         LsmcContext_ ctx{prepared, doubleModel.get(), scan, storage, hardCompiled ? &*hardCompiled : nullptr, nullptr, trainingKey};
+        ctx.modelData_ = modelData.get();
         prepare.Finish();
         const auto trained = TrainFrozenPolicy(ctx, counts);
         storage = LsmcStorage_();
 
         const ScriptCompiled_* fuzzyCompiled = simulation.compiled_.value_or(DEFAULT_COMPILED) ? &prepared.CompiledProgram(true) : nullptr;
         SimResults_ results(Vector::Join(doubleModel->ParameterLabels(), product.ConstVarNames()));
-        Vector_<> riskTotals(results.risks_.size(), 0.0);
-        for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
-            const std::optional<uint64_t> pricingKey =
-                counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate))
-                                       : std::nullopt;
-            AccumulateFuzzyReplicate(prepared, modelData, scan, trained.regressions_, fuzzyCompiled, batchPlan,
-                                     counts.pricingOffset_ + replicate * nPaths, pricingKey, &results, &riskTotals);
+        results.aad_.engine_ = "AADET";
+        bool replayed = false;
+        if (simulation.aadEngine_ == "JIT") {
+            const Detail::AADBatchSettings_ settings{simulation.rsg_, simulation.useBb_, -1, simulation.smooth_, nPaths,
+                                                     doubleModel->Parameters().size(), product.ConstVarNames().size(), product.PayOffIdx(),
+                                                     simulation.normalPrecision_, simulation.usePassiveConstants_};
+            Detail::JitExercise_ exercise{trained.regressions_, scan.eventToExercise_, {}, counts.pricingOffset_};
+            for (const auto& day : scan.days_)
+                exercise.widths_.push_back(day.eps_);
+            replayed = Detail::TryJit(product, &prepared, *doubleModel, *modelData, fuzzyCompiled, settings, &results, &exercise);
         }
-        results.aggregated_ /= static_cast<double>(counts.replicates_);
-        for (size_t j = 0; j < results.risks_.size(); ++j)
-            results.risks_[j] = riskTotals[j] / static_cast<double>(counts.replicates_ * nPaths);
+        if (!replayed) {
+            Vector_<> riskTotals(results.risks_.size(), 0.0);
+            for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
+                const std::optional<uint64_t> pricingKey =
+                    counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate))
+                                           : std::nullopt;
+                AccumulateFuzzyReplicate(prepared, modelData, scan, trained.regressions_, fuzzyCompiled, batchPlan,
+                                         counts.pricingOffset_ + replicate * nPaths, pricingKey, &results, &riskTotals);
+            }
+            results.aggregated_ /= static_cast<double>(counts.replicates_);
+            for (size_t j = 0; j < results.risks_.size(); ++j)
+                results.risks_[j] = riskTotals[j] / static_cast<double>(counts.replicates_ * nPaths);
+        }
         if (simulation.lsmcPolicyRiskMode_ == "RetrainedBump") {
             std::optional<TrainingGaussians_> gaussians;
             if (!simulation.lsmcTrainingMemoryMb_ && SupportsTrainingGaussianCache(*modelData))
@@ -2332,6 +2377,7 @@ namespace Dal::Script {
     }
 
     SimResults_ MCLsmcSecondOrderSimulation(const PreparedScript_& prepared, const Handle_<ModelData_>& modelData, size_t nPaths) {
+        const AAD::EngineScope_ selected(prepared.Simulation().aadEngine_);
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
         const auto& simulation = prepared.Simulation();
         const auto& product = prepared.Product();

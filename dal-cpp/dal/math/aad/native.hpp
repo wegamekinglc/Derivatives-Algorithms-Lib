@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <dal/math/aad/aad.hpp>
 #include <dal/utilities/exceptions.hpp>
+#include <functional>
 
 namespace Dal::AAD {
     struct NativeCapabilities_ {
@@ -22,6 +23,28 @@ namespace Dal::AAD {
     };
 
     struct NativeOperations_ {
+        struct NodeLayout_ {
+            size_t count_, scalar_, edges_, vector_, offset_, derivative_;
+        };
+
+        static constexpr NodeLayout_ NodeLayout() {
+            static_assert(std::is_standard_layout_v<TapNode_>);
+            return {offsetof(TapNode_, countOrOffset_), offsetof(TapNode_, adjoint_), offsetof(TapNode_, edges_), offsetof(TapNode_, pAdjoints_),
+                    offsetof(TapNode_, firstOffset_), offsetof(TapNode_, inlineDerivative_)};
+        }
+
+        // Segmented replay registers all inputs as a contiguous prefix. A later leaf is
+        // independent of these inputs unless a reverse event supplies its pullback.
+        static FORCE_INLINE bool IsUnconnectedZero(const Number_& value, const TapNode_* first, size_t inputs) {
+#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
+            value.ValidateOperands(Tape(), "NativeAAD.IsUnconnectedZero");
+#endif
+            if (Value(value) != 0.0 || !value.node_ || value.node_->NumArguments() != 0 || Tape()->HasReverseEventState() || inputs > BLOCK_SIZE)
+                return false;
+            const std::less<const TapNode_*> less;
+            return less(value.node_, first) || !less(value.node_, first + inputs);
+        }
+
         [[nodiscard]] static constexpr NativeCapabilities_ Capabilities() {
             NativeCapabilities_ result;
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
@@ -72,7 +95,7 @@ namespace Dal::AAD {
             RequireMode(tape->multi_, tape->numAdj_, operation);
             if (channel >= (tape->multi_ ? tape->numAdj_ : 1))
                 Reject(operation, "channel must be below the current adjoint width");
-            if (tape->multi_ && number.node_->pAdjoints_ == nullptr)
+            if (tape->multi_ && ((number.node_->firstOffset_ && !number.node_->PackedVector()) || number.node_->pAdjoints_ == nullptr))
                 Reject(operation, "number has no vector adjoint storage");
             return tape->multi_ ? number.node_->Adjoint(channel) : number.node_->Adjoint();
         }

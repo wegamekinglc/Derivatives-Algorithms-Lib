@@ -37,7 +37,7 @@ namespace {
         recording.StartRecording();
         auto price = script.Price(plan.Forwards(inputs), true);
         recording.FinishRecording();
-        REQUIRE(std::abs(AAD::Value(price) - pv) < 1.e-6, "AADET price mismatch");
+        REQUIRE(std::abs(AAD::Value(price) - pv) < 1.e-6, "AAD price mismatch");
         AAD::Adjoint(price) = 1.;
         recording.Reverse();
         for (size_t i = 0; i < rates.size(); ++i) {
@@ -78,7 +78,7 @@ int main() {
     std::cout << "Year-end change     " << std::setw(14) << ExampleFloat(change, 6)
               << " USD\n"
                  "\nParameter risk in USD/bp with other inputs fixed\n"
-                 "Input         AADET PV (USD)           AADET      Central FD\n"
+                 "Input           AAD PV (USD)             AAD      Central FD\n"
                  "------------------------------------------------------------\n";
     PrintRisk(discount, DISCOUNT, OVERNIGHT, pv);
     PrintRisk(spread, SPREAD, SPREADS, pv);

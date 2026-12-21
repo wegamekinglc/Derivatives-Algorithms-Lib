@@ -3,6 +3,7 @@
 
 #include <dal/indice/index.hpp>
 #include <dal/indice/indexparse.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/script/settings.hpp>
 #include <dal/storage/globals.hpp>
 
@@ -20,6 +21,13 @@ namespace Dal {
                          "UnsupportedPassiveConstants: requires default Sobol without a Brownian bridge", ScriptError_);
             }
         } // namespace
+
+        String_ DefaultAadEngine() { return AAD::CurrentEngine(); }
+
+        void ValidateAadEngine(const String_& engine) {
+            REQUIRE2(engine == "JIT" || engine == "AADET",
+                     "InvalidSetting: simulation.aadEngine_=" + engine + "; expected JIT or AADET", ScriptError_);
+        }
 
         Date_ CaptureScriptEvaluationDate() { return Global::Dates_::EvaluationDate(); }
 
@@ -131,6 +139,7 @@ namespace Dal {
         }
 
         void ValidateSimulationSettings(const MonteCarloSettings_& settings) {
+            ValidateAadEngine(settings.aadEngine_);
             REQUIRE2(settings.secondOrderInputs_.empty() || (settings.compiled_.value_or(DEFAULT_COMPILED) && !settings.usePassiveConstants_),
                      "UnsupportedSecondOrder: requires compiled AAD without passive constants", ScriptError_);
             ValidatePassiveConstantSettings(settings);

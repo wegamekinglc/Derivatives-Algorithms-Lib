@@ -81,13 +81,27 @@ thread, a replaced checkpoint, or another mode are rejected before position use.
 
 ## Adjoint Mode and Lifetimes
 
-Select native scalar/vector mode with `SetNumResultsForAAD` before creating the
-scope, and keep the returned mode guard alive until the scope closes. Mode
-selection inside an owned scope is rejected, and a mode or width change while
-recorded nodes or reverse events are live is rejected until the tape is cleared. Native `ZeroAdjoints` and scoped
-`ClearAdjoints` clear both scalar fields and every vector channel, including
-leaves; suffix restoration preserves prefix adjoints instead. A raw mode change
-that violates the scoped width is diagnosed before scoped graph/reverse work.
+Select the mode before creating a recording scope. Keep the guard alive
+on the same thread until the recording closes.
+
+```cpp
+const auto mode = AAD::SetNumResultsForAAD(true, 8);
+AAD::RecordingScope_ recording;
+```
+
+The function returns a `NumResultsResetterForAAD_` by value. The guard
+requires no separate allocation. Moving it transfers responsibility for
+restoring the previous mode and width. Destruction restores them even
+during exception unwinding. To restore early, use a non-const guard and
+call `mode.reset()` after closing the recording. Nested guards must restore
+in reverse order.
+
+Mode selection inside an owned scope is rejected. Clear the tape before
+changing mode or width if it holds recorded nodes or reverse events.
+Native `ZeroAdjoints` and scoped `ClearAdjoints` clear both scalar fields
+and every vector channel, including leaves. Suffix restoration preserves
+prefix adjoints. The scope checks for raw mode changes before recording
+and reverse operations.
 
 Active numbers and tape positions become invalid when their recording is
 discarded. Ownership checks protect nesting between scoped callers; raw tape

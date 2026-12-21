@@ -133,7 +133,12 @@ tree-walk evaluation. Both modes preserve the same cashflow and error semantics.
 The detailed opcode and observation contracts are in
 [script evaluation](../script_engine.md#tree-walk-and-compiled-evaluation).
 
-With `enableAad_ = true`, `MCSimulation<AAD::Number_>` creates an active model
+With `enableAad_ = true`, `MCSimulation<AAD::Number_>` uses the selected
+[AAD engine](../aad/engines.md). On supported hosts JIT can compile the
+model path, event stream and adjoints into one four-lane kernel. Workers
+receive independent input and scratch arrays and share the executable code.
+
+For general tape evaluation DAL creates an active model
 and tape on each worker. Model parameters and script constants are registered
 once per worker; each path rewinds to a tape mark, evaluates fuzzy future
 conditions, and back-propagates the path payoff. After each chunk the prefix

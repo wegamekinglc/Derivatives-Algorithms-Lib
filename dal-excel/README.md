@@ -60,6 +60,21 @@ joint XCCY as described below. The
 [Excel interface chapter](../docs/excel/README.md) lists the primary worksheet
 families.
 
+## Local volatility barrier example
+
+[Up-and-out call](examples/004.up%20and%20out%20call.xlsx) prices the same
+monthly barrier script with Black-Scholes and a local volatility model.
+The second sheet passes spot rows and time columns to `LOCALVOLSURFACEDATA.NEW`.
+`BSLOCALVOLMODELDATA.NEW` combines the surface with spot, rate and dividend
+yield from a Black-Scholes handle. It accepts an optional maximum time step
+in years, which defaults to one month.
+
+Load the XLL and press Ctrl+Alt+F9 to recalculate the workbook in manual
+calculation mode. The second sheet reports PV, five model and contract
+sensitivities, and one sensitivity per grid point in `A63:B3179`. Both
+worksheets request AAD and use JIT on AVX2-capable x64 hosts with AADET
+fallback otherwise.
+
 ## Compounded OIS observations and quote risk
 
 `COMPOUNDEDOISOBSERVATIONCONVENTION.NEW` creates one typed None, Lookback,

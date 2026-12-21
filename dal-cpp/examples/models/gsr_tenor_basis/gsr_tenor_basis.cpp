@@ -10,6 +10,7 @@
 #include <dal/storage/json.hpp>
 
 #include "../../floatformat.hpp"
+#include "../../mccomparison.hpp"
 
 using namespace Dal;
 
@@ -75,7 +76,11 @@ int main() {
     const auto script = handle_cast<Script::ScriptProductData_>(JSON::ReadString(JSON::WriteString(product), false));
     const auto pv = [&](double vol, bool compiled) { return Price<double>(*script, vol, compiled).aggregated_ / PATHS; };
     const double interpreted = pv(sigma, false), compiled = pv(sigma, true);
+    Script::ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
     const auto aad = Price<AAD::Number_>(*script, sigma, true);
+    const auto paired = Examples::CompareFirstOrder("3M spread variance", *script, handle_cast<ModelData_>(Model(sigma)), PATHS, valuation);
+    Examples::CheckFirstOrder(aad, paired, PATHS);
     const double risk = 1.e-4 * aad["g:basis3M:2026-09-28"];
     const double bump = 1.e-6;
     const double fd = 1.e-4 * (pv(sigma + bump, true) - pv(sigma - bump, true)) / (2. * bump);
@@ -86,11 +91,11 @@ int main() {
     REQUIRE(std::abs(compiled - MARKET) < .005 && std::abs(risk - exact) < .001, "Spread variance outside sampling budget");
     REQUIRE(std::abs(risk - fd) < 1.e-7, "Basis risk differs from common-path bumps");
     std::cout << "\n3M spread variance, " << PATHS << " Sobol paths, fixed curves and correlation\n"
-              << "  Vol (bp)    Quote USD   Interpreted     Compiled        AADET     Error USD\n"
+              << "  Vol (bp)    Quote USD   Interpreted     Compiled          AAD     Error USD\n"
               << "-----------------------------------------------------------------------------\n"
               << std::setw(10) << ExampleFloat(sigma * 1.e4) << std::setw(13) << ExampleFloat(MARKET, 6) << std::setw(14)
               << ExampleFloat(interpreted, 6) << std::setw(13) << ExampleFloat(compiled, 6) << std::setw(13)
               << ExampleFloat(aad.aggregated_ / PATHS, 6) << std::setw(14) << ExampleFloat(compiled - MARKET, 6)
-              << "\nBasis volatility sensitivity (USD/bp)    Analytic " << ExampleFloat(exact, 6) << "    AADET " << ExampleFloat(risk, 6)
+              << "\nBasis volatility sensitivity (USD/bp)    Analytic " << ExampleFloat(exact, 6) << "      AAD " << ExampleFloat(risk, 6)
               << "    Bump " << ExampleFloat(fd, 6) << '\n';
 }

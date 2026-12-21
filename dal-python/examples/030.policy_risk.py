@@ -3,6 +3,7 @@
 import math
 
 import dal
+from compare_aad import first_order
 
 
 exercise = "EXERCISE MAX(100 - SPOT(), 0)"
@@ -23,8 +24,12 @@ def value(spot, mode, aad=True):
 
 
 hard = value(100.0, "Frozen", aad=False)
-frozen = value(100.0, "Frozen")
-retrained = value(100.0, "RetrainedBump")
+model = dal.BSModelData_New(100.0, 0.2, 0.05, 0.0)
+frozen, retrained = (
+    first_order(mode, put, model, 4096, valuation=valuation, smooth=0.5,
+                lsmc_training_paths=4096, lsmc_policy_risk_mode=mode)
+    for mode in ("Frozen", "RetrainedBump")
+)
 if frozen["PV"] != retrained["PV"]:
     raise RuntimeError("The policy risk mode changed the base value")
 adjustment = retrained["d_spot"] - frozen["d_spot"]

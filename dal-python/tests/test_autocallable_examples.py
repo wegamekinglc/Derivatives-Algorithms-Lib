@@ -82,3 +82,9 @@ def test_ten_examples_run_with_plain_and_aad(case):
     result = examples.value(case, 256)
     assert result["plain"]["PV"] > 0.0
     assert result["aad"]["PV"] > 0.0
+    second_order = {"d2_spot:EQ[A]", "d2_spot:EQ[B]", "d2_vol:EQ[A]"} if case.worst_of else {"d2_spot", "d2_vol"}
+    assert {key for key in result["aad"] if key.startswith("d2_")} == second_order
+    first_order = examples.value(case, 256, second_order=False)
+    assert first_order["plain"] == pytest.approx(result["plain"], abs=1e-10)
+    assert first_order["aad"].keys() == result["aad"].keys() - second_order
+    assert first_order["aad"]["PV"] > 0.0

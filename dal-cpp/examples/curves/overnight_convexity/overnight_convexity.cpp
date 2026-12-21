@@ -102,7 +102,7 @@ int main() {
     REQUIRE(std::abs(sigma - .0065) < 1.e-10, "Incorrect implied volatility");
     std::cout << "Compound quote (points)   market " << ExampleFloat(MARKET, 8) << "   fitted " << ExampleFloat(fitted, 8) << "   residual "
               << ExampleFloat(fitted - MARKET, 8) << "   volatility " << ExampleFloat(sigma * 1.e4) << " bp\n"
-              << "Method         Native (pt)    AADET (pt)       c (bp)   Curve GBP/bp      a GBP/bp  Sigma GBP/bp\n";
+              << "Method         Native (pt)      AAD (pt)       c (bp)   Curve GBP/bp      a GBP/bp  Sigma GBP/bp\n";
     const double calibrationVega = Show("Compound", compound, calibration, curve, sigma);
     const double tradeVega = Show("Arithmetic", average, trade, curve, sigma);
     const double quoteRisk = tradeVega / calibrationVega * 5000.;
@@ -112,6 +112,6 @@ int main() {
     const double h = 1.e-5;
     const double bumped = (reprice(MARKET + h) - reprice(MARKET - h)) / (2. * h);
     REQUIRE(std::abs(quoteRisk - bumped) < .001, "Quote sensitivity mismatch");
-    std::cout << "Arithmetic margin sensitivity (GBP per compound price point)   AADET " << ExampleFloat(quoteRisk, 4) << "   refit "
+    std::cout << "Arithmetic margin sensitivity (GBP per compound price point)     AAD " << ExampleFloat(quoteRisk, 4) << "   refit "
               << ExampleFloat(bumped, 4) << '\n';
 }

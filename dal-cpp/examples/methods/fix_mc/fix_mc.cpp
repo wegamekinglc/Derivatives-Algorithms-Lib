@@ -14,6 +14,8 @@
 #include <dal/time/date.hpp>
 #include <dal/time/datetime.hpp>
 
+#include "../../mccomparison.hpp"
+
 using namespace std;
 using namespace Dal;
 using namespace Dal::Script;
@@ -111,5 +113,10 @@ int main() {
     Run("today fixing, policy = REQUIREHISTORICAL", PayFixing(EVAL_DATE), requireHistorical, {}, TODAY_VALUE * Discount(MATURITY));
 
     std::cout << std::string(120, '-') << "\n\n";
+    const Handle_<ModelData_> model(new BSModelData_("bsmodel", SPOT, VOL, RATE));
+    Examples::CompareFirstOrder("Future fixing", PayFixing(FUTURE_FIXING), model, N_PATHS);
+    ScriptValuationSettings_ valuation;
+    valuation.fixings_ = Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_({{INDEX, {{DateTime_(PAST_FIXING, 0.0), PAST_VALUE}}}}));
+    Examples::CompareFirstOrder("Mixed fixings", mixed, model, N_PATHS, valuation);
     return 0;
 }

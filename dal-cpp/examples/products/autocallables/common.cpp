@@ -18,6 +18,7 @@
 #include <dal/storage/globals.hpp>
 
 #include "../../floatformat.hpp"
+#include "../../mccomparison.hpp"
 #include "common.hpp"
 
 namespace Dal::Examples::Autocallables {
@@ -122,6 +123,7 @@ namespace Dal::Examples::Autocallables {
             auto plainSettings = simulation;
             plainSettings.secondOrderInputs_.clear();
             const auto plain = Script::MCSimulation<double>(product, model, paths, {}, plainSettings);
+            CompareFirstOrder(terms.title_, product, model, paths, {}, plainSettings);
             const auto aad = Script::MCSimulation<AAD::Number_>(product, model, paths, {}, simulation);
             const double pv = plain.aggregated_ / static_cast<double>(paths);
             const double aadPv = aad.aggregated_ / static_cast<double>(paths);

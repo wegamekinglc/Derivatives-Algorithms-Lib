@@ -13,6 +13,7 @@
 #include <dal/curve/tapediscount.hpp>
 #include <dal/curve/ycconst.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/storage/archive.hpp>
 #include <dal/utilities/algorithms.hpp>
 
@@ -89,6 +90,7 @@ namespace Dal {
         template class DiscountPWC_<double>;
         template class DiscountPWC_<AAD::Number_>;
         template class DiscountPWC_<AAD::Number_, DiscountCurve_<AAD::Number_>>;
+        template class DiscountPWC_<AAD::Jit::RecordNumber_>;
     } // namespace Tape
 
     std::unique_ptr<DiscountCurve_> NewDiscountPWC(const String_& name,

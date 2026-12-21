@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 
 #include <dal/math/aad/statistics.hpp>
@@ -72,17 +75,39 @@ namespace {
         }
     };
 
+    struct GraphStorage_ : AAD::TapeStatistics_ {
+        bool compactRange_ = false;
+        size_t edgeSlots_ = 0;
+
+        void Measure(const AAD::Tape_& tape) {
+            static_cast<AAD::TapeStatistics_&>(*this) = AAD::MeasureTape(tape);
+            auto low = std::numeric_limits<std::uintptr_t>::max();
+            std::uintptr_t high = 0;
+            edgeSlots_ = 0;
+            tape.nodes_.ForEachLiveRange([&](const auto* first, const auto* last) {
+                low = std::min(low, reinterpret_cast<std::uintptr_t>(first));
+                high = std::max(high, reinterpret_cast<std::uintptr_t>(last - 1));
+                for (auto node = first; node != last; ++node) {
+                    const size_t count = node->StoredEdges();
+                    const size_t tail = AAD::DATA_SIZE - edgeSlots_ % AAD::DATA_SIZE;
+                    edgeSlots_ += count + (count > tail ? tail : 0);
+                }
+            });
+            compactRange_ = high - low <= std::numeric_limits<std::int32_t>::max();
+        }
+    };
+
     struct GraphCollector_ : SimDetail::ScalarPayoffCollector_ {
-        AAD::TapeStatistics_* statistics_;
-        explicit GraphCollector_(AAD::TapeStatistics_* statistics) : statistics_(statistics) {}
+        GraphStorage_* statistics_;
+        explicit GraphCollector_(GraphStorage_* statistics) : statistics_(statistics) {}
         AAD::Number_ operator()(const Vector_<AAD::Number_>& values, size_t index, const AAD::Number_& zero) const {
             auto root = SimDetail::ScalarPayoffCollector_::operator()(values, index, zero);
-            *statistics_ = AAD::MeasureTape(*AAD::Tape());
+            statistics_->Measure(*AAD::Tape());
             return root;
         }
     };
 
-    AAD::TapeStatistics_ Graph(const PreparedScript_& product, const Handle_<ModelData_>& data) {
+    GraphStorage_ Graph(const PreparedScript_& product, const Handle_<ModelData_>& data) {
         const auto model = CreateModel<double>(data);
         const auto names = Vector::Join(model->ParameterLabels(), product.ConstVarNames());
         SimDetail::AADBatchSettings_ settings{"sobol",
@@ -97,7 +122,7 @@ namespace {
                                               product.Simulation().usePassiveConstants_};
         const std::optional<ScriptCompiled_> program(product.Compile(true));
         SimResults_ result(names);
-        AAD::TapeStatistics_ statistics;
+        GraphStorage_ statistics;
         SimDetail::WithAADWorker(product, data, settings, program,
                                  [&](const auto& evaluate) { evaluate(PathBatch_{0, 8}, &result, GraphCollector_(&statistics), nullptr); });
         return statistics;
@@ -134,8 +159,16 @@ TEST(GSRPassiveConstantsTest, TestReclaimsRetainedBlockAndPreservesDefaultAfterO
     constexpr size_t passiveNodes = 3795U;
     ASSERT_EQ(original.nodes_ - shared.nodes_, passiveNodes);
     ASSERT_EQ(original.edges_, shared.edges_);
-    ASSERT_EQ(original.capacityBytes_ - shared.capacityBytes_, AAD::BLOCK_SIZE * sizeof(AAD::TapNode_));
-    ASSERT_EQ(original.occupiedBytes_ - shared.occupiedBytes_, passiveNodes * sizeof(AAD::TapNode_));
+    const auto nodeBlocks = [](size_t count) { return (count + AAD::BLOCK_SIZE - 1) / AAD::BLOCK_SIZE; };
+    const auto released = nodeBlocks(original.nodes_) - nodeBlocks(shared.nodes_);
+    ASSERT_GT(released, 0U);
+    ASSERT_EQ(original.capacityBytes_ - shared.capacityBytes_, released * AAD::BLOCK_SIZE * sizeof(AAD::TapNode_));
+    // A distant shared sink can require explicit edges where a nearby leaf fits in a node.
+    if (original.compactRange_ && shared.compactRange_)
+        ASSERT_EQ(original.occupiedBytes_ - shared.occupiedBytes_, passiveNodes * sizeof(AAD::TapNode_));
+    ASSERT_LT(shared.occupiedBytes_, original.occupiedBytes_);
+    for (const auto* graph : {&original, &shared, &restored})
+        ASSERT_EQ(graph->occupiedBytes_, graph->nodes_ * sizeof(AAD::TapNode_) + graph->edgeSlots_ * sizeof(AAD::TapeEdge_));
     ASSERT_EQ(restored.nodes_, original.nodes_);
     ASSERT_EQ(restored.capacityBytes_, original.capacityBytes_);
     AAD::Number_ a(3.0), b(3.0);
@@ -157,6 +190,11 @@ TEST(GSRPassiveConstantsTest, TestNonlinearPayoffKeepsScriptConstantRiskIndepend
     ASSERT_EQ(actual.risks_.size(), 17U);
     ASSERT_EQ(actual.names_.back(), "K");
     ASSERT_LT(actual.risks_.back(), 0.0);
+    if (Script::JitAvailable() && sink.Simulation().aadEngine_ == "JIT") {
+        ASSERT_GT(actual.aad_.codeBytes_, 0U);
+        ASSERT_TRUE(actual.aad_.cacheHit_);
+        ASSERT_TRUE(actual.aad_.fallback_.empty());
+    }
     ASSERT_EQ(std::memcmp(&actual.aggregated_, &expected.aggregated_, sizeof(double)), 0);
     ASSERT_EQ(std::memcmp(actual.risks_.data(), expected.risks_.data(), actual.risks_.size() * sizeof(double)), 0);
 }

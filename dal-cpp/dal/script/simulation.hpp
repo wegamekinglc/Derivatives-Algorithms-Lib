@@ -39,6 +39,15 @@
 
 namespace Dal::Script {
 
+    struct AadExecution_ {
+        String_ engine_;
+        String_ fallback_;
+        size_t codeBytes_ = 0;
+        size_t workspaceBytesPerWorker_ = 0;
+        double compileSeconds_ = 0.0;
+        bool cacheHit_ = false;
+    };
+
     struct SimResults_ {
         explicit SimResults_(const Vector_<String_>& names) : aggregated_(0.0), risks_(names.size(), 0.0), names_(names) {
             for (size_t i = 0; i < names.size(); ++i)
@@ -51,6 +60,7 @@ namespace Dal::Script {
         Vector_<String_> secondOrderNames_;
         std::map<String_, size_t> results_;
         std::map<String_, size_t> secondOrderResults_;
+        AadExecution_ aad_;
 
         [[nodiscard]] FORCE_INLINE double operator[](const String_& name) const {
             const auto it = results_.find(name);
@@ -1078,6 +1088,17 @@ namespace Dal::Script {
             bool passiveConstants_ = false;
         };
 
+        struct JitExercise_ {
+            const Vector_<ExerciseRegression_>& fits_;
+            const Vector_<size_t>& eventToExercise_;
+            Vector_<> widths_;
+            size_t offset_;
+        };
+
+        bool TryJit(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
+                    const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
+                    SimResults_* result, const JitExercise_* exercise = nullptr);
+
         template <class P_> bool RequestedPassiveConstants(const P_& product) {
             if constexpr (std::is_same_v<P_, PreparedScript_>)
                 return product.Simulation().usePassiveConstants_;
@@ -1279,7 +1300,16 @@ namespace Dal::Script {
                                                       std::optional<bool> compiled,
                                                       int maxNestedIfs,
                                                       double eps,
-                                                      const O_& objective = {}) {
+                                                      const O_& objective = {},
+                                                      const String_& rawEngine = DefaultAadEngine()) {
+        const auto& engine = [&]() -> const String_& {
+            if constexpr (std::is_same_v<P_, PreparedScript_>)
+                return product.Simulation().aadEngine_;
+            else
+                return rawEngine;
+        }();
+        ValidateAadEngine(engine);
+        const AAD::EngineScope_ selected(engine);
         if (modelData)
             RequireMarketIvLocalVolPassive(*modelData, "/simulation/enable_aad");
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
@@ -1324,6 +1354,23 @@ namespace Dal::Script {
         auto values = objective.MakeResult(Vector::Join(metadataModel->ParameterLabels(), product.ConstVarNames()));
         const Detail::AADBatchSettings_ settings{
             rsg, useBb, maxNestedIfs, eps, nPaths, nParams, nConstVars, payoffIndex, Detail::NormalPrecision(product), passiveConstants};
+        if constexpr (std::is_same_v<O_, Detail::ScalarSimulationObjective_> &&
+                      (std::is_same_v<P_, ScriptProduct_> || std::is_same_v<P_, PreparedScript_>)) {
+            const PreparedScript_* prepared = nullptr;
+            if constexpr (std::is_same_v<P_, PreparedScript_>)
+                prepared = &product;
+            values.aad_.engine_ = "AADET";
+            if (engine == "JIT") {
+                const auto& raw = [&]() -> const ScriptProduct_& {
+                    if constexpr (std::is_same_v<P_, PreparedScript_>)
+                        return product.Product();
+                    else
+                        return product;
+                }();
+                if (Detail::TryJit(raw, prepared, *metadataModel, *modelData, compiledProduct, settings, &values))
+                    return values;
+            }
+        }
         auto positioner = rsg == "irn" ? CreateRNG(rsg, *metadataModel, useBb, std::nullopt, settings.normalPrecision_) : nullptr;
         const auto captureResults = [&](const auto& partials) {
 #if defined(DAL_ENABLE_AAD_PROFILING)
@@ -1484,6 +1531,7 @@ namespace Dal::Script {
                                         const Handle_<ModelData_>& modelData,
                                         size_t nPaths,
                                         const MonteCarloSettings_& settings) {
+        const AAD::EngineScope_ selected(settings.aadEngine_);
         Detail::ValidateSecondOrderSimulation(product, nPaths, settings);
         const auto metadata = CreateModel<double>(modelData);
         const auto names = Vector::Join(metadata->ParameterLabels(), product.ConstVarNames());
@@ -1547,10 +1595,15 @@ namespace Dal::Script {
                              const Handle_<ModelData_>& modelData,
                              size_t nPaths,
                              const MonteCarloSettings_& settings) {
+        ValidateAadEngine(settings.aadEngine_);
         if (!settings.secondOrderInputs_.empty()) {
             REQUIRE2((!std::is_same_v<T_, double>), "UnsupportedExecutionMode: second-order risk requires AAD evaluation", ScriptError_);
             return MCSecondOrderSimulation(product, modelData, nPaths, settings);
         }
+        if constexpr (std::is_same_v<T_, AAD::Number_>)
+            return MCAADSimulationWithObjective(product, modelData, nPaths, settings.rsg_, settings.useBb_, settings.compiled_,
+                                                static_cast<int>(product.MaxNestedIfs()), settings.smooth_, Detail::ScalarSimulationObjective_{},
+                                                settings.aadEngine_);
         return MCSimulation<T_>(product, modelData, nPaths, settings.rsg_, settings.useBb_, settings.compiled_,
                                 static_cast<int>(product.MaxNestedIfs()), settings.smooth_);
     }

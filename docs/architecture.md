@@ -54,7 +54,8 @@ through shared helpers or conditional targets.
 Examples using facade builders or valuations live under `dal-public/examples/`
 and link `DAL::public`, which depends on `DAL::cpp`. `DAL_PUBLIC_BUILD_EXAMPLES`
 controls these targets within the public component. See the
-[example catalog](methodology/aad/examples.md) for runnable workflows and the
+[facade catalog](../dal-public/README.md#examples) for target and CTest names,
+the [AAD examples](methodology/aad/examples.md) for risk workflows and the
 [installation guide](installation.md#common-cmake-options) for defaults.
 
 ## Core Organization
@@ -64,15 +65,16 @@ The main core namespaces live under `dal-cpp/dal/`:
 | Area                    | Contents                                                                                                     |
 |-------------------------|--------------------------------------------------------------------------------------------------------------|
 | `math/`                 | Vectors, matrices, interpolation, root finding, integration, optimization, random generation, PDE primitives |
-| `math/aad/`             | Built-in native reverse-mode AAD with scalar/vector adjoints                                                 |
+| `math/aad/`             | Selectable JIT and AADET reverse sweeps with scalar/vector adjoints                                                 |
 | `curve/`                | Discount/forward curves, calibration instruments, single- and multi-curve solvers                            |
+| `calibration/`          | Market quotes, observations, units, validation and calibration reports                                       |
 | `script/`               | Product preprocessing, parsing, domain analysis, tree-walk/compiled evaluation, Monte Carlo                  |
 | `model/`                | Black-Scholes, correlated equities, hybrid composition, Dupire calibration, implied/local volatility         |
 | `time/`                 | Dates, calendars, schedules, and day-count bases                                                             |
 | `protocol/`             | Market and contract conventions: accrual, payment, coupon, option types, collateral                          |
 | `currency/`             | Currency definitions and static data                                                                         |
 | `indice/`               | Index interfaces, fixing stores and immutable snapshots, name-driven parsers                                 |
-| `risk/`                 | Risk report types and aggregation                                                                            |
+| `risk/`                 | Risk reports, aggregation and [bounded quote hedging](yield-curves/quote-hedge.md)                           |
 | `storage/`              | Storables, archives, process-wide dates/fixings, and repository integration                                  |
 | `concurrency/`          | Lazy process-wide worker pool and synchronized task queue                                                    |
 | `platform/`             | Compile-time configuration, constants, host and process initialization                                       |
@@ -92,7 +94,7 @@ Callers embedding the library need to preserve that distinction.
 |--------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Evaluation date                      | Process-wide store value. Reads use the global-store mutex; mutation, scoped overrides, and native valuation also participate in the re-entrant valuation/mutation barrier.                                                                                         |
 | Accounting date                      | Process-wide store value. Reads and writes use the global-store mutex but do not participate in the valuation/mutation barrier.                                                                                                                                     |
-| Fixings                              | Process-wide store. Reads and writes use the global-store mutex. Fixings mutation still does not acquire the evaluation-date barrier, so a valuation requiring one stable view must use an explicit `MarketFixingSnapshot_`.                                                                                                           |
+| Fixings                              | Process-wide store. Reads and writes use the global-store mutex. Fixings mutation still does not acquire the evaluation-date barrier, so a valuation requiring one stable view must use an explicit `MarketFixingSnapshot_`.                                        |
 | Market-fixing snapshot               | Immutable operation-level value retained by reset-aware pricing/calibration results. An explicit snapshot is authoritative; when omitted, staged/joint XCCY calibration gathers required historical requests and copies the process-wide store once before solving. |
 | Calendar/currency/index registration | Initialized once per process by `InitGlobalData` / Python module initialization.                                                                                                                                                                                    |
 | Thread pool                          | Process-wide singleton, inactive until explicit start or first task. Lifecycle and queue transitions are synchronized.                                                                                                                                              |
@@ -115,11 +117,12 @@ valuation/mutation barrier -> global-store mutex
 The valuation/mutation barrier is re-entrant. `ValueByMonteCarlo` holds it from
 input/settings validation through preparation until all simulation work and
 aggregation have completed or unwound. `ExplainScriptValuation` holds the same
-barrier through preparation and diagnostic rendering. Both public operations
+barrier through preparation and diagnostic rendering. `ExplainScriptSimulation`
+also holds it throughout validation, simulation and reporting. These calls
 serialize even with an explicit `evaluationDate_`. An explicit date causes no
 global date reads or writes; an omitted date is captured once into the settings
 copy. Evaluation-date setters acquire the same barrier and then the store mutex,
-so a setter cannot change the global date during either operation.
+so a setter on another thread waits for the operation to finish.
 
 Evaluation-date getters acquire only the store mutex. They can therefore run on
 worker or caller threads while a valuation owns the barrier and return the
@@ -158,7 +161,7 @@ queue has been reset.
 ### AAD tape policy
 
 An AAD number belongs to the tape and recording frame in which it was created.
-Do not transfer live AAD expressions between threads. Monte Carlo constructs the
+Do not transfer live AAD expressions between threads. Tape-based Monte Carlo constructs the
 active model on its executing thread and owns the model, path, evaluator,
 random-generator, and tape activity per worker. Curve calibration uses
 `TapeGuard_` to rewind the current thread's tape on entry and exit, including
@@ -182,8 +185,9 @@ C++ / Python / Excel caller
 
 `numPath` must be positive at the public valuation boundary. The script
 compiled evaluator is the default; explicit `compiled=false` selects tree-walk
-execution with the same payoff/risk contract. AAD simulations use a separate recording
-for each worker's path batch.
+execution with the same payoff/risk contract. The [AAD engine](methodology/aad/engines.md)
+can compile a complete scalar path and share its code across workers. General
+tape execution uses a separate recording for each worker's path batch.
 
 Public C++ settings select the script default index, date/policy, and
 immutable fixing snapshot; model-sourced FIX observations bind to the model's
@@ -222,6 +226,12 @@ declarations into one residual system. See
 [yield-curve construction](yield-curves/construction.md),
 [yield-curve Jacobian](yield-curves/jacobian-risk.md), and
 [cross-currency pricing and calibration](ccy-curves/pricing-calibration.md).
+
+For [meeting dates and temporary spreads](yield-curves/meeting-turn-fit.md),
+`PreparedEventCalibration_` fits single-period quotes with a square linear
+solve on log accrual factors. The [term portfolio P&L example](yield-curves/rate-portfolio-pnl.md)
+uses this fit to separate the effects of a moving curve grid, fixings and
+market quotes across two closes.
 
 ## Generated Code
 

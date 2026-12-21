@@ -32,9 +32,12 @@ namespace Dal::AAD {
     class Number_;
     class ReverseEvent_;
     struct NativeRecordedOperation_;
-    constexpr size_t BLOCK_SIZE = 4096;
+    constexpr size_t BLOCK_SIZE = 2048;
+    constexpr size_t ADJ_BLOCK_SIZE = 8192;
+    constexpr size_t ADJ_BLOCK_INCREMENT = 1024;
     constexpr size_t ADJ_SIZE = 32768;
-    constexpr size_t DATA_SIZE = 65536;
+    constexpr size_t DATA_SIZE = 8192;
+    constexpr size_t MAX_NODE_EDGES = 65536;
 
     namespace NativeThread {
 #if defined(DAL_AAD_SHARED_TLS)
@@ -67,9 +70,8 @@ namespace Dal::AAD {
 
         bool multi_;
         size_t numAdj_;
-        BlockList_<double, ADJ_SIZE> adjointsMulti_;
-        BlockList_<double, DATA_SIZE> ders_;
-        BlockList_<double*, DATA_SIZE> argPtrs_;
+        BlockList_<double, ADJ_BLOCK_SIZE, true, ADJ_SIZE, ADJ_BLOCK_INCREMENT> adjointsMulti_;
+        BlockList_<TapeEdge_, DATA_SIZE, true, MAX_NODE_EDGES> edges_;
         BlockList_<TapNode_, BLOCK_SIZE> nodes_;
         // Cold event ownership occupies the remainder of the original padding.
         char pad_[64 - 6 * sizeof(void*)];
@@ -87,7 +89,7 @@ namespace Dal::AAD {
         friend void PropagateToMark(Tape_& tape);
         friend void ZeroAdjoints(Tape_& tape);
 
-        template <size_t N_> TapNode_* RecordNode() { return AllocateNode<N_>(); }
+        template <size_t N_> TapNode_* RecordNode() { return AllocateNode<N_>(nullptr); }
 
         [[nodiscard]] bool HasReverseEventState() const { return reverseFailed_ || reverseEvents_ != nullptr; }
         void RequireReverseEventState(const char* operation) const;
@@ -106,7 +108,8 @@ namespace Dal::AAD {
 #elif defined(_MSC_VER)
         __declspec(noinline)
 #endif
-        explicit Tape_(ThreadDefault_) : Tape_() {
+        explicit Tape_(ThreadDefault_)
+            : Tape_() {
             threadDefault_ = true;
             NativeThread::retainedTape = this;
         }
@@ -169,23 +172,87 @@ namespace Dal::AAD {
         }
 #endif
 
-        template <size_t N_> FORCE_INLINE TapNode_* AllocateNode() {
+        static FORCE_INLINE std::int32_t Offset(const TapNode_* node, const TapNode_* target) {
+            // Blocks need not share an allocation. Only encode a displacement that round-trips.
+            if (!target)
+                return 0;
+            const auto delta = reinterpret_cast<std::uintptr_t>(target) - reinterpret_cast<std::uintptr_t>(node);
+            const auto offset = static_cast<std::int32_t>(delta);
+            return static_cast<std::uintptr_t>(offset) == delta ? offset : 0;
+        }
+
+        template <int Tag_> FORCE_INLINE void PackWeights(TapNode_* node, const TapNode_* first, const TapNode_* second, const TapNode_* third) {
+            if constexpr (Tag_ == NodeDetail::UNIT_FIRST) {
+                PackOrdered<Tag_>(node, second, third, first);
+            } else if constexpr (Tag_ == NodeDetail::PAIR) {
+                PackOrdered<Tag_>(node, nullptr, second, first);
+            } else {
+                PackOrdered<Tag_>(node, first, second, third);
+            }
+        }
+
+        template <int Tag_> FORCE_INLINE void PackOrdered(TapNode_* node, const TapNode_* adjacent, const TapNode_* weighted, const TapNode_* extra) {
+            if constexpr (Tag_ != NodeDetail::PAIR) {
+                if (reinterpret_cast<std::uintptr_t>(adjacent) != reinterpret_cast<std::uintptr_t>(node) - sizeof(TapNode_))
+                    return;
+            }
+            const auto target = Offset(node, weighted);
+            const auto other = Offset(node, extra);
+            if (!target || !other)
+                return;
+            node->firstOffset_ = target + Tag_;
+            node->countOrOffset_ = static_cast<std::uint32_t>(other);
+            if constexpr (Tag_ == NodeDetail::VECTOR_UNIT_LAST)
+                node->edges_ = edges_.EmplaceBack();
+        }
+
+        template <size_t W_> FORCE_INLINE double* NewVector() {
+            auto* result = adjointsMulti_.EmplaceBackMulti<W_>();
+            std::fill_n(result, W_, 0.0);
+            return result;
+        }
+
+        template <int Tag_> FORCE_INLINE void AllocateAdjoints(TapNode_* node, const TapNode_* first, const TapNode_* second, const TapNode_* third) {
+            if (Tag_ == NodeDetail::UNIT_LAST && NodeDetail::PackedWidth(numAdj_)) {
+                node->pAdjoints_ = numAdj_ == 8 ? NewVector<8>() : (numAdj_ == 4 ? NewVector<4>() : NewVector<16>());
+                PackWeights<NodeDetail::VECTOR_UNIT_LAST>(node, first, second, third);
+            } else {
+                node->pAdjoints_ = adjointsMulti_.EmplaceBackMulti(numAdj_);
+                std::fill_n(node->pAdjoints_, numAdj_, 0.0);
+            }
+        }
+
+        template <size_t N_, int Tag_>
+        FORCE_INLINE void AllocateEdges(TapNode_* node, const TapNode_* first, const TapNode_* second, const TapNode_* third) {
+            if constexpr (Tag_ >= NodeDetail::PAIR) {
+                if (!multi_)
+                    PackWeights<Tag_>(node, first, second, third);
+            }
+            if (!node->firstOffset_) {
+                if (!multi_)
+                    node->firstOffset_ = Offset(node, first);
+                if (!node->firstOffset_)
+                    node->edges_ = edges_.EmplaceBackMulti<N_>();
+                else if constexpr (Tag_ == NodeDetail::SUM) {
+                    static_assert(N_ == 2);
+                    node->firstOffset_ += NodeDetail::SUM;
+                } else if constexpr (N_ > 1)
+                    node->edges_ = edges_.EmplaceBackMulti<N_ - 1>();
+            }
+        }
+
+        template <size_t N_, int Tag_ = 0>
+        FORCE_INLINE TapNode_* AllocateNode(const TapNode_* first, const TapNode_* second = nullptr, const TapNode_* third = nullptr) {
+            static_assert(N_ <= MAX_NODE_EDGES);
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
             CheckNodeAllocation();
             try {
 #endif
-                TapNode_* node = nodes_.EmplaceBack(N_);
-                if (multi_) {
-                    node->pAdjoints_ = adjointsMulti_.EmplaceBackMulti(numAdj_);
-                    std::fill_n(node->pAdjoints_, numAdj_, 0.0);
-                }
-
-                if constexpr (static_cast<bool>(N_)) {
-                    auto* derivatives = ders_.EmplaceBackMulti<N_>();
-                    auto* adjointPointers = argPtrs_.EmplaceBackMulti<N_>();
-                    node->pDerivatives_ = derivatives;
-                    node->pAdjPtrs_ = adjointPointers;
-                }
+                TapNode_* node = nodes_.EmplaceBack(static_cast<std::uint32_t>(N_));
+                if (multi_)
+                    AllocateAdjoints<Tag_>(node, first, second, third);
+                if constexpr (N_ != 0)
+                    AllocateEdges<N_, Tag_>(node, first, second, third);
 #if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
                 if (liveNodes_ == 0) {
                     graphMulti_ = multi_;
@@ -214,7 +281,7 @@ namespace Dal::AAD {
     __attribute__((noinline))
 #endif
     inline TapNode_* Tape_::RecordNode<3>() {
-        return AllocateNode<3>();
+        return AllocateNode<3>(nullptr);
     }
 
 } // namespace Dal::AAD

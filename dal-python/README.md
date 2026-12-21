@@ -249,6 +249,30 @@ Ten matching [autocallable examples](examples/autocallables/README.md) cover
 snowball, Phoenix, coupon memory, airbag, capital protection, participation and
 two-asset worst-of contracts, with double prices and smoothed AAD derivatives.
 
+### Comparing first-order script Monte Carlo
+
+Run the [comparison script](examples/compare_aad.py) from the repository root
+with a fixed thread count. Examples 001, 002 (BS), 003, 013, 014, 017, 024,
+025, 030 and all ten autocallables support this command.
+
+```bash
+export DAL_NUM_THREADS=4
+python dal-python/examples/compare_aad.py dal-python/examples/001.european.py
+python dal-python/examples/compare_aad.py dal-python/examples/002.uoc.py 12 bs
+python dal-python/examples/compare_aad.py dal-python/examples/autocallables/010.worst_of_phoenix.py --paths 16384
+```
+
+The launcher accepts only the listed scripts in this checkout. It starts
+a fresh worker for each request because DAL reads `DAL_AAD_ENGINE` at first
+use. Each worker warms up once per contract and measures four
+calls to `MonteCarlo_ValueWithSettings`, including preparation. The table
+shows the median times for **requested** engines, PV and the largest
+absolute first-derivative difference. The price map omits backend metadata.
+For example, the GSR exercise policy in 024 cannot use whole-path JIT.
+See the [core examples](../dal-cpp/examples/README.md#comparing-first-order-monte-carlo)
+for execution diagnostics. Run the individual scripts directly for their
+original results, including any selected second derivatives.
+
 ### Basic Pricing Example
 
 ```python
@@ -733,9 +757,13 @@ unless RQMC replicates are enabled.
 Ordinary scripts without `EXERCISE` skip simulation and return an empty
 `exercise_events` list. The
 [early-exercise example](examples/013.exercise_bermudan.py) prices the
-Bermudan and weekly-exercise puts and reads the diagnostic. The example runs
-3 x 2^18-path LSMC valuations by default; set `DAL_EXAMPLE_NPATHS` to a
-smaller path count for a quicker smoke run.
+Bermudan and weekly-exercise puts and reads the diagnostic. Each process
+runs three LSMC price valuations and 15 first-order LSMC valuations
+(one warm-up and four timed calls for each of three exercise schedules).
+The default is 2^18 pricing paths per valuation. The terminal payment
+and the 4,096-path diagnostic run separately. The comparison launcher
+runs this workload once per engine. Set `DAL_EXAMPLE_NPATHS=4096` for a
+quicker smoke run.
 
 - **Describe** uses `dal.script-amc-product/1` for physical stream contracts.
   For ordinary event scripts, `dal.script-product/2` reports
@@ -1285,6 +1313,7 @@ uv run --no-sync python -c "import dal; print(dal.__version__)"
 ## License
 
 MIT License. See the repository [LICENSE](https://github.com/wegamekinglc/Derivatives-Algorithms-Lib/blob/master/LICENSE).
+Wheels carry the [DAL](LICENSE) and [Xbyak](Xbyak.txt) notices in their `.dist-info/licenses/` directory.
 
 ## Contributing
 

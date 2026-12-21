@@ -123,9 +123,11 @@ rng_perf --sobol-profile 366 8192 fast 1
 
 Structure mode needs no profiling build. It scans the initialized prefix and
 each completed payoff graph before reverse, then checks price and every risk
-against the ordinary request. Its request `wall_ns` is zero; this mode is not a
-throughput measurement. It reports nodes, edges, zero-argument leaves and
-live/occupied/allocated tape payload. Known risk-input roots and the shared
+against the ordinary request. Its request `wall_ns` is zero. The `edges` field
+counts logical dependencies. The `stored_edges` field counts separate edge
+slots because the node itself holds inline operands. For these scalar graphs,
+`tape_live_bytes = nodes × node_bytes + stored_edges × edge_bytes`. The report
+also includes occupied and allocated bytes. Known risk-input roots and the shared
 payoff-zero root are counted separately. Remaining zero-argument nodes are
 `constant_leaf_candidates`: this includes transient initialization and random
 draw constants, without a reachability or removability claim. Reverse-operator

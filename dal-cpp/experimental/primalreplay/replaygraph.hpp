@@ -136,6 +136,7 @@ namespace Dal::ReplayStudy {
         [[nodiscard]] uint64_t Generation() const { return generation_; }
         [[nodiscard]] uint64_t SuffixEpoch() const { return suffixEpoch_; }
         [[nodiscard]] size_t Size() const { return nodes_.size(); }
+        [[nodiscard]] const std::vector<Node_>& Nodes() const { return nodes_; }
         [[nodiscard]] size_t Prefix() const { return prefix_; }
         [[nodiscard]] bool Ready() const { return ready_; }
         [[nodiscard]] size_t OccupiedBytes() const { return nodes_.size() * sizeof(Node_) + states_.size() * sizeof(State_); }

@@ -65,7 +65,7 @@ to compare the results in input order.
 
 ## Quote adjoints
 
-Call `Fit` before starting a recording. It uses AADET to compute the
+Call `Fit` before starting a recording. It uses AAD to compute the
 Jacobian $J$ of model par spreads with respect to fitted forwards $f$.
 For a trade with fixed contractual spread, its market quote adjoints
 solve $J^T g_q = g_f$, where $g_f$ is the PV gradient with respect to $f$.

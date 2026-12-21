@@ -92,25 +92,18 @@ See [the financial contract](../docs/methodology/aad/european-pde-risk.md#owning
 
 ## Examples
 
-The [market F/D example](examples/market_iv_local_vol/) uses target, CTest and
-installed name `market_iv_local_vol_public`. It runs the public model factory,
-valuation and inspection on the same core fixture as the separate
-`dal_market_iv_local_vol_example` program.
-
-Facade examples live in `examples/`, link `DAL::public`, and are enabled by
-`DAL_PUBLIC_BUILD_EXAMPLES` when `DAL_BUILD_PUBLIC` is on. Each directory below
-contains a program whose build target, CTest name and installed executable name
-match the directory name, except the owning PDE risk example described below.
-
-The [owning early-exercise risk example](examples/early_exercise_pde_risk/)
-uses target/CTest/installed name `early_exercise_pde_risk_public`, separate
-from the core `early_exercise_pde_risk` program. It shows Bermudan/American
-full-risk tables and a boundary PARTIAL result with per-row availability.
+Facade examples live in `examples/` and link `DAL::public`. In the workspace,
+enable both `DAL_BUILD_PUBLIC` and `DAL_PUBLIC_BUILD_EXAMPLES`. Each program
+name below is its build target, CTest entry and installed executable name.
+For the three names ending in `_public`, the linked source directory omits
+that suffix.
 
 | Program                                                                    | Shows                                                                          |
 |----------------------------------------------------------------------------|--------------------------------------------------------------------------------|
 | [aad_public_risk](examples/aad_public_risk/)                               | Owning weighted-risk results and reporting coordinates                         |
-| [valuation_lab_public](examples/valuation_lab/)                            | Ten [valuation examples (中文)](../docs/valuation-examples.zh-CN.md) with Python and Excel checks |
+| [early_exercise_pde_risk_public](examples/early_exercise_pde_risk/)        | Bermudan/American risks and a PARTIAL result with per-row availability         |
+| [market_iv_local_vol_public](examples/market_iv_local_vol/)                | Public market F/D model construction, valuation and inspection                 |
+| [valuation_lab_public](examples/valuation_lab/)                            | Ten valuation scenarios with Python and Excel checks                           |
 | [script_calibration](examples/script_calibration/)                         | Deposit calibration, fixed coupon pricing and explicit parameter rebinding     |
 | [script_curve_quote_risk](examples/script_curve_quote_risk/)               | Explicit snapshot admission, fixed-contract Price/raw/DV01 and owning failures |
 | [compounded_ois_script](examples/compounded_ois_script/)                   | Mixed historical/future OIS, explicit holiday, delayed payment and native AAD  |
@@ -120,6 +113,11 @@ full-risk tables and a boundary PARTIAL result with per-row availability.
 | [xccy_script_calibration](examples/xccy_script_calibration/)               | Direct XCCY source cashflows fitted by the staged curve calibrator             |
 | [xccy_script_monte_carlo](examples/xccy_script_monte_carlo/)               | Same-source stochastic XCCY fit, phased MC and a raw spot partial              |
 | [xccy_script_monte_carlo_basket](examples/xccy_script_monte_carlo_basket/) | Prepared mixed-mapping basket, covariance, owning partials and JSON            |
+
+The market F/D program uses the same fixture as the separate core
+`dal_market_iv_local_vol_example`. The core PDE risk program builds as
+`early_exercise_pde_risk`. The [valuation guide (中文)](../docs/valuation-examples.zh-CN.md)
+shows how to run individual scenarios and compare them with Python and Excel.
 
 From the repository root, build and run the deterministic curve examples:
 
@@ -138,6 +136,13 @@ budgets demonstrate interfaces; they do not establish full numerical acceptance
 or calibrated quote risk. See the [script calibration guide](../docs/methodology/script_calibration_contract.md)
 for supported execution modes and statistical limits, and the
 [native AAD guide](../docs/methodology/aad/examples.md#public-facade-and-owning-results) for the risk example.
+
+`aad_public_risk` and `valuation_lab_public policy` also run a
+[first-order comparison](../dal-cpp/examples/README.md#comparing-first-order-monte-carlo)
+on the same product and model handles. Rows marked `core MC` time the core
+simulation and identify the executed backend via `SimResults_::aad_`.
+The facade's price map exposes PV and derivatives only. The programs
+cross-check the core delta against the corresponding facade result.
 The [core examples](../dal-cpp/examples/README.md) retain their locations and
 depend only on `DAL::cpp`.
 
@@ -178,11 +183,27 @@ separate owning evaluation from frozen tables and existing source; initial
 schedule/source construction is outside that timer. See
 [timing and memory limits](benchmarks/README.md).
 
-The existing `ScriptApiConsumer` and `ScriptSettingsExample` CTests exercise
-legacy/typed calls and the settings example. Standalone public tests against
-installed core require Google Test, RapidJSON, and matching core curve-fixture
-headers; these dependencies are private to tests and omitted when tests are
-disabled. See [standalone setup](../docs/installation.md#standalone-public-facade-and-test-dependencies).
+Public tests register `ScriptApiConsumer` for legacy and typed calls.
+Core examples register `ScriptSettingsExample` independently.
+
+### Standalone builds
+
+Building the facade against a matching installed `DAL::cpp` always requires
+RapidJSON. `DAL_PUBLIC_RAPIDJSON_INCLUDE_DIR` must point to the directory
+containing `rapidjson/document.h`.
+
+- **`DAL_PUBLIC_BUILD_TESTS=OFF`** — With those dependencies, you can build
+  the library from a copy of `dal-public/` alone. Leave examples and benchmarks
+  off. CMake skips Google Test, test fixtures and repository test scripts.
+- **`DAL_PUBLIC_BUILD_TESTS=ON` (default)** — Use a full checkout and supply
+  Google Test. The tests look up RapidJSON separately through
+  `DAL_PUBLIC_TEST_RAPIDJSON_INCLUDE_DIR`, which can point to the same headers.
+  They also use core curve and script fixtures, the quote-risk fixture source
+  and script observer headers. Relative paths to the
+  [basket fixture](../dal-cpp/tests/script/xccymcbasketfixture.hpp) and
+  [boundary test](../tests/binding-boundary/run.cmake) require the repository layout.
+
+See the [standalone commands and CMake variables](../docs/installation.md#standalone-public-facade-and-test-dependencies).
 
 ## Bindings
 

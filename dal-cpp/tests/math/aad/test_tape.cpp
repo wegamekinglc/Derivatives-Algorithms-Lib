@@ -2,17 +2,20 @@
 // Created by wegam on 2026/5/2.
 //
 
-#include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
-#include <limits>
-#include <dal/platform/platform.hpp>
+#include <cstdint>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/native.hpp>
+#include <dal/platform/platform.hpp>
+#include <gtest/gtest.h>
+#include <limits>
+#include <utility>
 
-using Dal::AAD::Number_;
-using Dal::AAD::Tape_;
 using Dal::AAD::Adjoint;
+using Dal::AAD::Number_;
 using Dal::AAD::PutOnTape;
+using Dal::AAD::Tape_;
 
 TEST(AADTapeTest, TestPropagateToMark) {
     auto* tape = Dal::AAD::Tape();
@@ -61,6 +64,25 @@ TEST(AADTapeTest, TestMultipleMarkCycles) {
     Clear(*tape);
 }
 
+TEST(AADTapeTest, TestUnbudgetedClearKeepsNewestNodeBlockEvenAfterRewind) {
+    Tape_ tape(false);
+    for (size_t i = 0; i < 2 * Dal::AAD::BLOCK_SIZE; ++i)
+        tape.RecordNode<0>();
+    auto* newest = tape.RecordNode<1>();
+    newest->Adjoint() = 19.0;
+    const auto address = reinterpret_cast<std::uintptr_t>(newest);
+    Mark(tape);
+    Rewind(tape);
+    Clear(tape);
+    ASSERT_EQ(tape.nodes_.AllocatedBlocks(), 1U);
+    ASSERT_TRUE(tape.nodes_.Mark() == tape.nodes_.Begin());
+    auto* node = tape.RecordNode<0>();
+    ASSERT_EQ(reinterpret_cast<std::uintptr_t>(node), address);
+    ASSERT_EQ(node->Adjoint(), 0.0);
+    ASSERT_EQ(node->NumArguments(), 0U);
+    ASSERT_EQ(node->StoredEdges(), 0U);
+}
+
 TEST(AADTapeTest, TestRepeatedClearAndRecord) {
     auto* tape = Dal::AAD::Tape();
 
@@ -74,6 +96,38 @@ TEST(AADTapeTest, TestRepeatedClearAndRecord) {
         PropagateToMark(*tape);
         ASSERT_NEAR(Adjoint(x), 2.0, 1e-10);
     }
+    Clear(*tape);
+}
+
+TEST(AADTapeTest, TestModeGuardTransfersRestorationAndResetsOnlyOnce) {
+    auto& tape = *Dal::AAD::Tape();
+    Clear(tape);
+    const auto outer = Dal::AAD::SetNumResultsForAAD(true, 3);
+    auto inner = Dal::AAD::SetNumResultsForAAD(true, 8);
+    auto owner = std::move(inner);
+    inner.reset();
+    ASSERT_TRUE(tape.multi_);
+    ASSERT_EQ(tape.numAdj_, 8U);
+    owner.reset();
+    ASSERT_TRUE(tape.multi_);
+    ASSERT_EQ(tape.numAdj_, 3U);
+    const auto scalar = Dal::AAD::SetNumResultsForAAD(false, 1);
+    owner.reset();
+    ASSERT_FALSE(tape.multi_);
+    ASSERT_EQ(tape.numAdj_, 1U);
+}
+
+TEST(AADTapeTest, TestModeGuardRestoresCallerAfterException) {
+    auto& tape = *Dal::AAD::Tape();
+    Clear(tape);
+    const auto outer = Dal::AAD::SetNumResultsForAAD(true, 4);
+    const auto selectInvalidWidth = [] {
+        const auto scalar = Dal::AAD::SetNumResultsForAAD(false, 1);
+        const auto invalid = Dal::AAD::SetNumResultsForAAD(true, 0);
+    };
+    ASSERT_THROW(selectInvalidWidth(), Dal::Exception_);
+    ASSERT_TRUE(tape.multi_);
+    ASSERT_EQ(tape.numAdj_, 4U);
 }
 
 TEST(AADTapeTest, TestModeChangeRejectsLiveNodes) {
@@ -110,6 +164,70 @@ TEST(AADTapeTest, TestZeroAdjointsAcrossFullBlocksAndPartialTail) {
                     ASSERT_DOUBLE_EQ(node.Adjoint(channel), 0.0);
         }
     }
+}
+
+TEST(AADTapeTest, TestEightLaneAdjointsStayCacheLineAlignedAcrossBlocksAndRewind) {
+    Tape_ tape(false);
+    tape.multi_ = true;
+    tape.numAdj_ = 8;
+    const auto rows = tape.adjointsMulti_.CapacitySlots() / tape.numAdj_;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i <= rows; ++i) {
+            auto* node = tape.RecordNode<0>();
+            ASSERT_EQ(reinterpret_cast<std::uintptr_t>(&node->Adjoint(0)) % 64, 0U);
+            ASSERT_EQ(node->Adjoint(7), 0.0);
+            node->Adjoint(7) = 1.0;
+        }
+        ASSERT_EQ(tape.adjointsMulti_.AllocatedBlocks(), 2U);
+        Rewind(tape);
+    }
+}
+
+TEST(AADTapeTest, TestMaximumWidthPreservesAllLanesAcrossSweeps) {
+    auto& tape = *Dal::AAD::Tape();
+    Clear(tape);
+    constexpr size_t width = 32768;
+    const auto mode = Dal::AAD::SetNumResultsForAAD(true, width);
+    Number_ x = 3.0;
+    NewRecording(tape);
+    Number_ root = x * x;
+    for (const auto* name : {"JIT", "AADET"}) {
+        const Dal::AAD::EngineScope_ engine(name);
+        ZeroAdjoints(tape);
+        for (size_t i = 0; i < width; ++i)
+            Dal::AAD::NativeOperations_::SetSeed(root, i + 1.0, i);
+        PropagateToStart(tape);
+        for (size_t i = 0; i < width; ++i) {
+            ASSERT_DOUBLE_EQ(Dal::AAD::NativeOperations_::ReadAdjoint(x, i), 6.0 * (i + 1.0));
+            ASSERT_EQ(Dal::AAD::NativeOperations_::ReadAdjoint(root, i), 0.0);
+        }
+    }
+    Clear(tape);
+}
+
+TEST(AADTapeTest, TestClearEightLanesStopsAtRewoundCursor) {
+    Tape_ tape(false);
+    tape.multi_ = true;
+    tape.numAdj_ = 8;
+    for (size_t i = 0; i < Dal::AAD::ADJ_SIZE / tape.numAdj_ + 3; ++i) {
+        auto* node = tape.RecordNode<0>();
+        node->Adjoint() = -1.0;
+        std::fill_n(&node->Adjoint(0), tape.numAdj_, -0.0);
+        node->Adjoint(7) = 4.0;
+    }
+    Mark(tape);
+    auto* unused = &tape.RecordNode<0>()->Adjoint(0);
+    unused[0] = 17.0;
+    RewindToMark(tape);
+    ZeroAdjoints(tape);
+    for (auto& node : tape.nodes_) {
+        ASSERT_EQ(node.Adjoint(), 0.0);
+        for (size_t lane = 0; lane < tape.numAdj_; ++lane) {
+            ASSERT_EQ(node.Adjoint(lane), 0.0);
+            ASSERT_FALSE(std::signbit(node.Adjoint(lane)));
+        }
+    }
+    ASSERT_EQ(unused[0], 17.0);
 }
 
 TEST(AADTapeTest, TestGradientCapacityGrowsAfterSeeding) {
@@ -155,24 +273,20 @@ namespace {
                 tape->nodes_.EmplaceBack(0);
 #endif
         } else if (stream == 1) {
-            tape->ders_.EmplaceBackMulti<Dal::AAD::DATA_SIZE - 2>();
-        } else if (stream == 2) {
-            tape->argPtrs_.EmplaceBackMulti<Dal::AAD::DATA_SIZE - 2>();
+            tape->edges_.EmplaceBackMulti<Dal::AAD::DATA_SIZE - 2>();
         } else {
-            tape->adjointsMulti_.EmplaceBackMulti<Dal::AAD::ADJ_SIZE - 2>();
+            tape->adjointsMulti_.EmplaceBackMulti<Dal::AAD::ADJ_BLOCK_SIZE - 2>();
         }
     }
 
     void CheckThreeInputAllocation(Tape_* tape) {
         auto* node = tape->RecordNode<3>();
         double gradients[3][3] = {};
-        auto derivatives = std::prev(tape->ders_.End(), 3);
-        auto pointers = std::prev(tape->argPtrs_.End(), 3);
+        auto edge = std::prev(tape->edges_.End(), 3);
         for (int input = 0; input != 3; ++input) {
-            *derivatives = input + 2.0;
-            *pointers = gradients[input];
-            ++derivatives;
-            ++pointers;
+            edge->derivative_ = input + 2.0;
+            edge->destination_ = gradients[input];
+            ++edge;
             ASSERT_DOUBLE_EQ(node->Adjoint(input), 0.0);
             node->Adjoint(input) = input + 1.0;
         }
@@ -234,7 +348,7 @@ TEST(AADTapeTest, TestThreeInputMultipleResultsAndAliasedOperands) {
 }
 
 TEST(AADTapeTest, TestThreeInputIndependentAllocationRolloverAndReuse) {
-    for (int stream = 0; stream != 4; ++stream) {
+    for (int stream = 0; stream != 3; ++stream) {
         SCOPED_TRACE(stream);
         Tape_ tape;
         tape.multi_ = true;
@@ -258,28 +372,51 @@ TEST(AADTapeTest, TestThreeInputIndependentAllocationRolloverAndReuse) {
 TEST(AADTapeTest, TestCallerOwnedTapeRetainsGenericArities) {
     Tape_ tape;
     tape.RecordNode<0>();
-    ASSERT_EQ(tape.ders_.Size(), 0);
-    ASSERT_EQ(tape.argPtrs_.Size(), 0);
+    ASSERT_EQ(tape.edges_.Size(), 0);
     ASSERT_EQ(tape.adjointsMulti_.Size(), 0);
     tape.RecordNode<1>();
     tape.RecordNode<3>();
     auto* node = tape.RecordNode<5>();
     ASSERT_EQ(tape.nodes_.Size(), 4);
-    ASSERT_EQ(tape.ders_.Size(), 9);
-    ASSERT_EQ(tape.argPtrs_.Size(), 9);
+    ASSERT_EQ(tape.edges_.Size(), 9);
     double gradients[5] = {};
-    auto derivatives = std::prev(tape.ders_.End(), 5);
-    auto pointers = std::prev(tape.argPtrs_.End(), 5);
+    auto edge = std::prev(tape.edges_.End(), 5);
     for (int input = 0; input != 5; ++input) {
-        *derivatives = input + 1.0;
-        *pointers = &gradients[input];
-        ++derivatives;
-        ++pointers;
+        edge->derivative_ = input + 1.0;
+        edge->destination_ = &gradients[input];
+        ++edge;
     }
     node->Adjoint() = 2.0;
     node->PropagateOne();
     for (int input = 0; input != 5; ++input)
         ASSERT_DOUBLE_EQ(gradients[input], 2.0 * (input + 1.0));
+}
+
+TEST(AADTapeTest, TestWideRawArityRetainsContiguousEdgesAcrossRewind) {
+    Tape_ tape;
+    constexpr size_t WIDTH = 65536;
+    auto* input = tape.RecordNode<0>();
+    tape.edges_.EmplaceBackMulti<Dal::AAD::DATA_SIZE>();
+    Mark(tape);
+    tape.edges_.EmplaceBack();
+    RewindToMark(tape);
+    for (const auto* engine : {"AADET", "JIT"}) {
+        const Dal::AAD::EngineScope_ scope(engine);
+        auto* result = tape.RecordNode<WIDTH>();
+        auto first = std::prev(tape.edges_.End(), WIDTH);
+        ASSERT_TRUE(first == tape.edges_.Mark());
+        ASSERT_EQ(result->StoredEdges(), WIDTH);
+        for (size_t i = 0; i < WIDTH; ++i) {
+            auto& edge = (&*first)[i];
+            edge.destination_ = &input->Adjoint();
+            edge.derivative_ = 0.5;
+        }
+        input->Adjoint() = 0.0;
+        result->Adjoint() = 2.0;
+        PropagateToMark(tape);
+        ASSERT_EQ(input->Adjoint(), static_cast<double>(WIDTH));
+        RewindToMark(tape);
+    }
 }
 
 TEST(AADTapeTest, TestSingleVectorLanePreservesScalarAndSkipsZeroSeed) {
@@ -289,17 +426,17 @@ TEST(AADTapeTest, TestSingleVectorLanePreservesScalarAndSkipsZeroSeed) {
     auto* result = tape.RecordNode<3>();
     input->Adjoint() = 7.0;
     result->Adjoint() = 9.0;
-    auto derivatives = tape.ders_.Begin();
-    for (auto& target : tape.argPtrs_)
-        target = &input->Adjoint(0);
-    *derivatives = 3.0;
-    *++derivatives = -1.0;
-    *++derivatives = 2.0;
+    auto edge = tape.edges_.Begin();
+    for (auto& inputEdge : tape.edges_)
+        inputEdge.destination_ = &input->Adjoint(0);
+    edge->derivative_ = 3.0;
+    (++edge)->derivative_ = -1.0;
+    (++edge)->derivative_ = 2.0;
     result->Adjoint(0) = 2.0;
     PropagateToStart(tape);
     ASSERT_DOUBLE_EQ(input->Adjoint(0), 8.0);
     ASSERT_DOUBLE_EQ(result->Adjoint(0), 0.0);
-    *derivatives = std::numeric_limits<double>::infinity();
+    edge->derivative_ = std::numeric_limits<double>::infinity();
     result->Adjoint(0) = -0.0;
     PropagateToStart(tape);
     ASSERT_DOUBLE_EQ(input->Adjoint(0), 8.0);

@@ -8,6 +8,8 @@ For a complete build and run, start with the
 
 ## Core Concepts and Runtime
 
+- [JIT and AADET engines](engines.md) covers selection, native kernels,
+  execution diagnostics and paired performance measurements.
 - [Reverse-mode differentiation](reverse-mode.md) explains the computational
   graph, adjoint seeds and the chain rule.
 - [Native numbers and adjoint operations](native-operations.md) covers

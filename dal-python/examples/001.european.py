@@ -1,4 +1,5 @@
 from dal import *
+from compare_aad import first_order
 
 today = Date_(2022, 9, 15)
 EvaluationDate_Set(today)
@@ -20,6 +21,7 @@ events = [f"{strike}", f"call pays MAX(spot() - STRIKE, 0.0)"]
 product = Product_New(event_dates, events)
 model = BSModelData_New(spot, vol, rate, div)
 
+first_order("European call", product, model, n_paths, smooth=0.25)
 res = MonteCarlo_ValueWithSettings(
     product,
     model,

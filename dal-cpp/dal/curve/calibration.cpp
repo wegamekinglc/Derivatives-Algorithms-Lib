@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <dal/curve/calibration.hpp>
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveblock.hpp>
 #include <dal/curve/curveparameterization.hpp>
+#include <dal/curve/detail/swapgraph.hpp>
 #include <dal/curve/piecewiseconstant.hpp>
 #include <dal/curve/piecewiselinear.hpp>
 #include <dal/curve/quoteriskmapping.hpp>
@@ -17,7 +19,11 @@
 #include <dal/curve/ycimp.hpp>
 #include <dal/curve/yclogdf.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/detail/tapejit.hpp>
+#include <dal/math/aad/jitrecord.hpp>
+#include <dal/math/aad/profiling.hpp>
 #include <dal/math/aad/recording.hpp>
+#include <dal/math/bufferallocation.hpp>
 #include <dal/math/matrix/banded.hpp>
 #include <dal/math/matrix/matrixarithmetic.hpp>
 #include <dal/math/matrix/squarematrix.hpp>
@@ -290,6 +296,87 @@ namespace Dal {
             return rates;
         }
 
+        bool AllFinite(const Vector_<>& values) {
+            return std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); });
+        }
+
+        std::vector<AAD::Jit::Pack_>& CompiledSwapWorkspace(size_t packs) {
+            thread_local std::vector<AAD::Jit::Pack_> workspace;
+            if (workspace.size() < packs)
+                workspace.resize(packs);
+            return workspace;
+        }
+
+        std::optional<AAD::Jit::Kernel_>
+        CompileSwapKernel(const CurveDefinition_& definition, const Handle_<DiscountCurve_>& baseCurve, const Tape::SwapGraph_& swapGraph) {
+            if (swapGraph.outputs_.empty())
+                return std::nullopt;
+            const int parameterCount = BuildCurveParameterLayout(definition).parameterCount_;
+            try {
+                const auto start = std::chrono::steady_clock::now();
+                AAD::Jit::RecordScope_ scope;
+                Vector_<AAD::Jit::RecordNumber_> parameters(parameterCount);
+                for (int i = 0; i < parameterCount; ++i)
+                    parameters[i] = scope.MarkInput(0.0);
+                const auto dc = BuildDiscountCurveUniqueT<AAD::Jit::RecordNumber_>(definition, parameters, baseCurve);
+                const auto evaluated = swapGraph.EvaluateSwapRates(*dc);
+                for (const auto& rate : evaluated.swapRates_)
+                    scope.MarkOutput(rate);
+                for (const auto& annuity : evaluated.annuities_)
+                    scope.MarkOutput(annuity);
+                auto kernel = scope.Compile();
+                if (!kernel.cacheHit_)
+                    AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                return kernel;
+            } catch (const AAD::Jit::Unsupported_&) {
+                return std::nullopt;
+            }
+        }
+
+        bool RunCompiledSwapForward(const AAD::Jit::Kernel_& kernel, const Vector_<>& x, size_t swapCount, std::vector<AAD::Jit::Pack_>* workspace) {
+            for (size_t i = 0; i < x.size(); ++i)
+                (*workspace)[i].fill(x[i]);
+            kernel.Prepare(workspace->data());
+            kernel.Forward(workspace->data());
+            for (size_t i = 0; i < swapCount; ++i) {
+                const double annuity = (*workspace)[kernel.outputs_[swapCount + i]][0];
+                const double rate = (*workspace)[kernel.outputs_[i]][0];
+                if (!std::isfinite(annuity) || !std::isfinite(rate))
+                    return false;
+                REQUIRE(annuity > 0.0, "Swap pricing requires positive fixed-leg annuity");
+            }
+            return true;
+        }
+
+        void CopyCompiledJacobianBatch(
+            const AAD::Jit::Kernel_& kernel, const std::vector<AAD::Jit::Pack_>& space, size_t row, size_t lanes, size_t cols, Matrix_<>* jacobian) {
+            for (size_t col = 0; col < cols; ++col) {
+                const auto& grad = space[kernel.primalPacks_ + col];
+                for (size_t lane = 0; lane < lanes; ++lane)
+                    (*jacobian)(static_cast<int>(row + lane), static_cast<int>(col)) = grad[lane];
+            }
+        }
+
+        std::unique_ptr<XCurveJacobian_> RunCompiledSwapJacobian(const AAD::Jit::Kernel_& kernel, const Vector_<>& x, size_t swapCount) {
+            auto& space = CompiledSwapWorkspace(kernel.workspacePacks_);
+            if (!RunCompiledSwapForward(kernel, x, swapCount, &space))
+                return nullptr;
+            Matrix_<> jacobian(static_cast<int>(swapCount), static_cast<int>(x.size()), 0.0);
+            constexpr size_t LANES = 4;
+            for (size_t row = 0; row < swapCount; row += LANES) {
+                const size_t lanes = std::min(LANES, swapCount - row);
+                kernel.ClearSeeds(space.data());
+                for (size_t lane = 0; lane < lanes; ++lane)
+                    space[kernel.outputSeeds_[row + lane]][lane] = 1.0;
+                kernel.ClearAdjoints(space.data());
+                kernel.Reverse(space.data());
+                AAD::Jit::CountSweep(true);
+                CopyCompiledJacobianBatch(kernel, space, row, lanes, x.size(), &jacobian);
+            }
+            Tape::SwapGraph_::CountEvaluation();
+            return std::make_unique<XCurveJacobian_>(std::move(jacobian));
+        }
+
         class YieldCurveCalibrationFunc_ : public Underdetermined::Function_ {
             // Cached eligibility avoids re-evaluating the expensive per-instrument predicate every solver iteration.
 
@@ -300,6 +387,8 @@ namespace Dal {
             Vector_<Handle_<YCInstrument_>> instruments_;
             Vector_<Handle_<YCInstrument_::Rate_>> rates_;
             AnalyticRates_* analyticRates_;
+            Tape::SwapGraph_ swapGraph_;
+            std::optional<AAD::Jit::Kernel_> compiledSwapKernel_;
             Vector_<> marketRates_;
             std::map<CollateralType_, Handle_<DiscountCurve_>> discountCurves_;
             std::map<PeriodLength_, Handle_<DiscountCurve_>> forwardCurves_;
@@ -311,6 +400,15 @@ namespace Dal {
             CurveJacobianMode_ jacobianMode_;
             double bumpSize_;
             AnalyticEligibility_ analyticEligibility_ = AnalyticEligibility_::Value_::UNKNOWN;
+
+            [[nodiscard]] bool CanBuildSwapGraph() const {
+                return Eligible() && !baseCurve_ && rates_.size() >= 2 && AAD::CaptureEngine().jit_ && AAD::JitAvailable();
+            }
+
+            [[nodiscard]] bool CanUseCompiledSwapKernel(size_t inputSize) const {
+                return compiledSwapKernel_.has_value() && compiledSwapKernel_->activeInputs_ == inputSize && AAD::CaptureEngine().jit_ &&
+                       !AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_ && !Detail::CurrentBufferBudget();
+            }
 
         public:
             YieldCurveCalibrationFunc_(const String_& ccy,
@@ -347,13 +445,28 @@ namespace Dal {
                 if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC)
                     analyticEligibility_ =
                         EligibleForAnalyticJacobian() ? AnalyticEligibility_::Value_::ELIGIBLE : AnalyticEligibility_::Value_::INELIGIBLE;
+                if (CanBuildSwapGraph()) {
+                    swapGraph_ = Tape::SwapGraph_::Build(rates_, targetCollateral_);
+                    compiledSwapKernel_ = CompileSwapKernel(definition_, baseCurve_, swapGraph_);
+                }
             }
 
             // Exact quote-risk diagnostics need the oracle bump; approximate solves retain their historical linearization.
             [[nodiscard]] double BumpSize() const override { return bumpSize_; }
 
             [[nodiscard]] Vector_<> F(const Vector_<>& x) const override {
+                if (CanUseCompiledSwapKernel(x.size()) && AllFinite(x)) {
+                    auto& space = CompiledSwapWorkspace(compiledSwapKernel_->workspacePacks_);
+                    if (RunCompiledSwapForward(*compiledSwapKernel_, x, swapGraph_.outputs_.size(), &space)) {
+                        Vector_<> result(swapGraph_.outputs_.size());
+                        for (size_t i = 0; i < swapGraph_.outputs_.size(); ++i)
+                            result[i] = space[compiledSwapKernel_->outputs_[i]][0] - marketRates_[i];
+                        return result;
+                    }
+                }
                 Handle_<DiscountCurve_> dc(BuildDiscountCurveUniqueT<double>(definition_, x, baseCurve_).release());
+                if (!swapGraph_.outputs_.empty())
+                    return swapGraph_.Evaluate(*dc, marketRates_);
                 CurveBlock_ yc = YieldCurveWith(dc);
 
                 Vector_<> result(instruments_.size());
@@ -406,11 +519,17 @@ namespace Dal {
             static_cast<void>(f); // the residual values themselves are unused; we recompute on the tape
             const CurveParameterLayout_ layout = BuildCurveParameterLayout(definition_);
             REQUIRE(static_cast<int>(x.size()) == layout.parameterCount_, "AnalyticJacobian: x vector length must equal the curve parameter count");
+            if (CanUseCompiledSwapKernel(x.size()) && AllFinite(x)) {
+                if (auto compiled = RunCompiledSwapJacobian(*compiledSwapKernel_, x, swapGraph_.outputs_.size()))
+                    return compiled;
+            }
             // The solve owns the schedules. An initial fit without diagnostics never needs them.
-            if (analyticRates_->empty())
+            if (swapGraph_.outputs_.empty() && analyticRates_->empty())
                 *analyticRates_ = PrepareAnalyticRates(instruments_);
             return TapeResidualJacobian(x, [&](const Vector_<Dal::AAD::Number_>& parameters) {
                 auto dc = BuildDiscountCurveUniqueT<Dal::AAD::Number_>(definition_, parameters, baseCurve_);
+                if (!swapGraph_.outputs_.empty())
+                    return swapGraph_.Evaluate(*dc, marketRates_);
                 Tape::YCCtx_<Dal::AAD::Number_> ctx(*dc);
 
                 const int nRows = static_cast<int>(instruments_.size());

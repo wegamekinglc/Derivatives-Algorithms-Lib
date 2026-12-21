@@ -12,6 +12,16 @@
 #endif
 
 namespace Dal {
+    DAL_EXCEL_TEST_API void LocalVolSurfaceData_New(
+        const String_& name, const Vector_<>& spots, const Vector_<>& times, const Matrix_<>& vols, Handle_<LocalVolSurfaceData_>* surface);
+    DAL_EXCEL_TEST_API void BSLocalVolModelData_New(const String_& name,
+                                                    const String_& index,
+                                                    const String_& currency,
+                                                    const String_& factor,
+                                                    const Handle_<ModelData_>& bs,
+                                                    const Handle_<LocalVolSurfaceData_>& surface,
+                                                    double maxStep,
+                                                    Handle_<ModelData_>* model);
     DAL_EXCEL_TEST_API void GSRLeverageData_New(
         const String_& name, const Vector_<>& rateShifts, const Vector_<>& times, const Matrix_<>& values, Handle_<GSRLeverageData_>* leverage);
     DAL_EXCEL_TEST_API void GSRSLVModelData_New(const String_& name,

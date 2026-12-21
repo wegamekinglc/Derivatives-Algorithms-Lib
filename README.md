@@ -39,7 +39,7 @@ Benchmark failures do not block pull-request or push CI.
 | Ubuntu (`ubuntu-latest`)   | Clang 20 | ✓          |
 | Windows (`windows-latest`) | MSVC     | ✓          |
 
-- The GCC 14 + AADet leg additionally runs gcov coverage, tracked by Coveralls.
+- The GCC 14 native AAD leg additionally runs gcov coverage, tracked by Coveralls.
 - Windows legs additionally build the `dal-python` bindings and the `dal-excel` add-in.
 - Separate Linux jobs cover native diagnostic OFF/ON and Python bindings with
   generated-source verification, documentation integrity, a warning-clean
@@ -53,11 +53,14 @@ cd Derivatives-Algorithms-Lib
 bash build_linux.sh
 ```
 
-The Linux default builds/tests core and public C++, examples, and portable Excel
-binding tests when Google Test is available, and stages the install under
-`build/stage/Release-linux`; use `--full` for Python plus benchmarks. For the
-supported profiles, Windows workflow, Python bindings, and troubleshooting,
-see the **[installation guide](docs/installation.md)**.
+The Linux script builds the core and public C++ libraries and their examples,
+stages the install under `build/stage/Release-linux`, and runs CTest, including
+portable Excel binding tests when Google Test is available. Use `--full` to
+add Python bindings and core benchmarks. The script excludes example and
+benchmark tests from its CTest run. To run the examples separately, use
+`ctest --test-dir build/Release-linux -L examples --output-on-failure`.
+See the [installation guide](docs/installation.md) for other build profiles
+and platforms.
 
 ## Architecture
 
@@ -84,11 +87,12 @@ Core domains in `dal-cpp/dal/`:
 - **math/** — Interpolation, optimization, PDE solvers, random numbers, matrix ops
 - **math/aad/** — Built-in Automatic Adjoint Differentiation with scalar/vector adjoints
 - **curve/** — Yield curve construction, piecewise forward rates, calibration
+- **calibration/** — Market quotes, observations, validation and calibration reports
 - **script/** — Expression scripting engine for exotic payoffs, with tree-walk and compiled evaluation modes
 - **model/** — Financial models (Black-Scholes, GSR, Hybrid), local-volatility surfaces, and Dupire calibration
 - **time/** — Dates, calendars, schedules, and day-count bases
 - **protocol/**, **currency/**, **indice/** — Market/contract conventions, currency data, and index/fixing management
-- **risk/** — Risk report types and aggregation
+- **risk/** — Risk reports, aggregation and [bounded quote hedging](docs/yield-curves/quote-hedge.md)
 - **storage/** — Storable objects, archives, and repository integration
 - **concurrency/** — Thread pool for parallel Monte Carlo
 - **platform/**, **io/**, **string/**, **utilities/** — Infrastructure: configuration, host init, Excel I/O helpers, strings, dictionaries

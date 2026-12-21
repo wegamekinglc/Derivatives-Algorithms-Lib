@@ -36,7 +36,10 @@ can move the two fitted spreads in opposite directions.
 
 ## Set up the fit
 
-Use the [shared example dates and curve plans](../../dal-cpp/examples/curves/meetingmarket.hpp).
+The [shared example header](../../dal-cpp/examples/curves/meetingmarket.hpp)
+defines `DISCOUNT` and `SPREAD` in `Dal::MeetingExample`. The
+[joint fit program](../../dal-cpp/examples/curves/meeting_turn_fit/meeting_turn_fit.cpp)
+defines `PERIODS` and `QUOTES`, with the full precision used to reproduce the fit.
 Each [`EventRatePeriod_`](../../dal-cpp/dal/curve/eventcalibration.hpp)
 has a unique ID, a resolved start and end, and a flag for term projection.
 The overnight observations use the default `false`. A term observation
@@ -81,7 +84,7 @@ of a turn contributes no information about that turn.
 
 ## Verify the quote risk
 
-Register the decimal quotes with AADET, start recording and call
+Register the decimal quotes with AAD, start recording and call
 `plan.Record(&recording, quotes)`. It evaluates the log factors and
 records a single linear solve. For parameter gradient $g$, the reverse
 sweep solves $A^T y=g$. The sensitivity in USD per bp is

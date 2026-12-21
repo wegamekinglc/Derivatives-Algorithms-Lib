@@ -1,0 +1,148 @@
+# JIT and AADET engines
+
+DAL uses JIT by default for automatic differentiation. Both engines accept the
+same `AAD::Number_`, recording scopes, seed vectors and checkpoint operations.
+The engine setting is independent of a script's `compiled_` flag and of a
+curve solver's choice of analytic or bumped Jacobians.
+
+## Selecting an engine
+
+Set `DAL_AAD_ENGINE=AADET` before launching a C++, Python or Excel process to
+select AADET throughout DAL. The environment is read once at first use.
+The C++ process default and scoped override accept `JIT` and `AADET`
+case-insensitively.
+
+```cpp
+#include <dal/math/aad/engine.hpp>
+#include <dal/script/settings.hpp>
+
+void Configure() {
+    Dal::AAD::SetDefaultEngine("JIT");
+    {
+        const Dal::AAD::EngineScope_ useReference("AADET");
+        // Record, differentiate or calibrate within this scope.
+    }
+    Dal::Script::MonteCarloSettings_ simulation;
+    simulation.enableAad_ = true;
+    simulation.aadEngine_ = "AADET";
+}
+```
+
+`CurrentEngine()` reports the preference. Scopes nest, restore on exceptions
+and propagate to tasks submitted to the DAL pool. Independently created
+threads start from the process default. Set the default before launching
+concurrent work. Monte Carlo settings capture the current preference when
+created. A prepared product keeps that selection for replay. Rebuild clients
+that exchange settings or simulation results across binary boundaries.
+
+## Execution and limits
+
+- **Native reverse sweeps** use the live tape for arbitrary C++ computations.
+  JIT generates a scalar or vector reverse loop, specializing common widths
+  and using a variable-width kernel for the others. The scalar loop reads
+  [inline operands](tape-storage.md#native-tape-storage) directly from the
+  node and updates shared destinations in expression order. In a chain of
+  products with a trailing unit operand, the scalar loop can pass an
+  accumulated value to the preceding node in a register. It checks for
+  aliases and reverse-window boundaries before continuing. The 4-, 8- and
+  16-lane loops read [packed weights](tape-storage.md#native-tape-storage)
+  from a single edge slot for eligible updates. Nonfinite weights use a
+  per-lane zero check. The eight-lane loop tests both four-lane vectors
+  for a nonzero seed and reuses the loaded values for propagation.
+  Both signs of zero are inactive. For a packed update the eight-lane
+  loop can pass the accumulated adjoints to the preceding node in
+  registers. It stays within the current reverse range and reloads the
+  result if another operand also targets that node. Kernels are shared across
+  threads and read current local derivatives from the caller's tape. Every
+  new market point still runs the original calculation. Checkpoint ranges and
+  reverse events delimit sweeps. Implicit solvers and numerical pullbacks
+  retain their own algorithms. Segmented replay can omit additions of
+  constant zero cashflows. It keeps active zeroes and reverse-event outputs.
+- **Curve calibration** uses native reverse sweeps for analytic Jacobians.
+  For eligible single-curve swap strips with matching collateral and no base
+  curve, DAL builds a graph of distinct discount intervals and common leg
+  prefixes from the actual schedules. Each solver iteration evaluates that
+  graph at the new parameters. Only dates, accruals and dependencies survive
+  between iterations. Mixed instruments, projection routing, schedules with
+  no shared prefixes and strips above 32,768 coupons retain the original
+  residual evaluator.
+- **Second-order recordings** use a dual-adjoint kernel with checked large
+  sums. Extended-precision and shared-graph sweeps compile traversal and
+  operator dispatch while preserving C++ compensated arithmetic and retries.
+  Native reverse and second-order kernels each have a fixed 4 KiB code
+  buffer per compiled shape, independent of the number of nodes. After
+  emission DAL releases the assembler and makes the buffer read-only
+  and executable. Sweep statistics count the emitted instructions in bytes.
+- **Whole-path compilation** is an additional optimization for scalar
+  prepared, compiled scripts on Black–Scholes, two correlated equities
+  and Gaussian short-rate (GSR) models. GSR paths read step and bond
+  coefficients from the prepared model. The kernel advances all factors,
+  computes numeraires, discounts, floating and swap rates, and values
+  payments including delayed settlement. After reducing the path gradients,
+  DAL differentiates model initialization once to obtain the original market
+  risks. This keeps active tape objects out of parallel path evaluation.
+  Eligible single-state LSMC uses the same frozen base replay for both
+  policy modes. Retrained risk adds its policy bumps separately. Training
+  still runs on the original disjoint paths. Before emission, the compiler
+  simplifies the recorded graph by folding finite constants, eliminating
+  algebraic identities, hoisting market-only divisors into reciprocals
+  computed once during preparation, and sharing identical passive
+  subexpressions. The compiler tracks dependence on market inputs separately
+  from dependence on random draws. A correlated shock with fixed loadings
+  needs a forward value but no adjoint. Values used in reverse or checked
+  after execution keep their 32-byte aligned four-lane slots, while short-lived
+  forward intermediates stay in up to 10 AVX2 registers and inline literals
+  load from a RIP-relative constant pool. Identical market calculations that
+  stay live across batches can share a value while retaining their separate
+  gradient updates. Forward `exp` and `log` operations invoke shared AVX2+FMA
+  vector stubs that preserve live forward registers and fall back to scalar
+  `libm` evaluation for out-of-range or nonfinite lanes. The reverse sweep
+  uses up to 13 AVX2 registers for intermediate adjoints, reuses workspace
+  slots when more are live at once, and accumulates input gradients directly
+  across packed iterations. Each instruction stores 16-bit operand indices
+  and a double-precision literal. A process-shared 64-entry LRU cache keys
+  compiled kernels on the full graph, including literals and the locations
+  of model, division and branch checks.
+  Each worker binds market inputs once and evaluates the part of the graph
+  independent of the random draws. The path kernel reuses these values and
+  still differentiates through the market calculations. Workers generate
+  tiles of four-lane Sobol normal draws directly in structure-of-arrays
+  layout (allowing batched SIMD inverse-normal conversion across small path
+  dimensions) and invoke a unified batched kernel that loops over all packs
+  in the tile while checking model, denominator, branch and payoff guards
+  inline on all four lanes. Only live lanes in the final tail pack can
+  trigger fallback. Workers accumulate results locally in chunk order and
+  publish completed chunks for ordered reduction. The limits are 512 time
+  samples, 8,192 graph slots and 64 MiB of aggregate lane, tile and risk
+  storage.
+  The raw script API uses general sweeps to preserve the exact
+  summation order of direct batch collectors. Unsupported operations, other
+  models, branch guard failures and explicit profiling also use the general
+  recording path. A discarded attempt contributes no partial amounts to the
+  recomputation.
+
+Native emission requires a Linux or Windows x86-64 build (GCC, Clang or MSVC),
+AVX2 at runtime and permission to make generated code executable. Set
+`DAL_ENABLE_AAD_JIT=OFF` in CMake for a portable AADET build. If native code
+cannot be generated, AADET remains available. Explicit AADET skips compilation.
+Passive pricing, finite differences and hand-written analytical formulas keep
+their original implementations.
+
+## Observing execution
+
+`AAD::JitAvailable()` reports build and CPU support.
+`AAD::SweepStatistics()` returns cumulative counts on the **calling thread**
+for JIT and AADET reverse windows, generated code bytes and time spent
+creating sweep kernels. Count deltas around a request for a local measurement.
+Worker counters stay on their own threads. Shared kernels are charged only to
+the thread that creates them.
+
+Scalar Script MC exposes `SimResults_::aad_`. A complete path kernel reports
+`engine_ = "JIT"`, a nonzero `codeBytes_`, lane and risk storage per worker,
+graph construction and compilation time, and `cacheHit_`. A nonempty
+`fallback_` explains why whole-path compilation was bypassed. In that case
+`engine_` identifies the reverse sweep backend. AADET selected explicitly
+leaves the reason empty. Passive results have no engine label.
+
+See the [paired experiment](../../../dal-cpp/benchmarks/jit_perf/README.md)
+for the numerical checks, measurements and hardware-dependent comparison.

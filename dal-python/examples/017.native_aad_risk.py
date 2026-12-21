@@ -3,6 +3,7 @@
 import math
 
 import dal
+from compare_aad import first_order
 from risk_report import compare, print_reference_header
 
 
@@ -50,8 +51,9 @@ def shared_owner_portfolio():
 
 
 def monte_carlo_second_order():
-    product = dal.Product_New(["SCALE", MATURITY], ["2", "pay PAYS SCALE * spot() ^ 2"])
+    product = dal.Product_New(["SCALE", MATURITY], ["2", "pay PAYS SCALE * (spot() * spot())"])
     model = dal.BSModelData_New(100.0, 0.2, 0.03, 0.01)
+    first_order("Quadratic", product, model, 33, valuation=VALUATION)
     risk = dal.MonteCarlo_ValueWithSettings(
         product, model, 33, valuation=VALUATION,
         simulation=dal.MonteCarloSettings_(second_order_inputs=["spot", "SCALE"]),

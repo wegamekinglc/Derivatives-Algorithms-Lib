@@ -32,6 +32,22 @@ namespace {
     const SecondOrderFunction_ square = [](const auto& x) -> SecondOrderNumber_ { return x[0] * x[0]; };
 } // namespace
 
+TEST(AADSecondOrderTest, TestCompactRowsWithIntermediateRootAndAliasedOperands) {
+    ASSERT_EQ(sizeof(SecondOrderDetail::Statement_), sizeof(SecondOrderDetail::Slot_));
+    const auto risk = EvaluateSecondOrder(
+        [](const auto& x) {
+            SecondOrderNumber_ a = x[0] * x[0];
+            SecondOrderNumber_ b = a * x[2] + a;
+            [[maybe_unused]] SecondOrderNumber_ unused = b * b + x[1];
+            return b;
+        },
+        {2.0, 4.0, 3.0}, Matrix_<>(1, 3, 1.0));
+    ASSERT_EQ(risk.Gradient(), (Vector_<>{16.0, 0.0, 4.0}));
+    ASSERT_DOUBLE_EQ(risk.HessianProducts()(0, 0), 12.0);
+    ASSERT_DOUBLE_EQ(risk.HessianProducts()(0, 1), 0.0);
+    ASSERT_DOUBLE_EQ(risk.HessianProducts()(0, 2), 4.0);
+}
+
 TEST(AADSecondOrderTest, TestReturnsOwningGradientAndProductsInOneSweepPerDirection) {
     Matrix_<> directions(2, 2, 0.0);
     directions(0, 0) = 1.0;
@@ -275,6 +291,25 @@ TEST(AADSecondOrderTest, TestValidatesDomainsAndKeepsPowerAndNormalOperationsDif
                Reason::OUTSIDE_DOMAIN, Stage::RECORDING, 0);
 }
 
+TEST(AADSecondOrderTest, TestLongTernaryGrowthFitsBoundedOverlap) {
+    static constexpr size_t STEPS = 65536;
+    static constexpr size_t LIMIT = STEPS * 100;
+    const auto result = TestSupport::RunOnFreshThread([] {
+        return EvaluateSecondOrder(
+            [](const auto& x) {
+                auto z = x[0];
+                for (size_t i = 0; i < STEPS; ++i)
+                    z = z * x[0] + x[1];
+                return z;
+            },
+            {1.0, 0.0}, Matrix_<>(1, 2, 1.0), {{}, LIMIT});
+    });
+    ASSERT_LE(result.Execution().peakTapeBytes_, LIMIT);
+    ASSERT_DOUBLE_EQ(result.Gradient()[0], STEPS + 1.0);
+    ASSERT_DOUBLE_EQ(result.Gradient()[1], STEPS);
+    ASSERT_DOUBLE_EQ(result.HessianProducts()(0, 1), (STEPS - 1.0) * STEPS / 2.0);
+}
+
 TEST(AADSecondOrderTest, TestSeparatesBudgetAdmissionAndGrowthOverlap) {
     const auto longPrice = [](const auto& x) -> SecondOrderNumber_ {
         auto sum = x[0];
@@ -381,22 +416,24 @@ TEST(AADSecondOrderTest, TestPreservesLegacyGraphAndMutuallyExcludesRecording) {
 
 TEST(AADSecondOrderTest, TestAppliesTheSmallRetentionTierAtTheExactLogicalBoundary) {
     std::async(std::launch::async, [] {
+        // Two inputs (96 bytes), one unary row (40) and 1090 binary rows (60 each) exactly fill 64 KiB.
+        constexpr int BOUNDARY = 1090;
         const auto evaluate = [](int nodes) {
             return EvaluateSecondOrder(
                 [=](const auto& x) {
-                    auto sum = x[0];
+                    SecondOrderNumber_ sum = 0.5 * x[0];
                     for (int i = 0; i < nodes; ++i)
                         sum += x[1];
                     return sum;
                 },
-                {1.0, 0.0, 0.0, 0.0}, Matrix_<>(1, 4, 1.0));
+                {2.0, 0.0}, Matrix_<>(1, 2, 1.0));
         };
         const auto large = evaluate(10000);
         ASSERT_GT(large.Execution().retainedTapeBytes_, 256U * 1024U);
-        const auto above = evaluate(1022);
-        EXPECT_GT(SecondOrderDetail::LastSecondOrderLogicalPeak(), 64U * 1024U);
+        const auto above = evaluate(BOUNDARY + 1);
+        EXPECT_EQ(SecondOrderDetail::LastSecondOrderLogicalPeak(), 64U * 1024U + 60U);
         EXPECT_EQ(above.Execution().retainedTapeBytes_, large.Execution().retainedTapeBytes_);
-        const auto boundary = evaluate(1021);
+        const auto boundary = evaluate(BOUNDARY);
         EXPECT_EQ(SecondOrderDetail::LastSecondOrderLogicalPeak(), 64U * 1024U);
         EXPECT_EQ(boundary.Execution().retainedTapeBytes_, 0U);
         EXPECT_DOUBLE_EQ(evaluate(10000).Value(), 1.0);

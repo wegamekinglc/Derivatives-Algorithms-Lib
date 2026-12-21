@@ -15,6 +15,8 @@
 *.inc  text eol=lf
 *.java text eol=lf
 *.py   text eol=lf
+dal-python/LICENSE text eol=lf
+dal-python/Xbyak.txt text eol=lf
 *.ts   text eol=lf
 *.tsx  text eol=lf
 
@@ -22,6 +24,10 @@
 # output byte-for-byte stable while excluding it from diff checks.
 dal-cpp/dal/auto/** whitespace=-trailing-space,-blank-at-eof
 dal-excel/auto/** whitespace=-trailing-space,-blank-at-eof
+
+# Preserve Xbyak's upstream indentation and CRLF copyright notice.
+dal-cpp/externals/xbyak/xbyak/xbyak.h whitespace=-space-before-tab
+dal-cpp/externals/xbyak/COPYRIGHT -text whitespace=cr-at-eol
 
 # Binary payloads — never normalize.
 *.png  binary

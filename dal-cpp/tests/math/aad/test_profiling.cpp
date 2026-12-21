@@ -332,6 +332,36 @@ TEST(AADProfilingTest, TestActualBlockAllocationsDistinguishGrowthReuseAndClear)
     ASSERT_TRUE(data.complete_);
 }
 
+TEST(AADProfilingTest, TestWideBlockProfilingCountsReservedPayloadOnce) {
+    ProfilingData_ data;
+    {
+        ProfilingScope_ profile(&data);
+        BlockList_<TapeEdge_, DATA_SIZE, true, MAX_NODE_EDGES> edges;
+        edges.EmplaceBackMulti(DATA_SIZE + 1);
+        edges.Rewind();
+        edges.EmplaceBackMulti(2 * DATA_SIZE);
+        ASSERT_EQ(data.blockAllocations_, 2U);
+        ASSERT_EQ(data.allocatedArrayBytes_, 3 * DATA_SIZE * sizeof(TapeEdge_));
+        ASSERT_EQ(data.allocatedArrayBytes_, edges.CapacitySlots() * sizeof(TapeEdge_));
+    }
+    ASSERT_TRUE(data.complete_);
+}
+
+TEST(AADProfilingTest, TestWideAdjointProfilingCountsReservedPayloadOnce) {
+    ProfilingData_ data;
+    {
+        ProfilingScope_ profile(&data);
+        decltype(Tape_::adjointsMulti_) lanes;
+        lanes.EmplaceBackMulti(ADJ_SIZE);
+        lanes.Rewind();
+        lanes.EmplaceBackMulti(ADJ_SIZE - 1);
+        ASSERT_EQ(data.blockAllocations_, 2U);
+        ASSERT_EQ(data.allocatedArrayBytes_, (ADJ_BLOCK_SIZE + ADJ_SIZE) * sizeof(double));
+        ASSERT_EQ(data.allocatedArrayBytes_, lanes.CapacitySlots() * sizeof(double));
+    }
+    ASSERT_TRUE(data.complete_);
+}
+
 TEST(AADProfilingTest, TestExplicitSpanFinishIsIdempotent) {
     ProfilingData_ data;
     {
@@ -390,7 +420,7 @@ TEST(AADProfilingTest, TestFullFinalNodeBlockIsSampledBeforeRewind) {
     }
     ASSERT_EQ(data.highWater_.nodes_, BLOCK_SIZE);
     ASSERT_EQ(data.highWater_.edges_, 0);
-    ASSERT_EQ(data.highWater_.blocks_, 4);
+    ASSERT_EQ(data.highWater_.blocks_, 3);
     ASSERT_EQ(data.highWater_.liveBytes_, BLOCK_SIZE * sizeof(TapNode_));
     ASSERT_EQ(data.tapeSamples_, 2);
     ASSERT_TRUE(data.complete_);

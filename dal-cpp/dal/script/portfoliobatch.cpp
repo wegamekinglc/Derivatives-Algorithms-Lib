@@ -486,6 +486,7 @@ namespace Dal::Script::Detail {
                 auto selection = SelectBatchOutputs(portfolio, portfolio.Groups()[group], outputs);
                 SelectBatchInputs(portfolio, group, settings.gradients_, &selection);
                 const auto& representative = portfolio.Trades()[selection.tradePositions_.front()];
+                const AAD::EngineScope_ selected(representative.Simulation().aadEngine_);
                 ValidateRNG(representative.Simulation().rsg_);
                 const auto run = [&] { return RunSelectedBatches<O_>(portfolio, group, outputs, selection, tape, width, consume); };
                 if (scratch) {

@@ -42,6 +42,10 @@ CPP_COVERAGE = {
         "status": "indirect",
         "detail": "Tape clear/rewind/propagation APIs are unbound; AAD MC and rate risk exercise them indirectly.",
     },
+    "jit_perf": {
+        "status": "indirect",
+        "detail": "AAD simulation and calibration use the native engine. Per-kernel compilation and workspace counters are only measured in C++.",
+    },
     "jacobian_perf": {
         "status": "indirect",
         "detail": "Synthetic AAD sweep/harvesting APIs are unbound; calibration covers real Jacobians.",

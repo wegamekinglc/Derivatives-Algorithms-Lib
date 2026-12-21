@@ -1,0 +1,6 @@
+add_executable(jit_perf main.cpp)
+target_link_libraries(jit_perf PRIVATE DAL::cpp)
+target_include_directories(jit_perf PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../test-support")
+install(TARGETS jit_perf RUNTIME DESTINATION bin)
+add_test(NAME jit_perf COMMAND jit_perf)
+set_tests_properties(jit_perf PROPERTIES LABELS "benchmark" SKIP_REGULAR_EXPRESSION "Skipping JIT comparison" ENVIRONMENT "DAL_NUM_THREADS=4")

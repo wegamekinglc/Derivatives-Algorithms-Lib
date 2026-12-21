@@ -53,7 +53,7 @@ both routes depend on the same parameters. With distinct keys the other
 curve stays passive. The candidate anchor must match the valuation date.
 Cover each live payment on the discount curve and each complete projected
 interval on the forecast curve. The deterministic Script Engine returns
-price and par rate in `values_` and native AADET derivatives in
+price and par rate in `values_` and native AAD derivatives in
 `nativePartials_`. Multiply a rate derivative by 0.0001 for a one bp move.
 
 The conversion selects the exact index and publication time from the

@@ -9,7 +9,12 @@ execution. See the [kernel interface](../../../dal-cpp/dal/math/aad/segmentedpat
 ## Kernel and Reverse Replay
 
 A `SegmentedPathKernel_` declares its step count, state width and number of
-branch-trace slots per step. Its passive-double and native-number overloads
+branch-trace slots per step. `ExecuteSegmentedPath` deduces the kernel type
+so the compiler can specialize the passive and active loops for a concrete
+kernel. A base reference still supports virtual dispatch. Code taking the
+function address can use `&AAD::ExecuteSegmentedPath<AAD::SegmentedPathKernel_>`.
+
+The passive-double and native-number overloads
 provide initialization, a state transition with a direct objective contribution,
 and a terminal objective. Both overloads must evaluate the same formulas,
 smoothing and branch decisions. Sharing a typed formula helper keeps that

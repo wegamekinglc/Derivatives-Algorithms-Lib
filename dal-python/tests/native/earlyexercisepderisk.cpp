@@ -258,11 +258,10 @@ PYBIND11_MODULE(_dal_pde_risk_test, m) {
         scope.ClearAdjoints();
         NativeOperations_::SetSeed(cube, 3., 1);
         const auto finished = Tape()->nodes_.OccupiedSlots(), events = Tape()->ReverseEventCount();
-        const auto ders = Tape()->ders_.OccupiedSlots(), args = Tape()->argPtrs_.OccupiedSlots();
+        const auto edges = Tape()->edges_.OccupiedSlots();
         call();
-        REQUIRE(Tape()->nodes_.OccupiedSlots() == finished && Tape()->ReverseEventCount() == events && Tape()->ders_.OccupiedSlots() == ders &&
-                    Tape()->argPtrs_.OccupiedSlots() == args && Tape()->multi_ && Tape()->numAdj_ == 2 &&
-                    NativeOperations_::ReadAdjoint(cube, 1) == 3.,
+        REQUIRE(Tape()->nodes_.OccupiedSlots() == finished && Tape()->ReverseEventCount() == events && Tape()->edges_.OccupiedSlots() == edges &&
+                    Tape()->multi_ && Tape()->numAdj_ == 2 && NativeOperations_::ReadAdjoint(cube, 1) == 3.,
                 "binding changed finished graph, events, channels or seeds");
         scope.Reverse();
         REQUIRE(NativeOperations_::ReadAdjoint(x, 1) == 36., "binding changed subsequent reverse");
