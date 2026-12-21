@@ -10,6 +10,7 @@
 #include <dal/curve/piecewiselinear_internal.hpp>
 #include <dal/curve/tapediscount.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/vectors.hpp>
 #include <dal/storage/archive.hpp>
 #include <dal/time/date.hpp>
@@ -144,5 +145,6 @@ namespace Dal {
         template class DiscountPWLF_<double>;
         template class DiscountPWLF_<Dal::AAD::Number_>;
         template class DiscountPWLF_<Dal::AAD::Number_, DiscountCurve_<Dal::AAD::Number_>>;
+        template class DiscountPWLF_<Dal::AAD::Jit::RecordNumber_>;
     } // namespace Tape
 } // namespace Dal

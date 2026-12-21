@@ -5,6 +5,7 @@
 #include <dal/curve/yccomponent.hpp>
 #include <dal/curve/yclogdf.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/interp/interp.hpp>
 #include <dal/math/vectors.hpp>
 #include <dal/platform/platform.hpp>
@@ -123,6 +124,7 @@ namespace Dal {
         template class DiscountLogDF_<double>;
         template class DiscountLogDF_<Dal::AAD::Number_>;
         template class DiscountLogDF_<Dal::AAD::Number_, DiscountCurve_<Dal::AAD::Number_>>;
+        template class DiscountLogDF_<Dal::AAD::Jit::RecordNumber_>;
 
     } // namespace Tape
 

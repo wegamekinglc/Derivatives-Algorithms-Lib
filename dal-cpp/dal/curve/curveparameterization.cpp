@@ -6,6 +6,7 @@
 #include <dal/curve/yclogdf.hpp>
 #include <dal/curve/ycpwlf.hpp>
 #include <dal/curve/yczerorate.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/platform/strict.hpp>
 #include <dal/utilities/algorithms.hpp>
 #include <dal/utilities/exceptions.hpp>
@@ -236,6 +237,10 @@ namespace Dal {
         const CurveDefinition_&, const Vector_<AAD::Number_>&, const Handle_<Tape::DiscountCurve_<double>>&);
     template std::unique_ptr<Tape::DiscountCurve_<AAD::Number_>> BuildDiscountCurveUniqueT<AAD::Number_, Tape::DiscountCurve_<AAD::Number_>>(
         const CurveDefinition_&, const Vector_<AAD::Number_>&, const Handle_<Tape::DiscountCurve_<AAD::Number_>>&);
+    template std::unique_ptr<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>
+    BuildDiscountCurveUniqueT<AAD::Jit::RecordNumber_, Tape::DiscountCurve_<double>>(const CurveDefinition_&,
+                                                                                     const Vector_<AAD::Jit::RecordNumber_>&,
+                                                                                     const Handle_<Tape::DiscountCurve_<double>>&);
 
     template std::shared_ptr<Tape::DiscountCurve_<double>> BuildDiscountCurveT<double, Tape::DiscountCurve_<double>>(
         const CurveDefinition_&, const Vector_<double>&, const Handle_<Tape::DiscountCurve_<double>>&);

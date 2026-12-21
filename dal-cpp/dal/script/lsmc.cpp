@@ -23,6 +23,7 @@
 #include <dal/math/matrix/cholesky.hpp>
 #include <dal/math/matrix/squarematrix.hpp>
 #include <dal/model/gsr.hpp>
+#include <dal/script/detail/jittraining.hpp>
 #include <dal/script/detail/lsmcsecondorder.hpp>
 #include <dal/script/detail/traininggaussians.hpp>
 #include <dal/script/lsmc.hpp>
@@ -775,6 +776,7 @@ namespace Dal::Script {
             size_t gaussianOffset_ = 0;
             LsmcDiagnostics_* trainingDiagnostics_ = nullptr;
             bool policyBumpTraining_ = false;
+            const ModelData_* modelData_ = nullptr;
 
             const ScriptProduct_& Product() const { return prepared_.Product(); }
             const ObservationPlan_& Plan() const { return prepared_.Plan(); }
@@ -938,6 +940,30 @@ namespace Dal::Script {
 #endif
         }
 
+        bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
+            if (!AAD::CaptureEngine().jit_ || ctx.storage_.discountByEvent_.Rows() > 0)
+                return false;
+            const Detail::JitLsmcTrainingRequest_ request{ctx.prepared_,
+                                                          *ctx.model_,
+                                                          ctx.modelData_,
+                                                          ctx.compiled_,
+                                                          ctx.scan_.eventToPays_,
+                                                          ctx.scan_.eventToExercise_,
+                                                          ctx.scan_.paysEventIds_,
+                                                          ctx.scan_.days_.size(),
+                                                          ctx.scan_.anyConditional_,
+                                                          batchPlan,
+                                                          pathOffset,
+                                                          ctx.scrambleKey_,
+                                                          ctx.constValues_,
+                                                          ctx.gaussians_,
+                                                          ctx.gaussianOffset_,
+                                                          &ctx.storage_.pays_,
+                                                          &ctx.storage_.xByDay_,
+                                                          &ctx.storage_.hByDay_};
+            return Detail::TryJitLsmcTraining(request);
+        }
+
         //  Phase A: forward storage over disjoint per-batch path slots
         void RunForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset = 0) {
             if (ctx.gaussians_) {
@@ -945,6 +971,8 @@ namespace Dal::Script {
                         "LSMC training Gaussian range exceeds its storage");
                 ctx.gaussianOffset_ = pathOffset;
             }
+            if (TryRunJitForwardPhase(ctx, batchPlan, pathOffset))
+                return;
             ThreadPool_* pool = ThreadPool_::GetInstance();
             Vector_<std::unique_ptr<ThreadState_>> threadStates(pool->NumThreads());
             SimulationTaskGroup_ tasks(pool, batchPlan.BatchCount());
@@ -1358,6 +1386,7 @@ namespace Dal::Script {
                 LsmcContext_ validationCtx{ctx.prepared_, ctx.model_, ctx.scan_, validationStorage, ctx.compiled_, nullptr, ctx.scrambleKey_};
                 validationCtx.constValues_ = ctx.constValues_;
                 validationCtx.gaussians_ = ctx.gaussians_;
+                validationCtx.modelData_ = ctx.modelData_;
                 RunForwardPhase(validationCtx, BatchPlan_(counts.validation_, 1), counts.training_);
             }
             auto regressions = RunBackwardPhase(ctx, eventNumeraire, counts.training_, ctx.prepared_.Simulation().lsmcBasisDegree_,
@@ -2305,6 +2334,7 @@ namespace Dal::Script {
         const std::optional<uint64_t> trainingKey =
             counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(false, simulation.lsmcTrainingSeed_.value_or(0))) : std::nullopt;
         LsmcContext_ ctx{prepared, doubleModel.get(), scan, storage, hardCompiled ? &*hardCompiled : nullptr, nullptr, trainingKey};
+        ctx.modelData_ = modelData.get();
         prepare.Finish();
         const auto trained = TrainFrozenPolicy(ctx, counts);
         storage = LsmcStorage_();

@@ -12,6 +12,7 @@ namespace Dal::AAD {
         using Sweep_ = void (*)(TapNode_*, TapNode_*, size_t);
         Sweep_ ResolveSweep(bool multi, size_t width);
         void CountSweep(bool jit);
+        void CountCompile(size_t codeBytes, double compileSeconds);
         struct DualArgs_ {
             const void* statements_;
             size_t remaining_;
