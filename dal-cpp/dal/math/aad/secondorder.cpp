@@ -259,15 +259,20 @@ namespace Dal::AAD {
                 const auto kernel = Jit::ResolveDual();
                 Jit::CountSweep(kernel != nullptr);
                 if (kernel) {
-                    const auto resume = kernel(statements, remaining, weights, targets, adjoints, outputs + remaining);
+                    const Jit::DualArgs_ args{statements, remaining, weights, targets, adjoints, outputs + remaining};
+                    const auto resume = kernel(&args);
                     if (!resume)
                         return 0;
-                    remaining = static_cast<Slot_>(resume >> 32);
-                    const auto statement = statements[remaining - 1];
-                    const auto outgoing = outputs[remaining - 1];
-                    for (auto edge = static_cast<Slot_>(resume); edge < statement.end_; ++edge)
+                    const size_t row = static_cast<size_t>(resume >> 32);
+                    const auto statement = statements[row - 1];
+                    const auto outgoing = outputs[row - 1];
+                    // Keep the resume edge in 64-bit width with an explicit low-32 mask; MSVC x64
+                    // can widen a uint32_t induction variable derived from `resume` without zeroing
+                    // the upper 32 bits before indexing `targets[edge]`.
+                    const size_t endEdge = statement.end_;
+                    for (size_t edge = static_cast<size_t>(resume & 0xffffffffULL); edge < endEdge; ++edge)
                         Propagate(adjoints[targets[edge]], outgoing, weights[edge]);
-                    --remaining;
+                    return static_cast<Slot_>(row - 1);
                 }
                 return remaining;
             }

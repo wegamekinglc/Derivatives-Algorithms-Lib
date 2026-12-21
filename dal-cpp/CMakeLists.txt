@@ -145,15 +145,21 @@ list(FILTER DAL_CPP_SOURCES EXCLUDE REGEX "${PROJECT_SOURCE_DIR}/dal/storage/_re
 add_library(dal_cpp ${DAL_CPP_SOURCES})
 add_library(DAL::cpp ALIAS dal_cpp)
 
-if(DAL_ENABLE_AAD_JIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
-   AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+if(DAL_ENABLE_AAD_JIT AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
+   AND (MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU") AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     set_source_files_properties(dal/math/aad/jit.cpp dal/math/aad/tapejit.cpp PROPERTIES
         COMPILE_DEFINITIONS DAL_AAD_JIT_X64
         INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/externals/xbyak")
-    # Clang selects the calling convention for YMM arguments from the translation unit's target.
-    set_source_files_properties(dal/math/aad/jitmathavx2.cpp PROPERTIES
-        COMPILE_DEFINITIONS DAL_AAD_JIT_X64
-        COMPILE_OPTIONS "-mavx2")
+    if(WIN32)
+        set_source_files_properties(dal/math/aad/jitmathavx2.cpp PROPERTIES
+            COMPILE_DEFINITIONS DAL_AAD_JIT_X64)
+    else()
+        # Clang selects the calling convention for YMM arguments from the translation unit's target.
+        set_source_files_properties(dal/math/aad/jitmathavx2.cpp PROPERTIES
+            COMPILE_DEFINITIONS DAL_AAD_JIT_X64
+            COMPILE_OPTIONS "-mavx2")
+    endif()
     message(STATUS "AAD JIT: x86-64 with runtime AVX2 detection")
 else()
     message(STATUS "AAD JIT unavailable: using AADET")

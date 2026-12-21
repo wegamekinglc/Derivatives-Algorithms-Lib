@@ -72,7 +72,8 @@ in years, which defaults to one month.
 Load the XLL and press Ctrl+Alt+F9 to recalculate the workbook in manual
 calculation mode. The second sheet reports PV, five model and contract
 sensitivities, and one sensitivity per grid point in `A63:B3179`. Both
-worksheets request AAD. Windows uses the AADET fallback.
+worksheets request AAD and use JIT on AVX2-capable x64 hosts with AADET
+fallback otherwise.
 
 ## Compounded OIS observations and quote risk
 

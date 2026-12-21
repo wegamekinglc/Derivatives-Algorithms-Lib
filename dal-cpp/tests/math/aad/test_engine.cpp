@@ -646,6 +646,59 @@ TEST(AadEngineTest, TestJitBatchedOuterLoopMatchesSinglePackAndReportsFailingPac
     ASSERT_NO_FATAL_FAILURE(CheckTrivialRootBatchAndSingle(false));
 }
 
+TEST(AadEngineTest, TestJitKernelsPreserveLiveFloatingStateAcrossCalls) {
+    using namespace AAD::Jit;
+    if (!Available())
+        GTEST_SKIP();
+    // Hold live floating-point values across Tier 1 (including cold exp/log fallback) and Tier 2 kernels.
+    double live0 = 1.125, live1 = -2.375, live2 = 3.625, live3 = -4.875;
+    double live4 = 5.0625, live5 = -6.1875, live6 = 7.3125, live7 = -8.4375;
+    double live8 = 9.5625, live9 = -10.6875, live10 = 11.8125, live11 = -12.9375;
+
+    const auto graph = MakeGuardedBatchGraph();
+    const auto kernel = Compile(graph);
+    const auto normals = MakeBatchNormals(4);
+    std::vector<Pack_> space;
+    PrepareBatchSpace(graph, kernel, &space);
+    Pack_ acc{};
+    acc.fill(0.0);
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 4, &acc), 0U);
+
+    // Exercise cold scalar exp/log fallback inside run_ as well.
+    Graph_ fallbackGraph{1, 1};
+    fallbackGraph.root_ = (Exp(fallbackGraph.Input(0) + fallbackGraph.Input(1)) + Log(fallbackGraph.Input(0))).slot_;
+    const auto fk = Compile(fallbackGraph);
+    std::vector<Pack_> fspace(fk.workspacePacks_);
+    fspace[0].fill(2.0);
+    fk.Prepare(fspace.data());
+    fspace[1] = {-720.0, 0.0, 1.0, 710.0};
+    fspace[fk.primalPacks_ + fallbackGraph.Seed()].fill(1.0);
+    fk.run_(fspace.data());
+    ASSERT_TRUE(std::isinf(fspace[fk.payoff_][3]));
+
+    // Exercise Tier 2 vector sweep (width 16 touches YMM6) and second-order Dual/Visit kernels.
+    const AAD::EngineScope_ jitScope("JIT");
+    Dal::Matrix_<> dirs(2, 2, 0.0);
+    dirs(0, 0) = dirs(1, 1) = 1.0;
+    const auto so = AAD::EvaluateSecondOrder([](const auto& x) -> AAD::SecondOrderNumber_ { return x[0] * x[0] * x[1]; }, {2.0, 3.0}, dirs);
+    const auto sh = AAD::EvaluateSharedSecondOrder([](const auto& x) { return x[0] * x[0] * x[1]; }, {2.0, 3.0}, dirs);
+    ASSERT_DOUBLE_EQ(so.Gradient()[0], 12.0);
+    ASSERT_DOUBLE_EQ(sh.Gradient()[0], 12.0);
+
+    ASSERT_DOUBLE_EQ(live0, 1.125);
+    ASSERT_DOUBLE_EQ(live1, -2.375);
+    ASSERT_DOUBLE_EQ(live2, 3.625);
+    ASSERT_DOUBLE_EQ(live3, -4.875);
+    ASSERT_DOUBLE_EQ(live4, 5.0625);
+    ASSERT_DOUBLE_EQ(live5, -6.1875);
+    ASSERT_DOUBLE_EQ(live6, 7.3125);
+    ASSERT_DOUBLE_EQ(live7, -8.4375);
+    ASSERT_DOUBLE_EQ(live8, 9.5625);
+    ASSERT_DOUBLE_EQ(live9, -10.6875);
+    ASSERT_DOUBLE_EQ(live10, 11.8125);
+    ASSERT_DOUBLE_EQ(live11, -12.9375);
+}
+
 TEST(AadEngineTest, TestSelectionRestoresNestedScopesAndTravelsWithTasks) {
     const auto original = AAD::CurrentEngine();
     {
@@ -863,6 +916,24 @@ TEST(AadEngineTest, TestBothSecondOrderRecordingsUseSelectedReverseEngine) {
             for (int j = 0; j < 2; ++j)
                 ASSERT_DOUBLE_EQ(one.HessianProducts()(i, j), shared.HessianProducts()(i, j));
     }
+}
+
+TEST(AadEngineTest, TestDualKernelReturnsResumePairOnThreshold) {
+    if (!AAD::JitAvailable())
+        GTEST_SKIP();
+    const AAD::EngineScope_ selection("JIT");
+    const auto kernel = AAD::Jit::ResolveDual();
+    ASSERT_NE(kernel, nullptr);
+    const std::uint32_t statements[2]{2U, 5U};
+    const std::uint32_t targets[5]{0U, 0U, 2U, 1U, 2U};
+    const double weights[10]{3.0, 1.0, 3.0, 1.0, 1.0, 0.0, 0x1p30, 0.0, 1.0, 0.0};
+    double adjoints[8]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    const AAD::Jit::DualArgs_ args{statements, 2U, weights, targets, adjoints, adjoints + 8};
+    const auto resume = kernel(&args);
+    ASSERT_EQ(resume >> 32, 2ULL);
+    ASSERT_EQ(resume & 0xffffffffULL, 3ULL);
+    ASSERT_DOUBLE_EQ(adjoints[4], 1.0);
+    ASSERT_DOUBLE_EQ(adjoints[5], 0.0);
 }
 
 TEST(AadEngineTest, TestSecondOrderResumeAfterOneCommittedEdge) {

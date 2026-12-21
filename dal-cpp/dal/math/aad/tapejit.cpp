@@ -5,6 +5,11 @@
 
 #ifdef DAL_AAD_JIT_X64
 #include <dal/math/aad/sharedsecondorder.hpp>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include <xbyak/xbyak.h>
 #endif
 
@@ -448,10 +453,34 @@ namespace Dal::AAD {
                     jmp(next_);
                 }
 
+                void EmitPrologue() {
+#ifdef _WIN32
+                    push(rdi);
+                    push(rsi);
+                    sub(rsp, 24);
+                    vmovdqu(ptr[rsp], xmm6);
+                    mov(rdi, rcx);
+                    mov(rsi, rdx);
+                    mov(rdx, r8);
+#endif
+                }
+
+                void EmitEpilogue() {
+#ifdef _WIN32
+                    vmovdqu(xmm6, ptr[rsp]);
+                    add(rsp, 24);
+                    pop(rsi);
+                    pop(rdi);
+#endif
+                    vzeroupper();
+                    ret();
+                }
+
             public:
                 SweepCode_(void* buffer, bool multi, size_t width) : CodeGenerator(KERNEL_CAPACITY, buffer) {
                     setDefaultJmpNEAR(true);
                     endbr64();
+                    EmitPrologue();
                     L(next_);
                     cmp(rsi, rdi);
                     je(done_);
@@ -464,8 +493,7 @@ namespace Dal::AAD {
                     else
                         Vector(width);
                     L(done_);
-                    vzeroupper();
-                    ret();
+                    EmitEpilogue();
                     readyRE();
                 }
 
@@ -473,6 +501,31 @@ namespace Dal::AAD {
             };
 
             class DualCode_ final : private Xbyak::CodeGenerator {
+                void EmitPrologue() {
+#ifdef _WIN32
+                    push(rdi);
+                    push(rsi);
+                    mov(rax, rcx);
+#else
+                    mov(rax, rdi);
+#endif
+                    mov(rdi, ptr[rax + offsetof(DualArgs_, statements_)]);
+                    mov(rsi, ptr[rax + offsetof(DualArgs_, remaining_)]);
+                    mov(rdx, ptr[rax + offsetof(DualArgs_, weights_)]);
+                    mov(rcx, ptr[rax + offsetof(DualArgs_, targets_)]);
+                    mov(r8, ptr[rax + offsetof(DualArgs_, adjoints_)]);
+                    mov(r9, ptr[rax + offsetof(DualArgs_, outputs_)]);
+                }
+
+                void EmitEpilogue() {
+#ifdef _WIN32
+                    pop(rsi);
+                    pop(rdi);
+#endif
+                    vzeroupper();
+                    ret();
+                }
+
             public:
                 explicit DualCode_(void* buffer) : CodeGenerator(KERNEL_CAPACITY, buffer) {
                     using namespace SecondOrderDetail;
@@ -481,15 +534,16 @@ namespace Dal::AAD {
                     Xbyak::Label row, next, edge, first, checked, done;
                     setDefaultJmpNEAR(true);
                     endbr64();
+                    EmitPrologue();
                     // rdi row ends, rsi row, rdx weights, rcx targets, r8 dual adjoints, r9 output cursor.
                     test(rsi, rsi);
                     jz(done);
                     mov(rax, 0x7fffffffffffffffULL);
-                    vmovq(xmm6, rax);
-                    vunpcklpd(xmm6, xmm6, xmm6);
+                    vmovq(xmm4, rax);
+                    vunpcklpd(xmm4, xmm4, xmm4);
                     mov(rax, 0x41b0000000000000ULL); // 2^28, above which sums need the checked helper
-                    vmovq(xmm7, rax);
-                    vunpcklpd(xmm7, xmm7, xmm7);
+                    vmovq(xmm5, rax);
+                    vunpcklpd(xmm5, xmm5, xmm5);
                     L(row);
                     sub(r9, 16);
                     vmovupd(xmm0, ptr[r9]);
@@ -515,10 +569,10 @@ namespace Dal::AAD {
                     vunpckhpd(xmm3, xmm1, xmm1);
                     vaddsd(xmm3, xmm3, xmm2);
                     vunpcklpd(xmm3, xmm1, xmm3);
-                    vandpd(xmm1, xmm1, xmm6);
-                    vandpd(xmm2, xmm3, xmm6);
+                    vandpd(xmm1, xmm1, xmm4);
+                    vandpd(xmm2, xmm3, xmm4);
                     vmaxpd(xmm1, xmm1, xmm2);
-                    vcmppd(xmm1, xmm7, xmm1, 1);
+                    vcmppd(xmm1, xmm5, xmm1, 1);
                     vptest(xmm1, xmm1);
                     jnz(checked);
                     vmovupd(ptr[r8 + rax], xmm3);
@@ -530,14 +584,14 @@ namespace Dal::AAD {
                     jnz(row);
                     L(done);
                     xor_(eax, eax);
-                    ret();
+                    EmitEpilogue();
                     L(checked);
                     // Resume at the uncommitted edge without repeating any contribution.
                     mov(rax, rsi);
                     shl(rax, 32);
                     shr(r10, 1);
                     or_(rax, r10);
-                    ret();
+                    EmitEpilogue();
                     readyRE();
                 }
                 using CodeGenerator::getSize;
@@ -546,28 +600,57 @@ namespace Dal::AAD {
             // The compensated and extended-precision operators stay in C++. Compile the
             // reverse traversal and dispatch unary, binary and fused nodes directly.
             class VisitCode_ final : private Xbyak::CodeGenerator {
+                void EmitPrologue() {
+                    push(rbx);
+                    push(r12);
+                    push(r13);
+                    push(r14);
+                    push(r15);
+#ifdef _WIN32
+                    sub(rsp, 32);
+                    mov(r12, rcx);
+                    mov(r13, rdx);
+                    mov(r14, r8);
+                    mov(r15, r9);
+#else
+                    mov(r12, rdi);
+                    mov(r13, rsi);
+                    mov(r14, rdx);
+                    mov(r15, rcx);
+#endif
+                }
+
+                void EmitEpilogue() {
+#ifdef _WIN32
+                    add(rsp, 32);
+#endif
+                    pop(r15);
+                    pop(r14);
+                    pop(r13);
+                    pop(r12);
+                    pop(rbx);
+                    ret();
+                }
+
             public:
                 VisitCode_(void* buffer, bool shared) : CodeGenerator(KERNEL_CAPACITY, buffer) {
                     using Node = SharedSecondOrderDetail::Node_;
                     Xbyak::Label loop, exit, apply, binary;
                     setDefaultJmpNEAR(true);
                     endbr64();
-                    push(rbx);
-                    push(r12);
-                    push(r13);
-                    push(r14);
-                    push(r15);
-                    mov(r12, rdi);
-                    mov(r13, rsi);
-                    mov(r14, rdx);
-                    mov(r15, rcx);
+                    EmitPrologue();
                     if (shared)
-                        imul(rbx, rsi, sizeof(Node));
+                        imul(rbx, r13, sizeof(Node));
                     L(loop);
                     test(r13, r13);
                     jz(exit);
+#ifdef _WIN32
+                    mov(rcx, r14);
+                    mov(rdx, r13);
+#else
                     mov(rdi, r14);
                     mov(rsi, r13);
+#endif
                     mov(rax, ptr[r15]);
                     if (shared) {
                         sub(rbx, sizeof(Node));
@@ -586,12 +669,7 @@ namespace Dal::AAD {
                     dec(r13);
                     jmp(loop);
                     L(exit);
-                    pop(r15);
-                    pop(r14);
-                    pop(r13);
-                    pop(r12);
-                    pop(rbx);
-                    ret();
+                    EmitEpilogue();
                     readyRE();
                 }
                 using CodeGenerator::getSize;
