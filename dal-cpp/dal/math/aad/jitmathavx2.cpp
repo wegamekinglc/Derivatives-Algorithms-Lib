@@ -39,7 +39,7 @@ namespace Dal::AAD::Jit {
 
 #ifdef _WIN32
         // Win64 passes pointers to four stack-spilled lanes in RCX/RDX to avoid vector ABI variance.
-        template <Op_ OP_> void Unary(double* values) {
+        template <Op_ OP_> void UnaryKernel(double* values) {
             for (size_t i = 0; i < 4; ++i)
                 values[i] = EvalUnary<OP_>(values[i]);
         }
@@ -50,7 +50,7 @@ namespace Dal::AAD::Jit {
         }
 #else
         // The generated System V call passes and returns four lanes in YMM0 (and YMM1 for binary ops).
-        template <Op_ OP_> __m256d Unary(__m256d x) {
+        template <Op_ OP_> __m256d UnaryKernel(__m256d x) {
             Pack_ values;
             _mm256_storeu_pd(values.data(), x);
             for (auto& v : values)
@@ -82,15 +82,15 @@ namespace Dal::AAD::Jit {
     std::uintptr_t UnaryAddress(Op_ op) {
         switch (op) {
         case Op_::EXP:
-            return reinterpret_cast<std::uintptr_t>(&Unary<Op_::EXP>);
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel<Op_::EXP>);
         case Op_::LOG:
-            return reinterpret_cast<std::uintptr_t>(&Unary<Op_::LOG>);
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel<Op_::LOG>);
         case Op_::NCDF:
-            return reinterpret_cast<std::uintptr_t>(&Unary<Op_::NCDF>);
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel<Op_::NCDF>);
         case Op_::NPDF:
-            return reinterpret_cast<std::uintptr_t>(&Unary<Op_::NPDF>);
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel<Op_::NPDF>);
         case Op_::ERFC:
-            return reinterpret_cast<std::uintptr_t>(&Unary<Op_::ERFC>);
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel<Op_::ERFC>);
         default:
             throw Unsupported_{"Unsupported JIT unary fallback"};
         }
