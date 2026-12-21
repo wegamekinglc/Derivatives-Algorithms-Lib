@@ -164,7 +164,9 @@ TEST(PortfolioBatchTest, TestSharedModelAndPrivateConstantsMatchOwnershipOracle)
         const auto a = IndependentBatch(portfolio, 0, {0, 17});
         const auto b = IndependentBatch(portfolio, 1, {0, 17});
         ASSERT_DOUBLE_EQ(result.weightedSum_ / 17, 103.0);
-        ASSERT_EQ(result.componentSums_, Vector_<>({a.aggregated_, b.aggregated_}));
+        ASSERT_EQ(result.componentSums_.size(), 2U);
+        ASSERT_DOUBLE_EQ(result.componentSums_[0], a.aggregated_);
+        ASSERT_DOUBLE_EQ(result.componentSums_[1], b.aggregated_);
         ASSERT_DOUBLE_EQ(result.componentSums_[0] / 17, 205.0);
         ASSERT_DOUBLE_EQ(result.componentSums_[1] / 17, 307.0);
         ASSERT_EQ(result.modelGradientSums_.size(), 4);
@@ -194,7 +196,10 @@ TEST(PortfolioBatchTest, TestBlockedRootsPreservePrivateAliasesSharedInputsAndZe
             const auto result = Dal::Script::Detail::EvaluatePortfolioJacobianBatch(portfolio, 0, {0, 17}, outputs, width);
             const auto first = IndependentBatch(portfolio, 0, {0, 17});
             const auto second = IndependentBatch(portfolio, 1, {0, 17});
-            ASSERT_EQ(result.componentSums_, Vector_<double>({second.aggregated_, 5.0 * 17, first.aggregated_}));
+            ASSERT_EQ(result.componentSums_.size(), 3U);
+            ASSERT_DOUBLE_EQ(result.componentSums_[0], second.aggregated_);
+            ASSERT_DOUBLE_EQ(result.componentSums_[1], 5.0 * 17);
+            ASSERT_DOUBLE_EQ(result.componentSums_[2], first.aggregated_);
             ASSERT_DOUBLE_EQ(result.componentSums_[0] / 17, 307.0);
             ASSERT_DOUBLE_EQ(result.componentSums_[2] / 17, 205.0);
             ASSERT_EQ(result.tradePositions_, Vector_<size_t>({0, 1}));
@@ -243,7 +248,9 @@ TEST(PortfolioBatchTest, TestBlockedAbsolutePathsMatchEveryIndependentModelAndPr
                     const auto second = IndependentBatch(portfolio, 1, {13, 37});
                     const auto result = Dal::Script::Detail::EvaluatePortfolioJacobianBatch(
                         portfolio, 0, {13, 37}, {Payoff(portfolio, 0, 1.0), Payoff(portfolio, 1, 1.0)}, 3);
-                    ASSERT_EQ(result.componentSums_, Vector_<double>({first.aggregated_, second.aggregated_}));
+                    ASSERT_EQ(result.componentSums_.size(), 2U);
+                    ASSERT_DOUBLE_EQ(result.componentSums_[0], first.aggregated_);
+                    ASSERT_DOUBLE_EQ(result.componentSums_[1], second.aggregated_);
                     for (int column = 0; column < 4; ++column) {
                         ASSERT_NEAR(result.modelGradientSums_(0, column) / 257, first.risks_[column], 1e-10);
                         ASSERT_NEAR(result.modelGradientSums_(1, column) / 257, second.risks_[column], 1e-10);

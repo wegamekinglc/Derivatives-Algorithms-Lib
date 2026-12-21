@@ -13,6 +13,7 @@
 #include <dal/model/gsr.hpp>
 #include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/detail/jitportfolio.hpp>
 #include <dal/script/detail/jittraining.hpp>
 #include <dal/script/simulation.hpp>
 
@@ -422,6 +423,7 @@ namespace Dal::Script {
                 Scalar_ zero_, one_;
                 Scalar_ payment_, intrinsic_;
                 Values_ features_;
+                size_t constBase_;
                 bool exercise_;
 
                 Scalar_ SampleObservation(size_t sampleId, size_t outputId) const {
@@ -514,7 +516,7 @@ namespace Dal::Script {
                         stack.push_back(cursor->Literal());
                         return true;
                     case ConstVar:
-                        stack.push_back(path_->graph_.Input(path_->graph_.active_ - settings_.nConstVars_ + cursor->Next()));
+                        stack.push_back(path_->graph_.Input(constBase_ + cursor->Next()));
                         return true;
                     case Var:
                         stack.push_back(state->vars_.at(cursor->Next()));
@@ -868,11 +870,13 @@ namespace Dal::Script {
                 Values_ pays, intrinsics, numeraires;
                 std::vector<Values_> features;
                 const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&data);
+                const size_t constBase = graph.active_ - settings.nConstVars_;
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = prepared ? prepared->Plan().EventToSample()[i] : i;
                     const auto& sample = path->samples_.at(sampleId);
-                    EventProgram_ event{prepared, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], path, sampleId, sample, zero,
-                                        one,      zero, zero,     {},                       exercise != nullptr};
+                    EventProgram_ event{prepared, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], path,      sampleId,
+                                        sample,   zero, one,      zero,                     zero,                      {},        constBase,
+                                        exercise != nullptr};
                     event.Lower(0, event.ops_.size(), &state);
                     if (exercise) {
                         pays.push_back(event.payment_);
@@ -1144,12 +1148,13 @@ namespace Dal::Script {
                 Values_ hs(req.exerciseDayCount_, zero);
                 Values_ numeraires;
                 const auto* correlated = req.modelData_ ? dynamic_cast<const CorrelatedBSModelData_*>(req.modelData_) : nullptr;
+                const size_t constBase = graph.active_ - settings.nConstVars_;
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = req.prepared_.Plan().EventToSample()[i];
                     const auto& sample = path->samples_.at(sampleId);
                     EventProgram_ event{&req.prepared_, correlated, settings, program.NodeStreams()[i], program.ConstStreams()[i],
                                         path,           sampleId,   sample,   zero,                     one,
-                                        zero,           zero,       {},       true};
+                                        zero,           zero,       {},       constBase,                true};
                     event.Lower(0, event.ops_.size(), &state);
                     if (req.eventToPays_[i] != NO_OPERAND)
                         pays[req.eventToPays_[i]] = event.payment_;
@@ -1498,6 +1503,419 @@ namespace Dal::Script {
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT value memory limit");
                 AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
                 return EvaluateForwardValue(path, kernel, req.model_, inputs, settings, req.exercise_.offset_, req.value_);
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        namespace {
+            struct PortfolioPlan_ {
+                const PreparedScript_* rep_;
+                Handle_<ModelData_> modelData_;
+                std::unique_ptr<AAD::Model_<double>> model_;
+                const AAD::GSR_<double>* rates_ = nullptr;
+                std::vector<size_t> constOffsets_;
+                std::vector<size_t> constCounts_;
+                size_t modelActive_ = 0;
+                size_t totalConsts_ = 0;
+                Vector_<> inputs_;
+                Path_ path_;
+                Kernel_ kernel_;
+                size_t maxTilePacks_ = 1;
+            };
+
+            void CheckPortfolioTrades(const JitPortfolioSelection_& sel) {
+                Admit(JitAvailable(), "Native JIT unavailable");
+                Admit(!sel.tradePositions_.empty() && !sel.outputs_.empty(), "Empty portfolio batch");
+                Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording(), "Native recording context");
+                const auto& rep = sel.portfolio_.Trades()[sel.tradePositions_.front()];
+                const auto& sim = rep.Simulation();
+                Admit(sim.enableAad_ && sim.compiled_.value_or(DEFAULT_COMPILED) && sim.rsg_ != "irn", "Unsupported portfolio JIT settings");
+                for (const size_t pos : sel.tradePositions_) {
+                    const auto& trade = sel.portfolio_.Trades()[pos];
+                    Admit(trade.Product().PastEvents().empty() && !trade.Product().ContainsExercise() &&
+                              trade.Simulation().compiled_.value_or(DEFAULT_COMPILED),
+                          "Unsupported portfolio trade");
+                }
+            }
+
+            void LowerPortfolioTrades(const JitPortfolioSelection_& sel,
+                                      const ModelData_& modelData,
+                                      size_t modelActive,
+                                      const std::vector<size_t>& constOffsets,
+                                      Path_* path) {
+                auto& graph = path->graph_;
+                const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
+                const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&modelData);
+                std::vector<State_> states(sel.tradePositions_.size());
+                for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                    const auto& trade = sel.portfolio_.Trades()[sel.tradePositions_[t]];
+                    const auto& product = trade.Product();
+                    const auto& sim = trade.Simulation();
+                    const auto& program = trade.CompiledProgram(true);
+                    const AADBatchSettings_ ts{sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, 0, product.ConstVarNames().size(), product.PayOffIdx()};
+                    auto& st = states[t];
+                    for (const auto value : product.VarValues())
+                        st.vars_.push_back(graph.Literal(value));
+                    st.vectors_.resize(product.VectorValues().size());
+                    const size_t cBase = modelActive + constOffsets[t];
+                    for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
+                        const size_t sampleId = trade.Plan().EventToSample()[i];
+                        const auto& sample = path->samples_.at(sampleId);
+                        EventProgram_ event{&trade, pair, ts,   program.NodeStreams()[i], program.ConstStreams()[i], path,  sampleId,
+                                            sample, zero, one,  zero,                     zero,                      {},    cBase,
+                                            false};
+                        event.Lower(0, event.ops_.size(), &st);
+                    }
+                }
+                for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                    const size_t evalIdx = sel.outputEvaluators_[k];
+                    graph.AddOutput(states[evalIdx].vars_.at(sel.outputs_[k].coordinate_.slot_).slot_);
+                }
+            }
+
+            PortfolioPlan_ BuildPortfolioPlan(const JitPortfolioSelection_& sel) {
+                CheckPortfolioTrades(sel);
+                const auto& rep = sel.portfolio_.Trades()[sel.tradePositions_.front()];
+                const auto& sim = rep.Simulation();
+                const auto modelData = sel.portfolio_.Portfolio()->Models()[sel.portfolio_.Groups()[sel.group_].modelOwner_];
+                auto model = CreateModel<double>(modelData);
+                model->Allocate(rep.TimeLine(), rep.DefLine());
+                model->Init(rep.TimeLine(), rep.DefLine());
+                if (sel.modelInputs_)
+                    sel.modelInputs_->ValidateExtent(model->Parameters().size());
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(model.get());
+                Admit(!rates || !AAD::Tape()->multi_, "GSR portfolio pullback requires scalar tape mode");
+                std::vector<size_t> constOffsets, constCounts;
+                Vector_<> allConsts;
+                size_t totalConsts = 0;
+                for (const size_t pos : sel.tradePositions_) {
+                    const auto& cv = sel.portfolio_.Trades()[pos].Product().ConstVarValues();
+                    constOffsets.push_back(totalConsts);
+                    constCounts.push_back(cv.size());
+                    totalConsts += cv.size();
+                    for (const double v : cv)
+                        allConsts.push_back(v);
+                }
+                const AADBatchSettings_ settings{
+                    sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, model->Parameters().size(), totalConsts, 0, sim.normalPrecision_, false};
+                auto inputs = BindCoefficients(rates, rep.TimeLine().size());
+                Path_ path(rep, settings, *model, modelData.get(), rates, inputs, allConsts);
+                const size_t modelActive = path.graph_.active_ - totalConsts;
+                LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, &path);
+                const auto kernel = Compile(path.graph_);
+                const size_t maxTilePacks = MaxTilePacks(path.graph_.normals_);
+                const size_t workers = std::max<size_t>(1, ThreadPool_::GetInstance()->NumThreads());
+                const size_t bytes =
+                    (kernel.workspacePacks_ + maxTilePacks * std::max<size_t>(1, path.graph_.normals_)) * sizeof(AAD::Jit::Pack_);
+                Admit(bytes * workers <= 64 * 1024 * 1024, "Portfolio JIT worker memory limit");
+                AppendActiveInputs(*model, rates, allConsts, path.graph_.active_, &inputs);
+                return {&rep,        modelData,   std::move(model), rates,  std::move(constOffsets), std::move(constCounts),
+                        modelActive, totalConsts, std::move(inputs), std::move(path), kernel,        maxTilePacks};
+            }
+
+            Vector_<> PullbackPortfolioModelRow(const PortfolioPlan_& plan, const Vector_<>& rawRisks) {
+                if (!plan.rates_)
+                    return Vector_<>(rawRisks.begin(), rawRisks.begin() + static_cast<ptrdiff_t>(plan.modelActive_));
+                const auto& sim = plan.rep_->Simulation();
+                const AADBatchSettings_ settings{sim.rsg_,
+                                                 sim.useBb_,
+                                                 -1,
+                                                 sim.smooth_,
+                                                 1,
+                                                 plan.model_->Parameters().size(),
+                                                 plan.totalConsts_,
+                                                 0,
+                                                 sim.normalPrecision_,
+                                                 false};
+                Vector_<> pulled(plan.model_->Parameters().size() + plan.totalConsts_, 0.0);
+                PullbackRates(*plan.rep_, *plan.modelData_, settings, rawRisks, &pulled);
+                return Vector_<>(pulled.begin(), pulled.begin() + static_cast<ptrdiff_t>(plan.model_->Parameters().size()));
+            }
+
+            Vector_<> ProjectPortfolioVector(const Vector_<>& src, size_t offset, size_t count, const PortfolioInputColumns_* columns) {
+                const size_t n = columns ? columns->Size() : count;
+                Vector_<> dst;
+                dst.reserve(n);
+                for (size_t col = 0; col < n; ++col)
+                    dst.push_back(src[offset + (columns ? columns->Original(col) : col)]);
+                return dst;
+            }
+
+            void WritePortfolioMatrixRow(Matrix_<double>* dst,
+                                         size_t row,
+                                         const Vector_<>& src,
+                                         size_t offset,
+                                         size_t count,
+                                         const PortfolioInputColumns_* columns) {
+                const size_t n = columns ? columns->Size() : count;
+                for (size_t col = 0; col < n; ++col)
+                    (*dst)(static_cast<int>(row), static_cast<int>(col)) = src[offset + (columns ? columns->Original(col) : col)];
+            }
+
+            template <class R_> void FillPortfolioCounters(size_t paths, size_t tradeCount, const Vector_<size_t>& positions, R_* result) {
+                result->tradePositions_ = positions;
+                result->generatedScenarios_ = paths;
+                result->evaluatorCalls_ = paths * tradeCount;
+                result->suffixReversals_ = paths;
+                result->prefixReversals_ = 1;
+            }
+
+            void ZeroPackBuffer(std::vector<AAD::Jit::Pack_>* buf) {
+                for (auto& pack : *buf)
+                    pack.fill(0.0);
+            }
+
+            void SumComponentLanes(const std::vector<AAD::Jit::Pack_>& outAcc, size_t lanes, Vector_<double>* componentSums) {
+                for (size_t k = 0; k < outAcc.size(); ++k)
+                    for (size_t lane = 0; lane < lanes; ++lane)
+                        (*componentSums)[k] += outAcc[k][lane];
+            }
+
+            void SumJacobianSlice(size_t nOut,
+                                  size_t active,
+                                  size_t lanes,
+                                  const std::vector<AAD::Jit::Pack_>& outAcc,
+                                  const std::vector<AAD::Jit::Pack_>& rowAdjoints,
+                                  Vector_<double>* componentSums,
+                                  std::vector<Vector_<double>>* rowRisks) {
+                SumComponentLanes(outAcc, lanes, componentSums);
+                for (size_t k = 0; k < nOut; ++k)
+                    SumLanes(active, lanes, rowAdjoints.data() + k * active, &(*rowRisks)[k]);
+            }
+
+            void RunWeightedPacks(const PortfolioPlan_& plan,
+                                  const PathBatch_& batch,
+                                  Random_* random,
+                                  Vector_<>* draws,
+                                  std::vector<AAD::Jit::Pack_>* space,
+                                  std::vector<AAD::Jit::Pack_>* normalsBuf,
+                                  std::vector<AAD::Jit::Pack_>* outAcc,
+                                  Vector_<double>* componentSums,
+                                  Vector_<double>* risks) {
+                const auto& graph = plan.path_.graph_;
+                const auto& kernel = plan.kernel_;
+                auto* adjoints = space->data() + kernel.primalPacks_;
+                std::fill(risks->begin(), risks->end(), 0.0);
+                std::fill(componentSums->begin(), componentSums->end(), 0.0);
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                const size_t fullPacks = batch.pathCount_ / 4;
+                if (fullPacks > 0) {
+                    kernel.ClearAdjoints(space->data());
+                    ZeroPackBuffer(outAcc);
+                    for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
+                        const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
+                        FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data());
+                        Admit(kernel.runBatch_(space->data(), normalsBuf->data(), tilePacks, outAcc->data()) == 0, "Invalid portfolio JIT batch");
+                    }
+                    SumComponentLanes(*outAcc, 4, componentSums);
+                    SumLanes(graph.active_, 4, adjoints, risks);
+                }
+                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                    kernel.ClearAdjoints(space->data());
+                    ZeroPackBuffer(outAcc);
+                    FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
+                    Admit(kernel.runBatch_(space->data(), normalsBuf->data(), 1, outAcc->data()) == 0, "Invalid portfolio JIT tail");
+                    SumComponentLanes(*outAcc, tail, componentSums);
+                    SumLanes(graph.active_, tail, adjoints, risks);
+                }
+            }
+
+            void EvaluateJacobianPack(const PortfolioPlan_& plan,
+                                      const AAD::Jit::Pack_* normals,
+                                      size_t lanes,
+                                      std::vector<AAD::Jit::Pack_>* space,
+                                      std::vector<AAD::Jit::Pack_>* outAcc,
+                                      std::vector<AAD::Jit::Pack_>* rowAdjoints) {
+                const auto& graph = plan.path_.graph_;
+                const auto& kernel = plan.kernel_;
+                const size_t nOut = graph.OutputCount();
+                if (graph.normals_ > 0)
+                    std::copy_n(normals, graph.normals_, space->data() + graph.active_);
+                kernel.Forward(space->data());
+                kernel.Validate(space->data(), lanes);
+                for (size_t k = 0; k < nOut; ++k)
+                    for (size_t lane = 0; lane < lanes; ++lane)
+                        (*outAcc)[k][lane] += (*space)[kernel.outputs_[k]][lane];
+                auto* adjoints = space->data() + kernel.primalPacks_;
+                for (size_t k = 0; k < nOut; ++k) {
+                    kernel.ClearAdjoints(space->data());
+                    if (k > 0)
+                        (*space)[kernel.outputSeeds_[k - 1]].fill(0.0);
+                    (*space)[kernel.outputSeeds_[k]].fill(1.0);
+                    kernel.Reverse(space->data());
+                    auto* dst = rowAdjoints->data() + k * graph.active_;
+                    for (size_t j = 0; j < graph.active_; ++j)
+                        for (size_t lane = 0; lane < lanes; ++lane)
+                            dst[j][lane] += adjoints[j][lane];
+                }
+                (*space)[kernel.outputSeeds_[nOut - 1]].fill(0.0);
+            }
+
+            void RunJacobianFullPacks(const PortfolioPlan_& plan,
+                                      size_t fullPacks,
+                                      Random_* random,
+                                      Vector_<>* draws,
+                                      std::vector<AAD::Jit::Pack_>* space,
+                                      std::vector<AAD::Jit::Pack_>* normalsBuf,
+                                      std::vector<AAD::Jit::Pack_>* outAcc,
+                                      std::vector<AAD::Jit::Pack_>* rowAdjoints,
+                                      Vector_<double>* componentSums,
+                                      std::vector<Vector_<double>>* rowRisks) {
+                const auto& graph = plan.path_.graph_;
+                ZeroPackBuffer(outAcc);
+                ZeroPackBuffer(rowAdjoints);
+                for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
+                    const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
+                    FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data());
+                    for (size_t p = 0; p < tilePacks; ++p)
+                        EvaluateJacobianPack(plan, normalsBuf->data() + p * graph.normals_, 4, space, outAcc, rowAdjoints);
+                }
+                SumJacobianSlice(graph.OutputCount(), graph.active_, 4, *outAcc, *rowAdjoints, componentSums, rowRisks);
+            }
+
+            void RunJacobianPacks(const PortfolioPlan_& plan,
+                                  const PathBatch_& batch,
+                                  Random_* random,
+                                  Vector_<>* draws,
+                                  std::vector<AAD::Jit::Pack_>* space,
+                                  std::vector<AAD::Jit::Pack_>* normalsBuf,
+                                  std::vector<AAD::Jit::Pack_>* outAcc,
+                                  std::vector<AAD::Jit::Pack_>* rowAdjoints,
+                                  Vector_<double>* componentSums,
+                                  std::vector<Vector_<double>>* rowRisks) {
+                const auto& graph = plan.path_.graph_;
+                std::fill(componentSums->begin(), componentSums->end(), 0.0);
+                for (auto& r : *rowRisks)
+                    std::fill(r.begin(), r.end(), 0.0);
+                if (graph.OutputCount() == 1) {
+                    (*space)[plan.kernel_.outputSeeds_[0]].fill(1.0);
+                    RunWeightedPacks(plan, batch, random, draws, space, normalsBuf, outAcc, componentSums, &(*rowRisks)[0]);
+                    return;
+                }
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                if (const size_t fullPacks = batch.pathCount_ / 4; fullPacks > 0)
+                    RunJacobianFullPacks(plan, fullPacks, random, draws, space, normalsBuf, outAcc, rowAdjoints, componentSums, rowRisks);
+                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                    ZeroPackBuffer(outAcc);
+                    ZeroPackBuffer(rowAdjoints);
+                    FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
+                    EvaluateJacobianPack(plan, normalsBuf->data(), tail, space, outAcc, rowAdjoints);
+                    SumJacobianSlice(graph.OutputCount(), graph.active_, tail, *outAcc, *rowAdjoints, componentSums, rowRisks);
+                }
+            }
+
+            void ValidateFiniteRow(const Vector_<double>& row) {
+                for (const double v : row)
+                    Admit(std::isfinite(v), "Non-finite portfolio JIT risk");
+            }
+
+            void BuildJacobianResultMatrices(const JitPortfolioSelection_& sel,
+                                             const PortfolioPlan_& plan,
+                                             size_t width,
+                                             const std::vector<Vector_<double>>& rowRisks,
+                                             PortfolioJacobianBatchResult_* result) {
+                const size_t nModelCols = sel.modelInputs_ ? sel.modelInputs_->Size() : plan.model_->Parameters().size();
+                result->modelGradientSums_ = Matrix_<double>(static_cast<int>(width), static_cast<int>(nModelCols), 0.0);
+                result->constantGradientSums_.reserve(sel.tradePositions_.size());
+                for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                    const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                    const size_t nCols = cols ? cols->Size() : plan.constCounts_[t];
+                    result->constantGradientSums_.emplace_back(static_cast<int>(width), static_cast<int>(nCols), 0.0);
+                }
+                for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                    ValidateFiniteRow(rowRisks[k]);
+                    const auto modelGrad = PullbackPortfolioModelRow(plan, rowRisks[k]);
+                    WritePortfolioMatrixRow(&result->modelGradientSums_, k, modelGrad, 0, modelGrad.size(), sel.modelInputs_);
+                    for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                        const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                        WritePortfolioMatrixRow(&result->constantGradientSums_[t], k, rowRisks[k], plan.modelActive_ + plan.constOffsets_[t],
+                                                plan.constCounts_[t], cols);
+                    }
+                }
+            }
+        } // namespace
+
+        bool TryJitPortfolioWeightedBatches(
+            const JitPortfolioSelection_& sel,
+            const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume) {
+            using namespace AAD::Jit;
+            try {
+                const auto plan = BuildPortfolioPlan(sel);
+                const auto& graph = plan.path_.graph_;
+                const auto& sim = plan.rep_->Simulation();
+                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                Vector_<> draws(graph.normals_);
+                std::vector<AAD::Jit::Pack_> space(plan.kernel_.workspacePacks_);
+                std::vector<AAD::Jit::Pack_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                std::vector<AAD::Jit::Pack_> outAcc(graph.OutputCount());
+                Vector_<double> risks(graph.active_, 0.0);
+                for (size_t i = 0; i < graph.active_; ++i)
+                    space[i].fill(plan.inputs_[i]);
+                plan.kernel_.Prepare(space.data());
+                for (size_t k = 0; k < sel.weights_.size(); ++k)
+                    space[plan.kernel_.outputSeeds_[k]].fill(sel.weights_[k]);
+                consume([&](const PathBatch_& batch) {
+                    PortfolioWeightedBatchResult_ result(sel.outputs_.size());
+                    RunWeightedPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &result.componentSums_, &risks);
+                    double weighted = 0.0;
+                    for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                        Admit(std::isfinite(result.componentSums_[k]), "Non-finite portfolio component");
+                        weighted += sel.weights_[k] * result.componentSums_[k];
+                    }
+                    Admit(std::isfinite(weighted), "Non-finite portfolio weighted sum");
+                    ValidateFiniteRow(risks);
+                    result.weightedSum_ = weighted;
+                    const auto modelGrad = PullbackPortfolioModelRow(plan, risks);
+                    result.modelGradientSums_ = ProjectPortfolioVector(modelGrad, 0, modelGrad.size(), sel.modelInputs_);
+                    result.constantGradientSums_.reserve(sel.tradePositions_.size());
+                    for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                        const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                        result.constantGradientSums_.push_back(
+                            ProjectPortfolioVector(risks, plan.modelActive_ + plan.constOffsets_[t], plan.constCounts_[t], cols));
+                    }
+                    FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
+                    return result;
+                });
+                return true;
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        bool TryJitPortfolioJacobianBatches(
+            const JitPortfolioSelection_& sel,
+            size_t width,
+            const std::function<void(const std::function<PortfolioJacobianBatchResult_(const PathBatch_&)>&)>& consume) {
+            using namespace AAD::Jit;
+            try {
+                const auto plan = BuildPortfolioPlan(sel);
+                const auto& graph = plan.path_.graph_;
+                const auto& sim = plan.rep_->Simulation();
+                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                Vector_<> draws(graph.normals_);
+                std::vector<AAD::Jit::Pack_> space(plan.kernel_.workspacePacks_);
+                std::vector<AAD::Jit::Pack_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                std::vector<AAD::Jit::Pack_> outAcc(graph.OutputCount());
+                std::vector<AAD::Jit::Pack_> rowAdjoints(graph.OutputCount() * graph.active_);
+                std::vector<Vector_<double>> rowRisks(graph.OutputCount(), Vector_<double>(graph.active_, 0.0));
+                for (size_t i = 0; i < graph.active_; ++i)
+                    space[i].fill(plan.inputs_[i]);
+                plan.kernel_.Prepare(space.data());
+                plan.kernel_.ClearSeeds(space.data());
+                consume([&](const PathBatch_& batch) {
+                    PortfolioJacobianBatchResult_ result(sel.outputs_.size());
+                    RunJacobianPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &rowAdjoints, &result.componentSums_,
+                                     &rowRisks);
+                    for (const double c : result.componentSums_)
+                        Admit(std::isfinite(c), "Non-finite portfolio component");
+                    BuildJacobianResultMatrices(sel, plan, width, rowRisks, &result);
+                    FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
+                    return result;
+                });
+                return true;
             } catch (const Unsupported_&) {
                 return false;
             }
