@@ -1074,43 +1074,51 @@ namespace Dal::AAD::Jit {
                 return result;
             }
 
-            void Assign(const Graph_& g, const Slots_& last) {
+            void AssignMarket(const Graph_& g, const Slots_& last, Slots_* available, std::vector<std::uint8_t>* freeRegs) {
                 const auto first = g.Inputs();
                 const auto end = g.Slots();
-                Slots_ available;
                 Pinned_ pinned;
                 pinned.fill(NO_SLOT);
-                std::vector<std::uint8_t> freeRegs;
-                freeRegs.reserve(FREG_COUNT);
-                for (std::uint8_t r = FREG_COUNT; r > 0; --r)
-                    freeRegs.push_back(r - 1);
-
                 size_t kept = 0;
                 for (size_t pos = 0; pos < market_.size(); ++pos) {
                     const auto i = market_[pos];
-                    Release(g.nodes_[i - first], i, first, last, &available, &freeRegs);
+                    Release(g.nodes_[i - first], i, first, last, available, freeRegs);
                     // Share permanent market value slots while preserving separate ordered reverse pullbacks.
                     if (last[i] == end && ReuseMarket(g, &pinned, i))
                         continue;
                     market_[kept++] = i;
                     if (pos + 1 < market_.size() && last[i] == market_[pos + 1])
                         continue;
-                    address_[i] = Allocate(&available);
+                    address_[i] = Allocate(available);
                 }
                 market_.resize(kept);
+            }
 
+            void AssignPath(const Graph_& g, const Slots_& last, Slots_* available, std::vector<std::uint8_t>* freeRegs) {
+                const auto first = g.Inputs();
+                const auto end = g.Slots();
                 for (size_t pos = 0; pos < path_.size(); ++pos) {
                     const auto i = path_[pos];
-                    Release(g.nodes_[i - first], i, first, last, &available, &freeRegs);
+                    Release(g.nodes_[i - first], i, first, last, available, freeRegs);
                     if (pos + 1 < path_.size() && last[i] == path_[pos + 1])
                         continue;
-                    if (last[i] < end && !freeRegs.empty()) {
-                        freg_[i] = freeRegs.back();
-                        freeRegs.pop_back();
+                    if (last[i] < end && !freeRegs->empty()) {
+                        freg_[i] = freeRegs->back();
+                        freeRegs->pop_back();
                         continue;
                     }
-                    address_[i] = Allocate(&available);
+                    address_[i] = Allocate(available);
                 }
+            }
+
+            void Assign(const Graph_& g, const Slots_& last) {
+                Slots_ available;
+                std::vector<std::uint8_t> freeRegs;
+                freeRegs.reserve(FREG_COUNT);
+                for (std::uint8_t r = FREG_COUNT; r > 0; --r)
+                    freeRegs.push_back(r - 1);
+                AssignMarket(g, last, &available, &freeRegs);
+                AssignPath(g, last, &available, &freeRegs);
             }
 
             void MarkOperands(const Node_& node, size_t i, Slots_* last) {

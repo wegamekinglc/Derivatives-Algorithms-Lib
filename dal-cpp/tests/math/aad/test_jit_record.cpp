@@ -672,7 +672,7 @@ TEST(JitRecordTest, TestRecordsRealDalSwapGraphCalibrationJacobian) {
 TEST(JitRecordTest, TestReverseStubsPreserveLiveAdjointRegistersAndSpills) {
     if (!Jit::Available())
         GTEST_SKIP();
-    constexpr size_t COUNT = 16;
+    static constexpr size_t COUNT = 16;
     const auto evalExpr = [](const auto& x) {
         using namespace Dal;
         using Scalar_ = std::decay_t<decltype(x[0])>;
