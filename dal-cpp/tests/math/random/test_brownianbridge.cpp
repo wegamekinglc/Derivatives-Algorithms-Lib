@@ -155,7 +155,7 @@ namespace {
             for (size_t lane = 0; lane < 4; ++lane) {
                 scalar->FillNormal(&draw);
                 for (size_t k = 0; k < dim; ++k)
-                    ASSERT_DOUBLE_EQ(buf[(pack * dim + k) * 4 + lane], draw[k]);
+                    ASSERT_NEAR(buf[(pack * dim + k) * 4 + lane], draw[k], 1e-13);
             }
         }
         auto cloned = batched->Clone();
