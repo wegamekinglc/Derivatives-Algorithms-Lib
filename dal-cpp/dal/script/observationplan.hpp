@@ -99,6 +99,7 @@ namespace Dal {
             [[nodiscard]] const Vector_<size_t>& LiveEventIds() const { return liveEventIds_; }
             [[nodiscard]] const Vector_<String_>& ModelBindingNames() const { return modelBindingNames_; }
             [[nodiscard]] const String_& RegressionIndexName() const { return regressionIndexName_; }
+            [[nodiscard]] const Vector_<std::optional<size_t>>& RegressionOutputBySample() const { return regressionOutputBySample_; }
             [[nodiscard]] const Vector_<RegressionFeature_>& RegressionFeatures() const { return regressionFeatures_; }
             [[nodiscard]] size_t RegressionFeatureCount() const { return regressionFeatures_.empty() ? 1 : regressionFeatures_.size(); }
 

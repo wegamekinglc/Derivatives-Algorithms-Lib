@@ -358,3 +358,33 @@ namespace Dal::AAD::Jit {
     inline RecordNumber_ min(const RecordNumber_& a, double b) { return min(a, RecordNumber_(b)); }
     inline RecordNumber_ min(double a, const RecordNumber_& b) { return min(RecordNumber_(a), b); }
 } // namespace Dal::AAD::Jit
+
+namespace Dal::AAD {
+    using Jit::abs;
+    using Jit::erfc;
+    using Jit::exp;
+    using Jit::fabs;
+    using Jit::log;
+    using Jit::max;
+    using Jit::min;
+    using Jit::NCDF;
+    using Jit::NPDF;
+    using Jit::pow;
+    using Jit::sqrt;
+    using Jit::Value;
+} // namespace Dal::AAD
+
+namespace Dal {
+    using AAD::Jit::abs;
+    using AAD::Jit::erfc;
+    using AAD::Jit::exp;
+    using AAD::Jit::fabs;
+    using AAD::Jit::log;
+    using AAD::Jit::max;
+    using AAD::Jit::min;
+    using AAD::Jit::NCDF;
+    using AAD::Jit::NPDF;
+    using AAD::Jit::pow;
+    using AAD::Jit::sqrt;
+    using AAD::Jit::Value;
+} // namespace Dal

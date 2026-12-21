@@ -26,6 +26,10 @@
 #include <dal/time/schedules.hpp>
 
 namespace Dal::AAD {
+    namespace Jit {
+        class RecordNumber_;
+    }
+
     template <class T_ = double> class GSR_ final : public Model_<T_> {
         friend struct GsrJitAccess_;
         struct Step_ {
@@ -964,7 +968,7 @@ namespace Dal::AAD {
         }
         void InitHybrid(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions) {
             REQUIRE(basisSlots_.empty(), "InvalidGSRBasis: hybrid stepping does not support tenor basis");
-            InitObservations(timeline, definitions, true);
+            InitObservations(timeline, definitions, true, !std::is_same_v<T_, Jit::RecordNumber_>);
             double previous = 0.0;
             for (size_t i = 0; i < timeline.size(); ++i) {
                 if (timeline[i] > previous)
@@ -972,7 +976,8 @@ namespace Dal::AAD {
                 previous = timeline[i];
             }
         }
-        void AdvanceHybrid(size_t sample, const Vector_<>& factors, const Vector_<size_t>& factorSlots, T_* state, T_* logNumeraire) const {
+        template <class Factor_ = double>
+        void AdvanceHybrid(size_t sample, const Vector_<Factor_>& factors, const Vector_<size_t>& factorSlots, T_* state, T_* logNumeraire) const {
             REQUIRE(sample < steps_.size() && steps_[sample].advances_, "InvalidGSRPath: hybrid step was not prepared");
             REQUIRE(factorSlots.size() == NumFactors() + 1 && factors.size() >= NumFactors() + 1, "InvalidGSRPath: hybrid factor layout mismatch");
             const Step_& step = steps_[sample];
@@ -1112,7 +1117,7 @@ namespace Dal::AAD {
             }
         }
 
-        void InitObservations(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions, bool gaussian) {
+        void InitObservations(const Vector_<>& timeline, const Vector_<SampleDef_>& definitions, bool gaussian, bool computeSteps = true) {
             REQUIRE(timeline == productTimeLine_, "InvalidGSRTimeline: Allocate and Init timelines differ");
             this->ValidateTimeline(timeline, definitions);
             // Anchors are not risk parameters. Recreate their constant tape nodes after NewRecording.
@@ -1122,9 +1127,15 @@ namespace Dal::AAD {
                 const double current = timeline[i];
                 const Date_ sampleDate = DateAt(current);
                 static_cast<void>(Time(sampleDate));
-                if (gaussian && current > previous)
-                    ComputeStep(previous, current, &steps_[i]);
-                else
+                if (gaussian && current > previous) {
+                    if (computeSteps)
+                        ComputeStep(previous, current, &steps_[i]);
+                    else {
+                        steps_[i] = Step_();
+                        steps_[i].loading_ = BondLoading(previous, current);
+                        steps_[i].advances_ = true;
+                    }
+                } else
                     steps_[i] = Step_();
                 const auto variance = gaussian ? StateVariance(0.0, current) : Matrix_<T_>(NumFactors(), NumFactors(), T_(0.0));
                 const auto mean = gaussian ? DiscountedStateMean(current) : Vector_<T_>(NumFactors(), T_(0.0));

@@ -36,6 +36,10 @@ namespace Dal {
     using LVComponent_ = LocalVolSurfaceData_;
 
     namespace AAD {
+        namespace Jit {
+            class RecordNumber_;
+        }
+
         template <class T_> class LocalVolSurface_ {
             Vector_<> logSpots_;
             Vector_<> times_;
@@ -61,7 +65,22 @@ namespace Dal {
                 return (1.0 - weight) * vols_(static_cast<int>(row), hi - 1) + weight * vols_(static_cast<int>(row), hi);
             }
 
+            template <class F_> [[nodiscard]] T_ SpotInterpolatedRecorded(const T_& logSpot, const F_& volAtRow) const {
+                T_ result = volAtRow(0);
+                for (size_t i = 0; i + 1 < logSpots_.size(); ++i) {
+                    const double width = logSpots_[i + 1] - logSpots_[i];
+                    const T_ slope = (volAtRow(i + 1) - volAtRow(i)) / width;
+                    const T_ shifted = logSpot - logSpots_[i];
+                    // Left-tie on MAX/MIN preserves right-continuous interior knots and zero left-boundary slope.
+                    const T_ clamped = Dal::min(width, i == 0 ? Dal::max(0.0, shifted) : Dal::max(shifted, 0.0));
+                    result += slope * clamped;
+                }
+                return result;
+            }
+
             template <class F_> [[nodiscard]] T_ SpotInterpolated(const T_& logSpot, const F_& volAtRow) const {
+                if constexpr (std::is_same_v<T_, Jit::RecordNumber_>)
+                    return SpotInterpolatedRecorded(logSpot, volAtRow);
                 if (logSpots_.size() == 1 || Value(logSpot) <= logSpots_.front())
                     return volAtRow(0);
                 if (Value(logSpot) >= logSpots_.back())

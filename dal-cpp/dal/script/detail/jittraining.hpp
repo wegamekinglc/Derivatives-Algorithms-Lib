@@ -31,7 +31,20 @@ namespace Dal::Script::Detail {
         LsmcRows_* pays_;
         LsmcRows_* xByDay_;
         LsmcRows_* hByDay_;
+        LsmcRows_* discountByEvent_;
+    };
+
+    struct JitLsmcValueRequest_ {
+        const PreparedScript_& prepared_;
+        const AAD::Model_<double>& model_;
+        const ModelData_& modelData_;
+        const ScriptCompiled_* compiled_;
+        const JitExercise_& exercise_;
+        const Vector_<>* constValues_;
+        size_t nPaths_;
+        double* value_;
     };
 
     bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& request);
+    bool TryJitLsmcValue(const JitLsmcValueRequest_& request);
 } // namespace Dal::Script::Detail
