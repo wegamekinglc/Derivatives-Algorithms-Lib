@@ -8,4 +8,6 @@
 
 namespace Dal::Detail {
     BASE_EXPORT bool TryFillSobolNormalPacks(Random_* rsg, double* dst, size_t nPacks);
+
+    inline bool TryFillNormalPacks(Random_* rsg, double* dst, size_t nPacks) { return rsg && nPacks > 0 && rsg->FillNormalPacks(dst, nPacks); }
 } // namespace Dal::Detail

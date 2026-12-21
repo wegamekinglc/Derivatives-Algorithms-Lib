@@ -419,3 +419,29 @@ TEST(ScriptJitTest, TestCorrelatedBsBermudanTrainingMatchesAadet) {
     for (size_t i = 0; i < actual.risks_.size(); ++i)
         ASSERT_NEAR(actual.risks_[i], reference.risks_[i], 1e-7) << actual.names_[i].c_str();
 }
+
+namespace {
+    void CheckJitRngConfig(std::string_view name, const char* rsg, bool useBb, const char* precision) {
+        auto run = [&](const String_& engine) {
+            auto settings = Cases::Settings(engine, name);
+            settings.usePassiveConstants_ = false;
+            settings.rsg_ = rsg;
+            settings.useBb_ = useBb;
+            settings.normalPrecision_ = precision;
+            return Script::MCSimulation<Number_>(Cases::Product(name), Cases::Model(name), 2051, Cases::Valuation(), settings);
+        };
+        const auto reference = run("AADET");
+        const auto actual = run("JIT");
+        ASSERT_GT(reference.aggregated_, 0.0) << name;
+        Check(actual, reference, 2051);
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestBrownianBridgeAndMrg32JitMatchAadet) {
+    for (const auto* name : {"asian", "upout", "basket", "cap", "bermput"})
+        ASSERT_NO_FATAL_FAILURE(CheckJitRngConfig(name, "sobol", true, "Default"));
+    for (const auto* precision : {"Default", "Precise"}) {
+        ASSERT_NO_FATAL_FAILURE(CheckJitRngConfig("call", "mrg32", false, precision));
+        ASSERT_NO_FATAL_FAILURE(CheckJitRngConfig("asian", "mrg32", true, precision));
+    }
+}

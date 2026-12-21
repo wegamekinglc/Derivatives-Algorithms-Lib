@@ -721,7 +721,7 @@ namespace Dal::Script {
             FORCE_INLINE void FillNormalTile(size_t normals, size_t tilePacks, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* buf) {
                 if (!random || normals == 0)
                     return;
-                if (Dal::Detail::TryFillSobolNormalPacks(random, buf->data(), tilePacks))
+                if (Dal::Detail::TryFillNormalPacks(random, buf->data(), tilePacks))
                     return;
                 for (size_t pack = 0; pack < tilePacks; ++pack) {
                     auto* dst = buf + pack * normals;
