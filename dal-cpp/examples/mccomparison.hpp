@@ -39,6 +39,19 @@ namespace Dal::Examples {
         return maximum;
     }
 
+    inline void CheckExecution(const Script::AadExecution_& expected, const Script::AadExecution_& actual) {
+        REQUIRE(actual.engine_ == expected.engine_ && actual.codeBytes_ == expected.codeBytes_ && actual.fallback_ == expected.fallback_,
+                "Execution changed during timing");
+    }
+
+    inline std::string TimingSummary(const Script::AadExecution_& aad, double referenceMs, double candidateMs) {
+        std::ostringstream out;
+        out << "median AADET ms=" << ExampleFloat(referenceMs, 4) << " JIT request ms=" << ExampleFloat(candidateMs, 4) << " | " << Execution(aad);
+        if (WholePath(aad) && candidateMs > 0.0)
+            out << " AADET/JIT=" << ExampleFloat(referenceMs / candidateMs, 2) << "x";
+        return out.str();
+    }
+
     inline Script::SimResults_ CompareFirstOrder(const String_& label,
                                                  const Script::ScriptProductData_& product,
                                                  const Handle_<ModelData_>& model,
@@ -65,10 +78,7 @@ namespace Dal::Examples {
                 const auto result = run();
                 const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
                 (useJit ? jit : aadet)[i] = elapsed.count();
-                const auto& expected = useJit ? candidate.aad_ : reference.aad_;
-                REQUIRE(result.aad_.engine_ == expected.engine_ && result.aad_.codeBytes_ == expected.codeBytes_ &&
-                            result.aad_.fallback_ == expected.fallback_,
-                        "Execution changed during timing");
+                CheckExecution(useJit ? candidate.aad_ : reference.aad_, result.aad_);
                 maxRiskDiff = std::max(maxRiskDiff, CheckFirstOrder(reference, result, paths));
             }
         }
@@ -76,14 +86,9 @@ namespace Dal::Examples {
             std::sort(samples.begin(), samples.end());
             return (samples[1] + samples[2]) / 2.0;
         };
-        const double referenceMs = median(aadet), candidateMs = median(jit);
-        const auto& aad = candidate.aad_;
         std::ostringstream out;
         out << label << " | first order, paths=" << paths << " PV=" << ExampleFloat(candidate.aggregated_ / paths, 9)
-            << " max risk diff=" << maxRiskDiff << " | median AADET ms=" << ExampleFloat(referenceMs, 4)
-            << " JIT request ms=" << ExampleFloat(candidateMs, 4) << " | " << Execution(aad);
-        if (WholePath(aad) && candidateMs > 0.0)
-            out << " AADET/JIT=" << ExampleFloat(referenceMs / candidateMs, 2) << "x";
+            << " max risk diff=" << maxRiskDiff << " | " << TimingSummary(candidate.aad_, median(aadet), median(jit));
         std::cout << out.str() << '\n';
         return candidate;
     }
