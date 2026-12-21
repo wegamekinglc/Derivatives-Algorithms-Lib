@@ -141,7 +141,7 @@ TEST(ScriptJitTest, TestFallbackAndInvalidSettings) {
     ASSERT_FALSE(tree.aad_.fallback_.empty());
     ASSERT_EQ(tree.aad_.codeBytes_, 0U);
     settings.compiled_ = true;
-    const Script::ScriptProductData_ product("unsupported", {Cell_(TODAY.AddDays(365))}, {"pay PAYS SQRT(SPOT())"});
+    const Script::ScriptProductData_ product("unsupported", {Cell_(TODAY.AddDays(365))}, {"IF SPOT() > 110 OR SPOT() < 90 THEN pay PAYS 1 END"});
     const auto fallback = Script::MCSimulation<Number_>(product, Cases::Model("call"), 129, Cases::Valuation(), settings);
     settings.aadEngine_ = "AADET";
     const auto native = Script::MCSimulation<Number_>(product, Cases::Model("call"), 129, Cases::Valuation(), settings);
@@ -236,7 +236,8 @@ TEST(ScriptJitTest, TestConcurrentRatesAndNativeRecordingKeepTheirOwnTapes) {
 }
 
 TEST(ScriptJitTest, TestGsrUnsupportedOperationPreservesRiskAndNextRecording) {
-    const Script::ScriptProductData_ data("fallback", {Cell_(TODAY.AddDays(365))}, {"pay PAYS SQRT(FIX(IR[USD,DF,2028-01-03]))"});
+    const Script::ScriptProductData_ data("fallback", {Cell_(TODAY.AddDays(365))},
+                                          {"IF FIX(IR[USD,DF,2028-01-03]) > 0.9 OR FIX(IR[USD,DF,2028-01-03]) < 0.8 THEN pay PAYS 1 END"});
     const auto run = [&](const String_& engine) {
         return Script::MCSimulation<Number_>(data, Cases::Model("gsr"), 257, Cases::Valuation(), Cases::Settings(engine));
     };
@@ -333,4 +334,88 @@ TEST(ScriptJitTest, TestBatchedJitIsBitwiseStableAcrossWorkerCounts) {
         ASSERT_EQ(single.risks_, multi.risks_);
         Check(multi, Price(name, "AADET", 2051), 2051);
     }
+}
+
+TEST(ScriptJitTest, TestMultiAssetCorrelatedBsAndVectorExtremaCompileToJit) {
+    Dal::Matrix_<> corr(5, 5, 0.3);
+    for (int i = 0; i < 5; ++i) {
+        corr(i, i) = 1.0;
+        if (i + 1 < 5)
+            corr(i, i + 1) = corr(i + 1, i) = 0.55;
+    }
+    const Handle_<ModelData_> model(new Dal::CorrelatedBSModelData_("basket5", {"EQ[A]", "EQ[B]", "EQ[C]", "EQ[D]", "EQ[E]"},
+                                                                    {100.0, 96.0, 104.0, 92.0, 108.0}, {0.20, 0.24, 0.18, 0.27, 0.22},
+                                                                    {0.01, 0.015, 0.005, 0.02, 0.01}, 0.035, corr));
+    const Script::ScriptProductData_ product("rainbow5", {Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+                                             {"mid = 0.5 * (FIX(EQ[A]) + FIX(EQ[E]))",
+                                              "APPEND(perf, FIX(EQ[A]) / 100) APPEND(perf, FIX(EQ[B]) / 96) APPEND(perf, FIX(EQ[C]) / 104) "
+                                              "APPEND(perf, FIX(EQ[D]) / 92) APPEND(perf, FIX(EQ[E]) / 108) "
+                                              "pay PAYS 100 * MAX(MIN(perf) - 0.85, 0) + 50 * MAX(MAX(perf) - 1.05, 0) + 0.1 * MAX(mid - 100, 0)"});
+    const auto reference = Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), Cases::Settings("AADET"));
+    const auto actual = Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_GT(reference.aggregated_, 0.0);
+    ASSERT_EQ(reference.risks_.size(), 16U);
+    Check(actual, reference, 2051);
+}
+
+TEST(ScriptJitTest, TestMathOpcodesSqrtLogExpPowAndConstDivCompileToJit) {
+    const Script::ScriptProductData_ product(
+        "mathops", {Cell_("K"), Cell_(TODAY.AddDays(365))},
+        {"100",
+         "s = SPOT() "
+         "pay PAYS SQRT(s) + LOG(s / K + 1.5) + EXP(0.005 * (s - K)) + (s / K) ^ 1.35 + 1.05 ^ (s / K) + (s / K) ^ (1.0 + 0.002 * s) + 100 / s"});
+    const auto run = [&](const String_& engine) {
+        return Script::MCSimulation<Number_>(product, Cases::Model("call"), 2051, Cases::Valuation(), Cases::Settings(engine));
+    };
+    const auto reference = run("AADET");
+    const auto actual = run("JIT");
+    ASSERT_GT(reference.aggregated_, 0.0);
+    Check(actual, reference, 2051);
+}
+
+TEST(ScriptJitTest, TestLsmcTrainingJitMatchesAadetForRetrainedBumpAndValidation) {
+    auto run = [&](const String_& engine) {
+        auto settings = Cases::Settings(engine, "bermput");
+        settings.lsmcTrainingPaths_ = 2048;
+        settings.lsmcValidationPaths_ = 512;
+        settings.lsmcPolicyRiskMode_ = "RetrainedBump";
+        return Script::MCSimulation<Number_>(Cases::Product("bermput"), Cases::Model("bermput"), 2051, Cases::Valuation(), settings);
+    };
+    const auto reference = run("AADET");
+    const auto actual = run("JIT");
+    ASSERT_GT(reference.aggregated_, 0.0);
+    ASSERT_EQ(actual.aad_.engine_, Script::JitAvailable() ? "JIT" : "AADET") << actual.aad_.fallback_.c_str();
+    ASSERT_EQ(actual.names_, reference.names_);
+    ASSERT_NEAR(actual.aggregated_ / 2051.0, reference.aggregated_ / 2051.0, 1e-9);
+    ASSERT_EQ(actual.risks_.size(), reference.risks_.size());
+    for (size_t i = 0; i < actual.risks_.size(); ++i)
+        ASSERT_NEAR(actual.risks_[i], reference.risks_[i], 1e-7) << actual.names_[i].c_str();
+}
+
+TEST(ScriptJitTest, TestCorrelatedBsBermudanTrainingMatchesAadet) {
+    Dal::Matrix_<> corr(3, 3, 0.35);
+    for (int i = 0; i < 3; ++i)
+        corr(i, i) = 1.0;
+    const Handle_<ModelData_> model(new Dal::CorrelatedBSModelData_("tri", {"EQ[A]", "EQ[B]", "EQ[C]"}, {100.0, 98.0, 102.0}, {0.22, 0.25, 0.19},
+                                                                    {0.01, 0.015, 0.02}, 0.03, corr));
+    Script::ScriptProductSettings_ productSettings;
+    productSettings.defaultIndex_ = "EQ[A]";
+    const Script::ScriptProductData_ product("berm3", {Cell_(TODAY.AddDays(120)), Cell_(TODAY.AddDays(240)), Cell_(TODAY.AddDays(365))},
+                                             {"EXERCISE MAX(101 - (FIX(EQ[A]) + FIX(EQ[B]) + FIX(EQ[C])) / 3, 0)",
+                                              "EXERCISE MAX(101 - (FIX(EQ[A]) + FIX(EQ[B]) + FIX(EQ[C])) / 3, 0)",
+                                              "pay PAYS MAX(101 - (FIX(EQ[A]) + FIX(EQ[B]) + FIX(EQ[C])) / 3, 0)"},
+                                             productSettings);
+    auto run = [&](const String_& engine) {
+        auto settings = Cases::Settings(engine);
+        settings.lsmcTrainingPaths_ = 2048;
+        return Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), settings);
+    };
+    const auto reference = run("AADET");
+    const auto actual = run("JIT");
+    ASSERT_GT(reference.aggregated_, 0.0);
+    ASSERT_EQ(actual.names_, reference.names_);
+    ASSERT_EQ(actual.risks_.size(), 10U);
+    ASSERT_NEAR(actual.aggregated_ / 2051.0, reference.aggregated_ / 2051.0, 1e-9);
+    for (size_t i = 0; i < actual.risks_.size(); ++i)
+        ASSERT_NEAR(actual.risks_[i], reference.risks_[i], 1e-7) << actual.names_[i].c_str();
 }

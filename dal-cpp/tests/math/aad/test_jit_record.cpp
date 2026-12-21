@@ -740,3 +740,46 @@ TEST(JitRecordTest, TestCacheDistinguishesMultiOutputGraphs) {
     ASSERT_EQ(k2.outputs_.size(), 2U);
     ASSERT_EQ(k3.outputs_.size(), 1U);
 }
+
+namespace {
+    void CheckCompiledSwapCalibration(Dal::CurveParameterization_ parameterization, Dal::LogDfScheme_ scheme) {
+        SCOPED_TRACE(std::string(parameterization.String()) + "/" + scheme.String());
+        auto spec = Dal::JitCases::SwapCurve();
+        spec.parameterization_ = parameterization;
+        spec.logDfScheme_ = scheme;
+        if (parameterization == Dal::CurveParameterization_::Value_::ZERO_RATE ||
+            parameterization == Dal::CurveParameterization_::Value_::PIECEWISE_LINEAR_FWD)
+            spec.knotDates_.erase(spec.knotDates_.begin());
+        const auto run = [&](const char* engine) {
+            const AAD::EngineScope_ select(engine);
+            return Dal::JitCases::Calibrate(spec);
+        };
+        const auto reference = run("AADET");
+        const auto sweepsBefore = AAD::SweepStatistics();
+        const auto graphBefore = Dal::Tape::SwapGraphStatistics();
+        const auto actual = run("JIT");
+        const auto sweepsAfter = AAD::SweepStatistics();
+        const auto graphAfter = Dal::Tape::SwapGraphStatistics();
+        ASSERT_GT(sweepsAfter.jit_, sweepsBefore.jit_);
+        ASSERT_EQ(sweepsAfter.aadet_, sweepsBefore.aadet_);
+        ASSERT_EQ(graphAfter.builds_ - graphBefore.builds_, 1U);
+        ASSERT_GT(graphAfter.evaluations_ - graphBefore.evaluations_, 1U);
+        ASSERT_EQ(actual.size(), reference.size());
+        for (size_t i = 0; i < actual.size(); ++i)
+            ASSERT_NEAR(actual[i], reference[i], 1e-11) << i;
+    }
+} // namespace
+
+TEST(JitRecordTest, TestCompiledSwapGraphCalibratesAllCurveParameterizations) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    using Param_ = Dal::CurveParameterization_::Value_;
+    using Scheme_ = Dal::LogDfScheme_::Value_;
+    CheckCompiledSwapCalibration(Param_::LOG_DISCOUNT, Scheme_::LOG_LINEAR);
+    CheckCompiledSwapCalibration(Param_::LOG_DISCOUNT, Scheme_::LOG_CUBIC_NATURAL);
+    CheckCompiledSwapCalibration(Param_::LOG_DISCOUNT, Scheme_::MIXED);
+    CheckCompiledSwapCalibration(Param_::ZERO_RATE, Scheme_::LOG_LINEAR);
+    CheckCompiledSwapCalibration(Param_::ZERO_RATE, Scheme_::LOG_CUBIC_NATURAL);
+    CheckCompiledSwapCalibration(Param_::PIECEWISE_CONSTANT_FWD, Scheme_::LOG_LINEAR);
+    CheckCompiledSwapCalibration(Param_::PIECEWISE_LINEAR_FWD, Scheme_::LOG_LINEAR);
+}

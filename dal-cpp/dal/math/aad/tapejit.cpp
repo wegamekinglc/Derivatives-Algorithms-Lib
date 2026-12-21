@@ -22,6 +22,10 @@ namespace Dal::AAD {
 
     namespace Jit {
         void CountSweep(bool jit) { ++(jit ? statistics.jit_ : statistics.aadet_); }
+        void CountCompile(size_t codeBytes, double compileSeconds) {
+            statistics.codeBytes_ += codeBytes;
+            statistics.compileSeconds_ += compileSeconds;
+        }
 
 #ifdef DAL_AAD_JIT_X64
         namespace {

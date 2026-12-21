@@ -9,6 +9,7 @@
 #include <dal/curve/tapediscount.hpp>
 #include <dal/curve/yczerorate.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/storage/archive.hpp>
 #include <dal/utilities/algorithms.hpp>
 #include <dal/utilities/exceptions.hpp>
@@ -121,6 +122,7 @@ namespace Dal {
         template class DiscountZeroRate_<double>;
         template class DiscountZeroRate_<AAD::Number_>;
         template class DiscountZeroRate_<AAD::Number_, DiscountCurve_<AAD::Number_>>;
+        template class DiscountZeroRate_<AAD::Jit::RecordNumber_>;
     } // namespace Tape
 
     std::unique_ptr<DiscountCurve_> NewDiscountZeroRate(const String_& name,

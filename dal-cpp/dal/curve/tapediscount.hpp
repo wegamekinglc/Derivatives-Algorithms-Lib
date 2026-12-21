@@ -15,14 +15,15 @@ namespace Dal {
         }
 
         // exp(logDf) folded with the optional base-curve multiplier: std::exp on the double path,
-        // AAD::exp on the tape path.
+        // ADL exp on AAD / JIT recording paths.
         template <class T_, class B_> T_ DiscountFromLogDf(const T_& logDf, const Handle_<B_>& base, const Date_& from, const Date_& to) {
             if constexpr (std::is_same_v<T_, double>) {
                 return std::exp(logDf) * (base ? (*base)(from, to) : 1.0);
             } else {
+                using AAD::exp;
                 if (base)
-                    return AAD::exp(logDf) * (*base)(from, to);
-                return AAD::exp(logDf);
+                    return exp(logDf) * (*base)(from, to);
+                return exp(logDf);
             }
         }
     } // namespace Tape
