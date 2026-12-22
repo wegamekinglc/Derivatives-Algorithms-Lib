@@ -9,12 +9,14 @@
 
 int main() {
     using namespace Dal;
-    InitGlobalData(1);
+    InitGlobalData();
+    Examples::ScopedClock_ setupClock;
     const auto fit = MarketIvExample::Fit();
     REQUIRE(fit.IsSuccess(), fit.Failure());
     const auto grid = MarketIvExample::Grid(fit.Snapshot());
     REQUIRE(grid.IsSuccess(), grid.Failure());
     const auto model = NewMarketIvLocalVolModelData("market", grid, MarketIvExample::Settings());
+    const double setupMs = setupClock.ElapsedMs();
     ScriptValuationSettings_ valuation;
     valuation.evaluationDate_ = MarketIvExample::Today();
     MonteCarloSettings_ simulation;
@@ -26,5 +28,5 @@ int main() {
                                      valuation, simulation)
                 .at("PV");
         },
-        [&](const auto& product) { return InspectMarketIvLocalVolExecution(product, *model, valuation, simulation); });
+        [&](const auto& product) { return InspectMarketIvLocalVolExecution(product, *model, valuation, simulation); }, setupMs);
 }

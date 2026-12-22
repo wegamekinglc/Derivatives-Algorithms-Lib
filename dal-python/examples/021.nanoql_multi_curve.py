@@ -6,6 +6,7 @@ from time import perf_counter
 from typing import NamedTuple
 
 import dal
+from table_format import measure_ms, print_performance_table, print_table
 
 TODAY = date(2012, 12, 11)
 NOTIONAL = 1_000_000
@@ -235,24 +236,28 @@ def price_swap(start, calendar, discount, projection):
 
 
 def print_swap_prices(prices):
-    print(
-        f"\n{'5Y input / trade':<20}{'DAL NPV (EUR)':>15}{'NanoQL (EUR)':>15}{'Spread (%)':>14}{'Rate (%)':>12}"
-    )
-    print("-" * 76)
     reference = (
         ("0.762%  5Y spot", 3076.04, -0.0006, 0.0076),
         ("0.762%  1Y x 5Y", 19202.54, -0.0038, 0.0109),
         ("0.900%  5Y spot", 9922.71, -0.0020, 0.0090),
         ("0.900%  1Y x 5Y", 19202.54, -0.0038, 0.0109),
     )
+    rows = []
     for (name, expected_pv, expected_spread, expected_rate), (pv, spread, rate) in zip(reference, prices):
-        print(f"{name:<20}{pv:>15.2f}{expected_pv:>15.2f}{100 * spread:>14.5f}{100 * rate:>12.5f}")
+        rows.append([name, f"{pv:.2f}", f"{expected_pv:.2f}", f"{100 * spread:.5f}", f"{100 * rate:.5f}"])
         if not (
             abs(pv - expected_pv) < 0.005
             and abs(spread - expected_spread) < 0.00005
             and abs(rate - expected_rate) < 0.00005
         ):
             raise RuntimeError(f"{name} differs from the published value")
+    print_table(
+        "EUR multi-curve swap valuation vs NanoQL reference",
+        ["5Y input / trade", "DAL NPV (EUR)", "NanoQL (EUR)", "Spread (%)", "Rate (%)"],
+        rows,
+        alignments=["<", ">", ">", ">", ">"],
+        min_widths=[18, 14, 14, 12, 10],
+    )
 
 
 def main():
@@ -260,16 +265,17 @@ def main():
     calendar = dal.Holidays_("TARGET")
     spot = advance_business_days(TODAY, 2, calendar)
     forward = adjust(add_months(spot, 12), calendar)
-    discount = calibrate(TODAY, estr_quotes(spot, calendar), calendar)
-    projections = [
-        calibrate(spot, euribor_quotes(spot, calendar, quote), calendar, discount.curve_)
-        for quote in (BASE_QUOTE, SHOCKED_QUOTE)
-    ]
-    prices = [
-        price_swap(start, calendar, discount.curve_, result.curve_)
-        for result in projections
-        for start in (spot, forward)
-    ]
+    discount, estr_ms = measure_ms(lambda: calibrate(TODAY, estr_quotes(spot, calendar), calendar))
+    base_proj, base_ms = measure_ms(lambda: calibrate(spot, euribor_quotes(spot, calendar, BASE_QUOTE), calendar, discount.curve_))
+    shocked_proj, shocked_ms = measure_ms(lambda: calibrate(spot, euribor_quotes(spot, calendar, SHOCKED_QUOTE), calendar, discount.curve_))
+    projections = [base_proj, shocked_proj]
+    prices, val_ms = measure_ms(
+        lambda: [
+            price_swap(start, calendar, discount.curve_, result.curve_)
+            for result in projections
+            for start in (spot, forward)
+        ]
+    )
     elapsed_ms = 1000 * (perf_counter() - timer)
 
     print(f"EUR multi-curve example, {TODAY}, natural cubic log-DF interpolation")
@@ -279,7 +285,15 @@ def main():
             f"{diag.curve_name}: {len(diag.market_rates)} quotes, max absolute residual {1e4 * diag.max_abs_residual:.2e} bp"
         )
     print_swap_prices(prices)
-    print(f"\nCalibration and pricing time: {elapsed_ms:.3f} ms")
+    print_performance_table(
+        [
+            ("ESTR discount calibration", "Native C++", "30 quotes", estr_ms, ""),
+            ("Euribor 6M base calibration", "Native C++", "36 quotes", base_ms, ""),
+            ("Euribor 6M shocked calibration", "Native C++", "36 quotes", shocked_ms, ""),
+            ("4 swap valuations", "Native C++", "4 trades", val_ms, ""),
+        ]
+    )
+    print(f"Calibration and pricing time: {elapsed_ms:.3f} ms")
 
 
 if __name__ == "__main__":

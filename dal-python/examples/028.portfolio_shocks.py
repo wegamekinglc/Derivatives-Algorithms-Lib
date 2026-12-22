@@ -3,6 +3,7 @@
 import math
 
 import dal
+from table_format import current_aad_engine, format_ms, measure_median_ms, print_performance_table, print_table
 
 
 today = dal.Date_(2026, 9, 28)
@@ -36,17 +37,39 @@ put = dal.ScenarioOption_New(
 )
 book = dal.ScenarioPortfolio_New(market, [swap, put])
 small = [dal.LogDiscountShift_New("usd", node, -1e-7), dal.SpotShift_New("put", 1.0, 1e-5)]
-linear = dal.EstimatePortfolioChange(book, small)["changes_by_currency"]["USD"]
-full = dal.RevaluePortfolio(book, small)["changes_by_currency"]["USD"]
-print(f"Small change in USD, linear={linear:.10f}, full={full:.10f}")
+linear_res, lin_ms = measure_median_ms(lambda: dal.EstimatePortfolioChange(book, small), warmup=1, rounds=5)
+full_res, full_ms = measure_median_ms(lambda: dal.RevaluePortfolio(book, small), warmup=1, rounds=5)
+linear = linear_res["changes_by_currency"]["USD"]
+full = full_res["changes_by_currency"]["USD"]
 if not math.isclose(linear, full, rel_tol=0.0, abs_tol=1e-8):
     raise RuntimeError("Small-shock estimates disagree")
 
 add = dal.SpotShift_New("put", 1.0, 10.0)
 scale = dal.SpotShift_New("put", 0.8, 0.0)
-for steps, expected in (([add, scale], 88.0), ([scale, add], 90.0)):
-    stress = dal.RevaluePortfolio(book, steps)
+rows = [
+    ["Small shock (linear)", "100.00001", f"{linear:+.10f}", format_ms(lin_ms)],
+    ["Small shock (full reval)", "100.00001", f"{full:+.10f}", format_ms(full_ms)],
+]
+perf = [
+    ("Linear shock estimate", current_aad_engine(), "2 trades (swap+put)", lin_ms, "median of 5"),
+    ("Full shock revaluation", "Reval", "2 trades (swap+put)", full_ms, "median of 5"),
+]
+for label, steps, expected in (
+    ("Order 1: (+10) then (*0.8)", [add, scale], 88.0),
+    ("Order 2: (*0.8) then (+10)", [scale, add], 90.0),
+):
+    stress, s_ms = measure_median_ms(lambda s=steps: dal.RevaluePortfolio(book, s), warmup=1, rounds=5)
     if stress["steps"][-1]["after"] != expected:
         raise RuntimeError("Shift order changed")
-    print(f"Final spot {expected:.2f}  USD change {stress['changes_by_currency']['USD']:+.8f}")
+    rows.append([label, f"{expected:.2f}", f"{stress['changes_by_currency']['USD']:+.8f}", format_ms(s_ms)])
+    perf.append((label, "Reval", "2 trades (swap+put)", s_ms, "median of 5"))
+
+print_table(
+    "Mixed USD portfolio shock reconciliation & ordering",
+    ["Scenario", "Final spot", "USD change", "Median (ms)"],
+    rows,
+    alignments=["<", ">", ">", ">"],
+    min_widths=[28, 12, 16, 12],
+)
+print_performance_table(perf)
 print("Ordered shifts checked")

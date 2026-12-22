@@ -1,6 +1,7 @@
 import math
 import dal
 from float_format import format_float
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 D = dal.Date_(2026, 9, 12)
 H = dal.Date_(2026, 9, 11)
@@ -27,12 +28,17 @@ valuation = dal.ScriptValuationSettings_(
     today_fixing=dal.TodayFixingPolicy_.MODEL,
     fixings=snapshot,
 )
-result = dal.MonteCarlo_ValueWithSettings(
-    product,
-    model,
-    4096,
-    valuation=valuation,
-    simulation=dal.MonteCarloSettings_(enable_aad=True, compiled=True, second_order_inputs=["spot", "SCALE"]),
+simulation = dal.MonteCarloSettings_(enable_aad=True, compiled=True, second_order_inputs=["spot", "SCALE"])
+result, aad_ms = measure_median_ms(
+    lambda: dal.MonteCarlo_ValueWithSettings(
+        product,
+        model,
+        4096,
+        valuation=valuation,
+        simulation=simulation,
+    ),
+    warmup=1,
+    rounds=3,
 )
 if not math.isclose(result["PV"], 260.0, rel_tol=0.0, abs_tol=2.6e-10):
     raise RuntimeError(f"Expected PV=260.0 within 2.6e-10; got {result['PV']!r}")
@@ -65,4 +71,14 @@ if explanation["model_bindings"] != [
     raise RuntimeError(
         f"Expected inferred spot binding for {index}; got {explanation['model_bindings']!r}"
     )
+print_table(
+    "FIX settings & historical/future fixing AAD results",
+    ["Metric", "Value"],
+    [[key, format_float(value, 6)] for key, value in result.items()],
+    alignments=["<", ">"],
+    min_widths=[16, 16],
+)
+print_performance_table(
+    [("FIX script AAD + 2nd-order", current_aad_engine(), "4096 paths", aad_ms, "median of 3")]
+)
 print(", ".join(f"{key}={format_float(value, 4)}" for key, value in result.items()))
