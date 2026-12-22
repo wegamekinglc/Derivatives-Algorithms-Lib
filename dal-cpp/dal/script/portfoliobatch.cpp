@@ -7,6 +7,7 @@
 
 #include <dal/platform/platform.hpp>
 #include <dal/script/blockedreplay.hpp>
+#include <dal/script/detail/jitportfolio.hpp>
 #include <dal/script/portfoliobatch.hpp>
 #include <dal/script/portfoliopassive.hpp>
 #include <dal/script/simulation.hpp>
@@ -430,6 +431,18 @@ namespace Dal::Script::Detail {
         }
         constexpr auto EVALUATE_TREE = [](const auto& trade, const auto& path, auto& state) { trade.Evaluate(path, state); };
 
+        bool ShouldUsePortfolioJit(const PreparedScript_& representative, const AAD::TapeCapacityBudget_* tape) {
+            return !tape && representative.Simulation().compiled_.value_or(DEFAULT_COMPILED) && representative.Simulation().aadEngine_ == "JIT" &&
+                   AAD::CaptureEngine().jit_;
+        }
+
+        template <class O_, class A_> bool DispatchPortfolioJit(const JitPortfolioSelection_& sel, size_t width, const A_& adapter) {
+            if constexpr (!O_::BLOCKED)
+                return TryJitPortfolioWeightedBatches(sel, adapter);
+            else
+                return TryJitPortfolioJacobianBatches(sel, width, adapter);
+        }
+
         template <class O_, class C_>
         auto RunSelectedNative(const PreparedPortfolio_& portfolio,
                                size_t group,
@@ -440,6 +453,26 @@ namespace Dal::Script::Detail {
                                const C_& consume) {
             const auto& representative = portfolio.Trades()[selection.tradePositions_.front()];
             REQUIRE2(representative.Simulation().enableAad_, "UnsupportedPortfolioJacobianBatch: native preparation is required", ScriptError_);
+            if (ShouldUsePortfolioJit(representative, tape)) {
+                const JitPortfolioSelection_ jitSelection{portfolio,
+                                                          group,
+                                                          outputs,
+                                                          selection.tradePositions_,
+                                                          selection.outputEvaluators_,
+                                                          selection.weights_,
+                                                          selection.modelInputs_,
+                                                          selection.gradients_};
+                using RunFn_ = std::function<typename O_::Result_(const PathBatch_&)>;
+                using Ret_ = decltype(consume(std::declval<const RunFn_&>()));
+                if constexpr (std::is_void_v<Ret_>) {
+                    if (DispatchPortfolioJit<O_>(jitSelection, width, [&](const RunFn_& run) { consume(run); }))
+                        return;
+                } else {
+                    std::optional<Ret_> result;
+                    if (DispatchPortfolioJit<O_>(jitSelection, width, [&](const RunFn_& run) { result.emplace(consume(run)); }))
+                        return std::move(*result);
+                }
+            }
             if (representative.Simulation().compiled_.value_or(DEFAULT_COMPILED))
                 return RunNativeBatches<O_>(portfolio, group, outputs, selection, BuildCompiledState<AAD::Number_>(),
                                             EvaluateCompiled<AAD::Number_>(), tape, width, consume);

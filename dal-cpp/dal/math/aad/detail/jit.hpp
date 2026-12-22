@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 namespace Dal::AAD::Jit {
@@ -52,7 +53,9 @@ namespace Dal::AAD::Jit {
         MASK_AND,
         MASK_OR,
         MASK_NOT,
-        SELECT
+        SELECT,
+        LOOP,
+        LOOP_OUT
     };
 
     using Slot_ = std::uint16_t;
@@ -79,6 +82,28 @@ namespace Dal::AAD::Jit {
     static_assert(sizeof(Node_) == 16);
 
     struct Graph_;
+    struct LoopBody_;
+
+    inline bool SameDoubleBytes(const std::vector<double>& lhs, const std::vector<double>& rhs) {
+        return lhs.size() == rhs.size() && (lhs.empty() || std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(double)) == 0);
+    }
+
+    struct LoopCall_ {
+        size_t bodyId_ = 0;
+        size_t steps_ = 0;
+        size_t normalOffset_ = 0;
+        std::vector<size_t> invariants_;
+        std::vector<size_t> initCarries_;
+        std::vector<double> stepParams_;
+        std::vector<size_t> outSlots_;
+
+        bool operator==(const LoopCall_& other) const {
+            return std::tie(bodyId_, steps_, normalOffset_, invariants_, initCarries_, outSlots_) ==
+                       std::tie(other.bodyId_, other.steps_, other.normalOffset_, other.invariants_, other.initCarries_, other.outSlots_) &&
+                   SameDoubleBytes(stepParams_, other.stepParams_);
+        }
+    };
+
     struct Scalar_ {
         Graph_* graph_;
         size_t slot_;
@@ -86,6 +111,8 @@ namespace Dal::AAD::Jit {
 
     struct Guards_ {
         std::vector<size_t> spots_, denominators_, degrees_;
+
+        [[nodiscard]] bool Empty() const { return spots_.empty() && denominators_.empty() && degrees_.empty(); }
 
         template <class F_> void Visit(F_ fn) {
             for (auto* list : {&spots_, &denominators_, &degrees_})
@@ -98,12 +125,17 @@ namespace Dal::AAD::Jit {
         }
     };
 
+    bool SameLoopBodies(const std::vector<std::shared_ptr<const LoopBody_>>& lhs,
+                        const std::vector<std::shared_ptr<const LoopBody_>>& rhs);
+
     struct Graph_ {
         size_t active_, normals_;
         size_t root_ = NO_OPERAND;
         std::vector<size_t> outputs_;
         std::vector<Node_> nodes_;
         Guards_ guards_;
+        std::vector<std::shared_ptr<const LoopBody_>> loopBodies_;
+        std::vector<LoopCall_> loopCalls_;
 
         [[nodiscard]] size_t Inputs() const { return active_ + normals_; }
         [[nodiscard]] size_t Slots() const { return Inputs() + nodes_.size(); }
@@ -152,9 +184,68 @@ namespace Dal::AAD::Jit {
         }
         bool operator==(const Graph_& other) const {
             return active_ == other.active_ && normals_ == other.normals_ && root_ == other.root_ && outputs_ == other.outputs_ &&
-                   nodes_ == other.nodes_ && guards_ == other.guards_;
+                   nodes_ == other.nodes_ && guards_ == other.guards_ && loopCalls_ == other.loopCalls_ &&
+                   SameLoopBodies(loopBodies_, other.loopBodies_);
         }
     };
+
+    struct LoopBody_ {
+        size_t invariants_ = 0;
+        size_t carries_ = 0;
+        size_t stepParams_ = 0;
+        size_t stepNormals_ = 0;
+        Graph_ body_;
+
+        bool operator==(const LoopBody_& other) const {
+            return invariants_ == other.invariants_ && carries_ == other.carries_ && stepParams_ == other.stepParams_ &&
+                   stepNormals_ == other.stepNormals_ && body_ == other.body_;
+        }
+    };
+
+    inline bool SameLoopBodies(const std::vector<std::shared_ptr<const LoopBody_>>& lhs,
+                               const std::vector<std::shared_ptr<const LoopBody_>>& rhs) {
+        if (lhs.size() != rhs.size())
+            return false;
+        for (size_t i = 0; i < lhs.size(); ++i)
+            if (!(*lhs[i] == *rhs[i]))
+                return false;
+        return true;
+    }
+
+    inline size_t AddLoopBody(Graph_* graph, LoopBody_ body) {
+        Admit(body.carries_ > 0 && body.body_.active_ == body.invariants_ + body.carries_, "Invalid JIT loop body");
+        Admit(body.body_.normals_ == body.stepParams_ + body.stepNormals_, "Invalid JIT loop inputs");
+        Admit(body.body_.outputs_.size() == body.carries_ && body.body_.loopCalls_.empty(), "Invalid JIT loop outputs");
+        for (size_t i = 0; i < graph->loopBodies_.size(); ++i)
+            if (*graph->loopBodies_[i] == body)
+                return i;
+        const size_t id = graph->loopBodies_.size();
+        Admit(id < MAX_SLOTS, "JIT loop body limit");
+        graph->loopBodies_.push_back(std::make_shared<const LoopBody_>(std::move(body)));
+        return id;
+    }
+
+    inline std::vector<Scalar_> AddLoop(Graph_* graph, LoopCall_ call) {
+        Admit(call.bodyId_ < graph->loopBodies_.size() && call.steps_ > 0, "Invalid JIT loop call");
+        const auto& body = *graph->loopBodies_[call.bodyId_];
+        Admit(call.invariants_.size() == body.invariants_ && call.initCarries_.size() == body.carries_, "Invalid JIT loop arity");
+        Admit(call.stepParams_.size() == call.steps_ * body.stepParams_, "Invalid JIT loop params");
+        Admit(call.normalOffset_ + call.steps_ * body.stepNormals_ <= graph->normals_, "Invalid JIT loop normals");
+        const size_t callId = graph->loopCalls_.size();
+        Admit(callId < MAX_SLOTS, "JIT loop call limit");
+        const size_t loopSlot = graph->Push({Op_::LOOP, call.bodyId_, callId}).slot_;
+        call.outSlots_.clear();
+        call.outSlots_.reserve(body.carries_);
+        std::vector<Scalar_> outs;
+        outs.reserve(body.carries_);
+        for (size_t k = 0; k < body.carries_; ++k) {
+            const auto out = graph->Push({Op_::LOOP_OUT, loopSlot, k});
+            call.outSlots_.push_back(out.slot_);
+            outs.push_back(out);
+        }
+        graph->loopCalls_.push_back(std::move(call));
+        return outs;
+    }
 
     inline Scalar_ Unary(Op_ op, Scalar_ a) { return a.graph_->Push({op, a.slot_}); }
     inline Scalar_ Binary(Op_ op, Scalar_ a, Scalar_ b) {
@@ -213,6 +304,7 @@ namespace Dal::AAD::Jit {
         std::vector<size_t> outputs_;
         std::vector<size_t> outputSeeds_;
         const Guards_* guards_;
+        size_t loopFailOffset_ = NO_OPERAND;
         bool cacheHit_;
 
         void Prepare(Pack_* space) const {

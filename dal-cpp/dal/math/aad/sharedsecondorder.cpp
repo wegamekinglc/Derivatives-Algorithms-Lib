@@ -380,7 +380,20 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         }
     }
 
+    template <size_t L_> FORCE_INLINE bool TryJitForward(const Tape_& tape, Lanes_ tangent) {
+        const auto kernel = Jit::ResolveSharedForward(L_);
+        if (!kernel)
+            return false;
+        const Jit::SharedSweepArgs_ args{tape.nodes_.values_.get(), tape.inputs_, tape.size_, nullptr, nullptr,
+                                         tangent.high_,             tangent.low_, nullptr,    nullptr, 0};
+        if (kernel(&args))
+            throw Retry_{};
+        return true;
+    }
+
     template <size_t L_> FORCE_INLINE void ForwardNodes(const Tape_& tape, Lanes_ tangent) {
+        if (TryJitForward<L_>(tape, tangent))
+            return;
         const auto* nodes = tape.nodes_.values_.get();
         for (size_t i = 0; i < tape.size_; ++i) {
             const auto& node = nodes[i];
@@ -445,6 +458,19 @@ namespace Dal::AAD::SharedSecondOrderDetail {
     }
 
     template <size_t L_>
+    FORCE_INLINE bool TryJitReverse(const Tape_& tape, bool makeGradient, Lanes_ gradient, Lanes_ tangent, Lanes_ product) {
+        const auto kernel = Jit::ResolveSharedReverse(L_);
+        if (!kernel)
+            return false;
+        Jit::CountSweep(true);
+        const Jit::SharedSweepArgs_ args{tape.nodes_.values_.get(), tape.inputs_, tape.size_,    gradient.high_, gradient.low_,
+                                         tangent.high_,             tangent.low_, product.high_, product.low_,   makeGradient ? 1U : 0U};
+        if (kernel(&args))
+            throw Retry_{};
+        return true;
+    }
+
+    template <size_t L_>
     FORCE_INLINE void
     ReverseNodes(const Tape_& tape, Slot_ root, bool makeGradient, size_t slots, size_t lanes, Lanes_ gradient, Lanes_ tangent, Lanes_ product) {
         const auto* nodes = tape.nodes_.values_.get();
@@ -455,6 +481,8 @@ namespace Dal::AAD::SharedSecondOrderDetail {
         }
         product.Clear(lanes);
         if (!root || !tape.size_)
+            return;
+        if (TryJitReverse<L_>(tape, makeGradient, gradient, tangent, product))
             return;
         const auto propagate = [&](size_t i, auto kind) {
             const auto out = tape.inputs_ + i;

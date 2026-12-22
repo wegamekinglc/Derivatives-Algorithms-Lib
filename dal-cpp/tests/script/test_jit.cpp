@@ -7,6 +7,7 @@
 #include <dal/model/blackscholes.hpp>
 #include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/portfoliobatch.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 
@@ -729,4 +730,232 @@ TEST(ScriptJitTest, TestMultivariateAndMultiModelLsmcCompileToJit) {
         for (size_t i = 0; i < ref.risks_.size(); ++i)
             ASSERT_NEAR(jit.risks_[i], ref.risks_[i], 1e-7) << ref.names_[i].c_str();
     }
+}
+
+namespace {
+    Script::Detail::PortfolioBatchOutput_
+    PortfolioPayoff(const Script::Detail::PreparedPortfolio_& portfolio, size_t trade, double weight) {
+        const auto& prepared = portfolio.Trades()[trade];
+        auto coord = Script::ScriptRiskOutputAxis(prepared.Product())[prepared.PayOffIdx()];
+        coord.id_ = "trade:" + String_(std::to_string(trade)) + ":" + coord.id_;
+        return {trade, std::move(coord), weight};
+    }
+
+    void CheckWeightedPortfolioParity(const Script::Detail::PortfolioWeightedBatchResult_& jitW,
+                                      const Script::Detail::PortfolioWeightedBatchResult_& refW,
+                                      size_t paths) {
+        ASSERT_NEAR(jitW.weightedSum_ / paths, refW.weightedSum_ / paths, 1e-9);
+        ASSERT_EQ(jitW.componentSums_.size(), refW.componentSums_.size());
+        for (size_t i = 0; i < refW.componentSums_.size(); ++i)
+            ASSERT_NEAR(jitW.componentSums_[i] / paths, refW.componentSums_[i] / paths, 1e-9);
+        ASSERT_EQ(jitW.modelGradientSums_.size(), refW.modelGradientSums_.size());
+        for (size_t i = 0; i < refW.modelGradientSums_.size(); ++i)
+            ASSERT_NEAR(jitW.modelGradientSums_[i] / paths, refW.modelGradientSums_[i] / paths, 1e-8);
+        ASSERT_EQ(jitW.constantGradientSums_.size(), refW.constantGradientSums_.size());
+        for (size_t t = 0; t < refW.constantGradientSums_.size(); ++t)
+            for (size_t c = 0; c < refW.constantGradientSums_[t].size(); ++c)
+                ASSERT_NEAR(jitW.constantGradientSums_[t][c] / paths, refW.constantGradientSums_[t][c] / paths, 1e-8);
+    }
+
+    void CheckJacobianPortfolioParity(const Script::Detail::PortfolioJacobianBatchResult_& jitJ,
+                                      const Script::Detail::PortfolioJacobianBatchResult_& refJ,
+                                      const Dal::Vector_<double>& weightedComponents,
+                                      size_t paths,
+                                      size_t width) {
+        ASSERT_EQ(jitJ.componentSums_, weightedComponents);
+        ASSERT_EQ(jitJ.modelGradientSums_.Rows(), static_cast<int>(width));
+        ASSERT_EQ(jitJ.modelGradientSums_.Cols(), refJ.modelGradientSums_.Cols());
+        for (int r = 0; r < static_cast<int>(width); ++r) {
+            for (int c = 0; c < refJ.modelGradientSums_.Cols(); ++c)
+                ASSERT_NEAR(jitJ.modelGradientSums_(r, c) / paths, refJ.modelGradientSums_(r, c) / paths, 1e-8);
+            for (size_t t = 0; t < refJ.constantGradientSums_.size(); ++t)
+                for (int c = 0; c < refJ.constantGradientSums_[t].Cols(); ++c)
+                    ASSERT_NEAR(jitJ.constantGradientSums_[t](r, c) / paths, refJ.constantGradientSums_[t](r, c) / paths, 1e-8);
+        }
+    }
+
+    void CheckPortfolioJitParity(const Handle_<Script::ScriptPortfolioData_>& data,
+                                 const Dal::Vector_<double>& weights,
+                                 size_t paths,
+                                 size_t width) {
+        auto prep = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.usePassiveConstants_ = false;
+            return Script::Detail::PrepareScriptPortfolio(data, static_cast<int>(paths), Cases::Valuation(), s);
+        };
+        const auto refPort = prep("AADET");
+        const auto jitPort = prep("JIT");
+        Dal::Vector_<Script::Detail::PortfolioBatchOutput_> refOut, jitOut;
+        for (size_t i = 0; i < weights.size(); ++i) {
+            refOut.push_back(PortfolioPayoff(refPort, i, weights[i]));
+            jitOut.push_back(PortfolioPayoff(jitPort, i, weights[i]));
+        }
+        const Script::PathBatch_ batch{0, paths};
+        const auto refW = Script::Detail::EvaluatePortfolioWeightedBatch(refPort, 0, batch, refOut);
+        const auto jitW = Script::Detail::EvaluatePortfolioWeightedBatch(jitPort, 0, batch, jitOut);
+        ASSERT_NO_FATAL_FAILURE(CheckWeightedPortfolioParity(jitW, refW, paths));
+        const auto refJ = Script::Detail::EvaluatePortfolioJacobianBatch(refPort, 0, batch, refOut, width);
+        const auto jitJ = Script::Detail::EvaluatePortfolioJacobianBatch(jitPort, 0, batch, jitOut, width);
+        ASSERT_NO_FATAL_FAILURE(CheckJacobianPortfolioParity(jitJ, refJ, jitW.componentSums_, paths, width));
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestPortfolioWeightedAndJacobianJitMatchAadet) {
+    // 1. Multi-trade BS Asian/Call/Put portfolio.
+    {
+        const Handle_<ModelData_> bs(new BSModelData_("bs", 100.0, 0.22, 0.035, 0.01));
+        Dal::Vector_<Script::PortfolioTrade_> trades;
+        for (int t = 0; t < 4; ++t) {
+            const Dal::Vector_<Cell_> dates{Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))};
+            const Dal::Vector_<String_> scripts{String_(std::to_string(95.0 + 3.0 * t)), "a = SPOT()",
+                                                t % 2 == 0 ? "pay PAYS MAX(0.5 * (a + SPOT()) - K, 0)" : "pay PAYS MAX(K - 0.5 * (a + SPOT()), 0)"};
+            const Handle_<Script::ScriptProductData_> prd(new Script::ScriptProductData_("", dates, scripts));
+            trades.push_back({"BS" + String_(std::to_string(t)), prd, bs});
+        }
+        const Handle_<Script::ScriptPortfolioData_> data(new Script::ScriptPortfolioData_("p_bs", trades));
+        ASSERT_NO_FATAL_FAILURE(CheckPortfolioJitParity(data, {1.5, -0.5, 2.0, -1.0}, 515, 5));
+    }
+
+    // 2. Multi-trade Hybrid LocalVol portfolio.
+    {
+        const auto lv = MakeHybridLocalVolModel(100.0, 0.0, 1.0 / 12.0);
+        Dal::Vector_<Script::PortfolioTrade_> trades;
+        for (int t = 0; t < 3; ++t) {
+            const Dal::Vector_<Cell_> dates{Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))};
+            const Dal::Vector_<String_> scripts{String_(std::to_string(96.0 + 4.0 * t)), "a = FIX(EQ[A])",
+                                                "pay PAYS MAX(0.5 * (a + FIX(EQ[A])) - K, 0)"};
+            const Handle_<Script::ScriptProductData_> prd(new Script::ScriptProductData_("", dates, scripts));
+            trades.push_back({"LV" + String_(std::to_string(t)), prd, lv});
+        }
+        const Handle_<Script::ScriptPortfolioData_> data(new Script::ScriptPortfolioData_("p_lv", trades));
+        ASSERT_NO_FATAL_FAILURE(CheckPortfolioJitParity(data, {1.0, -2.0, 0.5}, 515, 3));
+    }
+
+    // 3. Multi-trade GSR portfolio.
+    {
+        Dal::Matrix_<> proj(1, 3, 0.0);
+        proj(0, 1) = -0.032;
+        proj(0, 2) = -0.32;
+        const Handle_<Dal::GSRCurveData_> curve(
+            new Dal::GSRCurveData_("curve", TODAY, "USD", {TODAY, TODAY.AddDays(365), TODAY.AddDays(3650)}, {0.0, -0.03, -0.30}, {"3M"}, proj));
+        const Handle_<Dal::GSRVolData_> vol(new Dal::GSRVolData_("vol", {TODAY, TODAY.AddDays(180)}, {0.014, 0.016}, {TODAY}, {1.0}));
+        const Handle_<ModelData_> gsr(new Dal::GSRModelData_("gsr_p", curve, vol));
+        Dal::Vector_<Script::PortfolioTrade_> trades;
+        for (int t = 0; t < 3; ++t) {
+            const Dal::Vector_<Cell_> dates{Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))};
+            const Dal::Vector_<String_> scripts{String_(std::to_string(0.025 + 0.005 * t)),
+                                                "pay PAYS 100 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)",
+                                                "pay PAYS 100 * MAX(FIX(IR[USD,SWAP,2Y]) - K, 0)"};
+            const Handle_<Script::ScriptProductData_> prd(new Script::ScriptProductData_("", dates, scripts));
+            trades.push_back({"GSR" + String_(std::to_string(t)), prd, gsr});
+        }
+        const Handle_<Script::ScriptPortfolioData_> data(new Script::ScriptPortfolioData_("p_gsr", trades));
+        ASSERT_NO_FATAL_FAILURE(CheckPortfolioJitParity(data, {1.0, 0.5, -1.0}, 515, 4));
+    }
+}
+
+namespace {
+    void CheckLongPathJitMatchesAadet(const Script::ScriptProductData_& product,
+                                      const Handle_<ModelData_>& model,
+                                      size_t maxCodeBytes,
+                                      int paths = 515) {
+        auto sRef = Cases::Settings("AADET");
+        auto sJit = Cases::Settings("JIT");
+        sRef.usePassiveConstants_ = false;
+        sJit.usePassiveConstants_ = false;
+        const auto ref = Script::MCSimulation<Dal::AAD::Number_>(product, model, paths, Cases::Valuation(), sRef);
+        const auto jit = Script::MCSimulation<Dal::AAD::Number_>(product, model, paths, Cases::Valuation(), sJit);
+        ASSERT_EQ(jit.aad_.engine_, String_("JIT"));
+        ASSERT_TRUE(jit.aad_.fallback_.empty()) << jit.aad_.fallback_;
+        ASSERT_LT(jit.aad_.codeBytes_, maxCodeBytes);
+        ASSERT_NEAR(jit.aggregated_, ref.aggregated_, std::max(1e-7, 1e-9 * std::abs(ref.aggregated_)));
+        ASSERT_EQ(jit.risks_.size(), ref.risks_.size());
+        for (size_t i = 0; i < ref.risks_.size(); ++i)
+            ASSERT_NEAR(jit.risks_[i], ref.risks_[i], std::max(1e-7, 1e-8 * std::abs(ref.risks_[i]))) << i;
+        const auto cached = Script::MCSimulation<Dal::AAD::Number_>(product, model, paths, Cases::Valuation(), sJit);
+        ASSERT_TRUE(cached.aad_.cacheHit_);
+        ASSERT_NEAR(cached.aggregated_, jit.aggregated_, 1e-12);
+    }
+
+    Script::ScriptProductData_ MakeDailyBarrierProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("B"), Cell_("K"), Cell_(TODAY)};
+        Dal::Vector_<String_> events{"130.0", "100.0", "alive = 1"};
+        for (int d = 1; d <= days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("IF SPOT() >= B:0.5 THEN alive = 0 END");
+        }
+        events.back() += " pay PAYS alive * MAX(SPOT() - K, 0)";
+        return {"daily_barrier", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailyAsianProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("K")};
+        Dal::Vector_<String_> events{"100.0"};
+        for (int d = 1; d < days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("APPEND(fixings, SPOT())");
+        }
+        dates.push_back(Cell_(TODAY.AddDays(days)));
+        events.push_back("APPEND(fixings, SPOT()) pay PAYS MAX(AVERAGE(fixings) - K, 0)");
+        return {"daily_asian", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailyLookbackProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_(TODAY)};
+        Dal::Vector_<String_> events{"high = SPOT()"};
+        for (int d = 1; d < days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("high = MAX(high, SPOT())");
+        }
+        dates.push_back(Cell_(TODAY.AddDays(days)));
+        events.push_back("high = MAX(high, SPOT()) pay PAYS MAX(high - SPOT(), 0)");
+        return {"daily_lookback", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailySnowballProduct(int months, int daysPerMonth) {
+        Dal::Vector_<Cell_> dates{Cell_("KO"), Cell_("KI"), Cell_("COUPON"), Cell_("STRIKE"), Cell_(TODAY)};
+        Dal::Vector_<String_> events{"103.0", "80.0", "0.12", "100.0", "alive = 1 knockedIn = 0"};
+        int day = 0;
+        for (int m = 1; m <= months; ++m) {
+            for (int k = 1; k < daysPerMonth; ++k) {
+                ++day;
+                dates.push_back(Cell_(TODAY.AddDays(day)));
+                events.push_back("IF SPOT() <= KI:0.5 THEN knockedIn = 1 END");
+            }
+            ++day;
+            dates.push_back(Cell_(TODAY.AddDays(day)));
+            const String_ accrual = String_(std::to_string(static_cast<double>(m) / 12.0));
+            String_ ev = "IF SPOT() <= KI:0.5 THEN knockedIn = 1 END IF SPOT() >= KO:0.5 THEN pay PAYS alive * (1.0 + COUPON * " + accrual +
+                         ") alive = 0 END";
+            if (m == months)
+                ev += " pay PAYS alive * (1.0 - knockedIn * MAX(STRIKE - SPOT(), 0) / STRIKE)";
+            events.push_back(ev);
+        }
+        return {"daily_snowball", dates, events};
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const Handle_<ModelData_> bs(new BSModelData_("bs", 100.0, 0.22, 0.03, 0.01));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyBarrierProduct(1000), bs, 32768U));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyAsianProduct(1000), bs, 32768U));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyLookbackProduct(1000), bs, 32768U));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailySnowballProduct(36, 21), bs, 65536U));
+
+    // 2-asset 600-day CorrelatedBS basket Asian (1200 normals).
+    Dal::Matrix_<> corr(2, 2, 0.4);
+    corr(0, 0) = corr(1, 1) = 1.0;
+    const Handle_<ModelData_> cbs(
+        new Dal::CorrelatedBSModelData_("pair", {"EQ[A]", "EQ[B]"}, {100.0, 95.0}, {0.20, 0.26}, {0.01, 0.02}, 0.03, corr));
+    Dal::Vector_<Cell_> dates{Cell_("K")};
+    Dal::Vector_<String_> events{"97.0"};
+    for (int d = 1; d < 600; ++d) {
+        dates.push_back(Cell_(TODAY.AddDays(d)));
+        events.push_back("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B])))");
+    }
+    dates.push_back(Cell_(TODAY.AddDays(600)));
+    events.push_back("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B]))) pay PAYS MAX(AVERAGE(avg) - K, 0)");
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"basket_asian_600", dates, events}, cbs, 16384U));
 }

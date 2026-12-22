@@ -13,6 +13,7 @@
 #include <dal/model/gsr.hpp>
 #include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/detail/jitportfolio.hpp>
 #include <dal/script/detail/jittraining.hpp>
 #include <dal/script/simulation.hpp>
 
@@ -72,8 +73,11 @@ namespace Dal::Script {
             using namespace AAD::Jit;
             using Values_ = std::vector<Scalar_>;
 
+            enum class VecReduceMode_ : std::uint8_t { NONE, SUM, MIN, MAX };
+
             struct State_ {
-                Values_ vars_, stack_;
+                Values_ vars_, stack_, vecAcc_;
+                std::vector<size_t> vecCount_;
                 std::vector<Values_> vectors_;
                 Scalar_ Pop() {
                     Admit(!stack_.empty(), "Missing script operand");
@@ -262,14 +266,18 @@ namespace Dal::Script {
                     return shock;
                 }
 
-                void AdvanceEquityStep(double dt, bool single, const Matrix_<>& lower, const Values_& z, Equity_* values, Sample_* sample) {
-                    const double sqrtDt = std::sqrt(dt);
-                    for (size_t i = 0; i < values->initial_.size(); ++i) {
+                void AdvanceEquityStepScalar(
+                    Scalar_ dt, Scalar_ sqrtDt, bool single, const Matrix_<>& lower, const Values_& z, Equity_* values, Sample_* sample) {
+                    for (size_t i = 0; i < values->logs_.size(); ++i) {
                         const auto shock = single ? z[0] : CorrelatedDraw(i, z, lower);
                         values->logs_[i] = values->logs_[i] + (values->drifts_[i] * dt + (values->vols_[i] * sqrtDt) * shock);
                         sample->spots_[i] = AAD::Jit::Exp(values->logs_[i]);
                         graph_.guards_.spots_.push_back(sample->spots_[i].slot_);
                     }
+                }
+
+                void AdvanceEquityStep(double dt, bool single, const Matrix_<>& lower, const Values_& z, Equity_* values, Sample_* sample) {
+                    AdvanceEquityStepScalar(graph_.Literal(dt), graph_.Literal(std::sqrt(dt)), single, lower, z, values, sample);
                 }
 
                 void BuildEquity(const Vector_<>& times, const CorrelatedBSModelData_* correlated, Scalar_ rate) {
@@ -392,6 +400,8 @@ namespace Dal::Script {
                     UnpackHybridSamples(scenario);
                 }
 
+                explicit Path_(Graph_ graph) : graph_(std::move(graph)) {}
+
                 Path_(const PreparedScript_& prepared,
                       const AADBatchSettings_& settings,
                       const AAD::Model_<double>& model,
@@ -422,7 +432,12 @@ namespace Dal::Script {
                 Scalar_ zero_, one_;
                 Scalar_ payment_, intrinsic_;
                 Values_ features_;
+                size_t constBase_;
                 bool exercise_;
+                const Values_* paramLiterals_ = nullptr;
+                const std::vector<size_t>* obsAssets_ = nullptr;
+                const std::vector<VecReduceMode_>* vecModes_ = nullptr;
+                size_t obsCursor_ = 0;
 
                 Scalar_ SampleObservation(size_t sampleId, size_t outputId) const {
                     const auto& sample = path_->samples_.at(sampleId);
@@ -438,7 +453,11 @@ namespace Dal::Script {
                     return sample.spots_[static_cast<size_t>(it - pair_->indices_.begin())];
                 }
 
-                Scalar_ Observation(size_t id) const {
+                Scalar_ Observation(size_t id) {
+                    if (obsAssets_) {
+                        Admit(obsCursor_ < obsAssets_->size(), "Unbound JIT loop observation");
+                        return sample_.spots_.at((*obsAssets_)[obsCursor_++]);
+                    }
                     Admit(prepared_ != nullptr, "Unbound JIT observation");
                     const auto& request = prepared_->Plan().Request(id);
                     Admit(request.modelSlot_.has_value(), "Historical JIT observation");
@@ -498,7 +517,12 @@ namespace Dal::Script {
                         return event_.ops_[pc_++];
                     }
                     double Scalar() { return event_.constants_[Next()]; }
-                    Scalar_ Literal() { return event_.path_->graph_.Literal(Scalar()); }
+                    Scalar_ LiteralAt(int idx) {
+                        if (event_.paramLiterals_)
+                            return event_.paramLiterals_->at(static_cast<size_t>(idx));
+                        return event_.path_->graph_.Literal(event_.constants_[idx]);
+                    }
+                    Scalar_ Literal() { return LiteralAt(Next()); }
                 };
 
                 bool LoadOrAssign(int op, Cursor_* cursor, State_* state) {
@@ -514,7 +538,7 @@ namespace Dal::Script {
                         stack.push_back(cursor->Literal());
                         return true;
                     case ConstVar:
-                        stack.push_back(path_->graph_.Input(path_->graph_.active_ - settings_.nConstVars_ + cursor->Next()));
+                        stack.push_back(path_->graph_.Input(constBase_ + cursor->Next()));
                         return true;
                     case Var:
                         stack.push_back(state->vars_.at(cursor->Next()));
@@ -587,26 +611,27 @@ namespace Dal::Script {
                     auto& stack = state->stack_;
                     switch (op) {
                     case MultiAddConst: {
-                        const auto factor = cursor->Scalar();
-                        stack.back() = stack.back() * factor + cursor->Scalar();
+                        const auto factor = cursor->Literal();
+                        stack.back() = stack.back() * factor + cursor->Literal();
                         return true;
                     }
                     case AddConst:
-                        stack.back() = stack.back() + cursor->Scalar();
+                        stack.back() = stack.back() + cursor->Literal();
                         return true;
                     case SubConst:
-                        stack.back() = stack.back() - cursor->Scalar();
+                        stack.back() = stack.back() - cursor->Literal();
                         return true;
                     case ConstSub:
-                        stack.back() = cursor->Scalar() - stack.back();
+                        stack.back() = cursor->Literal() - stack.back();
                         return true;
                     case MultiConst:
-                        stack.back() = stack.back() * cursor->Scalar();
+                        stack.back() = stack.back() * cursor->Literal();
                         return true;
                     case DivConst: {
-                        const auto divisor = cursor->Scalar();
-                        Admit(divisor != 0.0, "Zero divisor");
-                        stack.back() = stack.back() / divisor;
+                        const int idx = cursor->Next();
+                        if (!paramLiterals_)
+                            Admit(constants_[idx] != 0.0, "Zero divisor");
+                        stack.back() = stack.back() / cursor->LiteralAt(idx);
                         return true;
                     }
                     default:
@@ -710,7 +735,7 @@ namespace Dal::Script {
                     cursor->Next();
                     const double width = eps < 0.0 ? settings_.eps_ : eps;
                     Admit(width > 0.0, "Invalid JIT smoothing width");
-                    const auto b = op == FuzzySub ? state->Pop() : path_->graph_.Literal(constants_[strike]);
+                    const auto b = op == FuzzySub ? state->Pop() : cursor->LiteralAt(strike);
                     const auto diff = op == FuzzyConstSub ? b - stack.back() : stack.back() - b;
                     stack.back() = Min(Max((diff + 0.5 * width) / width, zero_), one_);
                 }
@@ -730,22 +755,50 @@ namespace Dal::Script {
                     return acc;
                 }
 
+                void AppendScalarVector(size_t idx, Scalar_ value, State_* state) const {
+                    const auto mode = (*vecModes_)[idx];
+                    if (mode == VecReduceMode_::SUM)
+                        state->vecAcc_[idx] = state->vecAcc_[idx] + value;
+                    else if (state->vecCount_[idx] == 0)
+                        state->vecAcc_[idx] = value;
+                    else if (mode == VecReduceMode_::MIN)
+                        state->vecAcc_[idx] = Min(state->vecAcc_[idx], value);
+                    else
+                        state->vecAcc_[idx] = Max(state->vecAcc_[idx], value);
+                    ++state->vecCount_[idx];
+                }
+
+                Scalar_ ReduceScalarVector(size_t idx, NodeVectorReduce_::Kind_ kind, const State_& state) const {
+                    if (kind == NodeVectorReduce_::Kind_::Sum)
+                        return state.vecAcc_[idx];
+                    Admit(state.vecCount_[idx] > 0, "Empty JIT vector reduction");
+                    if (kind == NodeVectorReduce_::Kind_::Average)
+                        return state.vecAcc_[idx] / static_cast<double>(state.vecCount_[idx]);
+                    return state.vecAcc_[idx];
+                }
+
                 bool VectorOperation(int op, Cursor_* cursor, State_* state) {
                     auto& stack = state->stack_;
-                    switch (op) {
-                    case VectorAppend:
-                        state->vectors_.at(cursor->Next()).push_back(state->Pop());
+                    if (op == VectorAppend) {
+                        const size_t idx = static_cast<size_t>(cursor->Next());
+                        const auto val = state->Pop();
+                        if (vecModes_ && (*vecModes_)[idx] != VecReduceMode_::NONE)
+                            AppendScalarVector(idx, val, state);
+                        else
+                            state->vectors_.at(idx).push_back(val);
                         return true;
-                    case VectorReduce: {
-                        const auto& values = state->vectors_.at(cursor->Next());
+                    }
+                    if (op == VectorReduce) {
+                        const size_t idx = static_cast<size_t>(cursor->Next());
                         const auto kind = static_cast<NodeVectorReduce_::Kind_>(cursor->Next());
-                        stack.push_back(ReduceVector(kind, values));
                         cursor->pc_ += 3;
+                        if (vecModes_ && (*vecModes_)[idx] != VecReduceMode_::NONE)
+                            stack.push_back(ReduceScalarVector(idx, kind, *state));
+                        else
+                            stack.push_back(ReduceVector(kind, state->vectors_.at(idx)));
                         return true;
                     }
-                    default:
-                        return false;
-                    }
+                    return false;
                 }
 
                 void Lower(size_t pc, size_t end, State_* state, size_t depth = 0) {
@@ -868,11 +921,13 @@ namespace Dal::Script {
                 Values_ pays, intrinsics, numeraires;
                 std::vector<Values_> features;
                 const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&data);
+                const size_t constBase = graph.active_ - settings.nConstVars_;
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = prepared ? prepared->Plan().EventToSample()[i] : i;
                     const auto& sample = path->samples_.at(sampleId);
-                    EventProgram_ event{prepared, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], path, sampleId, sample, zero,
-                                        one,      zero, zero,     {},                       exercise != nullptr};
+                    EventProgram_ event{prepared, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], path,      sampleId,
+                                        sample,   zero, one,      zero,                     zero,                      {},        constBase,
+                                        exercise != nullptr};
                     event.Lower(0, event.ops_.size(), &state);
                     if (exercise) {
                         pays.push_back(event.payment_);
@@ -1053,6 +1108,742 @@ namespace Dal::Script {
                 if (exercise)
                     Admit(SupportsExercise(*prepared), "Unsupported LSMC policy");
             }
+
+            constexpr size_t MIN_LOOP_RUN = 16;
+            constexpr size_t MIN_SHARED_TEMPLATE_USES = 4;
+
+            struct LoopStepInfo_ {
+                bool loopable_ = false;
+                bool usesNumeraire_ = false;
+                std::vector<int> canonOps_;
+                std::vector<size_t> obsAssets_;
+                std::vector<std::pair<int, double>> epsWidths_;
+                std::vector<size_t> appendedVecs_;
+            };
+
+            template <size_t N_> bool ContainsOp(const std::array<int, N_>& ops, int op) {
+                return std::find(ops.begin(), ops.end(), op) != ops.end();
+            }
+
+            size_t FixedOperandCount(int op) {
+                static constexpr std::array<int, 23> ONE{
+                    LoadObservation, Const,       ConstVar,  Var,        Assign,   Pays,      AddConst, SubConst,
+                    ConstSub,        MultiConst,  DivConst,  ConstDiv,   PowConst, ConstPow,  Min2Const, Max2Const,
+                    ConstMin2,       ConstMax2,   VectorAppend, LsmcPays, LsmcFuzzyPays, LsmcExercise, LsmcFuzzyExercise};
+                static constexpr std::array<int, 8> TWO{AssignConst,   PaysConst,        MultiAddConst, PaysOn,
+                                                        LsmcPaysConst, LsmcFuzzyPaysConst, LsmcPaysOn,    LsmcFuzzyPaysOn};
+                static constexpr std::array<int, 3> THREE{PaysOnConst, LsmcPaysOnConst, LsmcFuzzyPaysOnConst};
+                static constexpr std::array<int, 3> FOUR{FuzzySub, FuzzySubConst, FuzzyConstSub};
+                if (ContainsOp(ONE, op))
+                    return 1;
+                if (ContainsOp(TWO, op))
+                    return 2;
+                if (ContainsOp(THREE, op))
+                    return 3;
+                return ContainsOp(FOUR, op) ? 4U : 0U;
+            }
+
+            bool MergeReduceKind(VecReduceMode_* mode, NodeVectorReduce_::Kind_ kind) {
+                const VecReduceMode_ target = (kind == NodeVectorReduce_::Kind_::Sum || kind == NodeVectorReduce_::Kind_::Average)
+                                                  ? VecReduceMode_::SUM
+                                                  : (kind == NodeVectorReduce_::Kind_::Minimum ? VecReduceMode_::MIN : VecReduceMode_::MAX);
+                const bool conflict = *mode != VecReduceMode_::NONE && *mode != target;
+                *mode = target;
+                return conflict;
+            }
+
+            bool ScanFuzzyIfVectors(const Vector_<int>& ops, size_t* pc, std::vector<bool>* disallowed) {
+                if (*pc + 4 > ops.size())
+                    return false;
+                const size_t nAff = static_cast<size_t>(ops[*pc + 2]);
+                if (*pc + 4 + nAff > ops.size())
+                    return false;
+                const size_t nVec = static_cast<size_t>(ops[*pc + 3 + nAff]);
+                for (size_t k = 0; k < nVec && *pc + 4 + nAff + k < ops.size(); ++k)
+                    (*disallowed)[static_cast<size_t>(ops[*pc + 4 + nAff + k])] = true;
+                *pc += 4 + nAff + nVec;
+                return *pc <= ops.size();
+            }
+
+            bool AdvanceVectorScan(const Vector_<int>& ops,
+                                   size_t* pc,
+                                   std::vector<bool>* disallowed,
+                                   std::vector<VecReduceMode_>* modes,
+                                   std::vector<bool>* conflict) {
+                const int op = ops[(*pc)++];
+                if (op == VectorRead || op == VectorAssign)
+                    return false;
+                if (op == VectorReduce) {
+                    if (*pc + 5 > ops.size())
+                        return false;
+                    const size_t idx = static_cast<size_t>(ops[*pc]);
+                    if (MergeReduceKind(&(*modes)[idx], static_cast<NodeVectorReduce_::Kind_>(ops[*pc + 1])))
+                        (*conflict)[idx] = true;
+                    *pc += 5;
+                    return true;
+                }
+                if (op == FuzzyIf)
+                    return ScanFuzzyIfVectors(ops, pc, disallowed);
+                *pc += FixedOperandCount(op);
+                return *pc <= ops.size();
+            }
+
+            bool ScanEventVectors(const Vector_<int>& ops,
+                                  std::vector<bool>* disallowed,
+                                  std::vector<VecReduceMode_>* modes,
+                                  std::vector<bool>* conflict) {
+                size_t pc = 0;
+                while (pc < ops.size())
+                    if (!AdvanceVectorScan(ops, &pc, disallowed, modes, conflict))
+                        return false;
+                return true;
+            }
+
+            std::vector<VecReduceMode_> AnalyzeVectorModes(const ScriptProduct_& product, const ScriptCompiled_& program) {
+                const size_t nVec = product.VectorValues().size();
+                std::vector<VecReduceMode_> modes(nVec, VecReduceMode_::NONE);
+                std::vector<bool> disallowed(nVec, false), conflict(nVec, false);
+                for (size_t v = 0; v < nVec; ++v)
+                    disallowed[v] = !product.VectorValues()[v].empty();
+                for (const auto& ops : program.NodeStreams())
+                    if (!ScanEventVectors(ops, &disallowed, &modes, &conflict))
+                        return std::vector<VecReduceMode_>(nVec, VecReduceMode_::NONE);
+                for (size_t v = 0; v < nVec; ++v)
+                    if (disallowed[v] || conflict[v])
+                        modes[v] = VecReduceMode_::NONE;
+                return modes;
+            }
+
+            bool ResolveLoopAsset(int id, size_t sampleId, const PreparedScript_& prepared, const CorrelatedBSModelData_* pair, size_t* asset) {
+                const auto& request = prepared.Plan().Request(id);
+                if (!request.modelSlot_.has_value() || request.modelSlot_->sampleId_ != sampleId)
+                    return false;
+                if (!pair) {
+                    *asset = 0;
+                    return true;
+                }
+                const auto& defLine = prepared.Plan().DefLine();
+                const size_t outId = request.modelSlot_->outputId_;
+                if (sampleId >= defLine.size() || outId >= defLine[sampleId].indexNames_.size())
+                    return false;
+                const auto it = std::find(pair->indices_.begin(), pair->indices_.end(), defLine[sampleId].indexNames_[outId]);
+                if (it == pair->indices_.end())
+                    return false;
+                *asset = static_cast<size_t>(it - pair->indices_.begin());
+                return true;
+            }
+
+            bool IsLoopZeroArgOp(int op) {
+                static constexpr std::array<int, 14> OPS{Spot, Add,  Sub,  Multi, Div,    Pow,      Min2,
+                                                         Max2, FuzzyAnd, Sqrt, Log,   Exp, UMinus, FuzzyNot};
+                return ContainsOp(OPS, op);
+            }
+
+            bool IsLoopSimpleOneArgOp(int op) {
+                static constexpr std::array<int, 15> OPS{Const,      ConstVar,  Var,       Assign,    AddConst,
+                                                         SubConst,   ConstSub,  MultiConst, ConstDiv, PowConst,
+                                                         ConstPow,   Min2Const, Max2Const, ConstMin2, ConstMax2};
+                return ContainsOp(OPS, op);
+            }
+
+            bool CopyLoopOperands(const Vector_<int>& ops, size_t count, size_t* pc, LoopStepInfo_* info) {
+                if (*pc + count > ops.size())
+                    return false;
+                for (size_t k = 0; k < count; ++k)
+                    info->canonOps_.push_back(ops[(*pc)++]);
+                return true;
+            }
+
+            bool InspectLoopSimpleOp(int op, const Vector_<int>& ops, const Vector_<>& constants, size_t* pc, LoopStepInfo_* info) {
+                if (IsLoopZeroArgOp(op))
+                    return true;
+                if (IsLoopSimpleOneArgOp(op))
+                    return CopyLoopOperands(ops, 1, pc, info);
+                if (op == DivConst)
+                    return *pc < ops.size() && constants[ops[*pc]] != 0.0 && CopyLoopOperands(ops, 1, pc, info);
+                return false;
+            }
+
+            bool InspectLoopAssignOrPayOp(int op, const Vector_<int>& ops, size_t* pc, LoopStepInfo_* info) {
+                if (op == AssignConst || op == MultiAddConst)
+                    return CopyLoopOperands(ops, 2, pc, info);
+                if (op == Pays || op == PaysConst) {
+                    info->usesNumeraire_ = true;
+                    return CopyLoopOperands(ops, op == PaysConst ? 2U : 1U, pc, info);
+                }
+                return false;
+            }
+
+            bool InspectLoopFuzzyComp(const Vector_<int>& ops,
+                                      const Vector_<>& constants,
+                                      const AADBatchSettings_& settings,
+                                      size_t* pc,
+                                      LoopStepInfo_* info) {
+                if (*pc + 4 > ops.size() || ops[*pc] != FuzzyComp)
+                    return false;
+                const int epsIdx = ops[*pc + 2];
+                const double width = constants[epsIdx] < 0.0 ? settings.eps_ : constants[epsIdx];
+                if (width <= 0.0)
+                    return false;
+                info->epsWidths_.emplace_back(epsIdx, width);
+                return CopyLoopOperands(ops, 4, pc, info);
+            }
+
+            bool InspectLoopFuzzyOp(
+                int op, const Vector_<int>& ops, const Vector_<>& constants, const AADBatchSettings_& settings, size_t* pc, LoopStepInfo_* info) {
+                static constexpr std::array<int, 3> COMP{FuzzySub, FuzzySubConst, FuzzyConstSub};
+                if (ContainsOp(COMP, op))
+                    return InspectLoopFuzzyComp(ops, constants, settings, pc, info);
+                if (op != FuzzyIf || *pc + 4 > ops.size())
+                    return false;
+                const size_t nAff = static_cast<size_t>(ops[*pc + 2]);
+                if (*pc + 4 + nAff > ops.size() || ops[*pc + 3 + nAff] != 0)
+                    return false;
+                return CopyLoopOperands(ops, 4 + nAff, pc, info);
+            }
+
+            bool InspectLoopObsOrVec(int op,
+                                     const Vector_<int>& ops,
+                                     size_t sampleId,
+                                     const PreparedScript_& prepared,
+                                     const CorrelatedBSModelData_* pair,
+                                     const std::vector<VecReduceMode_>& vecModes,
+                                     size_t* pc,
+                                     LoopStepInfo_* info) {
+                if (op == LoadObservation) {
+                    size_t asset = 0;
+                    if (*pc >= ops.size() || !ResolveLoopAsset(ops[(*pc)++], sampleId, prepared, pair, &asset))
+                        return false;
+                    info->obsAssets_.push_back(asset);
+                    info->canonOps_.push_back(static_cast<int>(asset));
+                    return true;
+                }
+                if (op != VectorAppend || *pc >= ops.size())
+                    return false;
+                const size_t v = static_cast<size_t>(ops[(*pc)++]);
+                if (v >= vecModes.size() || vecModes[v] == VecReduceMode_::NONE)
+                    return false;
+                ++info->appendedVecs_[v];
+                info->canonOps_.push_back(static_cast<int>(v));
+                return true;
+            }
+
+            bool InspectLoopOpcode(int op,
+                                   const Vector_<int>& ops,
+                                   const Vector_<>& constants,
+                                   size_t sampleId,
+                                   const PreparedScript_& prepared,
+                                   const CorrelatedBSModelData_* pair,
+                                   const AADBatchSettings_& settings,
+                                   const std::vector<VecReduceMode_>& vecModes,
+                                   size_t* pc,
+                                   LoopStepInfo_* info) {
+                info->canonOps_.push_back(op);
+                if (InspectLoopSimpleOp(op, ops, constants, pc, info) || InspectLoopAssignOrPayOp(op, ops, pc, info))
+                    return true;
+                if (op == LoadObservation || op == VectorAppend)
+                    return InspectLoopObsOrVec(op, ops, sampleId, prepared, pair, vecModes, pc, info);
+                return InspectLoopFuzzyOp(op, ops, constants, settings, pc, info);
+            }
+
+            size_t SkipFuzzyIfHeader(const Vector_<int>& ops, size_t pc) {
+                const size_t nAff = static_cast<size_t>(ops[pc + 2]);
+                const size_t nVec = pc + 3 + nAff < ops.size() ? static_cast<size_t>(ops[pc + 3 + nAff]) : 0;
+                return 4 + nAff + nVec;
+            }
+
+            void RecordPinnedLoad(int id, size_t eventIdx, const PreparedScript_& prepared, std::vector<bool>* pinned) {
+                const auto& req = prepared.Plan().Request(id);
+                if (req.modelSlot_.has_value() && req.modelSlot_->sampleId_ != eventIdx && req.modelSlot_->sampleId_ < pinned->size())
+                    (*pinned)[req.modelSlot_->sampleId_] = true;
+            }
+
+            void MarkEventPinnedSamples(size_t i, const Vector_<int>& ops, const PreparedScript_& prepared, std::vector<bool>* pinned) {
+                size_t pc = 0;
+                while (pc < ops.size()) {
+                    const int op = ops[pc++];
+                    if (op == LoadObservation && pc < ops.size())
+                        RecordPinnedLoad(ops[pc++], i, prepared, pinned);
+                    else if (op == FuzzyIf && pc + 3 < ops.size())
+                        pc += SkipFuzzyIfHeader(ops, pc);
+                    else
+                        pc += op == VectorReduce ? 5U : FixedOperandCount(op);
+                }
+            }
+
+            void MarkPinnedSamples(const PreparedScript_& prepared, const ScriptCompiled_& program, std::vector<bool>* pinned) {
+                for (size_t i = 0; i < program.NodeStreams().size(); ++i)
+                    MarkEventPinnedSamples(i, program.NodeStreams()[i], prepared, pinned);
+            }
+
+            LoopStepInfo_ InspectLoopStep(size_t i,
+                                          double dt,
+                                          bool pinned,
+                                          const PreparedScript_& prepared,
+                                          const CorrelatedBSModelData_* pair,
+                                          const ScriptCompiled_& program,
+                                          const AADBatchSettings_& settings,
+                                          const std::vector<VecReduceMode_>& vecModes) {
+                LoopStepInfo_ info;
+                info.appendedVecs_.assign(vecModes.size(), 0);
+                if (pinned || dt <= 0.0)
+                    return info;
+                const auto& ops = program.NodeStreams()[i];
+                const auto& constants = program.ConstStreams()[i];
+                size_t pc = 0;
+                while (pc < ops.size()) {
+                    const int op = ops[pc++];
+                    if (!InspectLoopOpcode(op, ops, constants, i, prepared, pair, settings, vecModes, &pc, &info))
+                        return info;
+                }
+                info.loopable_ = true;
+                return info;
+            }
+
+            bool SameLoopStep(size_t a, size_t b, const ScriptCompiled_& program, const std::vector<LoopStepInfo_>& infos) {
+                return infos[a].loopable_ && infos[b].loopable_ && infos[a].canonOps_ == infos[b].canonOps_ &&
+                       program.ConstStreams()[a].size() == program.ConstStreams()[b].size() && infos[a].obsAssets_ == infos[b].obsAssets_ &&
+                       infos[a].epsWidths_ == infos[b].epsWidths_;
+            }
+
+            std::vector<size_t> CountTemplateOccurrences(const ScriptCompiled_& program, const std::vector<LoopStepInfo_>& infos) {
+                const size_t n = infos.size();
+                std::vector<size_t> counts(n, 0);
+                std::vector<size_t> reps;
+                std::vector<size_t> repCounts;
+                std::vector<size_t> groupOf(n, NO_OPERAND);
+                for (size_t i = 0; i < n; ++i) {
+                    if (!infos[i].loopable_)
+                        continue;
+                    size_t found = NO_OPERAND;
+                    for (size_t r = 0; r < reps.size(); ++r)
+                        if (SameLoopStep(reps[r], i, program, infos)) {
+                            found = r;
+                            break;
+                        }
+                    if (found == NO_OPERAND) {
+                        found = reps.size();
+                        reps.push_back(i);
+                        repCounts.push_back(0);
+                    }
+                    ++repCounts[found];
+                    groupOf[i] = found;
+                }
+                for (size_t i = 0; i < n; ++i)
+                    if (groupOf[i] != NO_OPERAND)
+                        counts[i] = repCounts[groupOf[i]];
+                return counts;
+            }
+
+            bool HasEquityLoopRun(const ScriptCompiled_& program, const std::vector<LoopStepInfo_>& infos) {
+                const size_t n = infos.size();
+                size_t i = 0;
+                while (i < n) {
+                    if (!infos[i].loopable_) {
+                        ++i;
+                        continue;
+                    }
+                    size_t j = i + 1;
+                    while (j < n && SameLoopStep(i, j, program, infos))
+                        ++j;
+                    if (j - i >= MIN_LOOP_RUN)
+                        return true;
+                    i = j;
+                }
+                return false;
+            }
+
+            struct StepParamLayout_ {
+                size_t paramCount_ = 0;
+                size_t dtParam_ = NO_OPERAND;
+                size_t sqrtDtParam_ = NO_OPERAND;
+                size_t tParam_ = NO_OPERAND;
+                double dtUniform_ = 0.0;
+                double sqrtDtUniform_ = 0.0;
+                double tUniform_ = 0.0;
+                std::vector<size_t> constParam_;
+                std::vector<double> constUniform_;
+                std::vector<double> table_;
+            };
+
+            bool BitsEqual(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0; }
+
+            void RegisterStepColumn(const std::vector<double>& col,
+                                    bool forceVarying,
+                                    std::vector<std::vector<double>>* varying,
+                                    size_t* paramIdx,
+                                    double* uniformVal) {
+                bool same = !forceVarying;
+                for (size_t k = 1; same && k < col.size(); ++k)
+                    same = BitsEqual(col[0], col[k]);
+                if (same) {
+                    *paramIdx = NO_OPERAND;
+                    *uniformVal = col[0];
+                    return;
+                }
+                *paramIdx = varying->size();
+                varying->push_back(col);
+            }
+
+            StepParamLayout_ BuildStepParamLayout(size_t start,
+                                                  size_t len,
+                                                  const Vector_<>& times,
+                                                  double prevTime,
+                                                  const ScriptCompiled_& program,
+                                                  bool usesNumeraire,
+                                                  bool forceVarying) {
+                StepParamLayout_ layout;
+                std::vector<std::vector<double>> varying;
+                std::vector<double> dtCol(len), sqrtCol(len), tCol(len);
+                double prev = prevTime;
+                for (size_t k = 0; k < len; ++k) {
+                    const double t = times[start + k];
+                    dtCol[k] = t - prev;
+                    sqrtCol[k] = std::sqrt(dtCol[k]);
+                    tCol[k] = t;
+                    prev = t;
+                }
+                RegisterStepColumn(dtCol, forceVarying, &varying, &layout.dtParam_, &layout.dtUniform_);
+                RegisterStepColumn(sqrtCol, forceVarying, &varying, &layout.sqrtDtParam_, &layout.sqrtDtUniform_);
+                if (usesNumeraire)
+                    RegisterStepColumn(tCol, forceVarying, &varying, &layout.tParam_, &layout.tUniform_);
+                const size_t nConst = program.ConstStreams()[start].size();
+                layout.constParam_.assign(nConst, NO_OPERAND);
+                layout.constUniform_.assign(nConst, 0.0);
+                for (size_t c = 0; c < nConst; ++c) {
+                    std::vector<double> col(len);
+                    for (size_t k = 0; k < len; ++k)
+                        col[k] = program.ConstStreams()[start + k][c];
+                    RegisterStepColumn(col, forceVarying, &varying, &layout.constParam_[c], &layout.constUniform_[c]);
+                }
+                layout.paramCount_ = varying.size();
+                layout.table_.resize(len * layout.paramCount_);
+                for (size_t k = 0; k < len; ++k)
+                    for (size_t p = 0; p < layout.paramCount_; ++p)
+                        layout.table_[k * layout.paramCount_ + p] = varying[p][k];
+                return layout;
+            }
+
+            Scalar_ ResolveParamScalar(Graph_* g, size_t paramBase, size_t paramIdx, double uniformVal) {
+                return paramIdx == NO_OPERAND ? g->Literal(uniformVal) : g->Input(paramBase + paramIdx);
+            }
+
+            struct EquityLoopCtx_ {
+                const PreparedScript_* prepared_;
+                const CorrelatedBSModelData_* pair_;
+                const ScriptCompiled_* program_;
+                const AADBatchSettings_& settings_;
+                const std::vector<VecReduceMode_>& vecModes_;
+                const std::vector<size_t>& scalarVecIds_;
+                const Matrix_<>& lower_;
+                bool single_;
+                size_t assets_;
+                size_t constBase_;
+                Scalar_ rate_;
+            };
+
+            State_ InitLoopBodyState(Graph_* bg, size_t nInv, size_t nVars, Scalar_ zero, const EquityLoopCtx_& ctx) {
+                State_ bodyState;
+                bodyState.vars_.reserve(nVars);
+                for (size_t v = 0; v < nVars; ++v)
+                    bodyState.vars_.push_back(bg->Input(nInv + ctx.assets_ + v));
+                bodyState.vecAcc_.assign(ctx.vecModes_.size(), zero);
+                bodyState.vecCount_.assign(ctx.vecModes_.size(), 1);
+                for (size_t s = 0; s < ctx.scalarVecIds_.size(); ++s)
+                    bodyState.vecAcc_[ctx.scalarVecIds_[s]] = bg->Input(nInv + ctx.assets_ + nVars + s);
+                return bodyState;
+            }
+
+            void EmitLoopBodyOutputs(Graph_* bg, const Path_::Equity_& bodyEq, const State_& bodyState, const EquityLoopCtx_& ctx) {
+                for (size_t a = 0; a < ctx.assets_; ++a)
+                    bg->AddOutput(bodyEq.logs_[a].slot_);
+                for (const auto& v : bodyState.vars_)
+                    bg->AddOutput(v.slot_);
+                for (const size_t v : ctx.scalarVecIds_)
+                    bg->AddOutput(bodyState.vecAcc_[v].slot_);
+            }
+
+            LoopBody_ BuildEquityLoopBody(size_t start,
+                                          const LoopStepInfo_& info,
+                                          const StepParamLayout_& layout,
+                                          const EquityLoopCtx_& ctx,
+                                          size_t nVars) {
+                const size_t nInv = 1 + 2 * ctx.assets_ + ctx.settings_.nConstVars_;
+                const size_t nCarry = ctx.assets_ + nVars + ctx.scalarVecIds_.size();
+                const size_t nParam = layout.paramCount_;
+                Path_ bodyPath(Graph_{nInv + nCarry, nParam + ctx.assets_});
+                auto& bg = bodyPath.graph_;
+                const auto zero = bg.Literal(0.0), one = bg.Literal(1.0);
+                const auto rate = bg.Input(0);
+                Path_::Equity_ bodyEq;
+                Values_ z;
+                const size_t paramBase = nInv + nCarry;
+                for (size_t a = 0; a < ctx.assets_; ++a) {
+                    bodyEq.drifts_.push_back(bg.Input(1 + a));
+                    bodyEq.vols_.push_back(bg.Input(1 + ctx.assets_ + a));
+                    bodyEq.logs_.push_back(bg.Input(nInv + a));
+                    z.push_back(bg.Input(paramBase + nParam + a));
+                }
+                const auto dtVal = ResolveParamScalar(&bg, paramBase, layout.dtParam_, layout.dtUniform_);
+                const auto sqrtDtVal = ResolveParamScalar(&bg, paramBase, layout.sqrtDtParam_, layout.sqrtDtUniform_);
+                const auto numeraire = info.usesNumeraire_
+                                           ? AAD::Jit::Exp(rate * ResolveParamScalar(&bg, paramBase, layout.tParam_, layout.tUniform_))
+                                           : one;
+                Sample_ sample{Values_(ctx.assets_, zero), numeraire, {}, {}};
+                bodyPath.AdvanceEquityStepScalar(dtVal, sqrtDtVal, ctx.single_, ctx.lower_, z, &bodyEq, &sample);
+
+                Values_ paramLits;
+                paramLits.reserve(layout.constParam_.size());
+                for (size_t c = 0; c < layout.constParam_.size(); ++c)
+                    paramLits.push_back(ResolveParamScalar(&bg, paramBase, layout.constParam_[c], layout.constUniform_[c]));
+
+                auto bodyState = InitLoopBodyState(&bg, nInv, nVars, zero, ctx);
+                EventProgram_ ev{ctx.prepared_,
+                                 ctx.pair_,
+                                 ctx.settings_,
+                                 ctx.program_->NodeStreams()[start],
+                                 ctx.program_->ConstStreams()[start],
+                                 &bodyPath,
+                                 0,
+                                 sample,
+                                 zero,
+                                 one,
+                                 zero,
+                                 zero,
+                                 {},
+                                 1 + 2 * ctx.assets_,
+                                 false,
+                                 &paramLits,
+                                 &info.obsAssets_,
+                                 &ctx.vecModes_,
+                                 0};
+                ev.Lower(0, ev.ops_.size(), &bodyState);
+                EmitLoopBodyOutputs(&bg, bodyEq, bodyState, ctx);
+                return {nInv, nCarry, nParam, ctx.assets_, std::move(bg)};
+            }
+
+            bool NeedsExtremumInitPeel(const LoopStepInfo_& info, const std::vector<VecReduceMode_>& vecModes, const State_& state) {
+                for (size_t v = 0; v < vecModes.size(); ++v)
+                    if (info.appendedVecs_[v] > 0 && (vecModes[v] == VecReduceMode_::MIN || vecModes[v] == VecReduceMode_::MAX) &&
+                        state.vecCount_[v] == 0)
+                        return true;
+                return false;
+            }
+
+            void LowerEquityInlineStep(size_t i,
+                                       double t,
+                                       double dt,
+                                       size_t* normalIdx,
+                                       const EquityLoopCtx_& ctx,
+                                       Path_* path,
+                                       Path_::Equity_* equity,
+                                       State_* state) {
+                auto& g = path->graph_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                Sample_ sample{equity->initial_, AAD::Jit::Exp(ctx.rate_ * t), {}, {}};
+                if (dt > 0.0) {
+                    Values_ z;
+                    z.reserve(ctx.assets_);
+                    for (size_t k = 0; k < ctx.assets_; ++k)
+                        z.push_back(g.Input(g.active_ + (*normalIdx)++));
+                    path->AdvanceEquityStep(dt, ctx.single_, ctx.lower_, z, equity, &sample);
+                }
+                path->samples_[i] = sample;
+                EventProgram_ ev{ctx.prepared_, ctx.pair_, ctx.settings_, ctx.program_->NodeStreams()[i], ctx.program_->ConstStreams()[i],
+                                 path,          i,         path->samples_[i], zero, one, zero, zero, {}, ctx.constBase_, false,
+                                 nullptr,       nullptr,   &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), state);
+            }
+
+            std::vector<size_t> CollectLoopInvariants(const EquityLoopCtx_& ctx, const Path_::Equity_& equity) {
+                std::vector<size_t> invs;
+                invs.reserve(1 + 2 * ctx.assets_ + ctx.settings_.nConstVars_);
+                invs.push_back(ctx.rate_.slot_);
+                for (size_t a = 0; a < ctx.assets_; ++a)
+                    invs.push_back(equity.drifts_[a].slot_);
+                for (size_t a = 0; a < ctx.assets_; ++a)
+                    invs.push_back(equity.vols_[a].slot_);
+                for (size_t c = 0; c < ctx.settings_.nConstVars_; ++c)
+                    invs.push_back(ctx.constBase_ + c);
+                return invs;
+            }
+
+            std::vector<size_t> CollectLoopCarries(const EquityLoopCtx_& ctx, const Path_::Equity_& equity, const State_& state) {
+                std::vector<size_t> carries;
+                carries.reserve(ctx.assets_ + state.vars_.size() + ctx.scalarVecIds_.size());
+                for (size_t a = 0; a < ctx.assets_; ++a)
+                    carries.push_back(equity.logs_[a].slot_);
+                for (const auto& v : state.vars_)
+                    carries.push_back(v.slot_);
+                for (const size_t v : ctx.scalarVecIds_)
+                    carries.push_back(state.vecAcc_[v].slot_);
+                return carries;
+            }
+
+            void UnpackLoopCarries(const EquityLoopCtx_& ctx,
+                                   const std::vector<Scalar_>& outs,
+                                   size_t len,
+                                   const LoopStepInfo_& info,
+                                   Path_::Equity_* equity,
+                                   State_* state) {
+                for (size_t a = 0; a < ctx.assets_; ++a)
+                    equity->logs_[a] = outs[a];
+                for (size_t v = 0; v < state->vars_.size(); ++v)
+                    state->vars_[v] = outs[ctx.assets_ + v];
+                for (size_t s = 0; s < ctx.scalarVecIds_.size(); ++s)
+                    state->vecAcc_[ctx.scalarVecIds_[s]] = outs[ctx.assets_ + state->vars_.size() + s];
+                for (size_t v = 0; v < ctx.vecModes_.size(); ++v)
+                    state->vecCount_[v] += len * info.appendedVecs_[v];
+            }
+
+            void LowerEquityLoopRun(size_t start,
+                                    size_t len,
+                                    double prevTime,
+                                    bool forceVarying,
+                                    size_t* normalIdx,
+                                    const LoopStepInfo_& info,
+                                    const EquityLoopCtx_& ctx,
+                                    Path_* path,
+                                    Path_::Equity_* equity,
+                                    State_* state) {
+                const auto& times = ctx.prepared_->TimeLine();
+                const auto layout = BuildStepParamLayout(start, len, times, prevTime, *ctx.program_, info.usesNumeraire_, forceVarying);
+                const size_t bodyId = AddLoopBody(&path->graph_, BuildEquityLoopBody(start, info, layout, ctx, state->vars_.size()));
+                auto invs = CollectLoopInvariants(ctx, *equity);
+                auto initCarries = CollectLoopCarries(ctx, *equity, *state);
+                const auto outs = AddLoop(&path->graph_, {bodyId, len, *normalIdx, std::move(invs), std::move(initCarries), layout.table_, {}});
+                *normalIdx += len * ctx.assets_;
+                UnpackLoopCarries(ctx, outs, len, info, equity, state);
+            }
+
+            bool CheckOneToOneEventTimeline(const PreparedScript_& prepared, const ScriptCompiled_& program) {
+                const size_t nEvents = program.NodeStreams().size();
+                if (prepared.TimeLine().size() != nEvents)
+                    return false;
+                const auto& eventToSample = prepared.Plan().EventToSample();
+                for (size_t i = 0; i < nEvents; ++i)
+                    if (eventToSample[i] != i)
+                        return false;
+                return true;
+            }
+
+            bool BuildEquityLoopInfos(const PreparedScript_& prepared,
+                                      const CorrelatedBSModelData_* correlated,
+                                      const ScriptCompiled_& program,
+                                      const AADBatchSettings_& settings,
+                                      const std::vector<VecReduceMode_>& vecModes,
+                                      std::vector<LoopStepInfo_>* infos) {
+                const auto& times = prepared.TimeLine();
+                const size_t nEvents = program.NodeStreams().size();
+                std::vector<bool> pinned(nEvents, false);
+                MarkPinnedSamples(prepared, program, &pinned);
+                infos->reserve(nEvents);
+                double prev = 0.0;
+                for (size_t i = 0; i < nEvents; ++i) {
+                    const double dt = times[i] - prev;
+                    if (!(dt > 0.0 || (i == 0 && times[i] == 0.0)))
+                        return false;
+                    infos->push_back(InspectLoopStep(i, dt, pinned[i], prepared, correlated, program, settings, vecModes));
+                    prev = times[i];
+                }
+                return times.size() > 64 && HasEquityLoopRun(program, *infos);
+            }
+
+            State_ InitEquityLoopState(const ScriptProduct_& product,
+                                       const std::vector<VecReduceMode_>& vecModes,
+                                       Graph_* graph,
+                                       std::vector<size_t>* scalarVecIds) {
+                bool hasRawVec = false;
+                for (size_t v = 0; v < vecModes.size(); ++v) {
+                    if (vecModes[v] != VecReduceMode_::NONE)
+                        scalarVecIds->push_back(v);
+                    else
+                        hasRawVec = true;
+                }
+                const auto zero = graph->Literal(0.0);
+                State_ state;
+                for (const auto value : product.VarValues())
+                    state.vars_.push_back(graph->Literal(value));
+                state.vecAcc_.assign(vecModes.size(), zero);
+                state.vecCount_.assign(vecModes.size(), 0);
+                if (hasRawVec)
+                    state.vectors_.resize(vecModes.size());
+                return state;
+            }
+
+            size_t MatchRunLength(size_t i, const ScriptCompiled_& program, const std::vector<LoopStepInfo_>& infos) {
+                if (!infos[i].loopable_)
+                    return 0;
+                size_t j = i + 1;
+                while (j < infos.size() && SameLoopStep(i, j, program, infos))
+                    ++j;
+                return j - i;
+            }
+
+            void LowerEquityLoopSequence(const std::vector<LoopStepInfo_>& infos,
+                                         const std::vector<size_t>& templateCounts,
+                                         const EquityLoopCtx_& ctx,
+                                         Path_* path,
+                                         Path_::Equity_* equity,
+                                         State_* state) {
+                const auto& times = ctx.prepared_->TimeLine();
+                size_t i = 0, normalIdx = 0;
+                double prevTime = 0.0;
+                while (i < infos.size()) {
+                    const size_t runLen = MatchRunLength(i, *ctx.program_, infos);
+                    const bool useLoop = (runLen >= MIN_LOOP_RUN || templateCounts[i] >= MIN_SHARED_TEMPLATE_USES) &&
+                                         !NeedsExtremumInitPeel(infos[i], ctx.vecModes_, *state);
+                    if (useLoop) {
+                        const size_t stepLen = runLen >= MIN_LOOP_RUN ? runLen : 1U;
+                        const bool forceVarying = templateCounts[i] > stepLen;
+                        LowerEquityLoopRun(i, stepLen, prevTime, forceVarying, &normalIdx, infos[i], ctx, path, equity, state);
+                        prevTime = times[i + stepLen - 1];
+                        i += stepLen;
+                    } else {
+                        LowerEquityInlineStep(i, times[i], times[i] - prevTime, &normalIdx, ctx, path, equity, state);
+                        prevTime = times[i];
+                        ++i;
+                    }
+                }
+                Admit(normalIdx == path->graph_.normals_, "Inconsistent JIT loop path dimension");
+            }
+
+            bool IsSupportedEquityLoopModel(const AAD::Model_<double>& model, const CorrelatedBSModelData_* correlated, bool* single) {
+                *single = typeid(model) == typeid(AAD::BlackScholes_<double>);
+                return *single || Path_::SupportedCorrelated(model, correlated);
+            }
+
+            std::optional<Path_> TryBuildEquityLoopPath(const ScriptProduct_& product,
+                                                        const PreparedScript_& prepared,
+                                                        const AAD::Model_<double>& model,
+                                                        const ModelData_& data,
+                                                        const ScriptCompiled_& program,
+                                                        const AADBatchSettings_& settings) {
+                const auto* correlated = dynamic_cast<const CorrelatedBSModelData_*>(&data);
+                bool single = false;
+                if (!IsSupportedEquityLoopModel(model, correlated, &single) || !CheckOneToOneEventTimeline(prepared, program))
+                    return std::nullopt;
+                const auto vecModes = AnalyzeVectorModes(product, program);
+                std::vector<LoopStepInfo_> infos;
+                if (!BuildEquityLoopInfos(prepared, correlated, program, settings, vecModes, &infos))
+                    return std::nullopt;
+                const size_t assets = single ? 1U : correlated->indices_.size();
+                Admit(settings.nParams_ == 3 * assets + 1 && settings.nParams_ + settings.nConstVars_ + model.SimDim() <= MAX_SLOTS,
+                      "Unsupported JIT dimensions");
+                Path_ path(Graph_{settings.nParams_ + settings.nConstVars_, model.SimDim()});
+                path.samples_.resize(infos.size());
+                const auto rate = path.graph_.Input(single ? 2 : 3 * assets);
+                auto equity = path.EquityInputs(assets, single, rate);
+                const Matrix_<> lower = single ? Matrix_<>() : Path_::FactorCorrelations(correlated->correlations_);
+                std::vector<size_t> scalarVecIds;
+                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                const EquityLoopCtx_ ctx{&prepared,    correlated, &program, settings, vecModes,
+                                         scalarVecIds, lower,      single,   assets,   path.graph_.active_ - settings.nConstVars_,
+                                         rate};
+                LowerEquityLoopSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &equity, &state);
+                path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
+                return path;
+            }
         } // namespace
 
         bool TryJit(const ScriptProduct_& product,
@@ -1070,8 +1861,14 @@ namespace Dal::Script {
                 const auto& times = prepared->TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 auto inputs = BindCoefficients(rates, times.size());
-                Path_ path(*prepared, settings, model, &data, rates, inputs, product.ConstVarValues());
-                Record(product, prepared, data, *program, settings, exercise, &path);
+                std::optional<Path_> looped;
+                if (!rates && !exercise)
+                    looped = TryBuildEquityLoopPath(product, *prepared, model, data, *program, settings);
+                if (!looped) {
+                    looped.emplace(*prepared, settings, model, &data, rates, inputs, product.ConstVarValues());
+                    Record(product, prepared, data, *program, settings, exercise, &*looped);
+                }
+                const auto& path = *looped;
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const auto code = Compile(graph);
@@ -1144,12 +1941,13 @@ namespace Dal::Script {
                 Values_ hs(req.exerciseDayCount_, zero);
                 Values_ numeraires;
                 const auto* correlated = req.modelData_ ? dynamic_cast<const CorrelatedBSModelData_*>(req.modelData_) : nullptr;
+                const size_t constBase = graph.active_ - settings.nConstVars_;
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = req.prepared_.Plan().EventToSample()[i];
                     const auto& sample = path->samples_.at(sampleId);
                     EventProgram_ event{&req.prepared_, correlated, settings, program.NodeStreams()[i], program.ConstStreams()[i],
                                         path,           sampleId,   sample,   zero,                     one,
-                                        zero,           zero,       {},       true};
+                                        zero,           zero,       {},       constBase,                true};
                     event.Lower(0, event.ops_.size(), &state);
                     if (req.eventToPays_[i] != NO_OPERAND)
                         pays[req.eventToPays_[i]] = event.payment_;
@@ -1498,6 +2296,419 @@ namespace Dal::Script {
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT value memory limit");
                 AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
                 return EvaluateForwardValue(path, kernel, req.model_, inputs, settings, req.exercise_.offset_, req.value_);
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        namespace {
+            struct PortfolioPlan_ {
+                const PreparedScript_* rep_;
+                Handle_<ModelData_> modelData_;
+                std::unique_ptr<AAD::Model_<double>> model_;
+                const AAD::GSR_<double>* rates_ = nullptr;
+                std::vector<size_t> constOffsets_;
+                std::vector<size_t> constCounts_;
+                size_t modelActive_ = 0;
+                size_t totalConsts_ = 0;
+                Vector_<> inputs_;
+                Path_ path_;
+                Kernel_ kernel_;
+                size_t maxTilePacks_ = 1;
+            };
+
+            void CheckPortfolioTrades(const JitPortfolioSelection_& sel) {
+                Admit(JitAvailable(), "Native JIT unavailable");
+                Admit(!sel.tradePositions_.empty() && !sel.outputs_.empty(), "Empty portfolio batch");
+                Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording(), "Native recording context");
+                const auto& rep = sel.portfolio_.Trades()[sel.tradePositions_.front()];
+                const auto& sim = rep.Simulation();
+                Admit(sim.enableAad_ && sim.compiled_.value_or(DEFAULT_COMPILED) && sim.rsg_ != "irn", "Unsupported portfolio JIT settings");
+                for (const size_t pos : sel.tradePositions_) {
+                    const auto& trade = sel.portfolio_.Trades()[pos];
+                    Admit(trade.Product().PastEvents().empty() && !trade.Product().ContainsExercise() &&
+                              trade.Simulation().compiled_.value_or(DEFAULT_COMPILED),
+                          "Unsupported portfolio trade");
+                }
+            }
+
+            void LowerPortfolioTrades(const JitPortfolioSelection_& sel,
+                                      const ModelData_& modelData,
+                                      size_t modelActive,
+                                      const std::vector<size_t>& constOffsets,
+                                      Path_* path) {
+                auto& graph = path->graph_;
+                const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
+                const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&modelData);
+                std::vector<State_> states(sel.tradePositions_.size());
+                for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                    const auto& trade = sel.portfolio_.Trades()[sel.tradePositions_[t]];
+                    const auto& product = trade.Product();
+                    const auto& sim = trade.Simulation();
+                    const auto& program = trade.CompiledProgram(true);
+                    const AADBatchSettings_ ts{sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, 0, product.ConstVarNames().size(), product.PayOffIdx()};
+                    auto& st = states[t];
+                    for (const auto value : product.VarValues())
+                        st.vars_.push_back(graph.Literal(value));
+                    st.vectors_.resize(product.VectorValues().size());
+                    const size_t cBase = modelActive + constOffsets[t];
+                    for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
+                        const size_t sampleId = trade.Plan().EventToSample()[i];
+                        const auto& sample = path->samples_.at(sampleId);
+                        EventProgram_ event{&trade, pair, ts,   program.NodeStreams()[i], program.ConstStreams()[i], path,  sampleId,
+                                            sample, zero, one,  zero,                     zero,                      {},    cBase,
+                                            false};
+                        event.Lower(0, event.ops_.size(), &st);
+                    }
+                }
+                for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                    const size_t evalIdx = sel.outputEvaluators_[k];
+                    graph.AddOutput(states[evalIdx].vars_.at(sel.outputs_[k].coordinate_.slot_).slot_);
+                }
+            }
+
+            PortfolioPlan_ BuildPortfolioPlan(const JitPortfolioSelection_& sel) {
+                CheckPortfolioTrades(sel);
+                const auto& rep = sel.portfolio_.Trades()[sel.tradePositions_.front()];
+                const auto& sim = rep.Simulation();
+                const auto modelData = sel.portfolio_.Portfolio()->Models()[sel.portfolio_.Groups()[sel.group_].modelOwner_];
+                auto model = CreateModel<double>(modelData);
+                model->Allocate(rep.TimeLine(), rep.DefLine());
+                model->Init(rep.TimeLine(), rep.DefLine());
+                if (sel.modelInputs_)
+                    sel.modelInputs_->ValidateExtent(model->Parameters().size());
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(model.get());
+                Admit(!rates || !AAD::Tape()->multi_, "GSR portfolio pullback requires scalar tape mode");
+                std::vector<size_t> constOffsets, constCounts;
+                Vector_<> allConsts;
+                size_t totalConsts = 0;
+                for (const size_t pos : sel.tradePositions_) {
+                    const auto& cv = sel.portfolio_.Trades()[pos].Product().ConstVarValues();
+                    constOffsets.push_back(totalConsts);
+                    constCounts.push_back(cv.size());
+                    totalConsts += cv.size();
+                    for (const double v : cv)
+                        allConsts.push_back(v);
+                }
+                const AADBatchSettings_ settings{
+                    sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, model->Parameters().size(), totalConsts, 0, sim.normalPrecision_, false};
+                auto inputs = BindCoefficients(rates, rep.TimeLine().size());
+                Path_ path(rep, settings, *model, modelData.get(), rates, inputs, allConsts);
+                const size_t modelActive = path.graph_.active_ - totalConsts;
+                LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, &path);
+                const auto kernel = Compile(path.graph_);
+                const size_t maxTilePacks = MaxTilePacks(path.graph_.normals_);
+                const size_t workers = std::max<size_t>(1, ThreadPool_::GetInstance()->NumThreads());
+                const size_t bytes =
+                    (kernel.workspacePacks_ + maxTilePacks * std::max<size_t>(1, path.graph_.normals_)) * sizeof(AAD::Jit::Pack_);
+                Admit(bytes * workers <= 64 * 1024 * 1024, "Portfolio JIT worker memory limit");
+                AppendActiveInputs(*model, rates, allConsts, path.graph_.active_, &inputs);
+                return {&rep,        modelData,   std::move(model), rates,  std::move(constOffsets), std::move(constCounts),
+                        modelActive, totalConsts, std::move(inputs), std::move(path), kernel,        maxTilePacks};
+            }
+
+            Vector_<> PullbackPortfolioModelRow(const PortfolioPlan_& plan, const Vector_<>& rawRisks) {
+                if (!plan.rates_)
+                    return Vector_<>(rawRisks.begin(), rawRisks.begin() + static_cast<ptrdiff_t>(plan.modelActive_));
+                const auto& sim = plan.rep_->Simulation();
+                const AADBatchSettings_ settings{sim.rsg_,
+                                                 sim.useBb_,
+                                                 -1,
+                                                 sim.smooth_,
+                                                 1,
+                                                 plan.model_->Parameters().size(),
+                                                 plan.totalConsts_,
+                                                 0,
+                                                 sim.normalPrecision_,
+                                                 false};
+                Vector_<> pulled(plan.model_->Parameters().size() + plan.totalConsts_, 0.0);
+                PullbackRates(*plan.rep_, *plan.modelData_, settings, rawRisks, &pulled);
+                return Vector_<>(pulled.begin(), pulled.begin() + static_cast<ptrdiff_t>(plan.model_->Parameters().size()));
+            }
+
+            Vector_<> ProjectPortfolioVector(const Vector_<>& src, size_t offset, size_t count, const PortfolioInputColumns_* columns) {
+                const size_t n = columns ? columns->Size() : count;
+                Vector_<> dst;
+                dst.reserve(n);
+                for (size_t col = 0; col < n; ++col)
+                    dst.push_back(src[offset + (columns ? columns->Original(col) : col)]);
+                return dst;
+            }
+
+            void WritePortfolioMatrixRow(Matrix_<double>* dst,
+                                         size_t row,
+                                         const Vector_<>& src,
+                                         size_t offset,
+                                         size_t count,
+                                         const PortfolioInputColumns_* columns) {
+                const size_t n = columns ? columns->Size() : count;
+                for (size_t col = 0; col < n; ++col)
+                    (*dst)(static_cast<int>(row), static_cast<int>(col)) = src[offset + (columns ? columns->Original(col) : col)];
+            }
+
+            template <class R_> void FillPortfolioCounters(size_t paths, size_t tradeCount, const Vector_<size_t>& positions, R_* result) {
+                result->tradePositions_ = positions;
+                result->generatedScenarios_ = paths;
+                result->evaluatorCalls_ = paths * tradeCount;
+                result->suffixReversals_ = paths;
+                result->prefixReversals_ = 1;
+            }
+
+            void ZeroPackBuffer(std::vector<AAD::Jit::Pack_>* buf) {
+                for (auto& pack : *buf)
+                    pack.fill(0.0);
+            }
+
+            void SumComponentLanes(const std::vector<AAD::Jit::Pack_>& outAcc, size_t lanes, Vector_<double>* componentSums) {
+                for (size_t k = 0; k < outAcc.size(); ++k)
+                    for (size_t lane = 0; lane < lanes; ++lane)
+                        (*componentSums)[k] += outAcc[k][lane];
+            }
+
+            void SumJacobianSlice(size_t nOut,
+                                  size_t active,
+                                  size_t lanes,
+                                  const std::vector<AAD::Jit::Pack_>& outAcc,
+                                  const std::vector<AAD::Jit::Pack_>& rowAdjoints,
+                                  Vector_<double>* componentSums,
+                                  std::vector<Vector_<double>>* rowRisks) {
+                SumComponentLanes(outAcc, lanes, componentSums);
+                for (size_t k = 0; k < nOut; ++k)
+                    SumLanes(active, lanes, rowAdjoints.data() + k * active, &(*rowRisks)[k]);
+            }
+
+            void RunWeightedPacks(const PortfolioPlan_& plan,
+                                  const PathBatch_& batch,
+                                  Random_* random,
+                                  Vector_<>* draws,
+                                  std::vector<AAD::Jit::Pack_>* space,
+                                  std::vector<AAD::Jit::Pack_>* normalsBuf,
+                                  std::vector<AAD::Jit::Pack_>* outAcc,
+                                  Vector_<double>* componentSums,
+                                  Vector_<double>* risks) {
+                const auto& graph = plan.path_.graph_;
+                const auto& kernel = plan.kernel_;
+                auto* adjoints = space->data() + kernel.primalPacks_;
+                std::fill(risks->begin(), risks->end(), 0.0);
+                std::fill(componentSums->begin(), componentSums->end(), 0.0);
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                const size_t fullPacks = batch.pathCount_ / 4;
+                if (fullPacks > 0) {
+                    kernel.ClearAdjoints(space->data());
+                    ZeroPackBuffer(outAcc);
+                    for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
+                        const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
+                        FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data());
+                        Admit(kernel.runBatch_(space->data(), normalsBuf->data(), tilePacks, outAcc->data()) == 0, "Invalid portfolio JIT batch");
+                    }
+                    SumComponentLanes(*outAcc, 4, componentSums);
+                    SumLanes(graph.active_, 4, adjoints, risks);
+                }
+                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                    kernel.ClearAdjoints(space->data());
+                    ZeroPackBuffer(outAcc);
+                    FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
+                    Admit(kernel.runBatch_(space->data(), normalsBuf->data(), 1, outAcc->data()) == 0, "Invalid portfolio JIT tail");
+                    SumComponentLanes(*outAcc, tail, componentSums);
+                    SumLanes(graph.active_, tail, adjoints, risks);
+                }
+            }
+
+            void EvaluateJacobianPack(const PortfolioPlan_& plan,
+                                      const AAD::Jit::Pack_* normals,
+                                      size_t lanes,
+                                      std::vector<AAD::Jit::Pack_>* space,
+                                      std::vector<AAD::Jit::Pack_>* outAcc,
+                                      std::vector<AAD::Jit::Pack_>* rowAdjoints) {
+                const auto& graph = plan.path_.graph_;
+                const auto& kernel = plan.kernel_;
+                const size_t nOut = graph.OutputCount();
+                if (graph.normals_ > 0)
+                    std::copy_n(normals, graph.normals_, space->data() + graph.active_);
+                kernel.Forward(space->data());
+                kernel.Validate(space->data(), lanes);
+                for (size_t k = 0; k < nOut; ++k)
+                    for (size_t lane = 0; lane < lanes; ++lane)
+                        (*outAcc)[k][lane] += (*space)[kernel.outputs_[k]][lane];
+                auto* adjoints = space->data() + kernel.primalPacks_;
+                for (size_t k = 0; k < nOut; ++k) {
+                    kernel.ClearAdjoints(space->data());
+                    if (k > 0)
+                        (*space)[kernel.outputSeeds_[k - 1]].fill(0.0);
+                    (*space)[kernel.outputSeeds_[k]].fill(1.0);
+                    kernel.Reverse(space->data());
+                    auto* dst = rowAdjoints->data() + k * graph.active_;
+                    for (size_t j = 0; j < graph.active_; ++j)
+                        for (size_t lane = 0; lane < lanes; ++lane)
+                            dst[j][lane] += adjoints[j][lane];
+                }
+                (*space)[kernel.outputSeeds_[nOut - 1]].fill(0.0);
+            }
+
+            void RunJacobianFullPacks(const PortfolioPlan_& plan,
+                                      size_t fullPacks,
+                                      Random_* random,
+                                      Vector_<>* draws,
+                                      std::vector<AAD::Jit::Pack_>* space,
+                                      std::vector<AAD::Jit::Pack_>* normalsBuf,
+                                      std::vector<AAD::Jit::Pack_>* outAcc,
+                                      std::vector<AAD::Jit::Pack_>* rowAdjoints,
+                                      Vector_<double>* componentSums,
+                                      std::vector<Vector_<double>>* rowRisks) {
+                const auto& graph = plan.path_.graph_;
+                ZeroPackBuffer(outAcc);
+                ZeroPackBuffer(rowAdjoints);
+                for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
+                    const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
+                    FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data());
+                    for (size_t p = 0; p < tilePacks; ++p)
+                        EvaluateJacobianPack(plan, normalsBuf->data() + p * graph.normals_, 4, space, outAcc, rowAdjoints);
+                }
+                SumJacobianSlice(graph.OutputCount(), graph.active_, 4, *outAcc, *rowAdjoints, componentSums, rowRisks);
+            }
+
+            void RunJacobianPacks(const PortfolioPlan_& plan,
+                                  const PathBatch_& batch,
+                                  Random_* random,
+                                  Vector_<>* draws,
+                                  std::vector<AAD::Jit::Pack_>* space,
+                                  std::vector<AAD::Jit::Pack_>* normalsBuf,
+                                  std::vector<AAD::Jit::Pack_>* outAcc,
+                                  std::vector<AAD::Jit::Pack_>* rowAdjoints,
+                                  Vector_<double>* componentSums,
+                                  std::vector<Vector_<double>>* rowRisks) {
+                const auto& graph = plan.path_.graph_;
+                std::fill(componentSums->begin(), componentSums->end(), 0.0);
+                for (auto& r : *rowRisks)
+                    std::fill(r.begin(), r.end(), 0.0);
+                if (graph.OutputCount() == 1) {
+                    (*space)[plan.kernel_.outputSeeds_[0]].fill(1.0);
+                    RunWeightedPacks(plan, batch, random, draws, space, normalsBuf, outAcc, componentSums, &(*rowRisks)[0]);
+                    return;
+                }
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                if (const size_t fullPacks = batch.pathCount_ / 4; fullPacks > 0)
+                    RunJacobianFullPacks(plan, fullPacks, random, draws, space, normalsBuf, outAcc, rowAdjoints, componentSums, rowRisks);
+                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                    ZeroPackBuffer(outAcc);
+                    ZeroPackBuffer(rowAdjoints);
+                    FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
+                    EvaluateJacobianPack(plan, normalsBuf->data(), tail, space, outAcc, rowAdjoints);
+                    SumJacobianSlice(graph.OutputCount(), graph.active_, tail, *outAcc, *rowAdjoints, componentSums, rowRisks);
+                }
+            }
+
+            void ValidateFiniteRow(const Vector_<double>& row) {
+                for (const double v : row)
+                    Admit(std::isfinite(v), "Non-finite portfolio JIT risk");
+            }
+
+            void BuildJacobianResultMatrices(const JitPortfolioSelection_& sel,
+                                             const PortfolioPlan_& plan,
+                                             size_t width,
+                                             const std::vector<Vector_<double>>& rowRisks,
+                                             PortfolioJacobianBatchResult_* result) {
+                const size_t nModelCols = sel.modelInputs_ ? sel.modelInputs_->Size() : plan.model_->Parameters().size();
+                result->modelGradientSums_ = Matrix_<double>(static_cast<int>(width), static_cast<int>(nModelCols), 0.0);
+                result->constantGradientSums_.reserve(sel.tradePositions_.size());
+                for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                    const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                    const size_t nCols = cols ? cols->Size() : plan.constCounts_[t];
+                    result->constantGradientSums_.emplace_back(static_cast<int>(width), static_cast<int>(nCols), 0.0);
+                }
+                for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                    ValidateFiniteRow(rowRisks[k]);
+                    const auto modelGrad = PullbackPortfolioModelRow(plan, rowRisks[k]);
+                    WritePortfolioMatrixRow(&result->modelGradientSums_, k, modelGrad, 0, modelGrad.size(), sel.modelInputs_);
+                    for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                        const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                        WritePortfolioMatrixRow(&result->constantGradientSums_[t], k, rowRisks[k], plan.modelActive_ + plan.constOffsets_[t],
+                                                plan.constCounts_[t], cols);
+                    }
+                }
+            }
+        } // namespace
+
+        bool TryJitPortfolioWeightedBatches(
+            const JitPortfolioSelection_& sel,
+            const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume) {
+            using namespace AAD::Jit;
+            try {
+                const auto plan = BuildPortfolioPlan(sel);
+                const auto& graph = plan.path_.graph_;
+                const auto& sim = plan.rep_->Simulation();
+                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                Vector_<> draws(graph.normals_);
+                std::vector<AAD::Jit::Pack_> space(plan.kernel_.workspacePacks_);
+                std::vector<AAD::Jit::Pack_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                std::vector<AAD::Jit::Pack_> outAcc(graph.OutputCount());
+                Vector_<double> risks(graph.active_, 0.0);
+                for (size_t i = 0; i < graph.active_; ++i)
+                    space[i].fill(plan.inputs_[i]);
+                plan.kernel_.Prepare(space.data());
+                for (size_t k = 0; k < sel.weights_.size(); ++k)
+                    space[plan.kernel_.outputSeeds_[k]].fill(sel.weights_[k]);
+                consume([&](const PathBatch_& batch) {
+                    PortfolioWeightedBatchResult_ result(sel.outputs_.size());
+                    RunWeightedPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &result.componentSums_, &risks);
+                    double weighted = 0.0;
+                    for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                        Admit(std::isfinite(result.componentSums_[k]), "Non-finite portfolio component");
+                        weighted += sel.weights_[k] * result.componentSums_[k];
+                    }
+                    Admit(std::isfinite(weighted), "Non-finite portfolio weighted sum");
+                    ValidateFiniteRow(risks);
+                    result.weightedSum_ = weighted;
+                    const auto modelGrad = PullbackPortfolioModelRow(plan, risks);
+                    result.modelGradientSums_ = ProjectPortfolioVector(modelGrad, 0, modelGrad.size(), sel.modelInputs_);
+                    result.constantGradientSums_.reserve(sel.tradePositions_.size());
+                    for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                        const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                        result.constantGradientSums_.push_back(
+                            ProjectPortfolioVector(risks, plan.modelActive_ + plan.constOffsets_[t], plan.constCounts_[t], cols));
+                    }
+                    FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
+                    return result;
+                });
+                return true;
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        bool TryJitPortfolioJacobianBatches(
+            const JitPortfolioSelection_& sel,
+            size_t width,
+            const std::function<void(const std::function<PortfolioJacobianBatchResult_(const PathBatch_&)>&)>& consume) {
+            using namespace AAD::Jit;
+            try {
+                const auto plan = BuildPortfolioPlan(sel);
+                const auto& graph = plan.path_.graph_;
+                const auto& sim = plan.rep_->Simulation();
+                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                Vector_<> draws(graph.normals_);
+                std::vector<AAD::Jit::Pack_> space(plan.kernel_.workspacePacks_);
+                std::vector<AAD::Jit::Pack_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                std::vector<AAD::Jit::Pack_> outAcc(graph.OutputCount());
+                std::vector<AAD::Jit::Pack_> rowAdjoints(graph.OutputCount() * graph.active_);
+                std::vector<Vector_<double>> rowRisks(graph.OutputCount(), Vector_<double>(graph.active_, 0.0));
+                for (size_t i = 0; i < graph.active_; ++i)
+                    space[i].fill(plan.inputs_[i]);
+                plan.kernel_.Prepare(space.data());
+                plan.kernel_.ClearSeeds(space.data());
+                consume([&](const PathBatch_& batch) {
+                    PortfolioJacobianBatchResult_ result(sel.outputs_.size());
+                    RunJacobianPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &rowAdjoints, &result.componentSums_,
+                                     &rowRisks);
+                    for (const double c : result.componentSums_)
+                        Admit(std::isfinite(c), "Non-finite portfolio component");
+                    BuildJacobianResultMatrices(sel, plan, width, rowRisks, &result);
+                    FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
+                    return result;
+                });
+                return true;
             } catch (const Unsupported_&) {
                 return false;
             }
