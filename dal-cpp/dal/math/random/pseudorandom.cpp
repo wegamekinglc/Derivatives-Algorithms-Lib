@@ -210,6 +210,32 @@ namespace Dal {
                 RWT::Fill([this]() { return DrawUniform(); }, precise_, deviates->begin(), deviates->end());
             }
 
+            void FillUniformPacks(double* dst, size_t nPacks, size_t nDim) {
+                for (size_t pack = 0; pack < nPacks; ++pack) {
+                    double* const base = dst + pack * nDim * 4;
+                    for (size_t lane = 0; lane < 4; ++lane)
+                        for (size_t d = 0; d < nDim; ++d)
+                            base[d * 4 + lane] = DrawUniform();
+                }
+            }
+
+            bool FillNormalPacks(double* dst, size_t nPacks) override {
+                if (nPacks == 0)
+                    return false;
+                const size_t nDim = NDim();
+                if (nDim == 0)
+                    return true;
+                FillUniformPacks(dst, nPacks, nDim);
+                const size_t total = nPacks * nDim * 4;
+                if (!precise_ && total >= 32) {
+                    Math::InverseNCDFBlock(dst, total);
+                    return true;
+                }
+                for (size_t i = 0; i < total; ++i)
+                    dst[i] = InverseNCDF(dst[i], precise_, precise_);
+                return true;
+            }
+
             [[nodiscard]] std::unique_ptr<PseudoRandom_> Branch(int iChild) const override { return std::make_unique<MRG32k32a_>(); }
 
             [[nodiscard]] std::unique_ptr<Random_> Clone() const override { return std::make_unique<MRG32k32a_>(*this); }

@@ -408,3 +408,41 @@ TEST(RandomTest, TestSobolBatchedNormalPacksMatchScalarDraws) {
             ASSERT_NO_FATAL_FAILURE(CheckSobolBatchedDimensions(shifted, precise));
     ASSERT_NO_FATAL_FAILURE(CheckSobolBatchedRejectionAndExhaustion());
 }
+
+namespace {
+    void CheckMrg32BatchedCase(bool precise, size_t dim, size_t offset, size_t nPacks) {
+        auto batched = New(RNGType_("MRG32"), 1024, dim, precise);
+        auto scalar = New(RNGType_("MRG32"), 1024, dim, precise);
+        batched->SkipNormalTo(offset);
+        scalar->SkipNormalTo(offset);
+        Vector_<> buf(nPacks * dim * 4);
+        ASSERT_TRUE(Detail::TryFillNormalPacks(batched.get(), buf.data(), nPacks));
+        Vector_<> draw(dim);
+        for (size_t pack = 0; pack < nPacks; ++pack) {
+            for (size_t lane = 0; lane < 4; ++lane) {
+                scalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_EQ(buf[(pack * dim + k) * 4 + lane], draw[k]);
+            }
+        }
+        auto cloned = batched->Clone();
+        Vector_<> nextBatched(dim), nextScalar(dim), nextClone(dim);
+        batched->FillNormal(&nextBatched);
+        scalar->FillNormal(&nextScalar);
+        cloned->FillNormal(&nextClone);
+        ASSERT_EQ(nextBatched, nextScalar);
+        ASSERT_EQ(nextClone, nextScalar);
+    }
+} // namespace
+
+TEST(RandomTest, TestMrg32BatchedNormalPacksMatchScalarDraws) {
+    for (const bool precise : {false, true})
+        for (const size_t dim : {size_t{1}, size_t{3}, size_t{12}, size_t{32}, size_t{53}})
+            for (const size_t offset : {size_t{0}, size_t{17}})
+                for (const size_t nPacks : {size_t{1}, size_t{4}, size_t{16}})
+                    ASSERT_NO_FATAL_FAILURE(CheckMrg32BatchedCase(precise, dim, offset, nPacks));
+    auto irn = New(RNGType_("IRN"), 1024, 4, false);
+    Vector_<> tmp(16);
+    ASSERT_FALSE(Detail::TryFillNormalPacks(irn.get(), tmp.data(), 1));
+    ASSERT_FALSE(Detail::TryFillNormalPacks(nullptr, tmp.data(), 1));
+}

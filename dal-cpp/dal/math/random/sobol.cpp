@@ -21266,6 +21266,7 @@ const uint_least32_t* const DIRECTIONS[21201] = {
             void CheckCapacity(size_t numPaths) const;
             void FillUniform(Vector_<>* dst) override;
             void FillNormal(Vector_<>* dst) override;
+            bool FillNormalPacks(double* dst, size_t nPacks) override;
             std::unique_ptr<Random_> Clone() const override {
                 auto seq = std::make_unique<SobolSet_>(iPath_, precise_, polish_);
                 seq->directions_ = directions_;
@@ -21438,22 +21439,25 @@ const uint_least32_t* const DIRECTIONS[21201] = {
                 FillSobolPackRows<Shifted_>(state, shifts, r0, r1, r2, r3, nDim, dst + pack * nDim * 4);
             }
         }
+        bool SobolSet_::FillNormalPacks(double* dst, size_t nPacks) {
+            if (nPacks == 0)
+                return false;
+            const size_t nDim = NDim();
+            if (nDim == 0)
+                return true;
+            CheckCapacity(nPacks * 4);
+            if (shifts_.empty())
+                FillSobolUniformPacks<false>(this, dst, nPacks, nDim);
+            else
+                FillSobolUniformPacks<true>(this, dst, nPacks, nDim);
+            FillSobolNormalBlock(dst, nPacks * nDim * 4, precise_, polish_);
+            return true;
+        }
     } // namespace
 
     bool Detail::TryFillSobolNormalPacks(Random_* rsg, double* dst, size_t nPacks) {
         auto* sobol = dynamic_cast<SobolSet_*>(rsg);
-        if (!sobol || nPacks == 0)
-            return false;
-        const size_t nDim = sobol->NDim();
-        if (nDim == 0)
-            return true;
-        sobol->CheckCapacity(nPacks * 4);
-        if (sobol->shifts_.empty())
-            FillSobolUniformPacks<false>(sobol, dst, nPacks, nDim);
-        else
-            FillSobolUniformPacks<true>(sobol, dst, nPacks, nDim);
-        FillSobolNormalBlock(dst, nPacks * nDim * 4, sobol->precise_, sobol->polish_);
-        return true;
+        return sobol && sobol->FillNormalPacks(dst, nPacks);
     }
 
     void SobolRSG_::Write(Archive::Store_& dst) const { SobolRSG_v1::XWrite(dst, name_, i_path_, ndim_, precise_, polish_); }
