@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 
+#include <dal/math/aad/detail/jit.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/gsrslv.hpp>
 #include <dal/model/hybriddata.hpp>
@@ -102,6 +103,12 @@ namespace Dal {
     }
 
     namespace AAD {
+        namespace Jit {
+            class RecordNumber_;
+        }
+
+        template <class T_> using HybridFactor_ = std::conditional_t<std::is_same_v<T_, Jit::RecordNumber_>, T_, double>;
+
         template <class T_> class HybridComponent_ {
         public:
             static void* operator new(size_t bytes) { return Dal::Detail::AllocateBufferObject(bytes); }
@@ -180,13 +187,16 @@ namespace Dal {
             virtual void Prepare(const Vector_<>& timeline, const Vector_<T_>& integratedCarry) = 0;
             virtual void ResetState(Vector_<T_>* state, size_t offset) const = 0;
             virtual void Evolve(size_t step,
-                                const Vector_<>& factors,
+                                const Vector_<HybridFactor_<T_>>& factors,
                                 const Vector_<size_t>& factorSlots,
                                 const T_& carryAdjustment,
                                 Vector_<T_>* state,
                                 size_t stateOffset) const = 0;
-            virtual void EvolveWithoutCarry(
-                size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, Vector_<T_>* state, size_t stateOffset) const {
+            virtual void EvolveWithoutCarry(size_t step,
+                                            const Vector_<HybridFactor_<T_>>& factors,
+                                            const Vector_<size_t>& factorSlots,
+                                            Vector_<T_>* state,
+                                            size_t stateOffset) const {
                 Evolve(step, factors, factorSlots, T_(0.0), state, stateOffset);
             }
             [[nodiscard]] virtual T_ Observe(size_t sample, size_t slot, const Vector_<T_>& state, size_t stateOffset, bool today) const = 0;
@@ -214,7 +224,7 @@ namespace Dal {
             }
             template <class E_>
             void EvolveWithDrift(size_t step,
-                                 const Vector_<>& factors,
+                                 const Vector_<HybridFactor_<T_>>& factors,
                                  const Vector_<size_t>& factorSlots,
                                  const E_& drift,
                                  Vector_<T_>* state,
@@ -273,15 +283,18 @@ namespace Dal {
             }
             void ResetState(Vector_<T_>* state, size_t offset) const override { (*state)[offset] = Dal::log(spot_); }
             void Evolve(size_t step,
-                        const Vector_<>& factors,
+                        const Vector_<HybridFactor_<T_>>& factors,
                         const Vector_<size_t>& factorSlots,
                         const T_& carryAdjustment,
                         Vector_<T_>* state,
                         size_t stateOffset) const override {
                 EvolveWithDrift(step, factors, factorSlots, drifts_[step] + carryAdjustment, state, stateOffset);
             }
-            void EvolveWithoutCarry(
-                size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, Vector_<T_>* state, size_t stateOffset) const override {
+            void EvolveWithoutCarry(size_t step,
+                                    const Vector_<HybridFactor_<T_>>& factors,
+                                    const Vector_<size_t>& factorSlots,
+                                    Vector_<T_>* state,
+                                    size_t stateOffset) const override {
                 EvolveWithDrift(step, factors, factorSlots, drifts_[step], state, stateOffset);
             }
             [[nodiscard]] T_ Observe(size_t, size_t slot, const Vector_<T_>& state, size_t stateOffset, bool today) const override {
@@ -375,7 +388,7 @@ namespace Dal {
                     (*state)[offset + i] = Dal::log(levels_[3 * i]);
             }
             void Evolve(size_t step,
-                        const Vector_<>& factors,
+                        const Vector_<HybridFactor_<T_>>& factors,
                         const Vector_<size_t>& slots,
                         const T_& adjustment,
                         Vector_<T_>* state,
@@ -440,7 +453,7 @@ namespace Dal {
             }
             template <class E_>
             void EvolveWithCarry(size_t step,
-                                 const Vector_<>& factors,
+                                 const Vector_<HybridFactor_<T_>>& factors,
                                  const Vector_<size_t>& factorSlots,
                                  const E_& carry,
                                  Vector_<T_>* state,
@@ -493,15 +506,18 @@ namespace Dal {
             }
             void ResetState(Vector_<T_>* state, size_t offset) const override { (*state)[offset] = logSpot_; }
             void Evolve(size_t step,
-                        const Vector_<>& factors,
+                        const Vector_<HybridFactor_<T_>>& factors,
                         const Vector_<size_t>& factorSlots,
                         const T_& carryAdjustment,
                         Vector_<T_>* state,
                         size_t stateOffset) const override {
                 EvolveWithCarry(step, factors, factorSlots, integratedCarry_[step] + carryAdjustment, state, stateOffset);
             }
-            void EvolveWithoutCarry(
-                size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, Vector_<T_>* state, size_t stateOffset) const override {
+            void EvolveWithoutCarry(size_t step,
+                                    const Vector_<HybridFactor_<T_>>& factors,
+                                    const Vector_<size_t>& factorSlots,
+                                    Vector_<T_>* state,
+                                    size_t stateOffset) const override {
                 EvolveWithCarry(step, factors, factorSlots, integratedCarry_[step], state, stateOffset);
             }
             [[nodiscard]] T_ Observe(size_t, size_t slot, const Vector_<T_>& state, size_t stateOffset, bool today) const override {
@@ -592,12 +608,19 @@ namespace Dal {
                 for (size_t i = 0; i <= model_->NumFactors(); ++i)
                     (*state)[offset + i] = T_(0.0);
             }
-            void Evolve(size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, const T_&, Vector_<T_>* state, size_t stateOffset)
-                const override {
+            void Evolve(size_t step,
+                        const Vector_<HybridFactor_<T_>>& factors,
+                        const Vector_<size_t>& factorSlots,
+                        const T_&,
+                        Vector_<T_>* state,
+                        size_t stateOffset) const override {
                 EvolveWithoutCarry(step, factors, factorSlots, state, stateOffset);
             }
-            void EvolveWithoutCarry(
-                size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, Vector_<T_>* state, size_t stateOffset) const override {
+            void EvolveWithoutCarry(size_t step,
+                                    const Vector_<HybridFactor_<T_>>& factors,
+                                    const Vector_<size_t>& factorSlots,
+                                    Vector_<T_>* state,
+                                    size_t stateOffset) const override {
                 model_->AdvanceHybrid(step + 1, factors, factorSlots, &(*state)[stateOffset], &(*state)[stateOffset + model_->NumFactors()]);
             }
             [[nodiscard]] T_ Observe(size_t sample, size_t slot, const Vector_<T_>& state, size_t stateOffset, bool) const override {
@@ -705,12 +728,19 @@ namespace Dal {
             }
             void Prepare(const Vector_<>& timeline, const Vector_<T_>&) override { model_->PrepareHybrid(timeline, definitions_, rateCorrelations_); }
             void ResetState(Vector_<T_>* state, size_t offset) const override { model_->ResetHybridState(state, offset); }
-            void Evolve(size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, const T_&, Vector_<T_>* state, size_t stateOffset)
-                const override {
+            void Evolve(size_t step,
+                        const Vector_<HybridFactor_<T_>>& factors,
+                        const Vector_<size_t>& factorSlots,
+                        const T_&,
+                        Vector_<T_>* state,
+                        size_t stateOffset) const override {
                 EvolveWithoutCarry(step, factors, factorSlots, state, stateOffset);
             }
-            void EvolveWithoutCarry(
-                size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, Vector_<T_>* state, size_t stateOffset) const override {
+            void EvolveWithoutCarry(size_t step,
+                                    const Vector_<HybridFactor_<T_>>& factors,
+                                    const Vector_<size_t>& factorSlots,
+                                    Vector_<T_>* state,
+                                    size_t stateOffset) const override {
                 model_->EvolveHybrid(step, factors, factorSlots, state, stateOffset);
             }
             [[nodiscard]] T_ Observe(size_t sample, size_t slot, const Vector_<T_>& state, size_t stateOffset, bool) const override {
@@ -782,7 +812,7 @@ namespace Dal {
             }
             void Prepare(const Vector_<>&, const Vector_<T_>&) override {}
             void ResetState(Vector_<T_>*, size_t) const override {}
-            void Evolve(size_t, const Vector_<>&, const Vector_<size_t>&, const T_&, Vector_<T_>*, size_t) const override {}
+            void Evolve(size_t, const Vector_<HybridFactor_<T_>>&, const Vector_<size_t>&, const T_&, Vector_<T_>*, size_t) const override {}
             [[nodiscard]] T_ Observe(size_t, size_t, const Vector_<T_>&, size_t, bool) const override {
                 THROW("InvalidHybridObservation: rate component has no spot output");
             }
@@ -857,7 +887,7 @@ namespace Dal {
             }
             void Prepare(const Vector_<>&, const Vector_<T_>&) override {}
             void ResetState(Vector_<T_>*, size_t) const override {}
-            void Evolve(size_t, const Vector_<>&, const Vector_<size_t>&, const T_&, Vector_<T_>*, size_t) const override {}
+            void Evolve(size_t, const Vector_<HybridFactor_<T_>>&, const Vector_<size_t>&, const T_&, Vector_<T_>*, size_t) const override {}
             [[nodiscard]] T_ Observe(size_t, size_t, const Vector_<T_>&, size_t, bool) const override {
                 THROW("InvalidHybridObservation: rate component has no spot output");
             }
@@ -1067,17 +1097,31 @@ namespace Dal {
                 FillObservedIndices(sample, state, today, batchFilled, output);
             }
 
-            void Advance(size_t step, const Vector_<>& gaussian, bool deterministicNumeraire, Vector_<>* factors, Vector_<T_>* state) const {
+            void CorrelateFactors(size_t step, const Vector_<HybridFactor_<T_>>& gaussian, Vector_<HybridFactor_<T_>>* factors) const {
                 const auto& lower = correlation_->LowerAt(step);
                 const size_t n = factorNames_.size();
                 for (size_t i = 0; i < n; ++i) {
-                    double correlated = 0.0;
-                    for (size_t j = 0; j <= i; ++j)
-                        correlated += lower(static_cast<int>(i), static_cast<int>(j)) * gaussian[step * totalFactors_ + j];
+                    HybridFactor_<T_> correlated(0.0);
+                    for (size_t j = 0; j <= i; ++j) {
+                        const double entry = lower(static_cast<int>(i), static_cast<int>(j));
+                        if constexpr (std::is_same_v<T_, Jit::RecordNumber_>) {
+                            if (entry == 0.0)
+                                continue;
+                        }
+                        correlated += entry * gaussian[step * totalFactors_ + j];
+                    }
                     (*factors)[i] = correlated;
                 }
                 for (size_t i = n; i < totalFactors_; ++i)
                     (*factors)[i] = gaussian[step * totalFactors_ + i];
+            }
+
+            void Advance(size_t step,
+                         const Vector_<HybridFactor_<T_>>& gaussian,
+                         bool deterministicNumeraire,
+                         Vector_<HybridFactor_<T_>>* factors,
+                         Vector_<T_>* state) const {
+                CorrelateFactors(step, gaussian, factors);
                 if (deterministicNumeraire) {
                     for (const size_t i : evolvingComponents_)
                         components_[i]->EvolveWithoutCarry(step, *factors, factorSlots_[i], state, stateOffsets_[i]);
@@ -1280,13 +1324,28 @@ namespace Dal {
                     }
             }
             [[nodiscard]] size_t SimDim() const override { return (timeLine_.size() - 1) * totalFactors_; }
-            void GeneratePath(const Vector_<>& gaussian, Scenario_<T_>* path) const override {
+            Vector_<HybridFactor_<T_>>* PrepareFactorScratch(Scenario_<T_>* path, Vector_<HybridFactor_<T_>>* local) const {
+                if constexpr (std::is_same_v<T_, Jit::RecordNumber_>) {
+                    local->Resize(totalFactors_);
+                    return local;
+                } else {
+                    auto* factors = &(*path)[0].modelFactorScratch_;
+                    factors->Resize(totalFactors_);
+                    return factors;
+                }
+            }
+
+            void ValidatePathShape(const Vector_<HybridFactor_<T_>>& gaussian, const Scenario_<T_>* path) const {
                 REQUIRE(defLine_ && path && path->size() == defLine_->size() && gaussian.size() == SimDim(),
                         "InvalidHybridPath: path or Gaussian dimension mismatch");
+            }
+
+            void GenerateRecordedPath(const Vector_<HybridFactor_<T_>>& gaussian, Scenario_<T_>* path) const {
+                ValidatePathShape(gaussian, path);
                 auto* state = &(*path)[0].modelScratch_;
-                auto* factors = &(*path)[0].modelFactorScratch_;
                 state->Resize(totalState_);
-                factors->Resize(totalFactors_);
+                Vector_<HybridFactor_<T_>> localFactors;
+                auto* factors = PrepareFactorScratch(path, &localFactors);
                 for (size_t i = 0; i < components_.size(); ++i)
                     components_[i]->ResetState(state, stateOffsets_[i]);
                 const bool deterministicNumeraire = NumeraireIsDeterministic();
@@ -1302,21 +1361,40 @@ namespace Dal {
                 }
                 REQUIRE(sample == productGridIndices_.size(), "InvalidHybridPath: not all product samples were generated");
             }
+            void GeneratePath(const Vector_<>& gaussian, Scenario_<T_>* path) const override {
+                if constexpr (std::is_same_v<T_, Jit::RecordNumber_>) {
+                    Vector_<HybridFactor_<T_>> lifted(gaussian.size());
+                    for (size_t i = 0; i < gaussian.size(); ++i)
+                        lifted[i] = HybridFactor_<T_>(gaussian[i]);
+                    GenerateRecordedPath(lifted, path);
+                } else
+                    GenerateRecordedPath(gaussian, path);
+            }
         };
 
-        template <class T_> std::unique_ptr<HybridComponent_<T_>> CreateHybridComponent(const HybridComponentData_& data) {
-            if (const auto* equity = dynamic_cast<const HybridBSEquityData_*>(&data))
-                return std::make_unique<HybridBSEquity_<T_>>(*equity);
-            if (const auto* equity = dynamic_cast<const HybridLocalVolEquityData_*>(&data))
-                return std::make_unique<HybridLocalVolEquity_<T_>>(*equity);
+        template <class T_> std::unique_ptr<HybridComponent_<T_>> TryCreateHybridRateComponent(const HybridComponentData_& data) {
             if (const auto* rate = dynamic_cast<const HybridGSRRateData_*>(&data))
                 return std::make_unique<HybridGSRRate_<T_>>(*rate);
-            if (const auto* slvRate = dynamic_cast<const HybridGSRSLVRateData_*>(&data))
-                return std::make_unique<HybridGSRSLVRate_<T_>>(*slvRate);
+            if (const auto* slvRate = dynamic_cast<const HybridGSRSLVRateData_*>(&data)) {
+                if constexpr (std::is_same_v<T_, Jit::RecordNumber_>)
+                    throw Jit::Unsupported_{"Unsupported hybrid SLV component"};
+                else
+                    return std::make_unique<HybridGSRSLVRate_<T_>>(*slvRate);
+            }
             if (const auto* rate = dynamic_cast<const HybridDeterministicRateData_*>(&data))
                 return std::make_unique<HybridDeterministicRate_<T_>>(*rate);
             if (const auto* curve = dynamic_cast<const HybridLogDfRateData_*>(&data))
                 return std::make_unique<HybridLogDfRate_<T_>>(*curve);
+            return nullptr;
+        }
+
+        template <class T_> std::unique_ptr<HybridComponent_<T_>> CreateHybridComponent(const HybridComponentData_& data) {
+            if (auto rate = TryCreateHybridRateComponent<T_>(data))
+                return rate;
+            if (const auto* equity = dynamic_cast<const HybridBSEquityData_*>(&data))
+                return std::make_unique<HybridBSEquity_<T_>>(*equity);
+            if (const auto* equity = dynamic_cast<const HybridLocalVolEquityData_*>(&data))
+                return std::make_unique<HybridLocalVolEquity_<T_>>(*equity);
             if (const auto* fx = dynamic_cast<const HybridFxBasketData_*>(&data))
                 return std::make_unique<HybridFxBasket_<T_>>(*fx);
             THROW("UnsupportedHybridComponent: " + data.Type());

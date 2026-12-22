@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <dal/platform/platform.hpp>
 #include <dal/math/random/base.hpp>
 #include <dal/math/vectors.hpp>
@@ -11,6 +13,7 @@
 namespace Dal {
     class BrownianBridgeTransform_ {
         size_t ndim_;
+        bool unitStep_ = false;
         Vector_<int> bridgeIndex_;
         Vector_<int> leftIndex_;
         Vector_<int> rightIndex_;
@@ -21,10 +24,13 @@ namespace Dal {
         Vector_<> sqrtdt_;
 
         void Initialize();
+        void ApplyBridgeStep(int i, const double* src, double* dst) const;
+        void ApplyDifferences(double* dst) const;
 
     public:
         explicit BrownianBridgeTransform_(size_t nDim);
         void Apply(const Vector_<>& innerDeviates, Vector_<>* deviates) const;
+        void ApplyPack(const double* src, double* dst) const;
         [[nodiscard]] size_t NDim() const { return ndim_; }
     };
 
@@ -32,12 +38,14 @@ namespace Dal {
         std::unique_ptr<Random_> rsg_;
         BrownianBridgeTransform_ transform_;
         Vector_<> innerDeviates_;
+        std::vector<double> innerPacks_;
 
     public:
         explicit BrownianBridge_(std::unique_ptr<Random_>&& rsg);
 
         void FillUniform(Vector_<>* deviates) override;
         void FillNormal(Vector_<>* deviates) override;
+        bool FillNormalPacks(double* dst, size_t nPacks) override;
 
         void SkipTo(size_t nPoints) override { SkipNormalTo(nPoints); }
         void SkipNormalTo(size_t nPoints) override { rsg_->SkipNormalTo(nPoints); }
@@ -55,11 +63,16 @@ namespace Dal {
         Vector_<> innerDeviates_;
         Vector_<> factorInput_;
         Vector_<> factorOutput_;
+        std::vector<double> innerPacks_;
+        std::vector<double> factorOutPacks_;
+
+        void TransformFactorPack(const double* src, double* dst);
 
     public:
         FactorBrownianBridge_(std::unique_ptr<Random_>&& rsg, size_t nFactors);
         void FillUniform(Vector_<>* deviates) override;
         void FillNormal(Vector_<>* deviates) override;
+        bool FillNormalPacks(double* dst, size_t nPacks) override;
         void SkipTo(size_t nPoints) override { SkipNormalTo(nPoints); }
         void SkipNormalTo(size_t nPoints) override { rsg_->SkipNormalTo(nPoints); }
         [[nodiscard]] std::unique_ptr<Random_> Clone() const override { return std::make_unique<FactorBrownianBridge_>(rsg_->Clone(), nFactors_); }

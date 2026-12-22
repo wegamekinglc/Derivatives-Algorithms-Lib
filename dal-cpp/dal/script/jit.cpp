@@ -6,10 +6,12 @@
 
 #include <dal/math/aad/detail/jit.hpp>
 #include <dal/math/aad/detail/tapejit.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/aad/native.hpp>
 #include <dal/math/random/sobolbatch_internal.hpp>
 #include <dal/model/correlatedblackscholes.hpp>
 #include <dal/model/gsr.hpp>
+#include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/detail/jittraining.hpp>
 #include <dal/script/simulation.hpp>
@@ -310,17 +312,101 @@ namespace Dal::Script {
                     BuildEquity(times, single ? nullptr : correlated, graph_.Input(single ? 2 : 3 * assets));
                 }
 
-                Path_(const AADBatchSettings_& settings,
+                static std::unique_ptr<AAD::HybridModel_<RecordNumber_>> MakeRecordedHybrid(const HybridModelData_& data) {
+                    Admit(data.correlation_ != nullptr, "Missing hybrid correlation");
+                    Vector_<std::unique_ptr<AAD::HybridComponent_<RecordNumber_>>> components;
+                    components.reserve(data.components_.size());
+                    for (const auto& component : data.components_) {
+                        Admit(component != nullptr, "Null hybrid component");
+                        components.push_back(AAD::CreateHybridComponent<RecordNumber_>(*component));
+                    }
+                    return std::make_unique<AAD::HybridModel_<RecordNumber_>>(data.domesticCurrency_, std::move(components), *data.correlation_);
+                }
+
+                static void RecordHybridSampleOutputs(const AAD::Scenario_<RecordNumber_>& scenario, RecordScope_* scope) {
+                    for (const auto& s : scenario) {
+                        scope->AddSpotGuard(s.spot_);
+                        scope->AddDenominatorGuard(s.numeraire_);
+                        scope->MarkOutput(s.spot_);
+                        scope->MarkOutput(s.numeraire_);
+                        for (const auto& obs : s.observations_) {
+                            scope->AddSpotGuard(obs);
+                            scope->MarkOutput(obs);
+                        }
+                        for (const auto& df : s.discounts_) {
+                            scope->AddDenominatorGuard(df);
+                            scope->MarkOutput(df);
+                        }
+                    }
+                }
+
+                void UnpackHybridSamples(const AAD::Scenario_<RecordNumber_>& scenario) {
+                    samples_.clear();
+                    samples_.reserve(scenario.size());
+                    size_t cursor = 0;
+                    for (const auto& s : scenario) {
+                        Sample_ out;
+                        out.spots_.push_back({&graph_, graph_.outputs_[cursor++]});
+                        out.numeraire_ = {&graph_, graph_.outputs_[cursor++]};
+                        out.observations_.reserve(s.observations_.size());
+                        for (size_t k = 0; k < s.observations_.size(); ++k)
+                            out.observations_.push_back({&graph_, graph_.outputs_[cursor++]});
+                        out.discounts_.reserve(s.discounts_.size());
+                        for (size_t k = 0; k < s.discounts_.size(); ++k)
+                            out.discounts_.push_back({&graph_, graph_.outputs_[cursor++]});
+                        samples_.push_back(std::move(out));
+                    }
+                    Admit(cursor == graph_.outputs_.size(), "Inconsistent hybrid JIT outputs");
+                    graph_.outputs_.clear();
+                    graph_.root_ = NO_OPERAND;
+                }
+
+                void BuildHybrid(const PreparedScript_& prepared,
+                                 const AADBatchSettings_& settings,
+                                 const AAD::Model_<double>& doubleModel,
+                                 const HybridModelData_& data,
+                                 const Vector_<>& constValues) {
+                    auto recorded = MakeRecordedHybrid(data);
+                    const auto& times = prepared.TimeLine();
+                    const auto& defLine = prepared.DefLine();
+                    recorded->Allocate(times, defLine);
+                    Admit(recorded->Parameters().size() == settings.nParams_ && recorded->SimDim() == doubleModel.SimDim(),
+                          "Inconsistent hybrid JIT dimensions");
+                    RecordScope_ scope;
+                    const auto& recParams = recorded->Parameters();
+                    const auto& dblParams = doubleModel.Parameters();
+                    for (size_t i = 0; i < recParams.size(); ++i)
+                        *recParams[i] = scope.MarkInput(*dblParams[i]);
+                    for (size_t i = 0; i < settings.nConstVars_; ++i)
+                        scope.MarkInput(i < constValues.size() ? constValues[i] : 0.0);
+                    Vector_<RecordNumber_> normals(recorded->SimDim());
+                    for (size_t i = 0; i < normals.size(); ++i)
+                        normals[i] = scope.MarkInputNoDiff(0.0);
+                    recorded->Init(times, defLine);
+                    AAD::Scenario_<RecordNumber_> scenario;
+                    AAD::AllocatePath(defLine, scenario);
+                    AAD::InitializePath(scenario);
+                    recorded->GenerateRecordedPath(normals, &scenario);
+                    RecordHybridSampleOutputs(scenario, &scope);
+                    graph_ = scope.BuildGraph();
+                    UnpackHybridSamples(scenario);
+                }
+
+                Path_(const PreparedScript_& prepared,
+                      const AADBatchSettings_& settings,
                       const AAD::Model_<double>& model,
                       const ModelData_* data,
-                      const Vector_<>& times,
                       const AAD::GSR_<double>* rates,
-                      const Vector_<>& inputs)
+                      const Vector_<>& inputs,
+                      const Vector_<>& constValues)
                     : graph_{settings.nParams_ + settings.nConstVars_, model.SimDim()} {
                     if (rates)
                         BuildRates(*rates, inputs, settings.nConstVars_);
+                    else if (const auto* hybrid = data ? dynamic_cast<const HybridModelData_*>(data) : nullptr;
+                             hybrid && typeid(model) == typeid(AAD::HybridModel_<double>))
+                        BuildHybrid(prepared, settings, model, *hybrid, constValues);
                     else
-                        BuildEquityPath(settings, model, data, times);
+                        BuildEquityPath(settings, model, data, prepared.TimeLine());
                 }
             };
 
@@ -331,24 +417,57 @@ namespace Dal::Script {
                 const Vector_<int>& ops_;
                 const Vector_<>& constants_;
                 Path_* path_;
+                size_t sampleId_;
                 const Sample_& sample_;
                 Scalar_ zero_, one_;
                 Scalar_ payment_, intrinsic_;
+                Values_ features_;
                 bool exercise_;
+
+                Scalar_ SampleObservation(size_t sampleId, size_t outputId) const {
+                    const auto& sample = path_->samples_.at(sampleId);
+                    if (!sample.observations_.empty())
+                        return sample.observations_.at(outputId);
+                    if (!pair_)
+                        return sample.spots_[0];
+                    const auto& defLine = prepared_->Plan().DefLine();
+                    Admit(sampleId < defLine.size() && outputId < defLine[sampleId].indexNames_.size(), "Unbound equity");
+                    const auto& name = defLine[sampleId].indexNames_[outputId];
+                    const auto it = std::find(pair_->indices_.begin(), pair_->indices_.end(), name);
+                    Admit(it != pair_->indices_.end(), "Unbound equity");
+                    return sample.spots_[static_cast<size_t>(it - pair_->indices_.begin())];
+                }
 
                 Scalar_ Observation(size_t id) const {
                     Admit(prepared_ != nullptr, "Unbound JIT observation");
                     const auto& request = prepared_->Plan().Request(id);
                     Admit(request.modelSlot_.has_value(), "Historical JIT observation");
-                    const auto& sample = path_->samples_.at(request.modelSlot_->sampleId_);
-                    if (!sample.observations_.empty())
-                        return sample.observations_.at(request.modelSlot_->outputId_);
-                    if (!pair_)
-                        return sample.spots_[0];
-                    const auto& name = request.key_.canonicalIndex_;
-                    const auto it = std::find(pair_->indices_.begin(), pair_->indices_.end(), name);
-                    Admit(it != pair_->indices_.end(), "Unbound equity");
-                    return sample.spots_[static_cast<size_t>(it - pair_->indices_.begin())];
+                    return SampleObservation(request.modelSlot_->sampleId_, request.modelSlot_->outputId_);
+                }
+
+                Scalar_ ResolveFeature(const RegressionFeature_& def, const State_& state) const {
+                    if (def.variableIndex_)
+                        return state.vars_.at(*def.variableIndex_);
+                    Admit(sampleId_ < def.outputBySample_.size() && def.outputBySample_[sampleId_].has_value(), "Missing JIT regression feature");
+                    return SampleObservation(sampleId_, *def.outputBySample_[sampleId_]);
+                }
+
+                void CaptureRegressionFeatures(const State_& state) {
+                    Admit(prepared_ != nullptr, "Unbound JIT regression features");
+                    const auto& plan = prepared_->Plan();
+                    const auto& defs = plan.RegressionFeatures();
+                    features_.clear();
+                    if (defs.empty()) {
+                        const auto& bySample = plan.RegressionOutputBySample();
+                        const auto value = sampleId_ < bySample.size() && bySample[sampleId_]
+                                               ? SampleObservation(sampleId_, *bySample[sampleId_])
+                                               : sample_.spots_[0];
+                        features_.push_back(value);
+                        return;
+                    }
+                    features_.reserve(defs.size());
+                    for (const auto& def : defs)
+                        features_.push_back(ResolveFeature(def, state));
                 }
 
                 size_t Branch(size_t pc, State_* state, size_t depth) {
@@ -431,25 +550,37 @@ namespace Dal::Script {
                     return true;
                 }
 
-                bool ExerciseOrDelay(int op, Cursor_* cursor, State_* state) {
-                    switch (op) {
-                    case PaysOn:
-                    case PaysOnConst: {
-                        Admit(!exercise_ && !sample_.discounts_.empty(), "Unsupported delayed payment");
-                        const auto amount = op == PaysOn ? state->Pop() : cursor->Literal();
-                        const auto discount = sample_.discounts_.at(cursor->Next());
-                        auto& value = state->vars_.at(cursor->Next());
-                        value = value + amount * discount / sample_.numeraire_;
-                        return true;
+                static bool IsDelayedPopPay(int op) { return op == PaysOn || op == LsmcPaysOn || op == LsmcFuzzyPaysOn; }
+                static bool IsDelayedConstPay(int op) { return op == PaysOnConst || op == LsmcPaysOnConst || op == LsmcFuzzyPaysOnConst; }
+
+                bool DelayedPay(int op, Cursor_* cursor, State_* state) {
+                    const bool pop = IsDelayedPopPay(op);
+                    if (!pop && !IsDelayedConstPay(op))
+                        return false;
+                    Admit(!sample_.discounts_.empty(), "Unsupported delayed payment");
+                    const auto amount = pop ? state->Pop() : cursor->Literal();
+                    const auto discount = sample_.discounts_.at(cursor->Next());
+                    const auto slot = cursor->Next();
+                    const auto payment = amount * discount;
+                    if (exercise_) {
+                        Admit(static_cast<size_t>(slot) == settings_.payoffIndex_, "Unsupported LSMC payment");
+                        payment_ = payment_ + payment;
                     }
-                    case LsmcExercise:
-                    case LsmcFuzzyExercise:
+                    auto& value = state->vars_.at(slot);
+                    value = value + payment / sample_.numeraire_;
+                    return true;
+                }
+
+                bool ExerciseOrDelay(int op, Cursor_* cursor, State_* state) {
+                    if (DelayedPay(op, cursor, state))
+                        return true;
+                    if (op == LsmcExercise || op == LsmcFuzzyExercise) {
                         Admit(exercise_ && cursor->Next() == 0, "Conditional exercise");
                         intrinsic_ = state->Pop();
+                        CaptureRegressionFeatures(*state);
                         return true;
-                    default:
-                        return false;
                     }
+                    return false;
                 }
 
                 bool Arithmetic(int op, Cursor_* cursor, State_* state) {
@@ -647,19 +778,58 @@ namespace Dal::Script {
                 }
             };
 
-            Scalar_ Blend(Scalar_ spot, Scalar_ h, Scalar_ hold, const ExerciseRegression_& fit, double width) {
-                Admit(fit.powers_.empty() && width > 0.0, "Unsupported JIT exercise basis");
-                auto& g = *spot.graph_;
-                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
-                auto continuation = zero;
-                if (fit.coefficients_.size() == 1)
-                    continuation = g.Literal(fit.coefficients_[0]);
-                else if (!fit.coefficients_.empty()) {
-                    Admit(fit.sigma_ > 0, "Invalid JIT regression scale");
-                    const auto z = (spot - fit.mean_) / fit.sigma_;
-                    for (size_t j = fit.coefficients_.size(); j-- > 0;)
-                        continuation = continuation * z + fit.coefficients_[j];
+            std::array<std::array<Scalar_, 4>, 3> BuildFeaturePowers(const Values_& features, const ExerciseRegression_& fit, Scalar_ one) {
+                const size_t nFeat = features.size();
+                Admit(fit.means_.size() == nFeat && fit.sigmas_.size() == nFeat && fit.powers_.size() == fit.coefficients_.size() &&
+                          fit.basisDegree_ >= 0 && fit.basisDegree_ <= 3 && nFeat <= 3,
+                      "Invalid JIT multivariate regression");
+                std::array<std::array<Scalar_, 4>, 3> powers{};
+                for (size_t f = 0; f < nFeat; ++f) {
+                    Admit(fit.sigmas_[f] > 0.0, "Invalid JIT regression scale");
+                    powers[f][0] = one;
+                    const auto z = (features[f] - fit.means_[f]) / fit.sigmas_[f];
+                    for (int p = 1; p <= fit.basisDegree_; ++p)
+                        powers[f][p] = powers[f][p - 1] * z;
                 }
+                return powers;
+            }
+
+            Scalar_ EvaluateMultivariateBasis(const Values_& features, const ExerciseRegression_& fit, Scalar_ zero, Scalar_ one) {
+                auto& g = *zero.graph_;
+                const auto powers = BuildFeaturePowers(features, fit, one);
+                const size_t nFeat = features.size();
+                auto continuation = zero;
+                for (size_t term = 0; term < fit.coefficients_.size(); ++term) {
+                    auto value = g.Literal(fit.coefficients_[term]);
+                    for (size_t f = 0; f < nFeat; ++f)
+                        if (const size_t deg = fit.powers_[term][f]; deg > 0)
+                            value = value * powers[f][deg];
+                    continuation = continuation + value;
+                }
+                return continuation;
+            }
+
+            Scalar_ EvaluateContinuation(const Values_& features, const ExerciseRegression_& fit, Scalar_ zero, Scalar_ one) {
+                auto& g = *zero.graph_;
+                if (!fit.powers_.empty())
+                    return EvaluateMultivariateBasis(features, fit, zero, one);
+                if (fit.coefficients_.empty())
+                    return zero;
+                if (fit.coefficients_.size() == 1)
+                    return g.Literal(fit.coefficients_[0]);
+                Admit(!features.empty() && fit.sigma_ > 0.0, "Invalid JIT regression scale");
+                const auto z = (features[0] - fit.mean_) / fit.sigma_;
+                auto continuation = zero;
+                for (size_t j = fit.coefficients_.size(); j-- > 0;)
+                    continuation = continuation * z + fit.coefficients_[j];
+                return continuation;
+            }
+
+            Scalar_ Blend(const Values_& features, Scalar_ h, Scalar_ hold, const ExerciseRegression_& fit, double width) {
+                Admit(width > 0.0, "Invalid JIT exercise width");
+                auto& g = *h.graph_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                const auto continuation = EvaluateContinuation(features, fit, zero, one);
                 const auto d = Min(Max((h - continuation + 0.5 * width) / width, zero), one) * Min(Max(h / width, zero), one);
                 return d * h + (one - d) * hold;
             }
@@ -667,7 +837,7 @@ namespace Dal::Script {
             Scalar_ ExerciseValue(const JitExercise_& exercise,
                                   const Values_& pays,
                                   const Values_& intrinsics,
-                                  const Values_& spots,
+                                  const std::vector<Values_>& features,
                                   const Values_& numeraires,
                                   Scalar_ zero) {
                 auto value = zero;
@@ -677,7 +847,7 @@ namespace Dal::Script {
                     value = value + pays[i];
                     const size_t day = exercise.eventToExercise_[i];
                     if (day != NO_OPERAND)
-                        value = Blend(spots[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day]);
+                        value = Blend(features[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day]);
                 }
                 return value / numeraires.front();
             }
@@ -695,17 +865,19 @@ namespace Dal::Script {
                 for (const auto value : product.VarValues())
                     state.vars_.push_back(graph.Literal(value));
                 state.vectors_.resize(product.VectorValues().size());
-                Values_ pays, intrinsics, spots, numeraires;
+                Values_ pays, intrinsics, numeraires;
+                std::vector<Values_> features;
                 const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&data);
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
-                    const auto& sample = path->samples_.at(prepared ? prepared->Plan().EventToSample()[i] : i);
-                    EventProgram_ event{prepared, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], path, sample, zero,
-                                        one,      zero, zero,     exercise != nullptr};
+                    const size_t sampleId = prepared ? prepared->Plan().EventToSample()[i] : i;
+                    const auto& sample = path->samples_.at(sampleId);
+                    EventProgram_ event{prepared, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], path, sampleId, sample, zero,
+                                        one,      zero, zero,     {},                       exercise != nullptr};
                     event.Lower(0, event.ops_.size(), &state);
                     if (exercise) {
                         pays.push_back(event.payment_);
                         intrinsics.push_back(event.intrinsic_);
-                        spots.push_back(sample.spots_[0]);
+                        features.push_back(std::move(event.features_));
                         numeraires.push_back(sample.numeraire_);
                     }
                 }
@@ -713,7 +885,7 @@ namespace Dal::Script {
                     graph.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                     return;
                 }
-                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, spots, numeraires, zero).slot_;
+                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, features, numeraires, zero).slot_;
             }
 
             size_t MaxTilePacks(size_t normals) { return normals ? std::clamp<size_t>(256 / normals, 4, 64) : 64; }
@@ -721,7 +893,7 @@ namespace Dal::Script {
             FORCE_INLINE void FillNormalTile(size_t normals, size_t tilePacks, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* buf) {
                 if (!random || normals == 0)
                     return;
-                if (Dal::Detail::TryFillSobolNormalPacks(random, buf->data(), tilePacks))
+                if (Dal::Detail::TryFillNormalPacks(random, buf->data(), tilePacks))
                     return;
                 for (size_t pack = 0; pack < tilePacks; ++pack) {
                     auto* dst = buf + pack * normals;
@@ -834,10 +1006,9 @@ namespace Dal::Script {
                 });
             }
 
-            bool SupportsExercise(const PreparedScript_& prepared, const AAD::Model_<double>& model) {
+            bool SupportsExercise(const PreparedScript_& prepared) {
                 const auto& s = prepared.Simulation();
-                return !s.lsmcRqmcReplicates_ && !s.lsmcTrainingMemoryMb_ && s.rsg_ == "sobol" && prepared.Plan().RegressionFeatures().empty() &&
-                       typeid(model) == typeid(AAD::BlackScholes_<double>);
+                return !s.lsmcRqmcReplicates_ && !s.lsmcTrainingMemoryMb_ && s.rsg_ != "irn";
             }
 
             Vector_<> BindCoefficients(const AAD::GSR_<double>* rates, size_t dates) {
@@ -852,9 +1023,23 @@ namespace Dal::Script {
                 return inputs;
             }
 
+            void AppendActiveInputs(const AAD::Model_<double>& model,
+                                    const AAD::GSR_<double>* rates,
+                                    const Vector_<>& constValues,
+                                    size_t expected,
+                                    Vector_<>* inputs) {
+                if (!rates) {
+                    inputs->reserve(expected);
+                    for (const auto* parameter : model.Parameters())
+                        inputs->push_back(*parameter);
+                }
+                for (const auto value : constValues)
+                    inputs->push_back(value);
+                Admit(inputs->size() == expected, "Inconsistent JIT input count");
+            }
+
             void CheckPath(const ScriptProduct_& product,
                            const PreparedScript_* prepared,
-                           const AAD::Model_<double>& model,
                            const ScriptCompiled_* program,
                            const AADBatchSettings_& settings,
                            const JitExercise_* exercise) {
@@ -866,7 +1051,7 @@ namespace Dal::Script {
                 Admit(settings.rsg_ != "irn", "Unsupported JIT settings");
                 Admit(product.PastEvents().empty(), "Historical replay");
                 if (exercise)
-                    Admit(SupportsExercise(*prepared, model), "Unsupported LSMC policy");
+                    Admit(SupportsExercise(*prepared), "Unsupported LSMC policy");
             }
         } // namespace
 
@@ -880,12 +1065,12 @@ namespace Dal::Script {
                     const JitExercise_* exercise) {
             using namespace AAD::Jit;
             try {
-                CheckPath(product, prepared, model, program, settings, exercise);
+                CheckPath(product, prepared, program, settings, exercise);
                 const auto start = std::chrono::steady_clock::now();
                 const auto& times = prepared->TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 auto inputs = BindCoefficients(rates, times.size());
-                Path_ path(settings, model, &data, times, rates, inputs);
+                Path_ path(*prepared, settings, model, &data, rates, inputs, product.ConstVarValues());
                 Record(product, prepared, data, *program, settings, exercise, &path);
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
@@ -894,14 +1079,7 @@ namespace Dal::Script {
                     (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * sizeof(AAD::Jit::Pack_) + graph.active_ * sizeof(double);
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                if (!rates) {
-                    inputs.reserve(graph.active_);
-                    for (const auto* parameter : model.Parameters())
-                        inputs.push_back(*parameter);
-                }
-                for (const auto value : product.ConstVarValues())
-                    inputs.push_back(value);
-                Admit(inputs.size() == graph.active_, "Inconsistent JIT input count");
+                AppendActiveInputs(model, rates, product.ConstVarValues(), graph.active_, &inputs);
                 AADBatchValues_ totals(graph.active_);
                 Evaluate(path, code, model, inputs, settings, exercise ? exercise->offset_ : 0, &totals);
                 result->aggregated_ = totals.aggregated_;
@@ -922,27 +1100,12 @@ namespace Dal::Script {
         }
 
         namespace {
-            size_t ResolveTrainingRegressor(const JitLsmcTrainingRequest_& req) {
-                const String_& name = req.prepared_.Plan().RegressionIndexName();
-                if (typeid(req.model_) == typeid(AAD::BlackScholes_<double>))
-                    return 0;
-                const auto* correlated = req.modelData_ ? dynamic_cast<const CorrelatedBSModelData_*>(req.modelData_) : nullptr;
-                Admit(Path_::SupportedCorrelated(req.model_, correlated), "Unsupported LSMC training model");
-                if (name.empty())
-                    return 0;
-                const auto it = std::find(correlated->indices_.begin(), correlated->indices_.end(), name);
-                Admit(it != correlated->indices_.end(), "Unbound LSMC regressor");
-                return static_cast<size_t>(it - correlated->indices_.begin());
-            }
-
             void CheckTrainingRequest(const JitLsmcTrainingRequest_& req) {
                 Admit(JitAvailable(), "Native JIT unavailable");
                 Admit(req.compiled_ != nullptr, "Tree evaluation");
                 Admit(!req.anyConditional_, "Conditional LSMC exercise");
                 Admit(req.prepared_.Product().PastEvents().empty(), "Historical LSMC training");
-                Admit(req.prepared_.Plan().RegressionFeatures().empty(), "Multivariate LSMC features");
                 Admit(req.prepared_.Simulation().rsg_ != "irn", "Unsupported JIT RNG");
-                Admit(req.model_.NumeraireIsDeterministic(), "Stochastic numeraire training");
                 Admit(req.exerciseDayCount_ > 0, "No LSMC exercise days");
             }
 
@@ -951,36 +1114,53 @@ namespace Dal::Script {
                     graph->AddOutput(value.slot_);
             }
 
-            void RecordLsmcTraining(const JitLsmcTrainingRequest_& req, const AADBatchSettings_& settings, size_t regAsset, Path_* path) {
+            void RecordExerciseDayFeatures(const EventProgram_& event, size_t day, size_t nFeatures, Values_* xs, Values_* hs) {
+                Admit(event.features_.size() == nFeatures, "Inconsistent LSMC feature count");
+                for (size_t f = 0; f < nFeatures; ++f)
+                    (*xs)[day * nFeatures + f] = event.features_[f];
+                (*hs)[day] = event.intrinsic_;
+            }
+
+            void RecordTrainingDiscounts(const Values_& numeraires, const JitLsmcTrainingRequest_& req, Graph_* graph) {
+                if (!req.discountByEvent_ || req.discountByEvent_->Rows() == 0)
+                    return;
+                Admit(numeraires.size() == req.discountByEvent_->Rows() + 1, "Inconsistent LSMC discount rows");
+                for (size_t e = 0; e + 1 < numeraires.size(); ++e)
+                    graph->AddOutput((numeraires[e] / numeraires[e + 1]).slot_);
+            }
+
+            void RecordLsmcTraining(const JitLsmcTrainingRequest_& req, const AADBatchSettings_& settings, Path_* path) {
                 auto& graph = path->graph_;
                 const auto& product = req.prepared_.Product();
                 const auto& program = *req.compiled_;
+                const size_t nFeatures = req.prepared_.Plan().RegressionFeatureCount();
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
                 State_ state;
                 for (const auto value : product.VarValues())
                     state.vars_.push_back(graph.Literal(value));
                 state.vectors_.resize(product.VectorValues().size());
                 Values_ pays(req.paysEventIds_.size(), zero);
-                Values_ xs(req.exerciseDayCount_, zero);
+                Values_ xs(req.exerciseDayCount_ * nFeatures, zero);
                 Values_ hs(req.exerciseDayCount_, zero);
+                Values_ numeraires;
                 const auto* correlated = req.modelData_ ? dynamic_cast<const CorrelatedBSModelData_*>(req.modelData_) : nullptr;
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
-                    const auto& sample = path->samples_.at(req.prepared_.Plan().EventToSample()[i]);
-                    EventProgram_ event{
-                        &req.prepared_, correlated, settings, program.NodeStreams()[i], program.ConstStreams()[i], path, sample, zero, one,
-                        zero,           zero,       true};
+                    const size_t sampleId = req.prepared_.Plan().EventToSample()[i];
+                    const auto& sample = path->samples_.at(sampleId);
+                    EventProgram_ event{&req.prepared_, correlated, settings, program.NodeStreams()[i], program.ConstStreams()[i],
+                                        path,           sampleId,   sample,   zero,                     one,
+                                        zero,           zero,       {},       true};
                     event.Lower(0, event.ops_.size(), &state);
                     if (req.eventToPays_[i] != NO_OPERAND)
                         pays[req.eventToPays_[i]] = event.payment_;
-                    const size_t day = req.eventToExercise_[i];
-                    if (day != NO_OPERAND) {
-                        xs[day] = sample.spots_.at(regAsset);
-                        hs[day] = event.intrinsic_;
-                    }
+                    if (const size_t day = req.eventToExercise_[i]; day != NO_OPERAND)
+                        RecordExerciseDayFeatures(event, day, nFeatures, &xs, &hs);
+                    numeraires.push_back(sample.numeraire_);
                 }
                 AppendGraphOutputs(&graph, pays);
                 AppendGraphOutputs(&graph, xs);
                 AppendGraphOutputs(&graph, hs);
+                RecordTrainingDiscounts(numeraires, req, &graph);
             }
 
             FORCE_INLINE void FillTrainingTile(size_t normals,
@@ -1041,22 +1221,53 @@ namespace Dal::Script {
                 return true;
             }
 
+            FORCE_INLINE bool StorePositiveRow(const AAD::Jit::Pack_& pack, size_t lanes, double* dst) {
+                for (size_t lane = 0; lane < lanes; ++lane) {
+                    const double v = pack[lane];
+                    if (!std::isfinite(v) || !(v > 0.0))
+                        return false;
+                    dst[lane] = v;
+                }
+                return true;
+            }
+
+            FORCE_INLINE bool ScatterRows(const AAD::Jit::Pack_* src, size_t count, size_t lanes, size_t path, LsmcRows_* dst, bool positive) {
+                for (size_t k = 0; k < count; ++k) {
+                    double* row = (*dst)[k] + path;
+                    if (!(positive ? StorePositiveRow(src[k], lanes, row) : StoreOutputRow(src[k], lanes, row)))
+                        return false;
+                }
+                return true;
+            }
+
+            FORCE_INLINE bool ScatterTrainingPack(const JitLsmcTrainingRequest_& req,
+                                                  const AAD::Jit::Pack_* src,
+                                                  size_t lanes,
+                                                  size_t path,
+                                                  size_t nPays,
+                                                  size_t nXs,
+                                                  size_t nDays,
+                                                  size_t nDisc) {
+                if (!ScatterRows(src, nPays, lanes, path, req.pays_, false))
+                    return false;
+                if (!ScatterRows(src + nPays, nXs, lanes, path, req.xByDay_, false))
+                    return false;
+                if (!ScatterRows(src + nPays + nXs, nDays, lanes, path, req.hByDay_, false))
+                    return false;
+                return nDisc == 0 || ScatterRows(src + nPays + nXs + nDays, nDisc, lanes, path, req.discountByEvent_, true);
+            }
+
             FORCE_INLINE bool ScatterTrainingOutputs(
                 const JitLsmcTrainingRequest_& req, const AAD::Jit::Pack_* outBuf, size_t packs, size_t basePath, size_t lastLanes) {
                 const size_t nPays = req.paysEventIds_.size();
+                const size_t nXs = req.exerciseDayCount_ * req.prepared_.Plan().RegressionFeatureCount();
                 const size_t nDays = req.exerciseDayCount_;
-                const size_t outCount = nPays + 2 * nDays;
+                const size_t nDisc = req.discountByEvent_ ? req.discountByEvent_->Rows() : 0;
+                const size_t outCount = nPays + nXs + nDays + nDisc;
                 for (size_t pack = 0; pack < packs; ++pack) {
                     const size_t lanes = pack + 1 == packs ? lastLanes : 4;
-                    const size_t path = basePath + pack * 4;
-                    const auto* src = outBuf + pack * outCount;
-                    for (size_t k = 0; k < nPays; ++k)
-                        if (!StoreOutputRow(src[k], lanes, (*req.pays_)[k] + path))
-                            return false;
-                    for (size_t d = 0; d < nDays; ++d)
-                        if (!StoreOutputRow(src[nPays + d], lanes, (*req.xByDay_)[d] + path) ||
-                            !StoreOutputRow(src[nPays + nDays + d], lanes, (*req.hByDay_)[d] + path))
-                            return false;
+                    if (!ScatterTrainingPack(req, outBuf + pack * outCount, lanes, basePath + pack * 4, nPays, nXs, nDays, nDisc))
+                        return false;
                 }
                 return true;
             }
@@ -1117,16 +1328,87 @@ namespace Dal::Script {
                 return true;
             }
 
-            Vector_<> CollectTrainingInputs(const JitLsmcTrainingRequest_& req, size_t expected) {
-                Vector_<> inputs;
-                inputs.reserve(expected);
-                for (const auto* parameter : req.model_.Parameters())
-                    inputs.push_back(*parameter);
-                const auto& consts = req.constValues_ ? *req.constValues_ : req.prepared_.Product().ConstVarValues();
-                for (const auto value : consts)
-                    inputs.push_back(value);
-                Admit(inputs.size() == expected, "Inconsistent JIT training input count");
-                return inputs;
+            bool SumFinitePacks(const AAD::Jit::Pack_* outBuf, size_t packs, size_t lastLanes, double* sum) {
+                for (size_t pack = 0; pack < packs; ++pack) {
+                    const size_t lanes = pack + 1 == packs ? lastLanes : 4;
+                    for (size_t lane = 0; lane < lanes; ++lane) {
+                        const double v = outBuf[pack][lane];
+                        if (!std::isfinite(v))
+                            return false;
+                        *sum += v;
+                    }
+                }
+                return true;
+            }
+
+            bool RunForwardValueBatch(size_t normals,
+                                      const Kernel_& kernel,
+                                      size_t maxTilePacks,
+                                      size_t offset,
+                                      const PathBatch_& batch,
+                                      Random_* random,
+                                      Vector_<>* draws,
+                                      AAD::Jit::Pack_* space,
+                                      AAD::Jit::Pack_* normalsBuf,
+                                      AAD::Jit::Pack_* outBuf,
+                                      double* sumOut) {
+                double sum = 0.0;
+                if (random)
+                    random->SkipNormalTo(offset + batch.firstPath_);
+                const size_t fullPacks = batch.pathCount_ / 4;
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    FillNormalTile(normals, tilePacks, random, draws, normalsBuf);
+                    kernel.forwardBatch_(space, normalsBuf, tilePacks, outBuf);
+                    if (!SumFinitePacks(outBuf, tilePacks, 4, &sum))
+                        return false;
+                }
+                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                    FillTailPack(normals, tail, random, draws, normalsBuf);
+                    kernel.forwardBatch_(space, normalsBuf, 1, outBuf);
+                    if (!SumFinitePacks(outBuf, 1, tail, &sum))
+                        return false;
+                }
+                *sumOut = sum;
+                return true;
+            }
+
+            bool EvaluateForwardValue(const Path_& path,
+                                      const Kernel_& kernel,
+                                      const AAD::Model_<double>& model,
+                                      const Vector_<>& inputs,
+                                      const AADBatchSettings_& settings,
+                                      size_t offset,
+                                      double* totalOut) {
+                const auto& graph = path.graph_;
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
+                const ChunkPlan_ chunks(settings.nPaths_);
+                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), sizeof(double));
+                OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
+                std::atomic<bool> failed{false};
+                const auto worker = [&](const auto& run) {
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    Vector_<> draws(graph.normals_);
+                    std::vector<AAD::Jit::Pack_> space(kernel.workspacePacks_);
+                    std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    std::vector<AAD::Jit::Pack_> outBuf(maxTilePacks);
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        space[i].fill(inputs[i]);
+                    kernel.Prepare(space.data());
+                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
+                        if (failed.load(std::memory_order_relaxed))
+                            return;
+                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, offset, batch, random.get(), &draws, space.data(),
+                                                  normalsBuf.data(), outBuf.data(), value))
+                            failed.store(true, std::memory_order_relaxed);
+                    });
+                };
+                double sum = 0.0;
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](double partial) { sum += partial; });
+                if (failed.load(std::memory_order_relaxed))
+                    return false;
+                *totalOut = sum;
+                return true;
             }
         } // namespace
 
@@ -1134,9 +1416,9 @@ namespace Dal::Script {
             using namespace AAD::Jit;
             try {
                 CheckTrainingRequest(req);
-                const size_t regAsset = ResolveTrainingRegressor(req);
                 const auto& simulation = req.prepared_.Simulation();
                 const auto& product = req.prepared_.Product();
+                const auto& consts = req.constValues_ ? *req.constValues_ : product.ConstVarValues();
                 const AADBatchSettings_ settings{simulation.rsg_,
                                                  simulation.useBb_,
                                                  -1,
@@ -1147,9 +1429,10 @@ namespace Dal::Script {
                                                  product.PayOffIdx(),
                                                  simulation.normalPrecision_,
                                                  false};
-                const Vector_<> emptyRates;
-                Path_ path(settings, req.model_, req.modelData_, req.prepared_.TimeLine(), nullptr, emptyRates);
-                RecordLsmcTraining(req, settings, regAsset, &path);
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&req.model_);
+                auto inputs = BindCoefficients(rates, req.prepared_.TimeLine().size());
+                Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
+                RecordLsmcTraining(req, settings, &path);
                 const auto& graph = path.graph_;
                 const auto kernel = Compile(graph);
                 const size_t outCount = graph.OutputCount();
@@ -1158,7 +1441,7 @@ namespace Dal::Script {
                 const size_t bytes =
                     (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, graph.normals_) + outCount)) * sizeof(AAD::Jit::Pack_);
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT training memory limit");
-                const Vector_<> inputs = CollectTrainingInputs(req, graph.active_);
+                AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
                 if (req.batchPlan_.BatchCount() == 0)
                     return true;
                 ThreadPool_* pool = ThreadPool_::GetInstance();
@@ -1180,6 +1463,41 @@ namespace Dal::Script {
                 }
                 tasks.Complete();
                 return !failed.load(std::memory_order_relaxed);
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        bool TryJitLsmcValue(const JitLsmcValueRequest_& req) {
+            using namespace AAD::Jit;
+            try {
+                const auto& simulation = req.prepared_.Simulation();
+                const auto& product = req.prepared_.Product();
+                const auto& consts = req.constValues_ ? *req.constValues_ : product.ConstVarValues();
+                const AADBatchSettings_ settings{simulation.rsg_,
+                                                 simulation.useBb_,
+                                                 -1,
+                                                 simulation.smooth_,
+                                                 req.nPaths_,
+                                                 req.model_.Parameters().size(),
+                                                 product.ConstVarNames().size(),
+                                                 product.PayOffIdx(),
+                                                 simulation.normalPrecision_,
+                                                 simulation.usePassiveConstants_};
+                CheckPath(product, &req.prepared_, req.compiled_, settings, &req.exercise_);
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&req.model_);
+                auto inputs = BindCoefficients(rates, req.prepared_.TimeLine().size());
+                Path_ path(req.prepared_, settings, req.model_, &req.modelData_, rates, inputs, consts);
+                Record(product, &req.prepared_, req.modelData_, *req.compiled_, settings, &req.exercise_, &path);
+                const auto& graph = path.graph_;
+                const auto kernel = Compile(graph);
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
+                const size_t bytes =
+                    (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, graph.normals_) + 1)) * sizeof(AAD::Jit::Pack_);
+                Admit(bytes * workers <= 64 * 1024 * 1024, "JIT value memory limit");
+                AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
+                return EvaluateForwardValue(path, kernel, req.model_, inputs, settings, req.exercise_.offset_, req.value_);
             } catch (const Unsupported_&) {
                 return false;
             }
