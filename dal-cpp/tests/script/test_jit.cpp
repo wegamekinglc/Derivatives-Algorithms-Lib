@@ -959,3 +959,64 @@ TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet)
     events.push_back("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B]))) pay PAYS MAX(AVERAGE(avg) - K, 0)");
     ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"basket_asian_600", dates, events}, cbs, 16384U));
 }
+
+namespace {
+    Handle_<ModelData_> MakeSkewedLocalVolModel(const Dal::Vector_<>& spots,
+                                                const Dal::Vector_<>& times,
+                                                double spot,
+                                                double rate,
+                                                double div,
+                                                double maxStep,
+                                                bool reverseComponentNames = false) {
+        Dal::Matrix_<> vols(spots.size(), times.size());
+        for (int i = 0; i < vols.Rows(); ++i) {
+            const double moneyness = std::log(spots[static_cast<size_t>(i)] / spot);
+            for (int j = 0; j < vols.Cols(); ++j) {
+                const double t = times[static_cast<size_t>(j)];
+                vols(i, j) = std::max(0.08, 0.22 - 0.10 * moneyness + 0.04 * moneyness * moneyness + 0.015 * t);
+            }
+        }
+        const Handle_<Dal::LocalVolSurfaceData_> surface(new Dal::LocalVolSurfaceData_("skew_lv", spots, times, vols));
+        const String_ eqName = reverseComponentNames ? String_("z_equity") : String_("equity");
+        const String_ rateName = reverseComponentNames ? String_("a_rate") : String_("rate");
+        const Dal::Vector_<Handle_<Dal::HybridComponentData_>> components{
+            Handle_<Dal::HybridComponentData_>(new Dal::HybridLocalVolEquityData_(eqName, "EQ[UOC]", "USD", "W_EQ", spot, div, surface, maxStep)),
+            Handle_<Dal::HybridComponentData_>(new Dal::HybridDeterministicRateData_(rateName, "USD", rate))};
+        const Handle_<Dal::HybridCorrelationData_> corr(new Dal::HybridConstantCorrelationData_("corr", {"W_EQ"}, Dal::Matrix_<>(1, 1, 1.0)));
+        return Handle_<ModelData_>(new Dal::HybridModelData_("skew_lv_hybrid", "USD", components, corr));
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestLocalVolHybridLoopedLongPathsCompileAndMatchAadet) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    // Case 1: 156-week UOC on a skewed 31x61 local-vol surface (previously fell back with "JIT graph size limit").
+    const auto times61 = Dal::Vector::XRange(0.0, 5.0, 61);
+    const auto spots31 = Dal::Vector::XRange(50.0, 200.0, 31);
+    const auto uocModel = MakeSkewedLocalVolModel(spots31, times61, 100.0, 0.03, 0.01, 1.0);
+    const Date_ maturity3Y(TODAY.AddDays(3 * 365));
+    const Script::ScriptProductData_ uocProduct(
+        "lv_uoc_156w",
+        {Cell_("STRIKE"), Cell_("BARRIER"), Cell_(TODAY),
+         Cell_("START: " + Dal::Date::ToString(TODAY) + " END: " + Dal::Date::ToString(maturity3Y) + " FREQ: 1W"), Cell_(maturity3Y)},
+        {"110.0", "145.0", "alive = 1", "IF SPOT() >= BARRIER:0.25 THEN alive = 0 END",
+         "pay PAYS alive * MAX(SPOT() - STRIKE, 0.0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(uocProduct, uocModel, 16384U));
+
+    // Case 2: Multi-substep pure-evolution loop (maxStep = 1/52 on a 2Y semi-annual Asian).
+    const auto substepModel = MakeSkewedLocalVolModel(spots31, Dal::Vector::XRange(0.0, 3.0, 13), 100.0, 0.04, 0.015, 1.0 / 52.0);
+    Dal::Vector_<Cell_> asianDates{Cell_("K")};
+    Dal::Vector_<String_> asianEvents{"100.0"};
+    for (int m = 1; m <= 4; ++m) {
+        asianDates.push_back(Cell_(TODAY.AddDays(m * 182)));
+        asianEvents.push_back(m < 4 ? String_("APPEND(obs, FIX(EQ[UOC]))")
+                                    : String_("APPEND(obs, FIX(EQ[UOC])) pay PAYS MAX(AVERAGE(obs) - K, 0.0)"));
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"lv_substep_asian", asianDates, asianEvents}, substepModel, 16384U));
+
+    // Case 3: Reversed component alphabetical order + single time knot + non-uniform spot knots on 180D daily barrier.
+    const Dal::Vector_<> nonUniformSpots{55.0, 75.0, 92.0, 100.0, 112.0, 135.0, 180.0};
+    const Dal::Vector_<> singleTime{0.5};
+    const auto singleTimeModel = MakeSkewedLocalVolModel(nonUniformSpots, singleTime, 100.0, 0.02, 0.005, 1.0, true);
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyBarrierProduct(180), singleTimeModel, 16384U));
+}
