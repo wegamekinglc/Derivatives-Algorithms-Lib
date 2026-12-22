@@ -28,6 +28,22 @@ namespace Dal::AAD {
         using Visit_ = void (*)(const void*, size_t, void*, const Operation_*);
         Visit_ ResolveVisit(bool shared);
 
+        struct SharedSweepArgs_ {
+            const void* nodes_;
+            size_t inputs_;
+            size_t size_;
+            double* gradHigh_;
+            double* gradLow_;
+            double* tangHigh_;
+            double* tangLow_;
+            double* prodHigh_;
+            double* prodLow_;
+            size_t makeGradient_;
+        };
+        using SharedSweep_ = int (*)(const SharedSweepArgs_*);
+        SharedSweep_ ResolveSharedForward(size_t lanes);
+        SharedSweep_ ResolveSharedReverse(size_t lanes);
+
         // Checked arithmetic can raise a retry. Never unwind through generated code.
         template <class F_> struct Visitor_ {
             const F_& fn_;

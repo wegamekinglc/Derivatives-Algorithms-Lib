@@ -785,6 +785,11 @@ TEST(AadEngineTest, TestFixedKernelCacheHonorsEngineSelectionAndReusesEveryShape
     check([] { return AAD::Jit::ResolveDual(); });
     for (bool shared : {false, true})
         check([shared] { return AAD::Jit::ResolveVisit(shared); });
+    for (size_t lanes : {size_t{1}, size_t{2}, size_t{3}}) {
+        SCOPED_TRACE(lanes);
+        check([lanes] { return AAD::Jit::ResolveSharedForward(lanes); });
+        check([lanes] { return AAD::Jit::ResolveSharedReverse(lanes); });
+    }
 }
 
 TEST(AadEngineTest, TestRepeatedScalarAndVectorAcrossBlocksAndCheckpoints) {
