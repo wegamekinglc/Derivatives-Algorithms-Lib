@@ -38,6 +38,24 @@ TEST(ValuationSnapshotTest, TestReplayAfterGlobalFixingChanges) {
     ASSERT_THROW((void)ReplayValuation(base.archive_ + "x", base.fingerprint_), Exception_);
 }
 
+TEST(ValuationSnapshotTest, TestAutomaticSmoothingRoundTrip) {
+    InitGlobalData(1);
+    const auto product = NewScriptProduct("digital", {Cell_(TODAY)}, {"IF SPOT() > 100 THEN pay PAYS 1 END"});
+    const auto model = NewBSModelData("model", 100.25, 0.2, 0.0, 0.0);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
+    MonteCarloSettings_ simulation;
+    simulation.enableAad_ = true;
+    const auto legacy = CaptureScriptValuation(product, model, 8, valuation, simulation);
+    ASSERT_EQ(legacy.archive_.find("autoSmoothing"), String_::npos);
+    ASSERT_EQ(legacy.values_, ReplayValuation(legacy.archive_, legacy.fingerprint_));
+    simulation.autoSmoothing_ = true;
+    const auto automatic = CaptureScriptValuation(product, model, 8, valuation, simulation);
+    ASSERT_NE(legacy.fingerprint_, automatic.fingerprint_);
+    ASSERT_NEAR(automatic.values_.at("PV"), 0.75, 1e-10);
+    ASSERT_EQ(automatic.values_, ReplayValuation(automatic.archive_, automatic.fingerprint_));
+}
+
 TEST(ValuationSnapshotTest, TestSelectedPdeAndAnalyticRisksSurviveRoundTrip) {
     InitGlobalData(1);
     PricingRequest_ request;
