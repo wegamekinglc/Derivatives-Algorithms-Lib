@@ -942,7 +942,7 @@ namespace Dal::Script {
 
         bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
             const auto& simulation = ctx.prepared_.Simulation();
-            if (!simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || ctx.storage_.discountByEvent_.Rows() > 0)
+            if (!simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_)
                 return false;
             const Detail::JitLsmcTrainingRequest_ request{ctx.prepared_,
                                                           *ctx.model_,
@@ -961,7 +961,8 @@ namespace Dal::Script {
                                                           ctx.gaussianOffset_,
                                                           &ctx.storage_.pays_,
                                                           &ctx.storage_.xByDay_,
-                                                          &ctx.storage_.hByDay_};
+                                                          &ctx.storage_.hByDay_,
+                                                          &ctx.storage_.discountByEvent_};
             return Detail::TryJitLsmcTraining(request);
         }
 
@@ -1905,8 +1906,33 @@ namespace Dal::Script {
             });
         }
 
+        bool TryValueFuzzyPolicyJit(const PreparedScript_& prepared,
+                                    const ModelData_& modelData,
+                                    const AAD::Model_<double>& baseModel,
+                                    const LsmcPlan_& scan,
+                                    const Vector_<ExerciseRegression_>& regressions,
+                                    const ScriptCompiled_* fuzzyCompiled,
+                                    const PathCounts_& counts,
+                                    size_t nPaths,
+                                    const Vector_<>* constants,
+                                    double* meanOut) {
+            const auto& simulation = prepared.Simulation();
+            if (counts.replicates_ != 1 || !simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_)
+                return false;
+            Detail::JitExercise_ exercise{regressions, scan.eventToExercise_, {}, counts.pricingOffset_};
+            for (const auto& day : scan.days_)
+                exercise.widths_.push_back(day.eps_);
+            double total = 0.0;
+            const Detail::JitLsmcValueRequest_ req{prepared, baseModel, modelData, fuzzyCompiled, exercise, constants, nPaths, &total};
+            if (!Detail::TryJitLsmcValue(req))
+                return false;
+            *meanOut = total / static_cast<double>(nPaths);
+            return true;
+        }
+
         double ValueFuzzyPolicy(const PreparedScript_& prepared,
                                 const Handle_<ModelData_>& modelData,
+                                const AAD::Model_<double>& baseModel,
                                 const LsmcPlan_& scan,
                                 const Vector_<ExerciseRegression_>& regressions,
                                 const ScriptCompiled_* fuzzyCompiled,
@@ -1915,6 +1941,9 @@ namespace Dal::Script {
                                 size_t nPaths,
                                 const Vector_<>* constants = nullptr) {
             AAD::ProfilingSpan_ replay(AAD::AADProfilingPhase_::Value_::LSM_REPLAY);
+            double mean = 0.0;
+            if (TryValueFuzzyPolicyJit(prepared, *modelData, baseModel, scan, regressions, fuzzyCompiled, counts, nPaths, constants, &mean))
+                return mean;
             double sum = 0.0;
             for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
                 const std::optional<uint64_t> pricingKey =
@@ -1938,6 +1967,7 @@ namespace Dal::Script {
 
         Vector_<ExerciseRegression_> TrainBumpedPolicy(const PreparedScript_& prepared,
                                                        const AAD::Model_<double>& baseModel,
+                                                       const ModelData_* modelData,
                                                        const LsmcPlan_& scan,
                                                        const ScriptCompiled_* hardCompiled,
                                                        const PathCounts_& counts,
@@ -1951,6 +1981,7 @@ namespace Dal::Script {
             model->Init(prepared.TimeLine(), prepared.DefLine());
             LsmcStorage_ storage;
             LsmcContext_ ctx{prepared, model.get(), scan, storage, hardCompiled, nullptr, trainingKey, constants};
+            ctx.modelData_ = modelData;
             if (gaussians && gaussians->Matches(model->SimDim(), model->NumFactors(), trainingKey))
                 ctx.gaussians_ = gaussians;
             ctx.policyBumpTraining_ = true;
@@ -1959,6 +1990,7 @@ namespace Dal::Script {
 
         Vector_<ExerciseRegression_> TrainBumpedConstantPolicy(const PreparedScript_& prepared,
                                                                AAD::Model_<double>* model,
+                                                               const ModelData_* modelData,
                                                                const LsmcPlan_& scan,
                                                                const ScriptCompiled_* hardCompiled,
                                                                const PathCounts_& counts,
@@ -1971,6 +2003,7 @@ namespace Dal::Script {
             constants[constant] += bump;
             LsmcStorage_ storage;
             LsmcContext_ ctx{prepared, model, scan, storage, hardCompiled, nullptr, trainingKey, &constants};
+            ctx.modelData_ = modelData;
             if (gaussians && gaussians->Matches(model->SimDim(), model->NumFactors(), trainingKey))
                 ctx.gaussians_ = gaussians;
             ctx.policyBumpTraining_ = true;
@@ -2008,21 +2041,23 @@ namespace Dal::Script {
                 REQUIRE2(ValidModelPolicyBump(parameter, step), "InvalidLsmcPolicyBump: model parameter cannot be bumped", ScriptError_);
                 REQUIRE2(baseModel.ValidParameterValue(j, parameter + step), "InvalidLsmcPolicyBump: upper model parameter violates its constraint",
                          ScriptError_);
-                const auto upPolicy =
-                    TrainBumpedPolicy(prepared, baseModel, scan, hardCompiled, counts, trainingKey, j, step, baseConstants, gaussians);
-                const double up = ValueFuzzyPolicy(prepared, modelData, scan, upPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
+                const auto upPolicy = TrainBumpedPolicy(prepared, baseModel, modelData.get(), scan, hardCompiled, counts, trainingKey, j, step,
+                                                        baseConstants, gaussians);
+                const double up =
+                    ValueFuzzyPolicy(prepared, modelData, baseModel, scan, upPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
                 double down;
                 double denominator = 2.0 * step;
                 if (!baseModel.ValidParameterValue(j, parameter - step)) {
                     if (!basePolicyValue)
-                        basePolicyValue =
-                            ValueFuzzyPolicy(prepared, modelData, scan, basePolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
+                        basePolicyValue = ValueFuzzyPolicy(prepared, modelData, baseModel, scan, basePolicy, fuzzyCompiled, batchPlan, counts, nPaths,
+                                                           baseConstants);
                     down = *basePolicyValue;
                     denominator = step;
                 } else {
-                    const auto downPolicy =
-                        TrainBumpedPolicy(prepared, baseModel, scan, hardCompiled, counts, trainingKey, j, -step, baseConstants, gaussians);
-                    down = ValueFuzzyPolicy(prepared, modelData, scan, downPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
+                    const auto downPolicy = TrainBumpedPolicy(prepared, baseModel, modelData.get(), scan, hardCompiled, counts, trainingKey, j, -step,
+                                                              baseConstants, gaussians);
+                    down =
+                        ValueFuzzyPolicy(prepared, modelData, baseModel, scan, downPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
                 }
                 results->risks_[j] += (up - down) / denominator;
             }
@@ -2030,12 +2065,14 @@ namespace Dal::Script {
             for (size_t k = 0; k < constants.size(); ++k) {
                 const double step = relative * std::max(1.0, std::abs(constants[k]));
                 REQUIRE2(ValidConstantPolicyBump(constants[k], step), "InvalidLsmcPolicyBump: script constant cannot be bumped", ScriptError_);
-                const auto upPolicy =
-                    TrainBumpedConstantPolicy(prepared, &baseModel, scan, hardCompiled, counts, trainingKey, k, step, baseConstants, gaussians);
-                const auto downPolicy =
-                    TrainBumpedConstantPolicy(prepared, &baseModel, scan, hardCompiled, counts, trainingKey, k, -step, baseConstants, gaussians);
-                const double up = ValueFuzzyPolicy(prepared, modelData, scan, upPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
-                const double down = ValueFuzzyPolicy(prepared, modelData, scan, downPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
+                const auto upPolicy = TrainBumpedConstantPolicy(prepared, &baseModel, modelData.get(), scan, hardCompiled, counts, trainingKey, k,
+                                                                step, baseConstants, gaussians);
+                const auto downPolicy = TrainBumpedConstantPolicy(prepared, &baseModel, modelData.get(), scan, hardCompiled, counts, trainingKey, k,
+                                                                  -step, baseConstants, gaussians);
+                const double up =
+                    ValueFuzzyPolicy(prepared, modelData, baseModel, scan, upPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
+                const double down =
+                    ValueFuzzyPolicy(prepared, modelData, baseModel, scan, downPolicy, fuzzyCompiled, batchPlan, counts, nPaths, baseConstants);
                 results->risks_[baseModel.NumParams() + k] += (up - down) / (2.0 * step);
             }
         }

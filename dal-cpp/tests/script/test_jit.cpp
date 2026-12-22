@@ -5,6 +5,7 @@
 #include <future>
 
 #include <dal/model/blackscholes.hpp>
+#include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
@@ -413,11 +414,8 @@ TEST(ScriptJitTest, TestCorrelatedBsBermudanTrainingMatchesAadet) {
     const auto reference = run("AADET");
     const auto actual = run("JIT");
     ASSERT_GT(reference.aggregated_, 0.0);
-    ASSERT_EQ(actual.names_, reference.names_);
     ASSERT_EQ(actual.risks_.size(), 10U);
-    ASSERT_NEAR(actual.aggregated_ / 2051.0, reference.aggregated_ / 2051.0, 1e-9);
-    for (size_t i = 0; i < actual.risks_.size(); ++i)
-        ASSERT_NEAR(actual.risks_[i], reference.risks_[i], 1e-7) << actual.names_[i].c_str();
+    Check(actual, reference, 2051);
 }
 
 namespace {
@@ -443,5 +441,292 @@ TEST(ScriptJitTest, TestBrownianBridgeAndMrg32JitMatchAadet) {
     for (const auto* precision : {"Default", "Precise"}) {
         ASSERT_NO_FATAL_FAILURE(CheckJitRngConfig("call", "mrg32", false, precision));
         ASSERT_NO_FATAL_FAILURE(CheckJitRngConfig("asian", "mrg32", true, precision));
+    }
+}
+
+namespace {
+    Handle_<ModelData_> MakeHybridBsLogDfModel(double spotA = 100.0) {
+        Dal::HybridSettings_ h;
+        h.domesticCurrency_ = "USD";
+        h.components_ = {
+            Handle_<Dal::HybridComponentData_>(
+                new Dal::HybridLogDfRateData_("usd", "USD", {0.0, 0.25, 0.5, 1.0, 2.0}, {0.0, -0.008, -0.017, -0.036, -0.075}, "LOG_CUBIC_NATURAL")),
+            Handle_<Dal::HybridComponentData_>(new Dal::HybridBSEquityData_("aaa", "EQ[AAA]", "USD", "W_AAA", spotA, 0.22, 0.01)),
+            Handle_<Dal::HybridComponentData_>(new Dal::HybridBSEquityData_("bbb", "EQ[BBB]", "USD", "W_BBB", 98.0, 0.28, 0.015))};
+        Dal::Matrix_<> corr(2, 2, 0.45);
+        corr(0, 0) = corr(1, 1) = 1.0;
+        h.correlation_ = Handle_<Dal::HybridCorrelationData_>(new Dal::HybridConstantCorrelationData_("corr", {"W_AAA", "W_BBB"}, corr));
+        return Handle_<ModelData_>(new Dal::HybridModelData_("hybrid_bs_logdf", h));
+    }
+
+    Handle_<ModelData_> MakeHybridLocalVolModel(double spot = 100.0, double volShift = 0.0, double maxStep = 1.0 / 24.0) {
+        const Dal::Vector_<> spots{60.0, 80.0, 100.0, 120.0, 150.0};
+        const Dal::Vector_<> times{0.0, 0.5, 1.0};
+        Dal::Matrix_<> vols(5, 3);
+        const double grid[5][3] = {{0.34, 0.31, 0.29}, {0.27, 0.25, 0.24}, {0.21, 0.20, 0.195}, {0.18, 0.185, 0.19}, {0.20, 0.21, 0.22}};
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 3; ++j)
+                vols(i, j) = grid[i][j] + volShift;
+        const Handle_<Dal::LocalVolSurfaceData_> surf(new Dal::LocalVolSurfaceData_("lv", spots, times, vols));
+        Dal::HybridSettings_ h;
+        h.domesticCurrency_ = "USD";
+        h.components_ = {
+            Handle_<Dal::HybridComponentData_>(new Dal::HybridLogDfRateData_("usd", "USD", {0.0, 0.5, 1.0, 2.0}, {0.0, -0.018, -0.038, -0.080})),
+            Handle_<Dal::HybridComponentData_>(new Dal::HybridLocalVolEquityData_("eq", "EQ[A]", "USD", "W_EQ", spot, 0.01, surf, maxStep))};
+        h.correlation_ = Handle_<Dal::HybridCorrelationData_>(new Dal::HybridConstantCorrelationData_("corr", {"W_EQ"}, Dal::Matrix_<>(1, 1, 1.0)));
+        return Handle_<ModelData_>(new Dal::HybridModelData_("hybrid_lv", h));
+    }
+
+    Handle_<ModelData_> MakeHybridGsrEqModel(size_t factors, double volScale = 1.0) {
+        Dal::Matrix_<> proj(1, 3, 0.0);
+        proj(0, 1) = -0.032;
+        proj(0, 2) = -0.32;
+        const Handle_<Dal::GSRCurveData_> curve(
+            new Dal::GSRCurveData_("curve", TODAY, "USD", {TODAY, TODAY.AddDays(365), TODAY.AddDays(3650)}, {0.0, -0.03, -0.30}, {"3M"}, proj));
+        Dal::HybridSettings_ h;
+        h.domesticCurrency_ = "USD";
+        if (factors == 1) {
+            const Handle_<Dal::GSRVolData_> vol(
+                new Dal::GSRVolData_("vol", {TODAY, TODAY.AddDays(180)}, {0.015 * volScale, 0.018 * volScale}, {TODAY}, {1.0}));
+            h.components_ = {Handle_<Dal::HybridComponentData_>(new Dal::HybridGSRRateData_("rate", {"R0"}, curve, vol)),
+                             Handle_<Dal::HybridComponentData_>(new Dal::HybridBSEquityData_("eq", "EQ[A]", "USD", "EQ", 100.0, 0.22, 0.01))};
+            h.correlation_ = Dal::AssembleHybridCorrelation("corr", h.components_, {{"EQ", "R0", -0.3}});
+        } else {
+            Dal::MultiFactorGSRVolSettings_ mv;
+            mv.factorNames_ = {"R0", "R1"};
+            mv.gKnotDates_ = {TODAY, TODAY.AddDays(180)};
+            mv.hKnotDates_ = {TODAY};
+            mv.gValues_ = Dal::Matrix_<>(2, 2);
+            mv.gValues_(0, 0) = 0.016 * volScale;
+            mv.gValues_(0, 1) = 0.019 * volScale;
+            mv.gValues_(1, 0) = 0.010 * volScale;
+            mv.gValues_(1, 1) = 0.012 * volScale;
+            mv.hValues_ = Dal::Matrix_<>(2, 1);
+            mv.hValues_(0, 0) = 1.0;
+            mv.hValues_(1, 0) = 0.65;
+            mv.correlations_ = Dal::Matrix_<>(2, 2, 0.35);
+            mv.correlations_(0, 0) = mv.correlations_(1, 1) = 1.0;
+            const Handle_<Dal::MultiFactorGSRVolData_> multiVol(new Dal::MultiFactorGSRVolData_("mv", mv));
+            h.components_ = {Handle_<Dal::HybridComponentData_>(new Dal::HybridGSRRateData_("rate", {}, curve, multiVol)),
+                             Handle_<Dal::HybridComponentData_>(new Dal::HybridBSEquityData_("eq", "EQ[A]", "USD", "EQ", 100.0, 0.22, 0.01))};
+            h.correlation_ = Dal::AssembleHybridCorrelation("corr", h.components_, {{"EQ", "R0", -0.25}, {"EQ", "R1", 0.15}});
+        }
+        return Handle_<ModelData_>(new Dal::HybridModelData_("hybrid_gsr_eq", h));
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestHybridBsLogDfAndFxBasketCompileToJit) {
+    const Script::ScriptProductData_ bsProduct(
+        "hybrid_bs", {Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"99", "mid = 0.5 * (FIX(EQ[AAA]) + FIX(EQ[BBB]))", "pay PAYS MAX(0.5 * (mid + 0.5 * (FIX(EQ[AAA]) + FIX(EQ[BBB]))) - K, 0)"});
+    const auto bsModel = MakeHybridBsLogDfModel(100.0);
+    const auto bsRef = Script::MCSimulation<Number_>(bsProduct, bsModel, 2051, Cases::Valuation(), Cases::Settings("AADET"));
+    const auto bsJit = Script::MCSimulation<Number_>(bsProduct, bsModel, 2051, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_GT(bsRef.aggregated_, 0.0);
+    Check(bsJit, bsRef, 2051);
+    const auto bsReboundModel = MakeHybridBsLogDfModel(105.0);
+    const auto bsRebound = Script::MCSimulation<Number_>(bsProduct, bsReboundModel, 2051, Cases::Valuation(), Cases::Settings("JIT"));
+    if (Script::JitAvailable())
+        ASSERT_TRUE(bsRebound.aad_.cacheHit_);
+    Check(bsRebound, Script::MCSimulation<Number_>(bsProduct, bsReboundModel, 2051, Cases::Valuation(), Cases::Settings("AADET")), 2051);
+
+    const Handle_<Dal::HybridBSEquityData_> a(new Dal::HybridBSEquityData_("a", "EQ[A]", "EUR", "W2", 100.0, 0.20, 0.01));
+    const Handle_<Dal::HybridBSEquityData_> b(new Dal::HybridBSEquityData_("b", "EQ[B]", "EUR", "W1", 80.0, 0.26, 0.02));
+    Dal::HybridSettings_ fx;
+    fx.domesticCurrency_ = "USD";
+    fx.components_ = {Handle_<Dal::HybridComponentData_>(new Dal::HybridFxBasketData_("euro", "USD", "EUR", "W3", 1.15, 0.11, 0.03, {a, b})),
+                      Handle_<Dal::HybridComponentData_>(new Dal::HybridDeterministicRateData_("cash", "USD", 0.045)),
+                      Handle_<Dal::HybridComponentData_>(new Dal::HybridBSEquityData_("us", "EQ[C]", "USD", "W4", 95.0, 0.18, 0.01))};
+    fx.correlation_ =
+        Dal::AssembleHybridCorrelation("corr", fx.components_, {{"W1", "W2", 0.5}, {"W1", "W3", -0.25}, {"W2", "W3", 0.3}, {"W3", "W4", -0.15}});
+    const Handle_<ModelData_> fxModel(new Dal::HybridModelData_("hybrid_fx", fx));
+    const Script::ScriptProductData_ fxProduct(
+        "quanto", {Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"95", "s1 = FIX(EQ[A]) * FIX(FX[EUR/USD]) / 1.15",
+         "pay PAYS MAX(0.5 * s1 + 0.25 * FIX(EQ[B]) * FIX(FX[EUR/USD]) / 0.92 + 0.25 * FIX(EQ[C]) - K, 0)"});
+    const auto fxRef = Script::MCSimulation<Number_>(fxProduct, fxModel, 2051, Cases::Valuation(), Cases::Settings("AADET"));
+    const auto fxJit = Script::MCSimulation<Number_>(fxProduct, fxModel, 2051, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_GT(fxRef.aggregated_, 0.0);
+    Check(fxJit, fxRef, 2051);
+}
+
+TEST(ScriptJitTest, TestHybridLocalVolSurfaceCompilesAllKnotVegasToJit) {
+    const Script::ScriptProductData_ product("lv_asian", {Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+                                             {"99", "a = FIX(EQ[A])", "pay PAYS MAX(0.5 * (a + FIX(EQ[A])) - K, 0)"});
+    // Include an exact interior spot knot (100.0) and exact left-boundary knot (60.0).
+    for (const double spot : {100.0, 60.0}) {
+        const auto model = MakeHybridLocalVolModel(spot);
+        const auto ref = Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), Cases::Settings("AADET"));
+        const auto jit = Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), Cases::Settings("JIT"));
+        ASSERT_EQ(ref.risks_.size(), 21U);
+        Check(jit, ref, 2051);
+    }
+    const auto shifted = MakeHybridLocalVolModel(103.5, 0.015);
+    const auto rebound = Script::MCSimulation<Number_>(product, shifted, 2051, Cases::Valuation(), Cases::Settings("JIT"));
+    if (Script::JitAvailable())
+        ASSERT_TRUE(rebound.aad_.cacheHit_);
+    Check(rebound, Script::MCSimulation<Number_>(product, shifted, 2051, Cases::Valuation(), Cases::Settings("AADET")), 2051);
+}
+
+TEST(ScriptJitTest, TestHybridGsrAndSlvFallback) {
+    const Script::ScriptProductData_ product(
+        "hybrid_gsr", {Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"100", "c = 100 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - 0.025, 0) pay PAYS c ON 2025-01-01",
+         "pay PAYS MAX(FIX(EQ[A]) - K, 0) + 100 * MAX(FIX(IR[USD,SWAP,2Y]) - 0.03, 0)"});
+    for (const size_t factors : {size_t{1}, size_t{2}}) {
+        auto settings = Cases::Settings("JIT");
+        settings.useBb_ = true;
+        auto refSettings = Cases::Settings("AADET");
+        refSettings.useBb_ = true;
+        const auto model = MakeHybridGsrEqModel(factors);
+        const auto ref = Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), refSettings);
+        const auto jit = Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), settings);
+        ASSERT_GT(ref.aggregated_, 0.0);
+        Check(jit, ref, 2051);
+        const auto moved = MakeHybridGsrEqModel(factors, 1.15);
+        const auto rebound = Script::MCSimulation<Number_>(product, moved, 2051, Cases::Valuation(), settings);
+        if (Script::JitAvailable())
+            ASSERT_TRUE(rebound.aad_.cacheHit_);
+        Check(rebound, Script::MCSimulation<Number_>(product, moved, 2051, Cases::Valuation(), refSettings), 2051);
+    }
+
+    Dal::Matrix_<> proj(1, 3, 0.0);
+    proj(0, 1) = -0.03;
+    proj(0, 2) = -0.30;
+    const Handle_<Dal::GSRCurveData_> curve(
+        new Dal::GSRCurveData_("curve", TODAY, "USD", {TODAY, TODAY.AddDays(365), TODAY.AddDays(3650)}, {0.0, -0.03, -0.30}, {"3M"}, proj));
+    Dal::MultiFactorGSRVolSettings_ mv;
+    mv.factorNames_ = {"R0"};
+    mv.gKnotDates_ = {TODAY};
+    mv.hKnotDates_ = {TODAY};
+    mv.gValues_ = Dal::Matrix_<>(1, 1, 0.015);
+    mv.hValues_ = Dal::Matrix_<>(1, 1, 1.0);
+    mv.correlations_ = Dal::Matrix_<>(1, 1, 1.0);
+    const Handle_<Dal::MultiFactorGSRModelData_> gaussian(
+        new Dal::MultiFactorGSRModelData_("g", curve, Handle_<Dal::MultiFactorGSRVolData_>(new Dal::MultiFactorGSRVolData_("v", mv))));
+    const Handle_<Dal::GSRLeverageData_> leverage(new Dal::GSRLeverageData_("lev", {-0.05, 0.05}, {0.0, 1.0}, Dal::Matrix_<>(2, 2, 1.0)));
+    Dal::GSRSLVSettings_ slvSettings;
+    slvSettings.kappa_ = 1.0;
+    slvSettings.volOfVol_ = 0.25;
+    slvSettings.varianceCorrelations_ = {-0.2};
+    slvSettings.maxStep_ = 0.25;
+    const Handle_<Dal::GSRSLVModelData_> slvData(new Dal::GSRSLVModelData_("slv", gaussian, leverage, slvSettings));
+    Dal::HybridSettings_ slvHybrid;
+    slvHybrid.domesticCurrency_ = "USD";
+    slvHybrid.components_ = {Handle_<Dal::HybridComponentData_>(new Dal::HybridGSRSLVRateData_("rate", "VOL", "BRIDGE", slvData)),
+                             Handle_<Dal::HybridComponentData_>(new Dal::HybridBSEquityData_("eq", "EQ[A]", "USD", "EQ", 100.0, 0.2, 0.01))};
+    slvHybrid.correlation_ = Dal::AssembleHybridCorrelation("corr", slvHybrid.components_, {});
+    const Handle_<ModelData_> slvModel(new Dal::HybridModelData_("hybrid_slv", slvHybrid));
+    const Script::ScriptProductData_ slvProduct("slv_call", {Cell_(TODAY.AddDays(180))}, {"pay PAYS MAX(FIX(EQ[A]) - 100, 0)"});
+    const auto slvRef = Script::MCSimulation<Number_>(slvProduct, slvModel, 257, Cases::Valuation(), Cases::Settings("AADET"));
+    const auto slvFallback = Script::MCSimulation<Number_>(slvProduct, slvModel, 257, Cases::Valuation(), Cases::Settings("JIT"));
+    CheckRecordedReplay(slvFallback, slvRef);
+}
+
+TEST(ScriptJitTest, TestMultivariateAndMultiModelLsmcCompileToJit) {
+    // 1. CorrelatedBS 2-feature Bermudan with validation + RetrainedBump.
+    {
+        Dal::Matrix_<> corr(2, 2, 0.4);
+        corr(0, 0) = corr(1, 1) = 1.0;
+        const Handle_<ModelData_> model(
+            new Dal::CorrelatedBSModelData_("cbs2", {"EQ[A]", "EQ[B]"}, {100.0, 98.0}, {0.22, 0.26}, {0.01, 0.015}, 0.035, corr));
+        Script::ScriptProductSettings_ ps;
+        ps.regressionFeatures_ = {"EQ[A]", "EQ[B]"};
+        const Script::ScriptProductData_ product(
+            "berm_cbs2", {Cell_("K"), Cell_(TODAY.AddDays(120)), Cell_(TODAY.AddDays(240)), Cell_(TODAY.AddDays(365))},
+            {"102", "EXERCISE MAX(K - 0.5 * (FIX(EQ[A]) + FIX(EQ[B])), 0)", "EXERCISE MAX(K - 0.5 * (FIX(EQ[A]) + FIX(EQ[B])), 0)",
+             "pay PAYS MAX(K - 0.5 * (FIX(EQ[A]) + FIX(EQ[B])), 0)"},
+            ps);
+        auto run = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.lsmcBasisDegree_ = 2;
+            s.lsmcTrainingPaths_ = 2048;
+            s.lsmcValidationPaths_ = 512;
+            s.lsmcPolicyRiskMode_ = "RetrainedBump";
+            return Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), s);
+        };
+        const auto ref = run("AADET");
+        const auto jit = run("JIT");
+        ASSERT_GT(ref.aggregated_, 0.0);
+        ASSERT_EQ(jit.aad_.engine_, Script::JitAvailable() ? "JIT" : "AADET") << jit.aad_.fallback_.c_str();
+        if (Script::JitAvailable())
+            ASSERT_TRUE(jit.aad_.fallback_.empty());
+        ASSERT_NEAR(jit.aggregated_ / 2051.0, ref.aggregated_ / 2051.0, 1e-9);
+        for (size_t i = 0; i < ref.risks_.size(); ++i)
+            ASSERT_NEAR(jit.risks_[i], ref.risks_[i], 1e-7) << ref.names_[i].c_str();
+    }
+
+    // 2. 3-feature VAR[...] path-dependent Bermudan.
+    {
+        Script::ScriptProductSettings_ ps;
+        ps.regressionFeatures_ = {"VAR[s]", "VAR[avg]", "VAR[peak]"};
+        const Script::ScriptProductData_ product(
+            "berm_var3", {Cell_("K"), Cell_(TODAY.AddDays(120)), Cell_(TODAY.AddDays(240)), Cell_(TODAY.AddDays(365))},
+            {"103", "s = SPOT() avg = s peak = s EXERCISE MAX(K - avg, 0)",
+             "s = SPOT() avg = 0.5 * (avg + s) peak = MAX(peak, s) EXERCISE MAX(K - avg, 0)",
+             "s = SPOT() avg = (2 * avg + s) / 3 pay PAYS MAX(K - avg, 0)"},
+            ps);
+        auto run = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.lsmcBasisDegree_ = 2;
+            s.lsmcTrainingPaths_ = 2048;
+            return Script::MCSimulation<Number_>(product, Cases::Model("call"), 2051, Cases::Valuation(), s);
+        };
+        const auto ref = run("AADET");
+        const auto jit = run("JIT");
+        ASSERT_GT(ref.aggregated_, 0.0);
+        Check(jit, ref, 2051);
+    }
+
+    // 3. GSR Bermudan swaption (stochastic numeraire + IR regressor + delayed coupon).
+    {
+        Dal::Matrix_<> proj(1, 3, 0.0);
+        proj(0, 1) = -0.032;
+        proj(0, 2) = -0.32;
+        const Handle_<Dal::GSRCurveData_> curve(
+            new Dal::GSRCurveData_("curve", TODAY, "USD", {TODAY, TODAY.AddDays(365), TODAY.AddDays(3650)}, {0.0, -0.03, -0.30}, {"3M"}, proj));
+        const Handle_<Dal::GSRVolData_> vol(new Dal::GSRVolData_("vol", {TODAY, TODAY.AddDays(180)}, {0.014, 0.016}, {TODAY}, {1.0}));
+        const Handle_<ModelData_> model(new Dal::GSRModelData_("gsr_berm", curve, vol));
+        Script::ScriptProductSettings_ ps;
+        ps.regressionFeatures_ = {"IR[USD,SWAP,5Y]"};
+        const Script::ScriptProductData_ product(
+            "gsr_berm_swaption", {Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365)), Cell_(TODAY.AddDays(545))},
+            {"0.03", "pay PAYS 0.25 ON 2025-01-01 EXERCISE 100 * MAX(FIX(IR[USD,SWAP,5Y]) - K, 0)",
+             "EXERCISE 100 * MAX(FIX(IR[USD,SWAP,5Y]) - K, 0)", "pay PAYS 100 * MAX(FIX(IR[USD,SWAP,5Y]) - K, 0)"},
+            ps);
+        auto run = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.lsmcBasisDegree_ = 2;
+            s.lsmcTrainingPaths_ = 2048;
+            return Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), s);
+        };
+        const auto ref = run("AADET");
+        const auto jit = run("JIT");
+        ASSERT_GT(ref.aggregated_, 0.0);
+        Check(jit, ref, 2051);
+    }
+
+    // 4. Hybrid LocalVol Bermudan put with RetrainedBump.
+    {
+        const auto model = MakeHybridLocalVolModel(100.0, 0.0, 1.0 / 12.0);
+        const Script::ScriptProductData_ product(
+            "hybrid_lv_berm", {Cell_("K"), Cell_(TODAY.AddDays(120)), Cell_(TODAY.AddDays(240)), Cell_(TODAY.AddDays(365))},
+            {"102", "EXERCISE MAX(K - FIX(EQ[A]), 0)", "EXERCISE MAX(K - FIX(EQ[A]), 0)", "pay PAYS MAX(K - FIX(EQ[A]), 0)"});
+        auto run = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.lsmcBasisDegree_ = 2;
+            s.lsmcTrainingPaths_ = 2048;
+            s.lsmcPolicyRiskMode_ = "RetrainedBump";
+            return Script::MCSimulation<Number_>(product, model, 2051, Cases::Valuation(), s);
+        };
+        const auto ref = run("AADET");
+        const auto jit = run("JIT");
+        ASSERT_GT(ref.aggregated_, 0.0);
+        ASSERT_EQ(jit.aad_.engine_, Script::JitAvailable() ? "JIT" : "AADET") << jit.aad_.fallback_.c_str();
+        if (Script::JitAvailable())
+            ASSERT_TRUE(jit.aad_.fallback_.empty());
+        ASSERT_NEAR(jit.aggregated_ / 2051.0, ref.aggregated_ / 2051.0, 1e-9);
+        for (size_t i = 0; i < ref.risks_.size(); ++i)
+            ASSERT_NEAR(jit.risks_[i], ref.risks_[i], 1e-7) << ref.names_[i].c_str();
     }
 }
