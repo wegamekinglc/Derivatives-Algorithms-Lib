@@ -799,6 +799,10 @@ namespace Dal::AAD {
                     endbr64();
                     push(rbx);
                     push(rbp);
+#ifdef _WIN32
+                    push(rdi);
+                    push(rsi);
+#endif
                     push(r12);
                     push(r13);
                     push(r14);
@@ -828,6 +832,10 @@ namespace Dal::AAD {
                     pop(r14);
                     pop(r13);
                     pop(r12);
+#ifdef _WIN32
+                    pop(rsi);
+                    pop(rdi);
+#endif
                     pop(rbp);
                     pop(rbx);
                     ret();
