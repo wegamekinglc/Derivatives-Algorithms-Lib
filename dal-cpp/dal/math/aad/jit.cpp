@@ -2517,9 +2517,11 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitSpacePrologue() {
-                // 1 push (8B) + 8B return address keep rsp 16-byte aligned.
+                // 1 push (8B) + 8B return address (+ 2 Win64 pushes = 16B) keep rsp 16-byte aligned.
                 push(rbx);
 #ifdef _WIN32
+                push(rdi);
+                push(rsi);
                 sub(rsp, 160);
                 for (int r = 6; r < 16; ++r)
                     vmovdqu(ptr[rsp + (r - 6) * 16], Xbyak::Xmm(r));
@@ -2536,6 +2538,10 @@ namespace Dal::AAD::Jit {
                 add(rsp, 160);
 #endif
                 vzeroupper();
+#ifdef _WIN32
+                pop(rsi);
+                pop(rdi);
+#endif
                 pop(rbx);
                 ret();
             }
@@ -2887,6 +2893,10 @@ namespace Dal::AAD::Jit {
                 }
                 push(rbx);
                 push(r12);
+#ifdef _WIN32
+                push(rdi);
+                push(rsi);
+#endif
                 sub(rsp, 8);
 #ifdef _WIN32
                 sub(rsp, 160);
@@ -2905,19 +2915,25 @@ namespace Dal::AAD::Jit {
 #endif
                 vzeroupper();
                 add(rsp, 8);
+#ifdef _WIN32
+                pop(rsi);
+                pop(rdi);
+#endif
                 pop(r12);
                 pop(rbx);
                 ret();
             }
 
             void EmitBatchPrologue() {
-                // 5 pushes (40B) + 8B return address keep rsp 16-byte aligned for math stub calls.
+                // 5 pushes (40B) + 8B return address (+ 2 Win64 pushes = 16B) keep rsp 16-byte aligned.
                 push(rbx);
                 push(r12);
                 push(r13);
                 push(r14);
                 push(r15);
 #ifdef _WIN32
+                push(rdi);
+                push(rsi);
                 sub(rsp, 160);
                 for (int r = 6; r < 16; ++r)
                     vmovdqu(ptr[rsp + (r - 6) * 16], Xbyak::Xmm(r));
@@ -2940,6 +2956,10 @@ namespace Dal::AAD::Jit {
                 add(rsp, 160);
 #endif
                 vzeroupper();
+#ifdef _WIN32
+                pop(rsi);
+                pop(rdi);
+#endif
                 pop(r15);
                 pop(r14);
                 pop(r13);
