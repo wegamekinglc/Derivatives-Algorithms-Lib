@@ -66,6 +66,7 @@ namespace Dal {
             Vector_<String_> secondOrderInputs_;
             std::optional<size_t> lsmcSecondOrderRecordingCapacityBudgetBytes_;
             String_ aadEngine_ = DefaultAadEngine();
+            bool autoSmoothing_ = false;
         };
 
         struct ScriptValuationSettings_ {

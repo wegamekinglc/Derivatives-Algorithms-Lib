@@ -189,6 +189,21 @@ namespace Dal::Script {
         }
 
         void VisitComparison(const CompNode_& node, bool equality) {
+            if (node.weightIndex_ >= 0) {
+                const auto& weight = variables_[node.weightIndex_];
+                if (node.complementWeight_)
+                    fuzzyStack_.Push(1.0 - weight);
+                else
+                    fuzzyStack_.Push(weight);
+                return;
+            }
+            if (node.exact_) {
+                VisitNode(*node.arguments_[0]);
+                const double gap = AAD::Value(dStack_.TopAndPop());
+                const bool truth = equality ? gap == 0.0 : typeid(node) == typeid(NodeSup_) ? gap > 0.0 : gap >= 0.0;
+                fuzzyStack_.Push(truth ? this->SmoothingConstants().One() : this->SmoothingConstants().Zero());
+                return;
+            }
             const SmoothingComparison_ comparison{equality, node.isDiscrete_, node.isDiscrete_ ? node.lb_ : node.eps_, node.rb_};
             const auto* difference = dynamic_cast<const NodeSub_*>(node.arguments_[0].get());
             if (difference && !difference->isConst_) {

@@ -100,6 +100,11 @@ namespace Dal {
                 ++count_;
             }
 
+            void OptionalFlag(const char* name, bool& value) {
+                if (read_ ? data_.object_.count(name) != 0 : value)
+                    Field(name, value);
+            }
+
             void Check() const { REQUIRE(data_.object_.size() == count_, "Unexpected valuation snapshot fields"); }
 
             ValuationSnapshot_ Finish(Values_ values) const {
@@ -115,6 +120,7 @@ namespace Dal {
             fields.Field("bridge", s.useBb_);
             fields.Field("aad", s.enableAad_);
             fields.Field("smoothing", s.smooth_);
+            fields.OptionalFlag("autoSmoothing", s.autoSmoothing_);
             fields.Field("compiled", s.compiled_);
             fields.Field("basisDegree", s.lsmcBasisDegree_);
             fields.Field("trainingPaths", s.lsmcTrainingPaths_);
