@@ -661,6 +661,11 @@ namespace Dal::Script {
                         return event_.path_->PassiveLiteral(event_.constants_[idx]);
                     }
                     Scalar_ Literal() { return LiteralAt(Next()); }
+                    Scalar_ StructuralLiteral() {
+                        const int idx = Next();
+                        return event_.paramLiterals_ ? event_.paramLiterals_->at(static_cast<size_t>(idx))
+                                                     : event_.path_->graph_.Literal(event_.constants_[idx]);
+                    }
                 };
 
                 Scalar_ AssignLiteral(Cursor_* cursor) const {
@@ -790,7 +795,7 @@ namespace Dal::Script {
                         stack.back() = cursor->Literal() / stack.back();
                         return true;
                     case PowConst:
-                        stack.back() = Binary(Op_::POW, stack.back(), cursor->Literal());
+                        stack.back() = Binary(Op_::POW, stack.back(), cursor->StructuralLiteral());
                         path_->graph_.guards_.spots_.push_back(stack.back().slot_);
                         return true;
                     case ConstPow:
