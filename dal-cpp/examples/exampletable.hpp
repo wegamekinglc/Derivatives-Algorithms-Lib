@@ -140,6 +140,47 @@ namespace Dal::Examples {
                 out << std::string(pad, ' ') << text;
         }
 
+        [[nodiscard]] std::vector<size_t> ComputeWidths() const {
+            std::vector<size_t> widths(columns_.size(), 0);
+            for (size_t j = 0; j < columns_.size(); ++j)
+                widths[j] = std::max(columns_[j].minWidth_, columns_[j].header_.size());
+            for (const auto& entry : rows_) {
+                if (entry.divider_)
+                    continue;
+                for (size_t j = 0; j < columns_.size(); ++j)
+                    widths[j] = std::max(widths[j], entry.cells_[j].size());
+            }
+            return widths;
+        }
+
+        void PrintTitle(std::ostream& out, size_t totalWidth, bool banner) const {
+            if (title_.empty())
+                return;
+            if (!banner) {
+                out << '\n' << title_ << '\n';
+                return;
+            }
+            const size_t bannerWidth = std::max(totalWidth, title_.size() + 4);
+            out << '\n' << std::string(bannerWidth, '=') << "\n  " << title_ << '\n' << std::string(bannerWidth, '=') << "\n\n";
+        }
+
+        void PrintRowCells(std::ostream& out, const std::vector<std::string>& cells, const std::vector<size_t>& widths) const {
+            for (size_t j = 0; j < columns_.size(); ++j) {
+                if (j > 0)
+                    out << "  ";
+                PrintCell(out, cells[j], widths[j], columns_[j].left_);
+            }
+            out << '\n';
+        }
+
+        void PrintHeaders(std::ostream& out, const std::vector<size_t>& widths) const {
+            std::vector<std::string> headers;
+            headers.reserve(columns_.size());
+            for (const auto& col : columns_)
+                headers.push_back(col.header_);
+            PrintRowCells(out, headers, widths);
+        }
+
     public:
         Table_(std::string title, std::vector<Column_> columns) : title_(std::move(title)), columns_(std::move(columns)) {
             REQUIRE(!columns_.empty(), "Table requires at least one column");
@@ -156,45 +197,20 @@ namespace Dal::Examples {
 
         void Print(std::ostream& out = std::cout, bool banner = false) const {
             constexpr size_t GUTTER = 2;
-            std::vector<size_t> widths(columns_.size(), 0);
-            for (size_t j = 0; j < columns_.size(); ++j)
-                widths[j] = std::max(columns_[j].minWidth_, columns_[j].header_.size());
-            for (const auto& entry : rows_) {
-                if (entry.divider_)
-                    continue;
-                for (size_t j = 0; j < columns_.size(); ++j)
-                    widths[j] = std::max(widths[j], entry.cells_[j].size());
-            }
+            const auto widths = ComputeWidths();
             size_t totalWidth = GUTTER * (columns_.size() - 1);
             for (const size_t w : widths)
                 totalWidth += w;
 
             const std::string sep(totalWidth, '-');
-            if (!title_.empty()) {
-                if (banner) {
-                    const size_t bannerWidth = std::max(totalWidth, title_.size() + 4);
-                    out << '\n' << std::string(bannerWidth, '=') << "\n  " << title_ << '\n' << std::string(bannerWidth, '=') << "\n\n";
-                } else {
-                    out << '\n' << title_ << '\n';
-                }
-            }
-            for (size_t j = 0; j < columns_.size(); ++j) {
-                if (j > 0)
-                    out << "  ";
-                PrintCell(out, columns_[j].header_, widths[j], columns_[j].left_);
-            }
-            out << '\n' << sep << '\n';
+            PrintTitle(out, totalWidth, banner);
+            PrintHeaders(out, widths);
+            out << sep << '\n';
             for (const auto& entry : rows_) {
-                if (entry.divider_) {
+                if (entry.divider_)
                     out << sep << '\n';
-                    continue;
-                }
-                for (size_t j = 0; j < columns_.size(); ++j) {
-                    if (j > 0)
-                        out << "  ";
-                    PrintCell(out, entry.cells_[j], widths[j], columns_[j].left_);
-                }
-                out << '\n';
+                else
+                    PrintRowCells(out, entry.cells_, widths);
             }
             out << sep << '\n';
         }
@@ -208,36 +224,55 @@ namespace Dal::Examples {
         std::string note_;
     };
 
+    namespace Detail {
+        struct PerfColumns_ {
+            bool hasEngine_ = false;
+            bool hasWorkload_ = false;
+            bool hasNote_ = false;
+        };
+
+        inline PerfColumns_ DetectPerfColumns(const std::vector<PerfRow_>& rows) {
+            PerfColumns_ flags;
+            flags.hasEngine_ = std::any_of(rows.begin(), rows.end(), [](const PerfRow_& r) { return !r.engine_.empty(); });
+            flags.hasWorkload_ = std::any_of(rows.begin(), rows.end(), [](const PerfRow_& r) { return !r.workload_.empty(); });
+            flags.hasNote_ = std::any_of(rows.begin(), rows.end(), [](const PerfRow_& r) { return !r.note_.empty(); });
+            return flags;
+        }
+
+        inline std::vector<Column_> BuildPerfHeaders(const PerfColumns_& flags) {
+            std::vector<Column_> cols{LeftCol("Stage", 24)};
+            if (flags.hasEngine_)
+                cols.push_back(LeftCol("Engine", 10));
+            if (flags.hasWorkload_)
+                cols.push_back(RightCol("Workload", 14));
+            cols.push_back(RightCol("Elapsed (ms)", 12));
+            if (flags.hasNote_)
+                cols.push_back(LeftCol("Notes", 12));
+            return cols;
+        }
+
+        inline std::vector<std::string> FormatPerfRow(const PerfRow_& row, const PerfColumns_& flags) {
+            std::vector<std::string> cells{row.stage_};
+            if (flags.hasEngine_)
+                cells.push_back(row.engine_.empty() ? "-" : row.engine_);
+            if (flags.hasWorkload_)
+                cells.push_back(row.workload_.empty() ? "-" : row.workload_);
+            cells.push_back(FmtMs(row.elapsedMs_));
+            if (flags.hasNote_)
+                cells.push_back(row.note_.empty() ? "-" : row.note_);
+            return cells;
+        }
+    } // namespace Detail
+
     inline void PrintPerformanceTable(const std::vector<PerfRow_>& rows,
                                       const std::string& title = "Performance summary",
                                       std::ostream& out = std::cout) {
         if (rows.empty())
             return;
-        const bool hasEngine = std::any_of(rows.begin(), rows.end(), [](const PerfRow_& r) { return !r.engine_.empty(); });
-        const bool hasWorkload = std::any_of(rows.begin(), rows.end(), [](const PerfRow_& r) { return !r.workload_.empty(); });
-        const bool hasNote = std::any_of(rows.begin(), rows.end(), [](const PerfRow_& r) { return !r.note_.empty(); });
-
-        std::vector<Column_> cols{LeftCol("Stage", 24)};
-        if (hasEngine)
-            cols.push_back(LeftCol("Engine", 10));
-        if (hasWorkload)
-            cols.push_back(RightCol("Workload", 14));
-        cols.push_back(RightCol("Elapsed (ms)", 12));
-        if (hasNote)
-            cols.push_back(LeftCol("Notes", 12));
-
-        Table_ table(title, std::move(cols));
-        for (const auto& row : rows) {
-            std::vector<std::string> cells{row.stage_};
-            if (hasEngine)
-                cells.push_back(row.engine_.empty() ? "-" : row.engine_);
-            if (hasWorkload)
-                cells.push_back(row.workload_.empty() ? "-" : row.workload_);
-            cells.push_back(FmtMs(row.elapsedMs_));
-            if (hasNote)
-                cells.push_back(row.note_.empty() ? "-" : row.note_);
-            table.AddRow(std::move(cells));
-        }
+        const auto flags = Detail::DetectPerfColumns(rows);
+        Table_ table(title, Detail::BuildPerfHeaders(flags));
+        for (const auto& row : rows)
+            table.AddRow(Detail::FormatPerfRow(row, flags));
         table.Print(out);
     }
 } // namespace Dal::Examples

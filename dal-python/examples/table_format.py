@@ -37,14 +37,8 @@ def measure_median_ms(fn, *, warmup=1, rounds=5):
     return result, median(samples)
 
 
-def print_table(title, headers, rows, *, alignments=None, min_widths=None, banner=False):
-    text_rows = [[str(cell) for cell in row] if row is not None else None for row in rows]
+def _compute_widths(headers, text_rows, min_widths):
     ncols = len(headers)
-    if alignments is None:
-        alignments = ["<"] + [">"] * (ncols - 1)
-    if min_widths is None:
-        min_widths = [0] * ncols
-
     widths = [max(min_widths[j], len(headers[j])) for j in range(ncols)]
     for row in text_rows:
         if row is None:
@@ -53,80 +47,90 @@ def print_table(title, headers, rows, *, alignments=None, min_widths=None, banne
             raise ValueError(f"Row width {len(row)} does not match header width {ncols}")
         for j, cell in enumerate(row):
             widths[j] = max(widths[j], len(cell))
+    return widths
 
-    gutter = "  "
-    total_width = sum(widths) + len(gutter) * (ncols - 1)
+
+def _print_title(title, total_width, banner):
+    if not title:
+        return
+    if banner:
+        bwidth = max(total_width, len(title) + 4)
+        print("\n" + "=" * bwidth)
+        print(f"  {title}")
+        print("=" * bwidth + "\n")
+    else:
+        print(f"\n{title}")
+
+
+def _render_row(cells, alignments, widths, gutter="  "):
+    return gutter.join(f"{cell:{align}{width}}" for cell, align, width in zip(cells, alignments, widths))
+
+
+def print_table(title, headers, rows, *, alignments=None, min_widths=None, banner=False):
+    text_rows = [[str(cell) for cell in row] if row is not None else None for row in rows]
+    ncols = len(headers)
+    alignments = alignments if alignments is not None else ["<"] + [">"] * (ncols - 1)
+    min_widths = min_widths if min_widths is not None else [0] * ncols
+
+    widths = _compute_widths(headers, text_rows, min_widths)
+    total_width = sum(widths) + 2 * (ncols - 1)
     sep = "-" * total_width
 
-    def render(cells):
-        return gutter.join(f"{cell:{align}{width}}" for cell, align, width in zip(cells, alignments, widths))
-
-    if title:
-        if banner:
-            bwidth = max(total_width, len(title) + 4)
-            print("\n" + "=" * bwidth)
-            print(f"  {title}")
-            print("=" * bwidth + "\n")
-        else:
-            print(f"\n{title}")
-    print(render(headers))
+    _print_title(title, total_width, banner)
+    print(_render_row(headers, alignments, widths))
     print(sep)
     for row in text_rows:
-        if row is None:
-            print(sep)
-        else:
-            print(render(row))
+        print(sep if row is None else _render_row(row, alignments, widths))
     print(sep)
+
+
+def _normalize_perf_row(row):
+    if len(row) == 4:
+        stage, engine, workload, ms = row
+        return stage, engine or "", workload or "", ms, ""
+    if len(row) == 5:
+        stage, engine, workload, ms, note = row
+        return stage, engine or "", workload or "", ms, note or ""
+    raise ValueError("Performance row must have 4 or 5 elements")
+
+
+def _perf_columns(normalized):
+    has_engine = any(r[1] for r in normalized)
+    has_workload = any(r[2] for r in normalized)
+    has_note = any(r[4] for r in normalized)
+    specs = [("Stage", "<", 24)]
+    if has_engine:
+        specs.append(("Engine", "<", 10))
+    if has_workload:
+        specs.append(("Workload", ">", 14))
+    specs.append(("Elapsed (ms)", ">", 12))
+    if has_note:
+        specs.append(("Notes", "<", 12))
+    return (has_engine, has_workload, has_note), specs
+
+
+def _format_perf_cells(row, flags):
+    stage, engine, workload, ms, note = row
+    has_engine, has_workload, has_note = flags
+    cells = [stage]
+    if has_engine:
+        cells.append(engine or "-")
+    if has_workload:
+        cells.append(workload or "-")
+    cells.append(format_ms(ms))
+    if has_note:
+        cells.append(note or "-")
+    return cells
 
 
 def print_performance_table(rows, *, title="Performance summary"):
     """Print rows of (stage, engine, workload, elapsed_ms[, note]) in a fixed-width table."""
     if not rows:
         return
-    normalized = []
-    for row in rows:
-        if len(row) == 4:
-            stage, engine, workload, ms = row
-            note = ""
-        elif len(row) == 5:
-            stage, engine, workload, ms, note = row
-        else:
-            raise ValueError("Performance row must have 4 or 5 elements")
-        normalized.append((stage, engine or "", workload or "", ms, note or ""))
-
-    has_engine = any(r[1] for r in normalized)
-    has_workload = any(r[2] for r in normalized)
-    has_note = any(r[4] for r in normalized)
-
-    headers = ["Stage"]
-    aligns = ["<"]
-    mins = [24]
-    if has_engine:
-        headers.append("Engine")
-        aligns.append("<")
-        mins.append(10)
-    if has_workload:
-        headers.append("Workload")
-        aligns.append(">")
-        mins.append(14)
-    headers.append("Elapsed (ms)")
-    aligns.append(">")
-    mins.append(12)
-    if has_note:
-        headers.append("Notes")
-        aligns.append("<")
-        mins.append(12)
-
-    body = []
-    for stage, engine, workload, ms, note in normalized:
-        cells = [stage]
-        if has_engine:
-            cells.append(engine or "-")
-        if has_workload:
-            cells.append(workload or "-")
-        cells.append(format_ms(ms))
-        if has_note:
-            cells.append(note or "-")
-        body.append(cells)
-
+    normalized = [_normalize_perf_row(row) for row in rows]
+    flags, specs = _perf_columns(normalized)
+    headers = [s[0] for s in specs]
+    aligns = [s[1] for s in specs]
+    mins = [s[2] for s in specs]
+    body = [_format_perf_cells(row, flags) for row in normalized]
     print_table(title, headers, body, alignments=aligns, min_widths=mins)

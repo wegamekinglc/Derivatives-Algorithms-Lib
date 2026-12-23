@@ -1127,6 +1127,48 @@ TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
     }
 }
 
+namespace {
+    void VerifyLookup2DProbe(const std::vector<double>& xs,
+                             const std::vector<double>& ts,
+                             const std::vector<double>& tableVals,
+                             const std::array<double, 4>& xProbes,
+                             double tVal) {
+        const size_t rows = xs.size();
+        const size_t cols = ts.size();
+        Jit::Graph_ g{1 + rows * cols, 0};
+        const size_t tid = Jit::AddTable2D(&g, {1, rows, cols, xs, ts});
+        g.root_ = Jit::Lookup2D(g.Input(0), g.Literal(tVal), tid).slot_;
+        const auto kernel = Jit::Compile(g);
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t lane = 0; lane < 4; ++lane)
+            space[0][lane] = xProbes[lane];
+        for (size_t i = 0; i < tableVals.size(); ++i)
+            space[1 + i].fill(tableVals[i]);
+        kernel.Prepare(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.primalPacks_ + 1 + rows * cols].fill(1.0);
+        kernel.run_(space.data());
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto ref = EvalLookup2DAad(xs, ts, tableVals, xProbes[lane], tVal);
+            ASSERT_NEAR(space[kernel.payoff_][lane], ref.value_, 1e-13) << "t=" << tVal << " lane=" << lane;
+            for (size_t i = 0; i < ref.grad_.size(); ++i)
+                ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], 1e-13) << "t=" << tVal << " lane=" << lane << " i=" << i;
+        }
+    }
+
+    void VerifyLookup2DGrid(const std::vector<double>& xs, const std::vector<double>& ts, const std::vector<double>& tableVals) {
+        // Cover all regimes across 2 four-lane batches: left/right extrap, boundary knots, interior knots, and interior points.
+        const std::array<std::array<double, 4>, 2> xBatches{{
+            {xs.front() - 0.2, xs.front(), xs[2], xs[3] + 0.35 * (xs[4] - xs[3])},
+            {xs[1] + 0.1 * (xs[2] - xs[1]), xs[3], xs.back(), xs.back() + 0.25},
+        }};
+        const std::array<double, 4> tProbes{-0.1, 0.0, 0.65, 3.0};
+        for (const auto& xProbes : xBatches)
+            for (const double tVal : tProbes)
+                ASSERT_NO_FATAL_FAILURE(VerifyLookup2DProbe(xs, ts, tableVals, xProbes, tVal));
+    }
+} // namespace
+
 TEST(JitRecordTest, TestLookup2DForwardAndReverseMatchesPiecewiseLinear) {
     if (!Jit::Available())
         GTEST_SKIP();
@@ -1140,36 +1182,6 @@ TEST(JitRecordTest, TestLookup2DForwardAndReverseMatchesPiecewiseLinear) {
         for (size_t c = 0; c < cols; ++c)
             tableVals[r * cols + c] = 0.15 + 0.03 * static_cast<double>(r) + 0.015 * static_cast<double>(c) + 0.004 * static_cast<double>(r * c);
 
-    for (const auto& xs : {nonUniformXs, uniformXs}) {
-        // Cover all regimes across 2 four-lane batches: left/right extrap, boundary knots, interior knots, and interior points.
-        const std::array<std::array<double, 4>, 2> xBatches{{
-            {xs.front() - 0.2, xs.front(), xs[2], xs[3] + 0.35 * (xs[4] - xs[3])},
-            {xs[1] + 0.1 * (xs[2] - xs[1]), xs[3], xs.back(), xs.back() + 0.25},
-        }};
-        const std::array<double, 4> tProbes{-0.1, 0.0, 0.65, 3.0};
-        for (const auto& xProbes : xBatches) {
-            for (const double tVal : tProbes) {
-                Jit::Graph_ g{1 + rows * cols, 0};
-                const size_t tid = Jit::AddTable2D(&g, {1, rows, cols, xs, ts});
-                const auto y = Jit::Lookup2D(g.Input(0), g.Literal(tVal), tid);
-                g.root_ = y.slot_;
-                const auto kernel = Jit::Compile(g);
-                std::vector<Jit::Pack_> space(kernel.workspacePacks_);
-                for (size_t lane = 0; lane < 4; ++lane)
-                    space[0][lane] = xProbes[lane];
-                for (size_t i = 0; i < tableVals.size(); ++i)
-                    space[1 + i].fill(tableVals[i]);
-                kernel.Prepare(space.data());
-                kernel.ClearAdjoints(space.data());
-                space[kernel.primalPacks_ + 1 + rows * cols].fill(1.0);
-                kernel.run_(space.data());
-                for (size_t lane = 0; lane < 4; ++lane) {
-                    const auto ref = EvalLookup2DAad(xs, ts, tableVals, xProbes[lane], tVal);
-                    ASSERT_NEAR(space[kernel.payoff_][lane], ref.value_, 1e-13) << "t=" << tVal << " lane=" << lane;
-                    for (size_t i = 0; i < ref.grad_.size(); ++i)
-                        ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], 1e-13) << "t=" << tVal << " lane=" << lane << " i=" << i;
-                }
-            }
-        }
-    }
+    ASSERT_NO_FATAL_FAILURE(VerifyLookup2DGrid(nonUniformXs, ts, tableVals));
+    ASSERT_NO_FATAL_FAILURE(VerifyLookup2DGrid(uniformXs, ts, tableVals));
 }
