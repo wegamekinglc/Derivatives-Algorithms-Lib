@@ -1023,6 +1023,58 @@ TEST(JitRecordTest, TestLoopBlockGuardsTriggerExactFailureReason) {
     }
 }
 
+TEST(JitRecordTest, TestCompileForwardOmitsReverseAndUsesConstantLoopWorkspace) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 200;
+    Jit::Graph_ g{4, STEPS};
+    const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
+    const auto drift = rate - vol * vol * 0.5;
+    const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+    const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                       {Jit::Log(spot0).slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, MakeStepSchedule(STEPS), {}});
+    g.root_ = (out[2] * (out[1] / static_cast<double>(STEPS))).slot_;
+
+    const auto full = Jit::Compile(g);
+    const auto fwd = Jit::CompileForward(g);
+    ASSERT_TRUE(Jit::CompileForward(g).cacheHit_);
+    ASSERT_EQ(fwd.run_, nullptr);
+    ASSERT_EQ(fwd.reverse_, nullptr);
+    ASSERT_EQ(fwd.runBatch_, nullptr);
+    ASSERT_NE(fwd.forwardBatchSum_, nullptr);
+    ASSERT_LT(fwd.codeBytes_, full.codeBytes_);
+    ASSERT_LT(fwd.workspacePacks_ * 4U, full.workspacePacks_);
+
+    const std::vector<double> x{100.0, 0.22, 0.04, 150.0};
+    std::vector<Jit::Pack_> fullSpace(full.workspacePacks_);
+    std::vector<Jit::Pack_> fwdSpace(fwd.workspacePacks_);
+    for (size_t i = 0; i < 4; ++i) {
+        fullSpace[i].fill(x[i]);
+        fwdSpace[i].fill(x[i]);
+    }
+    std::vector<Jit::Pack_> normals;
+    std::array<std::vector<double>, 4> laneZ;
+    FillSyntheticLoopNormals(STEPS, &normals, &laneZ);
+
+    full.Prepare(fullSpace.data());
+    full.ClearAdjoints(fullSpace.data());
+    fullSpace[full.primalPacks_ + 4].fill(1.0);
+    Jit::Pack_ fullAcc{};
+    fullAcc.fill(0.0);
+    ASSERT_EQ(full.runBatch_(fullSpace.data(), normals.data(), 1, &fullAcc), 0U);
+
+    fwd.Prepare(fwdSpace.data());
+    Jit::Pack_ fwdAcc{};
+    fwdAcc.fill(0.0);
+    ASSERT_EQ(fwd.forwardBatchSum_(fwdSpace.data(), normals.data(), 1, &fwdAcc), 0U);
+    for (size_t lane = 0; lane < 4; ++lane)
+        ASSERT_NEAR(fwdAcc[lane], fullAcc[lane], 1e-12) << lane;
+
+    // Verify forwardBatchSum_ reports loop guard failure cleanly.
+    normals[40][1] = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_EQ(fwd.forwardBatchSum_(fwdSpace.data(), normals.data(), 1, &fwdAcc), 1U);
+}
+
 namespace {
     template <class T_> T_ EvalSecondOrderStressExpr(const std::vector<T_>& x, const T_& z) {
         const T_ a = x[0] * x[1] + Dal::exp(0.2 * x[2] + 0.1 * z);

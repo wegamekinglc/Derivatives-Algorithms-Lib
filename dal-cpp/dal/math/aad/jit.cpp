@@ -1738,7 +1738,7 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            Primals_(const Graph_& g, Guards_* guards, bool forceAllPath = false, bool enableFma = false)
+            Primals_(const Graph_& g, Guards_* guards, bool forceAllPath = false, bool forwardOnly = false, bool enableFma = false)
                 : use_(g.Slots()), address_(g.Slots(), NO_SLOT), fusedMul_(g.Slots(), NO_SLOT), fusedSkipped_(g.Slots(), false),
                   freg_(g.Slots(), NO_REG), count_(g.Inputs()) {
                 const size_t first = g.Inputs();
@@ -1758,7 +1758,7 @@ namespace Dal::AAD::Jit {
                 for (size_t k = 0; k < g.OutputCount(); ++k) {
                     const size_t out = g.OutputAt(k);
                     pinCaller(out);
-                    use_[out].reverse_ = use_[out].active_;
+                    use_[out].reverse_ = !forwardOnly && use_[out].active_;
                 }
                 guards->Visit(pinCaller);
                 PinLoopStepInputs(g, pinCaller);
@@ -1808,6 +1808,7 @@ namespace Dal::AAD::Jit {
             };
 
             size_t primalPacks_ = 0, payoff_ = 0, activeInputs_ = 0;
+            bool forwardOnly_ = false;
             bool fma_ = false;
             std::vector<size_t> outputs_;
             std::vector<size_t> outputSeeds_;
@@ -1838,6 +1839,7 @@ namespace Dal::AAD::Jit {
             size_t forwardOffset_ = 0;
             size_t reverseOffset_ = 0;
             size_t forwardBatchOffset_ = 0;
+            size_t forwardBatchSumOffset_ = 0;
             std::unordered_map<std::uint64_t, size_t> constIndex_;
             std::vector<std::pair<std::uint64_t, Xbyak::Label>> constPool_;
 
@@ -2439,7 +2441,8 @@ namespace Dal::AAD::Jit {
                 const size_t callId = g.nodes_[node.left_ - g.Inputs()].right_;
                 const auto& call = g.loopCalls_[callId];
                 const auto& cb = compiledBodies_[call.bodyId_];
-                const size_t finalOffset = loopTapeOffset_[callId] + call.steps_ * cb.framePacks_ + node.right_;
+                const size_t finalOffset =
+                    forwardOnly_ ? (loopTapeOffset_[callId] + node.right_) : (loopTapeOffset_[callId] + call.steps_ * cb.framePacks_ + node.right_);
                 const bool toFReg = plan.freg_[output] != Primals_::NO_REG;
                 const Xbyak::Ymm dst = toFReg ? FReg(plan.freg_[output]) : ymm0;
                 vmovapd(dst, Address(finalOffset));
@@ -3516,7 +3519,14 @@ namespace Dal::AAD::Jit {
                 }
                 if (!cb.guards_.Empty())
                     EmitLoopStepGuards(cb, failRet);
-                add(rbx, static_cast<std::int32_t>(cb.framePacks_ * sizeof(Pack_)));
+                if (forwardOnly_) {
+                    for (size_t k = 0; k < lb.carries_; ++k) {
+                        vmovapd(ymm0, ptr[rbx + (cb.framePacks_ + k) * sizeof(Pack_)]);
+                        vmovapd(ptr[rbx + k * sizeof(Pack_)], ymm0);
+                    }
+                } else {
+                    add(rbx, static_cast<std::int32_t>(cb.framePacks_ * sizeof(Pack_)));
+                }
                 if (lb.stepNormals_)
                     add(r12, static_cast<std::int32_t>(lb.stepNormals_ * sizeof(Pack_)));
                 if (lb.stepParams_)
@@ -3728,13 +3738,14 @@ namespace Dal::AAD::Jit {
                     cb.bodyActive_ = lb.body_.active_;
                     cb.needsOuter_ = lb.stepInputs_ > 0 || !lb.body_.tables_.empty();
                     cb.guards_ = lb.body_.guards_;
-                    const Primals_ bPlan(lb.body_, &cb.guards_, true, fma_);
+                    const Primals_ bPlan(lb.body_, &cb.guards_, true, forwardOnly_, fma_);
                     cb.framePacks_ = lb.carries_ + (bPlan.count_ - lb.body_.Inputs());
-                    cb.adjPacks_ = lb.body_.active_ + lb.carries_;
+                    cb.adjPacks_ = forwardOnly_ ? 0 : (lb.body_.active_ + lb.carries_);
                     loopMode_ = {true,          lb.invariants_,    lb.stepInputs_,   lb.carries_,        lb.stepParams_,
                                  lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_, bodyTableOffset_[b]};
                     EmitLoopForwardBody(lb, bPlan, &cb);
-                    EmitLoopReverseBody(lb, bPlan, &cb);
+                    if (!forwardOnly_)
+                        EmitLoopReverseBody(lb, bPlan, &cb);
                     loopMode_ = {};
                 }
             }
@@ -3761,9 +3772,10 @@ namespace Dal::AAD::Jit {
                     const auto& call = graph.loopCalls_[c];
                     const auto& cb = compiledBodies_[call.bodyId_];
                     loopCarrySeedOffset_[c] = cursor;
-                    cursor += cb.carries_;
+                    if (!forwardOnly_)
+                        cursor += cb.carries_;
                     loopTapeOffset_[c] = cursor;
-                    const size_t tapePacks = call.steps_ * cb.framePacks_ + cb.carries_;
+                    const size_t tapePacks = forwardOnly_ ? (cb.framePacks_ + cb.carries_) : (call.steps_ * cb.framePacks_ + cb.carries_);
                     Admit(cursor + tapePacks <= (size_t{1} << 25), "JIT workspace offset limit");
                     cursor += tapePacks;
                     if (!call.stepParams_.empty()) {
@@ -3986,6 +3998,37 @@ namespace Dal::AAD::Jit {
                 EmitEpilogue();
             }
 
+            void EmitForwardBatchSumEntry(const Graph_& graph, const Primals_& plan) {
+                forwardBatchSumOffset_ = getSize();
+                endbr64();
+                EmitBatchPrologue();
+                Xbyak::Label loop, done, fail;
+                xor_(r14d, r14d);
+                test(r13, r13);
+                jz(done, T_NEAR);
+
+                L(loop);
+                EmitBatchForward(graph, plan, &fail);
+                EmitBatchGuards(graph, plan, &fail);
+                for (size_t k = 0; k < graph.OutputCount(); ++k) {
+                    vmovapd(ymm0, ptr[r15 + k * sizeof(Pack_)]);
+                    vaddpd(ymm0, ymm0, PrimalAddress(static_cast<Slot_>(graph.OutputAt(k)), graph, plan, true));
+                    vmovapd(ptr[r15 + k * sizeof(Pack_)], ymm0);
+                }
+                if (graph.normals_)
+                    add(r12, static_cast<std::int32_t>(graph.normals_ * sizeof(Pack_)));
+                inc(r14);
+                cmp(r14, r13);
+                jb(loop, T_NEAR);
+
+                L(done);
+                xor_(eax, eax);
+                EmitEpilogue();
+
+                L(fail);
+                EmitBatchFailure(graph);
+            }
+
             void EmitBatchFailure(const Graph_& graph) {
                 if (graph.normals_) {
                     Xbyak::Label copyNormals;
@@ -4059,13 +4102,41 @@ namespace Dal::AAD::Jit {
                 EmitBatchReverse(raw, graph, plan);
             }
 
+            void EmitFullAadEntries(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
+                EmitReversePathSub(raw, graph, plan);
+                runOffset_ = getSize();
+                Xbyak::Label batchBody, batchLoop, batchDone, batchFail;
+                EmitSinglePackEntry(raw, graph, &batchBody);
+                batchOffset_ = getSize();
+                endbr64();
+                L(batchBody);
+                EmitBatchPrologue();
+                xor_(r14d, r14d);
+                test(r13, r13);
+                jz(batchDone, T_NEAR);
+                L(batchLoop);
+                EmitPathAndReverse(raw, graph, plan, &batchFail);
+                if (graph.normals_)
+                    add(r12, static_cast<std::int32_t>(graph.normals_ * sizeof(Pack_)));
+                inc(r14);
+                cmp(r14, r13);
+                jb(batchLoop, T_NEAR);
+                L(batchDone);
+                xor_(eax, eax);
+                EmitEpilogue();
+                L(batchFail);
+                EmitBatchFailure(graph);
+                EmitReverseEntry(raw, graph, plan);
+            }
+
         public:
-            explicit Code_(const Graph_& raw) : CodeGenerator(4096, Xbyak::AutoGrow), fma_(HasFma()) {
+            explicit Code_(const Graph_& raw, bool forwardOnly = false)
+                : CodeGenerator(4096, Xbyak::AutoGrow), forwardOnly_(forwardOnly), fma_(HasFma()) {
                 const Graph_ graph = Simplify(raw);
                 guards_ = graph.guards_;
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
-                const Primals_ plan(graph, &guards_, false, fma_);
+                const Primals_ plan(graph, &guards_, false, forwardOnly_, fma_);
                 activeInputs_ = graph.active_;
                 InitLookupTables(graph);
                 EmitPrepareEntry(graph, plan);
@@ -4081,41 +4152,16 @@ namespace Dal::AAD::Jit {
                     outputSeeds_.push_back(primalPacks_ + activeInputs_ + k);
                 }
                 payoff_ = outputs_.front();
-                workspacePacks_ = primalPacks_ + activeInputs_ + outCount;
+                workspacePacks_ = forwardOnly_ ? primalPacks_ : (primalPacks_ + activeInputs_ + outCount);
 
                 EmitForwardPathSub(graph, plan);
-                EmitReversePathSub(raw, graph, plan);
+                if (!forwardOnly_)
+                    EmitFullAadEntries(raw, graph, plan);
 
-                runOffset_ = getSize();
-                Xbyak::Label batchBody, batchLoop, batchDone, batchFail, forwardBatchBody;
-                EmitSinglePackEntry(raw, graph, &batchBody);
-
-                batchOffset_ = getSize();
-                endbr64();
-                L(batchBody);
-                EmitBatchPrologue();
-                xor_(r14d, r14d);
-                test(r13, r13);
-                jz(batchDone, T_NEAR);
-
-                L(batchLoop);
-                EmitPathAndReverse(raw, graph, plan, &batchFail);
-                if (graph.normals_)
-                    add(r12, static_cast<std::int32_t>(graph.normals_ * sizeof(Pack_)));
-                inc(r14);
-                cmp(r14, r13);
-                jb(batchLoop, T_NEAR);
-
-                L(batchDone);
-                xor_(eax, eax);
-                EmitEpilogue();
-
-                L(batchFail);
-                EmitBatchFailure(graph);
-
+                Xbyak::Label forwardBatchBody;
                 EmitForwardEntry(graph, &forwardBatchBody);
-                EmitReverseEntry(raw, graph, plan);
                 EmitForwardBatchEntry(graph, plan, &forwardBatchBody);
+                EmitForwardBatchSumEntry(graph, plan);
 
                 EmitConstPool();
                 EmitStepParamPool();
@@ -4126,11 +4172,12 @@ namespace Dal::AAD::Jit {
             [[nodiscard]] Kernel_ Kernel(const std::shared_ptr<const Code_>& owner, bool hit) const {
                 const auto base = getCode<std::uint8_t*>();
                 const auto prepare = hasPrepare_ ? getCode<Kernel_::Entry_>() : nullptr;
-                const auto run = reinterpret_cast<Kernel_::Entry_>(base + runOffset_);
+                const auto run = forwardOnly_ ? nullptr : reinterpret_cast<Kernel_::Entry_>(base + runOffset_);
                 const auto forward = reinterpret_cast<Kernel_::Entry_>(base + forwardOffset_);
-                const auto reverse = reinterpret_cast<Kernel_::Entry_>(base + reverseOffset_);
-                const auto runBatch = reinterpret_cast<Kernel_::BatchEntry_>(base + batchOffset_);
+                const auto reverse = forwardOnly_ ? nullptr : reinterpret_cast<Kernel_::Entry_>(base + reverseOffset_);
+                const auto runBatch = forwardOnly_ ? nullptr : reinterpret_cast<Kernel_::BatchEntry_>(base + batchOffset_);
                 const auto forwardBatch = reinterpret_cast<Kernel_::ForwardBatchEntry_>(base + forwardBatchOffset_);
+                const auto forwardBatchSum = reinterpret_cast<Kernel_::BatchEntry_>(base + forwardBatchSumOffset_);
                 return {owner,
                         prepare,
                         run,
@@ -4138,6 +4185,7 @@ namespace Dal::AAD::Jit {
                         reverse,
                         runBatch,
                         forwardBatch,
+                        forwardBatchSum,
                         getSize(),
                         workspacePacks_,
                         primalPacks_,
@@ -4277,7 +4325,7 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            Kernel_ GetOrCompile(const Graph_& graph) {
+            Kernel_ GetOrCompile(const Graph_& graph, bool forwardOnly = false) {
                 const std::uint64_t hash = HashGraph(graph);
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -4286,7 +4334,7 @@ namespace Dal::AAD::Jit {
                 }
                 std::shared_ptr<const Code_> compiled;
                 try {
-                    compiled = std::make_shared<Code_>(graph);
+                    compiled = std::make_shared<Code_>(graph, forwardOnly);
                 } catch (const Xbyak::Error&) {
                     throw Unsupported_{"Native code allocation or emission failed"};
                 }
@@ -4348,11 +4396,18 @@ namespace Dal::AAD::Jit {
     Kernel_ Compile(const Graph_& graph) {
         Admit(Available(), "AVX2 unavailable");
         static KernelCache_ cache;
-        return cache.GetOrCompile(graph);
+        return cache.GetOrCompile(graph, false);
+    }
+
+    Kernel_ CompileForward(const Graph_& graph) {
+        Admit(Available(), "AVX2 unavailable");
+        static KernelCache_ forwardCache;
+        return forwardCache.GetOrCompile(graph, true);
     }
 #else
     bool Available() { return false; }
     void Kernel_::Validate(const Pack_*, size_t) const { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ Compile(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
+    Kernel_ CompileForward(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
 #endif
 } // namespace Dal::AAD::Jit

@@ -960,6 +960,56 @@ TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet)
     ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"basket_asian_600", dates, events}, cbs, 16384U));
 }
 
+TEST(ScriptJitTest, TestPrimalDoubleSimulationMatchesTreeEvaluatorAcrossSharpBranchesAndModels) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto checkParity = [](const Script::ScriptProductData_& product, const Handle_<ModelData_>& model, int paths = 1027) {
+        Script::MonteCarloSettings_ treeSettings;
+        treeSettings.compiled_ = false;
+        Script::MonteCarloSettings_ compiledSettings;
+        compiledSettings.compiled_ = true;
+        const auto ref = Script::MCSimulation<double>(product, model, paths, Cases::Valuation(), treeSettings);
+        const auto jit = Script::MCSimulation<double>(product, model, paths, Cases::Valuation(), compiledSettings);
+        ASSERT_NEAR(jit.aggregated_, ref.aggregated_, std::max(1e-9, 1e-11 * std::abs(ref.aggregated_)));
+    };
+
+    const Handle_<ModelData_> bs(new BSModelData_("bs", 100.0, 0.22, 0.03, 0.01));
+    // Sharp 156W up-and-out call (hits looped forward-only JIT with sharp If + SupEqual).
+    const Date_ maturity3Y(TODAY.AddDays(3 * 365));
+    const Script::ScriptProductData_ sharpUoc(
+        "sharp_uoc_156w",
+        {Cell_("STRIKE"), Cell_("BARRIER"), Cell_(TODAY),
+         Cell_("START: " + Dal::Date::ToString(TODAY) + " END: " + Dal::Date::ToString(maturity3Y) + " FREQ: 1W"), Cell_(maturity3Y)},
+        {"110.0", "145.0", "alive = 1", "IF SPOT() >= BARRIER THEN alive = 0 END", "pay PAYS alive * MAX(SPOT() - STRIKE, 0.0)"});
+    ASSERT_NO_FATAL_FAILURE(checkParity(sharpUoc, bs));
+
+    // Sharp IfElse + And/Or/Not + Equal/Sup + ConstVar.
+    const Script::ScriptProductData_ sharpLogic(
+        "sharp_logic", {Cell_("LOW"), Cell_("HIGH"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"90.0", "120.0", "IF (SPOT() > LOW AND SPOT() != HIGH) OR SPOT() = LOW THEN tag = 2 ELSE tag = 1 END",
+         "pay PAYS tag * MAX(SPOT() - 100.0, 0.0)"});
+    ASSERT_NO_FATAL_FAILURE(checkParity(sharpLogic, bs));
+
+    // 2-asset CorrelatedBS basket Asian.
+    Dal::Matrix_<> corr(2, 2, 0.35);
+    corr(0, 0) = corr(1, 1) = 1.0;
+    const Handle_<ModelData_> cbs(
+        new Dal::CorrelatedBSModelData_("pair", {"EQ[A]", "EQ[B]"}, {100.0, 95.0}, {0.20, 0.26}, {0.01, 0.02}, 0.03, corr));
+    Dal::Vector_<Cell_> dates{Cell_("K")};
+    Dal::Vector_<String_> events{"97.0"};
+    for (int d = 1; d <= 12; ++d) {
+        dates.push_back(Cell_(TODAY.AddDays(d * 30)));
+        events.push_back(d < 12 ? String_("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B])))")
+                                : String_("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B]))) pay PAYS MAX(AVERAGE(avg) - K, 0.0)"));
+    }
+    ASSERT_NO_FATAL_FAILURE(checkParity({"sharp_basket_asian", dates, events}, cbs));
+
+    // Guarded untaken branch division-by-zero falls back cleanly without throwing.
+    const Script::ScriptProductData_ guardedBranch(
+        "guarded_branch", {Cell_(TODAY.AddDays(365))}, {"x = 0.0 IF SPOT() < 0.0 THEN y = 1.0 / x ELSE y = MAX(SPOT() - 100.0, 0.0) END pay PAYS y"});
+    ASSERT_NO_FATAL_FAILURE(checkParity(guardedBranch, bs, 257));
+}
+
 namespace {
     void CheckSecondOrderJitMatchesAadet(const Script::ScriptProductData_& product,
                                          const Handle_<ModelData_>& model,

@@ -928,6 +928,84 @@ namespace Dal::Script {
             else
                 THROW2("UnsupportedWeightedRisk: EXERCISE requires a separate weighted estimator", ScriptError_);
         }
+
+        struct AADBatchSettings_ {
+            const String_& rsg_;
+            bool useBb_;
+            int maxNestedIfs_;
+            double eps_;
+            size_t nPaths_;
+            size_t nParams_;
+            size_t nConstVars_;
+            size_t payoffIndex_;
+            String_ normalPrecision_ = "Default";
+            bool passiveConstants_ = false;
+        };
+
+        struct JitExercise_ {
+            const Vector_<ExerciseRegression_>& fits_;
+            const Vector_<size_t>& eventToExercise_;
+            Vector_<> widths_;
+            size_t offset_;
+        };
+
+        bool TryJit(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
+                    const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
+                    SimResults_* result, const JitExercise_* exercise = nullptr);
+
+        bool TryJitDouble(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
+                          const ModelData_* data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
+                          double* aggregated);
+
+        bool TryJitSecondOrder(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
+                               const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
+                               const std::vector<size_t>& secondOrderCols, SimResults_* result);
+
+        template <class P_, class O_>
+        bool TryDoubleScalarJit(const P_& product,
+                                const AAD::Model_<double>& mdl,
+                                const ModelData_* modelData,
+                                const ScriptCompiled_* compiledProduct,
+                                size_t nPaths,
+                                const String_& rsg,
+                                bool useBb,
+                                const O_& objective,
+                                typename O_::Result_* resultsOut) {
+            if constexpr (!std::is_same_v<O_, ScalarSimulationObjective_>) {
+                return false;
+            } else {
+                if (nPaths == 0 || compiledProduct == nullptr)
+                    return false;
+                const PreparedScript_* preparedPtr = nullptr;
+                const ScriptProduct_* rawProductPtr = nullptr;
+                if constexpr (std::is_base_of_v<PreparedScript_, P_>) {
+                    if (product.Simulation().aadEngine_ == "AADET")
+                        return false;
+                    preparedPtr = &product;
+                    rawProductPtr = &product.Product();
+                } else {
+                    if (DefaultAadEngine() == "AADET")
+                        return false;
+                    rawProductPtr = &product;
+                }
+                const ScriptProduct_& rawProduct = *rawProductPtr;
+                const AADBatchSettings_ jitSettings{rsg,
+                                                    useBb,
+                                                    -1,
+                                                    0.0,
+                                                    nPaths,
+                                                    mdl.Parameters().size(),
+                                                    rawProduct.ConstVarNames().size(),
+                                                    rawProduct.PayOffIdx(),
+                                                    NormalPrecision(product)};
+                double jitTotal = 0.0;
+                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal))
+                    return false;
+                *resultsOut = objective.MakeResult(Vector::Join(mdl.ParameterLabels(), product.ConstVarNames()));
+                resultsOut->aggregated_ = jitTotal;
+                return true;
+            }
+        }
     } // namespace Detail
 
     template <class T_>
@@ -950,7 +1028,8 @@ namespace Dal::Script {
                                                          bool useBb,
                                                          std::optional<bool> compiled,
                                                          bool initialized = false,
-                                                         const O_& objective = {}) {
+                                                         const O_& objective = {},
+                                                         const ModelData_* modelData = nullptr) {
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
         product.RequireExecutable();
         ValidateRNG(rsg);
@@ -977,6 +1056,14 @@ namespace Dal::Script {
             else {
                 compiledStorage = product.Compile(false);
                 compiledProduct = &*compiledStorage;
+            }
+        }
+
+        if (useCompiled) {
+            auto jitResults = objective.MakeResult(Vector_<String_>{});
+            if (Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &jitResults)) {
+                prepare.Finish();
+                return jitResults;
             }
         }
 
@@ -1054,8 +1141,10 @@ namespace Dal::Script {
                                    const String_& rsg,
                                    bool useBb,
                                    std::optional<bool> compiled,
-                                   bool initialized = false) {
-        return MCDoubleSimulationWithObjective(product, model, nPaths, rsg, useBb, compiled, initialized);
+                                   bool initialized = false,
+                                   const ModelData_* modelData = nullptr) {
+        return MCDoubleSimulationWithObjective(product, model, nPaths, rsg, useBb, compiled, initialized, Detail::ScalarSimulationObjective_{},
+                                               modelData);
     }
 
     template <>
@@ -1071,38 +1160,10 @@ namespace Dal::Script {
         product.RequireExecutable();
         auto model = CreateModel<double>(modelData);
         prepare.Finish();
-        return MCDoubleSimulation(product, model.get(), nPaths, rsg, useBb, compiled);
+        return MCDoubleSimulation(product, model.get(), nPaths, rsg, useBb, compiled, false, modelData.get());
     }
 
     namespace Detail {
-        struct AADBatchSettings_ {
-            const String_& rsg_;
-            bool useBb_;
-            int maxNestedIfs_;
-            double eps_;
-            size_t nPaths_;
-            size_t nParams_;
-            size_t nConstVars_;
-            size_t payoffIndex_;
-            String_ normalPrecision_ = "Default";
-            bool passiveConstants_ = false;
-        };
-
-        struct JitExercise_ {
-            const Vector_<ExerciseRegression_>& fits_;
-            const Vector_<size_t>& eventToExercise_;
-            Vector_<> widths_;
-            size_t offset_;
-        };
-
-        bool TryJit(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
-                    const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
-                    SimResults_* result, const JitExercise_* exercise = nullptr);
-
-        bool TryJitSecondOrder(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
-                               const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
-                               const std::vector<size_t>& secondOrderCols, SimResults_* result);
-
         template <class P_> bool RequestedPassiveConstants(const P_& product) {
             if constexpr (std::is_same_v<P_, PreparedScript_>)
                 return product.Simulation().usePassiveConstants_;
@@ -1690,7 +1751,7 @@ namespace Dal::Script {
         if (prepared.AllExpired())
             return SimResults_(Vector::Join(model->ParameterLabels(), prepared.Product().ConstVarNames()));
         prepare.Finish();
-        return MCDoubleSimulation(prepared, model.get(), nPaths, rsg, useBb, compiled);
+        return MCDoubleSimulation(prepared, model.get(), nPaths, rsg, useBb, compiled, false, modelData.get());
     }
 
     template <class T_>
@@ -1727,6 +1788,6 @@ namespace Dal::Script {
         } else {
             REQUIRE2(execution.secondOrderInputs_.empty(), "UnsupportedExecutionMode: second-order risk requires AAD evaluation", ScriptError_);
         }
-        return MCDoubleSimulation(prepared, model.get(), nPaths, execution.rsg_, execution.useBb_, execution.compiled_, true);
+        return MCDoubleSimulation(prepared, model.get(), nPaths, execution.rsg_, execution.useBb_, execution.compiled_, true, modelCopy.get());
     }
 } // namespace Dal::Script

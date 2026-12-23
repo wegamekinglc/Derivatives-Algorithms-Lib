@@ -76,13 +76,19 @@ namespace Dal::Script {
             enum class VecReduceMode_ : std::uint8_t { NONE, SUM, MIN, MAX };
 
             struct State_ {
-                Values_ vars_, stack_, vecAcc_;
+                Values_ vars_, stack_, boolStack_, vecAcc_;
                 std::vector<size_t> vecCount_;
                 std::vector<Values_> vectors_;
                 Scalar_ Pop() {
                     Admit(!stack_.empty(), "Missing script operand");
                     const auto value = stack_.back();
                     stack_.pop_back();
+                    return value;
+                }
+                Scalar_ PopBool() {
+                    Admit(!boolStack_.empty(), "Missing script boolean operand");
+                    const auto value = boolStack_.back();
+                    boolStack_.pop_back();
                     return value;
                 }
             };
@@ -414,9 +420,10 @@ namespace Dal::Script {
                     if (rates)
                         BuildRates(*rates, inputs, settings.nConstVars_);
                     else if (const auto* hybrid = data ? dynamic_cast<const HybridModelData_*>(data) : nullptr;
-                             prepared && hybrid && typeid(model) == typeid(AAD::HybridModel_<double>))
+                             hybrid && typeid(model) == typeid(AAD::HybridModel_<double>)) {
+                        Admit(prepared != nullptr, "Unprepared hybrid JIT");
                         BuildHybrid(*prepared, settings, model, *hybrid, constValues);
-                    else
+                    } else
                         BuildEquityPath(settings, model, data, times);
                 }
 
@@ -498,6 +505,69 @@ namespace Dal::Script {
                     features_.reserve(defs.size());
                     for (const auto& def : defs)
                         features_.push_back(ResolveFeature(def, state));
+                }
+
+                void MergeHardBranchVars(Scalar_ cond, const State_& yes, State_* state) const {
+                    Admit(yes.vecCount_ == state->vecCount_ && yes.vectors_.size() == state->vectors_.size(), "Conditional JIT vector append");
+                    for (size_t v = 0; v < yes.vectors_.size(); ++v)
+                        Admit(yes.vectors_[v].size() == state->vectors_[v].size(), "Conditional JIT vector append");
+                    for (size_t k = 0; k < state->vars_.size(); ++k)
+                        if (yes.vars_[k].slot_ != state->vars_[k].slot_)
+                            state->vars_[k] = Select(cond, yes.vars_[k], state->vars_[k]);
+                }
+
+                size_t HardBranch(size_t pc, bool hasElse, State_* state, size_t depth) {
+                    Admit(!exercise_ && depth < 16, "Unsupported JIT branch");
+                    const auto cond = state->PopBool();
+                    const size_t middle = static_cast<size_t>(ops_[pc + 1]);
+                    const size_t end = hasElse ? static_cast<size_t>(ops_[pc + 2]) : middle;
+                    const size_t bodyStart = pc + (hasElse ? 3U : 2U);
+                    Admit(bodyStart <= middle && middle <= end && end <= ops_.size(), "Unsupported branch layout");
+                    auto yes = *state;
+                    Lower(bodyStart, middle, &yes, depth + 1);
+                    if (hasElse)
+                        Lower(middle, end, state, depth + 1);
+                    MergeHardBranchVars(cond, yes, state);
+                    return end;
+                }
+
+                bool HardCompare(int op, State_* state) const {
+                    auto& bstack = state->boolStack_;
+                    if (op == Equal)
+                        bstack.push_back(CmpEq(state->Pop(), zero_));
+                    else if (op == Sup)
+                        bstack.push_back(CmpGt(state->Pop(), zero_));
+                    else if (op == SupEqual)
+                        bstack.push_back(CmpGe(state->Pop(), zero_));
+                    else if (op == True)
+                        bstack.push_back(CmpEq(zero_, zero_));
+                    else if (op == False)
+                        bstack.push_back(CmpNe(zero_, zero_));
+                    else
+                        return false;
+                    return true;
+                }
+
+                bool HardCondition(int op, State_* state) const {
+                    if (HardCompare(op, state))
+                        return true;
+                    auto& bstack = state->boolStack_;
+                    if (op == And) {
+                        const auto b = state->PopBool();
+                        bstack.back() = MaskAnd(bstack.back(), b);
+                        return true;
+                    }
+                    if (op == Or) {
+                        const auto b = state->PopBool();
+                        bstack.back() = MaskOr(bstack.back(), b);
+                        return true;
+                    }
+                    if (op == Not) {
+                        Admit(!bstack.empty(), "Missing script boolean operand");
+                        bstack.back() = MaskNot(bstack.back());
+                        return true;
+                    }
+                    return false;
                 }
 
                 size_t Branch(size_t pc, State_* state, size_t depth) {
@@ -835,40 +905,48 @@ namespace Dal::Script {
                     return false;
                 }
 
+                bool LowerValueOp(int op, Cursor_* cursor, State_* state) {
+                    return LoadOrAssign(op, cursor, state) || Arithmetic(op, cursor, state) || MathOp(op, cursor, state) ||
+                           ExtremaAndNegation(op, cursor, state) || HardCondition(op, state);
+                }
+
                 void Lower(size_t pc, size_t end, State_* state, size_t depth = 0) {
                     Cursor_ cursor{*this, pc, end};
                     while (cursor.pc_ < end) {
                         const int op = cursor.Next();
-                        if (LoadOrAssign(op, &cursor, state) || Arithmetic(op, &cursor, state) || MathOp(op, &cursor, state) ||
-                            ExtremaAndNegation(op, &cursor, state))
-                            continue;
-                        LowerControl(op, &cursor, state, depth);
+                        if (!LowerValueOp(op, &cursor, state))
+                            LowerControl(op, &cursor, state, depth);
                     }
-                    Admit(cursor.pc_ == end && state->stack_.empty(), "Unbalanced JIT event");
+                    Admit(cursor.pc_ == end && state->stack_.empty() && state->boolStack_.empty(), "Unbalanced JIT event");
                 }
 
-                void LowerControl(int op, Cursor_* cursor, State_* state, size_t depth) {
-                    if (Pay(op, cursor, state) || ExerciseOrDelay(op, cursor, state) || VectorOperation(op, cursor, state))
-                        return;
-                    switch (op) {
-                    case FuzzyIf:
+                bool LowerBranchControl(int op, Cursor_* cursor, State_* state, size_t depth) {
+                    if (op == If || op == IfElse) {
+                        cursor->pc_ = HardBranch(cursor->pc_ - 1, op == IfElse, state, depth);
+                        return true;
+                    }
+                    if (op == FuzzyIf) {
                         cursor->pc_ = Branch(cursor->pc_ - 1, state, depth);
-                        break;
-                    case ExactCompare: {
+                        return true;
+                    }
+                    if (op == ExactCompare) {
                         const int predicate = cursor->Next();
                         auto& x = state->stack_.back();
                         const auto mask = predicate == Equal ? CmpEq(x, zero_) : predicate == Sup ? CmpGt(x, zero_) : CmpGe(x, zero_);
                         x = Select(mask, one_, zero_);
-                        break;
+                        return true;
                     }
-                    case FuzzySub:
-                    case FuzzySubConst:
-                    case FuzzyConstSub:
+                    return false;
+                }
+
+                void LowerControl(int op, Cursor_* cursor, State_* state, size_t depth) {
+                    if (Pay(op, cursor, state) || ExerciseOrDelay(op, cursor, state) || VectorOperation(op, cursor, state) ||
+                        LowerBranchControl(op, cursor, state, depth))
+                        return;
+                    if (op == FuzzySub || op == FuzzySubConst || op == FuzzyConstSub)
                         Compare(op, cursor, state);
-                        break;
-                    default:
+                    else
                         Combine(op, state);
-                    }
                 }
             };
 
@@ -948,7 +1026,7 @@ namespace Dal::Script {
 
             void Record(const ScriptProduct_& product,
                         const PreparedScript_* prepared,
-                        const ModelData_& data,
+                        const ModelData_* data,
                         const ScriptCompiled_& program,
                         const AADBatchSettings_& settings,
                         const JitExercise_* exercise,
@@ -962,7 +1040,7 @@ namespace Dal::Script {
                 state.vectors_.resize(product.VectorValues().size());
                 Values_ pays, intrinsics, numeraires;
                 std::vector<Values_> features;
-                const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&data);
+                const auto* pair = data ? dynamic_cast<const CorrelatedBSModelData_*>(data) : nullptr;
                 const size_t constBase = graph.active_ - settings.nConstVars_;
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = prepared ? prepared->Plan().EventToSample()[i] : i;
@@ -1168,12 +1246,13 @@ namespace Dal::Script {
             }
 
             size_t FixedOperandCount(int op) {
-                static constexpr std::array<int, 24> ONE{
-                    LoadObservation, Const,      ConstVar,     Var,      Assign,        Pays,         AddConst,          SubConst,
-                    ConstSub,        MultiConst, DivConst,     ConstDiv, PowConst,      ConstPow,     Min2Const,         Max2Const,
-                    ConstMin2,       ConstMax2,  VectorAppend, LsmcPays, LsmcFuzzyPays, LsmcExercise, LsmcFuzzyExercise, ExactCompare};
-                static constexpr std::array<int, 8> TWO{AssignConst,   PaysConst,        MultiAddConst, PaysOn,
-                                                        LsmcPaysConst, LsmcFuzzyPaysConst, LsmcPaysOn,    LsmcFuzzyPaysOn};
+                static constexpr std::array<int, 25> ONE{
+                    LoadObservation, Const,        ConstVar,     Var,          Assign,       Pays,       AddConst,      SubConst,
+                    ConstSub,        MultiConst,   DivConst,     ConstDiv,     PowConst,     ConstPow,   Min2Const,     Max2Const,
+                    ConstMin2,       ConstMax2,    VectorAppend, LsmcPays,     LsmcFuzzyPays, LsmcExercise, LsmcFuzzyExercise, If,
+                    ExactCompare};
+                static constexpr std::array<int, 9> TWO{AssignConst,   PaysConst,          MultiAddConst, PaysOn,
+                                                        LsmcPaysConst, LsmcFuzzyPaysConst, LsmcPaysOn,    LsmcFuzzyPaysOn, IfElse};
                 static constexpr std::array<int, 3> THREE{PaysOnConst, LsmcPaysOnConst, LsmcFuzzyPaysOnConst};
                 static constexpr std::array<int, 3> FOUR{FuzzySub, FuzzySubConst, FuzzyConstSub};
                 if (ContainsOp(ONE, op))
@@ -1209,12 +1288,31 @@ namespace Dal::Script {
 
             bool AdvanceVectorScan(const Vector_<int>& ops,
                                    size_t* pc,
+                                   std::vector<size_t>* ifEnds,
                                    std::vector<bool>* disallowed,
                                    std::vector<VecReduceMode_>* modes,
                                    std::vector<bool>* conflict) {
+                while (!ifEnds->empty() && ifEnds->back() <= *pc)
+                    ifEnds->pop_back();
                 const int op = ops[(*pc)++];
                 if (op == VectorRead || op == VectorAssign)
                     return false;
+                if (op == If || op == IfElse) {
+                    const size_t n = op == If ? 1U : 2U;
+                    if (*pc + n > ops.size())
+                        return false;
+                    ifEnds->push_back(static_cast<size_t>(ops[*pc + n - 1]));
+                    *pc += n;
+                    return true;
+                }
+                if (op == VectorAppend && !ifEnds->empty()) {
+                    if (*pc >= ops.size())
+                        return false;
+                    const size_t idx = static_cast<size_t>(ops[(*pc)++]);
+                    if (idx < disallowed->size())
+                        (*disallowed)[idx] = true;
+                    return true;
+                }
                 if (op == VectorReduce) {
                     if (*pc + 5 > ops.size())
                         return false;
@@ -1235,8 +1333,9 @@ namespace Dal::Script {
                                   std::vector<VecReduceMode_>* modes,
                                   std::vector<bool>* conflict) {
                 size_t pc = 0;
+                std::vector<size_t> ifEnds;
                 while (pc < ops.size())
-                    if (!AdvanceVectorScan(ops, &pc, disallowed, modes, conflict))
+                    if (!AdvanceVectorScan(ops, &pc, &ifEnds, disallowed, modes, conflict))
                         return false;
                 return true;
             }
@@ -1276,15 +1375,16 @@ namespace Dal::Script {
             }
 
             bool IsLoopZeroArgOp(int op) {
-                static constexpr std::array<int, 14> OPS{Spot, Add,  Sub,  Multi, Div,    Pow,      Min2,
-                                                         Max2, FuzzyAnd, Sqrt, Log,   Exp, UMinus, FuzzyNot};
+                static constexpr std::array<int, 22> OPS{Spot,   Add,  Sub,   Multi,    Div,      Pow,   Min2,     Max2,
+                                                         FuzzyAnd, Sqrt, Log,   Exp,      UMinus,   FuzzyNot, Equal, Sup,
+                                                         SupEqual, And,  Or,    Not,      True,     False};
                 return ContainsOp(OPS, op);
             }
 
             bool IsLoopSimpleOneArgOp(int op) {
-                static constexpr std::array<int, 15> OPS{Const,      ConstVar,  Var,       Assign,    AddConst,
-                                                         SubConst,   ConstSub,  MultiConst, ConstDiv, PowConst,
-                                                         ConstPow,   Min2Const, Max2Const, ConstMin2, ConstMax2};
+                static constexpr std::array<int, 16> OPS{Const,      ConstVar,  Var,       Assign,    AddConst, SubConst,
+                                                         ConstSub,   MultiConst, ConstDiv,  PowConst,  ConstPow, Min2Const,
+                                                         Max2Const,  ConstMin2, ConstMax2, If};
                 return ContainsOp(OPS, op);
             }
 
@@ -1307,7 +1407,7 @@ namespace Dal::Script {
             }
 
             bool InspectLoopAssignOrPayOp(int op, const Vector_<int>& ops, size_t* pc, LoopStepInfo_* info) {
-                if (op == AssignConst || op == MultiAddConst)
+                if (op == AssignConst || op == MultiAddConst || op == IfElse)
                     return CopyLoopOperands(ops, 2, pc, info);
                 if (op == Pays || op == PaysConst) {
                     info->usesNumeraire_ = true;
@@ -2389,7 +2489,7 @@ namespace Dal::Script {
                 }
                 if (!looped) {
                     looped.emplace(*prepared, settings, model, &data, rates, inputs, product.ConstVarValues());
-                    Record(product, prepared, data, *program, settings, exercise, &*looped);
+                    Record(product, prepared, &data, *program, settings, exercise, &*looped);
                 }
                 const auto& path = *looped;
                 const auto& graph = path.graph_;
@@ -2578,7 +2678,7 @@ namespace Dal::Script {
                     looped = TryBuildEquityLoopPath(product, *prepared, model, data, *program, settings, true);
                 if (!looped) {
                     looped.emplace(prepared, times, settings, model, &data, nullptr, inputs, product.ConstVarValues());
-                    Record(product, prepared, data, *program, settings, nullptr, &*looped, true);
+                    Record(product, prepared, &data, *program, settings, nullptr, &*looped, true);
                 }
                 const auto tanGraph = BuildTangentGraph(looped->graph_, secondOrderCols);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
@@ -2913,7 +3013,115 @@ namespace Dal::Script {
                 *totalOut = sum;
                 return true;
             }
+            bool RunForwardSumBatch(size_t normals,
+                                    const Kernel_& kernel,
+                                    size_t maxTilePacks,
+                                    const PathBatch_& batch,
+                                    Random_* random,
+                                    Vector_<>* draws,
+                                    AAD::Jit::Pack_* space,
+                                    AAD::Jit::Pack_* normalsBuf,
+                                    double* sumOut) {
+                double sum = 0.0;
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                const size_t fullPacks = batch.pathCount_ / 4;
+                if (fullPacks > 0) {
+                    AAD::Jit::Pack_ acc{};
+                    acc.fill(0.0);
+                    for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                        const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                        FillNormalTile(normals, tilePacks, random, draws, normalsBuf);
+                        if (kernel.forwardBatchSum_(space, normalsBuf, tilePacks, &acc) != 0)
+                            return false;
+                    }
+                    for (size_t lane = 0; lane < 4; ++lane)
+                        sum += acc[lane];
+                }
+                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                    AAD::Jit::Pack_ tailAcc{};
+                    tailAcc.fill(0.0);
+                    FillTailPack(normals, tail, random, draws, normalsBuf);
+                    if (kernel.forwardBatchSum_(space, normalsBuf, 1, &tailAcc) != 0)
+                        return false;
+                    for (size_t lane = 0; lane < tail; ++lane)
+                        sum += tailAcc[lane];
+                }
+                *sumOut = sum;
+                return std::isfinite(sum);
+            }
+
+            bool EvaluateForwardSum(const Path_& path,
+                                    const Kernel_& kernel,
+                                    const AAD::Model_<double>& model,
+                                    const Vector_<>& inputs,
+                                    const AADBatchSettings_& settings,
+                                    double* totalOut) {
+                const auto& graph = path.graph_;
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
+                const ChunkPlan_ chunks(settings.nPaths_);
+                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), sizeof(double));
+                OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
+                std::atomic<bool> failed{false};
+                const auto worker = [&](const auto& run) {
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    Vector_<> draws(graph.normals_);
+                    std::vector<AAD::Jit::Pack_> space(kernel.workspacePacks_);
+                    std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        space[i].fill(inputs[i]);
+                    kernel.Prepare(space.data());
+                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
+                        if (failed.load(std::memory_order_relaxed))
+                            return;
+                        if (!RunForwardSumBatch(graph.normals_, kernel, maxTilePacks, batch, random.get(), &draws, space.data(),
+                                                normalsBuf.data(), value))
+                            failed.store(true, std::memory_order_relaxed);
+                    });
+                };
+                double sum = 0.0;
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](double partial) { sum += partial; });
+                if (failed.load(std::memory_order_relaxed))
+                    return false;
+                *totalOut = sum;
+                return true;
+            }
         } // namespace
+
+        bool TryJitDouble(const ScriptProduct_& product,
+                          const PreparedScript_* prepared,
+                          const AAD::Model_<double>& model,
+                          const ModelData_* data,
+                          const ScriptCompiled_* program,
+                          const AADBatchSettings_& settings,
+                          double* aggregated) {
+            using namespace AAD::Jit;
+            try {
+                Admit(JitAvailable() && program != nullptr && settings.nPaths_ > 0, "Forward JIT unavailable");
+                Admit(!AAD::ProfilingActive() && settings.rsg_ != "irn" && product.PastEvents().empty() && !product.ContainsExercise(),
+                      "Unsupported forward JIT request");
+                const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
+                auto inputs = BindCoefficients(rates, times.size());
+                std::optional<Path_> path;
+                if (!rates && prepared && data)
+                    path = TryBuildEquityLoopPath(product, *prepared, model, *data, *program, settings);
+                if (!path) {
+                    path.emplace(prepared, times, settings, model, data, rates, inputs, product.ConstVarValues());
+                    Record(product, prepared, data, *program, settings, nullptr, &*path);
+                }
+                const auto& graph = path->graph_;
+                const auto kernel = CompileForward(graph);
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
+                const size_t bytes =
+                    (kernel.workspacePacks_ + MaxTilePacks(graph.normals_) * std::max<size_t>(1, graph.normals_)) * sizeof(AAD::Jit::Pack_);
+                Admit(bytes * workers <= 64 * 1024 * 1024, "JIT forward memory limit");
+                AppendActiveInputs(model, rates, product.ConstVarValues(), graph.active_, &inputs);
+                return EvaluateForwardSum(*path, kernel, model, inputs, settings, aggregated);
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
 
         bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& req) {
             using namespace AAD::Jit;
@@ -2937,7 +3145,7 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
                 RecordLsmcTraining(req, settings, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = Compile(graph);
+                const auto kernel = CompileForward(graph);
                 const size_t outCount = graph.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(graph.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), std::max<size_t>(1, req.batchPlan_.BatchCount()));
@@ -2991,9 +3199,9 @@ namespace Dal::Script {
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&req.model_);
                 auto inputs = BindCoefficients(rates, req.prepared_.TimeLine().size());
                 Path_ path(req.prepared_, settings, req.model_, &req.modelData_, rates, inputs, consts);
-                Record(product, &req.prepared_, req.modelData_, *req.compiled_, settings, &req.exercise_, &path);
+                Record(product, &req.prepared_, &req.modelData_, *req.compiled_, settings, &req.exercise_, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = Compile(graph);
+                const auto kernel = CompileForward(graph);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const size_t bytes =
