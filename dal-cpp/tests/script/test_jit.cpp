@@ -1024,6 +1024,65 @@ TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet)
     ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"basket_asian_600", dates, events}, cbs, 16384U));
 }
 
+namespace {
+    Script::ScriptProductData_ MakeInlineBarrierProduct(int days, double barrier, double strike, double width) {
+        Dal::Vector_<Cell_> dates{Cell_(TODAY)};
+        Dal::Vector_<String_> events{"alive = 1"};
+        const String_ check = "IF SPOT() >= " + String_(std::to_string(barrier)) + ":" + String_(std::to_string(width)) + " THEN alive = 0 END";
+        for (int d = 1; d <= days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back(check);
+        }
+        events.back() += " pay PAYS alive * MAX(SPOT() - " + String_(std::to_string(strike)) + ", 0)";
+        return {"inline_barrier", dates, events};
+    }
+
+    void CheckCacheHitMatchesAadet(const Script::ScriptProductData_& product,
+                                   const Handle_<ModelData_>& model,
+                                   bool expectHit,
+                                   size_t paths = 515) {
+        const auto ref = Script::MCSimulation<Number_>(product, model, paths, Cases::Valuation(), Cases::Settings("AADET"));
+        const auto jit = Script::MCSimulation<Number_>(product, model, paths, Cases::Valuation(), Cases::Settings("JIT"));
+        ASSERT_NO_FATAL_FAILURE(Check(jit, ref, paths));
+        if (expectHit)
+            ASSERT_TRUE(jit.aad_.cacheHit_);
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestCrossTradeStrikeBarrierCouponParameterizationHitsCache) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const Handle_<ModelData_> bs(new BSModelData_("bs_param", 100.0, 0.22, 0.03, 0.01));
+
+    // 1. Inline strike & notional sweep on European call (including notional == 1.0).
+    const std::array<std::pair<double, double>, 5> calls{{{85.0, 1.5}, {95.0, 2.0}, {100.0, 1.0}, {105.0, 0.75}, {115.0, 3.25}}};
+    for (size_t i = 0; i < calls.size(); ++i) {
+        const String_ ev = "pay PAYS " + String_(std::to_string(calls[i].second)) + " * MAX(SPOT() - " +
+                           String_(std::to_string(calls[i].first)) + ", 0)";
+        const Script::ScriptProductData_ prd("call_param", {Cell_(TODAY.AddDays(365))}, {ev});
+        ASSERT_NO_FATAL_FAILURE(CheckCacheHitMatchesAadet(prd, bs, i > 0));
+    }
+
+    // 2. Unrolled (20D) and looped (260D LoopBlock) barrier sweep with varying barrier, strike, and smoothing width.
+    const std::array<std::array<double, 3>, 4> barriers{{{125.0, 95.0, 0.5}, {135.0, 100.0, 0.25}, {140.0, 105.0, 1.0}, {130.0, 90.0, 0.4}}};
+    for (const int days : {20, 260}) {
+        for (size_t i = 0; i < barriers.size(); ++i) {
+            const auto prd = MakeInlineBarrierProduct(days, barriers[i][0], barriers[i][1], barriers[i][2]);
+            ASSERT_NO_FATAL_FAILURE(CheckCacheHitMatchesAadet(prd, bs, i > 0));
+        }
+    }
+
+    // 3. GSR cap/floor sweep across strikes & notionals.
+    const auto gsr = Cases::Model("cap");
+    const std::array<std::pair<double, double>, 3> caps{{{0.020, 100.0}, {0.030, 250.0}, {0.045, 50.0}}};
+    for (size_t i = 0; i < caps.size(); ++i) {
+        const String_ ev = "pay PAYS " + String_(std::to_string(caps[i].second)) + " * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - " +
+                           String_(std::to_string(caps[i].first)) + ", 0)";
+        const Script::ScriptProductData_ prd("cap_param", {Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))}, {ev, ev});
+        ASSERT_NO_FATAL_FAILURE(CheckCacheHitMatchesAadet(prd, gsr, i > 0));
+    }
+}
+
 TEST(ScriptJitTest, TestPrimalDoubleSimulationMatchesTreeEvaluatorAcrossSharpBranchesAndModels) {
     if (!Script::JitAvailable())
         GTEST_SKIP();
