@@ -15,6 +15,7 @@
 #include <dal/indice/indexparse.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/marketivlocalvolmodel.hpp>
+#include <dal/script/detail/autosmoothing.hpp>
 #include <dal/script/detail/fixingpolicy.hpp>
 #include <dal/script/detail/simulationobserver.hpp>
 #include <dal/script/plannedpreparation.hpp>
@@ -117,19 +118,21 @@ namespace Dal::Script {
 
             void Collect(Node_& node, const Date_& date, size_t eventId, size_t statementId) {
                 const size_t nodeId = nodeId_++;
-                if (auto* fix = dynamic_cast<NodeFix_*>(&node))
-                    Add(*fix, date, {fix->source_, eventId, statementId, nodeId, fix->literal_.raw_, fix->fixingDate_, false});
-                if (auto* spot = dynamic_cast<NodeSpot_*>(&node)) {
+                const auto& kind = typeid(node);
+                if (kind == typeid(NodeFix_)) {
+                    auto& fix = static_cast<NodeFix_&>(node);
+                    Add(fix, date, {fix.source_, eventId, statementId, nodeId, fix.literal_.raw_, fix.fixingDate_, false});
+                } else if (kind == typeid(NodeSpot_)) {
+                    auto& spot = static_cast<NodeSpot_&>(node);
                     if (defaultIndex_) {
-                        NodeFix_ fix(IndexLiteral_{defaultOriginal_}, defaultIndex_, {}, spot->source_);
-                        Add(fix, date, {spot->source_, eventId, statementId, nodeId, defaultOriginal_, {}, true});
-                        spot->observationId_ = fix.observationId_;
+                        NodeFix_ fix(IndexLiteral_{defaultOriginal_}, defaultIndex_, {}, spot.source_);
+                        Add(fix, date, {spot.source_, eventId, statementId, nodeId, defaultOriginal_, {}, true});
+                        spot.observationId_ = fix.observationId_;
                     } else {
-                        unboundSpots_.push_back({spot->source_, eventId, statementId, nodeId, "SPOT()", {}, true});
+                        unboundSpots_.push_back({spot.source_, eventId, statementId, nodeId, "SPOT()", {}, true});
                     }
-                }
-                if (auto* pays = dynamic_cast<NodePays_*>(&node))
-                    CollectPayment(pays, date);
+                } else if (kind == typeid(NodePays_))
+                    CollectPayment(static_cast<NodePays_*>(&node), date);
                 for (const auto& child : node.arguments_)
                     Collect(*child, date, eventId, statementId);
             }
@@ -560,7 +563,8 @@ namespace Dal::Script {
             writable->InitializePastObservations(result->Plan());
             ConstProcessor_ constants(writable->VarNames().size(), result->plan_.get(), true);
             writable->Visit(constants, true, false);
-            // Retain parsed branches and continuous fuzzy kernels without tolerance-domain arithmetic.
+            if (result->Simulation().enableAad_ && result->Simulation().autoSmoothing_)
+                Detail::PrepareAutoSmoothing(&writable->pastEvents_, &writable->events_, writable->VarNames().size(), result->Simulation().smooth_);
             result->maxNestedIfs_ = writable->IFProcess();
             constants.StartFuture();
             writable->Visit(constants, false, true);

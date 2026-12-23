@@ -905,6 +905,13 @@ namespace Dal::Script {
                         cursor->pc_ = Branch(cursor->pc_ - 1, state, depth);
                         return true;
                     }
+                    if (op == ExactCompare) {
+                        const int predicate = cursor->Next();
+                        auto& x = state->stack_.back();
+                        const auto mask = predicate == Equal ? CmpEq(x, zero_) : predicate == Sup ? CmpGt(x, zero_) : CmpGe(x, zero_);
+                        x = Select(mask, one_, zero_);
+                        return true;
+                    }
                     return false;
                 }
 
@@ -1214,11 +1221,12 @@ namespace Dal::Script {
             }
 
             size_t FixedOperandCount(int op) {
-                static constexpr std::array<int, 24> ONE{
-                    LoadObservation, Const,       ConstVar,  Var,        Assign,   Pays,      AddConst, SubConst,
-                    ConstSub,        MultiConst,  DivConst,  ConstDiv,   PowConst, ConstPow,  Min2Const, Max2Const,
-                    ConstMin2,       ConstMax2,   VectorAppend, LsmcPays, LsmcFuzzyPays, LsmcExercise, LsmcFuzzyExercise, If};
-                static constexpr std::array<int, 9> TWO{AssignConst,   PaysConst,        MultiAddConst, PaysOn,
+                static constexpr std::array<int, 25> ONE{
+                    LoadObservation, Const,        ConstVar,     Var,          Assign,       Pays,       AddConst,      SubConst,
+                    ConstSub,        MultiConst,   DivConst,     ConstDiv,     PowConst,     ConstPow,   Min2Const,     Max2Const,
+                    ConstMin2,       ConstMax2,    VectorAppend, LsmcPays,     LsmcFuzzyPays, LsmcExercise, LsmcFuzzyExercise, If,
+                    ExactCompare};
+                static constexpr std::array<int, 9> TWO{AssignConst,   PaysConst,          MultiAddConst, PaysOn,
                                                         LsmcPaysConst, LsmcFuzzyPaysConst, LsmcPaysOn,    LsmcFuzzyPaysOn, IfElse};
                 static constexpr std::array<int, 3> THREE{PaysOnConst, LsmcPaysOnConst, LsmcFuzzyPaysOnConst};
                 static constexpr std::array<int, 3> FOUR{FuzzySub, FuzzySubConst, FuzzyConstSub};
@@ -1366,7 +1374,7 @@ namespace Dal::Script {
             bool InspectLoopSimpleOp(int op, const Vector_<int>& ops, const Vector_<>& constants, size_t* pc, LoopStepInfo_* info) {
                 if (IsLoopZeroArgOp(op))
                     return true;
-                if (IsLoopSimpleOneArgOp(op))
+                if (IsLoopSimpleOneArgOp(op) || op == ExactCompare)
                     return CopyLoopOperands(ops, 1, pc, info);
                 if (op == DivConst)
                     return *pc < ops.size() && constants[ops[*pc]] != 0.0 && CopyLoopOperands(ops, 1, pc, info);

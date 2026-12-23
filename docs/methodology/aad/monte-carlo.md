@@ -80,6 +80,11 @@ The adjoint differentiates that smoothed payoff. The smoothing width affects
 both the proximity to the original contract's sensitivities and the
 Monte Carlo sampling variability.
 
+With [automatic smoothing](../script_engine.md#automatic-smoothing), preparation
+distinguishes a digital jump from a continuous vanilla payoff written with
+`IF`. A binary state derived from a smoothed trigger can pass its weight to
+later decisions without a second transition.
+
 ## Related Risk Requests
 
 - [Scalar results and provenance](scalar-risk.md)
