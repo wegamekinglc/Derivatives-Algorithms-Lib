@@ -1481,3 +1481,61 @@ TEST(JitRecordTest, TestLookup2DForwardAndReverseMatchesPiecewiseLinear) {
     ASSERT_NO_FATAL_FAILURE(VerifyLookup2DGrid(nonUniformXs, ts, tableVals));
     ASSERT_NO_FATAL_FAILURE(VerifyLookup2DGrid(uniformXs, ts, tableVals));
 }
+
+namespace {
+    std::vector<double> MakeSampleLookup2DValues(size_t rows, size_t cols) {
+        std::vector<double> vals(rows * cols);
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t c = 0; c < cols; ++c)
+                vals[r * cols + c] = 0.18 + 0.025 * static_cast<double>(r) + 0.012 * static_cast<double>(c) + 0.003 * static_cast<double>(r * c);
+        return vals;
+    }
+
+    void CheckRecordedLookup2DProbes(const Jit::Kernel_& kernel,
+                                     const std::vector<double>& xs,
+                                     const std::vector<double>& ts,
+                                     const std::vector<double>& vals,
+                                     const std::array<double, 4>& probes,
+                                     double tVal) {
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t lane = 0; lane < 4; ++lane)
+            space[0][lane] = probes[lane];
+        for (size_t i = 0; i < vals.size(); ++i)
+            space[1 + i].fill(vals[i]);
+        kernel.Prepare(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.primalPacks_ + 1 + vals.size()].fill(1.0);
+        kernel.run_(space.data());
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto ref = EvalLookup2DAad(xs, ts, vals, probes[lane], tVal);
+            ASSERT_NEAR(space[kernel.payoff_][lane], ref.value_, 1e-13);
+            for (size_t i = 0; i < ref.grad_.size(); ++i)
+                ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], 1e-13);
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestRecordScopeLookup2DMatchesPiecewiseLinearAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> xs{-0.6, -0.1, 0.25, 0.85, 1.35};
+    const std::vector<double> ts{0.0, 0.4, 1.0, 2.0};
+    const auto vals = MakeSampleLookup2DValues(xs.size(), ts.size());
+
+    Jit::RecordScope_ rec;
+    const auto x = rec.MarkInput(0.1);
+    std::vector<Jit::RecordNumber_> grid;
+    grid.reserve(vals.size());
+    for (const double v : vals)
+        grid.push_back(rec.MarkInput(v));
+    size_t baseSlot = 0;
+    ASSERT_TRUE(rec.TryContiguousActiveBase(grid.size(), [&](size_t i) -> const Jit::RecordNumber_& { return grid[i]; }, &baseSlot));
+    ASSERT_EQ(baseSlot, 1U);
+    rec.MarkOutput(rec.RecordLookup2D(x, 0.7, baseSlot, xs.size(), ts.size(), xs, ts, 0.25));
+    const auto graph = rec.BuildGraph();
+    ASSERT_EQ(graph.tables_.size(), 1U);
+    ASSERT_LE(graph.nodes_.size(), 3U);
+
+    const auto kernel = Jit::Compile(graph);
+    ASSERT_NO_FATAL_FAILURE(CheckRecordedLookup2DProbes(kernel, xs, ts, vals, {-0.8, -0.1, 0.55, 1.6}, 0.7));
+}

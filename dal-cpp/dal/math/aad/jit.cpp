@@ -230,10 +230,10 @@ namespace Dal::AAD::Jit {
         template <bool SameCol_>
         DAL_JIT_TARGET_AVX2 DAL_JIT_ALWAYS_INLINE void EvalLookup2DForwardImpl(const Lookup2DRuntime_* rt,
                                                                                const Pack_* outerSpace,
-                                                                               const Pack_* xPack,
+                                                                               const double* xPack,
                                                                                size_t loCol,
                                                                                double wt,
-                                                                               Pack_* outPack) noexcept {
+                                                                               double* outPack) noexcept {
             const size_t rows = rt->rows_;
             const size_t cols = rt->cols_;
             const size_t base = rt->baseSlot_;
@@ -243,35 +243,35 @@ namespace Dal::AAD::Jit {
             const double x0 = rt->x0_, invUniformDx = rt->invUniformDx_;
             const double xMin = xs[0], xMax = xs[rows - 1];
             for (size_t lane = 0; lane < 4; ++lane) {
-                const double x = (*xPack)[lane];
+                const double x = xPack[lane];
                 if (!IsFiniteVex(x)) {
-                    (*outPack)[lane] = std::numeric_limits<double>::quiet_NaN();
+                    outPack[lane] = std::numeric_limits<double>::quiet_NaN();
                     continue;
                 }
                 if (rows == 1 || x <= xMin) {
-                    (*outPack)[lane] = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, 0, lane);
+                    outPack[lane] = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, 0, lane);
                     continue;
                 }
                 if (x >= xMax) {
-                    (*outPack)[lane] = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, rows - 1, lane);
+                    outPack[lane] = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, rows - 1, lane);
                     continue;
                 }
                 const size_t lo = FindLowerVex(xs, rows, x, uniformX, x0, invUniformDx);
                 const double wx = (x - xs[lo]) * invDx[lo];
                 const double v0 = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, lo, lane);
                 const double v1 = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, lo + 1, lane);
-                (*outPack)[lane] = v0 + wx * (v1 - v0);
+                outPack[lane] = v0 + wx * (v1 - v0);
             }
         }
 
         DAL_JIT_TARGET_AVX2 void EvalLookup2DForward(const Lookup2DRuntime_* rt,
                                                      const Pack_* outerSpace,
-                                                     const Pack_* xPack,
-                                                     const Pack_* tPack,
-                                                     Pack_* outPack) noexcept {
+                                                     const double* xPack,
+                                                     const double* tPack,
+                                                     double* outPack) noexcept {
             size_t loCol = 0, hiCol = 0;
             double wt = 0.0;
-            ResolveTimeBracketVex(*rt, (*tPack)[0], &loCol, &hiCol, &wt);
+            ResolveTimeBracketVex(*rt, tPack[0], &loCol, &hiCol, &wt);
             if (loCol == hiCol)
                 EvalLookup2DForwardImpl<true>(rt, outerSpace, xPack, loCol, wt, outPack);
             else
@@ -300,11 +300,11 @@ namespace Dal::AAD::Jit {
         template <bool SameCol_>
         DAL_JIT_TARGET_AVX2 DAL_JIT_ALWAYS_INLINE void EvalLookup2DReverseImpl(const Lookup2DRuntime_* rt,
                                                                                Pack_* outerSpace,
-                                                                               const Pack_* xPack,
-                                                                               const Pack_* adjOutPack,
+                                                                               const double* xPack,
+                                                                               const double* adjOutPack,
                                                                                size_t loCol,
                                                                                double wt,
-                                                                               Pack_* adjXPack) noexcept {
+                                                                               double* adjXPack) noexcept {
             const size_t rows = rt->rows_;
             const size_t cols = rt->cols_;
             const size_t base = rt->baseSlot_;
@@ -316,23 +316,23 @@ namespace Dal::AAD::Jit {
             const double xMin = xs[0], xMax = xs[rows - 1];
             const double oneMinusWt = 1.0 - wt;
             for (size_t lane = 0; lane < 4; ++lane) {
-                const double adj = (*adjOutPack)[lane];
+                const double adj = adjOutPack[lane];
                 if (adj == 0.0) {
-                    (*adjXPack)[lane] = 0.0;
+                    adjXPack[lane] = 0.0;
                     continue;
                 }
-                const double x = (*xPack)[lane];
+                const double x = xPack[lane];
                 if (!IsFiniteVex(x)) {
-                    (*adjXPack)[lane] = 0.0;
+                    adjXPack[lane] = 0.0;
                     continue;
                 }
                 if (rows == 1 || x <= xMin) {
-                    (*adjXPack)[lane] = 0.0;
+                    adjXPack[lane] = 0.0;
                     AddRowAdjVex<SameCol_>(outerSpace, adjBase, cols, loCol, oneMinusWt, wt, 0, lane, adj);
                     continue;
                 }
                 if (x >= xMax) {
-                    (*adjXPack)[lane] = 0.0;
+                    adjXPack[lane] = 0.0;
                     AddRowAdjVex<SameCol_>(outerSpace, adjBase, cols, loCol, oneMinusWt, wt, rows - 1, lane, adj);
                     continue;
                 }
@@ -340,7 +340,7 @@ namespace Dal::AAD::Jit {
                 const double wx = (x - xs[lo]) * invDx[lo];
                 const double v0 = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, lo, lane);
                 const double v1 = RowVolVex<SameCol_>(outerSpace, base, cols, loCol, wt, lo + 1, lane);
-                (*adjXPack)[lane] = adj * (v1 - v0) * invDx[lo];
+                adjXPack[lane] = adj * (v1 - v0) * invDx[lo];
                 AddRowAdjVex<SameCol_>(outerSpace, adjBase, cols, loCol, oneMinusWt, wt, lo, lane, adj * (1.0 - wx));
                 AddRowAdjVex<SameCol_>(outerSpace, adjBase, cols, loCol, oneMinusWt, wt, lo + 1, lane, adj * wx);
             }
@@ -348,21 +348,21 @@ namespace Dal::AAD::Jit {
 
         DAL_JIT_TARGET_AVX2 void EvalLookup2DReverse(const Lookup2DRuntime_* rt,
                                                      Pack_* outerSpace,
-                                                     const Pack_* xPack,
-                                                     const Pack_* tPack,
-                                                     const Pack_* adjOutPack,
-                                                     Pack_* adjXPack) noexcept {
-            const double a0 = (*adjOutPack)[0], a1 = (*adjOutPack)[1], a2 = (*adjOutPack)[2], a3 = (*adjOutPack)[3];
+                                                     const double* xPack,
+                                                     const double* tPack,
+                                                     const double* adjOutPack,
+                                                     double* adjXPack) noexcept {
+            const double a0 = adjOutPack[0], a1 = adjOutPack[1], a2 = adjOutPack[2], a3 = adjOutPack[3];
             if (a0 == 0.0 && a1 == 0.0 && a2 == 0.0 && a3 == 0.0) {
-                (*adjXPack)[0] = 0.0;
-                (*adjXPack)[1] = 0.0;
-                (*adjXPack)[2] = 0.0;
-                (*adjXPack)[3] = 0.0;
+                adjXPack[0] = 0.0;
+                adjXPack[1] = 0.0;
+                adjXPack[2] = 0.0;
+                adjXPack[3] = 0.0;
                 return;
             }
             size_t loCol = 0, hiCol = 0;
             double wt = 0.0;
-            ResolveTimeBracketVex(*rt, (*tPack)[0], &loCol, &hiCol, &wt);
+            ResolveTimeBracketVex(*rt, tPack[0], &loCol, &hiCol, &wt);
             if (loCol == hiCol)
                 EvalLookup2DReverseImpl<true>(rt, outerSpace, xPack, adjOutPack, loCol, wt, adjXPack);
             else
