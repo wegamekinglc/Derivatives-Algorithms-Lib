@@ -1042,6 +1042,48 @@ namespace {
         const T_ spec = Dal::NCDF(0.2 * x[1] + 0.1 * z[2]) + Dal::NPDF(0.2 * x[1] - 0.1 * z[3]) + Dal::erfc(0.15 * x[2] + 0.05 * z[0]);
         return acc + sq + aliased + sub1 + sub2 + expTerm + divDual + recip + spec;
     }
+    Jit::Graph_ BuildFmaStressGraph(const std::vector<double>& x, size_t nNorm) {
+        Jit::RecordScope_ scope;
+        std::vector<Jit::RecordNumber_> rx, rz;
+        rx.reserve(x.size());
+        rz.reserve(nNorm);
+        for (const double v : x)
+            rx.push_back(scope.MarkInput(v));
+        for (size_t i = 0; i < nNorm; ++i)
+            rz.push_back(scope.MarkInputNoDiff(0.0));
+        scope.MarkOutput(EvalFmaStressExpr(rx, rz));
+        return scope.BuildGraph();
+    }
+
+    void FillFmaStressNormals(size_t nNorm, std::vector<Jit::Pack_>* normals, std::array<std::vector<double>, 4>* laneZ) {
+        normals->assign(nNorm, Jit::Pack_{});
+        for (size_t lane = 0; lane < 4; ++lane) {
+            (*laneZ)[lane].resize(nNorm);
+            for (size_t k = 0; k < nNorm; ++k) {
+                const double val = 0.15 * std::sin(0.7 * static_cast<double>(k + 1) + 1.1 * static_cast<double>(lane));
+                (*normals)[k][lane] = val;
+                (*laneZ)[lane][k] = val;
+            }
+        }
+    }
+
+    void VerifyFmaStressLane(size_t lane,
+                             const std::vector<double>& x,
+                             const std::vector<double>& z,
+                             double actualValue,
+                             const Jit::Pack_* adjoints) {
+        const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) {
+            std::vector<AAD::Number_> zn;
+            zn.reserve(z.size());
+            for (const double v : z)
+                zn.emplace_back(v);
+            return EvalFmaStressExpr(in, zn);
+        });
+        ASSERT_NEAR(actualValue, ref.value_, 1e-11) << lane;
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(adjoints[i][lane], ref.grad_[i], std::max(1e-11, 1e-11 * std::abs(ref.grad_[i])))
+                << "lane=" << lane << " i=" << i;
+    }
 } // namespace
 
 TEST(JitRecordTest, TestForwardAndReverseFmaFusionMatchesAad) {
@@ -1053,31 +1095,13 @@ TEST(JitRecordTest, TestForwardAndReverseFmaFusionMatchesAad) {
     for (size_t i = 0; i < N_ACT; ++i)
         x[i] = 0.4 + 0.11 * static_cast<double>(i);
 
-    Jit::RecordScope_ scope;
-    std::vector<Jit::RecordNumber_> rx, rz;
-    rx.reserve(N_ACT);
-    rz.reserve(N_NORM);
-    for (size_t i = 0; i < N_ACT; ++i)
-        rx.push_back(scope.MarkInput(x[i]));
-    for (size_t i = 0; i < N_NORM; ++i)
-        rz.push_back(scope.MarkInputNoDiff(0.0));
-    scope.MarkOutput(EvalFmaStressExpr(rx, rz));
-    const auto graph = scope.BuildGraph();
-    const auto kernel = Jit::Compile(graph);
-
+    const auto kernel = Jit::Compile(BuildFmaStressGraph(x, N_NORM));
     std::vector<Jit::Pack_> space(kernel.workspacePacks_);
     for (size_t i = 0; i < N_ACT; ++i)
         space[i].fill(x[i]);
-    std::vector<Jit::Pack_> normals(N_NORM);
+    std::vector<Jit::Pack_> normals;
     std::array<std::vector<double>, 4> laneZ;
-    for (size_t lane = 0; lane < 4; ++lane) {
-        laneZ[lane].resize(N_NORM);
-        for (size_t k = 0; k < N_NORM; ++k) {
-            const double val = 0.15 * std::sin(0.7 * static_cast<double>(k + 1) + 1.1 * static_cast<double>(lane));
-            normals[k][lane] = val;
-            laneZ[lane][k] = val;
-        }
-    }
+    FillFmaStressNormals(N_NORM, &normals, &laneZ);
 
     kernel.Prepare(space.data());
     kernel.ClearAdjoints(space.data());
@@ -1086,17 +1110,6 @@ TEST(JitRecordTest, TestForwardAndReverseFmaFusionMatchesAad) {
     acc.fill(0.0);
     ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &acc), 0U);
 
-    for (size_t lane = 0; lane < 4; ++lane) {
-        const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) {
-            std::vector<AAD::Number_> zn;
-            zn.reserve(N_NORM);
-            for (const double v : laneZ[lane])
-                zn.emplace_back(v);
-            return EvalFmaStressExpr(in, zn);
-        });
-        ASSERT_NEAR(acc[lane], ref.value_, 1e-11) << lane;
-        for (size_t i = 0; i < N_ACT; ++i)
-            ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], std::max(1e-11, 1e-11 * std::abs(ref.grad_[i])))
-                << "lane=" << lane << " i=" << i;
-    }
+    for (size_t lane = 0; lane < 4; ++lane)
+        ASSERT_NO_FATAL_FAILURE(VerifyFmaStressLane(lane, x, laneZ[lane], acc[lane], space.data() + kernel.primalPacks_));
 }
