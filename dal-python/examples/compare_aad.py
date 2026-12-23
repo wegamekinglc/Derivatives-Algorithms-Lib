@@ -13,6 +13,8 @@ from statistics import median
 import sys
 from time import perf_counter_ns
 
+from table_format import format_ms, format_speedup, print_table
+
 
 EXAMPLES = Path(__file__).resolve().parent
 SUPPORTED = {
@@ -38,7 +40,7 @@ SUPPORTED = {
 }
 
 
-def first_order(label, product, model, paths, *, valuation=None, **options):
+def measure_first_order(label, product, model, paths, *, valuation=None, **options):
     import dal
 
     simulation = dal.MonteCarloSettings_(enable_aad=True, compiled=True, **options)
@@ -55,10 +57,26 @@ def first_order(label, product, model, paths, *, valuation=None, **options):
         check_values(values, result)
     if os.environ.get("DAL_EXAMPLE_COMPARE_AAD"):
         print("AAD_SAMPLE " + json.dumps([label, paths, values, samples], allow_nan=False))
-    else:
-        request = os.environ.get("DAL_AAD_ENGINE") or "JIT"
-        print(f"{label} | first order, paths={paths} PV={values['PV']:.9f} | {request} request, "
-              f"median {median(samples):.4f} ms (backend unreported)")
+    return values, median(samples)
+
+
+def print_first_order_table(rows, *, title="First-order Monte Carlo AAD performance"):
+    if os.environ.get("DAL_EXAMPLE_COMPARE_AAD") or not rows:
+        return
+    engine = os.environ.get("DAL_AAD_ENGINE") or "JIT"
+    print_table(
+        title,
+        ["Contract", "Paths", "PV", "Engine", "Median (ms)"],
+        [[label, f"{paths}", f"{values['PV']:.8f}", engine, format_ms(ms)] for label, paths, values, ms in rows],
+        alignments=["<", ">", ">", "<", ">"],
+        min_widths=[24, 8, 14, 8, 12],
+    )
+
+
+def first_order(label, product, model, paths, *, valuation=None, print_summary=True, **options):
+    values, med_ms = measure_first_order(label, product, model, paths, valuation=valuation, **options)
+    if print_summary:
+        print_first_order_table([(label, paths, values, med_ms)])
     return values
 
 
@@ -119,13 +137,21 @@ def main(args):
     if not reference or len(reference) != len(candidate):
         raise RuntimeError("Expected matching first-order example measurements")
     print("Requested engines only. The Python price map does not report execution or fallback.")
-    print(f"{'Contract':<46} {'Paths':>10} {'PV':>15} {'Max risk diff':>14} {'AADET (ms)':>14} {'JIT (ms)':>14}")
+    rows = []
     for (name, paths, a, times_a), (other, count, b, times_b) in zip(reference, candidate):
         if (name, paths) != (other, count):
             raise RuntimeError("Different contracts or path counts")
         difference = check_values(a, b)
-        print(f"{name:<46} {paths:>10} {a['PV']:>15.9f} {difference:>14.5g} "
-              f"{median(times_a):>14.4f} {median(times_b):>14.4f}")
+        med_a, med_b = median(times_a), median(times_b)
+        speedup = format_speedup(med_a / med_b) if med_b > 0 else "-"
+        rows.append([name, str(paths), f"{a['PV']:.9f}", speedup, f"{difference:.5g}", f"{med_a:.4f}", f"{med_b:.4f}"])
+    print_table(
+        "First-order AAD comparison (AADET vs JIT)",
+        ["Contract", "Paths", "PV", "AADET/JIT", "Max risk diff", "AADET (ms)", "JIT (ms)"],
+        rows,
+        alignments=["<", ">", ">", ">", ">", ">", ">"],
+        min_widths=[32, 8, 14, 10, 14, 12, 12],
+    )
 
 
 if __name__ == "__main__":

@@ -206,6 +206,7 @@ namespace Dal::AAD::Jit {
             void EmitLoopCall(const Node_& n) {
                 const auto& call = src_.loopCalls_[n.right_];
                 const auto& lb = *src_.loopBodies_[call.bodyId_];
+                Admit(lb.stepInputs_ == 0 && call.stepInputs_.empty() && lb.body_.tables_.empty(), "Unsupported tangent loop features");
                 std::vector<size_t> callInvs;
                 std::vector<std::vector<size_t>> invTanSlot;
                 CollectLoopInvariants(call, lb, &callInvs, &invTanSlot);
@@ -310,6 +311,7 @@ namespace Dal::AAD::Jit {
     Graph_ BuildTangentGraph(const Graph_& primal, const std::vector<size_t>& tangentInputs) {
         Admit(!tangentInputs.empty(), "Empty tangent direction list");
         Admit(primal.OutputCount() == 1, "Tangent graph requires single-output primal");
+        Admit(primal.tables_.empty(), "Unsupported tangent 2D lookup table");
         const size_t root = primal.OutputAt(0);
         Admit(root < primal.Slots(), "Invalid primal output");
         for (const size_t col : tangentInputs)

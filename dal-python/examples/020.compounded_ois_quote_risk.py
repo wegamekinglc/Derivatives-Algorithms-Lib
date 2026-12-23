@@ -4,6 +4,7 @@ import gc
 
 import dal
 from float_format import format_float
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 
 def require(condition, message):
@@ -32,16 +33,21 @@ def contract(mode):
     return instrument, prepared, geometry, market, valuation
 
 
-def run(mode):
+def run(mode, perf):
     instrument, prepared, geometry, market, valuation = contract(mode)
     audit = dal.CompoundedOis_Get_ObservationSchedule(prepared)
     require(len(audit) == 4 and len(audit[0]) == 22, "Expected three observations in a 22-column prepared audit")
-    print(f"\nObservation mode: {mode}\nFrozen schedule (zero-based rows, ACT/360 weights)")
-    print(f"{'Row':<8}{'Actual start':<16}{'Rate start':<16}{'Weight':>16}  Source key")
-    print("-" * 88)
-    for row in prepared.observation_schedule:
-        print(f"{row.row:<8}{str(row.accrual_start):<16}{str(row.rate_start):<16}"
-              f"{format_float(row.compounding_accrual, 10):>16}  {row.source_key}")
+    print(f"\nObservation mode: {mode}")
+    print_table(
+        "Frozen schedule (zero-based rows, ACT/360 weights)",
+        ["Row", "Actual start", "Rate start", "Weight", "Source key"],
+        [
+            [row.row, str(row.accrual_start), str(row.rate_start), format_float(row.compounding_accrual, 10), row.source_key]
+            for row in prepared.observation_schedule
+        ],
+        alignments=[">", "<", "<", ">", "<"],
+        min_widths=[4, 12, 12, 14, 28],
+    )
 
     def fit(quote):
         observation = dal.CalibrationObservation_New("par", instrument, "ParRate",
@@ -60,15 +66,23 @@ def run(mode):
                 "Expected a 26-column evaluated observation audit")
         return result.values[0]
 
-    spec, calibrated = fit(0.025)
+    (spec, calibrated), fit_ms = measure_median_ms(lambda: fit(0.025), warmup=1, rounds=3)
     results = []
+    risk_ms = 0.0
     for pv_only in (False, True):
         accuracy = dal.ScriptCurveQuoteRiskAccuracy_(residual_absolute_limits=[1e-12], min_reciprocal_condition=1e-10,
             response_backward_error_limit=1e-12, pv_only=pv_only)
         snapshot = dal.ScriptCurveQuoteRiskSnapshot_New(calibrated, accuracy)
         require(snapshot.risk_available and snapshot.mapping_available != pv_only,
                 "Quote-risk snapshot availability or mapping mode mismatch")
-        result = dal.CalibrationInstrument_ValueWithQuoteRisk(instrument, snapshot, spec)
+        if not pv_only:
+            result, risk_ms = measure_median_ms(
+                lambda: dal.CalibrationInstrument_ValueWithQuoteRisk(instrument, snapshot, spec),
+                warmup=1,
+                rounds=3,
+            )
+        else:
+            result = dal.CalibrationInstrument_ValueWithQuoteRisk(instrument, snapshot, spec)
         require(result.available, "Quote-risk valuation is unavailable")
         results.append(result)
     require(results[0].raw_sensitivity == results[1].raw_sensitivity, "Full and PV-only raw sensitivities differ")
@@ -81,27 +95,38 @@ def run(mode):
                 "Quote sensitivity differs from complete recalibration FD")
     require(results[0].dv01 == [value * 1e-4 for value in results[0].raw_sensitivity],
             "Signed DV01 must equal raw sensitivity times 1e-4")
-    print("\nEXACT calibration: q=0.025, fixed K=0.02, N=100 USD")
+    print("EXACT calibration: q=0.025, fixed K=0.02, N=100 USD")
     print(f"Fitted ParRate={format_float(calibrated.model_measures[0], 10)}  "
           f"residual={format_float(calibrated.raw_residuals[0])}  theta={format_float(calibrated.parameters[0], 10)}")
     rejected = dal.CalibrationInstrument_ValueWithQuoteRisk(instrument, snapshot, spec,
         request=dal.ScriptCurveQuoteRiskRequest_(live_quote_payoff=True))
     require(not rejected.available, "Live-quote payoff must be rejected")
     require(rejected.diagnostics[0].code == "ScriptCurveQuoteRiskLiveQuoteUnsupported", "Unexpected live-quote rejection diagnostic")
+    perf.append((f"{mode} calibration", current_aad_engine(), "1 OIS quote", fit_ms, "median of 3"))
+    perf.append((f"{mode} quote risk", current_aad_engine(), "1 OIS quote", risk_ms, "median of 3"))
     return results[0], rejected, reference
 
 
 def main():
+    perf = []
     for mode in ("None", "Lookback", "ObservationShift", "Lockout"):
-        result, rejected, reference = run(mode)
+        result, rejected, reference = run(mode, perf)
         gc.collect()
-        print("\nOwning results after calibration inputs leave scope")
-        print(f"{'PV (USD)':>18}{'Raw USD/decimal rate':>26}{'Signed DV01 USD/+1bp':>26}{'Recalibration FD':>24}")
-        print("-" * 94)
-        print(f"{format_float(result.pv, 10):>18}{format_float(result.raw_sensitivity[0], 10):>26}"
-              f"{format_float(result.dv01[0], 10):>26}{format_float(reference, 10):>24}")
+        print_table(
+            "Owning results after calibration inputs leave scope",
+            ["PV (USD)", "Raw USD/decimal rate", "Signed DV01 USD/+1bp", "Recalibration FD"],
+            [[
+                format_float(result.pv, 10),
+                format_float(result.raw_sensitivity[0], 10),
+                format_float(result.dv01[0], 10),
+                format_float(reference, 10),
+            ]],
+            alignments=[">", ">", ">", ">"],
+            min_widths=[16, 20, 20, 20],
+        )
         for diagnostic in rejected.diagnostics:
             print(f"{diagnostic.code} / {diagnostic.field} / {diagnostic.message}")
+    print_performance_table(perf)
 
 
 if __name__ == "__main__":

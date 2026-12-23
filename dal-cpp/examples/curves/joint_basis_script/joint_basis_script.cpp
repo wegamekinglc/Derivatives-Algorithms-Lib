@@ -2,15 +2,19 @@
 
 #include <array>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 #include <map>
+#include <string>
+#include <vector>
 
 #include <dal/curve/curveinstrumentcalibration.hpp>
 #include <dal/curve/curvescript.hpp>
 #include <dal/curve/jointcalibration.hpp>
 #include <dal/curve/quoteriskaggregation.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/platform/initall.hpp>
+
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -96,7 +100,6 @@ namespace {
         Script_ deposit_, swap_, basis_, trade_;
     };
 
-    // This market is triangular. The staged script fit starts only from quotes and archived instruments.
     CurveInstrumentCalibrationResult_ ScriptMeasures(const Scripts_& scripts, const Quotes_& quotes, bool derivatives = false) {
         CurveInstrumentCalibrationSpec_ spec;
         spec.geometry_.ccy_ = "AUD";
@@ -139,7 +142,7 @@ int main() {
     const auto spec = Calibration(quotes);
     JointMultiCurveCalibrationOptions_ options;
     options.computeEffJacobianInverse_ = true;
-    const auto fit = CalibrateJointMultiCurve(spec, options);
+    const auto [fit, jointMs] = Examples::TimedMedian([&] { return CalibrateJointMultiCurve(spec, options); }, 1, 3);
     REQUIRE(fit.jointMaxAbsResidual_ < spec.tolerance_ && fit.jacobianModeUsed_ == "ANALYTIC", "Joint fit failed");
     const auto& j = fit.jacobianAtSolution_;
     REQUIRE(j.Rows() == 3 && j.Cols() == 3 && std::abs(j(2, 1)) > .1 && std::abs(j(2, 2)) > .1, "Missing basis dependency");
@@ -148,7 +151,7 @@ int main() {
         BuildJointMultiCurveQuoteRiskProvenance(spec, fit, options, market, {"aud", {{"curve:0", "ois"}, {"curve:1", "six"}, {"curve:2", "three"}}});
     REQUIRE(provenance.Available(), provenance.Reason());
     const auto trade = Trade();
-    const auto risk = AggregateRatePortfolioQuoteRisk({trade}, market, {provenance});
+    const auto [risk, riskMs] = Examples::TimedMedian([&] { return AggregateRatePortfolioQuoteRisk({trade}, market, {provenance}); }, 1, 5);
     REQUIRE(risk.provenanceFailures_.empty() && risk.buckets_.size() == 3, "Incomplete quote risk");
     const auto& terms = std::get<BasisTradeTerms_>(trade.terms_);
     const BasisSwap_ swap(TODAY, TODAY, SIX_MONTHS, SPREAD, terms.spreadIndex_, terms.spreadLeg_, terms.referenceIndex_, terms.referenceLeg_);
@@ -159,15 +162,26 @@ int main() {
                            Reload(NewBasisSwapScriptInstrument(dynamic_cast<const BasisSwap_&>(instrument(2)), {"basis-1y", aud, "AUD.OIS"})),
                            Reload(NewBasisSwapScriptInstrument(swap, {"basis-6m", aud, "AUD.OIS", NOTIONAL}))};
     const auto native = PriceRateTrade(trade, market);
-    const auto script = ScriptMeasures(scripts, quotes, true);
+    const auto [script, scriptMs] = Examples::TimedOnce([&] { return ScriptMeasures(scripts, quotes, true); });
     REQUIRE(std::abs(script.modelMeasures_[0] - quotes[2]) < spec.tolerance_, "Script did not recover the basis quote");
     REQUIRE(std::abs(script.quoteJacobian_(0, 0) - j(2, 2)) < 1.e-10, "Script and joint 3M derivatives differ");
     const double price = script.modelMeasures_[1];
     REQUIRE(native.succeeded_ && std::abs(native.pv_ - price) < 1.e-7, "Script and native basis prices differ");
-    std::cout << std::fixed << std::setprecision(6) << "1Y basis derivatives vs log DF (OIS, 6M, 3M)   " << j(2, 0) << "  " << j(2, 1) << "  "
-              << j(2, 2) << "\n6M basis PV (AUD)    native " << native.pv_ << "    script " << price
-              << "\nDV01 (AUD/bp)             AAD     Script refit\n";
+
+    Examples::Table_ summary("Joint tenor-basis calibration & 6M basis PV (AUD)",
+                             {Examples::LeftCol("Metric", 34), Examples::RightCol("Value", 18)});
+    summary.AddRow({"d(1Y basis)/dlogDF (OIS)", Examples::FmtFixed(j(2, 0), 6)});
+    summary.AddRow({"d(1Y basis)/dlogDF (6M)", Examples::FmtFixed(j(2, 1), 6)});
+    summary.AddRow({"d(1Y basis)/dlogDF (3M)", Examples::FmtFixed(j(2, 2), 6)});
+    summary.AddRow({"6M basis PV native (AUD)", Examples::FmtFixed(native.pv_, 6)});
+    summary.AddRow({"6M basis PV script (AUD)", Examples::FmtFixed(price, 6)});
+    summary.Print(std::cout, true);
+
+    Examples::Table_ dv01Table("Quote DV01 comparison (AUD/bp)",
+                               {Examples::LeftCol("Curve", 12), Examples::RightCol("AAD DV01", 15), Examples::RightCol("Script refit", 15),
+                                Examples::RightCol("Abs diff", 12)});
     const std::map<String_, size_t> quoteIndex{{"curve:0", 0}, {"curve:1", 1}, {"curve:2", 2}};
+    Examples::ScopedClock_ refitClock;
     for (const auto& bucket : risk.buckets_) {
         const auto i = quoteIndex.at(bucket.residualBlock_);
         auto up = quotes, down = quotes;
@@ -179,8 +193,17 @@ int main() {
             return values.modelMeasures_[1];
         };
         const double refit = .5 * (reprice(up) - reprice(down));
-        std::cout << std::left << std::setw(16) << spec.curves_[i].curveName_ << std::right << std::setw(13) << bucket.dv01_ << std::setw(17) << refit
-                  << '\n';
+        dv01Table.AddRow({spec.curves_[i].curveName_.c_str(), Examples::FmtFixed(bucket.dv01_, 6), Examples::FmtFixed(refit, 6),
+                          Examples::FmtSci(std::abs(bucket.dv01_ - refit), 2)});
         REQUIRE(std::abs(bucket.dv01_ - refit) < 1.e-5, "Quote risk failed the independent script refit");
     }
+    const double refitMs = refitClock.ElapsedMs();
+    dv01Table.Print();
+
+    Examples::PrintPerformanceTable({{"Joint multi-curve calibration", AAD::CurrentEngine().c_str(), "3 curves (3x3)", jointMs, "median of 3"},
+                                     {"Portfolio quote DV01 (AAD)", AAD::CurrentEngine().c_str(), "3 buckets", riskMs, "median of 5"},
+                                     {"Staged script evaluation", AAD::CurrentEngine().c_str(), "3 stages", scriptMs, ""},
+                                     {"Staged script refit FD (6x)", AAD::CurrentEngine().c_str(), "3 quotes +/-1bp", refitMs,
+                                      Examples::FmtSpeedup(refitMs / riskMs) + " AAD speedup"}});
+    return 0;
 }
