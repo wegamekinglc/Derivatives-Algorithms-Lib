@@ -1288,6 +1288,7 @@ TEST(ScriptExerciseLSMCTest, TestZeroExerciseMatchesPlainProductBitwise) {
     const Vector_<String_> plainEvents{"pay PAYS 1.0", "pay PAYS 2.0"};
     const Vector_<String_> exerciseEvents{"pay PAYS 1.0", "pay PAYS 2.0\nEXERCISE 1000.0 IF spot() > 1.0e9"};
     MonteCarloSettings_ simulation;
+    simulation.aadEngine_ = "AADET";
     for (const size_t threads : {1, 4}) {
         pool.pool_->Start(threads, true);
         for (const bool compiled : {false, true}) {
@@ -1301,6 +1302,13 @@ TEST(ScriptExerciseLSMCTest, TestZeroExerciseMatchesPlainProductBitwise) {
             }
         }
     }
+    simulation.aadEngine_ = "JIT";
+    simulation.compiled_ = true;
+    const auto jitPlain =
+        MCSimulation<double>(ScriptProductData_("", dates, plainEvents), StandardModel(), 4096, ScriptValuationSettings_(), simulation);
+    const auto jitExercise =
+        MCSimulation<double>(ScriptProductData_("", dates, exerciseEvents), StandardModel(), 4096, ScriptValuationSettings_(), simulation);
+    ASSERT_NEAR(jitPlain.aggregated_ / 4096.0, jitExercise.aggregated_ / 4096.0, 1e-11);
 }
 
 //  ---------------------------------------------------------------------------

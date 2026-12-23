@@ -975,9 +975,13 @@ namespace Dal::Script {
                 const PreparedScript_* preparedPtr = nullptr;
                 const ScriptProduct_* rawProductPtr = nullptr;
                 if constexpr (std::is_base_of_v<PreparedScript_, P_>) {
+                    if (product.Simulation().aadEngine_ == "AADET")
+                        return false;
                     preparedPtr = &product;
                     rawProductPtr = &product.Product();
                 } else {
+                    if (DefaultAadEngine() == "AADET")
+                        return false;
                     rawProductPtr = &product;
                 }
                 const ScriptProduct_& rawProduct = *rawProductPtr;
