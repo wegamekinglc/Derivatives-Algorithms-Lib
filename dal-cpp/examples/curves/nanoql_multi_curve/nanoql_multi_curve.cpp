@@ -11,7 +11,8 @@
 #include <dal/curve/ycinstrument.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/platform/platform.hpp>
-#include <dal/utilities/timer.hpp>
+
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -181,32 +182,40 @@ int main() {
     const auto forward = Holidays::Adjust(conventions.calendar_, Date::AddMonths(spot, 12), conventions.following_);
 
     std::cout << "EUR multi-curve example, 2012-12-11, natural cubic log-DF interpolation\n";
-    const Timer_ timer;
-    const auto discount = BuildEstr(spot, conventions);
-    const auto projection = BuildEuribor(spot, conventions, discount, BASE_5Y_QUOTE);
-    const auto shockedProjection = BuildEuribor(spot, conventions, discount, SHOCKED_5Y_QUOTE);
+    Examples::ScopedClock_ totalClock;
+    const auto [discount, estrMs] = Examples::TimedOnce([&] { return BuildEstr(spot, conventions); });
+    const auto [projection, baseEuriborMs] = Examples::TimedOnce([&] { return BuildEuribor(spot, conventions, discount, BASE_5Y_QUOTE); });
+    const auto [shockedProjection, shockedEuriborMs] =
+        Examples::TimedOnce([&] { return BuildEuribor(spot, conventions, discount, SHOCKED_5Y_QUOTE); });
 
+    Examples::ScopedClock_ valClock;
     const auto baseSpot = Value(spot, conventions, discount, projection);
     const auto baseForward = Value(forward, conventions, discount, projection);
     const auto shockedSpot = Value(spot, conventions, discount, shockedProjection);
     const auto shockedForward = Value(forward, conventions, discount, shockedProjection);
-    const double elapsedMs = 0.001 * static_cast<double>(timer.Elapsed<>());
+    const double valMs = valClock.ElapsedMs();
+    const double elapsedMs = totalClock.ElapsedMs();
     REQUIRE(std::abs(baseSpot.fairRate_ - BASE_5Y_QUOTE) <= FIT_TOLERANCE, "Spot swap does not reprice the original 5Y quote");
     REQUIRE(std::abs(shockedSpot.fairRate_ - SHOCKED_5Y_QUOTE) <= FIT_TOLERANCE, "Spot swap does not reprice the shocked 5Y quote");
 
-    const auto print = [](const char* scenario, const SwapValue_& value, double referenceNpv, double referenceSpread, double referenceRate) {
-        std::cout << std::left << std::setw(20) << scenario << std::right << std::fixed << std::setprecision(2) << std::setw(15) << value.npv_
-                  << std::setw(15) << referenceNpv << std::setprecision(5) << std::setw(14) << 100.0 * value.fairSpread_ << std::setw(12)
-                  << 100.0 * value.fairRate_ << '\n';
+    Examples::Table_ table("EUR multi-curve swap valuation vs NanoQL reference",
+                           {Examples::LeftCol("5Y input / trade", 18), Examples::RightCol("DAL NPV (EUR)", 13),
+                            Examples::RightCol("NanoQL (EUR)", 12), Examples::RightCol("Spread (%)", 10), Examples::RightCol("Rate (%)", 10)});
+    const auto addRow = [&](const char* scenario, const SwapValue_& value, double referenceNpv, double referenceSpread, double referenceRate) {
+        table.AddRow({scenario, Examples::FmtFixed(value.npv_, 2), Examples::FmtFixed(referenceNpv, 2),
+                      Examples::FmtFixed(100.0 * value.fairSpread_, 5), Examples::FmtFixed(100.0 * value.fairRate_, 5)});
         REQUIRE(std::abs(value.npv_ - referenceNpv) < 0.005, String_(scenario) + " NPV differs from the published value at cent precision");
         REQUIRE(std::abs(value.fairSpread_ - referenceSpread) < 0.00005, String_(scenario) + " fair spread differs from the published value");
         REQUIRE(std::abs(value.fairRate_ - referenceRate) < 0.00005, String_(scenario) + " fair fixed rate differs from the published value");
     };
-    std::cout << "\n5Y input / trade      DAL NPV (EUR)   NanoQL (EUR)    Spread (%)    Rate (%)\n"
-              << "----------------------------------------------------------------------------\n";
-    print("0.762%  5Y spot", baseSpot, 3076.04, -0.0006, 0.0076);
-    print("0.762%  1Y x 5Y", baseForward, 19202.54, -0.0038, 0.0109);
-    print("0.900%  5Y spot", shockedSpot, 9922.71, -0.0020, 0.0090);
-    print("0.900%  1Y x 5Y", shockedForward, 19202.54, -0.0038, 0.0109);
-    std::cout << "\nCalibration and pricing time: " << std::fixed << std::setprecision(3) << elapsedMs << " ms\n";
+    addRow("0.762%  5Y spot", baseSpot, 3076.04, -0.0006, 0.0076);
+    addRow("0.762%  1Y x 5Y", baseForward, 19202.54, -0.0038, 0.0109);
+    addRow("0.900%  5Y spot", shockedSpot, 9922.71, -0.0020, 0.0090);
+    addRow("0.900%  1Y x 5Y", shockedForward, 19202.54, -0.0038, 0.0109);
+    table.Print();
+    Examples::PrintPerformanceTable({{"ESTR discount calibration", "Native C++", "30 quotes", estrMs, ""},
+                                     {"Euribor 6M base calibration", "Native C++", "36 quotes", baseEuriborMs, ""},
+                                     {"Euribor 6M shocked calibration", "Native C++", "36 quotes", shockedEuriborMs, ""},
+                                     {"4 swap valuations", "Native C++", "4 trades", valMs, ""}});
+    std::cout << "Calibration and pricing time: " << Examples::FmtMs(elapsedMs) << " ms\n";
 }

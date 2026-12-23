@@ -342,6 +342,7 @@ namespace Dal::AAD::Jit {
         Entry_ forward_, reverse_;
         BatchEntry_ runBatch_;
         ForwardBatchEntry_ forwardBatch_;
+        BatchEntry_ forwardBatchSum_;
         size_t codeBytes_, workspacePacks_, primalPacks_, payoff_;
         size_t activeInputs_;
         std::vector<size_t> outputs_;
@@ -374,4 +375,6 @@ namespace Dal::AAD::Jit {
 #endif
     [[nodiscard]] bool Available();
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
+    [[nodiscard]] Kernel_ CompileForward(const Graph_& graph);
+    [[nodiscard]] Graph_ BuildTangentGraph(const Graph_& primal, const std::vector<size_t>& tangentInputs);
 } // namespace Dal::AAD::Jit

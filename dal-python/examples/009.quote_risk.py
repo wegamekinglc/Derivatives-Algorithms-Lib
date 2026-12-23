@@ -3,6 +3,7 @@
 
 import dal
 from float_format import format_float
+from table_format import measure_median_ms, print_performance_table, print_table
 
 
 TODAY = dal.Date_(2025, 6, 20)
@@ -75,7 +76,7 @@ def main() -> int:
     """Run the supported single-curve provenance and aggregation workflow."""
     spec, maturities = make_spec()
     options = dal.CurveCalibrationOptions_()
-    calibrated = dal.CalibrateSingleCurve(spec, options)
+    calibrated, cal_ms = measure_median_ms(lambda: dal.CalibrateSingleCurve(spec, options), warmup=1, rounds=5)
     fixings = dal.MarketFixingSnapshot_New({})
     market = dal.RatePricingMarket_(
         valuation_time=dal.DateTime_(TODAY, 9, 0),
@@ -83,36 +84,57 @@ def main() -> int:
         curve_components={"discount": calibrated.curve_},
         fixings=fixings,
     )
-    provenance = dal.BuildSingleCurveQuoteRiskProvenance(
-        spec=spec,
-        result=calibrated,
-        options=options,
-        bound_market=market,
-        config=dal.RateQuoteRiskProvenanceConfig_(
-            calibration_id="usd-ois-calibration",
-            component_key_by_parameter_block={"usd_ois": "discount"},
+    provenance, prov_ms = measure_median_ms(
+        lambda: dal.BuildSingleCurveQuoteRiskProvenance(
+            spec=spec,
+            result=calibrated,
+            options=options,
+            bound_market=market,
+            config=dal.RateQuoteRiskProvenanceConfig_(
+                calibration_id="usd-ois-calibration",
+                component_key_by_parameter_block={"usd_ois": "discount"},
+            ),
         ),
+        warmup=1,
+        rounds=5,
     )
-    risk = dal.AggregateRatePortfolioQuoteRisk(
-        trades=[make_trade(maturities[0])],
-        market=market,
-        provenances=[provenance],
+    trade = make_trade(maturities[0])
+    risk, agg_ms = measure_median_ms(
+        lambda: dal.AggregateRatePortfolioQuoteRisk(
+            trades=[trade],
+            market=market,
+            provenances=[provenance],
+        ),
+        warmup=1,
+        rounds=5,
     )
 
     print(f"Axis fingerprint: {provenance.axis.fingerprint}")
     print(f"State fingerprint: {provenance.state.fingerprint}")
     print(f"Policy: {risk.policy}")
-    print("\n" + "=" * 70)
-    print("  Quote risk by market instrument")
-    print("=" * 70 + "\n")
-    print(f"{'Quote key':<34}{'Currency':<10}{'dPV/dDecimalQuote':>26}{'DV01':>22}")
-    print("-" * 92)
-    for bucket in risk.buckets:
-        print(
-            f"{str(bucket.quote_key):<34}{str(bucket.actual_pv_ccy):<10}"
-            f"{format_float(bucket.d_pv_d_decimal_quote, 6):>26}{format_float(bucket.dv01, 6):>22}"
-        )
-    print("-" * 92)
+    print_table(
+        "Quote risk by market instrument",
+        ["Quote key", "Currency", "dPV/dDecimalQuote", "DV01"],
+        [
+            [
+                str(bucket.quote_key),
+                str(bucket.actual_pv_ccy),
+                format_float(bucket.d_pv_d_decimal_quote, 6),
+                format_float(bucket.dv01, 6),
+            ]
+            for bucket in risk.buckets
+        ],
+        alignments=["<", "<", ">", ">"],
+        min_widths=[28, 8, 20, 16],
+        banner=True,
+    )
+    print_performance_table(
+        [
+            ("OIS curve calibration", "Native C++", "3 OIS swaps", cal_ms, "median of 5"),
+            ("Quote-risk provenance", "Native C++", "1 curve", prov_ms, "median of 5"),
+            ("Quote-risk aggregation", "Native C++", "1 trade, 3 buckets", agg_ms, "median of 5"),
+        ]
+    )
     return 0
 
 

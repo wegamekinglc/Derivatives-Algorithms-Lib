@@ -1,10 +1,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
-#include <optional>
 #include <string>
+#include <vector>
 
 #include <dal/platform/platform.hpp>
 
@@ -17,8 +16,8 @@
 #include <dal/script/settings.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
-#include <dal/utilities/timer.hpp>
 
+#include "../../exampletable.hpp"
 #include "../../mccomparison.hpp"
 
 using namespace Dal;
@@ -66,36 +65,15 @@ namespace {
         return std::exp(-inputs.rate_ * inputs.maturity_) * expectation;
     }
 
-    template <class T_> SimResults_ MonteCarlo(const ScriptProductData_& product, const BasketInputs_& inputs, size_t paths) {
+    template <class T_> SimResults_ MonteCarlo(const ScriptProductData_& product, const Handle_<ModelData_>& model, size_t paths) {
         MonteCarloSettings_ simulation;
         simulation.compiled_ = true;
         if constexpr (!std::is_same_v<T_, double>)
             simulation.secondOrderInputs_ = {"spot:EQ[AAA]", "spot:EQ[BBB]", "vol:EQ[AAA]"};
-        return MCSimulation<T_>(product, Model(inputs), paths, {}, simulation);
+        return MCSimulation<T_>(product, model, paths, {}, simulation);
     }
 
     double Price(const SimResults_& results, size_t paths) { return results.aggregated_ / static_cast<double>(paths); }
-
-    void PrintRow(double correlation,
-                  const std::string& method,
-                  const std::string& work,
-                  double pv,
-                  double reference,
-                  std::optional<double> deltaA,
-                  std::optional<double> deltaB,
-                  double milliseconds) {
-        std::cout << std::setw(8) << std::left << std::fixed << std::setprecision(2) << correlation << std::setw(18) << method << std::setw(14)
-                  << std::right << work << std::setprecision(6) << std::setw(14) << pv << std::setw(14) << pv - reference;
-        if (deltaA)
-            std::cout << std::setw(14) << *deltaA;
-        else
-            std::cout << std::setw(14) << "-";
-        if (deltaB)
-            std::cout << std::setw(14) << *deltaB;
-        else
-            std::cout << std::setw(14) << "-";
-        std::cout << std::setw(12) << std::setprecision(3) << milliseconds << '\n';
-    }
 } // namespace
 
 int main() {
@@ -106,7 +84,6 @@ int main() {
 
     BasketInputs_ inputs;
     inputs.maturity_ = (maturity - today) / DAYS_PER_YEAR;
-    // Named FIX observations read both assets from the same correlated path.
     const ScriptProductData_ product(
         "basket_call", {Cell_("STRIKE"), Cell_(maturity)},
         {String_(std::to_string(inputs.strike_).c_str()), "pay PAYS MAX(0.5 * FIX(EQ[AAA]) + 0.5 * FIX(EQ[BBB]) - STRIKE, 0)"});
@@ -115,16 +92,20 @@ int main() {
     constexpr double BUMP = 0.01;
     const std::array<double, 4> correlations = {-0.60, 0.00, 0.40, 0.80};
 
-    std::cout << "\nTwo-asset basket call: 0.5 * AAA + 0.5 * BBB, strike 110\n"
-              << "Sobol paths: " << N_PATHS << ", finite-difference spot bump: " << BUMP << '\n'
-              << std::setw(8) << std::left << "rho" << std::setw(18) << "Method" << std::setw(14) << std::right << "Work" << std::setw(14) << "PV"
-              << std::setw(14) << "PV - ref" << std::setw(14) << "dPV/dS_A" << std::setw(14) << "dPV/dS_B" << std::setw(12) << "Time (ms)" << '\n'
-              << std::string(108, '-') << '\n';
+    Examples::Table_ table("Two-asset basket call: 0.5 * AAA + 0.5 * BBB, strike 110 (" + std::to_string(N_PATHS) + " Sobol paths)",
+                           {Examples::RightCol("rho", 6), Examples::LeftCol("Method", 18), Examples::RightCol("PV", 11),
+                            Examples::RightCol("PV - ref", 11), Examples::RightCol("dPV/dS_A", 11), Examples::RightCol("dPV/dS_B", 11),
+                            Examples::RightCol("Gamma_A", 10), Examples::RightCol("Gamma_B", 10), Examples::RightCol("Volga_A", 10),
+                            Examples::RightCol("Time (ms)", 10)});
 
+    std::vector<Examples::FirstOrderComparison_> comparisons;
     double previousReference = -1.0;
-    for (const double correlation : correlations) {
+    for (size_t idx = 0; idx < correlations.size(); ++idx) {
+        const double correlation = correlations[idx];
         inputs.correlation_ = correlation;
-        Timer_ timer;
+        const auto model = Model(inputs);
+
+        Examples::ScopedClock_ clock;
         const double reference = ConditionalQuadrature(inputs, N_NODES);
         auto up = inputs;
         auto down = inputs;
@@ -135,21 +116,22 @@ int main() {
         up.spotB_ += BUMP;
         down.spotB_ -= BUMP;
         const double referenceDeltaB = (ConditionalQuadrature(up, N_NODES) - ConditionalQuadrature(down, N_NODES)) / (2.0 * BUMP);
-        const double referenceMs = timer.Elapsed<microseconds>() / 1000.0;
+        const double referenceMs = clock.ElapsedMs();
 
-        timer.Reset();
-        const auto plain = MonteCarlo<double>(product, inputs, N_PATHS);
-        const double plainMs = timer.Elapsed<microseconds>() / 1000.0;
+        const auto [plain, plainMs] = Examples::TimedMedian([&] { return MonteCarlo<double>(product, model, N_PATHS); }, 1, 3);
         const double plainPv = Price(plain, N_PATHS);
 
-        timer.Reset();
-        const auto aad = MonteCarlo<AAD::Number_>(product, inputs, N_PATHS);
-        const double aadMs = timer.Elapsed<microseconds>() / 1000.0;
+        const String_ label("Basket rho=" + Examples::FmtFixed(correlation, 2));
+        const auto firstOrder = Examples::MeasureFirstOrder(label, product, model, N_PATHS);
+        comparisons.push_back(firstOrder);
+
+        const auto [aad, aadMs] = Examples::TimedMedian([&] { return MonteCarlo<AAD::Number_>(product, model, N_PATHS); }, 1, 3);
         const double aadPv = Price(aad, N_PATHS);
         const double aadDeltaA = aad["spot:EQ[AAA]"];
         const double aadDeltaB = aad["spot:EQ[BBB]"];
         const double gammaA = aad.SecondOrder("spot:EQ[AAA]");
         const double gammaB = aad.SecondOrder("spot:EQ[BBB]");
+        const double volgaA = aad.SecondOrder("vol:EQ[AAA]");
         const std::array<double, 9> values = {reference, plainPv, aadPv, referenceDeltaA, referenceDeltaB, aadDeltaA, aadDeltaB, gammaA, gammaB};
         REQUIRE(std::all_of(values.begin(), values.end(), [](double value) { return std::isfinite(value); }), "basket call result must be finite");
         REQUIRE(reference > previousReference && std::abs(plainPv - reference) < 0.20 && std::abs(aadPv - plainPv) < 0.02 &&
@@ -157,17 +139,21 @@ int main() {
                 "basket call correlation sweep must agree with the independent reference");
         previousReference = reference;
 
-        PrintRow(correlation, "Cond. GH + Black", std::to_string(N_NODES) + " nodes", reference, reference, referenceDeltaA, referenceDeltaB,
-                 referenceMs);
-        PrintRow(correlation, "MC double", std::to_string(N_PATHS) + " paths", plainPv, reference, {}, {}, plainMs);
-        PrintRow(correlation, "MC AAD + d2", std::to_string(N_PATHS) + " paths", aadPv, reference, aadDeltaA, aadDeltaB, aadMs);
-        std::cout << std::setw(18) << std::left << "  Second order" << std::right << "  Gamma_A=" << gammaA << ", Gamma_B=" << gammaB
-                  << ", Volga_A=" << aad.SecondOrder("vol:EQ[AAA]") << '\n';
-        Examples::CompareFirstOrder("Basket call", product, Model(inputs), N_PATHS);
-        std::cout << std::string(108, '-') << '\n';
+        if (idx > 0)
+            table.AddDivider();
+        const std::string rhoStr = Examples::FmtFixed(correlation, 2);
+        table.AddRow({rhoStr, "Cond. GH + Black", Examples::FmtFixed(reference, 6), Examples::FmtFixed(0.0, 6),
+                      Examples::FmtFixed(referenceDeltaA, 6), Examples::FmtFixed(referenceDeltaB, 6), "-", "-", "-", Examples::FmtMs(referenceMs)});
+        table.AddRow({rhoStr, "MC double", Examples::FmtFixed(plainPv, 6), Examples::FmtSignedFixed(plainPv - reference, 6), "-", "-", "-", "-", "-",
+                      Examples::FmtMs(plainMs)});
+        table.AddRow({rhoStr, "MC AAD (1st JIT)", Examples::FmtFixed(firstOrder.pv_, 6), Examples::FmtSignedFixed(firstOrder.pv_ - reference, 6),
+                      Examples::FmtFixed(firstOrder.result_["spot:EQ[AAA]"], 6), Examples::FmtFixed(firstOrder.result_["spot:EQ[BBB]"], 6), "-", "-",
+                      "-", Examples::FmtMs(firstOrder.jitMs_)});
+        table.AddRow({rhoStr, "MC AAD + d2", Examples::FmtFixed(aadPv, 6), Examples::FmtSignedFixed(aadPv - reference, 6),
+                      Examples::FmtFixed(aadDeltaA, 6), Examples::FmtFixed(aadDeltaB, 6), Examples::FmtFixed(gammaA, 6),
+                      Examples::FmtFixed(gammaB, 6), Examples::FmtFixed(volgaA, 6), Examples::FmtMs(aadMs)});
     }
-    std::cout << "Reference: condition on AAA, then apply the Black call formula and normal quadrature.\n"
-              << "The AAD row uses named selections for both spot Gammas and the first asset's Volga.\n"
-              << "Times include each row's PV and requested risks.\n";
+    table.Print(std::cout, true);
+    Examples::PrintFirstOrderComparisonTable(comparisons);
     return 0;
 }
