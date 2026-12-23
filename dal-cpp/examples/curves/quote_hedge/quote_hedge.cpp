@@ -5,10 +5,11 @@
 #include <iostream>
 
 #include <dal/curve/eventcalibration.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/risk/quotehedge.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 #include "../meetingmarket.hpp"
 
 using namespace Dal;
@@ -67,8 +68,9 @@ namespace {
     }
 
     void Show(const PreparedEventCalibration_& plan, const QuoteDv01_<>& initial, const QuoteHedgeResult_<>& hedge) {
-        std::cout << "\nQuote       Before (USD/bp)     After (USD/bp)      Bump and refit\n"
-                     "------------------------------------------------------------------\n";
+        Examples::Table_ table("Quote DV01 before/after constrained hedge vs bump-and-refit",
+                               {Examples::LeftCol("Quote", 8), Examples::RightCol("Before (USD/bp)", 16), Examples::RightCol("After (USD/bp)", 16),
+                                Examples::RightCol("Bump and refit", 16)});
         for (size_t i = 0; i < QUOTES.size(); ++i) {
             auto up = QUOTES, down = QUOTES;
             up[i] += 1.e-6;
@@ -76,9 +78,9 @@ namespace {
             const double fd = 50. * (Value(plan, up, hedge) - Value(plan, down, hedge));
             const double after = hedge.residual_.dv01_[i];
             REQUIRE(std::abs(fd - after) < 1.e-6, "Hedged DV01 does not match full refit");
-            std::cout << std::left << std::setw(9) << initial.quotes_[i].c_str() << std::right << std::setw(18) << ExampleFloat(initial.dv01_[i], 6)
-                      << std::setw(19) << ExampleFloat(after, 6) << std::setw(20) << ExampleFloat(fd, 6) << '\n';
+            table.AddRow({initial.quotes_[i].c_str(), ExampleFloat(initial.dv01_[i], 6), ExampleFloat(after, 6), ExampleFloat(fd, 6)});
         }
+        table.Print();
     }
 
     QuoteHedgeResult_<> Run(const PreparedEventCalibration_& plan, bool compiled) {
@@ -90,12 +92,13 @@ namespace {
         hedges[1].lower_ = -.60;
         const auto limited = HedgeQuoteRisk(risk, hedges, Weights());
         if (compiled) {
-            std::cout << "Instrument    Unconstrained    B limited to -0.60 or more\n"
-                         "---------------------------------------------------------\n";
+            Examples::Table_ table("Optimal quote hedge ratios",
+                                   {Examples::LeftCol("Instrument", 10), Examples::RightCol("Unconstrained", 14),
+                                    Examples::RightCol("B limited >= -0.60", 18)});
             for (size_t i = 0; i < hedges.size(); ++i)
-                std::cout << std::left << std::setw(11) << hedges[i].id_.c_str() << std::right << std::setw(16)
-                          << ExampleFloat(free.positions_[i].quantity_, 6) << std::setw(30) << ExampleFloat(limited.positions_[i].quantity_, 6)
-                          << '\n';
+                table.AddRow({hedges[i].id_.c_str(), ExampleFloat(free.positions_[i].quantity_, 6),
+                              ExampleFloat(limited.positions_[i].quantity_, 6)});
+            table.Print();
             Show(plan, risk, limited);
         }
         REQUIRE(limited.positions_[1].atLower_, "Expected a binding quantity limit");
@@ -107,9 +110,24 @@ namespace {
 int main() {
     RegisterAll_::Init();
     const PreparedEventCalibration_ plan(DISCOUNT, SPREAD, PERIODS);
-    const auto interpreted = Run(plan, false);
-    const auto compiled = Run(plan, true);
+    const auto [interpreted, interpMs] = Examples::TimedMedian([&] { return Run(plan, false); }, 1, 3);
+    const auto [compiled, compMs] = Examples::TimedOnce([&] { return Run(plan, true); });
+    const double compSteadyMs = Examples::MeasureMedianMs(
+        [&] {
+            const auto fit = plan.Fit(QUOTES);
+            const auto book = Market(fit.discount_, fit.spread_);
+            const auto risk = Risk(plan, book, COUPON, true);
+            Vector_<QuoteHedge_<>> hedges{{"A", Risk(plan, book, FIRST, true)}, {"B", Risk(plan, book, SECOND, true)}};
+            hedges[1].lower_ = -.60;
+            const auto limited = HedgeQuoteRisk(risk, hedges, Weights());
+            REQUIRE(limited.positions_[1].atLower_, "Expected a binding quantity limit");
+        },
+        1, 3);
     REQUIRE(std::abs(compiled.objective_ - interpreted.objective_) < 1.e-8, "Script hedge objective mismatch");
     for (size_t i = 0; i < compiled.positions_.size(); ++i)
         REQUIRE(std::abs(compiled.positions_[i].quantity_ - interpreted.positions_[i].quantity_) < 1.e-10, "Script hedge quantity mismatch");
+    Examples::PrintPerformanceTable({{"Quote hedge (interpreted script AAD)", AAD::CurrentEngine().c_str(), "5 quotes, 2 hedges", interpMs,
+                                      "median of 3"},
+                                     {"Quote hedge (compiled script AAD)", AAD::CurrentEngine().c_str(), "5 quotes, 2 hedges", compSteadyMs,
+                                      "median of 3 (" + Examples::FmtMs(compMs) + " ms with FD check)"}});
 }

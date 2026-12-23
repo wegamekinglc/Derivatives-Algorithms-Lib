@@ -13,6 +13,7 @@
 #include <dal/curve/piecewiselinear.hpp>
 #include <dal/curve/ycimp.hpp>
 #include <dal/curve/ycinstrument.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/storage/globals.hpp>
 #include <dal/time/date.hpp>
@@ -21,9 +22,8 @@
 #include <dal/time/periodlength.hpp>
 #include <dal/time/schedules.hpp>
 #include <dal/utilities/exceptions.hpp>
-#include <dal/utilities/timer.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -248,27 +248,19 @@ namespace {
     // Both diagnostics structs (joint and staged) expose curveName_, residuals_, maxAbsResidual_,
     // rmsResidual_ with identical shapes, so a single template covers both summary tables.
     template <class Diag_> void PrintResidualSummary(const char* path, const Vector_<Diag_>& diags) {
-        std::cout << "\n" << std::string(70, '=') << "\n"
-                  << "  " << path << " per-curve residuals\n"
-                  << std::string(70, '=') << "\n\n";
-        std::cout << std::left << std::setw(14) << "Curve" << std::right << std::setw(12) << "nInstr" << std::setw(16) << "maxAbs(bp)"
-                  << std::setw(16) << "rms(bp)" << "\n";
-        std::cout << std::string(58, '-') << "\n";
-        std::cout << std::fixed << std::setprecision(6);
+        Examples::Table_ table(std::string(path) + " per-curve residuals",
+                               {Examples::LeftCol("Curve", 12), Examples::RightCol("nInstr", 6), Examples::RightCol("maxAbs(bp)", 14),
+                                Examples::RightCol("rms(bp)", 14)});
         for (const auto& diag : diags)
-            std::cout << std::left << std::setw(14) << diag.curveName_ << std::right << std::setw(12) << diag.residuals_.size() << std::setw(16)
-                      << ExampleFloat(diag.maxAbsResidual_ * 10000.0, 6) << std::setw(16) << ExampleFloat(diag.rmsResidual_ * 10000.0, 6) << "\n";
-        std::cout << std::string(58, '-') << "\n\n";
+            table.AddRow({diag.curveName_.c_str(), std::to_string(diag.residuals_.size()), ExampleFloat(diag.maxAbsResidual_ * 10000.0, 6),
+                          ExampleFloat(diag.rmsResidual_ * 10000.0, 6)});
+        table.Print();
     }
 
     void PrintDfComparisonTable(const char* title, const Date_& today, const DiscountCurve_& jointCurve, const DiscountCurve_& stagedCurve) {
-        std::cout << std::fixed;
-        std::cout << "\n" << std::string(70, '=') << "\n";
-        std::cout << "  " << title << "  (joint vs staged)\n";
-        std::cout << std::string(70, '=') << "\n";
-        std::cout << std::left << std::setw(10) << "Pillar" << std::right << std::setw(22) << "DF_joint" << std::setw(22) << "DF_staged"
-                  << std::setw(22) << "|diff|" << "\n";
-        std::cout << std::string(76, '-') << "\n";
+        Examples::Table_ table(std::string(title) + "  (joint vs staged)",
+                               {Examples::LeftCol("Pillar", 6), Examples::RightCol("DF_joint", 14), Examples::RightCol("DF_staged", 14),
+                                Examples::RightCol("|diff|", 14)});
         const Vector_<int> pillarMonths = {12, 24, 36, 60, 84, 120};
         double maxDiff = 0.0;
         double sqDiff = 0.0;
@@ -281,12 +273,11 @@ namespace {
             maxDiff = std::max(maxDiff, diff);
             sqDiff += diff * diff;
             ++n;
-            std::cout << std::left << std::setw(10) << (std::to_string(months / 12) + "Y") << std::right << std::setw(22) << std::setprecision(10)
-                      << dj << std::setw(22) << ds << std::setw(22) << ExampleFloat(diff, 4) << "\n";
+            table.AddRow({std::to_string(months / 12) + "Y", Examples::FmtFixed(dj, 10), Examples::FmtFixed(ds, 10), ExampleFloat(diff, 4)});
         }
+        table.Print();
         const double rms = std::sqrt(sqDiff / n);
-        std::cout << std::string(76, '-') << "\n";
-        std::cout << "  max |diff| = " << ExampleFloat(maxDiff, 4) << "    RMS |diff| = " << ExampleFloat(rms, 4) << "\n\n";
+        std::cout << "max |diff| = " << ExampleFloat(maxDiff, 4) << "  |  RMS |diff| = " << ExampleFloat(rms, 4) << "\n";
     }
 
     void RunSelfChecks(const JointMultiCurveCalibrationResult_& joint,
@@ -358,17 +349,11 @@ int main() {
               << market.libor.size() << " IBOR-3M)\n";
     std::cout << std::string(70, '=') << "\n";
 
-    Timer_ timer;
-
-    timer.Reset();
     const JointMultiCurveCalibrationSpec_ jointSpec = BuildJointSpec(today, ccy, market);
-    const JointMultiCurveCalibrationResult_ jointResult = CalibrateJointMultiCurve(jointSpec);
-    const double jointMs = static_cast<double>(timer.Elapsed<milliseconds>());
+    const auto [jointResult, jointMs] = Examples::TimedMedian([&] { return CalibrateJointMultiCurve(jointSpec); }, 1, 3);
 
-    timer.Reset();
     const MultiCurveCalibrationSpec_ stagedSpec = BuildStagedSpec(today, ccy, market);
-    const MultiCurveCalibrationResult_ stagedResult = CalibrateMultiCurve(stagedSpec);
-    const double stagedMs = static_cast<double>(timer.Elapsed<milliseconds>());
+    const auto [stagedResult, stagedMs] = Examples::TimedMedian([&] { return CalibrateMultiCurve(stagedSpec); }, 1, 3);
 
     PrintResidualSummary("joint", jointResult.diagnostics_);
     PrintResidualSummary("staged", stagedResult.diagnostics_);
@@ -381,20 +366,19 @@ int main() {
     PrintDfComparisonTable("OIS discount curve", today, jointOis, stagedOis);
     PrintDfComparisonTable("3M forward curve", today, joint3m, staged3m);
 
-    std::cout << "  Timing: joint solve " << int(jointMs) << " ms, staged solve " << int(stagedMs) << " ms\n";
-    std::cout << "  Joint solver evaluations: " << jointResult.solverEvaluations_ << "\n";
-    if (!jointResult.jacobianAtSolution_.Empty())
-        std::cout << "  AAD Jacobian: engaged (forward J size " << jointResult.jacobianAtSolution_.Rows() << "x"
-                  << jointResult.jacobianAtSolution_.Cols() << ")\n";
-    else
-        std::cout << "  AAD Jacobian: not engaged (bumped fallback)\n";
-    std::cout << "\n";
+    const std::string jacNote = !jointResult.jacobianAtSolution_.Empty()
+                                    ? ("AAD J " + std::to_string(jointResult.jacobianAtSolution_.Rows()) + "x" +
+                                       std::to_string(jointResult.jacobianAtSolution_.Cols()) + ", " +
+                                       std::to_string(jointResult.solverEvaluations_) + " evals")
+                                    : ("bumped fallback, " + std::to_string(jointResult.solverEvaluations_) + " evals");
+    Examples::PrintPerformanceTable({{"Joint multi-curve solve", AAD::CurrentEngine().c_str(),
+                                      std::to_string(totalInstruments) + " instruments", jointMs, jacNote},
+                                     {"Staged multi-curve solve", "Native C++",
+                                      std::to_string(totalInstruments) + " instruments", stagedMs, "median of 3"}});
 
-    std::cout << std::string(70, '-') << "\n";
-    std::cout << "  Self-check\n";
-    std::cout << std::string(70, '-') << "\n";
+    std::cout << "\nSelf-check\n";
     RunSelfChecks(jointResult, stagedResult, today, market);
 
-    std::cout << "\n  Verdict: PASS\n\n";
+    std::cout << "Verdict: PASS\n";
     return 0;
 }

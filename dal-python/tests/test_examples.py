@@ -61,7 +61,7 @@ def test_example_runs_through_its_guards(name, env, marker):
     "name,marker,paths",
     [
         ("014.gsr_swap_swaption.py", "Payer swaption", 65536),
-        ("024.lsmc_second_order.py", "GSR Bermudan swaption (no path JIT)", 4096),
+        ("024.lsmc_second_order.py", "GSR Bermudan swaption", 4096),
     ],
 )
 def test_first_order_comparison_reports_requested_engines_and_checks_risk(name, marker, paths):

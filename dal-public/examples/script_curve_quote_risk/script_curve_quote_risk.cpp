@@ -1,13 +1,14 @@
 #include <cmath>
-#include <iomanip>
 #include <iostream>
+#include <string>
 #include <utility>
 
 #include <dal-public/src/calibrationinstrument.hpp>
 #include <dal-public/src/global.hpp>
 #include <dal-public/src/scriptcurvequoterisk.hpp>
+#include <dal/math/aad/engine.hpp>
 
-#include "../../../dal-cpp/examples/floatformat.hpp"
+#include "../../../dal-cpp/examples/exampletable.hpp"
 
 using namespace Dal;
 
@@ -34,36 +35,34 @@ namespace {
     }
 
     void PrintCalibration(const CurveInstrumentCalibrationResult_& fit, const ScriptCurveQuoteRiskSnapshot_& snapshot) {
-        std::cout << "EXACT Deposit calibration (decimal rates, fixed K=0.025, notional=100 USD)\n"
-                  << std::left << std::setw(16) << "Quote ID" << std::right << std::setw(16) << "Market" << std::setw(16) << "Fitted" << std::setw(26)
-                  << "Raw residual" << '\n'
-                  << std::string(74, '-') << '\n';
+        Examples::Table_ cal("EXACT Deposit calibration (decimal rates, fixed K=0.025, notional=100 USD)",
+                             {Examples::LeftCol("Quote ID", 12), Examples::RightCol("Market", 12), Examples::RightCol("Fitted", 12),
+                              Examples::RightCol("Raw residual", 18)});
         for (size_t i = 0; i < snapshot.QuoteAxis().size(); ++i)
-            std::cout << std::left << std::setw(16) << snapshot.QuoteAxis()[i].id_ << std::right << std::setw(16)
-                      << ExampleFloat(snapshot.QuoteAxis()[i].value_, 6) << std::setw(16) << ExampleFloat(fit.modelMeasures_[i], 6) << std::setw(26)
-                      << ExampleFloat(snapshot.Numerics().rawResiduals_[i]) << '\n';
-        std::cout << "\nFitted native parameters\n"
-                  << std::left << std::setw(44) << "Parameter" << std::right << std::setw(18) << "Value" << '\n'
-                  << std::string(62, '-') << '\n';
+            cal.AddRow({snapshot.QuoteAxis()[i].id_.c_str(), ExampleFloat(snapshot.QuoteAxis()[i].value_, 6), ExampleFloat(fit.modelMeasures_[i], 6),
+                        ExampleFloat(snapshot.Numerics().rawResiduals_[i])});
+        cal.Print();
+
+        Examples::Table_ params("Fitted native parameters", {Examples::LeftCol("Parameter", 40), Examples::RightCol("Value", 16)});
         for (const auto& parameter : snapshot.ParameterAxis())
-            std::cout << std::left << std::setw(44) << parameter.id_ << std::right << std::setw(18) << ExampleFloat(*parameter.value_, 8) << '\n';
-        std::cout << "\nSnapshot admission\n"
-                  << std::left << std::setw(30) << "Check" << "Value\n"
-                  << std::string(60, '-') << '\n'
-                  << std::setw(30) << "Structure valid" << std::boolalpha << snapshot.StructureValid() << '\n'
-                  << std::setw(30) << "Mapping available" << snapshot.MappingAvailable() << '\n'
-                  << std::setw(30) << "Reciprocal condition" << ExampleFloat(*snapshot.Numerics().reciprocalCondition_, 8) << '\n'
-                  << std::setw(30) << "Cached factorizations" << snapshot.Numerics().factorizationCount_ << '\n';
+            params.AddRow({parameter.id_.c_str(), ExampleFloat(*parameter.value_, 8)});
+        params.Print();
+
+        Examples::Table_ admit("Snapshot admission", {Examples::LeftCol("Check", 24), Examples::LeftCol("Value", 18)});
+        admit.AddRow({"Structure valid", snapshot.StructureValid() ? "true" : "false"});
+        admit.AddRow({"Mapping available", snapshot.MappingAvailable() ? "true" : "false"});
+        admit.AddRow({"Reciprocal condition", ExampleFloat(*snapshot.Numerics().reciprocalCondition_, 8)});
+        admit.AddRow({"Cached factorizations", std::to_string(snapshot.Numerics().factorizationCount_)});
+        admit.Print();
     }
 
     void PrintDiagnostics(const ScriptCurveQuoteRiskResult_& result) {
-        std::cout << "\nOwning failure after inputs leave scope\n"
-                  << std::left << std::setw(14) << "Status" << std::setw(46) << "Code"
-                  << "Field / message\n"
-                  << std::string(100, '-') << '\n';
+        Examples::Table_ diag("Owning failure after inputs leave scope",
+                              {Examples::LeftCol("Status", 12), Examples::LeftCol("Code", 42), Examples::LeftCol("Field / message", 32)});
         for (const auto& diagnostic : result.Diagnostics())
-            std::cout << std::left << std::setw(14) << (result.Available() ? "Available" : "Unavailable") << std::setw(46) << diagnostic.code_
-                      << diagnostic.field_.value_or("") << " / " << diagnostic.message_ << '\n';
+            diag.AddRow({result.Available() ? "Available" : "Unavailable", diagnostic.code_.c_str(),
+                         std::string(diagnostic.field_.value_or("").c_str()) + " / " + diagnostic.message_.c_str()});
+        diag.Print();
     }
 
     void PrintRisk(const ScriptCurveQuoteRiskResult_& result) {
@@ -71,30 +70,31 @@ namespace {
             PrintDiagnostics(result);
             return;
         }
-        std::cout << "\nFixed-contract Price and AAD risk through calibration\n"
-                  << std::left << std::setw(20) << "Contract" << std::setw(34) << "Method" << std::setw(12) << "Currency" << std::right
-                  << std::setw(18) << "Signed PV" << '\n'
-                  << std::string(84, '-') << '\n'
-                  << std::left << std::setw(20) << "usd-1y K=0.025" << std::setw(34) << result.Method() << std::setw(12) << result.Currency().String()
-                  << std::right << std::setw(18) << ExampleFloat(result.PV(), 8) << '\n'
-                  << "\nQuote buckets in requested order\n"
-                  << std::left << std::setw(10) << "Ordinal" << std::setw(16) << "Quote ID" << std::setw(16) << "Convention" << std::right
-                  << std::setw(20) << "dPV/dDecimalQuote" << std::setw(20) << "DV01 (USD, +1bp)" << '\n'
-                  << std::string(82, '-') << '\n';
+        Examples::Table_ pvTable("Fixed-contract Price and AAD risk through calibration",
+                                 {Examples::LeftCol("Contract", 16), Examples::LeftCol("Method", 30), Examples::LeftCol("Currency", 8),
+                                  Examples::RightCol("Signed PV", 16)});
+        pvTable.AddRow({"usd-1y K=0.025", result.Method().c_str(), result.Currency().String(), ExampleFloat(result.PV(), 8)});
+        pvTable.Print();
+
+        Examples::Table_ buckets("Quote buckets in requested order",
+                                 {Examples::RightCol("Ordinal", 7), Examples::LeftCol("Quote ID", 12), Examples::LeftCol("Convention", 12),
+                                  Examples::RightCol("dPV/dDecimalQuote", 18), Examples::RightCol("DV01 (USD, +1bp)", 18)});
         for (size_t i = 0; i < result.Axes().quotes_.size(); ++i) {
             const auto& quote = result.Axes().quotes_[i];
-            std::cout << std::left << std::setw(10) << quote.ordinal_ << std::setw(16) << quote.id_ << std::setw(16) << quote.convention_.id_.String()
-                      << std::right << std::setw(20) << ExampleFloat(result.RawSensitivity()[i], 8) << std::setw(20)
-                      << ExampleFloat(result.DV01()[i], 8) << '\n';
+            buckets.AddRow({std::to_string(quote.ordinal_), quote.id_.c_str(), quote.convention_.id_.String(),
+                            ExampleFloat(result.RawSensitivity()[i], 8), ExampleFloat(result.DV01()[i], 8)});
         }
+        buckets.Print();
     }
 } // namespace
 
 int main() {
-    InitGlobalData(1);
-    const auto [price, rejected] = [] {
+    InitGlobalData();
+    double calMs = 0.0, riskMs = 0.0;
+    const auto [price, rejected] = [&] {
         const auto spec = DepositSpec();
-        const auto fit = CalibrateCurveInstruments(spec);
+        const auto [fit, cMs] = Examples::TimedMedian([&] { return CalibrateCurveInstruments(spec); }, 1, 5);
+        calMs = cMs;
         const ScriptCurveQuoteRiskAccuracy_ accuracy{{1e-12, 1e-12}, 1e-10, 1e-12};
         const auto snapshot = NewScriptCurveQuoteRiskSnapshot(fit, accuracy);
         if (!snapshot.RiskAvailable()) {
@@ -104,7 +104,9 @@ int main() {
         }
         PrintCalibration(fit, snapshot);
         const auto instrument = spec.observations_[0]->Instrument();
-        const auto value = ValueCalibrationInstrumentWithQuoteRisk(instrument, snapshot, spec, {{"usd-2y", "usd-1y"}});
+        const auto [value, rMs] = Examples::TimedMedian(
+            [&] { return ValueCalibrationInstrumentWithQuoteRisk(instrument, snapshot, spec, {{"usd-2y", "usd-1y"}}); }, 1, 5);
+        riskMs = rMs;
         ScriptCurveQuoteRiskRequest_ liveRequest;
         liveRequest.liveQuotePayoff_ = true;
         return std::make_pair(value, ValueCalibrationInstrumentWithQuoteRisk(instrument, snapshot, spec, liveRequest));
@@ -122,4 +124,6 @@ int main() {
     REQUIRE(!rejected.Available() && !rejected.Diagnostics().empty(), "live quote payoff must retain a rejection diagnostic");
     REQUIRE(rejected.Diagnostics()[0].code_ == "ScriptCurveQuoteRiskLiveQuoteUnsupported", "unexpected live quote rejection");
     PrintDiagnostics(rejected);
+    Examples::PrintPerformanceTable({{"Deposit calibration", AAD::CurrentEngine().c_str(), "2 quotes", calMs, "median of 5"},
+                                     {"Quote-risk valuation", AAD::CurrentEngine().c_str(), "2 quote buckets", riskMs, "median of 5"}});
 }
