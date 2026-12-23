@@ -49,6 +49,18 @@ TEST(AmcSourceTest, TestLowersCouponsAndKeepsOriginalSource) {
     ASSERT_NE(description.find("\"pv_queries\":[{\"stream\":\"LongSwap\""), String_::npos);
 }
 
+TEST(AmcSourceTest, TestPaymentLagUsesCouponAmountDate) {
+    const Date_ fixing(2020, 9, 30), payment(2020, 10, 12);
+    const ScriptProductData_ data("physical", {Cell_("STREAM Swap"), Cell_(Date_(2020, 9, 29)), Cell_(fixing)},
+                                  {"USD", "EXERCISE INTO Swap", "Swap PAYS 1 ON T+2BD CALENDAR: CN.SSE"});
+    const auto source = ParseAmcSource(data);
+    ASSERT_TRUE(source);
+    ASSERT_EQ(source->coupons_.size(), 1u);
+    ASSERT_EQ(source->coupons_[0].amountDate_, fixing);
+    ASSERT_EQ(source->coupons_[0].paymentDate_, payment);
+    ASSERT_EQ(source->dates_.back(), Cell_(payment));
+}
+
 TEST(AmcSourceTest, TestLegacyRowsKeepTheirMeaning) {
     const Date_ exercise(2027, 9, 28);
     const ScriptProductData_ data("legacy", {Cell_("STREAM"), Cell_(exercise)}, {"1", "EXERCISE INTO"});

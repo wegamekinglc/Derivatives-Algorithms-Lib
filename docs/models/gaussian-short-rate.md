@@ -282,7 +282,9 @@ conventions. `PAYER` pays the fixed rate and receives the floating rate.
 Use `RECEIVER` for the reverse direction. The template requires regular
 floating periods that match the model's index tenor. For explicitly defined
 coupons, put the currency alone on the declaration row and write each coupon
-as `Swap2Y PAYS amount ON yyyy-mm-dd` on its amount determination date.
+on its amount determination date. Use `Swap2Y PAYS amount ON yyyy-mm-dd`
+for a fixed payment date or `Swap2Y PAYS amount ON T+2BD` for a two-business-day
+[payment lag](../methodology/script_engine.md#payment-lag).
 Omitting `ON` sets the payment date to the event date. Each stream pays
 strictly after its final eligible exercise date. Excel uses date cells for
 event dates and text cells for the right column, including `1.0` and `0.03`.
