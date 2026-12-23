@@ -45,7 +45,7 @@ namespace Dal::AAD::Jit {
         bool IsCommutativeOp(Op_ op) { return op == Op_::ADD || op == Op_::MUL || op == Op_::MASK_AND || op == Op_::MASK_OR; }
 
         Arity_ OpArity(Op_ op) {
-            if (op == Op_::CONSTANT)
+            if (op == Op_::CONSTANT || op == Op_::PARAM)
                 return Arity_::ZERO;
             if (op == Op_::SELECT)
                 return Arity_::TERNARY;
@@ -927,12 +927,25 @@ namespace Dal::AAD::Jit {
                 return slot;
             }
 
+            size_t SimplifyParam(const Node_& node) {
+                Admit(node.left_ < raw_.passiveParams_ && node.right_ == NO_SLOT && node.third_ == NO_SLOT, "Invalid JIT passive param");
+                const size_t slot = out_.Push({Op_::PARAM, node.left_, NO_OPERAND, 0.0}).slot_;
+                isConst_.push_back(false);
+                constVal_.push_back(0.0);
+                isActive_.push_back(false);
+                isMarket_.push_back(true);
+                isBoundedFinite_.push_back(false);
+                return slot;
+            }
+
             size_t SimplifyNode(size_t i, size_t first) {
                 const auto& node = raw_.nodes_[i - first];
                 if (node.op_ == Op_::CONSTANT) {
                     Admit(node.left_ == NO_SLOT && node.right_ == NO_SLOT && node.third_ == NO_SLOT, "Invalid JIT constant");
                     return PushConst(node.literal_);
                 }
+                if (node.op_ == Op_::PARAM)
+                    return SimplifyParam(node);
                 if (node.op_ == Op_::LOOP)
                     return SimplifyLoop(i, node);
                 if (node.op_ == Op_::LOOP_OUT)
@@ -955,9 +968,10 @@ namespace Dal::AAD::Jit {
         public:
             explicit Simplifier_(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv)
                 : raw_(raw), marketInputs_(marketInputs == NO_OPERAND ? raw.active_ : marketInputs), hoistMarketDiv_(hoistMarketDiv),
-                  out_{raw.active_, raw.normals_}, remap_(raw.Slots(), NO_OPERAND), bodyRemap_(raw.loopBodies_.size(), NO_OPERAND),
-                  isConst_(raw.Inputs(), false), constVal_(raw.Inputs(), 0.0), isActive_(raw.Inputs(), false), isMarket_(raw.Inputs(), false),
-                  isBoundedFinite_(raw.Inputs(), false), degreeGuarded_(raw.Slots(), false) {
+                  out_{raw.active_, raw.normals_, raw.passiveParams_}, remap_(raw.Slots(), NO_OPERAND),
+                  bodyRemap_(raw.loopBodies_.size(), NO_OPERAND), isConst_(raw.Inputs(), false), constVal_(raw.Inputs(), 0.0),
+                  isActive_(raw.Inputs(), false), isMarket_(raw.Inputs(), false), isBoundedFinite_(raw.Inputs(), false),
+                  degreeGuarded_(raw.Slots(), false) {
                 const size_t rawSlots = raw_.Slots();
                 Admit(rawSlots <= MAX_SLOTS, "Invalid JIT graph");
                 ValidateOutputs(rawSlots);
@@ -1012,6 +1026,10 @@ namespace Dal::AAD::Jit {
             [[nodiscard]] bool IsInlineConst(const Graph_& g, Slot_ slot) const {
                 return slot != NO_SLOT && slot >= g.Inputs() && g.nodes_[slot - g.Inputs()].op_ == Op_::CONSTANT && !use_[slot].callerPinned_;
             }
+            [[nodiscard]] bool IsDirectParam(const Graph_& g, Slot_ slot) const {
+                return slot != NO_SLOT && slot >= g.Inputs() && g.nodes_[slot - g.Inputs()].op_ == Op_::PARAM && !use_[slot].callerPinned_;
+            }
+            [[nodiscard]] bool IsUnpinnedStatic(const Graph_& g, Slot_ slot) const { return IsInlineConst(g, slot) || IsDirectParam(g, slot); }
 
             static bool IsReciprocal(const Graph_& g, const Node_& node) {
                 if (node.op_ != Op_::DIV)
@@ -1053,14 +1071,14 @@ namespace Dal::AAD::Jit {
             }
 
             void Bind(const Graph_& g, const Node_& node, size_t i) {
-                if (node.op_ == Op_::CONSTANT || BindLoopNode(g, node, i))
+                if (node.op_ == Op_::CONSTANT || node.op_ == Op_::PARAM || BindLoopNode(g, node, i))
                     return;
                 use_[i].varies_ = Varies(node.left_) || Varies(node.right_) || Varies(node.third_);
                 use_[i].active_ = NodeActive(node);
             }
 
             template <class F_> void PinNonConst(const Graph_& g, Slot_ slot, const F_& pin) const {
-                if (slot != NO_SLOT && !IsInlineConst(g, slot))
+                if (slot != NO_SLOT && !IsUnpinnedStatic(g, slot))
                     pin(slot);
             }
 
@@ -1129,23 +1147,25 @@ namespace Dal::AAD::Jit {
             }
 
             template <class F_> void PinMarketSlot(const Graph_& g, Slot_ arg, const F_& pin) const {
-                if (MarketValue(arg) && !IsInlineConst(g, arg))
+                if (MarketValue(arg) && !IsUnpinnedStatic(g, arg))
                     pin(arg);
             }
 
+            template <class F_> void PinLoopMarketArgs(const Graph_& g, const Node_& node, const F_& pin) const {
+                const auto& call = g.loopCalls_[node.right_];
+                for (const size_t s : call.invariants_)
+                    PinMarketSlot(g, static_cast<Slot_>(s), pin);
+                for (const size_t s : call.initCarries_)
+                    PinMarketSlot(g, static_cast<Slot_>(s), pin);
+            }
+
             template <class F_> void PinMarketArgs(const Graph_& g, const Node_& node, const F_& pin) const {
-                if (!g.normals_)
+                if (!g.normals_ || node.op_ == Op_::LOOP_OUT || node.op_ == Op_::CONSTANT || node.op_ == Op_::PARAM)
                     return;
                 if (node.op_ == Op_::LOOP) {
-                    const auto& call = g.loopCalls_[node.right_];
-                    for (const size_t s : call.invariants_)
-                        PinMarketSlot(g, static_cast<Slot_>(s), pin);
-                    for (const size_t s : call.initCarries_)
-                        PinMarketSlot(g, static_cast<Slot_>(s), pin);
+                    PinLoopMarketArgs(g, node, pin);
                     return;
                 }
-                if (node.op_ == Op_::LOOP_OUT)
-                    return;
                 for (auto arg : {node.left_, node.right_, node.third_})
                     PinMarketSlot(g, arg, pin);
             }
@@ -1159,7 +1179,7 @@ namespace Dal::AAD::Jit {
                 const auto end = g.Slots();
                 for (Slot_ i = static_cast<Slot_>(first); i < end; ++i) {
                     const auto& node = g.nodes_[i - first];
-                    if (!last[i] || (node.op_ == Op_::CONSTANT && !use_[i].callerPinned_))
+                    if (!last[i] || ((node.op_ == Op_::CONSTANT || node.op_ == Op_::PARAM) && !use_[i].callerPinned_))
                         continue;
                     if (ShouldPlaceInPath(g, i, forceAllPath)) {
                         path_.push_back(i);
@@ -1227,7 +1247,7 @@ namespace Dal::AAD::Jit {
                     ReleaseLoop(g.loopCalls_[node.right_], i, first, last, available, freeRegs);
                     return;
                 }
-                if (node.op_ == Op_::LOOP_OUT)
+                if (node.op_ == Op_::LOOP_OUT || node.op_ == Op_::CONSTANT || node.op_ == Op_::PARAM)
                     return;
                 ReleaseSlot(node.left_, i, first, last, available, freeRegs);
                 if (node.right_ != node.left_)
@@ -1361,7 +1381,7 @@ namespace Dal::AAD::Jit {
                 guards->Visit(pinCaller);
                 for (size_t i = end; i-- > first;) {
                     const auto& node = g.nodes_[i - first];
-                    if (!last[i] || node.op_ == Op_::CONSTANT)
+                    if (!last[i] || node.op_ == Op_::CONSTANT || node.op_ == Op_::PARAM)
                         continue;
                     MarkOperands(g, node, i, &last);
                     if (use_[i].reverse_)
@@ -1398,6 +1418,7 @@ namespace Dal::AAD::Jit {
             };
 
             size_t primalPacks_ = 0, payoff_ = 0, activeInputs_ = 0;
+            size_t passiveParams_ = 0, passiveOffset_ = 0;
             std::vector<size_t> outputs_;
             std::vector<size_t> outputSeeds_;
             Guards_ guards_;
@@ -1498,6 +1519,8 @@ namespace Dal::AAD::Jit {
             [[nodiscard]] Xbyak::Address PrimalAddress(Slot_ slot, const Graph_& g, const Primals_& plan, bool streamNormals) const {
                 if (loopMode_.active_)
                     return LoopPrimalAddress(slot, plan);
+                if (plan.IsDirectParam(g, slot))
+                    return Address(passiveOffset_ + g.nodes_[slot - g.Inputs()].left_);
                 if (streamNormals && slot >= g.active_ && slot < g.Inputs())
                     return ptr[r12 + (slot - g.active_) * sizeof(Pack_)];
                 return Address(plan.address_[slot]);
@@ -1724,6 +1747,8 @@ namespace Dal::AAD::Jit {
                 const Node_& node, const Xbyak::Ymm& dst, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals, bool toFReg) {
                 if (node.op_ == Op_::CONSTANT)
                     vbroadcastsd(dst, ptr[rip + ConstLabel(node.literal_)]);
+                else if (node.op_ == Op_::PARAM)
+                    vmovapd(dst, Address(passiveOffset_ + node.left_));
                 else if (IsStubUnaryOp(node.op_))
                     ForwardStubUnary(node, g, plan, ymm0Node, streamNormals, toFReg, dst);
                 else if (IsStubBinaryOp(node.op_))
@@ -3090,9 +3115,11 @@ namespace Dal::AAD::Jit {
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
                 const Primals_ plan(graph, &guards_);
                 activeInputs_ = graph.active_;
+                passiveParams_ = graph.passiveParams_;
+                passiveOffset_ = plan.count_;
                 EmitPrepareEntry(graph, plan);
                 EmitLoopBodies(graph);
-                primalPacks_ = PlanLoopWorkspace(graph, plan.count_);
+                primalPacks_ = PlanLoopWorkspace(graph, plan.count_ + passiveParams_);
                 const size_t outCount = graph.OutputCount();
                 outputs_.reserve(outCount);
                 outputSeeds_.reserve(outCount);
@@ -3166,7 +3193,9 @@ namespace Dal::AAD::Jit {
                         outputSeeds_,
                         &guards_,
                         loopFailOffset_,
-                        hit};
+                        hit,
+                        passiveParams_,
+                        passiveOffset_};
             }
         };
 
@@ -3211,6 +3240,7 @@ namespace Dal::AAD::Jit {
             std::uint64_t h = 0xcbf29ce484222325ULL;
             h = Mix64(h, g.active_);
             h = Mix64(h, g.normals_);
+            h = Mix64(h, g.passiveParams_);
             h = Mix64(h, g.root_);
             h = Mix64(h, g.outputs_.size());
             for (const size_t s : g.outputs_)

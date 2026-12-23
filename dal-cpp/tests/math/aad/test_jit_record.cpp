@@ -1022,3 +1022,50 @@ TEST(JitRecordTest, TestLoopBlockGuardsTriggerExactFailureReason) {
         ASSERT_STREQ(err.reason_, "Non-finite model path");
     }
 }
+
+TEST(JitRecordTest, TestPassiveParamsShareKernelAndHoistMarketDivToPrepare) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto makeGraph = [] {
+        Jit::Graph_ g{2, 1};
+        const auto x = g.Input(0), y = g.Input(1), z = g.Input(2);
+        const auto strike = g.Param();
+        const auto width = g.Param();
+        const auto scale = g.Param();
+        const auto spot = x * Jit::Exp(y * z);
+        const auto deg = Jit::Min(g.Literal(1.0), Jit::Max(g.Literal(0.0), (spot - strike + g.Literal(0.5) * width) / width));
+        g.AddOutput((scale * deg * Jit::Max(spot - strike, g.Literal(0.0))).slot_);
+        g.AddOutput(scale.slot_);
+        return g;
+    };
+    const auto k1 = Jit::Compile(makeGraph());
+    const auto k2 = Jit::Compile(makeGraph());
+    ASSERT_TRUE(k2.cacheHit_);
+    ASSERT_EQ(k1.passiveParams_, 3U);
+
+    const std::array<std::vector<double>, 3> bindings{{{95.0, 2.0, 1.5}, {105.0, 0.5, 3.0}, {112.5, 1.25, 0.75}}};
+    std::vector<Jit::Pack_> space(k1.workspacePacks_);
+    space[0] = {100.0, 102.0, 98.0, 110.0};
+    space[1] = {0.2, 0.25, 0.15, 0.3};
+    space[2] = {0.4, -0.3, 0.8, 0.1};
+    for (const auto& params : bindings) {
+        k1.BindPassiveParams(space.data(), params);
+        k1.Prepare(space.data());
+        k1.ClearAdjoints(space.data());
+        space[k1.outputSeeds_[0]].fill(1.0);
+        space[k1.outputSeeds_[1]].fill(0.5);
+        k1.run_(space.data());
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const double x = space[0][lane], y = space[1][lane], z = space[2][lane];
+            const auto ref = EvalWithAad({x, y}, [&](const std::vector<AAD::Number_>& in) -> AAD::Number_ {
+                const auto s = in[0] * Dal::exp(in[1] * z);
+                const auto d = Dal::min(AAD::Number_(1.0), Dal::max(AAD::Number_(0.0), (s - params[0] + 0.5 * params[1]) / params[1]));
+                return params[2] * d * Dal::max(s - params[0], AAD::Number_(0.0));
+            });
+            ASSERT_NEAR(space[k1.outputs_[0]][lane], ref.value_, 1e-12);
+            ASSERT_DOUBLE_EQ(space[k1.outputs_[1]][lane], params[2]);
+            ASSERT_NEAR(space[k1.primalPacks_][lane], ref.grad_[0], 1e-12);
+            ASSERT_NEAR(space[k1.primalPacks_ + 1][lane], ref.grad_[1], 1e-12);
+        }
+    }
+}
