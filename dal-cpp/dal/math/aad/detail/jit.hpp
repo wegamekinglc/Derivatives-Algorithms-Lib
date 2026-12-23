@@ -14,8 +14,13 @@
 namespace Dal::AAD::Jit {
     constexpr size_t NO_OPERAND = std::numeric_limits<size_t>::max();
     constexpr size_t MAX_SLOTS = 32768;
+    enum class Isa_ : std::uint8_t { AUTO, AVX2, AVX512 };
+
     struct alignas(32) Pack_ : std::array<double, 4> {};
     static_assert(sizeof(Pack_) == 32 && alignof(Pack_) == 32);
+
+    struct alignas(64) Pack512_ : std::array<double, 8> {};
+    static_assert(sizeof(Pack512_) == 64 && alignof(Pack512_) == 64);
 
     struct Unsupported_ {
         const char* reason_;
@@ -294,6 +299,9 @@ namespace Dal::AAD::Jit {
         using Entry_ = void (*)(Pack_*);
         using BatchEntry_ = size_t (*)(Pack_*, const Pack_*, size_t, Pack_*);
         using ForwardBatchEntry_ = void (*)(Pack_*, const Pack_*, size_t, Pack_*);
+        using Entry512_ = void (*)(Pack512_*);
+        using BatchEntry512_ = size_t (*)(Pack512_*, const Pack512_*, size_t, Pack512_*);
+        using ForwardBatchEntry512_ = void (*)(Pack512_*, const Pack512_*, size_t, Pack512_*);
         std::shared_ptr<const void> owner_;
         Entry_ prepare_, run_;
         Entry_ forward_, reverse_;
@@ -306,29 +314,66 @@ namespace Dal::AAD::Jit {
         const Guards_* guards_;
         size_t loopFailOffset_ = NO_OPERAND;
         bool cacheHit_;
+        Isa_ isa_ = Isa_::AVX2;
+        size_t lanes_ = 4;
+        size_t forwardSpills_ = 0;
+        size_t reverseSpills_ = 0;
+        const std::uint8_t* codeBegin_ = nullptr;
+        Entry512_ prepare512_ = nullptr, run512_ = nullptr;
+        Entry512_ forward512_ = nullptr, reverse512_ = nullptr;
+        BatchEntry512_ runBatch512_ = nullptr;
+        ForwardBatchEntry512_ forwardBatch512_ = nullptr;
 
         void Prepare(Pack_* space) const {
             if (prepare_)
                 prepare_(space);
         }
+        void Prepare(Pack512_* space) const {
+            if (prepare512_)
+                prepare512_(space);
+        }
         void Forward(Pack_* space) const { forward_(space); }
+        void Forward(Pack512_* space) const { forward512_(space); }
         void Reverse(Pack_* space) const { reverse_(space); }
-        void ClearAdjoints(Pack_* space) const {
+        void Reverse(Pack512_* space) const { reverse512_(space); }
+        void Run(Pack_* space) const { run_(space); }
+        void Run(Pack512_* space) const { run512_(space); }
+        size_t RunBatch(Pack_* space, const Pack_* normals, size_t packs, Pack_* outAcc) const {
+            return runBatch_(space, normals, packs, outAcc);
+        }
+        size_t RunBatch(Pack512_* space, const Pack512_* normals, size_t packs, Pack512_* outAcc) const {
+            return runBatch512_(space, normals, packs, outAcc);
+        }
+        void ForwardBatch(Pack_* space, const Pack_* normals, size_t packs, Pack_* outBuf) const {
+            forwardBatch_(space, normals, packs, outBuf);
+        }
+        void ForwardBatch(Pack512_* space, const Pack512_* normals, size_t packs, Pack512_* outBuf) const {
+            forwardBatch512_(space, normals, packs, outBuf);
+        }
+        template <class PackT_> void ClearAdjoints(PackT_* space) const {
             for (size_t i = 0; i < activeInputs_; ++i)
                 space[primalPacks_ + i].fill(0.0);
         }
-        void ClearSeeds(Pack_* space) const {
+        template <class PackT_> void ClearSeeds(PackT_* space) const {
             for (const size_t s : outputSeeds_)
                 space[s].fill(0.0);
         }
         void Validate(const Pack_* space, size_t lanes) const;
+        void Validate(const Pack512_* space, size_t lanes) const;
     };
 
 #ifdef DAL_AAD_JIT_X64
     [[nodiscard]] std::uintptr_t UnaryAddress(Op_ op);
     [[nodiscard]] std::uintptr_t BinaryAddress(Op_ op);
     [[nodiscard]] std::uintptr_t PowDerivAddress(bool right);
+    [[nodiscard]] std::uintptr_t UnaryAddress8(Op_ op);
+    [[nodiscard]] std::uintptr_t BinaryAddress8(Op_ op);
+    [[nodiscard]] std::uintptr_t PowDerivAddress8(bool right);
 #endif
     [[nodiscard]] bool Available();
+    [[nodiscard]] bool Avx512Available();
+    [[nodiscard]] Isa_ ActiveIsa();
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
+    [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport = true);
+    [[nodiscard]] Kernel_ CompileWide(const Graph_& graph);
 } // namespace Dal::AAD::Jit

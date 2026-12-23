@@ -952,14 +952,45 @@ namespace Dal::Script {
 
             size_t MaxTilePacks(size_t normals) { return normals ? std::clamp<size_t>(256 / normals, 4, 64) : 64; }
 
-            FORCE_INLINE void FillNormalTile(size_t normals, size_t tilePacks, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* buf) {
-                if (!random || normals == 0)
-                    return;
-                if (Dal::Detail::TryFillNormalPacks(random, buf->data(), tilePacks))
+            FORCE_INLINE bool FillWideNormalPacks(
+                size_t normals, size_t tilePacks, Random_* random, AAD::Jit::Pack512_* buf, std::vector<AAD::Jit::Pack_>* pack4Buf) {
+                if (!pack4Buf)
+                    return false;
+                pack4Buf->resize(2 * tilePacks * normals);
+                if (!Dal::Detail::TryFillNormalPacks(random, pack4Buf->data()->data(), 2 * tilePacks))
+                    return false;
+                for (size_t pack = 0; pack < tilePacks; ++pack) {
+                    auto* dst = buf + pack * normals;
+                    const auto* lo = pack4Buf->data() + (2 * pack) * normals;
+                    const auto* hi = pack4Buf->data() + (2 * pack + 1) * normals;
+                    for (size_t k = 0; k < normals; ++k) {
+                        std::copy_n(lo[k].data(), 4, dst[k].data());
+                        std::copy_n(hi[k].data(), 4, dst[k].data() + 4);
+                    }
+                }
+                return true;
+            }
+
+            template <class PackT_> constexpr size_t PackLanes() { return sizeof(PackT_) / sizeof(double); }
+
+            template <class PackT_>
+            FORCE_INLINE bool TryFillFastNormalTile(
+                size_t normals, size_t tilePacks, Random_* random, PackT_* buf, std::vector<AAD::Jit::Pack_>* pack4Buf) {
+                if constexpr (PackLanes<PackT_>() == 4)
+                    return Dal::Detail::TryFillNormalPacks(random, buf->data(), tilePacks);
+                else
+                    return FillWideNormalPacks(normals, tilePacks, random, buf, pack4Buf);
+            }
+
+            template <class PackT_>
+            FORCE_INLINE void FillNormalTile(
+                size_t normals, size_t tilePacks, Random_* random, Vector_<>* draws, PackT_* buf, std::vector<AAD::Jit::Pack_>* pack4Buf = nullptr) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                if (!random || normals == 0 || TryFillFastNormalTile(normals, tilePacks, random, buf, pack4Buf))
                     return;
                 for (size_t pack = 0; pack < tilePacks; ++pack) {
                     auto* dst = buf + pack * normals;
-                    for (size_t lane = 0; lane < 4; ++lane) {
+                    for (size_t lane = 0; lane < LANES; ++lane) {
                         random->FillNormal(draws);
                         for (size_t k = 0; k < normals; ++k)
                             dst[k][lane] = (*draws)[k];
@@ -967,7 +998,9 @@ namespace Dal::Script {
                 }
             }
 
-            FORCE_INLINE void FillTailPack(size_t normals, size_t lanes, Random_* random, Vector_<>* draws, AAD::Jit::Pack_* dst) {
+            template <class PackT_>
+            FORCE_INLINE void FillTailPack(size_t normals, size_t lanes, Random_* random, Vector_<>* draws, PackT_* dst) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 if (!random || normals == 0)
                     return;
                 for (size_t lane = 0; lane < lanes; ++lane) {
@@ -975,12 +1008,12 @@ namespace Dal::Script {
                     for (size_t k = 0; k < normals; ++k)
                         dst[k][lane] = (*draws)[k];
                 }
-                for (size_t lane = lanes; lane < 4; ++lane)
+                for (size_t lane = lanes; lane < LANES; ++lane)
                     for (size_t k = 0; k < normals; ++k)
                         dst[k][lane] = dst[k][0];
             }
 
-            FORCE_INLINE void SumLanes(size_t count, size_t lanes, const AAD::Jit::Pack_* adjoints, Vector_<>* risks) {
+            template <class PackT_> FORCE_INLINE void SumLanes(size_t count, size_t lanes, const PackT_* adjoints, Vector_<>* risks) {
                 for (size_t i = 0; i < count; ++i) {
                     double sum = (*risks)[i];
                     for (size_t lane = 0; lane < lanes; ++lane)
@@ -989,13 +1022,73 @@ namespace Dal::Script {
                 }
             }
 
-            void Evaluate(const Path_& path,
-                          const Kernel_& kernel,
-                          const AAD::Model_<double>& model,
-                          const Vector_<>& inputs,
-                          const AADBatchSettings_& settings,
-                          size_t offset,
-                          AADBatchValues_* result) {
+            template <class PackT_>
+            double RunEvaluateFullPacks(const Graph_& graph,
+                                        const Kernel_& kernel,
+                                        size_t fullPacks,
+                                        size_t maxTilePacks,
+                                        Random_* random,
+                                        Vector_<>* draws,
+                                        PackT_* space,
+                                        PackT_* adjoints,
+                                        PackT_* normalsBuf,
+                                        std::vector<AAD::Jit::Pack_>* pack4Buf,
+                                        Vector_<>* risks) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                for (size_t i = 0; i < graph.active_; ++i)
+                    adjoints[i].fill(0.0);
+                PackT_ payoffAcc{};
+                payoffAcc.fill(0.0);
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf, pack4Buf);
+                    if (kernel.RunBatch(space, normalsBuf, tilePacks, &payoffAcc)) {
+                        kernel.Validate(space, LANES);
+                        throw Unsupported_{"Invalid JIT batch"};
+                    }
+                }
+                double total = 0.0;
+                for (size_t lane = 0; lane < LANES; ++lane)
+                    total += payoffAcc[lane];
+                SumLanes(graph.active_, LANES, adjoints, risks);
+                return total;
+            }
+
+            template <class PackT_>
+            double RunEvaluateTailPack(const Graph_& graph,
+                                       const Kernel_& kernel,
+                                       size_t tail,
+                                       Random_* random,
+                                       Vector_<>* draws,
+                                       PackT_* space,
+                                       PackT_* adjoints,
+                                       PackT_* normalsBuf,
+                                       Vector_<>* risks) {
+                for (size_t i = 0; i < graph.active_; ++i)
+                    adjoints[i].fill(0.0);
+                PackT_ tailPayoff{};
+                tailPayoff.fill(0.0);
+                FillTailPack(graph.normals_, tail, random, draws, normalsBuf);
+                if (kernel.RunBatch(space, normalsBuf, 1, &tailPayoff)) {
+                    kernel.Validate(space, tail);
+                    throw Unsupported_{"Invalid JIT tail"};
+                }
+                double total = 0.0;
+                for (size_t lane = 0; lane < tail; ++lane)
+                    total += tailPayoff[lane];
+                SumLanes(graph.active_, tail, adjoints, risks);
+                return total;
+            }
+
+            template <class PackT_>
+            void EvaluateTyped(const Path_& path,
+                               const Kernel_& kernel,
+                               const AAD::Model_<double>& model,
+                               const Vector_<>& inputs,
+                               const AADBatchSettings_& settings,
+                               size_t offset,
+                               AADBatchValues_* result) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
@@ -1004,12 +1097,11 @@ namespace Dal::Script {
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
                     Vector_<> draws(graph.normals_);
-                    // Adjacent chunk results can share cache lines. Publish only the completed sums.
                     Vector_<> risks(graph.active_);
-                    std::vector<AAD::Jit::Pack_> space(kernel.workspacePacks_);
-                    std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    std::vector<PackT_> space(kernel.workspacePacks_);
+                    std::vector<PackT_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    std::vector<AAD::Jit::Pack_> pack4Buf;
                     auto* adjoints = space.data() + kernel.primalPacks_;
-                    // Keep the unit seed in adjoints[active_] while adjoints[0..active_-1] accumulate across packs.
                     adjoints[graph.active_].fill(1.0);
                     for (size_t i = 0; i < graph.active_; ++i)
                         space[i].fill(inputs[i]);
@@ -1019,41 +1111,12 @@ namespace Dal::Script {
                         std::fill(risks.begin(), risks.end(), 0.0);
                         if (random)
                             random->SkipNormalTo(offset + batch.firstPath_);
-                        const size_t fullPacks = batch.pathCount_ / 4;
-                        if (fullPacks > 0) {
-                            for (size_t i = 0; i < graph.active_; ++i)
-                                adjoints[i].fill(0.0);
-                            AAD::Jit::Pack_ payoffAcc{};
-                            payoffAcc.fill(0.0);
-                            for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
-                                const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
-                                FillNormalTile(graph.normals_, tilePacks, random.get(), &draws, normalsBuf.data());
-                                const size_t failed = kernel.runBatch_(space.data(), normalsBuf.data(), tilePacks, &payoffAcc);
-                                if (failed) {
-                                    kernel.Validate(space.data(), 4);
-                                    throw Unsupported_{"Invalid JIT batch"};
-                                }
-                            }
-                            for (size_t lane = 0; lane < 4; ++lane)
-                                total += payoffAcc[lane];
-                            SumLanes(graph.active_, 4, adjoints, &risks);
-                        }
-                        const size_t tail = batch.pathCount_ % 4;
-                        if (tail > 0) {
-                            for (size_t i = 0; i < graph.active_; ++i)
-                                adjoints[i].fill(0.0);
-                            AAD::Jit::Pack_ tailPayoff{};
-                            tailPayoff.fill(0.0);
-                            FillTailPack(graph.normals_, tail, random.get(), &draws, normalsBuf.data());
-                            const size_t failed = kernel.runBatch_(space.data(), normalsBuf.data(), 1, &tailPayoff);
-                            if (failed) {
-                                kernel.Validate(space.data(), tail);
-                                throw Unsupported_{"Invalid JIT tail"};
-                            }
-                            for (size_t lane = 0; lane < tail; ++lane)
-                                total += tailPayoff[lane];
-                            SumLanes(graph.active_, tail, adjoints, &risks);
-                        }
+                        if (const size_t fullPacks = batch.pathCount_ / LANES; fullPacks > 0)
+                            total += RunEvaluateFullPacks(graph, kernel, fullPacks, maxTilePacks, random.get(), &draws, space.data(), adjoints,
+                                                          normalsBuf.data(), &pack4Buf, &risks);
+                        if (const size_t tail = batch.pathCount_ % LANES; tail > 0)
+                            total += RunEvaluateTailPack(
+                                graph, kernel, tail, random.get(), &draws, space.data(), adjoints, normalsBuf.data(), &risks);
                         values->aggregated_ = total;
                         for (size_t i = 0; i < graph.active_; ++i) {
                             Admit(std::isfinite(risks[i]), "Non-finite JIT adjoint");
@@ -1066,6 +1129,19 @@ namespace Dal::Script {
                     for (size_t i = 0; i < graph.active_; ++i)
                         result->risks_[i] += partial.risks_[i];
                 });
+            }
+
+            void Evaluate(const Path_& path,
+                          const Kernel_& kernel,
+                          const AAD::Model_<double>& model,
+                          const Vector_<>& inputs,
+                          const AADBatchSettings_& settings,
+                          size_t offset,
+                          AADBatchValues_* result) {
+                if (kernel.lanes_ == 8)
+                    EvaluateTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, result);
+                else
+                    EvaluateTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, result);
             }
 
             bool SupportsExercise(const PreparedScript_& prepared) {
@@ -1878,9 +1954,10 @@ namespace Dal::Script {
                 const auto& path = *looped;
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
-                const auto code = Compile(graph);
+                const auto code = CompileWide(graph);
+                const size_t packBytes = code.lanes_ * sizeof(double);
                 const auto bytes =
-                    (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * sizeof(AAD::Jit::Pack_) + graph.active_ * sizeof(double);
+                    (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * packBytes + graph.active_ * sizeof(double);
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 AppendActiveInputs(model, rates, product.ConstVarValues(), graph.active_, &inputs);
@@ -1968,6 +2045,7 @@ namespace Dal::Script {
                 RecordTrainingDiscounts(numeraires, req, &graph);
             }
 
+            template <class PackT_>
             FORCE_INLINE void FillTrainingTile(size_t normals,
                                                size_t tilePacks,
                                                size_t firstPath,
@@ -1975,23 +2053,26 @@ namespace Dal::Script {
                                                TrainingGaussians_* gaussians,
                                                size_t gaussianOffset,
                                                Vector_<>* draws,
-                                               AAD::Jit::Pack_* buf) {
+                                               PackT_* buf,
+                                               std::vector<AAD::Jit::Pack_>* pack4Buf) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 if (normals == 0)
                     return;
                 if (!gaussians) {
-                    FillNormalTile(normals, tilePacks, random, draws, buf);
+                    FillNormalTile(normals, tilePacks, random, draws, buf, pack4Buf);
                     return;
                 }
                 for (size_t pack = 0; pack < tilePacks; ++pack) {
                     auto* dst = buf + pack * normals;
-                    for (size_t lane = 0; lane < 4; ++lane) {
-                        gaussians->FillNormal(random, gaussianOffset + firstPath + pack * 4 + lane, draws);
+                    for (size_t lane = 0; lane < LANES; ++lane) {
+                        gaussians->FillNormal(random, gaussianOffset + firstPath + pack * LANES + lane, draws);
                         for (size_t k = 0; k < normals; ++k)
                             dst[k][lane] = (*draws)[k];
                     }
                 }
             }
 
+            template <class PackT_>
             FORCE_INLINE void FillTrainingTail(size_t normals,
                                                size_t lanes,
                                                size_t firstPath,
@@ -1999,7 +2080,8 @@ namespace Dal::Script {
                                                TrainingGaussians_* gaussians,
                                                size_t gaussianOffset,
                                                Vector_<>* draws,
-                                               AAD::Jit::Pack_* dst) {
+                                               PackT_* dst) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 if (normals == 0)
                     return;
                 if (!gaussians) {
@@ -2011,12 +2093,12 @@ namespace Dal::Script {
                     for (size_t k = 0; k < normals; ++k)
                         dst[k][lane] = (*draws)[k];
                 }
-                for (size_t lane = lanes; lane < 4; ++lane)
+                for (size_t lane = lanes; lane < LANES; ++lane)
                     for (size_t k = 0; k < normals; ++k)
                         dst[k][lane] = dst[k][0];
             }
 
-            FORCE_INLINE bool StoreOutputRow(const AAD::Jit::Pack_& pack, size_t lanes, double* dst) {
+            template <class PackT_> FORCE_INLINE bool StoreOutputRow(const PackT_& pack, size_t lanes, double* dst) {
                 for (size_t lane = 0; lane < lanes; ++lane) {
                     const double v = pack[lane];
                     if (!std::isfinite(v))
@@ -2026,7 +2108,7 @@ namespace Dal::Script {
                 return true;
             }
 
-            FORCE_INLINE bool StorePositiveRow(const AAD::Jit::Pack_& pack, size_t lanes, double* dst) {
+            template <class PackT_> FORCE_INLINE bool StorePositiveRow(const PackT_& pack, size_t lanes, double* dst) {
                 for (size_t lane = 0; lane < lanes; ++lane) {
                     const double v = pack[lane];
                     if (!std::isfinite(v) || !(v > 0.0))
@@ -2036,7 +2118,8 @@ namespace Dal::Script {
                 return true;
             }
 
-            FORCE_INLINE bool ScatterRows(const AAD::Jit::Pack_* src, size_t count, size_t lanes, size_t path, LsmcRows_* dst, bool positive) {
+            template <class PackT_>
+            FORCE_INLINE bool ScatterRows(const PackT_* src, size_t count, size_t lanes, size_t path, LsmcRows_* dst, bool positive) {
                 for (size_t k = 0; k < count; ++k) {
                     double* row = (*dst)[k] + path;
                     if (!(positive ? StorePositiveRow(src[k], lanes, row) : StoreOutputRow(src[k], lanes, row)))
@@ -2045,8 +2128,9 @@ namespace Dal::Script {
                 return true;
             }
 
+            template <class PackT_>
             FORCE_INLINE bool ScatterTrainingPack(const JitLsmcTrainingRequest_& req,
-                                                  const AAD::Jit::Pack_* src,
+                                                  const PackT_* src,
                                                   size_t lanes,
                                                   size_t path,
                                                   size_t nPays,
@@ -2062,27 +2146,30 @@ namespace Dal::Script {
                 return nDisc == 0 || ScatterRows(src + nPays + nXs + nDays, nDisc, lanes, path, req.discountByEvent_, true);
             }
 
-            FORCE_INLINE bool ScatterTrainingOutputs(
-                const JitLsmcTrainingRequest_& req, const AAD::Jit::Pack_* outBuf, size_t packs, size_t basePath, size_t lastLanes) {
+            template <class PackT_>
+            FORCE_INLINE bool
+            ScatterTrainingOutputs(const JitLsmcTrainingRequest_& req, const PackT_* outBuf, size_t packs, size_t basePath, size_t lastLanes) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 const size_t nPays = req.paysEventIds_.size();
                 const size_t nXs = req.exerciseDayCount_ * req.prepared_.Plan().RegressionFeatureCount();
                 const size_t nDays = req.exerciseDayCount_;
                 const size_t nDisc = req.discountByEvent_ ? req.discountByEvent_->Rows() : 0;
                 const size_t outCount = nPays + nXs + nDays + nDisc;
                 for (size_t pack = 0; pack < packs; ++pack) {
-                    const size_t lanes = pack + 1 == packs ? lastLanes : 4;
-                    if (!ScatterTrainingPack(req, outBuf + pack * outCount, lanes, basePath + pack * 4, nPays, nXs, nDays, nDisc))
+                    const size_t lanes = pack + 1 == packs ? lastLanes : LANES;
+                    if (!ScatterTrainingPack(req, outBuf + pack * outCount, lanes, basePath + pack * LANES, nPays, nXs, nDays, nDisc))
                         return false;
                 }
                 return true;
             }
 
-            struct TrainingWorker_ {
+            template <class PackT_> struct TrainingWorker_ {
                 std::unique_ptr<Random_> random_;
                 Vector_<> draws_;
-                std::vector<AAD::Jit::Pack_> space_;
-                std::vector<AAD::Jit::Pack_> normalsBuf_;
-                std::vector<AAD::Jit::Pack_> outBuf_;
+                std::vector<PackT_> space_;
+                std::vector<PackT_> normalsBuf_;
+                std::vector<PackT_> outBuf_;
+                std::vector<AAD::Jit::Pack_> pack4Buf_;
 
                 TrainingWorker_(const JitLsmcTrainingRequest_& req,
                                 const Kernel_& kernel,
@@ -2103,39 +2190,70 @@ namespace Dal::Script {
                 }
             };
 
+            template <class PackT_>
             bool RunTrainingBatch(const JitLsmcTrainingRequest_& req,
                                   const Kernel_& kernel,
                                   size_t normals,
                                   size_t maxTilePacks,
                                   const PathBatch_& batch,
-                                  TrainingWorker_* worker) {
+                                  TrainingWorker_<PackT_>* worker) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 if (worker->random_)
                     worker->random_->SkipTo(req.pathOffset_ + batch.firstPath_);
-                const size_t fullPacks = batch.pathCount_ / 4;
+                const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
                     const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
-                    const size_t basePath = batch.firstPath_ + done * 4;
+                    const size_t basePath = batch.firstPath_ + done * LANES;
                     FillTrainingTile(normals, tilePacks, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &worker->draws_,
-                                     worker->normalsBuf_.data());
-                    kernel.forwardBatch_(worker->space_.data(), worker->normalsBuf_.data(), tilePacks, worker->outBuf_.data());
-                    if (!ScatterTrainingOutputs(req, worker->outBuf_.data(), tilePacks, basePath, 4))
+                                     worker->normalsBuf_.data(), &worker->pack4Buf_);
+                    kernel.ForwardBatch(worker->space_.data(), worker->normalsBuf_.data(), tilePacks, worker->outBuf_.data());
+                    if (!ScatterTrainingOutputs(req, worker->outBuf_.data(), tilePacks, basePath, LANES))
                         return false;
                 }
-                const size_t tail = batch.pathCount_ % 4;
+                const size_t tail = batch.pathCount_ % LANES;
                 if (tail > 0) {
-                    const size_t basePath = batch.firstPath_ + fullPacks * 4;
+                    const size_t basePath = batch.firstPath_ + fullPacks * LANES;
                     FillTrainingTail(normals, tail, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &worker->draws_,
                                      worker->normalsBuf_.data());
-                    kernel.forwardBatch_(worker->space_.data(), worker->normalsBuf_.data(), 1, worker->outBuf_.data());
+                    kernel.ForwardBatch(worker->space_.data(), worker->normalsBuf_.data(), 1, worker->outBuf_.data());
                     if (!ScatterTrainingOutputs(req, worker->outBuf_.data(), 1, basePath, tail))
                         return false;
                 }
                 return true;
             }
 
-            bool SumFinitePacks(const AAD::Jit::Pack_* outBuf, size_t packs, size_t lastLanes, double* sum) {
+            template <class PackT_>
+            bool RunTrainingWorkersTyped(const JitLsmcTrainingRequest_& req,
+                                         const Kernel_& kernel,
+                                         const Vector_<>& inputs,
+                                         size_t normals,
+                                         size_t maxTilePacks,
+                                         size_t outCount) {
+                ThreadPool_* pool = ThreadPool_::GetInstance();
+                Vector_<std::unique_ptr<TrainingWorker_<PackT_>>> states(pool->NumThreads());
+                std::atomic<bool> failed{false};
+                SimulationTaskGroup_ tasks(pool, req.batchPlan_.BatchCount());
+                for (size_t batchIndex = 0; batchIndex < req.batchPlan_.BatchCount(); ++batchIndex) {
+                    const PathBatch_ batch = req.batchPlan_.BatchAt(batchIndex);
+                    tasks.Spawn([&, batch]() {
+                        if (failed.load(std::memory_order_relaxed))
+                            return true;
+                        auto& local = states[ThreadPool_::ThreadNum()];
+                        if (!local)
+                            local = std::make_unique<TrainingWorker_<PackT_>>(req, kernel, inputs, normals, maxTilePacks, outCount);
+                        if (!RunTrainingBatch(req, kernel, normals, maxTilePacks, batch, local.get()))
+                            failed.store(true, std::memory_order_relaxed);
+                        return true;
+                    });
+                }
+                tasks.Complete();
+                return !failed.load(std::memory_order_relaxed);
+            }
+
+            template <class PackT_> bool SumFinitePacks(const PackT_* outBuf, size_t packs, size_t lastLanes, double* sum) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 for (size_t pack = 0; pack < packs; ++pack) {
-                    const size_t lanes = pack + 1 == packs ? lastLanes : 4;
+                    const size_t lanes = pack + 1 == packs ? lastLanes : LANES;
                     for (size_t lane = 0; lane < lanes; ++lane) {
                         const double v = outBuf[pack][lane];
                         if (!std::isfinite(v))
@@ -2146,6 +2264,7 @@ namespace Dal::Script {
                 return true;
             }
 
+            template <class PackT_>
             bool RunForwardValueBatch(size_t normals,
                                       const Kernel_& kernel,
                                       size_t maxTilePacks,
@@ -2153,28 +2272,70 @@ namespace Dal::Script {
                                       const PathBatch_& batch,
                                       Random_* random,
                                       Vector_<>* draws,
-                                      AAD::Jit::Pack_* space,
-                                      AAD::Jit::Pack_* normalsBuf,
-                                      AAD::Jit::Pack_* outBuf,
+                                      PackT_* space,
+                                      PackT_* normalsBuf,
+                                      PackT_* outBuf,
+                                      std::vector<AAD::Jit::Pack_>* pack4Buf,
                                       double* sumOut) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 double sum = 0.0;
                 if (random)
                     random->SkipNormalTo(offset + batch.firstPath_);
-                const size_t fullPacks = batch.pathCount_ / 4;
+                const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
                     const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
-                    FillNormalTile(normals, tilePacks, random, draws, normalsBuf);
-                    kernel.forwardBatch_(space, normalsBuf, tilePacks, outBuf);
-                    if (!SumFinitePacks(outBuf, tilePacks, 4, &sum))
+                    FillNormalTile(normals, tilePacks, random, draws, normalsBuf, pack4Buf);
+                    kernel.ForwardBatch(space, normalsBuf, tilePacks, outBuf);
+                    if (!SumFinitePacks(outBuf, tilePacks, LANES, &sum))
                         return false;
                 }
-                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
                     FillTailPack(normals, tail, random, draws, normalsBuf);
-                    kernel.forwardBatch_(space, normalsBuf, 1, outBuf);
+                    kernel.ForwardBatch(space, normalsBuf, 1, outBuf);
                     if (!SumFinitePacks(outBuf, 1, tail, &sum))
                         return false;
                 }
                 *sumOut = sum;
+                return true;
+            }
+
+            template <class PackT_>
+            bool EvaluateForwardValueTyped(const Path_& path,
+                                           const Kernel_& kernel,
+                                           const AAD::Model_<double>& model,
+                                           const Vector_<>& inputs,
+                                           const AADBatchSettings_& settings,
+                                           size_t offset,
+                                           double* totalOut) {
+                const auto& graph = path.graph_;
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
+                const ChunkPlan_ chunks(settings.nPaths_);
+                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), sizeof(double));
+                OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
+                std::atomic<bool> failed{false};
+                const auto worker = [&](const auto& run) {
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    Vector_<> draws(graph.normals_);
+                    std::vector<PackT_> space(kernel.workspacePacks_);
+                    std::vector<PackT_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    std::vector<PackT_> outBuf(maxTilePacks);
+                    std::vector<AAD::Jit::Pack_> pack4Buf;
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        space[i].fill(inputs[i]);
+                    kernel.Prepare(space.data());
+                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
+                        if (failed.load(std::memory_order_relaxed))
+                            return;
+                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, offset, batch, random.get(), &draws, space.data(),
+                                                  normalsBuf.data(), outBuf.data(), &pack4Buf, value))
+                            failed.store(true, std::memory_order_relaxed);
+                    });
+                };
+                double sum = 0.0;
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](double partial) { sum += partial; });
+                if (failed.load(std::memory_order_relaxed))
+                    return false;
+                *totalOut = sum;
                 return true;
             }
 
@@ -2185,35 +2346,9 @@ namespace Dal::Script {
                                       const AADBatchSettings_& settings,
                                       size_t offset,
                                       double* totalOut) {
-                const auto& graph = path.graph_;
-                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
-                const ChunkPlan_ chunks(settings.nPaths_);
-                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), sizeof(double));
-                OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
-                std::atomic<bool> failed{false};
-                const auto worker = [&](const auto& run) {
-                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
-                    Vector_<> draws(graph.normals_);
-                    std::vector<AAD::Jit::Pack_> space(kernel.workspacePacks_);
-                    std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
-                    std::vector<AAD::Jit::Pack_> outBuf(maxTilePacks);
-                    for (size_t i = 0; i < graph.active_; ++i)
-                        space[i].fill(inputs[i]);
-                    kernel.Prepare(space.data());
-                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
-                        if (failed.load(std::memory_order_relaxed))
-                            return;
-                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, offset, batch, random.get(), &draws, space.data(),
-                                                  normalsBuf.data(), outBuf.data(), value))
-                            failed.store(true, std::memory_order_relaxed);
-                    });
-                };
-                double sum = 0.0;
-                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](double partial) { sum += partial; });
-                if (failed.load(std::memory_order_relaxed))
-                    return false;
-                *totalOut = sum;
-                return true;
+                if (kernel.lanes_ == 8)
+                    return EvaluateForwardValueTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, totalOut);
+                return EvaluateForwardValueTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, totalOut);
             }
         } // namespace
 
@@ -2239,35 +2374,19 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
                 RecordLsmcTraining(req, settings, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = Compile(graph);
+                const auto kernel = CompileWide(graph);
                 const size_t outCount = graph.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(graph.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), std::max<size_t>(1, req.batchPlan_.BatchCount()));
-                const size_t bytes =
-                    (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, graph.normals_) + outCount)) * sizeof(AAD::Jit::Pack_);
+                const size_t packBytes = kernel.lanes_ * sizeof(double);
+                const size_t bytes = (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, graph.normals_) + outCount)) * packBytes;
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT training memory limit");
                 AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
                 if (req.batchPlan_.BatchCount() == 0)
                     return true;
-                ThreadPool_* pool = ThreadPool_::GetInstance();
-                Vector_<std::unique_ptr<TrainingWorker_>> states(pool->NumThreads());
-                std::atomic<bool> failed{false};
-                SimulationTaskGroup_ tasks(pool, req.batchPlan_.BatchCount());
-                for (size_t batchIndex = 0; batchIndex < req.batchPlan_.BatchCount(); ++batchIndex) {
-                    const PathBatch_ batch = req.batchPlan_.BatchAt(batchIndex);
-                    tasks.Spawn([&, batch]() {
-                        if (failed.load(std::memory_order_relaxed))
-                            return true;
-                        auto& local = states[ThreadPool_::ThreadNum()];
-                        if (!local)
-                            local = std::make_unique<TrainingWorker_>(req, kernel, inputs, graph.normals_, maxTilePacks, outCount);
-                        if (!RunTrainingBatch(req, kernel, graph.normals_, maxTilePacks, batch, local.get()))
-                            failed.store(true, std::memory_order_relaxed);
-                        return true;
-                    });
-                }
-                tasks.Complete();
-                return !failed.load(std::memory_order_relaxed);
+                if (kernel.lanes_ == 8)
+                    return RunTrainingWorkersTyped<AAD::Jit::Pack512_>(req, kernel, inputs, graph.normals_, maxTilePacks, outCount);
+                return RunTrainingWorkersTyped<AAD::Jit::Pack_>(req, kernel, inputs, graph.normals_, maxTilePacks, outCount);
             } catch (const Unsupported_&) {
                 return false;
             }
@@ -2295,11 +2414,11 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, &req.modelData_, rates, inputs, consts);
                 Record(product, &req.prepared_, req.modelData_, *req.compiled_, settings, &req.exercise_, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = Compile(graph);
+                const auto kernel = CompileWide(graph);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
-                const size_t bytes =
-                    (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, graph.normals_) + 1)) * sizeof(AAD::Jit::Pack_);
+                const size_t packBytes = kernel.lanes_ * sizeof(double);
+                const size_t bytes = (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, graph.normals_) + 1)) * packBytes;
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT value memory limit");
                 AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
                 return EvaluateForwardValue(path, kernel, req.model_, inputs, settings, req.exercise_.offset_, req.value_);

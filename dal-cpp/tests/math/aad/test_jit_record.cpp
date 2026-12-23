@@ -1022,3 +1022,132 @@ TEST(JitRecordTest, TestLoopBlockGuardsTriggerExactFailureReason) {
         ASSERT_STREQ(err.reason_, "Non-finite model path");
     }
 }
+
+namespace {
+    bool ContainsEvexPrefix(const std::uint8_t* code, size_t size) {
+        return code && std::find(code, code + size, std::uint8_t{0x62}) != code + size;
+    }
+
+    Jit::Graph_ BuildAllOpsAvx512Graph() {
+        Jit::Graph_ g{4, 10};
+        const auto x0 = g.Input(0), x1 = g.Input(1), x2 = g.Input(2), x3 = g.Input(3);
+        const auto z0 = g.Input(4), z1 = g.Input(5);
+        const auto a = Jit::Exp(x0 * 0.1 + z0) + Jit::Log(Jit::Abs(x1) + 1.5) + Jit::Sqrt(x2 * x2 + 1.0);
+        const auto b = Jit::Pow(Jit::Abs(x0) + 1.2, x3 * 0.5 + 1.1) + Jit::Ncdf(z0) + Jit::Npdf(z1) + Jit::Erfc(z0 * 0.5);
+        const auto c1 = Jit::CmpLt(a, b);
+        const auto c2 = Jit::CmpGe(z0, z1);
+        const auto m = Jit::MaskOr(Jit::MaskAnd(c1, Jit::MaskNot(c2)), Jit::CmpEq(x0, x1));
+        const auto sel = Jit::Select(m, Jit::Max(a, b), Jit::Min(a, -b) / (x2 + 2.0));
+        const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+        const auto loopOut =
+            Jit::AddLoop(&g, {bodyId, 8, 2, {(x2 - x1 * x1 * 0.5).slot_, x1.slot_, x3.slot_},
+                              {Jit::Log(x0).slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, MakeStepSchedule(8), {}});
+        g.AddOutput((sel + loopOut[2] * loopOut[1]).slot_);
+        g.AddOutput((b - a).slot_);
+        g.guards_.spots_.push_back(sel.slot_);
+        g.guards_.denominators_.push_back((x2 + 2.0).slot_);
+        return g;
+    }
+
+    Jit::Graph_ BuildWideLiveGraph(size_t width) {
+        Jit::Graph_ g{2, 2};
+        const auto x = g.Input(0), y = g.Input(1), z0 = g.Input(2), z1 = g.Input(3);
+        std::vector<Jit::Scalar_> live;
+        live.reserve(width);
+        for (size_t k = 0; k < width; ++k) {
+            const double c = 0.1 + 0.05 * static_cast<double>(k);
+            // Non-active temporaries depending on normals stay in forward registers without reverse-pinning.
+            live.push_back((z0 + c) * (z1 + 0.3 * c) + z0 * z0);
+        }
+        auto acc = x * y;
+        for (size_t k = 0; k < width; ++k)
+            acc = acc + live[k] * (1.0 + 0.01 * static_cast<double>(k));
+        g.root_ = acc.slot_;
+        return g;
+    }
+
+    void CheckPack512GuardReason(const Jit::Kernel_& k, const std::vector<Jit::Pack512_>& space, const char* expected) {
+        try {
+            k.Validate(space.data(), 8);
+            FAIL() << "Expected guard failure: " << expected;
+        } catch (const Jit::Unsupported_& err) {
+            ASSERT_STREQ(err.reason_, expected);
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestAvx512CodegenCoversAllOpcodesAndEliminatesRegisterSpills) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto gAll = BuildAllOpsAvx512Graph();
+    const auto k2 = Jit::Compile(gAll, Jit::Isa_::AVX2, true);
+    const auto k512 = Jit::Compile(gAll, Jit::Isa_::AVX512, false);
+    ASSERT_EQ(k2.isa_, Jit::Isa_::AVX2);
+    ASSERT_EQ(k2.lanes_, 4U);
+    ASSERT_EQ(k512.isa_, Jit::Isa_::AVX512);
+    ASSERT_EQ(k512.lanes_, 8U);
+    ASSERT_GT(k512.codeBytes_, 0U);
+    ASSERT_TRUE(ContainsEvexPrefix(k512.codeBegin_, k512.codeBytes_));
+    ASSERT_NE(k512.runBatch512_, nullptr);
+    ASSERT_NE(k512.forwardBatch512_, nullptr);
+    ASSERT_EQ(k512.runBatch_, nullptr);
+    ASSERT_FALSE(k512.cacheHit_);
+    ASSERT_TRUE(Jit::Compile(gAll, Jit::Isa_::AVX512, false).cacheHit_);
+    ASSERT_TRUE(Jit::Compile(gAll, Jit::Isa_::AVX2, true).cacheHit_);
+
+    // 18 simultaneously live non-pinned temporaries spill on 16-YMM AVX2 (10 fwd regs) but fit with 0 spills on 32-ZMM AVX-512 (26 fwd regs).
+    const auto gWide = BuildWideLiveGraph(18);
+    const auto w2 = Jit::Compile(gWide, Jit::Isa_::AVX2, true);
+    const auto w512 = Jit::Compile(gWide, Jit::Isa_::AVX512, false);
+    ASSERT_GT(w2.forwardSpills_, 0U);
+    ASSERT_EQ(w512.forwardSpills_, 0U);
+    ASSERT_LT(w512.workspacePacks_, w2.workspacePacks_);
+}
+
+TEST(JitRecordTest, TestAvx512RuntimeDispatchValidateAndParity) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::Graph_ g{2, 1};
+    const auto x = g.Input(0), y = g.Input(1), z = g.Input(2);
+    const auto num = Jit::Exp(x * z) + Jit::Ncdf(y + z);
+    const auto out = num / y;
+    g.root_ = out.slot_;
+    g.guards_.spots_.push_back(num.slot_);
+    g.guards_.denominators_.push_back(y.slot_);
+    const auto wide = Jit::CompileWide(g);
+    ASSERT_EQ(wide.isa_, Jit::ActiveIsa());
+    ASSERT_EQ(wide.lanes_, wide.isa_ == Jit::Isa_::AVX512 ? 8U : 4U);
+
+    // Validate(const Pack512_*, 8) works portably on all CPUs and enforces exact lane & check priority.
+    const auto k512 = Jit::Compile(g, Jit::Isa_::AVX512, false);
+    std::vector<Jit::Pack512_> space(k512.workspacePacks_);
+    for (auto& pack : space)
+        pack.fill(1.0);
+    ASSERT_NO_THROW(k512.Validate(space.data(), 8));
+    space[k512.guards_->denominators_.front()][6] = 0.0;
+    CheckPack512GuardReason(k512, space, "Invalid division");
+    space[k512.guards_->spots_.front()][5] = std::numeric_limits<double>::quiet_NaN();
+    CheckPack512GuardReason(k512, space, "Non-finite model path");
+
+    if (!Jit::Avx512Available()) {
+        ASSERT_THROW((void)Jit::Compile(g, Jit::Isa_::AVX512, true), Jit::Unsupported_);
+        return;
+    }
+    for (size_t l = 0; l < 8; ++l) {
+        space[0][l] = 0.3 + 0.1 * static_cast<double>(l);
+        space[1][l] = 1.2 + 0.05 * static_cast<double>(l);
+        space[2][l] = -0.6 + 0.2 * static_cast<double>(l);
+    }
+    k512.Prepare(space.data());
+    k512.ClearAdjoints(space.data());
+    space[k512.primalPacks_ + 2].fill(1.0);
+    k512.Run(space.data());
+    for (size_t l = 0; l < 8; ++l) {
+        const auto ref = EvalWithAad({space[0][l], space[1][l]}, [&](const std::vector<AAD::Number_>& in) -> AAD::Number_ {
+            return (Dal::exp(in[0] * space[2][l]) + Dal::NCDF(in[1] + space[2][l])) / in[1];
+        });
+        ASSERT_NEAR(space[k512.payoff_][l], ref.value_, 1e-12);
+        ASSERT_NEAR(space[k512.primalPacks_][l], ref.grad_[0], 1e-12);
+        ASSERT_NEAR(space[k512.primalPacks_ + 1][l], ref.grad_[1], 1e-12);
+    }
+}
