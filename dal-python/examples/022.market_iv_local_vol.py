@@ -2,6 +2,7 @@ import math
 
 import dal
 from float_format import format_float
+from table_format import format_ms, measure_median_ms, measure_ms, print_performance_table, print_table
 
 
 def require(condition, message):
@@ -25,37 +26,65 @@ for i in range(1, 9):
             quotes.append(dal.MarketIvQuote_(id=str(len(quotes)), expiry=expiry,
                           strike=forward * math.exp(k), option_type="CALL", quote_type="DECIMAL_IV", mid=math.sqrt(w / t)))
 market = dal.MarketIvMarket_(today, 100., terms)
-fit = dal.MarketIvFitResult_New(dal.MarketIvFitRequest_(market, quotes))
+fit, fit_ms = measure_ms(lambda: dal.MarketIvFitResult_New(dal.MarketIvFitRequest_(market, quotes)))
 require(fit.is_success, fit.failure)
-print("Calibration (decimal IV)")
-print(f"{'Quote':<12}{'Market':>16}{'Fitted':>16}{'Residual':>16}")
-print("-" * 60)
-for quote, row in zip(quotes, fit.quotes):
-    print(f"{quote.id:<12}{format_float(quote.mid):>16}{format_float(row.native_fitted):>16}{format_float(row.native_residual):>16}")
+print_table(
+    "Market IV calibration (decimal IV)",
+    ["Quote", "Market", "Fitted", "Residual"],
+    [
+        [quote.id, format_float(quote.mid, 6), format_float(row.native_fitted, 6), format_float(row.native_residual, 6)]
+        for quote, row in zip(quotes, fit.quotes)
+    ],
+    alignments=["<", ">", ">", ">"],
+    min_widths=[8, 14, 14, 14],
+    banner=True,
+)
 print(f"Fit status={fit.status} rho={format_float(fit.snapshot.rho)} "
       f"eta={format_float(fit.snapshot.eta)} certified={fit.snapshot.certificate.certified}")
-grid = dal.MarketIvDupireResult_New(fit.snapshot, dal.MarketIvDupireRequest_(
-    [100 * math.exp(-.7 + 1.4 * i / 20) for i in range(21)], [.01 + .99 * j / 12 for j in range(13)]))
+grid, grid_ms = measure_ms(
+    lambda: dal.MarketIvDupireResult_New(
+        fit.snapshot,
+        dal.MarketIvDupireRequest_(
+            [100 * math.exp(-.7 + 1.4 * i / 20) for i in range(21)], [.01 + .99 * j / 12 for j in range(13)]
+        ),
+    )
+)
 require(grid.is_success, grid.failure)
 settings = dal.MarketIvLocalVolModelSettings_("EQ[A]", "USD", "W_EQ", 1.25)
 model = dal.MarketIvLocalVolModelData_New("market", grid, settings)
 print(f"source={model.source_identity}\nmodel={model.model_identity}")
 valuation = dal.ScriptValuationSettings_(evaluation_date=today)
 simulation = dal.MonteCarloSettings_(method="mrg32")
-print("Valuation (USD, 16384 paths; smoke tolerances)")
-print(f"{'Product':<16}{'Method':<18}{'PV':>16}{'Reference':>16}{'Error':>16}")
-print("-" * 82)
 call = dal.Product_New([today.AddDays(365)], ["pay PAYS MAX(FIX(EQ[A]) - 100, 0)"])
 reference = dal.MarketIvPointResult_New(fit.snapshot, dal.MarketIvQuery_(100., 1.)).call_price
+val_rows = []
+perf_rows = [
+    ("SSVI market IV fit", "Native C++", "12 quotes", fit_ms, ""),
+    ("Dupire local-vol grid", "Native C++", "21x13 grid", grid_ms, ""),
+]
 for label, event, expected, tolerance in (
     ("Call", "pay PAYS MAX(FIX(EQ[A]) - 100, 0)", reference, .5),
     ("Forward claim", "pay PAYS FIX(EQ[A])", 100 * math.exp(.005), .8),
     ("Unit payment", "pay PAYS 1", math.exp(-.025), 2e-12),
 ):
     product = dal.Product_New([today.AddDays(365)], [event])
-    pv = dal.MonteCarlo_ValueWithSettings(product, model, 16384, valuation=valuation, simulation=simulation)["PV"]
+    res, mc_ms = measure_median_ms(
+        lambda: dal.MonteCarlo_ValueWithSettings(product, model, 16384, valuation=valuation, simulation=simulation),
+        warmup=1,
+        rounds=3,
+    )
+    pv = res["PV"]
     require(math.isfinite(pv) and abs(pv - expected) < tolerance, f"{label} smoke check failed")
-    print(f"{label:<16}{'Local-vol MC':<18}{format_float(pv):>16}{format_float(expected):>16}{format_float(pv - expected):>16}")
+    val_rows.append([label, "Local-vol MC", format_float(pv, 6), format_float(expected, 6), format_float(pv - expected, 6), format_ms(mc_ms)])
+    perf_rows.append((f"Local-vol MC {label}", "MRG32", "16384 paths", mc_ms, "median of 3"))
+
+print_table(
+    "Valuation (USD, 16384 paths; smoke tolerances)",
+    ["Product", "Method", "PV", "Reference", "Error", "Median (ms)"],
+    val_rows,
+    alignments=["<", "<", ">", ">", ">", ">"],
+    min_widths=[16, 14, 14, 14, 14, 12],
+)
 report = dal.MarketIvLocalVolModelData_Get_Execution(call, model, valuation=valuation, simulation=simulation)
 require(report["per_path_market_queries"] == 0 and report["prepared_columns"] == report["internal_steps"], "Preparation check failed")
 for warning in model.warnings:
@@ -67,4 +96,5 @@ except dal.MarketIvLocalVolError as error:
     print(f"{error.code}: {error.field}")
 else:
     raise RuntimeError("Expected passive-only rejection")
+print_performance_table(perf_rows)
 print("Market-grid checks passed")

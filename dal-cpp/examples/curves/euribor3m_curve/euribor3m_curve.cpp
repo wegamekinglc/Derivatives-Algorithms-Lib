@@ -28,9 +28,8 @@
 #include <dal/time/daybasis.hpp>
 #include <dal/time/holidays.hpp>
 #include <dal/time/periodlength.hpp>
-#include <dal/utilities/timer.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -190,63 +189,52 @@ namespace {
     }
 
     void PrintInstruments(const Vector_<InstrumentEntry_>& entries) {
-        const Vector_<int> w = {22, 12, 12, 12};
-        std::cout << std::left << std::setw(w[0]) << "Instrument" << std::right << std::setw(w[1]) << "Start"
-                  << std::setw(w[2]) << "Maturity" << std::setw(w[3]) << "Market(%)" << '\n';
-        std::cout << std::string(58, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
+        Examples::Table_ table("Input instruments",
+                               {Examples::LeftCol("Instrument", 18), Examples::RightCol("Start", 10), Examples::RightCol("Maturity", 10),
+                                Examples::RightCol("Market(%)", 10)});
         for (const auto& e : entries) {
             const auto span = e.inst_->TimeSpan();
-            std::cout << std::left << std::setw(w[0]) << e.name_ << std::right << std::setw(w[1])
-                      << Date::ToString(span.first) << std::setw(w[2]) << Date::ToString(span.second)
-                      << std::setw(w[3]) << e.inst_->MarketRate() * 100.0 << '\n';
+            table.AddRow({e.name_.c_str(), Date::ToString(span.first).c_str(), Date::ToString(span.second).c_str(),
+                          Examples::FmtFixed(e.inst_->MarketRate() * 100.0, 6)});
         }
-        std::cout << std::string(58, '-') << "\n\n";
+        table.Print();
     }
 
-    void PrintResiduals(const CurveCalibrationDiagnostics_& d, const Vector_<String_>& names) {
-        const Vector_<int> w = {26, 12, 12, 20};
-        std::cout << std::left << std::setw(w[0]) << "Instrument" << std::right << std::setw(w[1]) << "Market(%)"
-                  << std::setw(w[2]) << "Model(%)" << std::setw(w[3]) << "Error(bp)" << '\n';
-        std::cout << std::string(70, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
+    void PrintResiduals(const CurveCalibrationDiagnostics_& d, const Vector_<String_>& names, double elapsedMs) {
+        Examples::Table_ table("Calibration residuals  (" + Examples::FmtMs(elapsedMs) + " ms)",
+                               {Examples::LeftCol("Instrument", 18), Examples::RightCol("Market(%)", 10), Examples::RightCol("Model(%)", 10),
+                                Examples::RightCol("Error(bp)", 14)});
         for (int i = 0; i < static_cast<int>(d.instrumentNames_.size()); ++i) {
-            std::cout << std::left << std::setw(w[0]) << (static_cast<size_t>(i) < names.size() ? names[i].c_str() : d.instrumentNames_[i].c_str())
-                      << std::right << std::setw(w[1]) << d.marketRates_[i] * 100.0 << std::setw(w[2]) << d.modelRates_[i] * 100.0 << std::setw(w[3])
-                      << ExampleFloat(d.residuals_[i] * 10000.0, 6) << '\n';
+            table.AddRow({static_cast<size_t>(i) < names.size() ? names[i].c_str() : d.instrumentNames_[i].c_str(),
+                          Examples::FmtFixed(d.marketRates_[i] * 100.0, 6), Examples::FmtFixed(d.modelRates_[i] * 100.0, 6),
+                          ExampleFloat(d.residuals_[i] * 10000.0, 6)});
         }
-        std::cout << std::string(70, '-') << '\n';
-        std::cout << std::left << std::setw(w[0]) << "RMS / max abs residual" << std::right << std::setw(w[1]) << "" << std::setw(w[2])
-                  << ExampleFloat(d.rmsResidual_ * 10000.0, 6) << std::setw(w[3]) << ExampleFloat(d.maxAbsResidual_ * 10000.0, 6) << "  (bp)\n\n";
+        table.AddRow({"RMS / max abs (bp)", "", ExampleFloat(d.rmsResidual_ * 10000.0, 6), ExampleFloat(d.maxAbsResidual_ * 10000.0, 6)});
+        table.Print();
     }
 
     void PrintCurve(const DiscountCurve_& curve, const Date_& today, const Vector_<int>& tenorMonths) {
-        const Vector_<int> w = {8, 14, 14, 16};
-        std::cout << std::left << std::setw(w[0]) << "Tenor" << std::right << std::setw(w[1]) << "Maturity"
-                  << std::setw(w[2]) << "ZeroRate(%)" << std::setw(w[3]) << "DiscountFactor" << '\n';
-        std::cout << std::string(52, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
+        Examples::Table_ table("Calibrated curve (continuously-compounded zero, ACT/365F)",
+                               {Examples::LeftCol("Tenor", 6), Examples::RightCol("Maturity", 10), Examples::RightCol("ZeroRate(%)", 11),
+                                Examples::RightCol("DiscountFactor", 14)});
         for (const int m : tenorMonths) {
             const std::string label = (m % 12 == 0) ? (std::to_string(m / 12) + "Y") : (std::to_string(m) + "M");
             const Date_ d = Date::AddMonths(today, m);
             const double df = curve(today, d);
             const double yf = static_cast<double>(d - today) / 365.0;
             const double zero = yf > 0.0 ? -std::log(df) / yf : 0.0;
-            std::cout << std::left << std::setw(w[0]) << label << std::right << std::setw(w[1])
-                      << Date::ToString(d) << std::setw(w[2]) << zero * 100.0 << std::setw(w[3]) << df << '\n';
+            table.AddRow({label, Date::ToString(d).c_str(), Examples::FmtFixed(zero * 100.0, 6), Examples::FmtFixed(df, 6)});
         }
-        std::cout << std::string(52, '-') << "\n\n";
+        table.Print();
     }
 
     void PrintBenchmarkComparison(const DiscountCurve_& curve,
                                   const Date_& today,
                                   const Vector_<BenchmarkRow_>& bench) {
-        const Vector_<int> w = {12, 11, 11, 10, 11, 11, 11};
-        std::cout << std::left << std::setw(w[0]) << "Date" << std::right << std::setw(w[1]) << "BenchZero%"
-                  << std::setw(w[2]) << "MineZero%" << std::setw(w[3]) << "dZero(bp)" << std::setw(w[4]) << "BenchDF"
-                  << std::setw(w[5]) << "MineDF" << std::setw(w[6]) << "dDF" << '\n';
-        std::cout << std::string(77, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
+        Examples::Table_ table("Benchmark comparison  (EUR_3M_EURIBOR_curve_20260430.csv)",
+                               {Examples::LeftCol("Date", 10), Examples::RightCol("BenchZero%", 10), Examples::RightCol("MineZero%", 10),
+                                Examples::RightCol("dZero(bp)", 10), Examples::RightCol("BenchDF", 10), Examples::RightCol("MineDF", 10),
+                                Examples::RightCol("dDF", 10)});
         double maxAbsDz = 0.0, sqDz = 0.0, maxAbsDdf = 0.0;
         int n = 0;
         for (const auto& b : bench) {
@@ -260,13 +248,14 @@ namespace {
             sqDz += dz * dz;
             maxAbsDdf = std::max(maxAbsDdf, std::fabs(ddf));
             ++n;
-            std::cout << std::left << std::setw(w[0]) << Date::ToString(d) << std::right << std::setw(w[1])
-                      << b.zeroPct_ << std::setw(w[2]) << myZero << std::setw(w[3]) << dz << std::setw(w[4])
-                      << b.discount_ << std::setw(w[5]) << myDf << std::setw(w[6]) << ddf << '\n';
+            table.AddRow({Date::ToString(d).c_str(), Examples::FmtFixed(b.zeroPct_, 6), Examples::FmtFixed(myZero, 6),
+                          Examples::FmtFixed(dz, 6), Examples::FmtFixed(b.discount_, 6), Examples::FmtFixed(myDf, 6),
+                          Examples::FmtFixed(ddf, 6)});
         }
-        std::cout << std::string(77, '-') << '\n';
-        std::cout << "\n  dZero (bp):  RMS = " << std::sqrt(sqDz / n) << "   max abs = " << maxAbsDz
-                  << "      dDF:  max abs = " << maxAbsDdf << "\n\n";
+        table.Print();
+        std::cout << "dZero (bp): RMS=" << Examples::FmtFixed(std::sqrt(sqDz / n), 6)
+                  << "  max abs=" << Examples::FmtFixed(maxAbsDz, 6)
+                  << "  |  dDF: max abs=" << Examples::FmtFixed(maxAbsDdf, 6) << "\n";
     }
 
     struct InstrumentCounts_ {
@@ -414,25 +403,14 @@ int main() {
               << "\n\n";
     PrintInstruments(ordered);
 
-    Timer_ timer;
-    timer.Reset();
-    const auto result = CalibrateYieldCurve(spec);
-    const auto elapsedMs = timer.Elapsed<milliseconds>();
+    const auto [result, elapsedMs] = Examples::TimedMedian([&] { return CalibrateYieldCurve(spec); }, 1, 3);
 
-    std::cout << std::string(70, '=') << "\n"
-              << "  Calibration residuals  (elapsed: " << elapsedMs << " ms)\n"
-              << std::string(70, '=') << "\n\n";
-    PrintResiduals(result.diagnostics_, displayNames);
-
-    std::cout << std::string(70, '=') << "\n"
-              << "  Calibrated curve (continuously-compounded zero, ACT/365F)\n"
-              << std::string(70, '=') << "\n\n";
+    PrintResiduals(result.diagnostics_, displayNames, elapsedMs);
     PrintCurve(*result.curve_, today, {6, 12, 24, 36, 60, 84, 120, 180, 240, 360});
-
-    std::cout << std::string(70, '=') << "\n"
-              << "  Benchmark comparison  (EUR_3M_EURIBOR_curve_20260430.csv)\n"
-              << std::string(70, '=') << "\n\n";
     PrintBenchmarkComparison(*result.curve_, today, BENCHMARK);
+    Examples::PrintPerformanceTable({{"Euribor 3M bootstrap", "Native C++",
+                                      std::to_string(ordered.size()) + " instruments, " + std::to_string(spec.knotDates_.size()) + " knots",
+                                      elapsedMs, "median of 3"}});
 
     return 0;
 }

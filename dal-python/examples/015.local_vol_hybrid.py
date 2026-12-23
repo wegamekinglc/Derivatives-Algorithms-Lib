@@ -2,6 +2,7 @@
 """Price one equity claim with BS/local vol and GSR/local vol in Hybrid."""
 
 import dal
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 today = dal.Date_(2026, 9, 28)
 expiry = dal.Date_(2027, 9, 28)
@@ -55,17 +56,26 @@ def value(product, model):
         product,
         model,
         4096,
-        simulation=dal.MonteCarloSettings_(second_order_inputs=["spot:EQ[A]"]),
+        simulation=dal.MonteCarloSettings_(enable_aad=True, compiled=True, second_order_inputs=["spot:EQ[A]"]),
     )
 
 
-print("| Model | Product | PV |")
-print("|---|---|---:|")
-for name, model in [
-    ("BS + Local vol", bs_local_vol),
-    ("GSR + Local vol", gsr_local_vol),
-]:
-    result = value(equity_claim, model)
-    print(f"| {name} | Equity call | {result['PV']:.6f} | Gamma={result['d2_spot:EQ[A]']:.8f}")
-result = value(bond_claim, gsr_local_vol)
-print(f"| GSR + Local vol | Bond | {result['PV']:.6f} | Gamma={result['d2_spot:EQ[A]']:.8f}")
+rows = []
+perf = []
+for name, prod_label, product, model in (
+    ("BS + Local vol", "Equity call", equity_claim, bs_local_vol),
+    ("GSR + Local vol", "Equity call", equity_claim, gsr_local_vol),
+    ("GSR + Local vol", "Bond", bond_claim, gsr_local_vol),
+):
+    result, ms = measure_median_ms(lambda: value(product, model), warmup=1, rounds=3)
+    rows.append([name, prod_label, f"{result['PV']:.6f}", f"{result['d_spot:EQ[A]']:.6f}", f"{result['d2_spot:EQ[A]']:.8f}"])
+    perf.append((f"{name} / {prod_label}", current_aad_engine(), "4096 paths (AAD+d2)", ms, "median of 3"))
+
+print_table(
+    "Local-vol & GSR-hybrid Monte Carlo valuation (4096 paths)",
+    ["Model", "Product", "PV", "Delta (EQ[A])", "Gamma (EQ[A])"],
+    rows,
+    alignments=["<", "<", ">", ">", ">"],
+    min_widths=[18, 12, 12, 14, 16],
+)
+print_performance_table(perf)

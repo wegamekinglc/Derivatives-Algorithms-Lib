@@ -10,12 +10,14 @@
 #include <dal/curve/xccyjointcalibration.hpp>
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/ycinstrument.hpp>
+#include <dal/math/aad/engine.hpp>
+#include <dal/platform/initall.hpp>
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/time/daybasis.hpp>
 #include <dal/time/holidays.hpp>
 #include <dal/time/periodlength.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -204,7 +206,8 @@ namespace {
     bool PrintAndValidate(const JointXccyCalibrationResult_& result,
                           const Vector_<>& domesticParameters,
                           const Vector_<>& foreignParameters,
-                          const Vector_<>& basisParameters) {
+                          const Vector_<>& basisParameters,
+                          double calMs) {
         Vector_<> truth = domesticParameters;
         truth.Append(foreignParameters);
         truth.Append(basisParameters);
@@ -212,11 +215,9 @@ namespace {
         double maxParameterError = 0.0;
         std::cout << "converged=" << std::boolalpha << result.converged_ << " maxResidual=" << ExampleFloat(result.jointMaxAbsResidual_)
                   << " jacobian=" << result.jacobianAtSolution_.Rows() << "x" << result.jacobianAtSolution_.Cols() << '\n';
-        std::cout << '\n' << std::string(70, '=') << "\n  Joint cross-currency parameter recovery\n"
-                  << std::string(70, '=') << "\n\n"
-                  << std::left << std::setw(26) << "Curve" << std::setw(18) << "Parameters"
-                  << std::setw(18) << "Residuals" << std::right << std::setw(18) << "Recovery error" << '\n'
-                  << std::string(80, '-') << '\n';
+        Examples::Table_ table("Joint cross-currency parameter recovery",
+                               {Examples::LeftCol("Curve", 22), Examples::LeftCol("Parameters", 12), Examples::LeftCol("Residuals", 12),
+                                Examples::RightCol("Recovery error", 16)});
         for (int i = 0; i < static_cast<int>(result.parameterRanges_.size()); ++i) {
             const auto& parameterRange = result.parameterRanges_[i];
             const auto& residualRange = result.residualRanges_[i];
@@ -226,16 +227,20 @@ namespace {
                                               std::to_string(parameterRange.offset_ + parameterRange.size_) + ")";
             const std::string residualSpan = "[" + std::to_string(residualRange.offset_) + "," +
                                              std::to_string(residualRange.offset_ + residualRange.size_) + ")";
-            std::cout << std::left << std::setw(26) << parameterRange.name_ << std::setw(18) << parameterSpan << std::setw(18) << residualSpan
-                      << std::right << std::setw(18) << ExampleFloat(blockError) << '\n';
+            table.AddRow({parameterRange.name_.c_str(), parameterSpan, residualSpan, ExampleFloat(blockError)});
         }
-        std::cout << std::string(80, '-') << "\n\n";
+        table.Print();
+        Examples::PrintPerformanceTable({{"Joint XCCY MTM calibration", AAD::CurrentEngine().c_str(),
+                                          std::to_string(result.jacobianAtSolution_.Rows()) + "x" +
+                                              std::to_string(result.jacobianAtSolution_.Cols()) + " system",
+                                          calMs, "median of 3"}});
         return result.converged_ && result.jointMaxAbsResidual_ < 1.0e-8 && maxParameterError < 1.0e-8 && !result.jacobianAtSolution_.Empty() &&
                !result.parameterRanges_.empty();
     }
 } // namespace
 
 int main() {
+    RegisterAll_::Init();
     const Date_ today(2025, 1, 16);
     const DateTime_ valuationTime(today, 9, 0);
     const CurrencyPair_ pair(Ccy_("USD"), Ccy_("EUR"));
@@ -261,6 +266,6 @@ int main() {
     const XccyBasisCurveDeclaration_ basis =
         MakeBasisDeclaration(today, inProgressStart, knots, maturities, mtmConfig, domestic, foreign, fixings, basisParameters);
     const JointXccyCalibrationSpec_ spec = JointSpec(valuationTime, pair, domestic.declaration_, foreign.declaration_, basis, fixings);
-    const JointXccyCalibrationResult_ result = CalibrateJointXccyMarket(spec);
-    return PrintAndValidate(result, domestic.parameters_, foreign.parameters_, basisParameters) ? 0 : 1;
+    const auto [result, calMs] = Examples::TimedMedian([&] { return CalibrateJointXccyMarket(spec); }, 1, 3);
+    return PrintAndValidate(result, domestic.parameters_, foreign.parameters_, basisParameters, calMs) ? 0 : 1;
 }

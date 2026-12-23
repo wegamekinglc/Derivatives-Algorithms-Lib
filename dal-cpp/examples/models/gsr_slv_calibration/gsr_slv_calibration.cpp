@@ -16,6 +16,7 @@
 
 #include <dal/curve/calibration.hpp>
 #include <dal/curve/ycinstrument.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/matrix/matrixutils.hpp>
 #include <dal/model/gsrcalibration.hpp>
 #include <dal/model/gsrmarketcalibration.hpp>
@@ -25,7 +26,7 @@
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -237,6 +238,9 @@ namespace {
 
     struct ScriptValues_ {
         double plain_;
+        double plainMs_;
+        double aadMs_;
+        std::string engine_;
         std::map<std::string, double> adjoint_;
     };
 
@@ -248,10 +252,11 @@ namespace {
         execution.compiled_ = true;
         execution.useBb_ = true;
         execution.smooth_ = 1e-8;
-        const auto plain = Script::MCSimulation<double>(product, model, paths, valuation, execution);
+        const auto [plain, plainMs] = Examples::TimedOnce([&] { return Script::MCSimulation<double>(product, model, paths, valuation, execution); });
         execution.enableAad_ = true;
         execution.secondOrderInputs_ = {"STRIKE", "volOfVol"};
-        const auto adjoint = Script::MCSimulation<AAD::Number_>(product, model, paths, valuation, execution);
+        const auto [adjoint, aadMs] =
+            Examples::TimedOnce([&] { return Script::MCSimulation<AAD::Number_>(product, model, paths, valuation, execution); });
         const double plainPv = plain.aggregated_ / paths, adjointPv = adjoint.aggregated_ / paths;
         REQUIRE(std::abs(adjointPv - plainPv) <= 1e-10, "AAD and plain PV differ");
         REQUIRE(std::abs(adjointPv - reference.price_) <= 5 * reference.standardError_ + 0.0001, "Script and European pricer differ");
@@ -264,7 +269,7 @@ namespace {
             REQUIRE(std::isfinite(adjoint.SecondOrder(name)), "Non-finite second-order AAD result");
             risks.emplace("d2_" + Text(name), adjoint.SecondOrder(name));
         }
-        return {plainPv, std::move(risks)};
+        return {plainPv, plainMs, aadMs, !adjoint.aad_.engine_.empty() ? std::string(adjoint.aad_.engine_.c_str()) : std::string(AAD::CurrentEngine().c_str()), std::move(risks)};
     }
 
     void ReportRisks(const std::array<std::map<std::string, double>, 2>& risks, const Date_& expiry) {
@@ -281,7 +286,7 @@ namespace {
         PrintTable("AAD input derivatives; calibration held fixed; active inputs", {"Risk", "1Y ATM caplet", "1Y into 2Y payer"}, rows);
     }
 
-    void PriceProducts(const DiscountCurve_& discount, const Handle_<GSRSLVModelData_>& model) {
+    void PriceProducts(const DiscountCurve_& discount, const Handle_<GSRSLVModelData_>& model, std::vector<Examples::PerfRow_>* perf) {
         const auto expiry = TODAY.AddDays(365), first = expiry.AddDays(365), end = first.AddDays(365);
         const double strike = (discount(TODAY, expiry) - discount(TODAY, end)) / (discount(TODAY, first) + discount(TODAY, end));
         const Swaption_ swaption{expiry,
@@ -291,7 +296,8 @@ namespace {
                                  OptionType_("CALL")};
         const GSRMonteCarloSettings_ settings{16384, 27183};
         const auto caplet = Caplet(discount, 365);
-        const auto prices = PriceGSRSLVEuropeanOptions(*model, {caplet, swaption}, settings);
+        const auto [prices, euroMs] = Examples::TimedOnce([&] { return PriceGSRSLVEuropeanOptions(*model, {caplet, swaption}, settings); });
+        perf->push_back({"European MC (2 contracts)", "MRG32", std::to_string(settings.paths_) + " paths", euroMs, ""});
         const Script::ScriptProductData_ capletScript(
             "caplet", {Cell_("STRIKE"), Cell_(expiry)},
             {String_(Precise(caplet.strike_)), String_("pay PAYS MAX(1 - (1 + " + Precise(182.0 / 365.0) + " * STRIKE) * FIX(IR[USD,DF," +
@@ -310,6 +316,8 @@ namespace {
             risks[i] = values.adjoint_;
             rows.push_back({names[i], ExampleFloat(prices[i].price_), ExampleFloat(prices[i].standardError_), ExampleFloat(values.plain_),
                             ExampleFloat(adjoint), DiagnosticValue(adjoint - values.plain_)});
+            perf->push_back({"Script plain: " + names[i], "scalar", std::to_string(settings.paths_) + " paths", values.plainMs_, ""});
+            perf->push_back({"Script AAD+d2: " + names[i], values.engine_, std::to_string(settings.paths_) + " paths", values.aadMs_, ""});
         }
         PrintTable("Product values: unit notional; identical contracts", {"Product", "MRG32 PV", "Pair SE", "Sobol PV", "AAD PV", "AAD-plain"}, rows);
         ReportRisks(risks, expiry);
@@ -320,9 +328,14 @@ int main() {
     RegisterAll_::Init();
     Global::Dates_::SetEvaluationDate(TODAY);
     std::cout << "Three-factor GSR + SLV: calibrated yield curve, illustrative Normal volatility quotes\n";
-    const auto curve = CalibrateCurve();
-    const auto gaussian = CalibrateGaussian(curve);
-    const auto smile = CalibrateSLV(curve, gaussian);
-    PriceProducts(*curve.discount_, smile);
+    std::vector<Examples::PerfRow_> perf;
+    const auto [curve, curveMs] = Examples::TimedOnce([&] { return CalibrateCurve(); });
+    perf.push_back({"Yield curve calibration", AAD::CurrentEngine().c_str(), "9 instruments", curveMs, "AAD Jacobian"});
+    const auto [gaussian, gaussMs] = Examples::TimedOnce([&] { return CalibrateGaussian(curve); });
+    perf.push_back({"Gaussian GSR calibration", AAD::CurrentEngine().c_str(), "15 ATM caplets", gaussMs, "3 level knots"});
+    const auto [smile, slvMs] = Examples::TimedOnce([&] { return CalibrateSLV(curve, gaussian); });
+    perf.push_back({"SLV leverage calibration", AAD::CurrentEngine().c_str(), "15 smile caplets", slvMs, "16k/32k paths"});
+    PriceProducts(*curve.discount_, smile, &perf);
+    Examples::PrintPerformanceTable(perf);
     return 0;
 }

@@ -10,6 +10,8 @@
 #include <dal/curve/xccyscript.hpp>
 #include <dal/platform/initall.hpp>
 
+#include "../../exampletable.hpp"
+
 using namespace Dal;
 
 namespace {
@@ -71,25 +73,31 @@ int main() {
     preparation.xccy_ = context;
     const auto price = PrepareCalibrationInstrument(restored, "Price", preparation);
 
-    std::cout << "MTM principal on " << Date::ToString(plan.resets_[0].effectiveDate_) << " (USD, receive domestic coupons)\n"
-              << std::string(78, '=') << '\n'
-              << std::setw(10) << "USD %" << std::setw(13) << "Repaid" << std::setw(13) << "Advanced" << std::setw(13) << "Net" << std::setw(14)
-              << "Native PV" << std::setw(14) << "Script PV" << '\n'
-              << std::string(78, '-') << '\n'
-              << std::fixed << std::setprecision(6);
+    Examples::Table_ table("MTM principal on " + std::string(Date::ToString(plan.resets_[0].effectiveDate_).c_str()) +
+                               " (USD, receive domestic coupons)",
+                           {Examples::RightCol("USD %", 10), Examples::RightCol("Repaid", 12), Examples::RightCol("Advanced", 12),
+                            Examples::RightCol("Net", 12), Examples::RightCol("Native PV", 12), Examples::RightCol("Script PV", 12)});
     const auto eurCurve = Flat("EUR", 0.);
     const auto foreign = Block(*eurCurve, PeriodLength_("6M"));
+    double nativeTotalMs = 0.0, scriptTotalMs = 0.0;
     for (const double rate : {-.02, 0., .04}) {
         const auto usdCurve = Flat("USD", rate);
         const auto domestic = Block(*usdCurve, PeriodLength_("3M"));
         const XccyMarketView_<double> market{context->valuationTime_, terms.pair_, usd, 1.10, &domestic, &foreign, nullptr};
         const auto amounts = ResolveXccyNotionals(plan, market, *context->fixings_);
         const auto& principal = amounts.domesticNotionals_;
-        const auto native = PriceXccyContract(plan, market, *context->fixings_, 0., true, true);
-        const auto script = EvaluateXccyScript(price, market);
+        const auto [native, nMs] =
+            Examples::TimedMedian([&] { return PriceXccyContract(plan, market, *context->fixings_, 0., true, true); }, 1, 5);
+        const auto [script, sMs] = Examples::TimedMedian([&] { return EvaluateXccyScript(price, market); }, 1, 5);
+        nativeTotalMs += nMs;
+        scriptTotalMs += sMs;
         REQUIRE(std::abs(native) < 1e-10 && std::abs(script - native) < 1e-10, "Matched floating loans must both price at par");
         const auto display = [](double value) { return std::abs(value) < 1e-12 ? 0. : value; };
-        std::cout << std::setw(10) << rate * 100. << std::setw(13) << principal[0] << std::setw(13) << principal[1] << std::setw(13)
-                  << display(principal[0] - principal[1]) << std::setw(14) << display(native) << std::setw(14) << display(script) << '\n';
+        table.AddRow({Examples::FmtFixed(rate * 100., 6), Examples::FmtFixed(principal[0], 6), Examples::FmtFixed(principal[1], 6),
+                      Examples::FmtFixed(display(principal[0] - principal[1]), 6), Examples::FmtFixed(display(native), 6),
+                      Examples::FmtFixed(display(script), 6)});
     }
+    table.Print();
+    Examples::PrintPerformanceTable({{"Native MTM principal pricing", "Native C++", "3 rate scenarios", nativeTotalMs, "sum of medians"},
+                                     {"Script MTM principal pricing", "Script", "3 rate scenarios", scriptTotalMs, "sum of medians"}});
 }
