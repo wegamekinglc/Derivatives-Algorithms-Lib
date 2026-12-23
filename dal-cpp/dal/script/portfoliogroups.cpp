@@ -7,13 +7,14 @@
 namespace Dal::Script::Detail {
     namespace {
         bool SameSimulation(const MonteCarloSettings_& lhs, const MonteCarloSettings_& rhs) {
-            return lhs.aadEngine_ == rhs.aadEngine_ &&
+            return lhs.aadEngine_ == rhs.aadEngine_ && lhs.autoSmoothing_ == rhs.autoSmoothing_ &&
                    std::tie(lhs.rsg_, lhs.useBb_, lhs.enableAad_, lhs.smooth_, lhs.compiled_, lhs.lsmcBasisDegree_, lhs.lsmcTrainingPaths_,
                             lhs.lsmcValidationPaths_, lhs.lsmcRqmcReplicates_, lhs.lsmcTrainingSeed_, lhs.lsmcPricingSeed_, lhs.lsmcPolicyRiskMode_,
                             lhs.lsmcPolicyBumpRelative_, lhs.normalPrecision_, lhs.lsmcCheckpointBlockEvents_, lhs.lsmcTrainingMemoryMb_) ==
-                   std::tie(rhs.rsg_, rhs.useBb_, rhs.enableAad_, rhs.smooth_, rhs.compiled_, rhs.lsmcBasisDegree_, rhs.lsmcTrainingPaths_,
-                            rhs.lsmcValidationPaths_, rhs.lsmcRqmcReplicates_, rhs.lsmcTrainingSeed_, rhs.lsmcPricingSeed_, rhs.lsmcPolicyRiskMode_,
-                            rhs.lsmcPolicyBumpRelative_, rhs.normalPrecision_, rhs.lsmcCheckpointBlockEvents_, rhs.lsmcTrainingMemoryMb_);
+                       std::tie(rhs.rsg_, rhs.useBb_, rhs.enableAad_, rhs.smooth_, rhs.compiled_, rhs.lsmcBasisDegree_, rhs.lsmcTrainingPaths_,
+                                rhs.lsmcValidationPaths_, rhs.lsmcRqmcReplicates_, rhs.lsmcTrainingSeed_, rhs.lsmcPricingSeed_,
+                                rhs.lsmcPolicyRiskMode_, rhs.lsmcPolicyBumpRelative_, rhs.normalPrecision_, rhs.lsmcCheckpointBlockEvents_,
+                                rhs.lsmcTrainingMemoryMb_);
         }
 
         bool SameSlot(const std::optional<ModelObservation_>& lhs, const std::optional<ModelObservation_>& rhs) {

@@ -416,6 +416,7 @@ Use an explicitly typed `ScriptValuationSettings_` for the fourth argument;
 | `MonteCarloSettings_`      | `useBb_`                     | `false`                             | Enable Brownian bridge; a zero-dimensional model constructs neither RNG nor bridge.                                                |
 | `MonteCarloSettings_`      | `enableAad_`                 | `false`                             | Enable parameter risks, hard historical replay, and fuzzy future evaluation.                                                       |
 | `MonteCarloSettings_`      | `smooth_`                    | `0.01`                              | Finite and strictly positive, including when AAD is disabled or the product is expired.                                            |
+| `MonteCarloSettings_`      | `autoSmoothing_`             | `false`                             | [Classify future AAD IF conditions](#automatic-smoothing) during preparation.                                                      |
 | `MonteCarloSettings_`      | `compiled_`                  | `true`                              | Unset also selects compiled execution; explicit `false` selects tree execution.                                                    |
 | `MonteCarloSettings_`      | `normalPrecision_`           | `"Default"`                         | Exact `Default`, `Fast`, or `Precise`; [inverse-normal policy](monte-carlo/sampling.md#monte-carlo-normal-precision).              |
 | `MonteCarloSettings_`      | `lsmcBasisDegree_`           | `3`                                 | Integer 1..8: polynomial degree of the LSMC regression basis for `EXERCISE` valuation.                                             |
@@ -922,9 +923,9 @@ side without adding settled cash. Repricing with changed script parameters
 requires fresh preparation and reselects the historical branch.
 
 Events on or after the evaluation date use exact comparisons in double mode
-and the existing fuzzy kernels in AAD mode. A future condition on an already
+and, by default, the existing fuzzy kernels in AAD mode. A future condition on an already
 known historical fixing can still have fractional truth and parameter risk
-inside its smoothing band. Prepared fuzzy evaluation keeps parsed continuous
+inside its smoothing band. Default fuzzy evaluation keeps parsed continuous
 comparison kernels and their default or explicit runtime widths. Preparation
 skips domain analysis and condition pruning, preserving arithmetic and
 fractional branch weights across nested IFs and later events. Tree and compiled
@@ -939,6 +940,38 @@ fixing of 80 and `K = 79.95` give weight 0.75. A true-branch amount
 SCALE sensitivity 60, and K sensitivity -800. Folding the fixing into a passive
 value must preserve this fractional weight and the live K/SCALE dependencies.
 Finite differences must reprepare and use the same smoothing width and paths.
+
+### Automatic smoothing
+
+Set `MonteCarloSettings_::autoSmoothing_ = true` to classify future AAD
+`IF` conditions once during preparation. A comparison with an explicit
+`:eps` keeps its absolute width. Historical decisions, double pricing and
+the exercise policy keep their usual rules.
+
+| Example                                      | Treatment                                                                                                                                       |
+|----------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
+| `IF SPOT() > K THEN pay PAYS SPOT() - K END` | Both branches meet at zero. Use the same `MAX` as a vanilla call, including its tie rule and separate second-order treatment.                   |
+| `IF SPOT() > K THEN pay PAYS 1 END`          | The payoff jumps. With `K = 100` and `smooth_ = 0.01`, the transition runs from 99.5 to 100.5.                                                  |
+| `IF knock_out = 1 THEN ... END`              | A flag assigned only zero or one can already carry a fractional branch weight. Reuse that weight directly. A test for zero uses its complement. |
+| `IF count >= 2 THEN ... END`                 | Compare integer state exactly, preserving the distinction between `>` and `>=`.                                                                 |
+
+The classifier follows scalar assignments through nested branches and
+across dates. It recognizes matching single payments or assignments and
+common expressions that vanish at the comparison boundary. An omitted
+payment contributes zero. An omitted assignment retains its previous value.
+The classifier does not infer the type of a live variable from its current
+numeric value. A multivalued counter retains one scalar value. Comparisons
+use that value directly without reconstructing a probability distribution.
+Equality tests outside the binary case use exact equality unless they have
+an explicit width.
+
+For an ordered comparison with a potential jump, the width is
+`smooth_ * abs(threshold)` when a nonzero literal or named script parameter
+appears directly as the threshold. Other expressions use `smooth_` in gap
+units. The width is frozen for differentiation. Use an explicit absolute
+width when bumping the threshold to check the derivative with the same band.
+The structural checks are conservative. More complex branches can retain a
+transition even when their final cash flows meet. No pilot paths are drawn.
 
 ## Preprocessing Pipeline
 
@@ -995,7 +1028,7 @@ exact floating-point branch decisions: adjacent values may compare equal in
 the domain model, and a small nonzero factor may collapse a parameter's range
 to zero. Domain interval inversion can also treat a finite signed tiny
 nonzero divisor as zero and reject valid fuzzy arithmetic. Model-aware
-preparation therefore retains parsed future arithmetic and branches, including
+preparation therefore retains parsed future arithmetic and branches by default, including
 those depending only on known fixings, and preserves continuous fuzzy kernels
 with default or explicit epsilon. This policy also applies to model-aware
 preparation of default-bound SPOT. The execution cost of retained branches is
@@ -1204,10 +1237,9 @@ selection before optimization. Its order is:
 3. Replay hard history once into double initial state. `ConstProcessor_`
    separately tracks historical constants and parameter dependencies, ignoring
    settled `PAYS` accumulation, to seed future constant metadata.
-4. In both exact and fuzzy modes, retain parsed future arithmetic and branches
-   and skip `DomainProcessor_` and `ConstCondProcessor_`. Parsed fuzzy
-   comparisons keep continuous kernels with their default or explicit widths.
-   Compute IF nesting and affected-variable metadata on the final control flow.
+4. Compute IF nesting and affected-variable metadata. Both modes skip
+   `DomainProcessor_` and `ConstCondProcessor_`. When requested, apply
+   [automatic smoothing](#automatic-smoothing) to future AAD branches.
 5. Finalize future constant metadata from the historical dependency state.
    Literal/history-only arithmetic may fold; `SCALE * H` remains active when
    SCALE is a script parameter, even though both current values are known.

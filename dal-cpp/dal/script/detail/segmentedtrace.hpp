@@ -25,8 +25,8 @@ namespace Dal::Script::Detail {
         Vector_<Vector_<size_t>> schedule_;
         size_t maximum_ = 0;
 
-        static std::array<size_t, MultiAddConst + 1> InstructionWidths() {
-            std::array<size_t, MultiAddConst + 1> result{};
+        static std::array<size_t, ExactCompare + 1> InstructionWidths() {
+            std::array<size_t, ExactCompare + 1> result{};
             for (const int op : {Add,  Sub, Multi, Div, Pow,    Max2, Min2,  Spot,     Equal,   Sup,      SupEqual,  And,        Or,
                                  Sqrt, Log, Exp,   Not, UMinus, True, False, FuzzyAnd, FuzzyOr, FuzzyNot, FuzzyTrue, FuzzyFalse, Discard})
                 result[op] = 1;
@@ -35,6 +35,7 @@ namespace Dal::Script::Detail {
                 result[op] = 2;
             for (const int op : {AssignConst, PaysConst, PaysOn, IfElse, FuzzyEqualDiscrete, FuzzyCompDiscrete, VectorAssign, MultiAddConst})
                 result[op] = 3;
+            result[ExactCompare] = 2;
             result[PaysOnConst] = 4;
             result[VectorRead] = result[VectorReduce] = 6;
             result[FuzzySub] = result[FuzzySubConst] = result[FuzzyConstSub] = 5;
@@ -88,7 +89,7 @@ namespace Dal::Script::Detail {
             size_t pc = 0;
             while (pc < stream.size()) {
                 const int op = stream[pc];
-                REQUIRE2(op >= 0 && op <= MultiAddConst, "SegmentedTrace: unknown instruction", ScriptError_);
+                REQUIRE2(op >= 0 && op <= ExactCompare, "SegmentedTrace: unknown instruction", ScriptError_);
                 const size_t width = op == FuzzyIf ? FuzzyWidth(stream, pc) : widths[op];
                 REQUIRE2(width && width <= stream.size() - pc, "SegmentedTrace: unsupported or truncated instruction", ScriptError_);
                 const size_t words = op == VectorReduce ? VectorWords(stream, pc, bounds) : static_cast<size_t>(ScalarTrace(op));
