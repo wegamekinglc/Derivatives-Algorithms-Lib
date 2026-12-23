@@ -1024,6 +1024,159 @@ TEST(JitRecordTest, TestLoopBlockGuardsTriggerExactFailureReason) {
 }
 
 namespace {
+    template <class T_> T_ EvalSecondOrderStressExpr(const std::vector<T_>& x, const T_& z) {
+        const T_ a = x[0] * x[1] + Dal::exp(0.2 * x[2] + 0.1 * z);
+        const T_ b = Dal::log(x[0] + 2.0) + Dal::sqrt(x[1] * x[1] + 1.0);
+        const T_ c = Dal::pow(x[0], 2.0) + Dal::pow(x[1] + 1.5, x[2] * 0.5);
+        const T_ d = Dal::NCDF(0.3 * x[0] - 0.2 * x[1]) + Dal::NPDF(0.4 * x[2] + 0.1 * z) + Dal::erfc(0.2 * x[1] + 0.1);
+        const T_ e = Dal::max(a / (b + 1.0), x[2] * 0.5) + Dal::min(x[0] + 1.0, x[1] + 2.0) + Dal::abs(x[0] - 0.5);
+        return c + d + e;
+    }
+
+    Jit::Graph_ BuildSecondOrderStressGraph(const std::vector<double>& x) {
+        Jit::RecordScope_ scope;
+        std::vector<Jit::RecordNumber_> rx;
+        rx.reserve(x.size());
+        for (const double v : x)
+            rx.push_back(scope.MarkInput(v));
+        const auto rz = scope.MarkInputNoDiff(0.0);
+        scope.MarkOutput(EvalSecondOrderStressExpr(rx, rz));
+        return scope.BuildGraph();
+    }
+
+    void RunTangentKernelSinglePack(const Jit::Kernel_& kernel,
+                                    const std::vector<double>& x,
+                                    const std::vector<Jit::Pack_>& normals,
+                                    std::vector<Jit::Pack_>* space,
+                                    std::vector<Jit::Pack_>* gradOut,
+                                    std::vector<std::vector<Jit::Pack_>>* hessOut) {
+        space->assign(kernel.workspacePacks_, Jit::Pack_{});
+        for (size_t i = 0; i < x.size(); ++i)
+            (*space)[i].fill(x[i]);
+        for (size_t k = 0; k < normals.size(); ++k)
+            (*space)[x.size() + k] = normals[k];
+        kernel.Prepare(space->data());
+        kernel.Forward(space->data());
+        kernel.Validate(space->data(), 4);
+
+        const size_t nAct = x.size();
+        const size_t nDirs = kernel.outputs_.size() - 1;
+        gradOut->resize(nAct);
+        kernel.ClearAdjoints(space->data());
+        kernel.ClearSeeds(space->data());
+        (*space)[kernel.outputSeeds_[0]].fill(1.0);
+        kernel.Reverse(space->data());
+        for (size_t i = 0; i < nAct; ++i)
+            (*gradOut)[i] = (*space)[kernel.primalPacks_ + i];
+
+        hessOut->assign(nDirs, std::vector<Jit::Pack_>(nAct));
+        for (size_t d = 0; d < nDirs; ++d) {
+            kernel.ClearAdjoints(space->data());
+            kernel.ClearSeeds(space->data());
+            (*space)[kernel.outputSeeds_[1 + d]].fill(1.0);
+            kernel.Reverse(space->data());
+            for (size_t i = 0; i < nAct; ++i)
+                (*hessOut)[d][i] = (*space)[kernel.primalPacks_ + i];
+        }
+    }
+
+    template <class F_>
+    void CheckTangentAgainstAadFd(const std::vector<double>& x,
+                                  const std::vector<size_t>& dirs,
+                                  double actualVal,
+                                  const std::vector<double>& actualGrad,
+                                  const std::vector<std::vector<double>>& actualHess,
+                                  const F_& evalAad,
+                                  double tol) {
+        const auto ref = evalAad(x);
+        ASSERT_NEAR(actualVal, ref.value_, tol);
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(actualGrad[i], ref.grad_[i], tol) << "i=" << i;
+        constexpr double H = 1e-6;
+        for (size_t d = 0; d < dirs.size(); ++d) {
+            auto xp = x, xm = x;
+            xp[dirs[d]] += H;
+            xm[dirs[d]] -= H;
+            const auto gp = evalAad(xp).grad_;
+            const auto gm = evalAad(xm).grad_;
+            for (size_t i = 0; i < x.size(); ++i) {
+                const double fd = (gp[i] - gm[i]) / (2.0 * H);
+                ASSERT_NEAR(actualHess[d][i], fd, std::max(tol, 1e-5 * std::abs(fd))) << "d=" << d << " i=" << i;
+            }
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestBuildTangentGraphFlatOpsMatchesFiniteDiffHessian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> x{1.3, 0.7, 0.9};
+    const std::vector<size_t> dirs{0, 1, 2};
+    const auto tanGraph = Jit::BuildTangentGraph(BuildSecondOrderStressGraph(x), dirs);
+    const auto kernel = Jit::Compile(tanGraph);
+
+    std::vector<Jit::Pack_> normals(1);
+    const std::array<double, 4> zVals{-0.4, 0.1, 0.35, 0.8};
+    for (size_t l = 0; l < 4; ++l)
+        normals[0][l] = zVals[l];
+
+    std::vector<Jit::Pack_> space, grad;
+    std::vector<std::vector<Jit::Pack_>> hess;
+    RunTangentKernelSinglePack(kernel, x, normals, &space, &grad, &hess);
+
+    for (size_t l = 0; l < 4; ++l) {
+        std::vector<double> gLane(x.size());
+        std::vector<std::vector<double>> hLane(dirs.size(), std::vector<double>(x.size()));
+        for (size_t i = 0; i < x.size(); ++i) {
+            gLane[i] = grad[i][l];
+            for (size_t d = 0; d < dirs.size(); ++d)
+                hLane[d][i] = hess[d][i][l];
+        }
+        const auto evalAad = [&](const std::vector<double>& pt) {
+            return EvalWithAad(pt, [&](const std::vector<AAD::Number_>& in) { return EvalSecondOrderStressExpr(in, AAD::Number_(zVals[l])); });
+        };
+        ASSERT_NO_FATAL_FAILURE(CheckTangentAgainstAadFd(x, dirs, space[kernel.outputs_[0]][l], gLane, hLane, evalAad, 1e-6));
+    }
+}
+
+TEST(JitRecordTest, TestBuildTangentGraphLoopBlockMatchesFiniteDiffHessian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 120;
+    Jit::Graph_ g{4, STEPS};
+    const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
+    const auto drift = rate - vol * vol * 0.5;
+    const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+    const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                       {Jit::Log(spot0).slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, MakeStepSchedule(STEPS), {}});
+    g.root_ = (out[2] * (out[1] / static_cast<double>(STEPS))).slot_;
+
+    const std::vector<size_t> dirs{0, 1};
+    const auto tanGraph = Jit::BuildTangentGraph(g, dirs);
+    const auto kernel = Jit::Compile(tanGraph);
+    const std::vector<double> x{100.0, 0.22, 0.04, 150.0};
+    std::vector<Jit::Pack_> normals;
+    std::array<std::vector<double>, 4> laneZ;
+    FillSyntheticLoopNormals(STEPS, &normals, &laneZ);
+
+    std::vector<Jit::Pack_> space, grad;
+    std::vector<std::vector<Jit::Pack_>> hess;
+    RunTangentKernelSinglePack(kernel, x, normals, &space, &grad, &hess);
+
+    for (size_t l = 0; l < 4; ++l) {
+        std::vector<double> gLane(x.size());
+        std::vector<std::vector<double>> hLane(dirs.size(), std::vector<double>(x.size()));
+        for (size_t i = 0; i < x.size(); ++i) {
+            gLane[i] = grad[i][l];
+            for (size_t d = 0; d < dirs.size(); ++d)
+                hLane[d][i] = hess[d][i][l];
+        }
+        const auto evalAad = [&](const std::vector<double>& pt) { return EvalGbmBarrierLoopAad(pt, laneZ[l], STEPS); };
+        ASSERT_NO_FATAL_FAILURE(CheckTangentAgainstAadFd(x, dirs, space[kernel.outputs_[0]][l], gLane, hLane, evalAad, 1e-5));
+    }
+}
+
+namespace {
     template <class T_> T_ EvalFmaStressExpr(const std::vector<T_>& x, const std::vector<T_>& z) {
         // Exercises forward FMA forms (a*b+c, c+a*b, a*b-c, c-a*b, a*a+c, a*b+a) and
         // reverse FMA accumulation across MUL, EXP, DIV (dual + reciprocal), NCDF, NPDF, ERFC

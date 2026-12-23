@@ -402,7 +402,8 @@ namespace Dal::Script {
 
                 explicit Path_(Graph_ graph) : graph_(std::move(graph)) {}
 
-                Path_(const PreparedScript_& prepared,
+                Path_(const PreparedScript_* prepared,
+                      const Vector_<>& times,
                       const AADBatchSettings_& settings,
                       const AAD::Model_<double>& model,
                       const ModelData_* data,
@@ -413,11 +414,20 @@ namespace Dal::Script {
                     if (rates)
                         BuildRates(*rates, inputs, settings.nConstVars_);
                     else if (const auto* hybrid = data ? dynamic_cast<const HybridModelData_*>(data) : nullptr;
-                             hybrid && typeid(model) == typeid(AAD::HybridModel_<double>))
-                        BuildHybrid(prepared, settings, model, *hybrid, constValues);
+                             prepared && hybrid && typeid(model) == typeid(AAD::HybridModel_<double>))
+                        BuildHybrid(*prepared, settings, model, *hybrid, constValues);
                     else
-                        BuildEquityPath(settings, model, data, prepared.TimeLine());
+                        BuildEquityPath(settings, model, data, times);
                 }
+
+                Path_(const PreparedScript_& prepared,
+                      const AADBatchSettings_& settings,
+                      const AAD::Model_<double>& model,
+                      const ModelData_* data,
+                      const AAD::GSR_<double>* rates,
+                      const Vector_<>& inputs,
+                      const Vector_<>& constValues)
+                    : Path_(&prepared, prepared.TimeLine(), settings, model, data, rates, inputs, constValues) {}
             };
 
             struct EventProgram_ {
@@ -438,6 +448,7 @@ namespace Dal::Script {
                 const std::vector<size_t>* obsAssets_ = nullptr;
                 const std::vector<VecReduceMode_>* vecModes_ = nullptr;
                 size_t obsCursor_ = 0;
+                bool secondOrder_ = false;
 
                 Scalar_ SampleObservation(size_t sampleId, size_t outputId) const {
                     const auto& sample = path_->samples_.at(sampleId);
@@ -497,7 +508,8 @@ namespace Dal::Script {
                     auto yes = *state;
                     Lower(vectors + 1, middle, &yes, depth + 1);
                     Lower(middle, end, state, depth + 1);
-                    path_->graph_.guards_.degrees_.push_back(degree.slot_);
+                    if (!secondOrder_)
+                        path_->graph_.guards_.degrees_.push_back(degree.slot_);
                     // At 0 and 1 the interpreter executes only the selected arm.
                     degree = Min(one_, Max(zero_, degree));
                     for (size_t k = 0; k < count; ++k) {
@@ -670,6 +682,18 @@ namespace Dal::Script {
                     }
                 }
 
+                Scalar_ ApplyExtremum(Scalar_ a, Scalar_ b, bool maximum) const {
+                    const auto raw = maximum ? Max(a, b) : Min(a, b);
+                    if (!secondOrder_ || settings_.eps_ <= 0.0)
+                        return raw;
+                    const double s = settings_.eps_;
+                    const auto gap = a - b;
+                    const auto inBand = MaskAnd(CmpGt(gap, a.graph_->Literal(-s)), CmpLt(gap, a.graph_->Literal(s)));
+                    const auto w = gap + s;
+                    const auto mid = maximum ? (b + (w * w) / (4.0 * s)) : (a - (w * w) / (4.0 * s));
+                    return Select(inBand, mid, raw);
+                }
+
                 bool ExtremaAndNegation(int op, Cursor_* cursor, State_* state) {
                     auto& stack = state->stack_;
                     switch (op) {
@@ -677,16 +701,16 @@ namespace Dal::Script {
                         stack.back() = zero_ - stack.back();
                         return true;
                     case Min2Const:
-                        stack.back() = Min(stack.back(), cursor->Literal());
+                        stack.back() = ApplyExtremum(stack.back(), cursor->Literal(), false);
                         return true;
                     case Max2Const:
-                        stack.back() = Max(stack.back(), cursor->Literal());
+                        stack.back() = ApplyExtremum(stack.back(), cursor->Literal(), true);
                         return true;
                     case ConstMin2:
-                        stack.back() = Min(cursor->Literal(), stack.back());
+                        stack.back() = ApplyExtremum(cursor->Literal(), stack.back(), false);
                         return true;
                     case ConstMax2:
-                        stack.back() = Max(cursor->Literal(), stack.back());
+                        stack.back() = ApplyExtremum(cursor->Literal(), stack.back(), true);
                         return true;
                     case FuzzyNot:
                         stack.back() = one_ - stack.back();
@@ -722,6 +746,10 @@ namespace Dal::Script {
                     if (kind == Op_::DIV)
                         path_->graph_.guards_.denominators_.push_back(b.slot_);
                     auto& a = state->stack_.back();
+                    if (kind == Op_::MIN || kind == Op_::MAX) {
+                        a = ApplyExtremum(a, b, kind == Op_::MAX);
+                        return;
+                    }
                     a = Binary(kind, a, b);
                     if (kind == Op_::POW)
                         path_->graph_.guards_.spots_.push_back(a.slot_);
@@ -737,7 +765,13 @@ namespace Dal::Script {
                     Admit(width > 0.0, "Invalid JIT smoothing width");
                     const auto b = op == FuzzySub ? state->Pop() : cursor->LiteralAt(strike);
                     const auto diff = op == FuzzyConstSub ? b - stack.back() : stack.back() - b;
-                    stack.back() = Min(Max((diff + 0.5 * width) / width, zero_), one_);
+                    const auto ramp = Min(Max((diff + 0.5 * width) / width, zero_), one_);
+                    if (secondOrder_) {
+                        path_->graph_.guards_.degrees_.push_back(ramp.slot_);
+                        stack.back() = ramp * ramp * (3.0 - 2.0 * ramp);
+                    } else {
+                        stack.back() = ramp;
+                    }
                 }
 
                 Scalar_ ReduceVector(NodeVectorReduce_::Kind_ kind, const Values_& values) const {
@@ -918,7 +952,8 @@ namespace Dal::Script {
                         const ScriptCompiled_& program,
                         const AADBatchSettings_& settings,
                         const JitExercise_* exercise,
-                        Path_* path) {
+                        Path_* path,
+                        bool secondOrder = false) {
                 auto& graph = path->graph_;
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
                 State_ state;
@@ -934,7 +969,7 @@ namespace Dal::Script {
                     const auto& sample = path->samples_.at(sampleId);
                     EventProgram_ event{prepared, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], path,      sampleId,
                                         sample,   zero, one,      zero,                     zero,                      {},        constBase,
-                                        exercise != nullptr};
+                                        exercise != nullptr, nullptr, nullptr, nullptr, 0, secondOrder};
                     event.Lower(0, event.ops_.size(), &state);
                     if (exercise) {
                         pays.push_back(event.payment_);
@@ -1547,6 +1582,7 @@ namespace Dal::Script {
                 size_t assets_;
                 size_t constBase_;
                 Scalar_ rate_;
+                bool secondOrder_ = false;
             };
 
             State_ InitLoopBodyState(Graph_* bg, size_t nInv, size_t nVars, Scalar_ zero, const EquityLoopCtx_& ctx) {
@@ -1623,7 +1659,8 @@ namespace Dal::Script {
                                  &paramLits,
                                  &info.obsAssets_,
                                  &ctx.vecModes_,
-                                 0};
+                                 0,
+                                 ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), &bodyState);
                 EmitLoopBodyOutputs(&bg, bodyEq, bodyState, ctx);
                 return {nInv, nCarry, nParam, ctx.assets_, std::move(bg)};
@@ -1658,7 +1695,7 @@ namespace Dal::Script {
                 path->samples_[i] = sample;
                 EventProgram_ ev{ctx.prepared_, ctx.pair_, ctx.settings_, ctx.program_->NodeStreams()[i], ctx.program_->ConstStreams()[i],
                                  path,          i,         path->samples_[i], zero, one, zero, zero, {}, ctx.constBase_, false,
-                                 nullptr,       nullptr,   &ctx.vecModes_, 0};
+                                 nullptr,       nullptr,   &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), state);
             }
 
@@ -1825,7 +1862,8 @@ namespace Dal::Script {
                                                         const AAD::Model_<double>& model,
                                                         const ModelData_& data,
                                                         const ScriptCompiled_& program,
-                                                        const AADBatchSettings_& settings) {
+                                                        const AADBatchSettings_& settings,
+                                                        bool secondOrder = false) {
                 const auto* correlated = dynamic_cast<const CorrelatedBSModelData_*>(&data);
                 bool single = false;
                 if (!IsSupportedEquityLoopModel(model, correlated, &single) || !CheckOneToOneEventTimeline(prepared, program))
@@ -1846,7 +1884,7 @@ namespace Dal::Script {
                 auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
                 const EquityLoopCtx_ ctx{&prepared,    correlated, &program, settings, vecModes,
                                          scalarVecIds, lower,      single,   assets,   path.graph_.active_ - settings.nConstVars_,
-                                         rate};
+                                         rate,         secondOrder};
                 LowerEquityLoopSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &equity, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
@@ -2375,6 +2413,188 @@ namespace Dal::Script {
                 // A runtime guard can trip after earlier chunks have been reduced.
                 result->aggregated_ = 0.0;
                 std::fill(result->risks_.begin(), result->risks_.end(), 0.0);
+                result->aad_.fallback_ = unsupported.reason_;
+                result->aad_.engine_ = ResolveSweep(false, 1) ? "JIT" : "AADET";
+                return false;
+            }
+        }
+
+        namespace {
+            struct SecondOrderChunk_ {
+                double aggregated_ = 0.0;
+                Vector_<> risks_;
+                Vector_<> secondOrderRisks_;
+
+                SecondOrderChunk_(size_t nActive, size_t nDirs) : risks_(nActive, 0.0), secondOrderRisks_(nDirs, 0.0) {}
+            };
+
+            void ResetNumericBatch(SecondOrderChunk_* batch) {
+                batch->aggregated_ = 0.0;
+                std::fill(batch->risks_.begin(), batch->risks_.end(), 0.0);
+                std::fill(batch->secondOrderRisks_.begin(), batch->secondOrderRisks_.end(), 0.0);
+            }
+
+            void CheckSecondOrderPath(const ScriptProduct_& product,
+                                      const ScriptCompiled_* program,
+                                      const AAD::Model_<double>& model,
+                                      const AADBatchSettings_& settings,
+                                      const std::vector<size_t>& cols) {
+                Admit(JitAvailable() && ResolveSweep(false, 1), "Native JIT unavailable");
+                Admit(program != nullptr && settings.nPaths_ > 0 && !cols.empty() && cols.size() <= 8, "Unsupported second-order JIT");
+                Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
+                Admit(settings.rsg_ != "irn" && product.PastEvents().empty() && !product.ContainsExercise(), "Unsupported second-order JIT");
+                Admit(dynamic_cast<const AAD::GSR_<double>*>(&model) == nullptr, "Unsupported GSR second-order JIT");
+            }
+
+            void RunSecondOrderPack(const Kernel_& kernel,
+                                    const std::vector<size_t>& cols,
+                                    size_t lanes,
+                                    AAD::Jit::Pack_* space,
+                                    double* total,
+                                    Vector_<>* risks,
+                                    Vector_<>* hDiag) {
+                kernel.Forward(space);
+                kernel.Validate(space, lanes);
+                const auto& pvPack = space[kernel.outputs_[0]];
+                for (size_t l = 0; l < lanes; ++l)
+                    *total += pvPack[l];
+                kernel.ClearAdjoints(space);
+                kernel.ClearSeeds(space);
+                space[kernel.outputSeeds_[0]].fill(1.0);
+                kernel.Reverse(space);
+                SumLanes(kernel.activeInputs_, lanes, space + kernel.primalPacks_, risks);
+                for (size_t d = 0; d < cols.size(); ++d) {
+                    kernel.ClearAdjoints(space);
+                    kernel.ClearSeeds(space);
+                    space[kernel.outputSeeds_[1 + d]].fill(1.0);
+                    kernel.Reverse(space);
+                    const auto& adj = space[kernel.primalPacks_ + cols[d]];
+                    double sum = (*hDiag)[d];
+                    for (size_t l = 0; l < lanes; ++l)
+                        sum += adj[l];
+                    (*hDiag)[d] = sum;
+                }
+            }
+
+            void RunSecondOrderBatch(size_t nActive,
+                                     size_t nNorm,
+                                     size_t maxTilePacks,
+                                     const Kernel_& kernel,
+                                     const std::vector<size_t>& cols,
+                                     const PathBatch_& batch,
+                                     Random_* random,
+                                     Vector_<>* draws,
+                                     AAD::Jit::Pack_* space,
+                                     AAD::Jit::Pack_* normalsBuf,
+                                     SecondOrderChunk_* out) {
+                double total = 0.0;
+                std::fill(out->risks_.begin(), out->risks_.end(), 0.0);
+                std::fill(out->secondOrderRisks_.begin(), out->secondOrderRisks_.end(), 0.0);
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                const size_t fullPacks = batch.pathCount_ / 4;
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    FillNormalTile(nNorm, tilePacks, random, draws, normalsBuf);
+                    for (size_t p = 0; p < tilePacks; ++p) {
+                        if (nNorm > 0)
+                            std::memcpy(space + nActive, normalsBuf + p * nNorm, nNorm * sizeof(AAD::Jit::Pack_));
+                        RunSecondOrderPack(kernel, cols, 4, space, &total, &out->risks_, &out->secondOrderRisks_);
+                    }
+                }
+                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                    FillTailPack(nNorm, tail, random, draws, normalsBuf);
+                    if (nNorm > 0)
+                        std::memcpy(space + nActive, normalsBuf, nNorm * sizeof(AAD::Jit::Pack_));
+                    RunSecondOrderPack(kernel, cols, tail, space, &total, &out->risks_, &out->secondOrderRisks_);
+                }
+                out->aggregated_ = total;
+            }
+
+            void NormalizeSecondOrderChunk(double invPaths, SecondOrderChunk_* chunk) {
+                for (double& r : chunk->risks_) {
+                    Admit(std::isfinite(r), "Non-finite JIT adjoint");
+                    r *= invPaths;
+                }
+                for (double& h : chunk->secondOrderRisks_) {
+                    Admit(std::isfinite(h), "Non-finite JIT second-order adjoint");
+                    h *= invPaths;
+                }
+            }
+
+            void EvaluateSecondOrder(const Graph_& graph,
+                                     const Kernel_& kernel,
+                                     const AAD::Model_<double>& model,
+                                     const Vector_<>& inputs,
+                                     const AADBatchSettings_& settings,
+                                     const std::vector<size_t>& cols,
+                                     SimResults_* result) {
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
+                const ChunkPlan_ chunks(settings.nPaths_);
+                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_ + cols.size()) * sizeof(double));
+                OrderedChunkResults_<SecondOrderChunk_> partials(
+                    MakeSimulationPartials(capacity, [&] { return SecondOrderChunk_(graph.active_, cols.size()); }));
+                const double invPaths = 1.0 / static_cast<double>(settings.nPaths_);
+                const auto worker = [&](const auto& run) {
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    Vector_<> draws(graph.normals_);
+                    std::vector<AAD::Jit::Pack_> space(kernel.workspacePacks_);
+                    std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        space[i].fill(inputs[i]);
+                    kernel.Prepare(space.data());
+                    run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
+                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, batch, random.get(), &draws, space.data(),
+                                            normalsBuf.data(), values);
+                        NormalizeSecondOrderChunk(invPaths, values);
+                    });
+                };
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](const SecondOrderChunk_& partial) {
+                    result->aggregated_ += partial.aggregated_;
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        result->risks_[i] += partial.risks_[i];
+                    for (size_t d = 0; d < cols.size(); ++d)
+                        result->secondOrderRisks_[d] += partial.secondOrderRisks_[d];
+                });
+            }
+        } // namespace
+
+        bool TryJitSecondOrder(const ScriptProduct_& product,
+                               const PreparedScript_* prepared,
+                               const AAD::Model_<double>& model,
+                               const ModelData_& data,
+                               const ScriptCompiled_* program,
+                               const AADBatchSettings_& settings,
+                               const std::vector<size_t>& secondOrderCols,
+                               SimResults_* result) {
+            using namespace AAD::Jit;
+            try {
+                CheckSecondOrderPath(product, program, model, settings, secondOrderCols);
+                const auto start = std::chrono::steady_clock::now();
+                const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
+                Vector_<> inputs;
+                std::optional<Path_> looped;
+                if (prepared)
+                    looped = TryBuildEquityLoopPath(product, *prepared, model, data, *program, settings, true);
+                if (!looped) {
+                    looped.emplace(prepared, times, settings, model, &data, nullptr, inputs, product.ConstVarValues());
+                    Record(product, prepared, data, *program, settings, nullptr, &*looped, true);
+                }
+                const auto tanGraph = BuildTangentGraph(looped->graph_, secondOrderCols);
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
+                const auto code = Compile(tanGraph);
+                const auto bytes = (code.workspacePacks_ + MaxTilePacks(tanGraph.normals_) * tanGraph.normals_) * sizeof(AAD::Jit::Pack_) +
+                                   (tanGraph.active_ + secondOrderCols.size()) * sizeof(double);
+                Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
+                const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                AppendActiveInputs(model, nullptr, product.ConstVarValues(), tanGraph.active_, &inputs);
+                EvaluateSecondOrder(tanGraph, code, model, inputs, settings, secondOrderCols, result);
+                result->aad_ = {"JIT", "", code.codeBytes_, bytes, elapsed, code.cacheHit_};
+                return true;
+            } catch (const Unsupported_& unsupported) {
+                result->aggregated_ = 0.0;
+                std::fill(result->risks_.begin(), result->risks_.end(), 0.0);
+                std::fill(result->secondOrderRisks_.begin(), result->secondOrderRisks_.end(), 0.0);
                 result->aad_.fallback_ = unsupported.reason_;
                 result->aad_.engine_ = ResolveSweep(false, 1) ? "JIT" : "AADET";
                 return false;

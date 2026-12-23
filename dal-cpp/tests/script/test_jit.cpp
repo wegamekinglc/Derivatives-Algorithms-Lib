@@ -961,6 +961,66 @@ TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet)
 }
 
 namespace {
+    void CheckSecondOrderJitMatchesAadet(const Script::ScriptProductData_& product,
+                                         const Handle_<ModelData_>& model,
+                                         const Dal::Vector_<String_>& secondOrderInputs,
+                                         double smooth,
+                                         size_t nPaths) {
+        Script::MonteCarloSettings_ jitSettings;
+        jitSettings.aadEngine_ = "JIT";
+        jitSettings.smooth_ = smooth;
+        jitSettings.secondOrderInputs_ = secondOrderInputs;
+
+        Script::MonteCarloSettings_ aadetSettings = jitSettings;
+        aadetSettings.aadEngine_ = "AADET";
+
+        const auto jit = Script::MCSimulation<Dal::AAD::Number_>(product, model, nPaths, Cases::Valuation(), jitSettings);
+        const auto ref = Script::MCSimulation<Dal::AAD::Number_>(product, model, nPaths, Cases::Valuation(), aadetSettings);
+        ASSERT_EQ(jit.aad_.engine_, "JIT");
+        ASSERT_TRUE(jit.aad_.fallback_.empty()) << jit.aad_.fallback_;
+        ASSERT_GT(jit.aad_.codeBytes_, 0U);
+        ASSERT_NEAR(jit.aggregated_, ref.aggregated_, std::max(1e-9, 1e-10 * std::abs(ref.aggregated_)));
+        ASSERT_EQ(jit.risks_.size(), ref.risks_.size());
+        for (size_t i = 0; i < jit.risks_.size(); ++i)
+            ASSERT_NEAR(jit.risks_[i], ref.risks_[i], std::max(1e-9, 1e-10 * std::abs(ref.risks_[i]))) << i;
+        ASSERT_EQ(jit.secondOrderRisks_.size(), ref.secondOrderRisks_.size());
+        for (size_t d = 0; d < jit.secondOrderRisks_.size(); ++d)
+            ASSERT_NEAR(jit.secondOrderRisks_[d], ref.secondOrderRisks_[d],
+                        std::max(1e-8, 1e-9 * std::abs(ref.secondOrderRisks_[d])))
+                << secondOrderInputs[d];
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestSecondOrderJitMatchesAadetAcrossCallDigitalLoopedUocAndBasket) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const Handle_<ModelData_> bs(new BSModelData_("bs", 100.0, 0.22, 0.03, 0.01));
+    const Script::ScriptProductData_ call("call_so", {Cell_("K"), Cell_(TODAY.AddDays(365))}, {"100.0", "pay PAYS MAX(SPOT() - K, 0.0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(call, bs, {"spot", "vol", "K"}, 0.25, 2051U));
+
+    const Script::ScriptProductData_ digital(
+        "digital_so", {Cell_("K"), Cell_(TODAY.AddDays(365))}, {"110.0", "IF SPOT() >= K:2.0 THEN pay PAYS 1.0 ELSE pay PAYS 0.0 END"});
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(digital, bs, {"spot", "K"}, 0.1, 2051U));
+
+    const Date_ mat3y = TODAY.AddDays(3 * 365);
+    const Script::ScriptProductData_ uoc156(
+        "uoc156_so",
+        {Cell_("STRIKE"), Cell_("BARRIER"), Cell_(TODAY),
+         Cell_("START: " + Dal::Date::ToString(TODAY) + " END: " + Dal::Date::ToString(mat3y) + " FREQ: 1W"), Cell_(mat3y)},
+        {"120.0", "150.0", "alive = 1", "IF SPOT() >= BARRIER:0.1 THEN alive = 0 END",
+         "IF SPOT() >= BARRIER:0.1 THEN alive = 0 END pay PAYS alive * MAX(SPOT() - STRIKE, 0.0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(uoc156, bs, {"spot", "vol"}, 0.1, 1027U));
+
+    Dal::Matrix_<> corr(2, 2, 0.35);
+    corr(0, 0) = corr(1, 1) = 1.0;
+    const Handle_<ModelData_> cbs(
+        new Dal::CorrelatedBSModelData_("pair", {"EQ[A]", "EQ[B]"}, {100.0, 95.0}, {0.20, 0.26}, {0.01, 0.02}, 0.03, corr));
+    const Script::ScriptProductData_ basket(
+        "basket_so", {Cell_("K"), Cell_(TODAY.AddDays(365))}, {"97.0", "pay PAYS MAX(0.5 * (FIX(EQ[A]) + FIX(EQ[B])) - K, 0.0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(basket, cbs, {"spot:EQ[A]", "spot:EQ[B]", "K"}, 0.2, 2051U));
+}
+
+namespace {
     Handle_<ModelData_> MakeSkewedLocalVolModel(const Dal::Vector_<>& spots,
                                                 const Dal::Vector_<>& times,
                                                 double spot,
