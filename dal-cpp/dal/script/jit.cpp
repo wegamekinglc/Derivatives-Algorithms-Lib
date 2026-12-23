@@ -2,6 +2,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <unordered_map>
 #include <vector>
 
 #include <dal/math/aad/detail/jit.hpp>
@@ -148,6 +151,24 @@ namespace Dal::Script {
             struct Path_ {
                 Graph_ graph_;
                 std::vector<Sample_> samples_;
+                std::vector<double> passiveValues_;
+                std::unordered_map<std::uint64_t, Scalar_> passiveMap_;
+
+                static bool IsStructuralConstant(double x) { return x == 0.0 && !std::signbit(x); }
+
+                Scalar_ PassiveLiteral(double x) {
+                    if (IsStructuralConstant(x))
+                        return graph_.Literal(x);
+                    std::uint64_t bits = 0;
+                    std::memcpy(&bits, &x, sizeof(bits));
+                    const auto it = passiveMap_.find(bits);
+                    if (it != passiveMap_.end())
+                        return it->second;
+                    passiveValues_.push_back(x);
+                    const auto param = graph_.Param();
+                    passiveMap_.emplace(bits, param);
+                    return param;
+                }
 
                 using Access_ = AAD::GsrJitAccess_;
 
@@ -637,10 +658,20 @@ namespace Dal::Script {
                     Scalar_ LiteralAt(int idx) {
                         if (event_.paramLiterals_)
                             return event_.paramLiterals_->at(static_cast<size_t>(idx));
-                        return event_.path_->graph_.Literal(event_.constants_[idx]);
+                        return event_.path_->PassiveLiteral(event_.constants_[idx]);
                     }
                     Scalar_ Literal() { return LiteralAt(Next()); }
+                    Scalar_ StructuralLiteral() {
+                        const int idx = Next();
+                        return event_.paramLiterals_ ? event_.paramLiterals_->at(static_cast<size_t>(idx))
+                                                     : event_.path_->graph_.Literal(event_.constants_[idx]);
+                    }
                 };
+
+                Scalar_ AssignLiteral(Cursor_* cursor) const {
+                    const int idx = cursor->Next();
+                    return (!paramLiterals_ && constants_[idx] == 1.0) ? one_ : cursor->LiteralAt(idx);
+                }
 
                 bool LoadOrAssign(int op, Cursor_* cursor, State_* state) {
                     auto& stack = state->stack_;
@@ -664,7 +695,7 @@ namespace Dal::Script {
                         state->vars_.at(cursor->Next()) = state->Pop();
                         return true;
                     case AssignConst: {
-                        const auto x = cursor->Literal();
+                        const auto x = AssignLiteral(cursor);
                         state->vars_.at(cursor->Next()) = x;
                         return true;
                     }
@@ -764,7 +795,7 @@ namespace Dal::Script {
                         stack.back() = cursor->Literal() / stack.back();
                         return true;
                     case PowConst:
-                        stack.back() = Binary(Op_::POW, stack.back(), cursor->Literal());
+                        stack.back() = Binary(Op_::POW, stack.back(), cursor->StructuralLiteral());
                         path_->graph_.guards_.spots_.push_back(stack.back().slot_);
                         return true;
                     case ConstPow:
@@ -864,13 +895,16 @@ namespace Dal::Script {
                     auto& stack = state->stack_;
                     Admit(cursor->Next() == FuzzyComp, "Unsupported JIT comparison");
                     const int strike = cursor->Next();
-                    const double eps = cursor->Scalar();
+                    const int epsIdx = cursor->Next();
+                    const double eps = constants_[epsIdx];
                     cursor->Next();
                     const double width = eps < 0.0 ? settings_.eps_ : eps;
                     Admit(width > 0.0, "Invalid JIT smoothing width");
                     const auto b = op == FuzzySub ? state->Pop() : cursor->LiteralAt(strike);
                     const auto diff = op == FuzzyConstSub ? b - stack.back() : stack.back() - b;
-                    const auto ramp = Min(Max((diff + 0.5 * width) / width, zero_), one_);
+                    const auto w = paramLiterals_ ? (eps >= 0.0 ? cursor->LiteralAt(epsIdx) : path_->graph_.Literal(width))
+                                                  : path_->PassiveLiteral(width);
+                    const auto ramp = Min(Max((diff + path_->graph_.Literal(0.5) * w) / w, zero_), one_);
                     if (secondOrder_) {
                         path_->graph_.guards_.degrees_.push_back(ramp.slot_);
                         stack.back() = ramp * ramp * (3.0 - 2.0 * ramp);
@@ -1137,6 +1171,64 @@ namespace Dal::Script {
                 }
             }
 
+            double RunEvaluateFullPacks(const Graph_& graph,
+                                        const Kernel_& kernel,
+                                        size_t fullPacks,
+                                        size_t maxTilePacks,
+                                        Random_* random,
+                                        Vector_<>* draws,
+                                        AAD::Jit::Pack_* space,
+                                        AAD::Jit::Pack_* adjoints,
+                                        AAD::Jit::Pack_* normalsBuf,
+                                        Vector_<>* risks) {
+                if (fullPacks == 0)
+                    return 0.0;
+                for (size_t i = 0; i < graph.active_; ++i)
+                    adjoints[i].fill(0.0);
+                AAD::Jit::Pack_ payoffAcc{};
+                payoffAcc.fill(0.0);
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf);
+                    if (kernel.runBatch_(space, normalsBuf, tilePacks, &payoffAcc)) {
+                        kernel.Validate(space, 4);
+                        throw Unsupported_{"Invalid JIT batch"};
+                    }
+                }
+                double total = 0.0;
+                for (size_t lane = 0; lane < 4; ++lane)
+                    total += payoffAcc[lane];
+                SumLanes(graph.active_, 4, adjoints, risks);
+                return total;
+            }
+
+            double RunEvaluateTailPack(const Graph_& graph,
+                                       const Kernel_& kernel,
+                                       size_t tail,
+                                       Random_* random,
+                                       Vector_<>* draws,
+                                       AAD::Jit::Pack_* space,
+                                       AAD::Jit::Pack_* adjoints,
+                                       AAD::Jit::Pack_* normalsBuf,
+                                       Vector_<>* risks) {
+                if (tail == 0)
+                    return 0.0;
+                for (size_t i = 0; i < graph.active_; ++i)
+                    adjoints[i].fill(0.0);
+                AAD::Jit::Pack_ tailPayoff{};
+                tailPayoff.fill(0.0);
+                FillTailPack(graph.normals_, tail, random, draws, normalsBuf);
+                if (kernel.runBatch_(space, normalsBuf, 1, &tailPayoff)) {
+                    kernel.Validate(space, tail);
+                    throw Unsupported_{"Invalid JIT tail"};
+                }
+                double total = 0.0;
+                for (size_t lane = 0; lane < tail; ++lane)
+                    total += tailPayoff[lane];
+                SumLanes(graph.active_, tail, adjoints, risks);
+                return total;
+            }
+
             void Evaluate(const Path_& path,
                           const Kernel_& kernel,
                           const AAD::Model_<double>& model,
@@ -1161,47 +1253,16 @@ namespace Dal::Script {
                     adjoints[graph.active_].fill(1.0);
                     for (size_t i = 0; i < graph.active_; ++i)
                         space[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(space.data(), path.passiveValues_);
                     kernel.Prepare(space.data());
                     run([&](const PathBatch_& batch, AADBatchValues_* values, std::unique_ptr<Random_>) {
-                        double total = 0.0;
                         std::fill(risks.begin(), risks.end(), 0.0);
                         if (random)
                             random->SkipNormalTo(offset + batch.firstPath_);
-                        const size_t fullPacks = batch.pathCount_ / 4;
-                        if (fullPacks > 0) {
-                            for (size_t i = 0; i < graph.active_; ++i)
-                                adjoints[i].fill(0.0);
-                            AAD::Jit::Pack_ payoffAcc{};
-                            payoffAcc.fill(0.0);
-                            for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
-                                const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
-                                FillNormalTile(graph.normals_, tilePacks, random.get(), &draws, normalsBuf.data());
-                                const size_t failed = kernel.runBatch_(space.data(), normalsBuf.data(), tilePacks, &payoffAcc);
-                                if (failed) {
-                                    kernel.Validate(space.data(), 4);
-                                    throw Unsupported_{"Invalid JIT batch"};
-                                }
-                            }
-                            for (size_t lane = 0; lane < 4; ++lane)
-                                total += payoffAcc[lane];
-                            SumLanes(graph.active_, 4, adjoints, &risks);
-                        }
-                        const size_t tail = batch.pathCount_ % 4;
-                        if (tail > 0) {
-                            for (size_t i = 0; i < graph.active_; ++i)
-                                adjoints[i].fill(0.0);
-                            AAD::Jit::Pack_ tailPayoff{};
-                            tailPayoff.fill(0.0);
-                            FillTailPack(graph.normals_, tail, random.get(), &draws, normalsBuf.data());
-                            const size_t failed = kernel.runBatch_(space.data(), normalsBuf.data(), 1, &tailPayoff);
-                            if (failed) {
-                                kernel.Validate(space.data(), tail);
-                                throw Unsupported_{"Invalid JIT tail"};
-                            }
-                            for (size_t lane = 0; lane < tail; ++lane)
-                                total += tailPayoff[lane];
-                            SumLanes(graph.active_, tail, adjoints, &risks);
-                        }
+                        double total = RunEvaluateFullPacks(graph, kernel, batch.pathCount_ / 4, maxTilePacks, random.get(), &draws, space.data(),
+                                                            adjoints, normalsBuf.data(), &risks);
+                        total += RunEvaluateTailPack(graph, kernel, batch.pathCount_ % 4, random.get(), &draws, space.data(), adjoints,
+                                                     normalsBuf.data(), &risks);
                         values->aggregated_ = total;
                         for (size_t i = 0; i < graph.active_; ++i) {
                             Admit(std::isfinite(risks[i]), "Non-finite JIT adjoint");
@@ -1639,7 +1700,9 @@ namespace Dal::Script {
                 double sqrtDtUniform_ = 0.0;
                 double tUniform_ = 0.0;
                 std::vector<size_t> constParam_;
+                std::vector<size_t> constInv_;
                 std::vector<double> constUniform_;
+                std::vector<double> constInvValues_;
                 std::vector<double> table_;
             };
 
@@ -1686,12 +1749,17 @@ namespace Dal::Script {
                     RegisterStepColumn(tCol, forceVarying, &varying, &layout.tParam_, &layout.tUniform_);
                 const size_t nConst = program.ConstStreams()[start].size();
                 layout.constParam_.assign(nConst, NO_OPERAND);
+                layout.constInv_.assign(nConst, NO_OPERAND);
                 layout.constUniform_.assign(nConst, 0.0);
                 for (size_t c = 0; c < nConst; ++c) {
                     std::vector<double> col(len);
                     for (size_t k = 0; k < len; ++k)
                         col[k] = program.ConstStreams()[start + k][c];
                     RegisterStepColumn(col, forceVarying, &varying, &layout.constParam_[c], &layout.constUniform_[c]);
+                    if (layout.constParam_[c] == NO_OPERAND && !Path_::IsStructuralConstant(layout.constUniform_[c])) {
+                        layout.constInv_[c] = layout.constInvValues_.size();
+                        layout.constInvValues_.push_back(layout.constUniform_[c]);
+                    }
                 }
                 layout.paramCount_ = varying.size();
                 layout.table_.resize(len * layout.paramCount_);
@@ -1746,7 +1814,8 @@ namespace Dal::Script {
                                           const StepParamLayout_& layout,
                                           const EquityLoopCtx_& ctx,
                                           size_t nVars) {
-                const size_t nInv = 1 + 2 * ctx.assets_ + ctx.settings_.nConstVars_;
+                const size_t constInvBase = 1 + 2 * ctx.assets_ + ctx.settings_.nConstVars_;
+                const size_t nInv = constInvBase + layout.constInvValues_.size();
                 const size_t nCarry = ctx.assets_ + nVars + ctx.scalarVecIds_.size();
                 const size_t nParam = layout.paramCount_;
                 Path_ bodyPath(Graph_{nInv + nCarry, nParam + ctx.assets_});
@@ -1772,8 +1841,12 @@ namespace Dal::Script {
 
                 Values_ paramLits;
                 paramLits.reserve(layout.constParam_.size());
-                for (size_t c = 0; c < layout.constParam_.size(); ++c)
-                    paramLits.push_back(ResolveParamScalar(&bg, paramBase, layout.constParam_[c], layout.constUniform_[c]));
+                for (size_t c = 0; c < layout.constParam_.size(); ++c) {
+                    if (layout.constInv_[c] != NO_OPERAND)
+                        paramLits.push_back(bg.Input(constInvBase + layout.constInv_[c]));
+                    else
+                        paramLits.push_back(ResolveParamScalar(&bg, paramBase, layout.constParam_[c], layout.constUniform_[c]));
+                }
 
                 auto bodyState = InitLoopBodyState(&bg, nInv, nVars, zero, ctx);
                 EventProgram_ ev{ctx.prepared_,
@@ -1889,6 +1962,8 @@ namespace Dal::Script {
                 const auto layout = BuildStepParamLayout(start, len, times, prevTime, *ctx.program_, info.usesNumeraire_, forceVarying);
                 const size_t bodyId = AddLoopBody(&path->graph_, BuildEquityLoopBody(start, info, layout, ctx, state->vars_.size()));
                 auto invs = CollectLoopInvariants(ctx, *equity);
+                for (const double val : layout.constInvValues_)
+                    invs.push_back(path->PassiveLiteral(val).slot_);
                 auto initCarries = CollectLoopCarries(ctx, *equity, *state);
                 const auto outs = AddLoop(&path->graph_, {bodyId, len, *normalIdx, std::move(invs), std::move(initCarries), layout.table_, {}});
                 *normalIdx += len * ctx.assets_;
@@ -2753,6 +2828,7 @@ namespace Dal::Script {
             }
 
             void EvaluateSecondOrder(const Graph_& graph,
+                                     const std::vector<double>& passiveValues,
                                      const Kernel_& kernel,
                                      const AAD::Model_<double>& model,
                                      const Vector_<>& inputs,
@@ -2772,6 +2848,7 @@ namespace Dal::Script {
                     std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
                     for (size_t i = 0; i < graph.active_; ++i)
                         space[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(space.data(), passiveValues);
                     kernel.Prepare(space.data());
                     run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
                         RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, batch, random.get(), &draws, space.data(),
@@ -2818,7 +2895,7 @@ namespace Dal::Script {
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 AppendActiveInputs(model, nullptr, product.ConstVarValues(), tanGraph.active_, &inputs);
-                EvaluateSecondOrder(tanGraph, code, model, inputs, settings, secondOrderCols, result);
+                EvaluateSecondOrder(tanGraph, looped->passiveValues_, code, model, inputs, settings, secondOrderCols, result);
                 result->aad_ = {"JIT", "", code.codeBytes_, bytes, elapsed, code.cacheHit_};
                 return true;
             } catch (const Unsupported_& unsupported) {
@@ -3015,6 +3092,7 @@ namespace Dal::Script {
                 TrainingWorker_(const JitLsmcTrainingRequest_& req,
                                 const Kernel_& kernel,
                                 const Vector_<>& inputs,
+                                const std::vector<double>& passiveValues,
                                 size_t normals,
                                 size_t maxTilePacks,
                                 size_t outCount)
@@ -3027,6 +3105,7 @@ namespace Dal::Script {
                       outBuf_(maxTilePacks * outCount) {
                     for (size_t i = 0; i < inputs.size(); ++i)
                         space_[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(space_.data(), passiveValues);
                     kernel.Prepare(space_.data());
                 }
             };
@@ -3127,6 +3206,7 @@ namespace Dal::Script {
                     std::vector<AAD::Jit::Pack_> outBuf(maxTilePacks);
                     for (size_t i = 0; i < graph.active_; ++i)
                         space[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(space.data(), path.passiveValues_);
                     kernel.Prepare(space.data());
                     run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
                         if (failed.load(std::memory_order_relaxed))
@@ -3200,6 +3280,7 @@ namespace Dal::Script {
                     std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
                     for (size_t i = 0; i < graph.active_; ++i)
                         space[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(space.data(), path.passiveValues_);
                     kernel.Prepare(space.data());
                     run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
                         if (failed.load(std::memory_order_relaxed))
@@ -3296,7 +3377,8 @@ namespace Dal::Script {
                             return true;
                         auto& local = states[ThreadPool_::ThreadNum()];
                         if (!local)
-                            local = std::make_unique<TrainingWorker_>(req, kernel, inputs, graph.normals_, maxTilePacks, outCount);
+                            local = std::make_unique<TrainingWorker_>(req, kernel, inputs, path.passiveValues_, graph.normals_, maxTilePacks,
+                                                                      outCount);
                         if (!RunTrainingBatch(req, kernel, graph.normals_, maxTilePacks, batch, local.get()))
                             failed.store(true, std::memory_order_relaxed);
                         return true;
@@ -3690,6 +3772,7 @@ namespace Dal::Script {
                 Vector_<double> risks(graph.active_, 0.0);
                 for (size_t i = 0; i < graph.active_; ++i)
                     space[i].fill(plan.inputs_[i]);
+                plan.kernel_.BindPassiveParams(space.data(), plan.path_.passiveValues_);
                 plan.kernel_.Prepare(space.data());
                 for (size_t k = 0; k < sel.weights_.size(); ++k)
                     space[plan.kernel_.outputSeeds_[k]].fill(sel.weights_[k]);
@@ -3739,6 +3822,7 @@ namespace Dal::Script {
                 std::vector<Vector_<double>> rowRisks(graph.OutputCount(), Vector_<double>(graph.active_, 0.0));
                 for (size_t i = 0; i < graph.active_; ++i)
                     space[i].fill(plan.inputs_[i]);
+                plan.kernel_.BindPassiveParams(space.data(), plan.path_.passiveValues_);
                 plan.kernel_.Prepare(space.data());
                 plan.kernel_.ClearSeeds(space.data());
                 consume([&](const PathBatch_& batch) {

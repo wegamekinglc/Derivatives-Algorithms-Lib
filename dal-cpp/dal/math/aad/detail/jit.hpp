@@ -54,6 +54,7 @@ namespace Dal::AAD::Jit {
         MASK_OR,
         MASK_NOT,
         SELECT,
+        PARAM,
         LOOKUP2D,
         LOOP,
         LOOP_OUT
@@ -146,6 +147,7 @@ namespace Dal::AAD::Jit {
 
     struct Graph_ {
         size_t active_, normals_;
+        size_t passiveParams_ = 0;
         size_t root_ = NO_OPERAND;
         std::vector<size_t> outputs_;
         std::vector<Node_> nodes_;
@@ -171,6 +173,11 @@ namespace Dal::AAD::Jit {
         Scalar_ Input(size_t i) {
             Admit(i < Inputs(), "Invalid JIT input");
             return {this, i};
+        }
+        Scalar_ Param() {
+            const size_t idx = passiveParams_++;
+            Admit(idx < MAX_SLOTS, "JIT passive parameter limit");
+            return Push({Op_::PARAM, idx, NO_OPERAND, 0.0});
         }
         Scalar_ Push(Node_ node) {
             Admit(Slots() < MAX_SLOTS, "JIT graph size limit");
@@ -200,9 +207,9 @@ namespace Dal::AAD::Jit {
             return result;
         }
         bool operator==(const Graph_& other) const {
-            return std::tie(active_, normals_, root_, outputs_, nodes_, guards_, tables_, loopCalls_) ==
-                       std::tie(other.active_, other.normals_, other.root_, other.outputs_, other.nodes_, other.guards_, other.tables_,
-                                other.loopCalls_) &&
+            return std::tie(active_, normals_, passiveParams_, root_, outputs_, nodes_, guards_, tables_, loopCalls_) ==
+                       std::tie(other.active_, other.normals_, other.passiveParams_, other.root_, other.outputs_, other.nodes_, other.guards_,
+                                other.tables_, other.loopCalls_) &&
                    SameLoopBodies(loopBodies_, other.loopBodies_);
         }
     };
@@ -350,6 +357,14 @@ namespace Dal::AAD::Jit {
         const Guards_* guards_;
         size_t loopFailOffset_ = NO_OPERAND;
         bool cacheHit_;
+        size_t passiveParams_ = 0;
+        size_t passiveOffset_ = 0;
+
+        void BindPassiveParams(Pack_* space, const std::vector<double>& values) const {
+            Admit(values.size() == passiveParams_, "Inconsistent JIT passive parameter count");
+            for (size_t p = 0; p < passiveParams_; ++p)
+                space[passiveOffset_ + p].fill(values[p]);
+        }
 
         void Prepare(Pack_* space) const {
             if (prepare_)

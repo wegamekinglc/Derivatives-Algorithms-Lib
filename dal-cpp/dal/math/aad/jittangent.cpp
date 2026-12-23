@@ -43,11 +43,13 @@ namespace Dal::AAD::Jit {
             }
 
             [[nodiscard]] size_t CopyPrimalNode(const Node_& n) const {
+                if (n.op_ == Op_::CONSTANT)
+                    return dst_->Literal(n.literal_).slot_;
+                if (n.op_ == Op_::PARAM)
+                    return dst_->Push({Op_::PARAM, n.left_, NO_OPERAND, 0.0}).slot_;
                 const size_t l = n.left_ == NO_SLOT ? NO_OPERAND : primal_[n.left_];
                 const size_t r = n.right_ == NO_SLOT ? NO_OPERAND : primal_[n.right_];
                 const size_t t = n.third_ == NO_SLOT ? NO_OPERAND : primal_[n.third_];
-                if (n.op_ == Op_::CONSTANT)
-                    return dst_->Literal(n.literal_).slot_;
                 return dst_->Push(Node_{n.op_, l, r, n.literal_, t}).slot_;
             }
 
@@ -158,7 +160,7 @@ namespace Dal::AAD::Jit {
             }
 
             [[nodiscard]] size_t DiffNode(const Node_& n, size_t y, size_t dir) const {
-                if (n.op_ == Op_::CONSTANT || IsDiscreteOp(n.op_))
+                if (n.op_ == Op_::CONSTANT || n.op_ == Op_::PARAM || IsDiscreteOp(n.op_))
                     return NO_OPERAND;
                 if (n.op_ == Op_::SELECT || n.op_ == Op_::MAX || n.op_ == Op_::MIN)
                     return DiffSelectOrExtremum(n, dir);
@@ -318,6 +320,7 @@ namespace Dal::AAD::Jit {
             Admit(col < primal.active_, "Invalid tangent input index");
 
         Graph_ out = MakeGraph(primal.active_, primal.normals_);
+        out.passiveParams_ = primal.passiveParams_;
         TangentBuilder_ builder(primal, &out, tangentInputs.size());
         builder.SeedTopInputs(tangentInputs);
         builder.EmitAllNodes();
