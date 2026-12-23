@@ -16,6 +16,11 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-22
+
+- [Automatic smoothing for scripted AAD](docs/methodology/script_engine.md#automatic-smoothing)
+  recognizes vanilla payoffs, scales digital transitions and reuses binary state weights.
+
 ## 2026-12-20
 
 - [Hedge a portfolio of quote sensitivities](docs/yield-curves/quote-hedge.md)

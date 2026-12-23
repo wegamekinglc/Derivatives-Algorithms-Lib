@@ -59,8 +59,11 @@ namespace Dal::Script {
 
     struct CompNode_ : public BoolNode_ {
         // Fuzzying stuff
-        bool isDiscrete_ = false; // Continuous or isDiscrete_
-        double eps_ = 0.0;        //    Continuous eps
+        bool isDiscrete_ = false;
+        bool exact_ = false;
+        bool complementWeight_ = false;
+        int weightIndex_ = -1;
+        double eps_ = 0.0;
         // Discrete butterfly bounds
         double lb_ = 0.0;
         double rb_ = 0.0;

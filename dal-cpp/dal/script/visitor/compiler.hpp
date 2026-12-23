@@ -173,7 +173,8 @@ namespace Dal::Script {
         ConstMax2 = 70,
         ConstMin2 = 71,
         //  operands: multiplicative const index, additive const index
-        MultiAddConst = 72
+        MultiAddConst = 72,
+        ExactCompare = 73
     };
 
     class Compiler_ : public ConstVisitor_<Compiler_> {
@@ -312,6 +313,19 @@ namespace Dal::Script {
         }
 
         template <NodeType_ NT> void CompileFuzzyCondition(const CompNode_& node) {
+            if (node.weightIndex_ >= 0) {
+                nodeStream_.push_back(Var);
+                nodeStream_.push_back(node.weightIndex_);
+                if (node.complementWeight_)
+                    nodeStream_.push_back(FuzzyNot);
+                return;
+            }
+            if (node.exact_) {
+                node.arguments_[0]->Accept(*this);
+                nodeStream_.push_back(ExactCompare);
+                nodeStream_.push_back(NT);
+                return;
+            }
             const int kernel = node.isDiscrete_ ? (NT == Equal ? FuzzyEqualDiscrete : FuzzyCompDiscrete) : (NT == Equal ? FuzzyEqual : FuzzyComp);
             if (CompileFuzzyDifference(node, kernel))
                 return;
@@ -1516,6 +1530,14 @@ namespace Dal::Script {
                 const double addend = event.constStream_[event.nodeStream_[i + 2]];
                 value = value * multiplier + addend;
                 return i + 3;
+            }
+            if (op == ExactCompare) {
+                const int predicate = event.nodeStream_[i + 1];
+                auto& value = statePtr->dStack_.Top();
+                const double gap = AAD::Value(value);
+                const bool truth = predicate == Equal ? gap == 0.0 : predicate == Sup ? gap > 0.0 : gap >= 0.0;
+                value = truth ? statePtr->SmoothingConstants().One() : statePtr->SmoothingConstants().Zero();
+                return i + 2;
             }
             // Keep vector dispatch off the hot path for scalar-only scripts.
             if (op >= VectorRead && op <= VectorReduce)
