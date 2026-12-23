@@ -1099,6 +1099,10 @@ namespace Dal::Script {
                     const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
                     SimResults_* result, const JitExercise_* exercise = nullptr);
 
+        bool TryJitSecondOrder(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
+                               const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
+                               const std::vector<size_t>& secondOrderCols, SimResults_* result);
+
         template <class P_> bool RequestedPassiveConstants(const P_& product) {
             if constexpr (std::is_same_v<P_, PreparedScript_>)
                 return product.Simulation().usePassiveConstants_;
@@ -1524,6 +1528,45 @@ namespace Dal::Script {
             REQUIRE2(settings.compiled_.value_or(DEFAULT_COMPILED), "UnsupportedSecondOrder: compiled evaluation is required", ScriptError_);
             REQUIRE2(!settings.usePassiveConstants_, "UnsupportedSecondOrder: passive constants are not available", ScriptError_);
         }
+        template <class P_>
+        bool TrySecondOrderJitSimulation(const P_& product,
+                                         const AAD::Model_<double>& metadata,
+                                         const Handle_<ModelData_>& modelData,
+                                         size_t nPaths,
+                                         const MonteCarloSettings_& settings,
+                                         const Matrix_<>& directions,
+                                         SimResults_* values) {
+            const PreparedScript_* preparedPtr = nullptr;
+            const ScriptProduct_* rawPtr = nullptr;
+            std::optional<ScriptCompiled_> compiledStorage;
+            const ScriptCompiled_* program = nullptr;
+            if constexpr (std::is_base_of_v<PreparedScript_, P_>) {
+                preparedPtr = &product;
+                rawPtr = &product.Product();
+                program = &product.CompiledProgram(true);
+            } else {
+                rawPtr = &product;
+                compiledStorage = product.Compile(true);
+                program = &*compiledStorage;
+            }
+            if (!modelData || rawPtr->ContainsExercise())
+                return false;
+            std::vector<size_t> cols(static_cast<size_t>(directions.Rows()), 0);
+            for (int row = 0; row < directions.Rows(); ++row)
+                for (int col = 0; col < directions.Cols(); ++col)
+                    if (directions(row, col) == 1.0)
+                        cols[static_cast<size_t>(row)] = static_cast<size_t>(col);
+            const AADBatchSettings_ jitSettings{settings.rsg_,
+                                                settings.useBb_,
+                                                static_cast<int>(SecondOrderNestedIfs(product)),
+                                                settings.smooth_,
+                                                nPaths,
+                                                metadata.Parameters().size(),
+                                                rawPtr->ConstVarNames().size(),
+                                                rawPtr->PayOffIdx(),
+                                                NormalPrecision(product)};
+            return TryJitSecondOrder(*rawPtr, preparedPtr, metadata, *modelData, program, jitSettings, cols, values);
+        }
     } // namespace Detail
 
     template <class P_>
@@ -1541,6 +1584,8 @@ namespace Dal::Script {
             return values;
         metadata->Allocate(product.TimeLine(), product.DefLine());
         metadata->Init(product.TimeLine(), product.DefLine());
+        if (Detail::TrySecondOrderJitSimulation(product, *metadata, modelData, nPaths, settings, directions, &values))
+            return values;
         Vector_<> point;
         point.reserve(names.size());
         for (const auto* parameter : metadata->Parameters())

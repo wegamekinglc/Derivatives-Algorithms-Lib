@@ -331,4 +331,5 @@ namespace Dal::AAD::Jit {
 #endif
     [[nodiscard]] bool Available();
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
+    [[nodiscard]] Graph_ BuildTangentGraph(const Graph_& primal, const std::vector<size_t>& tangentInputs);
 } // namespace Dal::AAD::Jit
