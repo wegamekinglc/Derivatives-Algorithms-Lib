@@ -4,6 +4,7 @@ import math
 
 import dal
 from compare_aad import first_order
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 
 def common_path_reference(point, time, strike, paths):
@@ -31,21 +32,36 @@ def main():
     model = dal.BSModelData_New(*point)
     valuation = dal.ScriptValuationSettings_(evaluation_date=today)
     first_order("Terminal quadratic", product, model, paths, valuation=valuation)
-    result = dal.MonteCarlo_ValueWithSettings(
-        product,
-        model,
-        paths,
-        valuation=valuation,
-        simulation=dal.MonteCarloSettings_(compiled=True, second_order_inputs=["vol"]),
+    simulation = dal.MonteCarloSettings_(enable_aad=True, compiled=True, second_order_inputs=["vol"])
+    result, aad2_ms = measure_median_ms(
+        lambda: dal.MonteCarlo_ValueWithSettings(product, model, paths, valuation=valuation, simulation=simulation),
+        warmup=1,
+        rounds=5,
     )
     volga = result["d2_vol"]
-    reference = common_path_reference(point, (maturity - today) / 365.0, strike, paths)
-    print(f"Smooth terminal payoff S(T)^2 / {strike:g}, {paths:,} Sobol paths")
-    print(f"{'Quantity':<12}{'Monte Carlo AAD':>20}{'Pathwise formula':>20}")
+    reference, ref_ms = measure_median_ms(
+        lambda: common_path_reference(point, (maturity - today) / 365.0, strike, paths),
+        warmup=1,
+        rounds=3,
+    )
+    rows = []
     for name, actual, expected in zip(("PV", "Vega", "Volga"), (result["PV"], result["d_vol"], volga), reference):
         if not math.isclose(actual, expected, rel_tol=1e-11, abs_tol=1e-10):
             raise ValueError(f"{name} differs from the common-path reference: {actual} vs {expected}")
-        print(f"{name:<12}{actual:>20.8f}{expected:>20.8f}")
+        rows.append([name, f"{actual:.8f}", f"{expected:.8f}", f"{abs(actual - expected):.3e}"])
+    print_table(
+        f"Smooth terminal payoff S(T)^2 / {strike:g} ({paths:,} Sobol paths)",
+        ["Quantity", "Monte Carlo AAD", "Pathwise formula", "Abs error"],
+        rows,
+        alignments=["<", ">", ">", ">"],
+        min_widths=[10, 18, 18, 12],
+    )
+    print_performance_table(
+        [
+            ("MC AAD + Volga (d2_vol)", current_aad_engine(), f"{paths} Sobol paths", aad2_ms, "median of 5"),
+            ("Python pathwise formula", "Python", f"{paths} Sobol paths", ref_ms, "median of 3"),
+        ]
+    )
 
 
 if __name__ == "__main__":

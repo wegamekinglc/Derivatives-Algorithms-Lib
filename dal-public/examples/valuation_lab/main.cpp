@@ -1,8 +1,11 @@
 #include <iomanip>
 #include <string>
+#include <vector>
 
 #include <dal-public/src/global.hpp>
+#include <dal/math/aad/engine.hpp>
 
+#include "../../../dal-cpp/examples/exampletable.hpp"
 #include "lab.hpp"
 
 namespace {
@@ -31,16 +34,21 @@ int main(int argc, char** argv) {
         return Usage();
     const std::string selected = argc == 2 ? argv[1] : "all";
     try {
-        Dal::InitGlobalData(1);
+        Dal::InitGlobalData();
         std::cout << std::setprecision(16);
         bool matched = false;
+        std::vector<Dal::Examples::PerfRow_> perf;
         for (const auto& lesson : lessons) {
             if (selected != "all" && selected != lesson.name_)
                 continue;
             std::cout << "\n--- " << lesson.name_ << " ---\n";
+            Dal::Examples::ScopedClock_ clock;
             lesson.run_();
+            perf.push_back({lesson.name_, Dal::AAD::CurrentEngine().c_str(), "lesson checks", clock.ElapsedMs(), ""});
             matched = true;
         }
+        if (matched)
+            Dal::Examples::PrintPerformanceTable(perf);
         return matched ? 0 : Usage();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

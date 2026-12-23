@@ -1,9 +1,8 @@
 #include <array>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
-#include <optional>
 #include <string>
+#include <vector>
 
 #include <dal/platform/platform.hpp>
 
@@ -16,8 +15,8 @@
 #include <dal/script/settings.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
-#include <dal/utilities/timer.hpp>
 
+#include "../../exampletable.hpp"
 #include "../../mccomparison.hpp"
 
 using namespace Dal;
@@ -80,8 +79,7 @@ namespace {
         return discount * expectation;
     }
 
-    template <class T_> SimResults_ MonteCarlo(const ScriptProductData_& product, const AverageInputs_& inputs, size_t paths) {
-        const Handle_<ModelData_> model(new BSModelData_("equity", inputs.spot_, inputs.vol_, inputs.rate_, 0.0));
+    template <class T_> SimResults_ MonteCarlo(const ScriptProductData_& product, const Handle_<ModelData_>& model, size_t paths) {
         MonteCarloSettings_ simulation;
         simulation.compiled_ = true;
         if constexpr (!std::is_same_v<T_, double>)
@@ -90,26 +88,6 @@ namespace {
     }
 
     double Price(const SimResults_& results, size_t paths) { return results.aggregated_ / static_cast<double>(paths); }
-
-    void PrintRow(const std::string& method,
-                  const std::string& work,
-                  double pv,
-                  double reference,
-                  std::optional<double> delta,
-                  std::optional<double> gamma,
-                  double milliseconds) {
-        std::cout << std::setw(18) << std::left << method << std::setw(14) << std::right << work << std::fixed << std::setprecision(6)
-                  << std::setw(14) << pv << std::setw(14) << pv - reference;
-        if (delta)
-            std::cout << std::setw(14) << *delta;
-        else
-            std::cout << std::setw(14) << "-";
-        if (gamma)
-            std::cout << std::setw(14) << *gamma;
-        else
-            std::cout << std::setw(14) << "-";
-        std::cout << std::setw(12) << std::setprecision(3) << milliseconds << '\n';
-    }
 } // namespace
 
 int main() {
@@ -117,47 +95,50 @@ int main() {
     const AverageInputs_ inputs;
     Global::Dates_::SetEvaluationDate(inputs.today_);
     const auto product = Product(inputs);
+    const Handle_<ModelData_> model(new BSModelData_("equity", inputs.spot_, inputs.vol_, inputs.rate_, 0.0));
     constexpr size_t N_PATHS = size_t{1} << 16;
     constexpr int N_NODES = 48;
     constexpr double BUMP = 0.01;
-    Timer_ timer;
 
+    Examples::ScopedClock_ clock;
     const double reference = ConditionalQuadrature(inputs, N_NODES);
     auto up = inputs;
     auto down = inputs;
     up.spot_ += BUMP;
     down.spot_ -= BUMP;
     const double referenceDelta = (ConditionalQuadrature(up, N_NODES) - ConditionalQuadrature(down, N_NODES)) / (2.0 * BUMP);
-    const double referenceMs = timer.Elapsed<microseconds>() / 1000.0;
+    const double referenceMs = clock.ElapsedMs();
 
-    timer.Reset();
-    const auto plain = MonteCarlo<double>(product, inputs, N_PATHS);
-    const double plainMs = timer.Elapsed<microseconds>() / 1000.0;
+    const auto [plain, plainMs] = Examples::TimedMedian([&] { return MonteCarlo<double>(product, model, N_PATHS); }, 1, 3);
     const double plainPv = Price(plain, N_PATHS);
 
-    timer.Reset();
-    const auto aad = MonteCarlo<AAD::Number_>(product, inputs, N_PATHS);
-    const double aadMs = timer.Elapsed<microseconds>() / 1000.0;
+    const auto firstOrder = Examples::MeasureFirstOrder("Average call", product, model, N_PATHS);
+
+    const auto [aad, aadMs] = Examples::TimedMedian([&] { return MonteCarlo<AAD::Number_>(product, model, N_PATHS); }, 1, 3);
     const double aadPv = Price(aad, N_PATHS);
     const double aadDelta = aad["spot"];
     const double aadGamma = aad.SecondOrder("spot");
+    const double aadVolga = aad.SecondOrder("vol");
     REQUIRE(std::isfinite(reference) && std::isfinite(plainPv) && std::isfinite(aadPv) && std::isfinite(aadDelta) && std::isfinite(aadGamma),
             "average call result must be finite");
     REQUIRE(std::abs(plainPv - reference) < 0.20 && std::abs(aadPv - plainPv) < 0.02 && std::abs(aadDelta - referenceDelta) < 0.02,
             "average call Monte Carlo and AAD must agree with the independent reference");
 
-    std::cout << "\nFour-fixing arithmetic-average call, strike 100\n"
-              << "Sobol paths: " << N_PATHS << ", finite-difference spot bump: " << BUMP << '\n'
-              << std::setw(18) << std::left << "Method" << std::setw(14) << std::right << "Work" << std::setw(14) << "PV" << std::setw(14)
-              << "PV - ref" << std::setw(14) << "dPV/dS0" << std::setw(14) << "Gamma" << std::setw(12) << "Time (ms)" << '\n'
-              << std::string(100, '-') << '\n';
-    PrintRow("Cond. GH + Black", std::to_string(N_NODES) + "^3 nodes", reference, reference, referenceDelta, {}, referenceMs);
-    PrintRow("MC double", std::to_string(N_PATHS) + " paths", plainPv, reference, {}, {}, plainMs);
-    PrintRow("MC AAD + d2", std::to_string(N_PATHS) + " paths", aadPv, reference, aadDelta, aadGamma, aadMs);
-    std::cout << std::string(100, '-') << "\n"
-              << "Reference: condition on the first three fixings, then apply the Black call formula and normal quadrature.\n"
-              << "The AAD row computes Delta, Gamma and Volga in one named-selection request.\n";
-    const Handle_<ModelData_> model(new BSModelData_("equity", inputs.spot_, inputs.vol_, inputs.rate_, 0.0));
-    Examples::CompareFirstOrder("Average call", product, model, N_PATHS);
+    Examples::Table_ table("Four-fixing arithmetic-average call, strike 100 (" + std::to_string(N_PATHS) + " Sobol paths)",
+                           {Examples::LeftCol("Method", 20), Examples::RightCol("Work", 14), Examples::RightCol("PV", 12),
+                            Examples::RightCol("PV - ref", 12), Examples::RightCol("dPV/dS0", 12), Examples::RightCol("Gamma", 12),
+                            Examples::RightCol("Volga", 12), Examples::RightCol("Time (ms)", 11)});
+    table.AddRow({"Cond. GH + Black", std::to_string(N_NODES) + "^3 nodes", Examples::FmtFixed(reference, 6), Examples::FmtFixed(0.0, 6),
+                  Examples::FmtFixed(referenceDelta, 6), "-", "-", Examples::FmtMs(referenceMs)});
+    table.AddRow({"MC double", std::to_string(N_PATHS) + " paths", Examples::FmtFixed(plainPv, 6), Examples::FmtSignedFixed(plainPv - reference, 6),
+                  "-", "-", "-", Examples::FmtMs(plainMs)});
+    table.AddRow({"MC AAD (1st JIT)", std::to_string(N_PATHS) + " paths", Examples::FmtFixed(firstOrder.pv_, 6),
+                  Examples::FmtSignedFixed(firstOrder.pv_ - reference, 6), Examples::FmtFixed(firstOrder.result_["spot"], 6), "-", "-",
+                  Examples::FmtMs(firstOrder.jitMs_)});
+    table.AddRow({"MC AAD + d2", std::to_string(N_PATHS) + " paths", Examples::FmtFixed(aadPv, 6), Examples::FmtSignedFixed(aadPv - reference, 6),
+                  Examples::FmtFixed(aadDelta, 6), Examples::FmtFixed(aadGamma, 6), Examples::FmtFixed(aadVolga, 6), Examples::FmtMs(aadMs)});
+    table.Print(std::cout, true);
+
+    Examples::PrintFirstOrderComparisonTable({firstOrder});
     return 0;
 }

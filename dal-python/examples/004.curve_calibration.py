@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import dal
 from float_format import format_float
+from table_format import measure_median_ms, print_performance_table, print_table
 
 # def_readwrite String_ fields need explicit wrapping (plain str works for functions)
 S = dal.String_
@@ -188,7 +189,7 @@ def main():
     multi_spec.liborBasis_ = dal.DayBasis_("ACT_360")
     multi_spec.stages_ = [ois_spec, libor_spec]
 
-    result = dal.CalibrateMultiCurveBundle(multi_spec)
+    result, cal_ms = measure_median_ms(lambda: dal.CalibrateMultiCurveBundle(multi_spec), warmup=1, rounds=3)
 
     # ------------------------------------------------------------------
     # Print per-instrument residuals
@@ -200,8 +201,8 @@ def main():
     ]
     libor_names = [
         "FRA 1x4",    "FRA 3x6",   "FRA 6x9",
-        "IRS  12M",   "IRS  24M",  "IRS  36M",
-        "IRS  60M",   "IRS  84M",  "IRS 120M",
+        "IRS 12M",    "IRS 24M",   "IRS 36M",
+        "IRS 60M",    "IRS 84M",   "IRS 120M",
     ]
 
     for stage_idx, (names, diag) in enumerate([
@@ -209,33 +210,44 @@ def main():
         (libor_names, result.diagnostics_[1]),
     ]):
         stage_label = "OIS discount" if stage_idx == 0 else "Libor 3M forward"
-        print("=" * 70)
-        print(f"  Stage {stage_idx + 1}: {stage_label}  "
-              f"({len(diag.marketRates_)} instruments, {n_free} free params, square)")
-        print("=" * 70)
-        print()
-        print(f"{'Instrument':<18}{'Market(%)':>10}{'Model(%)':>10}{'Error(bp)':>22}")
-        print("-" * 60)
-        for i in range(len(diag.marketRates_)):
-            print(f"{names[i]:<18}{diag.marketRates_[i] * 100:>10.6f}"
-                  f"{diag.modelRates_[i] * 100:>10.6f}{format_float(diag.residuals_[i] * 10000, 4):>22}")
-        print("-" * 60)
-        print()
+        print_table(
+            f"Stage {stage_idx + 1}: {stage_label} ({len(diag.marketRates_)} instruments, {n_free} free params, square)",
+            ["Instrument", "Market (%)", "Model (%)", "Error (bp)"],
+            [
+                [
+                    names[i],
+                    f"{diag.marketRates_[i] * 100:.6f}",
+                    f"{diag.modelRates_[i] * 100:.6f}",
+                    format_float(diag.residuals_[i] * 10000, 4),
+                ]
+                for i in range(len(diag.marketRates_))
+            ],
+            alignments=["<", ">", ">", ">"],
+            min_widths=[16, 12, 12, 18],
+            banner=True,
+        )
 
-    print()
-    print(f"  --- Summary ---")
-    print(f"  Max abs residual (OIS):    {format_float(result.diagnostics_[0].maxAbsResidual_ * 10000, 6)} bp")
-    print(f"  Max abs residual (Libor):  {format_float(result.diagnostics_[1].maxAbsResidual_ * 10000, 6)} bp")
-    print(f"  RMS residual (OIS):        {format_float(result.diagnostics_[0].rmsResidual_ * 10000, 6)} bp")
-    print(f"  RMS residual (Libor):      {format_float(result.diagnostics_[1].rmsResidual_ * 10000, 6)} bp")
-    print()
-    print(f"  Interpretation")
-    print(f"  --------------")
-    print(f"  Each stage is a square system: n_instruments == n_free_params.")
-    print(f"  The EXACT solver interpolates directly through every quote.")
-    print(f"  Residuals should be at machine-epsilon level (not curve error).")
-    print(f"  This is the classic 'bootstrapping' approach — one pillar, one quote.")
-    print()
+    print_table(
+        "Calibration residual summary",
+        ["Stage", "Max abs (bp)", "RMS (bp)"],
+        [
+            [
+                "OIS discount",
+                format_float(result.diagnostics_[0].maxAbsResidual_ * 10000, 6),
+                format_float(result.diagnostics_[0].rmsResidual_ * 10000, 6),
+            ],
+            [
+                "Libor 3M forward",
+                format_float(result.diagnostics_[1].maxAbsResidual_ * 10000, 6),
+                format_float(result.diagnostics_[1].rmsResidual_ * 10000, 6),
+            ],
+        ],
+        alignments=["<", ">", ">"],
+        min_widths=[20, 18, 18],
+    )
+    print_performance_table(
+        [("Multi-curve calibration (2 stages)", "Native C++", "18 quotes, 18 knots", cal_ms, "median of 3")]
+    )
 
 
 if __name__ == "__main__":

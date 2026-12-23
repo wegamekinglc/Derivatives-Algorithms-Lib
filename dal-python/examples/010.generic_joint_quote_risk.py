@@ -3,6 +3,7 @@
 
 import dal
 from float_format import format_float
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 
 TODAY = dal.Date_(2025, 1, 2)
@@ -71,7 +72,9 @@ def main():
     options.compute_eff_jacobian_inverse = True
     # For M>N this explicitly selects the initial-Jacobian affine chart.
     # Keep these guesses and this request fixed when recalibrating bumped quotes.
-    calibrated = dal.CalibrateJointMultiCurveBundle(spec, options)
+    calibrated, cal_ms = measure_median_ms(
+        lambda: dal.CalibrateJointMultiCurveBundle(spec, options), warmup=1, rounds=3
+    )
     market = dal.RatePricingMarket_(
         valuation_time=dal.DateTime_(TODAY, 0), result_currency="USD",
         curve_components={"discount": next(iter(calibrated.discount_curves.values())),
@@ -82,30 +85,49 @@ def main():
         calibration_id="usd-joint",
         component_key_by_parameter_block={"curve:0": "discount", "curve:1": "forward-3m"},
     )
-    provenance = dal.BuildJointMultiCurveQuoteRiskProvenance(
-        spec=spec, result=calibrated, options=options, bound_market=market, config=config,
+    provenance, prov_ms = measure_median_ms(
+        lambda: dal.BuildJointMultiCurveQuoteRiskProvenance(
+            spec=spec, result=calibrated, options=options, bound_market=market, config=config,
+        ),
+        warmup=1,
+        rounds=5,
     )
     if not provenance.available:
         raise RuntimeError(provenance.reason)
     trades = [make_trade("pay-fixed", 1_000_000.0, True), make_trade("receive-fixed", 250_000.0, False)]
-    risk = dal.AggregateRatePortfolioQuoteRisk(trades=trades, market=market, provenances=[provenance])
+    risk, agg_ms = measure_median_ms(
+        lambda: dal.AggregateRatePortfolioQuoteRisk(trades=trades, market=market, provenances=[provenance]),
+        warmup=1,
+        rounds=5,
+    )
     if risk.provenance_failures or any(not entry.eligible for entry in risk.meta):
         raise RuntimeError("Joint quote risk lost a provenance or eligible trade")
     print("mapping:", calibrated.eff_jacobian_inverse_mapping)
     print("axis:", provenance.axis.scheme, provenance.axis.fingerprint)
     print("policy:", risk.policy)
-    print("\n" + "=" * 70)
-    print("  Joint quote risk by market instrument")
-    print("=" * 70 + "\n")
-    print(f"{'Quote key':<34}{'Currency':<10}{'dPV/dDecimalQuote':>26}{'DV01':>22}")
-    print("-" * 92)
-    for bucket in risk.buckets:
-        print(
-            f"{str(bucket.quote_key):<34}{str(bucket.actual_pv_ccy):<10}"
-            f"{format_float(bucket.d_pv_d_decimal_quote, 6):>26}"
-            f"{format_float(bucket.dv01, 6):>22}"
-        )
-    print("-" * 92)
+    print_table(
+        "Joint quote risk by market instrument",
+        ["Quote key", "Currency", "dPV/dDecimalQuote", "DV01"],
+        [
+            [
+                str(bucket.quote_key),
+                str(bucket.actual_pv_ccy),
+                format_float(bucket.d_pv_d_decimal_quote, 6),
+                format_float(bucket.dv01, 6),
+            ]
+            for bucket in risk.buckets
+        ],
+        alignments=["<", "<", ">", ">"],
+        min_widths=[28, 8, 20, 16],
+        banner=True,
+    )
+    print_performance_table(
+        [
+            ("Joint multi-curve calibration", current_aad_engine(), "5 quotes, 2 curves", cal_ms, "median of 3"),
+            ("Joint quote-risk provenance", "Native C++", "2 curves", prov_ms, "median of 5"),
+            ("Portfolio quote-risk aggregation", "Native C++", "2 swaps, 5 buckets", agg_ms, "median of 5"),
+        ]
+    )
 
 
 if __name__ == "__main__":
