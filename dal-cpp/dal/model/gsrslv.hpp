@@ -1,6 +1,9 @@
 #pragma once
 
+#include <vector>
+
 #include <dal/math/aad/accumulate.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/gsrslvdata.hpp>
 
@@ -75,8 +78,13 @@ namespace Dal::AAD {
                     step.bridgeVariance_ += exposure * step.h_[j] * step.g_[j];
                 }
             step.bankBase_ = rates_->InitialLogDiscount(from) - rates_->InitialLogDiscount(to);
-            step.bridgeStd_ =
-                Value(step.bridgeVariance_) > 0.0 ? T_(Dal::sqrt(step.bridgeVariance_ * (step.width_ * step.width_ * step.width_ / 12.0))) : T_(0.0);
+            if constexpr (std::is_same_v<T_, Jit::RecordNumber_>) {
+                const T_ bv = step.bridgeVariance_ * (step.width_ * step.width_ * step.width_ / 12.0);
+                step.bridgeStd_ = Jit::Select(step.bridgeVariance_ > T_(0.0), Dal::sqrt(Dal::max(bv, T_(1e-300))), T_(0.0));
+            } else {
+                const T_ bv = step.bridgeVariance_ * (step.width_ * step.width_ * step.width_ / 12.0);
+                step.bridgeStd_ = Value(step.bridgeVariance_) > 0.0 ? T_(Dal::sqrt(bv)) : T_(0.0);
+            }
             return step;
         }
 
@@ -116,11 +124,17 @@ namespace Dal::AAD {
         };
 
     private:
-        void Correlate(const double* gaussian, Vector_<>* correlated) const {
-            std::fill(correlated->begin(), correlated->end(), 0.0);
+        template <class F_> void Correlate(const F_* gaussian, Vector_<F_>* correlated) const {
+            std::fill(correlated->begin(), correlated->end(), F_(0.0));
             for (int i = 0; i < driverLower_.Rows(); ++i)
-                for (int j = 0; j <= i; ++j)
-                    (*correlated)[i] += driverLower_(i, j) * gaussian[j];
+                for (int j = 0; j <= i; ++j) {
+                    const double entry = driverLower_(i, j);
+                    if constexpr (std::is_same_v<F_, Jit::RecordNumber_>) {
+                        if (entry == 0.0)
+                            continue;
+                    }
+                    (*correlated)[i] += entry * gaussian[j];
+                }
         }
 
         template <size_t N_ = 1, class F_> static void WithFactorCount(size_t factors, const F_& evolve) {
@@ -147,16 +161,16 @@ namespace Dal::AAD {
             return Sum<N_>(rates_->NumFactors(), [&](size_t i) { return step.h_[i] * x[i]; });
         }
 
-        template <bool Indirect, size_t N_>
+        template <bool Indirect, size_t N_, class F_>
         [[nodiscard]] T_ AdvanceRatesCore(const Step_& step,
-                                          const Vector_<>& drivers,
+                                          const Vector_<F_>& drivers,
                                           const Vector_<size_t>* driverSlots,
                                           const T_& varianceScale,
                                           const T_& diffusion,
                                           T_* x,
                                           T_* y) const {
             const size_t n = N_ == 0 ? rates_->NumFactors() : N_;
-            const auto driver = [&](size_t i) -> double { return Indirect ? drivers[(*driverSlots)[i]] : drivers[i]; };
+            const auto driver = [&](size_t i) -> const F_& { return Indirect ? drivers[(*driverSlots)[i]] : drivers[i]; };
             const double dt = step.width_;
             T_ yHH(0.0);
             // Capture the old covariance rows before updating y.
@@ -176,22 +190,27 @@ namespace Dal::AAD {
         // Shared evolution on a flat state layout: x[n], y[n*n] row-major, variance, latentVariance,
         // logNumeraire. Drivers come either contiguously (standalone correlated vector) or through a
         // hybrid factor-slot indirection; the flag is a compile-time constant in both callers.
-        template <bool Indirect, size_t N_>
+        template <bool Indirect, size_t N_, class F_>
         void AdvanceFixedCore(const Step_& step,
-                              const Vector_<>& drivers,
+                              const Vector_<F_>& drivers,
                               const Vector_<size_t>* driverSlots,
-                              double bridge,
+                              const F_& bridge,
                               T_* x,
                               T_* y,
                               T_* variance,
                               T_* latentVariance,
                               T_* logNumeraire) const {
             const size_t n = N_ == 0 ? rates_->NumFactors() : N_;
-            const auto driver = [&](size_t i) -> double { return Indirect ? drivers[(*driverSlots)[i]] : drivers[i]; };
+            const auto driver = [&](size_t i) -> const F_& { return Indirect ? drivers[(*driverSlots)[i]] : drivers[i]; };
             const T_ shift = Shift<N_>(step, x);
             const T_ leverage = LocalLeverage(step.time_, shift);
             const T_ varianceScale = leverage * leverage * *variance;
-            const T_ sqrtVariance = Value(*variance) > 0.0 ? T_(Dal::sqrt(*variance)) : T_(0.0);
+            const T_ sqrtVariance = [&]() -> T_ {
+                if constexpr (std::is_same_v<T_, Jit::RecordNumber_>)
+                    return Jit::Select(*variance > T_(0.0), Dal::sqrt(Dal::max(*variance, T_(1e-300))), T_(0.0));
+                else
+                    return Value(*variance) > 0.0 ? T_(Dal::sqrt(*variance)) : T_(0.0);
+            }();
             const T_ diffusion = leverage * sqrtVariance;
             const double dt = step.width_;
             const T_ noiseH = Sum<N_>(n, [&](size_t i) { return step.hg_[i] * driver(i); });
@@ -200,14 +219,17 @@ namespace Dal::AAD {
                              diffusion * (0.5 * dt * step.sqrtWidth_ * noiseH + step.bridgeStd_ * bridge);
             *latentVariance += dt * kappa_ * (1.0 - *variance) + volOfVol_ * step.sqrtWidth_ * sqrtVariance * driver(n);
             REQUIRE(std::isfinite(Value(*latentVariance)), "InvalidGSRSLVPath: nonfinite latent variance");
-            *variance = Value(*latentVariance) > 0.0 ? *latentVariance : T_(0.0);
+            if constexpr (std::is_same_v<T_, Jit::RecordNumber_>)
+                *variance = Dal::max(*latentVariance, T_(0.0));
+            else
+                *variance = Value(*latentVariance) > 0.0 ? *latentVariance : T_(0.0);
         }
 
-        template <bool Indirect>
+        template <bool Indirect, class F_>
         void AdvanceCore(const Step_& step,
-                         const Vector_<>& drivers,
+                         const Vector_<F_>& drivers,
                          const Vector_<size_t>* driverSlots,
-                         double bridge,
+                         const F_& bridge,
                          T_* x,
                          T_* y,
                          T_* variance,
@@ -258,18 +280,27 @@ namespace Dal::AAD {
                 REQUIRE(std::isfinite(Value(y)), "InvalidGSRSLVPath: nonfinite continuation state");
         }
 
-        [[nodiscard]] State_ Generate(const Vector_<>& gaussian, Scenario_<T_>* path, Vector_<State_>* states = nullptr) const {
+        template <class F_> void CheckGaussianInput(const Vector_<F_>& gaussian) const {
+            if constexpr (std::is_same_v<F_, Jit::RecordNumber_>)
+                REQUIRE(gaussian.size() == SimDim(), "InvalidGSRSLVPath: Gaussian dimension mismatch");
+            else
+                ValidateGaussian(gaussian, SimDim());
+        }
+
+        template <class F_>
+        [[nodiscard]] State_ GenerateCore(const Vector_<F_>& gaussian, Scenario_<T_>* path, Vector_<State_>* states = nullptr) const {
             REQUIRE(!timeline_.empty() && sampleEnds_.size() == timeline_.size() && steps_.size() + 1 == grid_.size(),
                     "InvalidGSRSLVPath: model not initialized");
-            ValidateGaussian(gaussian, SimDim());
+            CheckGaussianInput(gaussian);
             State_ state(rates_->NumFactors());
-            Vector_<> correlated(rates_->NumFactors() + 1);
+            Vector_<F_> correlated(rates_->NumFactors() + 1);
             size_t cursor = 0;
             for (size_t sample = 0; sample < timeline_.size(); ++sample) {
                 while (cursor < sampleEnds_[sample]) {
                     const auto* normal = &gaussian[cursor * NumFactors()];
                     Correlate(normal, &correlated);
-                    Advance(steps_[cursor], correlated, normal[NumFactors() - 1], &state);
+                    AdvanceCore<false>(steps_[cursor], correlated, nullptr, normal[NumFactors() - 1], &state.x_[0], &state.y_(0, 0),
+                                       &state.variance_, &state.latentVariance_, &state.logNumeraire_);
                     ++cursor;
                 }
                 REQUIRE(std::isfinite(Value(state.variance_)) && std::isfinite(Value(state.logNumeraire_)),
@@ -280,6 +311,10 @@ namespace Dal::AAD {
                     states->push_back(state);
             }
             return state;
+        }
+
+        [[nodiscard]] State_ Generate(const Vector_<>& gaussian, Scenario_<T_>* path, Vector_<State_>* states = nullptr) const {
+            return GenerateCore(gaussian, path, states);
         }
 
     public:
@@ -306,8 +341,57 @@ namespace Dal::AAD {
             SetParameterPointers();
         }
 
+        [[nodiscard]] double LeverageAtTimeValue(int row, double time) const {
+            if (leverageTimes_.size() == 1 || time <= leverageTimes_.front())
+                return Value(leverage_(row, 0));
+            if (time >= leverageTimes_.back())
+                return Value(leverage_(row, leverage_.Cols() - 1));
+            const int hi = static_cast<int>(std::upper_bound(leverageTimes_.begin(), leverageTimes_.end(), time) - leverageTimes_.begin());
+            const double w = (time - leverageTimes_[hi - 1]) / (leverageTimes_[hi] - leverageTimes_[hi - 1]);
+            return (1.0 - w) * Value(leverage_(row, hi - 1)) + w * Value(leverage_(row, hi));
+        }
+
+        [[nodiscard]] double LocalLeverageScalar(double time, double shift) const {
+            if (rateShifts_.size() == 1 || shift <= rateShifts_.front())
+                return LeverageAtTimeValue(0, time);
+            if (shift >= rateShifts_.back())
+                return LeverageAtTimeValue(leverage_.Rows() - 1, time);
+            const int hi = static_cast<int>(std::upper_bound(rateShifts_.begin(), rateShifts_.end(), shift) - rateShifts_.begin());
+            const double w = (shift - rateShifts_[hi - 1]) / (rateShifts_[hi] - rateShifts_[hi - 1]);
+            return (1.0 - w) * LeverageAtTimeValue(hi - 1, time) + w * LeverageAtTimeValue(hi, time);
+        }
+
+        [[nodiscard]] T_ LocalLeverageRecorded(double time, const T_& shift) const {
+            if constexpr (std::is_same_v<T_, Jit::RecordNumber_>) {
+                auto* scope = Jit::RecordScope_::Current();
+                const size_t rows = static_cast<size_t>(leverage_.Rows());
+                const size_t cols = static_cast<size_t>(leverage_.Cols());
+                size_t base = 0;
+                const auto at = [&](size_t idx) -> const Jit::RecordNumber_& {
+                    return leverage_(static_cast<int>(idx / cols), static_cast<int>(idx % cols));
+                };
+                if (scope && rows > 0 && cols > 0 && scope->TryContiguousActiveBase(rows * cols, at, &base)) {
+                    const double primal = LocalLeverageScalar(time, Value(shift));
+                    return scope->RecordLookup2D(shift, time, base, rows, cols,
+                                                 std::vector<double>(rateShifts_.begin(), rateShifts_.end()),
+                                                 std::vector<double>(leverageTimes_.begin(), leverageTimes_.end()), primal);
+                }
+            }
+            T_ result = LeverageAtTime(0, time);
+            for (size_t i = 0; i + 1 < rateShifts_.size(); ++i) {
+                const double width = rateShifts_[i + 1] - rateShifts_[i];
+                const T_ slope = (LeverageAtTime(static_cast<int>(i + 1), time) - LeverageAtTime(static_cast<int>(i), time)) / width;
+                const T_ shifted = shift - rateShifts_[i];
+                const T_ clamped = Dal::min(width, i == 0 ? Dal::max(0.0, shifted) : Dal::max(shifted, 0.0));
+                result += slope * clamped;
+            }
+            return result;
+        }
+
         [[nodiscard]] T_ LocalLeverage(double time, const T_& shift) const {
             REQUIRE(std::isfinite(time) && std::isfinite(Value(shift)), "InvalidGSRLeverage: query time and shift must be finite");
+            if constexpr (std::is_same_v<T_, Jit::RecordNumber_>)
+                return LocalLeverageRecorded(time, shift);
             if (Value(shift) <= rateShifts_.front())
                 return LeverageAtTime(0, time);
             if (Value(shift) >= rateShifts_.back())
@@ -356,7 +440,8 @@ namespace Dal::AAD {
             for (size_t i = 0; i < n + n * n + 3; ++i)
                 (*state)[offset + i] = i >= n + n * n && i < n + n * n + 2 ? T_(1.0) : T_(0.0);
         }
-        void EvolveHybrid(size_t step, const Vector_<>& factors, const Vector_<size_t>& factorSlots, Vector_<T_>* state, size_t offset) const {
+        template <class F_>
+        void EvolveHybrid(size_t step, const Vector_<F_>& factors, const Vector_<size_t>& factorSlots, Vector_<T_>* state, size_t offset) const {
             REQUIRE(step < steps_.size(), "InvalidGSRSLVHybrid: step was not prepared");
             REQUIRE(factorSlots.size() == NumFactors() && factors.size() >= NumFactors(),
                     "InvalidGSRSLVHybrid: one named factor per rate, variance and bridge driver is required");
@@ -406,6 +491,10 @@ namespace Dal::AAD {
         }
         [[nodiscard]] size_t SimDim() const override { return grid_.empty() ? 0 : (grid_.size() - 1) * NumFactors(); }
         [[nodiscard]] State_ StateAfter(const Vector_<>& gaussian) const { return Generate(gaussian, nullptr); }
+        void GenerateRecordedPath(const Vector_<Jit::RecordNumber_>& gaussian, Scenario_<T_>* path) const {
+            REQUIRE(path && path->size() == timeline_.size(), "InvalidGSRSLVPath: scenario dimension mismatch");
+            static_cast<void>(GenerateCore(gaussian, path));
+        }
         void GeneratePath(const Vector_<>& gaussian, Scenario_<T_>* path) const override {
             REQUIRE(path && path->size() == timeline_.size(), "InvalidGSRSLVPath: scenario dimension mismatch");
             static_cast<void>(Generate(gaussian, path));

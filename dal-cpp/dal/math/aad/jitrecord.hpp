@@ -76,6 +76,8 @@ namespace Dal::AAD::Jit {
         std::vector<size_t> varyingRawSlots_;
         std::vector<size_t> outputRawSlots_;
         Guards_ rawGuards_;
+        std::vector<Table2D_> tables2D_;
+        std::unordered_map<size_t, size_t> rawToActive_;
         std::unordered_map<std::uint64_t, size_t> constMap_;
 
         static RecordScope_*& ActiveSlot() {
@@ -112,6 +114,7 @@ namespace Dal::AAD::Jit {
 
         RecordNumber_ MarkInput(double value) {
             const size_t raw = PushRaw(EntryKind_::ACTIVE_INPUT, Node_{Op_::CONSTANT, NO_OPERAND});
+            rawToActive_.emplace(raw, activeRawSlots_.size());
             activeRawSlots_.push_back(raw);
             return RecordNumber_(value, raw, this);
         }
@@ -146,6 +149,54 @@ namespace Dal::AAD::Jit {
             return idx;
         }
 
+        [[nodiscard]] size_t ActiveIndexOf(const RecordNumber_& x) const {
+            if (x.scope_ != this || x.slot_ == NO_OPERAND)
+                return NO_OPERAND;
+            const auto it = rawToActive_.find(x.slot_);
+            return it == rawToActive_.end() ? NO_OPERAND : it->second;
+        }
+
+        template <class Access_>
+        [[nodiscard]] bool TryContiguousActiveBase(size_t count, const Access_& at, size_t* baseSlot) const {
+            if (count == 0)
+                return false;
+            const size_t base = ActiveIndexOf(at(0));
+            if (base == NO_OPERAND)
+                return false;
+            for (size_t i = 1; i < count; ++i)
+                if (ActiveIndexOf(at(i)) != base + i)
+                    return false;
+            *baseSlot = base;
+            return true;
+        }
+
+        size_t AddTable2D(Table2D_ table) {
+            Admit(table.rows_ > 0 && table.cols_ > 0 && table.xs_.size() == table.rows_ && table.ts_.size() == table.cols_, "Invalid JIT table");
+            CheckStrictGrid(table.xs_, "Invalid JIT table x grid");
+            CheckStrictGrid(table.ts_, "Invalid JIT table t grid");
+            for (size_t i = 0; i < tables2D_.size(); ++i)
+                if (tables2D_[i] == table)
+                    return i;
+            const size_t id = tables2D_.size();
+            Admit(id < MAX_SLOTS, "JIT 2D table limit");
+            tables2D_.push_back(std::move(table));
+            return id;
+        }
+
+        RecordNumber_ RecordLookup2D(const RecordNumber_& x,
+                                     double t,
+                                     size_t baseSlot,
+                                     size_t rows,
+                                     size_t cols,
+                                     std::vector<double> xs,
+                                     std::vector<double> ts,
+                                     double primalValue) {
+            const size_t tid = AddTable2D({baseSlot, rows, cols, std::move(xs), std::move(ts)});
+            const size_t xRaw = Materialize(x);
+            const size_t tRaw = Materialize(RecordNumber_(t));
+            return RecordNumber_(primalValue, PushOp(Op_::LOOKUP2D, xRaw, tRaw, tid), this);
+        }
+
         void AddSpotGuard(const RecordNumber_& x) { rawGuards_.spots_.push_back(Materialize(x)); }
         void AddDenominatorGuard(const RecordNumber_& x) { rawGuards_.denominators_.push_back(Materialize(x)); }
         void AddDegreeGuard(const RecordNumber_& x) { rawGuards_.degrees_.push_back(Materialize(x)); }
@@ -158,6 +209,7 @@ namespace Dal::AAD::Jit {
                 remap[activeRawSlots_[i]] = i;
             for (size_t j = 0; j < varyingRawSlots_.size(); ++j)
                 remap[varyingRawSlots_[j]] = graph.active_ + j;
+            graph.tables_ = tables2D_;
             graph.nodes_.reserve(entries_.size() - graph.Inputs());
             for (size_t r = 0; r < entries_.size(); ++r) {
                 if (entries_[r].kind_ != EntryKind_::NODE)
@@ -165,7 +217,7 @@ namespace Dal::AAD::Jit {
                 const auto& n = entries_[r].node_;
                 const size_t l = RemapOperand(n.left_, remap);
                 const size_t ri = RemapOperand(n.right_, remap);
-                const size_t t = RemapOperand(n.third_, remap);
+                const size_t t = n.op_ == Op_::LOOKUP2D ? static_cast<size_t>(n.third_) : RemapOperand(n.third_, remap);
                 remap[r] = graph.Push(Node_{n.op_, l, ri, n.literal_, t}).slot_;
             }
             for (const size_t rawOut : outputRawSlots_)

@@ -400,6 +400,37 @@ namespace Dal::Script {
                     UnpackHybridSamples(scenario);
                 }
 
+                void BuildGsrSlv(const PreparedScript_& prepared,
+                                 const AADBatchSettings_& settings,
+                                 const AAD::Model_<double>& doubleModel,
+                                 const GSRSLVModelData_& data,
+                                 const Vector_<>& constValues) {
+                    AAD::GSRSLV_<RecordNumber_> recorded(data);
+                    const auto& times = prepared.TimeLine();
+                    const auto& defLine = prepared.DefLine();
+                    recorded.Allocate(times, defLine);
+                    Admit(recorded.Parameters().size() == settings.nParams_ && recorded.SimDim() == doubleModel.SimDim(),
+                          "Inconsistent GSRSLV JIT dimensions");
+                    RecordScope_ scope;
+                    const auto& recParams = recorded.Parameters();
+                    const auto& dblParams = doubleModel.Parameters();
+                    for (size_t i = 0; i < recParams.size(); ++i)
+                        *recParams[i] = scope.MarkInput(*dblParams[i]);
+                    for (size_t i = 0; i < settings.nConstVars_; ++i)
+                        scope.MarkInput(i < constValues.size() ? constValues[i] : 0.0);
+                    Vector_<RecordNumber_> normals(recorded.SimDim());
+                    for (size_t i = 0; i < normals.size(); ++i)
+                        normals[i] = scope.MarkInputNoDiff(0.0);
+                    recorded.Init(times, defLine);
+                    AAD::Scenario_<RecordNumber_> scenario;
+                    AAD::AllocatePath(defLine, scenario);
+                    AAD::InitializePath(scenario);
+                    recorded.GenerateRecordedPath(normals, &scenario);
+                    RecordHybridSampleOutputs(scenario, &scope);
+                    graph_ = scope.BuildGraph();
+                    UnpackHybridSamples(scenario);
+                }
+
                 explicit Path_(Graph_ graph) : graph_(std::move(graph)) {}
 
                 Path_(const PreparedScript_& prepared,
@@ -415,6 +446,9 @@ namespace Dal::Script {
                     else if (const auto* hybrid = data ? dynamic_cast<const HybridModelData_*>(data) : nullptr;
                              hybrid && typeid(model) == typeid(AAD::HybridModel_<double>))
                         BuildHybrid(prepared, settings, model, *hybrid, constValues);
+                    else if (const auto* slv = data ? dynamic_cast<const GSRSLVModelData_*>(data) : nullptr;
+                             slv && typeid(model) == typeid(AAD::GSRSLV_<double>))
+                        BuildGsrSlv(prepared, settings, model, *slv, constValues);
                     else
                         BuildEquityPath(settings, model, data, prepared.TimeLine());
                 }
@@ -1851,6 +1885,576 @@ namespace Dal::Script {
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
             }
+
+            constexpr size_t MIN_LV_LOOP_RUN = 4;
+
+            void AdvanceLocalVolStep(
+                Graph_* g, Scalar_ sqrtDt, Scalar_ stepCarry, Scalar_ t0, Scalar_ z, size_t tableId, Scalar_* logSpot) {
+                const Scalar_ vol = AAD::Jit::Lookup2D(*logSpot, t0, tableId);
+                const Scalar_ stdDev = vol * sqrtDt;
+                const Scalar_ half = g->Literal(0.5);
+                *logSpot = *logSpot + (stepCarry - (half * stdDev) * stdDev + stdDev * z);
+            }
+
+            struct LocalVolHybridSpec_ {
+                const HybridLocalVolEquityData_* equity_ = nullptr;
+                const HybridDeterministicRateData_* rate_ = nullptr;
+                const HybridLogDfRateData_* logDfRate_ = nullptr;
+                std::shared_ptr<const LogDfInterpolation_> logDfInterp_;
+                size_t eqParamBase_ = 0;
+                size_t rateParamBase_ = 0;
+                size_t rateParamCount_ = 0;
+                size_t nSpots_ = 0;
+                size_t nTimes_ = 0;
+                Table2D_ table_;
+                Vector_<> simTimes_;
+                std::vector<size_t> productGrid_;
+            };
+
+            void AssignLocalVolComponent(const HybridComponentData_* comp, LocalVolHybridSpec_* spec) {
+                if (const auto* eq = dynamic_cast<const HybridLocalVolEquityData_*>(comp))
+                    spec->equity_ = eq;
+                else if (const auto* rt = dynamic_cast<const HybridDeterministicRateData_*>(comp))
+                    spec->rate_ = rt;
+                else if (const auto* ldf = dynamic_cast<const HybridLogDfRateData_*>(comp))
+                    spec->logDfRate_ = ldf;
+            }
+
+            bool FindLocalVolComponents(const HybridModelData_& data, LocalVolHybridSpec_* spec) {
+                if (data.components_.size() != 2)
+                    return false;
+                for (const auto& comp : data.components_)
+                    AssignLocalVolComponent(comp.get(), spec);
+                return spec->equity_ != nullptr && (spec->rate_ != nullptr || spec->logDfRate_ != nullptr) && spec->equity_->surface_ != nullptr;
+            }
+
+            bool BindLocalVolRateSpec(LocalVolHybridSpec_* spec, String_* rateName) {
+                if (spec->rate_) {
+                    *rateName = spec->rate_->Name();
+                    spec->rateParamCount_ = 1U;
+                    return true;
+                }
+                if (spec->logDfRate_->logDF_.size() < 2)
+                    return false;
+                *rateName = spec->logDfRate_->Name();
+                spec->rateParamCount_ = spec->logDfRate_->logDF_.size() - 1;
+                spec->logDfInterp_ = std::make_shared<LogDfInterpolation_>(spec->logDfRate_->times_, LogDfScheme_(spec->logDfRate_->scheme_));
+                return true;
+            }
+
+            void PopulateLocalVolTable(const LocalVolSurfaceData_& surf, LocalVolHybridSpec_* spec) {
+                spec->table_.baseSlot_ = spec->eqParamBase_ + 2U;
+                spec->table_.rows_ = spec->nSpots_;
+                spec->table_.cols_ = spec->nTimes_;
+                spec->table_.xs_.resize(spec->nSpots_);
+                for (size_t i = 0; i < spec->nSpots_; ++i)
+                    spec->table_.xs_[i] = std::log(surf.spots_[i]);
+                spec->table_.ts_.assign(surf.times_.begin(), surf.times_.end());
+            }
+
+            bool ValidLocalVolSurfaceShape(const LocalVolSurfaceData_& surf, LocalVolHybridSpec_* spec) {
+                spec->nSpots_ = surf.spots_.size();
+                spec->nTimes_ = surf.times_.size();
+                return spec->nSpots_ > 0 && spec->nTimes_ > 0 && surf.vols_.Rows() == static_cast<int>(spec->nSpots_) &&
+                       surf.vols_.Cols() == static_cast<int>(spec->nTimes_);
+            }
+
+            bool MatchLocalVolComponents(const HybridModelData_& data, LocalVolHybridSpec_* spec) {
+                String_ rateName;
+                if (!FindLocalVolComponents(data, spec) || !ValidLocalVolSurfaceShape(*spec->equity_->surface_, spec) ||
+                    !BindLocalVolRateSpec(spec, &rateName))
+                    return false;
+                const bool eqFirst = spec->equity_->Name() < rateName;
+                spec->eqParamBase_ = eqFirst ? 0U : spec->rateParamCount_;
+                spec->rateParamBase_ = eqFirst ? (2U + spec->nSpots_ * spec->nTimes_) : 0U;
+                PopulateLocalVolTable(*spec->equity_->surface_, spec);
+                return true;
+            }
+
+            bool CheckLocalVolDefLine(const PreparedScript_& prepared, const String_& indexName) {
+                for (const auto& def : prepared.DefLine())
+                    for (const auto& idx : def.indexNames_)
+                        if (idx != indexName)
+                            return false;
+                return true;
+            }
+
+            bool BuildLocalVolProductGrid(const PreparedScript_& prepared, const HybridLocalVolEquityData_& eq, LocalVolHybridSpec_* spec) {
+                if (!CheckLocalVolDefLine(prepared, eq.index_))
+                    return false;
+                const auto& prodTimes = prepared.TimeLine();
+                spec->productGrid_.resize(prodTimes.size());
+                size_t g = 0;
+                for (size_t e = 0; e < prodTimes.size(); ++e) {
+                    while (g < spec->simTimes_.size() && spec->simTimes_[g] < prodTimes[e])
+                        ++g;
+                    if (g >= spec->simTimes_.size() || spec->simTimes_[g] != prodTimes[e])
+                        return false;
+                    const bool validOrder = e == 0 ? (prodTimes[0] == 0.0 ? g == 0 : g > 0) : g > spec->productGrid_[e - 1];
+                    if (!validOrder)
+                        return false;
+                    spec->productGrid_[e] = g;
+                }
+                return !spec->productGrid_.empty() && spec->productGrid_.back() + 1 == spec->simTimes_.size();
+            }
+
+            bool ValidLocalVolDimensions(const AAD::HybridModel_<double>& hybridModel,
+                                         const LocalVolHybridSpec_& spec,
+                                         const AADBatchSettings_& settings) {
+                const bool validSim =
+                    hybridModel.NumFactors() == 1 && spec.simTimes_.size() >= 2 && hybridModel.SimDim() + 1 == spec.simTimes_.size();
+                const size_t totalInputs = settings.nParams_ + settings.nConstVars_ + hybridModel.SimDim();
+                return validSim && settings.nParams_ == 2 + spec.nSpots_ * spec.nTimes_ + spec.rateParamCount_ && totalInputs <= MAX_SLOTS;
+            }
+
+            std::optional<LocalVolHybridSpec_> MatchLocalVolHybrid(const PreparedScript_& prepared,
+                                                                   const AAD::Model_<double>& model,
+                                                                   const ModelData_& data,
+                                                                   const ScriptCompiled_& program,
+                                                                   const AADBatchSettings_& settings) {
+                if (typeid(model) != typeid(AAD::HybridModel_<double>) || !CheckOneToOneEventTimeline(prepared, program))
+                    return std::nullopt;
+                const auto* hybridData = dynamic_cast<const HybridModelData_*>(&data);
+                if (!hybridData)
+                    return std::nullopt;
+                const auto& hybridModel = static_cast<const AAD::HybridModel_<double>&>(model);
+                LocalVolHybridSpec_ spec;
+                if (!MatchLocalVolComponents(*hybridData, &spec))
+                    return std::nullopt;
+                spec.simTimes_ = hybridModel.SimulationTimes();
+                if (!ValidLocalVolDimensions(hybridModel, spec, settings) || !BuildLocalVolProductGrid(prepared, *spec.equity_, &spec))
+                    return std::nullopt;
+                return spec;
+            }
+
+            bool HasLocalVolSubstepLoop(const LocalVolHybridSpec_& spec) {
+                for (size_t e = 0; e < spec.productGrid_.size(); ++e) {
+                    const size_t prev = e == 0 ? 0U : spec.productGrid_[e - 1];
+                    if (spec.productGrid_[e] - prev >= MIN_LV_LOOP_RUN)
+                        return true;
+                }
+                return false;
+            }
+
+            bool HasLocalVolEventRun(const ScriptCompiled_& program, const std::vector<LoopStepInfo_>& infos) {
+                size_t i = 0;
+                while (i < infos.size()) {
+                    const size_t len = MatchRunLength(i, program, infos);
+                    if (len >= MIN_LV_LOOP_RUN)
+                        return true;
+                    i += std::max<size_t>(1, len);
+                }
+                return false;
+            }
+
+            bool HasLocalVolLoopWork(const ScriptCompiled_& program,
+                                     const std::vector<LoopStepInfo_>& infos,
+                                     const LocalVolHybridSpec_& spec) {
+                const size_t simSteps = spec.simTimes_.size() - 1;
+                if (simSteps * spec.nSpots_ < 64 && simSteps <= 32)
+                    return false;
+                return HasLocalVolSubstepLoop(spec) || HasLocalVolEventRun(program, infos);
+            }
+
+            bool BuildLocalVolLoopInfos(const PreparedScript_& prepared,
+                                        const ScriptCompiled_& program,
+                                        const AADBatchSettings_& settings,
+                                        const std::vector<VecReduceMode_>& vecModes,
+                                        const LocalVolHybridSpec_& spec,
+                                        std::vector<LoopStepInfo_>* infos) {
+                const auto& times = prepared.TimeLine();
+                const size_t nEvents = program.NodeStreams().size();
+                std::vector<bool> pinned(nEvents, false);
+                MarkPinnedSamples(prepared, program, &pinned);
+                infos->reserve(nEvents);
+                double prev = 0.0;
+                for (size_t i = 0; i < nEvents; ++i) {
+                    const double dt = times[i] - prev;
+                    const size_t prevGrid = i == 0 ? 0U : spec.productGrid_[i - 1];
+                    const bool singleSubstep = spec.productGrid_[i] - prevGrid == 1;
+                    auto info = InspectLoopStep(i, dt, pinned[i] || !singleSubstep, prepared, nullptr, program, settings, vecModes);
+                    infos->push_back(std::move(info));
+                    prev = times[i];
+                }
+                return HasLocalVolLoopWork(program, *infos, spec);
+            }
+
+            struct LocalVolStepLayout_ {
+                size_t paramCount_ = 0;
+                size_t dtParam_ = NO_OPERAND;
+                size_t sqrtDtParam_ = NO_OPERAND;
+                size_t t0Param_ = NO_OPERAND;
+                size_t tParam_ = NO_OPERAND;
+                double dtUniform_ = 0.0;
+                double sqrtDtUniform_ = 0.0;
+                double t0Uniform_ = 0.0;
+                double tUniform_ = 0.0;
+                std::vector<size_t> constParam_;
+                std::vector<double> constUniform_;
+                std::vector<double> table_;
+            };
+
+            struct LocalVolLoopCtx_ {
+                const PreparedScript_* prepared_;
+                const ScriptCompiled_* program_;
+                const AADBatchSettings_& settings_;
+                const std::vector<VecReduceMode_>& vecModes_;
+                const std::vector<size_t>& scalarVecIds_;
+                const LocalVolHybridSpec_& spec_;
+                size_t outerTableId_;
+                size_t constBase_;
+                Scalar_ spot_;
+                Scalar_ rate_;
+                Scalar_ carryRate_;
+                std::vector<Scalar_> logDfs_;
+                std::vector<Scalar_> stepCarries_;
+            };
+
+            Scalar_ LocalVolLogDiscount(Graph_* g, const LocalVolHybridSpec_& spec, double time) {
+                Scalar_ result = g->Literal(0.0);
+                for (const auto& [index, weight] : spec.logDfInterp_->WeightsAt(time))
+                    if (index > 0)
+                        result = result + g->Input(spec.rateParamBase_ + index - 1) * weight;
+                return result;
+            }
+
+            void AppendLocalVolEventConsts(size_t eventStart,
+                                           size_t len,
+                                           bool forceVarying,
+                                           const ScriptCompiled_& program,
+                                           std::vector<std::vector<double>>* varying,
+                                           LocalVolStepLayout_* layout) {
+                const size_t nConst = program.ConstStreams()[eventStart].size();
+                layout->constParam_.assign(nConst, NO_OPERAND);
+                layout->constUniform_.assign(nConst, 0.0);
+                for (size_t c = 0; c < nConst; ++c) {
+                    std::vector<double> col(len);
+                    for (size_t k = 0; k < len; ++k)
+                        col[k] = program.ConstStreams()[eventStart + k][c];
+                    RegisterStepColumn(col, forceVarying, varying, &layout->constParam_[c], &layout->constUniform_[c]);
+                }
+            }
+
+            LocalVolStepLayout_ BuildLocalVolStepLayout(size_t firstStep,
+                                                        size_t len,
+                                                        size_t eventStart,
+                                                        bool withEvent,
+                                                        bool usesNumeraire,
+                                                        bool forceVarying,
+                                                        const LocalVolLoopCtx_& ctx) {
+                LocalVolStepLayout_ layout;
+                std::vector<std::vector<double>> varying;
+                std::vector<double> dtCol(len), sqrtCol(len), t0Col(len), tCol(len);
+                for (size_t k = 0; k < len; ++k) {
+                    const double t0 = ctx.spec_.simTimes_[firstStep + k];
+                    const double t1 = ctx.spec_.simTimes_[firstStep + k + 1];
+                    dtCol[k] = t1 - t0;
+                    sqrtCol[k] = std::sqrt(dtCol[k]);
+                    t0Col[k] = t0;
+                    tCol[k] = t1;
+                }
+                const bool detRate = ctx.spec_.logDfRate_ == nullptr;
+                if (detRate)
+                    RegisterStepColumn(dtCol, forceVarying, &varying, &layout.dtParam_, &layout.dtUniform_);
+                RegisterStepColumn(sqrtCol, forceVarying, &varying, &layout.sqrtDtParam_, &layout.sqrtDtUniform_);
+                RegisterStepColumn(t0Col, forceVarying, &varying, &layout.t0Param_, &layout.t0Uniform_);
+                if (detRate && withEvent && usesNumeraire)
+                    RegisterStepColumn(tCol, forceVarying, &varying, &layout.tParam_, &layout.tUniform_);
+                if (withEvent)
+                    AppendLocalVolEventConsts(eventStart, len, forceVarying, *ctx.program_, &varying, &layout);
+                layout.paramCount_ = varying.size();
+                layout.table_.resize(len * layout.paramCount_);
+                for (size_t k = 0; k < len; ++k)
+                    for (size_t p = 0; p < layout.paramCount_; ++p)
+                        layout.table_[k * layout.paramCount_ + p] = varying[p][k];
+                return layout;
+            }
+
+            LoopBody_ BuildLocalVolPureBody(const LocalVolStepLayout_& layout, const LocalVolLoopCtx_& ctx) {
+                const bool logDf = ctx.spec_.logDfRate_ != nullptr;
+                const size_t nInv = logDf ? 0U : 1U;
+                const size_t nStepIn = logDf ? 1U : 0U;
+                const size_t nCarry = 1U;
+                const size_t bodyActive = nInv + nStepIn + nCarry;
+                Graph_ bg{bodyActive, layout.paramCount_ + 1};
+                const size_t tid = AddTable2D(&bg, ctx.spec_.table_);
+                Scalar_ logSpot = bg.Input(1);
+                const Scalar_ sqrtDt = ResolveParamScalar(&bg, bodyActive, layout.sqrtDtParam_, layout.sqrtDtUniform_);
+                const Scalar_ t0 = ResolveParamScalar(&bg, bodyActive, layout.t0Param_, layout.t0Uniform_);
+                const Scalar_ stepCarry = logDf ? bg.Input(0) : bg.Input(0) * ResolveParamScalar(&bg, bodyActive, layout.dtParam_, layout.dtUniform_);
+                AdvanceLocalVolStep(&bg, sqrtDt, stepCarry, t0, bg.Input(bodyActive + layout.paramCount_), tid, &logSpot);
+                bg.AddOutput(logSpot.slot_);
+                return {nInv, nCarry, layout.paramCount_, 1, std::move(bg), nStepIn};
+            }
+
+            State_ InitLocalVolBodyState(Graph_* bg, size_t carryBase, size_t nVars, Scalar_ zero, const LocalVolLoopCtx_& ctx) {
+                State_ bodyState;
+                bodyState.vars_.reserve(nVars);
+                for (size_t v = 0; v < nVars; ++v)
+                    bodyState.vars_.push_back(bg->Input(carryBase + 1 + v));
+                bodyState.vecAcc_.assign(ctx.vecModes_.size(), zero);
+                bodyState.vecCount_.assign(ctx.vecModes_.size(), 1);
+                for (size_t s = 0; s < ctx.scalarVecIds_.size(); ++s)
+                    bodyState.vecAcc_[ctx.scalarVecIds_[s]] = bg->Input(carryBase + 1 + nVars + s);
+                return bodyState;
+            }
+
+            void EmitLocalVolBodyOutputs(Graph_* bg, Scalar_ logSpot, const State_& bodyState, const LocalVolLoopCtx_& ctx) {
+                bg->AddOutput(logSpot.slot_);
+                for (const auto& v : bodyState.vars_)
+                    bg->AddOutput(v.slot_);
+                for (const size_t v : ctx.scalarVecIds_)
+                    bg->AddOutput(bodyState.vecAcc_[v].slot_);
+            }
+
+            Scalar_ ResolveLocalVolBodyNumeraire(Graph_* bg,
+                                                 bool logDf,
+                                                 bool usesNumeraire,
+                                                 size_t nInv,
+                                                 size_t bodyActive,
+                                                 const LocalVolStepLayout_& layout,
+                                                 Scalar_ one) {
+                if (!usesNumeraire)
+                    return one;
+                const Scalar_ numeraire =
+                    logDf ? bg->Input(nInv + 1) : AAD::Jit::Exp(bg->Input(0) * ResolveParamScalar(bg, bodyActive, layout.tParam_, layout.tUniform_));
+                bg->guards_.denominators_.push_back(numeraire.slot_);
+                return numeraire;
+            }
+
+            LoopBody_ BuildLocalVolEventBody(size_t eventStart,
+                                             const LoopStepInfo_& info,
+                                             const LocalVolStepLayout_& layout,
+                                             const LocalVolLoopCtx_& ctx,
+                                             size_t nVars) {
+                const bool logDf = ctx.spec_.logDfRate_ != nullptr;
+                const size_t nInv = (logDf ? 0U : 2U) + ctx.settings_.nConstVars_;
+                const size_t nStepIn = logDf ? (info.usesNumeraire_ ? 2U : 1U) : 0U;
+                const size_t carryBase = nInv + nStepIn;
+                const size_t nCarry = 1 + nVars + ctx.scalarVecIds_.size();
+                const size_t bodyActive = carryBase + nCarry;
+                Path_ bodyPath(Graph_{bodyActive, layout.paramCount_ + 1});
+                auto& bg = bodyPath.graph_;
+                const size_t tid = AddTable2D(&bg, ctx.spec_.table_);
+                const auto zero = bg.Literal(0.0), one = bg.Literal(1.0);
+                Scalar_ logSpot = bg.Input(carryBase);
+                const Scalar_ sqrtDt = ResolveParamScalar(&bg, bodyActive, layout.sqrtDtParam_, layout.sqrtDtUniform_);
+                const Scalar_ t0 = ResolveParamScalar(&bg, bodyActive, layout.t0Param_, layout.t0Uniform_);
+                const Scalar_ stepCarry =
+                    logDf ? bg.Input(nInv) : bg.Input(1) * ResolveParamScalar(&bg, bodyActive, layout.dtParam_, layout.dtUniform_);
+                AdvanceLocalVolStep(&bg, sqrtDt, stepCarry, t0, bg.Input(bodyActive + layout.paramCount_), tid, &logSpot);
+                const Scalar_ spot = AAD::Jit::Exp(logSpot);
+                bg.guards_.spots_.push_back(spot.slot_);
+                const Scalar_ numeraire = ResolveLocalVolBodyNumeraire(&bg, logDf, info.usesNumeraire_, nInv, bodyActive, layout, one);
+                Sample_ sample{{spot}, numeraire, {}, {}};
+                Values_ paramLits;
+                paramLits.reserve(layout.constParam_.size());
+                for (size_t c = 0; c < layout.constParam_.size(); ++c)
+                    paramLits.push_back(ResolveParamScalar(&bg, bodyActive, layout.constParam_[c], layout.constUniform_[c]));
+                auto bodyState = InitLocalVolBodyState(&bg, carryBase, nVars, zero, ctx);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[eventStart],
+                                 ctx.program_->ConstStreams()[eventStart], &bodyPath, 0, sample, zero, one, zero, zero, {}, logDf ? 0U : 2U, false,
+                                 &paramLits, &info.obsAssets_, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), &bodyState);
+                EmitLocalVolBodyOutputs(&bg, logSpot, bodyState, ctx);
+                return {nInv, nCarry, layout.paramCount_, 1, std::move(bg), nStepIn};
+            }
+
+            void AdvanceLocalVolInlineStep(size_t step, size_t* normalIdx, const LocalVolLoopCtx_& ctx, Path_* path, Scalar_* logSpot) {
+                auto& g = path->graph_;
+                const double t0 = ctx.spec_.simTimes_[step];
+                const double dt = ctx.spec_.simTimes_[step + 1] - t0;
+                const Scalar_ z = g.Input(g.active_ + (*normalIdx)++);
+                const Scalar_ stepCarry = ctx.spec_.logDfRate_ ? ctx.stepCarries_[step] : ctx.carryRate_ * g.Literal(dt);
+                AdvanceLocalVolStep(&g, g.Literal(std::sqrt(dt)), stepCarry, g.Literal(t0), z, ctx.outerTableId_, logSpot);
+            }
+
+            void LowerLocalVolPureSubsteps(
+                size_t firstStep, size_t count, size_t* normalIdx, const LocalVolLoopCtx_& ctx, Path_* path, Scalar_* logSpot) {
+                if (count == 0)
+                    return;
+                if (count < 2) {
+                    AdvanceLocalVolInlineStep(firstStep, normalIdx, ctx, path, logSpot);
+                    return;
+                }
+                const auto layout = BuildLocalVolStepLayout(firstStep, count, 0, false, false, true, ctx);
+                const size_t bodyId = AddLoopBody(&path->graph_, BuildLocalVolPureBody(layout, ctx));
+                std::vector<size_t> invs, stepInputs;
+                if (ctx.spec_.logDfRate_) {
+                    stepInputs.reserve(count);
+                    for (size_t k = 0; k < count; ++k)
+                        stepInputs.push_back(ctx.stepCarries_[firstStep + k].slot_);
+                } else
+                    invs.push_back(ctx.carryRate_.slot_);
+                const auto outs = AddLoop(
+                    &path->graph_, {bodyId, count, *normalIdx, std::move(invs), {logSpot->slot_}, layout.table_, {}, std::move(stepInputs)});
+                *normalIdx += count;
+                *logSpot = outs[0];
+            }
+
+            std::vector<size_t>
+            CollectLocalVolEventStepInputs(size_t firstStep, size_t len, bool usesNumeraire, const LocalVolLoopCtx_& ctx, Graph_* g) {
+                std::vector<size_t> stepInputs;
+                if (!ctx.spec_.logDfRate_)
+                    return stepInputs;
+                stepInputs.reserve(len * (usesNumeraire ? 2U : 1U));
+                for (size_t k = 0; k < len; ++k) {
+                    stepInputs.push_back(ctx.stepCarries_[firstStep + k].slot_);
+                    if (usesNumeraire)
+                        stepInputs.push_back(AAD::Jit::Exp(-ctx.logDfs_[firstStep + k + 1]).slot_);
+                }
+                static_cast<void>(g);
+                return stepInputs;
+            }
+
+            void LowerLocalVolLoopRun(size_t eventStart,
+                                      size_t len,
+                                      bool forceVarying,
+                                      size_t* normalIdx,
+                                      const LoopStepInfo_& info,
+                                      const LocalVolLoopCtx_& ctx,
+                                      Path_* path,
+                                      Scalar_* logSpot,
+                                      State_* state) {
+                const size_t firstStep = ctx.spec_.productGrid_[eventStart] - 1;
+                const auto layout = BuildLocalVolStepLayout(firstStep, len, eventStart, true, info.usesNumeraire_, forceVarying, ctx);
+                const size_t bodyId = AddLoopBody(&path->graph_, BuildLocalVolEventBody(eventStart, info, layout, ctx, state->vars_.size()));
+                std::vector<size_t> invs;
+                if (!ctx.spec_.logDfRate_) {
+                    invs.push_back(ctx.rate_.slot_);
+                    invs.push_back(ctx.carryRate_.slot_);
+                }
+                for (size_t c = 0; c < ctx.settings_.nConstVars_; ++c)
+                    invs.push_back(ctx.constBase_ + c);
+                std::vector<size_t> carries;
+                carries.reserve(1 + state->vars_.size() + ctx.scalarVecIds_.size());
+                carries.push_back(logSpot->slot_);
+                for (const auto& v : state->vars_)
+                    carries.push_back(v.slot_);
+                for (const size_t v : ctx.scalarVecIds_)
+                    carries.push_back(state->vecAcc_[v].slot_);
+                auto stepInputs = CollectLocalVolEventStepInputs(firstStep, len, info.usesNumeraire_, ctx, &path->graph_);
+                const auto outs = AddLoop(
+                    &path->graph_, {bodyId, len, *normalIdx, std::move(invs), std::move(carries), layout.table_, {}, std::move(stepInputs)});
+                *normalIdx += len;
+                *logSpot = outs[0];
+                for (size_t v = 0; v < state->vars_.size(); ++v)
+                    state->vars_[v] = outs[1 + v];
+                for (size_t s = 0; s < ctx.scalarVecIds_.size(); ++s)
+                    state->vecAcc_[ctx.scalarVecIds_[s]] = outs[1 + state->vars_.size() + s];
+                for (size_t v = 0; v < ctx.vecModes_.size(); ++v)
+                    state->vecCount_[v] += len * info.appendedVecs_[v];
+            }
+
+            void LowerLocalVolInlineEvent(size_t i,
+                                          size_t prevGrid,
+                                          size_t* normalIdx,
+                                          const LocalVolLoopCtx_& ctx,
+                                          Path_* path,
+                                          Scalar_* logSpot,
+                                          State_* state) {
+                auto& g = path->graph_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                const size_t gridIdx = ctx.spec_.productGrid_[i];
+                const double t = ctx.prepared_->TimeLine()[i];
+                Scalar_ spot = ctx.spot_;
+                Scalar_ numeraire = one;
+                if (gridIdx > prevGrid) {
+                    const size_t nSub = gridIdx - prevGrid;
+                    LowerLocalVolPureSubsteps(prevGrid, nSub - 1, normalIdx, ctx, path, logSpot);
+                    AdvanceLocalVolInlineStep(gridIdx - 1, normalIdx, ctx, path, logSpot);
+                    spot = AAD::Jit::Exp(*logSpot);
+                    numeraire = ctx.spec_.logDfRate_ ? AAD::Jit::Exp(-ctx.logDfs_[gridIdx]) : AAD::Jit::Exp(ctx.rate_ * t);
+                }
+                g.guards_.spots_.push_back(spot.slot_);
+                g.guards_.denominators_.push_back(numeraire.slot_);
+                Sample_ sample{{spot}, numeraire, {}, {}};
+                for (const double mat : ctx.prepared_->DefLine()[i].discountMats_) {
+                    const Scalar_ df = ctx.spec_.logDfRate_ ? AAD::Jit::Exp(LocalVolLogDiscount(&g, ctx.spec_, mat) - ctx.logDfs_[gridIdx])
+                                                            : AAD::Jit::Exp(ctx.rate_ * (t - mat));
+                    g.guards_.denominators_.push_back(df.slot_);
+                    sample.discounts_.push_back(df);
+                }
+                path->samples_[i] = std::move(sample);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[i], ctx.program_->ConstStreams()[i],
+                                 path,          i,       path->samples_[i], zero, one, zero, zero, {}, ctx.constBase_, false,
+                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), state);
+            }
+
+            void LowerLocalVolSequence(const std::vector<LoopStepInfo_>& infos,
+                                       const std::vector<size_t>& templateCounts,
+                                       const LocalVolLoopCtx_& ctx,
+                                       Path_* path,
+                                       Scalar_* logSpot,
+                                       State_* state) {
+                size_t i = 0, prevGrid = 0, normalIdx = 0;
+                while (i < infos.size()) {
+                    const size_t runLen = MatchRunLength(i, *ctx.program_, infos);
+                    const bool useLoop = (runLen >= MIN_LV_LOOP_RUN || templateCounts[i] >= MIN_SHARED_TEMPLATE_USES) &&
+                                         !NeedsExtremumInitPeel(infos[i], ctx.vecModes_, *state);
+                    if (useLoop) {
+                        const size_t stepLen = runLen >= MIN_LV_LOOP_RUN ? runLen : 1U;
+                        const bool forceVarying = templateCounts[i] > stepLen;
+                        LowerLocalVolLoopRun(i, stepLen, forceVarying, &normalIdx, infos[i], ctx, path, logSpot, state);
+                        prevGrid = ctx.spec_.productGrid_[i + stepLen - 1];
+                        i += stepLen;
+                    } else {
+                        LowerLocalVolInlineEvent(i, prevGrid, &normalIdx, ctx, path, logSpot, state);
+                        prevGrid = ctx.spec_.productGrid_[i];
+                        ++i;
+                    }
+                }
+                Admit(normalIdx == path->graph_.normals_, "Inconsistent local-vol JIT loop path dimension");
+            }
+
+            void PrecomputeLocalVolLogDfCarries(
+                Graph_* g, const LocalVolHybridSpec_& spec, Scalar_ div, std::vector<Scalar_>* logDfs, std::vector<Scalar_>* stepCarries) {
+                if (!spec.logDfRate_)
+                    return;
+                logDfs->reserve(spec.simTimes_.size());
+                for (const double t : spec.simTimes_)
+                    logDfs->push_back(LocalVolLogDiscount(g, spec, t));
+                stepCarries->reserve(spec.simTimes_.size() - 1);
+                for (size_t k = 0; k + 1 < spec.simTimes_.size(); ++k) {
+                    const double dt = spec.simTimes_[k + 1] - spec.simTimes_[k];
+                    stepCarries->push_back(((*logDfs)[k] - (*logDfs)[k + 1]) - div * g->Literal(dt));
+                }
+            }
+
+            std::optional<Path_> TryBuildLocalVolHybridLoopPath(const ScriptProduct_& product,
+                                                                const PreparedScript_& prepared,
+                                                                const AAD::Model_<double>& model,
+                                                                const ModelData_& data,
+                                                                const ScriptCompiled_& program,
+                                                                const AADBatchSettings_& settings) {
+                const auto spec = MatchLocalVolHybrid(prepared, model, data, program, settings);
+                if (!spec)
+                    return std::nullopt;
+                const auto vecModes = AnalyzeVectorModes(product, program);
+                std::vector<LoopStepInfo_> infos;
+                if (!BuildLocalVolLoopInfos(prepared, program, settings, vecModes, *spec, &infos))
+                    return std::nullopt;
+                Path_ path(Graph_{settings.nParams_ + settings.nConstVars_, model.SimDim()});
+                path.samples_.resize(infos.size());
+                const size_t outerTableId = AddTable2D(&path.graph_, spec->table_);
+                const Scalar_ spot = path.graph_.Input(spec->eqParamBase_);
+                const Scalar_ div = path.graph_.Input(spec->eqParamBase_ + 1);
+                const Scalar_ zero = path.graph_.Literal(0.0);
+                const Scalar_ rate = spec->rate_ ? path.graph_.Input(spec->rateParamBase_) : zero;
+                const Scalar_ carryRate = spec->rate_ ? (rate - div) : zero;
+                std::vector<Scalar_> logDfs, stepCarries;
+                PrecomputeLocalVolLogDfCarries(&path.graph_, *spec, div, &logDfs, &stepCarries);
+                Scalar_ logSpot = AAD::Jit::Log(spot);
+                std::vector<size_t> scalarVecIds;
+                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                const LocalVolLoopCtx_ ctx{&prepared,    &program, settings, vecModes, scalarVecIds, *spec, outerTableId,
+                                           path.graph_.active_ - settings.nConstVars_, spot, rate, carryRate, std::move(logDfs),
+                                           std::move(stepCarries)};
+                LowerLocalVolSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &logSpot, &state);
+                path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
+                return path;
+            }
         } // namespace
 
         bool TryJit(const ScriptProduct_& product,
@@ -1869,8 +2473,11 @@ namespace Dal::Script {
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 auto inputs = BindCoefficients(rates, times.size());
                 std::optional<Path_> looped;
-                if (!rates && !exercise)
+                if (!rates && !exercise) {
                     looped = TryBuildEquityLoopPath(product, *prepared, model, data, *program, settings);
+                    if (!looped)
+                        looped = TryBuildLocalVolHybridLoopPath(product, *prepared, model, data, *program, settings);
+                }
                 if (!looped) {
                     looped.emplace(*prepared, settings, model, &data, rates, inputs, product.ConstVarValues());
                     Record(product, prepared, data, *program, settings, exercise, &*looped);
