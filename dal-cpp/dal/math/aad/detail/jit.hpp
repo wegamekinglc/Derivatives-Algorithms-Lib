@@ -59,6 +59,8 @@ namespace Dal::AAD::Jit {
         MASK_OR,
         MASK_NOT,
         SELECT,
+        PARAM,
+        LOOKUP2D,
         LOOP,
         LOOP_OUT
     };
@@ -101,11 +103,26 @@ namespace Dal::AAD::Jit {
         std::vector<size_t> initCarries_;
         std::vector<double> stepParams_;
         std::vector<size_t> outSlots_;
+        std::vector<size_t> stepInputs_;
 
         bool operator==(const LoopCall_& other) const {
-            return std::tie(bodyId_, steps_, normalOffset_, invariants_, initCarries_, outSlots_) ==
-                       std::tie(other.bodyId_, other.steps_, other.normalOffset_, other.invariants_, other.initCarries_, other.outSlots_) &&
+            return std::tie(bodyId_, steps_, normalOffset_, invariants_, initCarries_, outSlots_, stepInputs_) ==
+                       std::tie(other.bodyId_, other.steps_, other.normalOffset_, other.invariants_, other.initCarries_, other.outSlots_,
+                                other.stepInputs_) &&
                    SameDoubleBytes(stepParams_, other.stepParams_);
+        }
+    };
+
+    struct Table2D_ {
+        size_t baseSlot_ = 0;
+        size_t rows_ = 0;
+        size_t cols_ = 0;
+        std::vector<double> xs_;
+        std::vector<double> ts_;
+
+        bool operator==(const Table2D_& other) const {
+            return std::tie(baseSlot_, rows_, cols_) == std::tie(other.baseSlot_, other.rows_, other.cols_) && SameDoubleBytes(xs_, other.xs_) &&
+                   SameDoubleBytes(ts_, other.ts_);
         }
     };
 
@@ -135,10 +152,12 @@ namespace Dal::AAD::Jit {
 
     struct Graph_ {
         size_t active_, normals_;
+        size_t passiveParams_ = 0;
         size_t root_ = NO_OPERAND;
         std::vector<size_t> outputs_;
         std::vector<Node_> nodes_;
         Guards_ guards_;
+        std::vector<Table2D_> tables_;
         std::vector<std::shared_ptr<const LoopBody_>> loopBodies_;
         std::vector<LoopCall_> loopCalls_;
 
@@ -159,6 +178,11 @@ namespace Dal::AAD::Jit {
         Scalar_ Input(size_t i) {
             Admit(i < Inputs(), "Invalid JIT input");
             return {this, i};
+        }
+        Scalar_ Param() {
+            const size_t idx = passiveParams_++;
+            Admit(idx < MAX_SLOTS, "JIT passive parameter limit");
+            return Push({Op_::PARAM, idx, NO_OPERAND, 0.0});
         }
         Scalar_ Push(Node_ node) {
             Admit(Slots() < MAX_SLOTS, "JIT graph size limit");
@@ -188,8 +212,9 @@ namespace Dal::AAD::Jit {
             return result;
         }
         bool operator==(const Graph_& other) const {
-            return active_ == other.active_ && normals_ == other.normals_ && root_ == other.root_ && outputs_ == other.outputs_ &&
-                   nodes_ == other.nodes_ && guards_ == other.guards_ && loopCalls_ == other.loopCalls_ &&
+            return std::tie(active_, normals_, passiveParams_, root_, outputs_, nodes_, guards_, tables_, loopCalls_) ==
+                       std::tie(other.active_, other.normals_, other.passiveParams_, other.root_, other.outputs_, other.nodes_, other.guards_,
+                                other.tables_, other.loopCalls_) &&
                    SameLoopBodies(loopBodies_, other.loopBodies_);
         }
     };
@@ -200,10 +225,11 @@ namespace Dal::AAD::Jit {
         size_t stepParams_ = 0;
         size_t stepNormals_ = 0;
         Graph_ body_;
+        size_t stepInputs_ = 0;
 
         bool operator==(const LoopBody_& other) const {
             return invariants_ == other.invariants_ && carries_ == other.carries_ && stepParams_ == other.stepParams_ &&
-                   stepNormals_ == other.stepNormals_ && body_ == other.body_;
+                   stepNormals_ == other.stepNormals_ && stepInputs_ == other.stepInputs_ && body_ == other.body_;
         }
     };
 
@@ -217,8 +243,31 @@ namespace Dal::AAD::Jit {
         return true;
     }
 
+    inline void CheckStrictGrid(const std::vector<double>& grid, const char* reason) {
+        for (size_t i = 1; i < grid.size(); ++i)
+            Admit(grid[i] > grid[i - 1], reason);
+    }
+
+    inline size_t AddTable2D(Graph_* graph, Table2D_ table) {
+        Admit(table.rows_ > 0 && table.cols_ > 0 && table.xs_.size() == table.rows_ && table.ts_.size() == table.cols_, "Invalid JIT table");
+        CheckStrictGrid(table.xs_, "Invalid JIT table x grid");
+        CheckStrictGrid(table.ts_, "Invalid JIT table t grid");
+        for (size_t i = 0; i < graph->tables_.size(); ++i)
+            if (graph->tables_[i] == table)
+                return i;
+        const size_t id = graph->tables_.size();
+        Admit(id < MAX_SLOTS, "JIT table limit");
+        graph->tables_.push_back(std::move(table));
+        return id;
+    }
+
+    inline Scalar_ Lookup2D(Scalar_ x, Scalar_ t, size_t tableId) {
+        Admit(x.graph_ == t.graph_ && tableId < x.graph_->tables_.size(), "Invalid JIT table lookup");
+        return x.graph_->Push({Op_::LOOKUP2D, x.slot_, t.slot_, 0.0, tableId});
+    }
+
     inline size_t AddLoopBody(Graph_* graph, LoopBody_ body) {
-        Admit(body.carries_ > 0 && body.body_.active_ == body.invariants_ + body.carries_, "Invalid JIT loop body");
+        Admit(body.carries_ > 0 && body.body_.active_ == body.invariants_ + body.stepInputs_ + body.carries_, "Invalid JIT loop body");
         Admit(body.body_.normals_ == body.stepParams_ + body.stepNormals_, "Invalid JIT loop inputs");
         Admit(body.body_.outputs_.size() == body.carries_ && body.body_.loopCalls_.empty(), "Invalid JIT loop outputs");
         for (size_t i = 0; i < graph->loopBodies_.size(); ++i)
@@ -235,6 +284,7 @@ namespace Dal::AAD::Jit {
         const auto& body = *graph->loopBodies_[call.bodyId_];
         Admit(call.invariants_.size() == body.invariants_ && call.initCarries_.size() == body.carries_, "Invalid JIT loop arity");
         Admit(call.stepParams_.size() == call.steps_ * body.stepParams_, "Invalid JIT loop params");
+        Admit(call.stepInputs_.size() == call.steps_ * body.stepInputs_, "Invalid JIT loop step inputs");
         Admit(call.normalOffset_ + call.steps_ * body.stepNormals_ <= graph->normals_, "Invalid JIT loop normals");
         const size_t callId = graph->loopCalls_.size();
         Admit(callId < MAX_SLOTS, "JIT loop call limit");
@@ -307,6 +357,7 @@ namespace Dal::AAD::Jit {
         Entry_ forward_, reverse_;
         BatchEntry_ runBatch_;
         ForwardBatchEntry_ forwardBatch_;
+        BatchEntry_ forwardBatchSum_;
         size_t codeBytes_, workspacePacks_, primalPacks_, payoff_;
         size_t activeInputs_;
         std::vector<size_t> outputs_;
@@ -323,6 +374,15 @@ namespace Dal::AAD::Jit {
         Entry512_ forward512_ = nullptr, reverse512_ = nullptr;
         BatchEntry512_ runBatch512_ = nullptr;
         ForwardBatchEntry512_ forwardBatch512_ = nullptr;
+        BatchEntry512_ forwardBatchSum512_ = nullptr;
+        size_t passiveParams_ = 0;
+        size_t passiveOffset_ = 0;
+
+        template <class PackT_> void BindPassiveParams(PackT_* space, const std::vector<double>& values) const {
+            Admit(values.size() == passiveParams_, "Inconsistent JIT passive parameter count");
+            for (size_t p = 0; p < passiveParams_; ++p)
+                space[passiveOffset_ + p].fill(values[p]);
+        }
 
         void Prepare(Pack_* space) const {
             if (prepare_)
@@ -350,6 +410,12 @@ namespace Dal::AAD::Jit {
         void ForwardBatch(Pack512_* space, const Pack512_* normals, size_t packs, Pack512_* outBuf) const {
             forwardBatch512_(space, normals, packs, outBuf);
         }
+        size_t ForwardBatchSum(Pack_* space, const Pack_* normals, size_t packs, Pack_* outAcc) const {
+            return forwardBatchSum_(space, normals, packs, outAcc);
+        }
+        size_t ForwardBatchSum(Pack512_* space, const Pack512_* normals, size_t packs, Pack512_* outAcc) const {
+            return forwardBatchSum512_(space, normals, packs, outAcc);
+        }
         template <class PackT_> void ClearAdjoints(PackT_* space) const {
             for (size_t i = 0; i < activeInputs_; ++i)
                 space[primalPacks_ + i].fill(0.0);
@@ -376,4 +442,7 @@ namespace Dal::AAD::Jit {
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport = true);
     [[nodiscard]] Kernel_ CompileWide(const Graph_& graph);
+    [[nodiscard]] Kernel_ CompileForward(const Graph_& graph);
+    [[nodiscard]] Kernel_ CompileForwardWide(const Graph_& graph);
+    [[nodiscard]] Graph_ BuildTangentGraph(const Graph_& primal, const std::vector<size_t>& tangentInputs);
 } // namespace Dal::AAD::Jit

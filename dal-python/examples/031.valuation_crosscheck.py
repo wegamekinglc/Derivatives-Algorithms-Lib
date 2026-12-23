@@ -4,6 +4,8 @@ import math
 from statistics import NormalDist
 import sys
 
+from table_format import measure_ms, print_performance_table, print_table
+
 
 def read_results(lines):
     values = {}
@@ -24,11 +26,13 @@ def put(spot):
 
 
 def reconcile(v):
+    rows = []
+
     def check(name, expected, tolerance=1e-9):
         actual = v[name]
         if not math.isclose(actual, expected, abs_tol=tolerance, rel_tol=0):
             raise ValueError(f"{name} = {actual}, expected {expected} within {tolerance}")
-        print(f"{name:22} {actual:16.9f}   difference {actual - expected:+.2e}")
+        rows.append([name, f"{actual:.9f}", f"{expected:.9f}", f"{actual - expected:+.2e}", f"{tolerance:.0e}"])
 
     check("replayed_pv", 91 * math.exp(-0.05))
     check("corrected_pv", 105 * math.exp(-0.05))
@@ -59,6 +63,22 @@ def reconcile(v):
     check("dividend_forward", prepaid * math.exp(0.05))
     check("dividend_pv", prepaid - 90 * math.exp(-0.05))
 
+    print_table(
+        "Valuation lab independent identity crosscheck",
+        ["Metric", "Actual", "Expected", "Difference", "Tolerance"],
+        rows,
+        alignments=["<", ">", ">", ">", ">"],
+        min_widths=[22, 16, 16, 12, 10],
+    )
+    return len(rows)
+
 
 if __name__ == "__main__":
-    reconcile(read_results(sys.stdin))
+    values, read_ms = measure_ms(lambda: read_results(sys.stdin))
+    n_checks, check_ms = measure_ms(lambda: reconcile(values))
+    print_performance_table(
+        [
+            ("Parse LAB stdin stream", "Python", f"{len(values)} metrics", read_ms, ""),
+            ("Reconcile analytical identities", "Python", f"{n_checks} checks", check_ms, ""),
+        ]
+    )

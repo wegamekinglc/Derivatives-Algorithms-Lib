@@ -21,6 +21,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import dal
 from float_format import format_float
+from table_format import (
+    current_aad_engine,
+    format_ms,
+    format_speedup,
+    measure_median_ms,
+    print_performance_table,
+    print_table,
+)
 
 
 def S(s):
@@ -42,11 +50,12 @@ def annual_index():
 
 
 def calibrate_and_check(spec, label, jacobian_mode):
-    """Calibrate a single curve and return (result, elapsed_ms, jacobian_available)."""
-    t0 = time.perf_counter()
-    result = dal.CalibrateSingleCurve(spec, jacobian_mode)
-    elapsed = (time.perf_counter() - t0) * 1000.0
-
+    """Calibrate a single curve and return (result, median_elapsed_ms, jacobian_available)."""
+    result, elapsed = measure_median_ms(
+        lambda: dal.CalibrateSingleCurve(spec, jacobian_mode),
+        warmup=1,
+        rounds=5,
+    )
     j = result.diagnostics_.jacobian_
     j_ok = j is not None and hasattr(j, 'Rows') and j.Rows() > 0
     return result, elapsed, j_ok
@@ -217,17 +226,24 @@ def _build_spec(today, ccy, n_instruments):
 
 
 def _print_residuals(diag, maturities, n_instruments):
-    print("\n" + "=" * 70)
-    print(f"  Calibration residuals ({n_instruments} instruments)")
-    print("=" * 70 + "\n")
-    print(f"{'Maturity':<14}{'Market(%)':>10}{'Model(%)':>10}{'Error(bp)':>22}")
-    print("-" * 56)
-    for i in range(n_instruments):
-        print(f"{str(maturities[i]):<14}{diag.marketRates_[i] * 100:>10.6f}"
-              f"{diag.modelRates_[i] * 100:>10.6f}{format_float(diag.residuals_[i] * 10000, 4):>22}")
-    print("-" * 56)
-    print(f"\n  Max abs residual: {format_float(diag.maxAbsResidual_ * 10000, 4)} bp")
-    print(f"  RMS residual:     {format_float(diag.rmsResidual_ * 10000, 4)} bp")
+    print_table(
+        f"Calibration residuals ({n_instruments} instruments)",
+        ["Maturity", "Market (%)", "Model (%)", "Error (bp)"],
+        [
+            [
+                str(maturities[i]),
+                f"{diag.marketRates_[i] * 100:.6f}",
+                f"{diag.modelRates_[i] * 100:.6f}",
+                format_float(diag.residuals_[i] * 10000, 4),
+            ]
+            for i in range(n_instruments)
+        ],
+        alignments=["<", ">", ">", ">"],
+        min_widths=[12, 12, 12, 18],
+        banner=True,
+    )
+    print(f"Max abs residual: {format_float(diag.maxAbsResidual_ * 10000, 4)} bp  |  "
+          f"RMS residual: {format_float(diag.rmsResidual_ * 10000, 4)} bp")
 
 
 def _explain_analytic_jacobian(j_analytic_ok):
@@ -296,21 +312,20 @@ def _print_inverse_jacobian(eff_inv, maturities, free_knots, tolerance):
 
 
 def _print_timing(t_analytic, t_bumped, n_instruments):
-    _print_section("(f) Calibration timing: ANALYTIC vs BUMPED")
-    print(f"  ANALYTIC (AAD reverse sweep):  {format_float(t_analytic)} ms")
-    print(f"  BUMPED   (finite difference):  {format_float(t_bumped)} ms")
-    if t_bumped > t_analytic:
-        speedup = t_bumped / t_analytic
-        print(f"  -> ANALYTIC is {format_float(speedup)}x faster than BUMPED")
-        print(f"     AAD computes all partial derivatives in a single reverse sweep.")
-        print(f"     BUMPED re-prices O(n_params) times.")
-    else:
-        ratio = t_analytic / t_bumped
-        print(f"  -> BUMPED is {format_float(ratio)}x faster than ANALYTIC")
-        print(f"     On this small {n_instruments}x{n_instruments} system, the AAD tape")
-        print(f"     recording overhead can dominate.")
-        print(f"     For larger calibrations (50+ instruments), AAD wins: O(1) reverse")
-        print(f"     sweep vs O(n_params) re-pricings with BUMPED.")
+    ratio = t_bumped / t_analytic if t_analytic > 0 else 0.0
+    print_performance_table(
+        [
+            ("BUMPED calibration", "FiniteDiff", f"{n_instruments}x{n_instruments} swaps", t_bumped, "median of 5"),
+            (
+                "ANALYTIC calibration",
+                current_aad_engine(),
+                f"{n_instruments}x{n_instruments} swaps",
+                t_analytic,
+                f"median of 5 ({format_speedup(ratio)} vs BUMPED)",
+            ),
+        ],
+        title="(f) Calibration timing: ANALYTIC vs BUMPED",
+    )
 
 
 def _print_summary(j_analytic_ok):

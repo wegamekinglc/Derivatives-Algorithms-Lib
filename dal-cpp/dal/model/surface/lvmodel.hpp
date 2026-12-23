@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/matrix/matrixs.hpp>
 #include <dal/math/operators.hpp>
 #include <dal/math/vectors.hpp>
@@ -44,6 +46,7 @@ namespace Dal {
             Vector_<> logSpots_;
             Vector_<> times_;
             Matrix_<T_> vols_;
+            Vector_<> stepTimes_;
             Vector_<Vector_<T_>> stepVols_;
             Vector_<T_*> parameters_;
 
@@ -78,6 +81,61 @@ namespace Dal {
                 return result;
             }
 
+            [[nodiscard]] double TimeInterpolatedValue(size_t row, double time) const {
+                if (times_.size() == 1 || time <= times_.front())
+                    return Value(vols_(static_cast<int>(row), 0));
+                if (time >= times_.back())
+                    return Value(vols_(static_cast<int>(row), vols_.Cols() - 1));
+                const auto hi = static_cast<int>(std::upper_bound(times_.begin(), times_.end(), time) - times_.begin());
+                const double w = (time - times_[hi - 1]) / (times_[hi] - times_[hi - 1]);
+                return (1.0 - w) * Value(vols_(static_cast<int>(row), hi - 1)) + w * Value(vols_(static_cast<int>(row), hi));
+            }
+
+            [[nodiscard]] double EvalScalarLookup(double logSpot, double time) const {
+                if (logSpots_.size() == 1 || logSpot <= logSpots_.front())
+                    return TimeInterpolatedValue(0, time);
+                if (logSpot >= logSpots_.back())
+                    return TimeInterpolatedValue(logSpots_.size() - 1, time);
+                const auto hi = static_cast<size_t>(std::upper_bound(logSpots_.begin(), logSpots_.end(), logSpot) - logSpots_.begin());
+                const double w = (logSpot - logSpots_[hi - 1]) / (logSpots_[hi] - logSpots_[hi - 1]);
+                return (1.0 - w) * TimeInterpolatedValue(hi - 1, time) + w * TimeInterpolatedValue(hi, time);
+            }
+
+            [[nodiscard]] bool TryContiguousRecordTable(Jit::RecordScope_** scopeOut, size_t* baseOut) const {
+                if constexpr (!std::is_same_v<T_, Jit::RecordNumber_>) {
+                    return false;
+                } else {
+                    auto* scope = Jit::RecordScope_::Current();
+                    if (!scope || logSpots_.empty() || times_.empty())
+                        return false;
+                    const size_t rows = logSpots_.size();
+                    const size_t cols = times_.size();
+                    const auto at = [&](size_t idx) -> const Jit::RecordNumber_& {
+                        return vols_(static_cast<int>(idx / cols), static_cast<int>(idx % cols));
+                    };
+                    if (!scope->TryContiguousActiveBase(rows * cols, at, baseOut))
+                        return false;
+                    *scopeOut = scope;
+                    return true;
+                }
+            }
+
+            [[nodiscard]] bool TryRecordLookup2D(double time, const T_& logSpot, T_* out) const {
+                if constexpr (!std::is_same_v<T_, Jit::RecordNumber_>) {
+                    return false;
+                } else {
+                    Jit::RecordScope_* scope = nullptr;
+                    size_t base = 0;
+                    if (!TryContiguousRecordTable(&scope, &base))
+                        return false;
+                    const double primal = EvalScalarLookup(Value(logSpot), time);
+                    *out = scope->RecordLookup2D(logSpot, time, base, logSpots_.size(), times_.size(),
+                                                 std::vector<double>(logSpots_.begin(), logSpots_.end()),
+                                                 std::vector<double>(times_.begin(), times_.end()), primal);
+                    return true;
+                }
+            }
+
             template <class F_> [[nodiscard]] T_ SpotInterpolated(const T_& logSpot, const F_& volAtRow) const {
                 if constexpr (std::is_same_v<T_, Jit::RecordNumber_>)
                     return SpotInterpolatedRecorded(logSpot, volAtRow);
@@ -102,7 +160,7 @@ namespace Dal {
                 SetParameterPointers();
             }
             LocalVolSurface_(const LocalVolSurface_& other)
-                : logSpots_(other.logSpots_), times_(other.times_), vols_(other.vols_), stepVols_(other.stepVols_) {
+                : logSpots_(other.logSpots_), times_(other.times_), vols_(other.vols_), stepTimes_(other.stepTimes_), stepVols_(other.stepVols_) {
                 SetParameterPointers();
             }
             LocalVolSurface_& operator=(const LocalVolSurface_& other) {
@@ -110,6 +168,7 @@ namespace Dal {
                     logSpots_ = other.logSpots_;
                     times_ = other.times_;
                     vols_ = other.vols_;
+                    stepTimes_ = other.stepTimes_;
                     stepVols_ = other.stepVols_;
                     SetParameterPointers();
                 }
@@ -119,11 +178,21 @@ namespace Dal {
                 REQUIRE(std::isfinite(time) && std::isfinite(Value(spot)) && Value(spot) > 0.0,
                         "InvalidLocalVolSurface: query requires finite time and positive spot");
                 const T_ logSpot = Dal::log(spot);
+                T_ lookup;
+                if (TryRecordLookup2D(time, logSpot, &lookup))
+                    return lookup;
                 return SpotInterpolated(logSpot, [&](size_t row) { return TimeInterpolated(row, time); });
             }
             void Prepare(const Vector_<>& stepTimes) {
                 for (const double time : stepTimes)
                     REQUIRE(std::isfinite(time), "InvalidLocalVolSurface: preparation requires finite step times");
+                stepTimes_ = stepTimes;
+                Jit::RecordScope_* scope = nullptr;
+                size_t base = 0;
+                if (TryContiguousRecordTable(&scope, &base)) {
+                    stepVols_.clear();
+                    return;
+                }
                 stepVols_.Resize(stepTimes.size());
                 for (size_t step = 0; step < stepTimes.size(); ++step) {
                     auto& column = stepVols_[step];
@@ -133,9 +202,14 @@ namespace Dal {
                 }
             }
             [[nodiscard]] T_ VolAtLogSpot(size_t step, const T_& logSpot) const {
-                REQUIRE(step < stepVols_.size(), "InvalidLocalVolSurface: step is outside the prepared times");
+                REQUIRE(step < stepTimes_.size(), "InvalidLocalVolSurface: step is outside the prepared times");
                 REQUIRE(std::isfinite(Value(logSpot)), "InvalidLocalVolSurface: query requires finite log spot");
-                return SpotInterpolated(logSpot, [&](size_t row) { return stepVols_[step][row]; });
+                T_ lookup;
+                if (TryRecordLookup2D(stepTimes_[step], logSpot, &lookup))
+                    return lookup;
+                if (step < stepVols_.size())
+                    return SpotInterpolated(logSpot, [&](size_t row) { return stepVols_[step][row]; });
+                return SpotInterpolated(logSpot, [&](size_t row) { return TimeInterpolated(row, stepTimes_[step]); });
             }
             [[nodiscard]] const Vector_<T_*>& Parameters() const { return parameters_; }
         };

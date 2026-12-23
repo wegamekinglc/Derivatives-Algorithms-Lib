@@ -18,6 +18,8 @@
 #include <dal/time/holidays.hpp>
 #include <dal/time/periodlength.hpp>
 
+#include "../../exampletable.hpp"
+
 using namespace Dal;
 
 namespace {
@@ -164,10 +166,10 @@ namespace {
         return result;
     }
 
-    void PrintMode(const ModeResult_& result) {
-        std::cout << std::left << std::setw(22) << result.label_ << std::right << std::setw(10) << result.periodCount_
-                  << std::setw(10) << result.resetCount_ << std::setw(14) << result.mtmDeltaCount_
-                  << std::setw(24) << result.nextDomesticNotional_ << std::setw(18) << 1.0e4 * result.parQuote_ << '\n';
+    void AddModeRow(Examples::Table_* table, const ModeResult_& result) {
+        table->AddRow({result.label_, std::to_string(result.periodCount_), std::to_string(result.resetCount_),
+                       std::to_string(result.mtmDeltaCount_), Examples::FmtFixed(result.nextDomesticNotional_, 8),
+                       Examples::FmtFixed(1.0e4 * result.parQuote_, 8)});
     }
 
     Handle_<MarketFixingSnapshot_> SnapshotFor(const XccyCashflowPlan_& plan, const DateTime_& valuationTime) {
@@ -180,13 +182,9 @@ namespace {
         bool hasForeign = false;
         bool hasFx = false;
         MarketFixingSnapshot_::values_t values;
-        std::cout << '\n' << std::string(70, '=') << "\n  Historical fixings\n"
-                  << std::string(70, '=') << "\n\n"
-                  << std::left << std::setw(32) << "Index" << std::right << std::setw(24) << "Fixing time" << '\n'
-                  << std::string(56, '-') << '\n';
+        Examples::Table_ table("Historical fixings", {Examples::LeftCol("Index", 24), Examples::RightCol("Fixing time", 20)});
         for (const auto& request : requests) {
-            std::cout << std::left << std::setw(32) << request.indexName_ << std::right << std::setw(24)
-                      << DateTime::ToString(request.fixingTime_) << '\n';
+            table.AddRow({request.indexName_.c_str(), DateTime::ToString(request.fixingTime_).c_str()});
             if (request.indexName_ == config.domesticRateFixing_.indexName_) {
                 values["USD-XCCY-RESET-3M"][request.fixingTime_] = 0.040;
                 hasDomestic = true;
@@ -200,12 +198,12 @@ namespace {
                 THROW("Unknown historical XCCY fixing identity: " + request.indexName_);
             }
         }
-        std::cout << std::string(56, '-') << "\n\n";
+        table.Print();
         REQUIRE(hasDomestic && hasForeign && hasFx, "Started MTM example requires USD, EUR, and FX historical fixing requests");
         return Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_(values));
     }
 
-    void RunStartedMtm(const MarketFixture_& fixture) {
+    double RunStartedMtm(const MarketFixture_& fixture) {
         const DateTime_ valuationTime(today, 12, 0);
         const Date_ start = Date::AddMonths(today, -3);
         const Date_ maturity = Date::AddMonths(start, 24);
@@ -215,27 +213,28 @@ namespace {
         const CrossCurrencyMarket_ market = fixture.Market(valuationTime, fixings);
         REQUIRE(market.Fixings().get() == fixings.get(), "Started MTM market must retain its immutable fixing snapshot");
         const CrossCurrencySwap_ swap(start, start, maturity, 0.0, config);
-        const double parQuote = (*swap.Precompute())(market);
+        const auto [parQuote, mtmMs] = Examples::TimedMedian([&] { return (*swap.Precompute())(market); }, 1, 5);
         REQUIRE(std::isfinite(parQuote), "Started MTM par quote must be finite");
-        std::cout << "STARTED_MARK_TO_MARKET par_quote_bp=" << 1.0e4 * parQuote << '\n';
+        std::cout << "STARTED_MARK_TO_MARKET par_quote_bp=" << Examples::FmtFixed(1.0e4 * parQuote, 8) << '\n';
+        return mtmMs;
     }
 
     bool RunExample() {
-        std::cout << std::fixed << std::setprecision(8);
         const MarketFixture_ fixture;
-        const ModeResult_ fixed = EvaluateFutureMode(fixture, XccyNotionalMode_::Value_::FIXED);
-        const ModeResult_ resettable = EvaluateFutureMode(fixture, XccyNotionalMode_::Value_::RESETTABLE);
-        const ModeResult_ mtm = EvaluateFutureMode(fixture, XccyNotionalMode_::Value_::MARK_TO_MARKET);
-        std::cout << '\n' << std::string(70, '=') << "\n  Cross-currency reset pricing comparison\n"
-                  << std::string(70, '=') << "\n\n"
-                  << std::left << std::setw(22) << "Mode" << std::right << std::setw(10) << "Periods"
-                  << std::setw(10) << "Resets" << std::setw(14) << "MTM deltas"
-                  << std::setw(24) << "Next domestic notional" << std::setw(18) << "Par quote(bp)" << '\n'
-                  << std::string(98, '-') << '\n';
-        PrintMode(fixed);
-        PrintMode(resettable);
-        PrintMode(mtm);
-        std::cout << std::string(98, '-') << "\n\n";
+        const auto [fixed, fixedMs] =
+            Examples::TimedMedian([&] { return EvaluateFutureMode(fixture, XccyNotionalMode_::Value_::FIXED); }, 1, 5);
+        const auto [resettable, resetMs] =
+            Examples::TimedMedian([&] { return EvaluateFutureMode(fixture, XccyNotionalMode_::Value_::RESETTABLE); }, 1, 5);
+        const auto [mtm, mtmMs] =
+            Examples::TimedMedian([&] { return EvaluateFutureMode(fixture, XccyNotionalMode_::Value_::MARK_TO_MARKET); }, 1, 5);
+        Examples::Table_ table("Cross-currency reset pricing comparison",
+                               {Examples::LeftCol("Mode", 18), Examples::RightCol("Periods", 8), Examples::RightCol("Resets", 8),
+                                Examples::RightCol("MTM deltas", 10), Examples::RightCol("Next domestic notional", 22),
+                                Examples::RightCol("Par quote(bp)", 14)});
+        AddModeRow(&table, fixed);
+        AddModeRow(&table, resettable);
+        AddModeRow(&table, mtm);
+        table.Print();
 
         REQUIRE(fixed.resetCount_ == 0 && fixed.mtmDeltaCount_ == 0, "FIXED mode must have zero resets and zero MTM deltas");
         REQUIRE(resettable.resetCount_ == resettable.periodCount_ - 1 && resettable.mtmDeltaCount_ == 0,
@@ -251,7 +250,11 @@ namespace {
                     std::isfinite(mtm.nextDomesticNotional_),
                 "Future XCCY next notionals must be finite");
 
-        RunStartedMtm(fixture);
+        const double startedMs = RunStartedMtm(fixture);
+        Examples::PrintPerformanceTable({{"Future FIXED XCCY", "Native C++", "8 periods", fixedMs, "median of 5"},
+                                         {"Future RESETTABLE XCCY", "Native C++", "8 periods", resetMs, "median of 5"},
+                                         {"Future MARK_TO_MARKET XCCY", "Native C++", "8 periods", mtmMs, "median of 5"},
+                                         {"Started MARK_TO_MARKET XCCY", "Native C++", "8 periods + fixings", startedMs, "median of 5"}});
         return true;
     }
 } // namespace

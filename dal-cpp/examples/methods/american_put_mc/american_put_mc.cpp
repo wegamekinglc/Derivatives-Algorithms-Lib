@@ -7,9 +7,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <dal/platform/platform.hpp>
 
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/pde/earlyexercisepde.hpp>
 #include <dal/model/blackscholes.hpp>
@@ -18,8 +20,8 @@
 #include <dal/script/lsmc.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
-#include <dal/utilities/timer.hpp>
 
+#include "../../exampletable.hpp"
 #include "../../mccomparison.hpp"
 
 using namespace std;
@@ -27,9 +29,6 @@ using namespace Dal;
 using namespace Dal::Script;
 
 namespace {
-    //  Reference market of the LSMC acceptance suite: spot 100, vol 20%, rate 5%,
-    //  no dividends, strike 100, maturity 18m. The zero-dividend grid keeps the
-    //  early-exercise premium above half a percent of spot, so the checks below bite.
     constexpr double SPOT = 100.0;
     constexpr double VOL = 0.20;
     constexpr double RATE = 0.05;
@@ -97,7 +96,6 @@ namespace {
 
     String_ PutPayoff() { return "MAX(" + String_(std::to_string(STRIKE)) + " - spot(), 0.0)"; }
 
-    //  Put exercisable on the given dates only (EXERCISE-only product, no PAYS)
     ScriptProductData_ PutOnExerciseDates(const Vector_<Date_>& dates) {
         Vector_<Cell_> cells;
         for (const auto& d : dates)
@@ -144,11 +142,14 @@ namespace {
         int seeds_;
     };
 
-    double GridCheck(const Vector_<Date_>& dates, const Comparison_& run) {
+    double GridCheck(const Vector_<Date_>& dates, const Comparison_& run, Examples::Table_* gridTable) {
+        Examples::ScopedClock_ clock;
         const double coarse = PutPde(dates, run.coarseSteps_);
         const double fine = PutPde(dates, 2 * run.coarseSteps_);
-        cout << "dates=" << dates.size() << " expiry=" << Date::ToString(dates.empty() ? MATURITY : dates.back())
-             << " coarse=" << coarse << " fine=" << fine << " grid_change=" << fine - coarse << '\n';
+        const double ms = clock.ElapsedMs();
+        gridTable->AddRow({dates.empty() ? "continuous" : std::to_string(dates.size()),
+                           Date::ToString(dates.empty() ? MATURITY : dates.back()).c_str(), Examples::FmtFixed(coarse, 6),
+                           Examples::FmtFixed(fine, 6), Examples::FmtSignedFixed(fine - coarse, 6), Examples::FmtMs(ms)});
         REQUIRE(std::fabs(fine - coarse) < 0.005, "PDE grid change exceeds the put fixture tolerance");
         return fine;
     }
@@ -156,9 +157,11 @@ namespace {
     struct Estimate_ {
         double price_;
         double conditionalError_;
+        double elapsedMs_;
     };
 
     Estimate_ TrainAndPrice(const ScriptProductData_& product, const Comparison_& run, double spot, int degree, int seed) {
+        Examples::ScopedClock_ clock;
         MonteCarloSettings_ simulation;
         simulation.lsmcBasisDegree_ = degree;
         simulation.lsmcTrainingPaths_ = run.training_;
@@ -171,65 +174,88 @@ namespace {
         const auto value = MCLsmcSimulation(prepared, &model, run.pricing_, &diagnostic);
         const auto error = diagnostic.ReplicateMeanStandardError();
         REQUIRE(error && std::isfinite(*error) && *error > 0.0, "Missing conditional pricing uncertainty");
-        return {value.aggregated_ / run.pricing_, *error};
+        return {value.aggregated_ / run.pricing_, *error, clock.ElapsedMs()};
     }
 
-    void TrainingCheck(const Vector_<Date_>& dates, const Comparison_& run, double reference, int degree, double tolerance) {
+    void TrainingCheck(const Vector_<Date_>& dates,
+                       const Comparison_& run,
+                       double reference,
+                       int degree,
+                       double tolerance,
+                       Examples::Table_* trainTable) {
         const auto product = PutOnExerciseDates(dates);
         Vector_<double> prices;
         for (int seed = 11; seed < 11 + run.seeds_; ++seed) {
             const auto estimate = TrainAndPrice(product, run, SPOT, degree, seed);
-            cout << "dates=" << dates.size() << " degree=" << degree << " training_seed=" << seed << " price=" << estimate.price_
-                 << " conditional_se=" << estimate.conditionalError_ << " price_minus_pde=" << estimate.price_ - reference << '\n';
+            trainTable->AddRow({std::to_string(dates.size()), std::to_string(degree), std::to_string(seed), Examples::FmtFixed(estimate.price_, 6),
+                                Examples::FmtFixed(estimate.conditionalError_, 6), Examples::FmtSignedFixed(estimate.price_ - reference, 6),
+                                Examples::FmtMs(estimate.elapsedMs_)});
             REQUIRE(std::fabs(estimate.price_ - reference) < tolerance, "LSMC put price disagrees with the same-calendar PDE");
             prices.push_back(estimate.price_);
         }
         const auto range = std::minmax_element(prices.begin(), prices.end());
         const double spread = *range.second - *range.first;
-        cout << "dates=" << dates.size() << " degree=" << degree << " training_range=" << spread << '\n';
         REQUIRE(spread < 0.5 * tolerance, "Exercise training is unstable across seeds");
     }
 
-    void SpotCheck(const Vector_<Date_>& dates, const Comparison_& run, double bump) {
+    void SpotCheck(const Vector_<Date_>& dates, const Comparison_& run, double bump, Examples::Table_* deltaTable) {
+        Examples::ScopedClock_ clock;
         const auto product = PutOnExerciseDates(dates);
         const auto up = TrainAndPrice(product, run, SPOT + bump, 3, 11);
         const auto down = TrainAndPrice(product, run, SPOT - bump, 3, 11);
         const double delta = (up.price_ - down.price_) / (2.0 * bump);
         const int steps = 2 * run.coarseSteps_;
         const double reference = (PutPde(dates, steps, SPOT + bump) - PutPde(dates, steps, SPOT - bump)) / (2.0 * bump);
-        cout << "dates=" << dates.size() << " spot_bump=" << bump << " retrained_delta=" << delta << " pde_delta=" << reference
-             << " delta_difference=" << delta - reference << '\n';
+        const double ms = clock.ElapsedMs();
+        deltaTable->AddRow({std::to_string(dates.size()), Examples::FmtFixed(bump, 2), Examples::FmtFixed(delta, 6),
+                            Examples::FmtFixed(reference, 6), Examples::FmtSignedFixed(delta - reference, 6), Examples::FmtMs(ms)});
         REQUIRE(std::fabs(delta - reference) < 0.01, "Retrained put delta disagrees with PDE repricing");
     }
 
     void CompareMethods(bool full) {
+        Examples::ScopedClock_ totalClock;
         const Comparison_ run = full ? Comparison_{600, 16384, 65536, 16, 4} : Comparison_{300, 4096, 8192, 4, 2};
-        cout << setprecision(10) << "coarse_steps=" << run.coarseSteps_ << " fine_steps=" << 2 * run.coarseSteps_
-             << " training=" << run.training_ << " paths_per_replicate=" << run.pricing_ << " replicates=" << run.replicates_
-             << " pricing_seed=2468\n";
-        const double terminal = GridCheck({MATURITY}, run);
+        Examples::Table_ gridTable("PDE grid convergence check (coarse=" + std::to_string(run.coarseSteps_) +
+                                       ", fine=" + std::to_string(2 * run.coarseSteps_) + ")",
+                                   {Examples::LeftCol("Dates", 12), Examples::LeftCol("Expiry", 12), Examples::RightCol("Coarse PV", 12),
+                                    Examples::RightCol("Fine PV", 12), Examples::RightCol("Grid change", 13), Examples::RightCol("Elapsed (ms)", 13)});
+        Examples::Table_ trainTable("LSMC training stability check (training=" + std::to_string(run.training_) +
+                                        ", pricing=" + std::to_string(run.pricing_) + " x " + std::to_string(run.replicates_) + ")",
+                                    {Examples::RightCol("Dates", 6), Examples::RightCol("Degree", 7), Examples::RightCol("Seed", 6),
+                                     Examples::RightCol("LSMC PV", 12), Examples::RightCol("Cond. SE", 12), Examples::RightCol("PV - PDE", 12),
+                                     Examples::RightCol("Elapsed (ms)", 13)});
+        Examples::Table_ deltaTable("Retrained spot Delta vs PDE",
+                                    {Examples::RightCol("Dates", 6), Examples::RightCol("Bump", 8), Examples::RightCol("Retrained Delta", 16),
+                                     Examples::RightCol("PDE Delta", 12), Examples::RightCol("Diff", 12), Examples::RightCol("Elapsed (ms)", 13)});
+
+        const double terminal = GridCheck({MATURITY}, run, &gridTable);
         const double closed = EuropeanPut();
         const ScriptProductData_ payment("", {Cell_(MATURITY)}, {"pay PAYS " + PutPayoff()});
         const double mc = Simulate<double>(payment, run.pricing_, MonteCarloSettings_()).aggregated_ / run.pricing_;
-        cout << "dates=1 closed_form=" << closed << " ordinary_mc=" << mc << '\n';
         REQUIRE(std::fabs(terminal - closed) < 0.001, "Terminal PDE disagrees with Black");
         REQUIRE(std::fabs(mc - closed) < 0.02, "Terminal MC disagrees with Black");
 
         const Vector_<Date_> twoDates{BERMUDAN_MID, MATURITY};
-        TrainingCheck(twoDates, run, GridCheck(twoDates, run), 3, 0.01);
+        TrainingCheck(twoDates, run, GridCheck(twoDates, run, &gridTable), 3, 0.01, &trainTable);
         for (double bump : {1.0, 0.5})
-            SpotCheck(twoDates, run, bump);
+            SpotCheck(twoDates, run, bump, &deltaTable);
 
         auto weekly = WeeklyDates();
         REQUIRE(weekly.size() == 78 && weekly.back().AddDays(1) == MATURITY, "Weekly put must end one day before maturity");
-        const double reference = GridCheck(weekly, run);
+        const double reference = GridCheck(weekly, run, &gridTable);
         for (int degree : {3, 5})
-            TrainingCheck(weekly, run, reference, degree, full ? 0.05 : 0.15);
+            TrainingCheck(weekly, run, reference, degree, full ? 0.05 : 0.15, &trainTable);
         weekly.push_back(MATURITY);
-        const double extended = GridCheck(weekly, run);
-        const double continuous = GridCheck({}, run);
-        cout << "added_date_value=" << extended - reference << " continuous_premium=" << continuous - extended << '\n';
+        const double extended = GridCheck(weekly, run, &gridTable);
+        const double continuous = GridCheck({}, run, &gridTable);
         REQUIRE(reference < extended && extended < continuous, "Additional exercise rights lost value");
+
+        gridTable.Print(std::cout, true);
+        trainTable.Print();
+        deltaTable.Print();
+        Examples::PrintPerformanceTable(
+            {{"Total method comparison", AAD::CurrentEngine().c_str(), full ? "full grid" : "smoke grid", totalClock.ElapsedMs(),
+              "added_date=" + Examples::FmtFixed(extended - reference, 6) + ", cont_prem=" + Examples::FmtFixed(continuous - extended, 6)}});
     }
 
     int RunComparison(int argc, char* argv[]) {
@@ -266,65 +292,50 @@ int main(int argc, char* argv[]) {
     Dal::RegisterAll_::Init();
     Global::Dates_::SetEvaluationDate(EVAL_DATE);
 
-    Timer_ timer;
-
-    timer.Reset();
+    Examples::ScopedClock_ clock;
     const double european = EuropeanPut();
-    const int64_t europeanMs = timer.Elapsed<milliseconds>();
+    const double europeanMs = clock.ElapsedMs();
 
-    //  A terminal PAYS uses ordinary Monte Carlo; no exercise-policy training is needed.
     const ScriptProductData_ europeanProduct("", {Cell_(MATURITY)}, {"pay PAYS " + PutPayoff()});
-    timer.Reset();
+    clock.Reset();
     const SimResults_ europeanMcRes = Simulate<double>(europeanProduct, nPaths, simulation);
-    const int64_t europeanMcMs = timer.Elapsed<milliseconds>();
+    const double europeanMcMs = clock.ElapsedMs();
     const double europeanMc = europeanMcRes.aggregated_ / static_cast<double>(nPaths);
 
-    Examples::CompareFirstOrder("Terminal put", europeanProduct, Model(), nPaths, {}, simulation);
+    const auto termFirst = Examples::MeasureFirstOrder("Terminal put", europeanProduct, Model(), nPaths, {}, simulation);
     auto europeanSecondOrder = simulation;
     europeanSecondOrder.secondOrderInputs_ = {"spot", "vol"};
-    timer.Reset();
+    clock.Reset();
     const SimResults_ europeanAadRes = Simulate<AAD::Number_>(europeanProduct, nPaths, europeanSecondOrder);
-    const int64_t europeanAadMs = timer.Elapsed<milliseconds>();
+    const double europeanAadMs = clock.ElapsedMs();
     const double europeanAad = europeanAadRes.aggregated_ / static_cast<double>(nPaths);
 
     const Vector_<Date_> bermudanDates = {BERMUDAN_MID, MATURITY};
     const ScriptProductData_ bermudanProduct = PutOnExerciseDates(bermudanDates);
-    timer.Reset();
+    clock.Reset();
     const SimResults_ bermudanRes = Simulate<double>(bermudanProduct, nPaths, simulation);
-    const int64_t bermudanMs = timer.Elapsed<milliseconds>();
+    const double bermudanMs = clock.ElapsedMs();
     const double bermudan = bermudanRes.aggregated_ / static_cast<double>(nPaths);
 
-    timer.Reset();
-    const SimResults_ bermudanAadRes = Simulate<AAD::Number_>(bermudanProduct, nPaths, simulation);
-    const int64_t bermudanAadMs = timer.Elapsed<milliseconds>();
-    const double bermudanAad = bermudanAadRes.aggregated_ / static_cast<double>(nPaths);
+    const auto bermFirst = Examples::MeasureFirstOrder("Bermudan put (2 dates)", bermudanProduct, Model(), nPaths, {}, simulation);
+    const SimResults_& bermudanAadRes = bermFirst.result_;
+    const double bermudanAad = bermFirst.pv_;
 
     const auto weekly = WeeklyDates();
     const ScriptProductData_ americanProduct = PutOnExerciseDates(weekly);
-
-    timer.Reset();
+    clock.Reset();
     const SimResults_ americanRes = Simulate<double>(americanProduct, nPaths, simulation);
-    const int64_t americanMs = timer.Elapsed<milliseconds>();
+    const double americanMs = clock.ElapsedMs();
     const double american = americanRes.aggregated_ / static_cast<double>(nPaths);
 
-    timer.Reset();
-    const SimResults_ aadRes = Simulate<AAD::Number_>(americanProduct, nPaths, simulation);
-    const int64_t aadMs = timer.Elapsed<milliseconds>();
-    const double americanAad = aadRes.aggregated_ / static_cast<double>(nPaths);
-    Examples::CompareFirstOrder("Bermudan put", bermudanProduct, Model(), nPaths, {}, simulation);
-    Examples::CompareFirstOrder("Weekly put", americanProduct, Model(), nPaths, {}, simulation);
+    const auto weeklyFirst = Examples::MeasureFirstOrder("American put (78 weekly)", americanProduct, Model(), nPaths, {}, simulation);
+    const SimResults_& aadRes = weeklyFirst.result_;
+    const double americanAad = weeklyFirst.pv_;
 
-    timer.Reset();
+    clock.Reset();
     const double pde = PutPde({}, 600);
-    const int64_t pdeMs = timer.Elapsed<milliseconds>();
+    const double pdeMs = clock.ElapsedMs();
 
-    //  The weekly grid and the two-date set are not nested, so their ordering is
-    //  not a theorem — with these fixed seeds the gap is ~0.4; the guards catch
-    //  gross regressions. The weekly premium over the European put clears the
-    //  half-a-percent-of-spot bar, and immediate exercise at the first
-    //  opportunity bounds the value from above. The PDE value prices continuous
-    //  exercise, and the AAD replay must reproduce the weekly price within the
-    //  simulation-noise tolerance, with one-sided greeks.
     constexpr double MC_TOL = 0.05;
     REQUIRE(std::fabs(europeanMc - european) < MC_TOL, "European Monte Carlo and closed-form values disagree");
     REQUIRE(std::fabs(europeanAad - european) < MC_TOL, "European AAD and closed-form values disagree");
@@ -345,57 +356,41 @@ int main(int argc, char* argv[]) {
     REQUIRE(aadRes["spot"] < 0.0, "put delta must be negative");
     REQUIRE(aadRes["vol"] > 0.0, "put vega must be positive");
 
-    //  The simulation diagnostic runs the same valuation and reports per-date
-    //  regression and exercise statistics (dal.script-simulation/1).
     const String_ diagnostic = ExplainScriptSimulation(bermudanProduct, Model(), nPaths, ScriptValuationSettings_(), simulation);
     const string needle = "\"schema\":\"dal.script-simulation/1\"";
     REQUIRE(string(diagnostic.data(), diagnostic.size()).find(needle) != string::npos, "simulation diagnostic schema missing");
 
-    Vector_<int> widths = {22, 14, 16, 12, 12, 12, 12, 12, 12, 14};
-    cout << '\n' << string(70, '=') << "\n  American put pricing comparison\n" << string(70, '=') << "\n\n";
-    cout << fixed << setprecision(4);
-    cout << setw(widths[0]) << left << "Method" << setw(widths[1]) << right << "# of ex dates" << setw(widths[2]) << right << "Pricing paths"
-         << setw(widths[2]) << right << "Training paths" << setw(widths[3]) << right << "price" << setw(widths[4]) << right << "premium"
-         << setw(widths[5]) << right << "dP/dS" << setw(widths[6]) << right << "dP/dV" << setw(widths[7]) << right << "dP/dR" << setw(widths[8])
-         << right << "dP/dDiv" << setw(widths[9]) << right << "Elapsed (ms)" << endl;
-    cout << string(154, '-') << '\n';
-    cout << setw(widths[0]) << left << "European (closed form)" << setw(widths[1]) << right << "-" << setw(widths[2]) << right << "-"
-         << setw(widths[2]) << right << "-" << setw(widths[3]) << right << european << setw(widths[4]) << right << "-" << setw(widths[5]) << right
-         << "-" << setw(widths[6]) << right << "-" << setw(widths[7]) << right << "-" << setw(widths[8]) << right << "-" << setw(widths[9]) << right
-         << europeanMs << endl;
-    cout << setw(widths[0]) << left << "European (MC)" << setw(widths[1]) << right << 0 << setw(widths[2]) << right << nPaths << setw(widths[2])
-         << right << "-" << setw(widths[3]) << right << europeanMc << setw(widths[4]) << right << "-" << setw(widths[5]) << right << "-"
-         << setw(widths[6]) << right << "-" << setw(widths[7]) << right << "-" << setw(widths[8]) << right << "-" << setw(widths[9]) << right
-         << europeanMcMs << endl;
-    cout << setw(widths[0]) << left << "European (MC AAD)" << setw(widths[1]) << right << 0 << setw(widths[2]) << right << nPaths << setw(widths[2])
-         << right << "-" << setw(widths[3]) << right << europeanAad << setw(widths[4]) << right << "-" << setw(widths[5]) << right
-         << europeanAadRes["spot"] << setw(widths[6]) << right << europeanAadRes["vol"] << setw(widths[7]) << right << europeanAadRes["rate"]
-         << setw(widths[8]) << right << europeanAadRes["div"] << setw(widths[9]) << right << europeanAadMs << endl;
-    cout << setw(widths[0]) << left << "Bermudan (2 dates)" << setw(widths[1]) << right << bermudanDates.size() << setw(widths[2]) << right << nPaths
-         << setw(widths[2]) << right << trainingPaths << setw(widths[3]) << right << bermudan << setw(widths[4]) << right << bermudan - european
-         << setw(widths[5]) << right << "-" << setw(widths[6]) << right << "-" << setw(widths[7]) << right << "-" << setw(widths[8]) << right << "-"
-         << setw(widths[9]) << right << bermudanMs << endl;
-    cout << setw(widths[0]) << left << "Bermudan (2 dates AAD)" << setw(widths[1]) << right << bermudanDates.size() << setw(widths[2]) << right
-         << nPaths << setw(widths[2]) << right << trainingPaths << setw(widths[3]) << right << bermudanAad << setw(widths[4]) << right
-         << bermudanAad - european << setw(widths[5]) << right << bermudanAadRes["spot"] << setw(widths[6]) << right << bermudanAadRes["vol"]
-         << setw(widths[7]) << right << bermudanAadRes["rate"] << setw(widths[8]) << right << bermudanAadRes["div"] << setw(widths[9]) << right
-         << bermudanAadMs << endl;
-    cout << setw(widths[0]) << left << "American (weekly)" << setw(widths[1]) << right << weekly.size() << setw(widths[2]) << right << nPaths
-         << setw(widths[2]) << right << trainingPaths << setw(widths[3]) << right << american << setw(widths[4]) << right << american - european
-         << setw(widths[5]) << right << "-" << setw(widths[6]) << right << "-" << setw(widths[7]) << right << "-" << setw(widths[8]) << right << "-"
-         << setw(widths[9]) << right << americanMs << endl;
-    cout << setw(widths[0]) << left << "American (weekly AAD)" << setw(widths[1]) << right << weekly.size() << setw(widths[2]) << right << nPaths
-         << setw(widths[2]) << right << trainingPaths << setw(widths[3]) << right << americanAad << setw(widths[4]) << right << americanAad - european
-         << setw(widths[5]) << right << aadRes["spot"] << setw(widths[6]) << right << aadRes["vol"] << setw(widths[7]) << right << aadRes["rate"]
-         << setw(widths[8]) << right << aadRes["div"] << setw(widths[9]) << right << aadMs << endl;
-    cout << setw(widths[0]) << left << "American (PDE)" << setw(widths[1]) << right << "continuous" << setw(widths[2]) << right << "-"
-         << setw(widths[2]) << right << "-" << setw(widths[3]) << right << pde << setw(widths[4]) << right << pde - european << setw(widths[5])
-         << right << "-" << setw(widths[6]) << right << "-" << setw(widths[7]) << right << "-" << setw(widths[8]) << right << "-" << setw(widths[9])
-         << right << pdeMs << endl;
-    cout << string(154, '-') << "\n\n";
-    cout << "European MC second order: Gamma=" << europeanAadRes.SecondOrder("spot") << ", Volga=" << europeanAadRes.SecondOrder("vol") << "\n";
-    cout << "\nSimulation diagnostic (" << nPaths << " pricing paths, " << trainingPaths << " training paths, two-date Bermudan):\n"
-         << string(diagnostic.data(), diagnostic.size()) << endl;
+    Examples::Table_ table("American put pricing comparison",
+                           {Examples::LeftCol("Method", 24), Examples::RightCol("Ex dates", 10), Examples::RightCol("Pricing", 9),
+                            Examples::RightCol("Training", 9), Examples::RightCol("Price", 10), Examples::RightCol("Premium", 10),
+                            Examples::RightCol("dP/dS", 10), Examples::RightCol("dP/dV", 10), Examples::RightCol("dP/dR", 10),
+                            Examples::RightCol("dP/dDiv", 10), Examples::RightCol("Time (ms)", 11)});
+    const auto fmt = [](double v) { return Examples::FmtFixed(v, 4); };
+    table.AddRow({"European (closed form)", "-", "-", "-", fmt(european), "-", "-", "-", "-", "-", Examples::FmtMs(europeanMs)});
+    table.AddRow({"European (MC)", "0", std::to_string(nPaths), "-", fmt(europeanMc), "-", "-", "-", "-", "-", Examples::FmtMs(europeanMcMs)});
+    table.AddRow({"European (MC AAD JIT)", "0", std::to_string(nPaths), "-", fmt(termFirst.pv_), "-", fmt(termFirst.result_["spot"]),
+                  fmt(termFirst.result_["vol"]), fmt(termFirst.result_["rate"]), fmt(termFirst.result_["div"]), Examples::FmtMs(termFirst.jitMs_)});
+    table.AddRow({"European (MC AAD + d2)", "0", std::to_string(nPaths), "-", fmt(europeanAad), "-", fmt(europeanAadRes["spot"]),
+                  fmt(europeanAadRes["vol"]), fmt(europeanAadRes["rate"]), fmt(europeanAadRes["div"]), Examples::FmtMs(europeanAadMs)});
+    table.AddRow({"Bermudan (2 dates)", std::to_string(bermudanDates.size()), std::to_string(nPaths), std::to_string(trainingPaths), fmt(bermudan),
+                  fmt(bermudan - european), "-", "-", "-", "-", Examples::FmtMs(bermudanMs)});
+    table.AddRow({"Bermudan (2 dates JIT)", std::to_string(bermudanDates.size()), std::to_string(nPaths), std::to_string(trainingPaths),
+                  fmt(bermudanAad), fmt(bermudanAad - european), fmt(bermudanAadRes["spot"]), fmt(bermudanAadRes["vol"]),
+                  fmt(bermudanAadRes["rate"]), fmt(bermudanAadRes["div"]), Examples::FmtMs(bermFirst.jitMs_)});
+    table.AddRow({"American (78 weekly)", std::to_string(weekly.size()), std::to_string(nPaths), std::to_string(trainingPaths), fmt(american),
+                  fmt(american - european), "-", "-", "-", "-", Examples::FmtMs(americanMs)});
+    table.AddRow({"American (78 weekly JIT)", std::to_string(weekly.size()), std::to_string(nPaths), std::to_string(trainingPaths),
+                  fmt(americanAad), fmt(americanAad - european), fmt(aadRes["spot"]), fmt(aadRes["vol"]), fmt(aadRes["rate"]), fmt(aadRes["div"]),
+                  Examples::FmtMs(weeklyFirst.jitMs_)});
+    table.AddRow({"American (PDE)", "continuous", "-", "-", fmt(pde), fmt(pde - european), "-", "-", "-", "-", Examples::FmtMs(pdeMs)});
+    table.Print(std::cout, true);
 
+    Examples::Table_ secTable("European MC selected second-order risk",
+                              {Examples::LeftCol("Measure", 18), Examples::RightCol("Value", 16)});
+    secTable.AddRow({"Gamma (d2PV/dS2)", ExampleFloat(europeanAadRes.SecondOrder("spot"), 8)});
+    secTable.AddRow({"Volga (d2PV/dV2)", ExampleFloat(europeanAadRes.SecondOrder("vol"), 8)});
+    secTable.Print();
+
+    Examples::PrintFirstOrderComparisonTable({termFirst, bermFirst, weeklyFirst});
     return 0;
 }

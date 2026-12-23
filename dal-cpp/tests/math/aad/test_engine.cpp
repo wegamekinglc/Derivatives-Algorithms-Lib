@@ -259,7 +259,12 @@ TEST(AadEngineTest, TestJitSharedMarketValuesRetainRoundingOrder) {
     space[4].fill(10.0);
     kernel.Prepare(space.data());
     kernel.run_(space.data());
-    ASSERT_EQ(space[kernel.primalPacks_][0], (1.0 + 0.1) - 1.0);
+    // Separate ordered pullbacks (10, 1, -10) differ from merged CSE (0.1) under both FMA and non-FMA rounding.
+    const double orderedNoFma = (1.0 + 0.1) - 1.0;
+    const double orderedFma = std::fma(-10.0, 0.1, std::fma(1.0, 0.1, 10.0 * 0.1));
+    const double actualX = space[kernel.primalPacks_][0];
+    ASSERT_NE(actualX, 0.1);
+    ASSERT_TRUE(actualX == orderedFma || actualX == orderedNoFma);
     ASSERT_EQ(space[kernel.primalPacks_ + 1][0], 1.0);
 }
 
