@@ -1276,7 +1276,8 @@ namespace Dal::AAD::Jit {
                 bool active_ = false, varies_ = false, reverse_ = false, callerPinned_ = false;
             };
             std::vector<Use_> use_;
-            std::vector<Slot_> address_, market_, path_;
+            std::vector<Slot_> address_, market_, path_, fusedMul_;
+            std::vector<bool> fusedSkipped_;
             std::vector<std::uint8_t> freg_;
             size_t count_;
 
@@ -1431,11 +1432,22 @@ namespace Dal::AAD::Jit {
                     PinMarketSlot(g, static_cast<Slot_>(s), pin);
             }
 
-            template <class F_> void PinMarketArgs(const Graph_& g, const Node_& node, const F_& pin) const {
+            template <class F_> void PinFusedMarketArgs(const Graph_& g, const Node_& node, Slot_ m, const F_& pin) const {
+                const auto& mul = g.nodes_[m - g.Inputs()];
+                const Slot_ other = node.left_ == m ? node.right_ : node.left_;
+                for (auto arg : {mul.left_, mul.right_, other})
+                    PinMarketSlot(g, arg, pin);
+            }
+
+            template <class F_> void PinMarketArgs(const Graph_& g, const Node_& node, Slot_ i, const F_& pin) const {
                 if (!g.normals_ || node.op_ == Op_::LOOP_OUT)
                     return;
                 if (node.op_ == Op_::LOOP) {
                     PinLoopMarketArgs(g, g.loopCalls_[node.right_], pin);
+                    return;
+                }
+                if (fusedMul_[i] != NO_SLOT) {
+                    PinFusedMarketArgs(g, node, fusedMul_[i], pin);
                     return;
                 }
                 if (node.op_ == Op_::LOOKUP2D) {
@@ -1456,12 +1468,12 @@ namespace Dal::AAD::Jit {
                 const auto end = g.Slots();
                 for (Slot_ i = static_cast<Slot_>(first); i < end; ++i) {
                     const auto& node = g.nodes_[i - first];
-                    if (!last[i] || (node.op_ == Op_::CONSTANT && !use_[i].callerPinned_))
+                    if (!last[i] || fusedSkipped_[i] || (node.op_ == Op_::CONSTANT && !use_[i].callerPinned_))
                         continue;
                     if (ShouldPlaceInPath(g, i, forceAllPath)) {
                         path_.push_back(i);
                         if (!forceAllPath)
-                            PinMarketArgs(g, node, pin);
+                            PinMarketArgs(g, node, i, pin);
                     } else {
                         market_.push_back(i);
                     }
@@ -1515,6 +1527,36 @@ namespace Dal::AAD::Jit {
                     visit(s);
             }
 
+            void ReleaseFused(const Graph_& g,
+                              const Node_& node,
+                              Slot_ i,
+                              size_t first,
+                              const Slots_& last,
+                              Slots_* available,
+                              std::vector<std::uint8_t>* freeRegs) const {
+                const Slot_ m = fusedMul_[i];
+                const auto& mul = g.nodes_[m - first];
+                const Slot_ other = node.left_ == m ? node.right_ : node.left_;
+                ReleaseSlot(mul.left_, i, first, last, available, freeRegs);
+                if (mul.right_ != mul.left_)
+                    ReleaseSlot(mul.right_, i, first, last, available, freeRegs);
+                if (other != mul.left_ && other != mul.right_)
+                    ReleaseSlot(other, i, first, last, available, freeRegs);
+            }
+
+            void ReleaseDirectOperands(const Node_& node,
+                                       Slot_ i,
+                                       size_t first,
+                                       const Slots_& last,
+                                       Slots_* available,
+                                       std::vector<std::uint8_t>* freeRegs) const {
+                ReleaseSlot(node.left_, i, first, last, available, freeRegs);
+                if (node.right_ != node.left_)
+                    ReleaseSlot(node.right_, i, first, last, available, freeRegs);
+                if (node.op_ != Op_::LOOKUP2D && node.third_ != node.left_ && node.third_ != node.right_)
+                    ReleaseSlot(node.third_, i, first, last, available, freeRegs);
+            }
+
             void Release(const Graph_& g,
                          const Node_& node,
                          Slot_ i,
@@ -1528,17 +1570,11 @@ namespace Dal::AAD::Jit {
                 }
                 if (node.op_ == Op_::LOOP_OUT)
                     return;
-                if (node.op_ == Op_::LOOKUP2D) {
-                    ReleaseSlot(node.left_, i, first, last, available, freeRegs);
-                    if (node.right_ != node.left_)
-                        ReleaseSlot(node.right_, i, first, last, available, freeRegs);
+                if (fusedMul_[i] != NO_SLOT) {
+                    ReleaseFused(g, node, i, first, last, available, freeRegs);
                     return;
                 }
-                ReleaseSlot(node.left_, i, first, last, available, freeRegs);
-                if (node.right_ != node.left_)
-                    ReleaseSlot(node.right_, i, first, last, available, freeRegs);
-                if (node.third_ != node.left_ && node.third_ != node.right_)
-                    ReleaseSlot(node.third_, i, first, last, available, freeRegs);
+                ReleaseDirectOperands(node, i, first, last, available, freeRegs);
             }
 
             Slot_ Allocate(Slots_* available) {
@@ -1559,7 +1595,7 @@ namespace Dal::AAD::Jit {
                     const auto i = market_[pos];
                     Release(g, g.nodes_[i - first], i, first, last, available, freeRegs);
                     // Share permanent market value slots while preserving separate ordered reverse pullbacks.
-                    if (last[i] == end && ReuseMarket(g, &pinned, i))
+                    if (fusedMul_[i] == NO_SLOT && last[i] == end && ReuseMarket(g, &pinned, i))
                         continue;
                     market_[kept++] = i;
                     if (pos + 1 < market_.size() && last[i] == market_[pos + 1])
@@ -1603,37 +1639,80 @@ namespace Dal::AAD::Jit {
                 AssignPath(g, last, &available, &freeRegs);
             }
 
-            void MarkSingleOperand(Slot_ arg, size_t i, Slots_* last) {
+            void MarkSingleOperand(Slot_ arg, size_t i, Slots_* last, std::vector<std::uint16_t>* useCount) {
                 if (arg == NO_SLOT)
                     return;
+                ++(*useCount)[arg];
                 if (!(*last)[arg])
                     (*last)[arg] = static_cast<Slot_>(i);
                 if (use_[i].reverse_ && Active(arg))
                     use_[arg].reverse_ = true;
             }
 
-            void MarkOperands(const Graph_& g, const Node_& node, size_t i, Slots_* last) {
+            void MarkLoopOperands(const LoopCall_& call, size_t i, Slots_* last, std::vector<std::uint16_t>* useCount) {
+                for (const size_t s : call.invariants_)
+                    MarkSingleOperand(static_cast<Slot_>(s), i, last, useCount);
+                for (const size_t s : call.initCarries_)
+                    MarkSingleOperand(static_cast<Slot_>(s), i, last, useCount);
+                for (const size_t s : call.stepInputs_)
+                    MarkSingleOperand(static_cast<Slot_>(s), i, last, useCount);
+            }
+
+            void MarkOperands(const Graph_& g, const Node_& node, size_t i, Slots_* last, std::vector<std::uint16_t>* useCount) {
                 if (node.op_ == Op_::LOOP) {
-                    const auto& call = g.loopCalls_[node.right_];
-                    for (const size_t s : call.invariants_)
-                        MarkSingleOperand(static_cast<Slot_>(s), i, last);
-                    for (const size_t s : call.initCarries_)
-                        MarkSingleOperand(static_cast<Slot_>(s), i, last);
-                    for (const size_t s : call.stepInputs_)
-                        MarkSingleOperand(static_cast<Slot_>(s), i, last);
+                    MarkLoopOperands(g.loopCalls_[node.right_], i, last, useCount);
                     return;
                 }
                 if (node.op_ == Op_::LOOP_OUT) {
-                    MarkSingleOperand(node.left_, i, last);
+                    MarkSingleOperand(node.left_, i, last, useCount);
                     return;
                 }
                 if (node.op_ == Op_::LOOKUP2D) {
-                    MarkSingleOperand(node.left_, i, last);
-                    MarkSingleOperand(node.right_, i, last);
+                    MarkSingleOperand(node.left_, i, last, useCount);
+                    MarkSingleOperand(node.right_, i, last, useCount);
                     return;
                 }
                 for (auto arg : {node.left_, node.right_, node.third_})
-                    MarkSingleOperand(arg, i, last);
+                    MarkSingleOperand(arg, i, last, useCount);
+            }
+
+            [[nodiscard]] bool CanFuseMul(const Graph_& g,
+                                          Slot_ m,
+                                          Slot_ i,
+                                          bool forceAllPath,
+                                          const std::vector<std::uint16_t>& useCount,
+                                          const Slots_& last) const {
+                const size_t first = g.Inputs();
+                return m >= first && g.nodes_[m - first].op_ == Op_::MUL && useCount[m] == 1 && last[m] == i && !use_[m].callerPinned_ &&
+                       ShouldPlaceInPath(g, m, forceAllPath) == ShouldPlaceInPath(g, i, forceAllPath);
+            }
+
+            [[nodiscard]] Slot_ FindFusableMul(const Graph_& g,
+                                               const Node_& node,
+                                               Slot_ i,
+                                               bool forceAllPath,
+                                               const std::vector<std::uint16_t>& useCount,
+                                               const Slots_& last) const {
+                if (!last[i] || (node.op_ != Op_::ADD && node.op_ != Op_::SUB) || node.left_ == node.right_)
+                    return NO_SLOT;
+                if (CanFuseMul(g, node.right_, i, forceAllPath, useCount, last))
+                    return node.right_;
+                return CanFuseMul(g, node.left_, i, forceAllPath, useCount, last) ? node.left_ : NO_SLOT;
+            }
+
+            void PlanFmaFusion(const Graph_& g, const std::vector<std::uint16_t>& useCount, bool forceAllPath, Slots_* last) {
+                const size_t first = g.Inputs();
+                const auto end = static_cast<Slot_>(g.Slots());
+                for (Slot_ i = static_cast<Slot_>(first); i < end; ++i) {
+                    const Slot_ m = FindFusableMul(g, g.nodes_[i - first], i, forceAllPath, useCount, *last);
+                    if (m == NO_SLOT)
+                        continue;
+                    const auto& mul = g.nodes_[m - first];
+                    (*last)[mul.left_] = std::max((*last)[mul.left_], i);
+                    (*last)[mul.right_] = std::max((*last)[mul.right_], i);
+                    fusedMul_[i] = m;
+                    fusedSkipped_[m] = true;
+                }
             }
 
             void InitBindAndLoopPins(const Graph_& g, bool forceAllPath, Slots_* last) {
@@ -1659,11 +1738,13 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            Primals_(const Graph_& g, Guards_* guards, bool forceAllPath = false)
-                : use_(g.Slots()), address_(g.Slots(), NO_SLOT), freg_(g.Slots(), NO_REG), count_(g.Inputs()) {
+            Primals_(const Graph_& g, Guards_* guards, bool forceAllPath = false, bool enableFma = false)
+                : use_(g.Slots()), address_(g.Slots(), NO_SLOT), fusedMul_(g.Slots(), NO_SLOT), fusedSkipped_(g.Slots(), false),
+                  freg_(g.Slots(), NO_REG), count_(g.Inputs()) {
                 const size_t first = g.Inputs();
                 const auto end = static_cast<Slot_>(g.Slots());
                 std::vector<Slot_> last(end, 0);
+                std::vector<std::uint16_t> useCount(end, 0);
                 InitBindAndLoopPins(g, forceAllPath, &last);
                 const auto pinCaller = [&](size_t slot) {
                     Admit(slot < end, "Invalid JIT output");
@@ -1685,10 +1766,12 @@ namespace Dal::AAD::Jit {
                     const auto& node = g.nodes_[i - first];
                     if (!last[i] || node.op_ == Op_::CONSTANT)
                         continue;
-                    MarkOperands(g, node, i, &last);
+                    MarkOperands(g, node, i, &last, &useCount);
                     if (use_[i].reverse_)
                         PinReverse(g, i, node, pin);
                 }
+                if (enableFma)
+                    PlanFmaFusion(g, useCount, forceAllPath, &last);
                 Partition(g, last, forceAllPath, pin);
                 Assign(g, last);
                 guards->Visit([&](size_t& slot) { slot = address_[slot]; });
@@ -1725,6 +1808,7 @@ namespace Dal::AAD::Jit {
             };
 
             size_t primalPacks_ = 0, payoff_ = 0, activeInputs_ = 0;
+            bool fma_ = false;
             std::vector<size_t> outputs_;
             std::vector<size_t> outputSeeds_;
             Guards_ guards_;
@@ -2054,6 +2138,109 @@ namespace Dal::AAD::Jit {
                 ForwardBinaryPair(node.op_, l, r, dst, g, plan, ymm0Node, streamNormals);
             }
 
+            enum class FmaKind_ : std::uint8_t { ADD, SUB, NMADD };
+
+            template <class Op3_> void EmitFma213(FmaKind_ kind, const Xbyak::Ymm& dst, const Xbyak::Ymm& mul, const Op3_& addend) {
+                if (kind == FmaKind_::ADD)
+                    vfmadd213pd(dst, mul, addend);
+                else if (kind == FmaKind_::SUB)
+                    vfmsub213pd(dst, mul, addend);
+                else
+                    vfnmadd213pd(dst, mul, addend);
+            }
+
+            template <class Op2_> void EmitFma231(FmaKind_ kind, const Xbyak::Ymm& dst, const Xbyak::Ymm& factor1, const Op2_& factor2) {
+                if (kind == FmaKind_::ADD)
+                    vfmadd231pd(dst, factor1, factor2);
+                else if (kind == FmaKind_::SUB)
+                    vfmsub231pd(dst, factor1, factor2);
+                else
+                    vfnmadd231pd(dst, factor1, factor2);
+            }
+
+            Xbyak::Ymm LoadFmaReg(
+                Slot_ s, const Xbyak::Ymm& fb, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals) {
+                if (plan.freg_[s] != Primals_::NO_REG)
+                    return FReg(plan.freg_[s]);
+                if (s == ymm0Node)
+                    return ymm3;
+                LoadOperandInto(fb, s, g, plan, NO_OPERAND, streamNormals);
+                return fb;
+            }
+
+            void EmitFmaAliased(FmaKind_ kind,
+                                Slot_ otherMul,
+                                Slot_ addend,
+                                const Xbyak::Ymm& dst,
+                                const Graph_& g,
+                                const Primals_& plan,
+                                size_t ymm0Node,
+                                bool streamNormals) {
+                const Xbyak::Ymm regMul = LoadFmaReg(otherMul, ymm1, g, plan, ymm0Node, streamNormals);
+                if (!InReg(addend, plan, ymm0Node) && !IsNonMemPrimal(g, plan, addend)) {
+                    EmitFma213(kind, dst, regMul, PrimalAddress(addend, g, plan, streamNormals));
+                    return;
+                }
+                const Xbyak::Ymm regC = LoadFmaReg(addend, ymm2, g, plan, ymm0Node, streamNormals);
+                EmitFma213(kind, dst, regMul, regC);
+            }
+
+            void StashYmm0IfNeeded(Slot_ a, Slot_ b, Slot_ c, const Primals_& plan, size_t ymm0Node) {
+                if (ymm0Node == NO_OPERAND)
+                    return;
+                for (const Slot_ s : {a, b, c})
+                    if (s == ymm0Node && plan.freg_[s] == Primals_::NO_REG) {
+                        vmovapd(ymm3, ymm0);
+                        return;
+                    }
+            }
+
+            void EmitFmaUnaliased(FmaKind_ kind,
+                                  Slot_ a,
+                                  Slot_ b,
+                                  Slot_ c,
+                                  const Xbyak::Ymm& dst,
+                                  const Graph_& g,
+                                  const Primals_& plan,
+                                  size_t ymm0Node,
+                                  bool streamNormals) {
+                const Xbyak::Ymm regC = LoadFmaReg(c, dst, g, plan, ymm0Node, streamNormals);
+                if (regC != dst)
+                    vmovapd(dst, regC);
+                const Xbyak::Ymm regA = LoadFmaReg(a, ymm1, g, plan, ymm0Node, streamNormals);
+                if (!InReg(b, plan, ymm0Node) && !IsNonMemPrimal(g, plan, b)) {
+                    EmitFma231(kind, dst, regA, PrimalAddress(b, g, plan, streamNormals));
+                    return;
+                }
+                const Xbyak::Ymm regB = LoadFmaReg(b, ymm2, g, plan, ymm0Node, streamNormals);
+                EmitFma231(kind, dst, regA, regB);
+            }
+
+            void ForwardFma(size_t output,
+                            const Node_& node,
+                            const Xbyak::Ymm& dst,
+                            const Graph_& g,
+                            const Primals_& plan,
+                            size_t ymm0Node,
+                            bool streamNormals) {
+                const Slot_ m = plan.fusedMul_[output];
+                const auto& mul = g.nodes_[m - g.Inputs()];
+                const bool mulOnLeft = node.left_ == m;
+                const Slot_ a = mul.left_, b = mul.right_, c = mulOnLeft ? node.right_ : node.left_;
+                const FmaKind_ kind =
+                    node.op_ == Op_::ADD ? FmaKind_::ADD : (mulOnLeft ? FmaKind_::SUB : FmaKind_::NMADD);
+                StashYmm0IfNeeded(a, b, c, plan, ymm0Node);
+                if (plan.freg_[a] != Primals_::NO_REG && FReg(plan.freg_[a]) == dst) {
+                    EmitFmaAliased(kind, b, c, dst, g, plan, ymm0Node, streamNormals);
+                    return;
+                }
+                if (plan.freg_[b] != Primals_::NO_REG && FReg(plan.freg_[b]) == dst) {
+                    EmitFmaAliased(kind, a, c, dst, g, plan, ymm0Node, streamNormals);
+                    return;
+                }
+                EmitFmaUnaliased(kind, a, b, c, dst, g, plan, ymm0Node, streamNormals);
+            }
+
             static std::vector<int> UsedForwardRegs(const Primals_& plan) {
                 std::array<bool, Primals_::FREG_COUNT> used{};
                 for (const std::uint8_t r : plan.freg_)
@@ -2155,9 +2342,17 @@ namespace Dal::AAD::Jit {
                                         reinterpret_cast<std::uintptr_t>(&EvalLookup2DForward), UsedForwardRegs(plan), dst);
             }
 
-            void ForwardValue(
-                const Node_& node, const Xbyak::Ymm& dst, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals, bool toFReg) {
-                if (node.op_ == Op_::CONSTANT)
+            void ForwardValue(size_t output,
+                              const Node_& node,
+                              const Xbyak::Ymm& dst,
+                              const Graph_& g,
+                              const Primals_& plan,
+                              size_t ymm0Node,
+                              bool streamNormals,
+                              bool toFReg) {
+                if (plan.fusedMul_[output] != NO_SLOT)
+                    ForwardFma(output, node, dst, g, plan, ymm0Node, streamNormals);
+                else if (node.op_ == Op_::CONSTANT)
                     vbroadcastsd(dst, ptr[rip + ConstLabel(node.literal_)]);
                 else if (node.op_ == Op_::LOOKUP2D)
                     ForwardLookup2D(node, dst, g, plan, ymm0Node, streamNormals);
@@ -2272,7 +2467,7 @@ namespace Dal::AAD::Jit {
                 }
                 const bool toFReg = plan.freg_[output] != Primals_::NO_REG;
                 const Xbyak::Ymm dst = toFReg ? FReg(plan.freg_[output]) : ymm0;
-                ForwardValue(node, dst, g, plan, *ymm0Node, streamNormals, toFReg);
+                ForwardValue(output, node, dst, g, plan, *ymm0Node, streamNormals, toFReg);
                 if (plan.address_[output] != NO_SLOT)
                     vmovapd(NodePrimalAddress(plan.address_[output]), dst);
                 const bool keepsYmm0 = dst == ymm0 || IsStubUnaryOp(node.op_) || IsStubBinaryOp(node.op_);
@@ -2379,6 +2574,35 @@ namespace Dal::AAD::Jit {
                     vmovapd(AdjointSlot(address), ymm1);
             }
 
+            template <class Op2_> void EmitFmaAccumulate(Slot_ address, const Xbyak::Ymm& factor1, const Op2_& factor2, bool subtract) {
+                const FmaKind_ kind = subtract ? FmaKind_::NMADD : FmaKind_::ADD;
+                if (address < Scratch_::REGISTERS) {
+                    EmitFma231(kind, Register(address), factor1, factor2);
+                    return;
+                }
+                vmovapd(ymm1, AdjointSlot(address));
+                EmitFma231(kind, ymm1, factor1, factor2);
+                vmovapd(AdjointSlot(address), ymm1);
+            }
+
+            void StoreDualDivLeft(Slot_ target, const Graph_& graph, Scratch_* scratch) {
+                auto& addr = scratch->addresses_[target];
+                const bool acc = addr != NO_SLOT;
+                if (!acc)
+                    addr = scratch->Allocate(target, graph.active_);
+                if (addr < Scratch_::REGISTERS) {
+                    if (acc)
+                        vaddpd(Register(addr), Register(addr), ymm2);
+                    else
+                        vmovapd(Register(addr), ymm2);
+                } else if (acc) {
+                    vaddpd(ymm1, ymm2, AdjointSlot(addr));
+                    vmovapd(AdjointSlot(addr), ymm1);
+                } else {
+                    vmovapd(AdjointSlot(addr), ymm2);
+                }
+            }
+
             void ReverseDualDiv(size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Scratch_* scratch) {
                 if (IsNonMemPrimal(graph, plan, node.right_)) {
                     LoadPrimal(ymm1, node.right_, graph, plan, streamNormals);
@@ -2386,28 +2610,14 @@ namespace Dal::AAD::Jit {
                 } else {
                     vdivpd(ymm2, ymm0, PrimalAddress(node.right_, graph, plan, streamNormals));
                 }
-                {
-                    auto& addr = scratch->addresses_[node.left_];
-                    const bool acc = addr != NO_SLOT;
-                    if (!acc)
-                        addr = scratch->Allocate(node.left_, graph.active_);
-                    if (addr < Scratch_::REGISTERS) {
-                        if (acc)
-                            vaddpd(Register(addr), Register(addr), ymm2);
-                        else
-                            vmovapd(Register(addr), ymm2);
-                    } else if (acc) {
-                        vaddpd(ymm1, ymm2, AdjointSlot(addr));
-                        vmovapd(AdjointSlot(addr), ymm1);
-                    } else {
-                        vmovapd(AdjointSlot(addr), ymm2);
-                    }
-                }
-                {
-                    auto& addr = scratch->addresses_[node.right_];
-                    const bool acc = addr != NO_SLOT;
-                    if (!acc)
-                        addr = scratch->Allocate(node.right_, graph.active_);
+                StoreDualDivLeft(node.left_, graph, scratch);
+                auto& addr = scratch->addresses_[node.right_];
+                const bool acc = addr != NO_SLOT;
+                if (!acc)
+                    addr = scratch->Allocate(node.right_, graph.active_);
+                if (fma_ && acc) {
+                    EmitFmaAccumulate(addr, ymm2, NodePrimalAddress(plan.address_[output]), true);
+                } else {
                     vmulpd(ymm1, ymm2, NodePrimalAddress(plan.address_[output]));
                     StoreSubtracted(addr, ymm1, acc);
                 }
@@ -2632,8 +2842,87 @@ namespace Dal::AAD::Jit {
 
             static bool IsAdditiveReverse(Op_ op, bool right) { return op == Op_::ADD || (op == Op_::SUB && !right); }
 
-            bool TryFastReverseOperand(
+            bool TryFastReverseFmaSpecial(
+                size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Slot_ address) {
+                if (node.op_ == Op_::NCDF) {
+                    LoadPrimal(ymm2, node.left_, graph, plan, streamNormals);
+                    CallReverseUnaryStub(Op_::NPDF, ymm2, ymm2);
+                    EmitFmaAccumulate(address, ymm0, ymm2, false);
+                    return true;
+                }
+                if (node.op_ == Op_::NPDF) {
+                    LoadPrimal(ymm2, node.left_, graph, plan, streamNormals);
+                    vmulpd(ymm2, ymm2, NodePrimalAddress(plan.address_[output]));
+                    EmitFmaAccumulate(address, ymm0, ymm2, true);
+                    return true;
+                }
+                if (node.op_ == Op_::ERFC) {
+                    LoadPrimal(ymm2, node.left_, graph, plan, streamNormals);
+                    vmulpd(ymm2, ymm2, ymm2);
+                    vxorpd(ymm1, ymm1, ymm1);
+                    vsubpd(ymm2, ymm1, ymm2);
+                    CallReverseUnaryStub(Op_::EXP, ymm2, ymm2);
+                    vbroadcastsd(ymm1, ptr[rip + ConstLabel(NEG_TWO_OVER_SQRT_PI)]);
+                    vmulpd(ymm2, ymm2, ymm1);
+                    EmitFmaAccumulate(address, ymm0, ymm2, false);
+                    return true;
+                }
+                return false;
+            }
+
+            bool TryFastReverseFma(size_t output,
+                                   const Node_& node,
+                                   const Graph_& graph,
+                                   const Primals_& plan,
+                                   bool right,
+                                   bool streamNormals,
+                                   Slot_ address,
+                                   bool accumulate) {
+                if (!fma_ || !accumulate)
+                    return false;
+                if (node.op_ == Op_::MUL) {
+                    const Slot_ other = right ? node.left_ : node.right_;
+                    if (IsNonMemPrimal(graph, plan, other)) {
+                        LoadPrimal(ymm2, other, graph, plan, streamNormals);
+                        EmitFmaAccumulate(address, ymm0, ymm2, false);
+                    } else {
+                        EmitFmaAccumulate(address, ymm0, PrimalAddress(other, graph, plan, streamNormals), false);
+                    }
+                    return true;
+                }
+                if (node.op_ == Op_::EXP) {
+                    EmitFmaAccumulate(address, ymm0, NodePrimalAddress(plan.address_[output]), false);
+                    return true;
+                }
+                if (node.op_ == Op_::DIV && right) {
+                    if (Primals_::IsReciprocal(graph, node))
+                        vmulpd(ymm2, ymm0, NodePrimalAddress(plan.address_[output]));
+                    else
+                        PartialDivBy(node.right_, graph, plan, streamNormals, ymm2);
+                    EmitFmaAccumulate(address, ymm2, NodePrimalAddress(plan.address_[output]), true);
+                    return true;
+                }
+                return TryFastReverseFmaSpecial(output, node, graph, plan, streamNormals, address);
+            }
+
+            bool TryFastReverseReciprocal(
                 size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, bool right, Slot_ address, bool accumulate) {
+                if (!right || !Primals_::IsReciprocal(graph, node))
+                    return false;
+                vmulpd(ymm1, ymm0, NodePrimalAddress(plan.address_[output]));
+                vmulpd(ymm1, ymm1, NodePrimalAddress(plan.address_[output]));
+                StoreSubtracted(address, ymm1, accumulate);
+                return true;
+            }
+
+            bool TryFastReverseOperand(size_t output,
+                                       const Node_& node,
+                                       const Graph_& graph,
+                                       const Primals_& plan,
+                                       bool right,
+                                       bool streamNormals,
+                                       Slot_ address,
+                                       bool accumulate) {
                 if (accumulate && IsAdditiveReverse(node.op_, right)) {
                     AccumulateAdd(address);
                     return true;
@@ -2642,13 +2931,8 @@ namespace Dal::AAD::Jit {
                     StoreSubtracted(address, ymm0, accumulate);
                     return true;
                 }
-                if (right && Primals_::IsReciprocal(graph, node)) {
-                    vmulpd(ymm1, ymm0, NodePrimalAddress(plan.address_[output]));
-                    vmulpd(ymm1, ymm1, NodePrimalAddress(plan.address_[output]));
-                    StoreSubtracted(address, ymm1, accumulate);
-                    return true;
-                }
-                return false;
+                return TryFastReverseFma(output, node, graph, plan, right, streamNormals, address, accumulate) ||
+                       TryFastReverseReciprocal(output, node, graph, plan, right, address, accumulate);
             }
 
             void ReverseOperand(
@@ -2660,7 +2944,7 @@ namespace Dal::AAD::Jit {
                 const bool accumulate = address != NO_SLOT;
                 if (!accumulate)
                     address = scratch->Allocate(target, graph.active_);
-                if (TryFastReverseOperand(output, node, graph, plan, right, address, accumulate))
+                if (TryFastReverseOperand(output, node, graph, plan, right, streamNormals, address, accumulate))
                     return;
                 const auto part = PartialRegister(accumulate, address);
                 Partial(output, node, graph, plan, right, streamNormals, part);
@@ -3444,7 +3728,7 @@ namespace Dal::AAD::Jit {
                     cb.bodyActive_ = lb.body_.active_;
                     cb.needsOuter_ = lb.stepInputs_ > 0 || !lb.body_.tables_.empty();
                     cb.guards_ = lb.body_.guards_;
-                    const Primals_ bPlan(lb.body_, &cb.guards_, true);
+                    const Primals_ bPlan(lb.body_, &cb.guards_, true, fma_);
                     cb.framePacks_ = lb.carries_ + (bPlan.count_ - lb.body_.Inputs());
                     cb.adjPacks_ = lb.body_.active_ + lb.carries_;
                     loopMode_ = {true,          lb.invariants_,    lb.stepInputs_,   lb.carries_,        lb.stepParams_,
@@ -3776,12 +4060,12 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            explicit Code_(const Graph_& raw) : CodeGenerator(4096, Xbyak::AutoGrow) {
+            explicit Code_(const Graph_& raw) : CodeGenerator(4096, Xbyak::AutoGrow), fma_(HasFma()) {
                 const Graph_ graph = Simplify(raw);
                 guards_ = graph.guards_;
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
-                const Primals_ plan(graph, &guards_);
+                const Primals_ plan(graph, &guards_, false, fma_);
                 activeInputs_ = graph.active_;
                 InitLookupTables(graph);
                 EmitPrepareEntry(graph, plan);

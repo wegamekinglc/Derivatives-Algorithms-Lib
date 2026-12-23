@@ -1024,6 +1024,97 @@ TEST(JitRecordTest, TestLoopBlockGuardsTriggerExactFailureReason) {
 }
 
 namespace {
+    template <class T_> T_ EvalFmaStressExpr(const std::vector<T_>& x, const std::vector<T_>& z) {
+        // Exercises forward FMA forms (a*b+c, c+a*b, a*b-c, c-a*b, a*a+c, a*b+a) and
+        // reverse FMA accumulation across MUL, EXP, DIV (dual + reciprocal), NCDF, NPDF, ERFC
+        // with 16 active inputs (> 13 scratch registers) to cover both register and memory adjoints.
+        T_ acc = x[0] * x[1] + x[2];
+        for (size_t i = 0; i < 14; ++i)
+            acc = acc + x[i] * x[i + 1] - x[i + 2] * z[i % z.size()];
+        const T_ sq = x[0] * x[0] + x[3];
+        const T_ aliased = x[4] * x[5] + x[4];
+        const T_ sub1 = x[6] * x[7] - x[8];
+        const T_ sub2 = x[9] - x[10] * x[11];
+        const T_ expTerm = Dal::exp(0.1 * x[0] + 0.05 * z[0]) + Dal::exp(0.1 * x[0] - 0.03 * z[1]);
+        const T_ denom = x[12] * x[12] + 1.5;
+        const T_ divDual = (x[13] + 2.0) / denom + (x[14] + 1.0) / denom;
+        const T_ recip = T_(1.0) / (x[15] * x[15] + 2.0) + T_(1.0) / (x[15] * x[15] + 3.0);
+        const T_ spec = Dal::NCDF(0.2 * x[1] + 0.1 * z[2]) + Dal::NPDF(0.2 * x[1] - 0.1 * z[3]) + Dal::erfc(0.15 * x[2] + 0.05 * z[0]);
+        return acc + sq + aliased + sub1 + sub2 + expTerm + divDual + recip + spec;
+    }
+    Jit::Graph_ BuildFmaStressGraph(const std::vector<double>& x, size_t nNorm) {
+        Jit::RecordScope_ scope;
+        std::vector<Jit::RecordNumber_> rx, rz;
+        rx.reserve(x.size());
+        rz.reserve(nNorm);
+        for (const double v : x)
+            rx.push_back(scope.MarkInput(v));
+        for (size_t i = 0; i < nNorm; ++i)
+            rz.push_back(scope.MarkInputNoDiff(0.0));
+        scope.MarkOutput(EvalFmaStressExpr(rx, rz));
+        return scope.BuildGraph();
+    }
+
+    void FillFmaStressNormals(size_t nNorm, std::vector<Jit::Pack_>* normals, std::array<std::vector<double>, 4>* laneZ) {
+        normals->assign(nNorm, Jit::Pack_{});
+        for (size_t lane = 0; lane < 4; ++lane) {
+            (*laneZ)[lane].resize(nNorm);
+            for (size_t k = 0; k < nNorm; ++k) {
+                const double val = 0.15 * std::sin(0.7 * static_cast<double>(k + 1) + 1.1 * static_cast<double>(lane));
+                (*normals)[k][lane] = val;
+                (*laneZ)[lane][k] = val;
+            }
+        }
+    }
+
+    void VerifyFmaStressLane(size_t lane,
+                             const std::vector<double>& x,
+                             const std::vector<double>& z,
+                             double actualValue,
+                             const Jit::Pack_* adjoints) {
+        const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) {
+            std::vector<AAD::Number_> zn;
+            zn.reserve(z.size());
+            for (const double v : z)
+                zn.emplace_back(v);
+            return EvalFmaStressExpr(in, zn);
+        });
+        ASSERT_NEAR(actualValue, ref.value_, 1e-11) << lane;
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(adjoints[i][lane], ref.grad_[i], std::max(1e-11, 1e-11 * std::abs(ref.grad_[i])))
+                << "lane=" << lane << " i=" << i;
+    }
+} // namespace
+
+TEST(JitRecordTest, TestForwardAndReverseFmaFusionMatchesAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t N_ACT = 16;
+    constexpr size_t N_NORM = 4;
+    std::vector<double> x(N_ACT);
+    for (size_t i = 0; i < N_ACT; ++i)
+        x[i] = 0.4 + 0.11 * static_cast<double>(i);
+
+    const auto kernel = Jit::Compile(BuildFmaStressGraph(x, N_NORM));
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (size_t i = 0; i < N_ACT; ++i)
+        space[i].fill(x[i]);
+    std::vector<Jit::Pack_> normals;
+    std::array<std::vector<double>, 4> laneZ;
+    FillFmaStressNormals(N_NORM, &normals, &laneZ);
+
+    kernel.Prepare(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.primalPacks_ + N_ACT].fill(1.0);
+    Jit::Pack_ acc{};
+    acc.fill(0.0);
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &acc), 0U);
+
+    for (size_t lane = 0; lane < 4; ++lane)
+        ASSERT_NO_FATAL_FAILURE(VerifyFmaStressLane(lane, x, laneZ[lane], acc[lane], space.data() + kernel.primalPacks_));
+}
+
+namespace {
     AadEval_ EvalStepInputLoopAad(const std::vector<double>& inputs, const std::vector<double>& z, size_t steps) {
         return EvalWithAad(inputs, [&](const std::vector<AAD::Number_>& x) {
             const AAD::Number_ scale = x[0] * x[1] + 0.25;
