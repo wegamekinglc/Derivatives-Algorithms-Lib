@@ -13,13 +13,16 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def load_tool(relative):
-    spec = importlib.util.spec_from_file_location("pde_risk_contract", ROOT / relative)
+    source = ROOT / relative
+    spec = importlib.util.spec_from_file_location("pde_risk_contract", source)
     module = importlib.util.module_from_spec(spec)
-    with mock.patch.object(sys, "path", [str(ROOT / ".github/scripts"), *sys.path]), mock.patch.dict(sys.modules, {
+    with mock.patch.object(sys, "path", [str(source.parent), *sys.path]), mock.patch.dict(sys.modules, {
         "dal": types.ModuleType("dal"),
         "_dal_pde_risk_test": types.ModuleType("_dal_pde_risk_test"),
-        "float_format": types.SimpleNamespace(format_float=str),
     }):
+        # Cached modules would take precedence over the example's sibling helpers.
+        sys.modules.pop("float_format", None)
+        sys.modules.pop("table_format", None)
         spec.loader.exec_module(module)
     return module
 
@@ -30,8 +33,8 @@ class RuntimeChecksTest(unittest.TestCase):
         row = types.SimpleNamespace(status="AVAILABLE", value=None, risk_id="Gamma", unit="unit")
         result = types.SimpleNamespace(status="PARTIAL", method="method", price_available=True, price=1.0, risks=[row])
         with contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(RuntimeError):
-                example.display("invalid", result)
+            with self.assertRaisesRegex(RuntimeError, "^availability/value mismatch: Gamma$"):
+                example.display("invalid", result, elapsed_ms=0.0)
 
     def test_projection_drift_is_rejected_in_optimized_python(self):
         projection = load_tool("dal-python/benchmarks/pde_risk_projection.py")
