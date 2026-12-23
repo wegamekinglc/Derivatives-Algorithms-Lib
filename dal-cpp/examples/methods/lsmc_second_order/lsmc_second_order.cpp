@@ -1,12 +1,14 @@
 #include <algorithm>
-#include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
 
+#include <dal/math/aad/engine.hpp>
 #include <dal/model/gsrdata.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/script/simulation.hpp>
 
+#include "../../exampletable.hpp"
 #include "../../mccomparison.hpp"
 
 using namespace Dal;
@@ -28,7 +30,9 @@ namespace {
               double width,
               const Vector_<String_>& axes,
               bool secondOrder,
-              bool profile) {
+              bool profile,
+              std::vector<Examples::FirstOrderComparison_>* comparisons,
+              std::vector<Examples::PerfRow_>* perf) {
         ScriptValuationSettings_ valuation;
         valuation.evaluationDate_ = today;
         MonteCarloSettings_ settings;
@@ -36,45 +40,56 @@ namespace {
         settings.compiled_ = true;
         settings.smooth_ = width;
         settings.lsmcTrainingPaths_ = 4096;
+        constexpr size_t PATHS = 4096;
+        if (!profile)
+            comparisons->push_back(Examples::MeasureFirstOrder(label, product, model, PATHS, valuation, settings));
         if (secondOrder)
             settings.secondOrderInputs_ = axes;
-        constexpr size_t PATHS = 4096;
-        if (!profile && !secondOrder)
-            Examples::CompareFirstOrder(label, product, model, PATHS, valuation, settings);
         AAD::ProfilingData_ measurements;
-        const auto result = [&] {
-            if (profile) {
-                const AAD::ProfilingScope_ measure(&measurements);
+        const auto [result, evalMs] = Examples::TimedMedian(
+            [&] {
+                if (profile) {
+                    const AAD::ProfilingScope_ measure(&measurements);
+                    return MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
+                }
                 return MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
-            }
-            return MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
-        }();
-        std::cout << label << "   PV " << std::setprecision(12) << result.aggregated_ / PATHS << '\n';
-        std::cout << std::left << std::setw(26) << "Risk coordinate" << std::right << std::setw(18) << "First derivative" << std::setw(20)
-                  << "Second derivative" << '\n'
-                  << std::string(64, '-') << '\n';
-        for (const auto& axis : axes) {
-            std::cout << std::left << std::setw(26) << axis << std::right << std::setw(18) << result[axis];
-            if (secondOrder)
-                std::cout << std::setw(20) << result.SecondOrder(axis);
-            std::cout << '\n';
-        }
+            },
+            profile ? 0 : 1, profile ? 1 : 3);
+        const double pv = result.aggregated_ / static_cast<double>(PATHS);
+        Examples::Table_ table(std::string(label) + "  (PV=" + ExampleFloat(pv, 8) + ", " + std::to_string(PATHS) + " paths)",
+                               {Examples::LeftCol("Risk coordinate", 26), Examples::RightCol("First derivative", 18),
+                                Examples::RightCol("Second derivative", 18)});
+        for (const auto& axis : axes)
+            table.AddRow({axis.c_str(), ExampleFloat(result[axis], 8), secondOrder ? ExampleFloat(result.SecondOrder(axis), 8) : "-"});
+        table.Print();
         if (profile) {
-            std::cout << "Tape capacity high water per worker (bytes) " << TapeHighWater(measurements) << '\n';
             const auto* tape = AAD::NativeThread::retainedTape;
-            std::cout << "Caller tape retained after replay (bytes) " << (tape ? AAD::MeasureTape(*tape).capacityBytes_ : 0) << '\n';
+            Examples::Table_ profTable("AAD tape memory profile",
+                                       {Examples::LeftCol("Metric", 44), Examples::RightCol("Bytes", 14)});
+            profTable.AddRow({"Tape capacity high water per worker", std::to_string(TapeHighWater(measurements))});
+            profTable.AddRow({"Caller tape retained after replay", std::to_string(tape ? AAD::MeasureTape(*tape).capacityBytes_ : 0)});
+            profTable.Print();
         }
+        perf->push_back({std::string(label) + (secondOrder ? " (2nd-order)" : " (1st-order)"), Examples::EngineLabel(result.aad_),
+                         std::to_string(PATHS) + " paths", evalMs,
+                         secondOrder ? "frozen policy + curvature" : Examples::Execution(result.aad_)});
     }
 
-    void Put(bool secondOrder, bool profile) {
+    void Put(bool secondOrder,
+             bool profile,
+             std::vector<Examples::FirstOrderComparison_>* comparisons,
+             std::vector<Examples::PerfRow_>* perf) {
         const Date_ today(2026, 10, 10);
         const ScriptProductData_ product("bermudan_put", {Cell_(Date_(2027, 4, 10)), Cell_(Date_(2027, 10, 10))},
                                          {"EXERCISE MAX(100 - spot(), 0)", "EXERCISE MAX(100 - spot(), 0)"});
         const Handle_<ModelData_> model(new BSModelData_("bs", 100.0, 0.2, 0.05, 0.0));
-        Show("Black-Scholes Bermudan put", product, model, today, 2.0, {"spot", "vol"}, secondOrder, profile);
+        Show("Black-Scholes Bermudan put", product, model, today, 2.0, {"spot", "vol"}, secondOrder, profile, comparisons, perf);
     }
 
-    void Swaption(bool secondOrder, bool profile) {
+    void Swaption(bool secondOrder,
+                  bool profile,
+                  std::vector<Examples::FirstOrderComparison_>* comparisons,
+                  std::vector<Examples::PerfRow_>* perf) {
         const Date_ today(2026, 9, 28), horizon(2034, 9, 28);
         const double years = (horizon - today) / DAYS_PER_YEAR;
         Matrix_<> projection(1, 2, 0.0);
@@ -93,7 +108,8 @@ namespace {
              "s = FIX(IR[USD,SWAP,1Y,2028-09-28]) a = 0.5 * (FIX(IR[USD,DF,2029-03-28]) + FIX(IR[USD,DF,2029-09-28])) "
              "pay PAYS MAX((s-K)*a, 0)"},
             contract);
-        Show("One-factor GSR Bermudan swaption", product, model, today, 2e-4, {"g:2026-09-28", "logdf:OIS:2034-09-28", "K"}, secondOrder, profile);
+        Show("One-factor GSR Bermudan swaption", product, model, today, 2e-4, {"g:2026-09-28", "logdf:OIS:2034-09-28", "K"}, secondOrder, profile,
+             comparisons, perf);
     }
 } // namespace
 
@@ -106,8 +122,14 @@ int main(int argc, char** argv) {
         firstOrder |= std::string(argv[i]) == "--first-order";
         profile |= std::string(argv[i]) == "--profile";
     }
+    std::vector<Examples::FirstOrderComparison_> comparisons;
+    std::vector<Examples::PerfRow_> perf;
     if (product == "both" || product == "put")
-        Put(!firstOrder, profile);
+        Put(!firstOrder, profile, &comparisons, &perf);
     if (product == "both" || product == "swaption")
-        Swaption(!firstOrder, profile);
+        Swaption(!firstOrder, profile, &comparisons, &perf);
+    if (!comparisons.empty())
+        Examples::PrintFirstOrderComparisonTable(comparisons);
+    Examples::PrintPerformanceTable(perf);
+    return 0;
 }

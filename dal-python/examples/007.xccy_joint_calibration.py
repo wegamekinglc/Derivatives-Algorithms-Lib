@@ -5,6 +5,7 @@ import math
 
 import dal
 from float_format import format_float
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 
 TODAY = dal.Date_(2025, 6, 20)
@@ -186,15 +187,13 @@ def validate_result(result) -> None:
 
 def print_ranges(label: str, ranges, name_attribute: str = "name") -> None:
     """Print named half-open calibration blocks."""
-    print("\n" + "=" * 70)
-    print(f"  {label} ranges")
-    print("=" * 70 + "\n")
-    print(f"{'Block':<34}{'Range':>18}")
-    print("-" * 52)
-    for block in ranges:
-        span = f"[{block.offset}, {block.offset + block.size})"
-        print(f"{str(getattr(block, name_attribute)):<34}{span:>18}")
-    print("-" * 52)
+    print_table(
+        f"{label} ranges",
+        ["Block", "Range"],
+        [[str(getattr(block, name_attribute)), f"[{block.offset}, {block.offset + block.size})"] for block in ranges],
+        alignments=["<", ">"],
+        min_widths=[30, 14],
+    )
 
 
 def build_quote_risk_provenance(spec, result, options):
@@ -238,29 +237,33 @@ def main() -> int:
     """Run and validate the installed-surface joint calibration example."""
     spec = make_spec()
     options = dal.JointXccyCalibrationOptions_()
-    result = dal.CalibrateJointXccyMarket(spec, options)
+    result, cal_ms = measure_median_ms(lambda: dal.CalibrateJointXccyMarket(spec, options), warmup=1, rounds=3)
     validate_result(result)
-    provenance = build_quote_risk_provenance(spec, result, options)
+    provenance, prov_ms = measure_median_ms(
+        lambda: build_quote_risk_provenance(spec, result, options), warmup=1, rounds=3
+    )
     require(provenance.available, provenance.reason)
 
     jacobian = result.jacobian_at_solution
-    print(f"Converged: {result.converged}")
-    print(f"Maximum absolute residual: {format_float(result.joint_max_abs_residual, 6)}")
-    print(f"Jacobian dimensions: {jacobian.rows()}x{jacobian.cols()}")
+    print(f"Converged: {result.converged}  |  Max abs residual: {format_float(result.joint_max_abs_residual, 6)}  |  "
+          f"Jacobian: {jacobian.rows()}x{jacobian.cols()}")
     print_ranges("Parameter", result.parameter_ranges)
     print_ranges("Residual", result.residual_ranges)
-    print("\n" + "=" * 70)
-    print("  FX forwards")
-    print("=" * 70 + "\n")
-    print(f"{'Date':<16}{'Forward':>18}")
-    print("-" * 34)
-    for date, forward in zip(
-        result.fx_forward_curve.dates, result.fx_forward_curve.forwards
-    ):
-        print(f"{str(date):<16}{format_float(forward, 12):>18}")
-    print("-" * 34)
+    print_table(
+        "FX forwards",
+        ["Date", "Forward"],
+        [[str(date), format_float(forward, 12)] for date, forward in zip(result.fx_forward_curve.dates, result.fx_forward_curve.forwards)],
+        alignments=["<", ">"],
+        min_widths=[14, 16],
+    )
     print(f"Quote-risk axis fingerprint: {provenance.axis.fingerprint}")
     print_ranges("Quote-risk", provenance.axis.parameter_ranges, "block_key")
+    print_performance_table(
+        [
+            ("Joint XCCY calibration", current_aad_engine(), f"{jacobian.rows()}x{jacobian.cols()} system", cal_ms, "median of 3"),
+            ("Quote-risk provenance", "Native C++", "3 curve blocks", prov_ms, "median of 3"),
+        ]
+    )
     return 0
 
 

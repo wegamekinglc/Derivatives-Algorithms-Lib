@@ -1,12 +1,13 @@
 #include <chrono>
-#include <iomanip>
 #include <iostream>
+#include <string>
 
 #include <dal-public/src/global.hpp>
 #include <dal-public/src/xccymontecarlobasket.hpp>
 #include <dal/curve/yclogdf.hpp>
+#include <dal/math/aad/engine.hpp>
 
-#include "../../../dal-cpp/examples/floatformat.hpp"
+#include "../../../dal-cpp/examples/exampletable.hpp"
 #include "../xccyexample.hpp"
 
 namespace {
@@ -61,38 +62,38 @@ namespace {
     }
 
     void PrintMembers(const XccyMcBasketSnapshot_& result, const XccyMcBasketSnapshot_& plain) {
-        std::cout << "XCCY basket / Validation / Estimate (4 batches x 64 paths per member)\n"
-                  << std::left << std::setw(12) << "Member ID" << std::setw(16) << "Measure" << std::setw(16) << "Unit" << std::right << std::setw(18)
-                  << "Plain mean" << std::setw(18) << "AAD mean" << std::setw(18) << "Batch SE" << '\n'
-                  << std::string(98, '-') << '\n';
+        Examples::Table_ table("XCCY basket / Validation / Estimate (4 batches x 64 paths per member)",
+                               {Examples::LeftCol("Member ID", 10), Examples::LeftCol("Measure", 12), Examples::LeftCol("Unit", 12),
+                                Examples::RightCol("Plain mean", 14), Examples::RightCol("AAD mean", 14), Examples::RightCol("Batch SE", 14),
+                                Examples::RightCol("dMean/dSpot", 14), Examples::RightCol("dSpot SE", 14)});
         for (size_t i = 0; i < result.members_.size(); ++i) {
             const auto& member = result.members_[i];
             const auto& allocation = result.allocation_.members_[i];
             const auto& estimate = member.completedEstimate_->estimate_;
-            std::cout << std::left << std::setw(12) << member.memberId_ << std::setw(16) << allocation.measureId_ << std::setw(16)
-                      << allocation.measureUnit_ << std::right << std::setw(18) << ExampleFloat(plain.members_[i].completedEstimate_->estimate_.mean_)
-                      << std::setw(18) << ExampleFloat(estimate.mean_) << std::setw(18) << ExampleFloat(estimate.standardError_) << '\n'
-                      << "  mapping D=" << allocation.mapping_.dimension_ << "; raw dMean/dSpot=" << ExampleFloat(estimate.gradient_[0])
-                      << "; derivative SE=" << ExampleFloat(estimate.gradientStandardError_[0])
-                      << "; AAD minus plain=" << ExampleFloat(estimate.mean_ - plain.members_[i].completedEstimate_->estimate_.mean_) << '\n';
+            table.AddRow({member.memberId_.c_str(), allocation.measureId_.c_str(), allocation.measureUnit_.c_str(),
+                          ExampleFloat(plain.members_[i].completedEstimate_->estimate_.mean_), ExampleFloat(estimate.mean_),
+                          ExampleFloat(estimate.standardError_), ExampleFloat(estimate.gradient_[0]),
+                          ExampleFloat(estimate.gradientStandardError_[0])});
         }
+        table.Print();
         std::cout << "Spot axis: fxspot:EUR/USD (USD per EUR); raw partials hold model curves fixed.\n"
                   << "Plain/AAD reuse the same coordinates; the replay adds no independent samples.\n";
     }
 
     void PrintCovariance(const char* title, const Vector_<XccyMcBasketAxis_>& axes, const Matrix_<>& covariance) {
-        std::cout << '\n'
-                  << title << " (entry units = row unit x column unit)\n"
-                  << std::left << std::setw(8) << "Axis" << std::setw(12) << "Member ID" << std::setw(32) << "Label" << "Unit\n"
-                  << std::string(84, '-') << '\n';
+        Examples::Table_ axisTable(std::string(title) + " axes (entry units = row unit x column unit)",
+                                   {Examples::RightCol("Axis", 4), Examples::LeftCol("Member ID", 10), Examples::LeftCol("Label", 28),
+                                    Examples::LeftCol("Unit", 18)});
         for (size_t i = 0; i < axes.size(); ++i)
-            std::cout << std::left << std::setw(8) << i << std::setw(12) << axes[i].memberId_ << std::setw(32) << axes[i].label_ << axes[i].unit_
-                      << '\n';
-        std::cout << std::right << std::setw(8) << "Row" << std::setw(8) << "Column" << std::setw(24) << "Covariance" << '\n'
-                  << std::string(40, '-') << '\n';
+            axisTable.AddRow({std::to_string(i), axes[i].memberId_.c_str(), axes[i].label_.c_str(), axes[i].unit_.c_str()});
+        axisTable.Print();
+
+        Examples::Table_ covTable(std::string(title) + " entries",
+                                  {Examples::RightCol("Row", 4), Examples::RightCol("Col", 4), Examples::RightCol("Covariance", 20)});
         for (int i = 0; i < covariance.Rows(); ++i)
             for (int j = 0; j < covariance.Cols(); ++j)
-                std::cout << std::right << std::setw(8) << i << std::setw(8) << j << std::setw(24) << ExampleFloat(covariance(i, j)) << '\n';
+                covTable.AddRow({std::to_string(i), std::to_string(j), ExampleFloat(covariance(i, j))});
+        covTable.Print();
     }
 
     void PrintFailure(const CalibrationError_& error, const Handle_<XccyMcBasketPartial_>& partial) {
@@ -108,7 +109,7 @@ namespace {
     double Milliseconds(Clock_::time_point start, Clock_::time_point end) { return std::chrono::duration<double, std::milli>(end - start).count(); }
 
     void Run() {
-        InitGlobalData(1);
+        InitGlobalData();
         const Date_ valuation(2026, 10, 21);
         const auto model = NewXccyGaussianModel("basket-model", ModelSpec(valuation));
         const auto members = Members(valuation);
@@ -116,7 +117,7 @@ namespace {
         request.phase_ = XccyMonteCarloPhase_::Value_::Validation;
         request.sampling_ = {"PseudoRandom", 64, 4, 1024, "dal.mrg32-normal-paths/1"};
         request.fixings_.reset(new MarketFixingSnapshot_({}));
-        const auto plain = PrepareXccyBasketMonteCarlo(members, model, request).Evaluate();
+        const auto [plain, plainMs] = Examples::TimedOnce([&] { return PrepareXccyBasketMonteCarlo(members, model, request).Evaluate(); });
         request.derivativeMethod_ = CalibrationDerivative_::Value_::AAD;
         request.parameterLabels_ = {"fxspot:EUR/USD"};
         const auto start = Clock_::now();
@@ -138,9 +139,11 @@ namespace {
                   << "Marginal estimation error covariance; no common economic scenarios.\n"
                   << "Small samples illustrate calls only; no untouched HeldOut claim.\n";
         const auto printed = Clock_::now();
-        std::cout << "Informational ms: prepare=" << ExampleFloat(Milliseconds(start, ready))
-                  << "; evaluate=" << ExampleFloat(Milliseconds(ready, evaluated))
-                  << "; format/JSON/output=" << ExampleFloat(Milliseconds(evaluated, printed)) << '\n';
+        Examples::PrintPerformanceTable({{"Plain XCCY basket MC", "Primal", "2 members, 256 paths", plainMs, ""},
+                                         {"Prepare AAD basket", AAD::CurrentEngine().c_str(), "2 members", Milliseconds(start, ready), ""},
+                                         {"Evaluate AAD basket", AAD::CurrentEngine().c_str(), "2 members, 256 paths", Milliseconds(ready, evaluated),
+                                          ""},
+                                         {"Format + JSON output", "Serialization", "snapshot", Milliseconds(evaluated, printed), ""}});
     }
 } // namespace
 

@@ -3,6 +3,7 @@
 import math
 
 import dal
+from table_format import format_ms, measure_median_ms, print_performance_table, print_table
 
 
 today = dal.Date_(2026, 9, 28)
@@ -28,7 +29,8 @@ coupon = (
 product = dal.Product_New(
     ["STREAM swap", exercise, exercise], ["USD", "EXERCISE INTO swap", coupon]
 )
-result = dal.ValueByPricingMethod(dal.PricingRequest_New(product, model, today, paths=128))
+request = dal.PricingRequest_New(product, model, today, paths=128)
+result, amc_ms = measure_median_ms(lambda: dal.ValueByPricingMethod(request), warmup=1, rounds=5)
 difference = (math.exp(0.10 * 91 / 731) - math.exp(0.08 * 91 / 731)) / (91 / 365)
 expected = difference * math.exp(-0.04 * 456 / 731)
 if result["engine"] != "PhysicalAMC" or not math.isclose(result["price"], expected, abs_tol=1e-12):
@@ -40,7 +42,29 @@ past = dal.Product_New(
 valuation = dal.ScriptValuationSettings_(
     evaluation_date=today, amc_exercise_history_through=today, amc_exercised_stream="swap"
 )
-live = dal.MonteCarlo_ValueWithSettings(past, model, 128, valuation=valuation)
-if not math.isclose(live["PV"], 0.03 * math.exp(-0.04), abs_tol=1e-12):
+live, live_ms = measure_median_ms(
+    lambda: dal.MonteCarlo_ValueWithSettings(past, model, 128, valuation=valuation), warmup=1, rounds=5
+)
+expected_live = 0.03 * math.exp(-0.04)
+if not math.isclose(live["PV"], expected_live, abs_tol=1e-12):
     raise RuntimeError("The outstanding coupon was lost")
+
+print_table(
+    "Named term-projection spread delivery & exercised stream",
+    ["Trade", "Engine", "PV", "Expected", "Abs error", "Median (ms)"],
+    [
+        ["Physical 3M B-A spread", result["engine"], f"{result['price']:.10f}", f"{expected:.10f}",
+         f"{abs(result['price'] - expected):.3e}", format_ms(amc_ms)],
+        ["Past-exercised coupon", "ScriptMC", f"{live['PV']:.10f}", f"{expected_live:.10f}",
+         f"{abs(live['PV'] - expected_live):.3e}", format_ms(live_ms)],
+    ],
+    alignments=["<", "<", ">", ">", ">", ">"],
+    min_widths=[24, 12, 14, 14, 12, 12],
+)
+print_performance_table(
+    [
+        ("PhysicalAMC spread delivery", result["engine"], "128 paths", amc_ms, "median of 5"),
+        ("Past-exercised stream replay", "ScriptMC", "128 paths", live_ms, "median of 5"),
+    ]
+)
 print(f"Named coupon checked, spread={result['price']:.10f}, delivered={live['PV']:.10f}")

@@ -1074,3 +1074,410 @@ TEST(JitRecordTest, TestCompileForwardOmitsReverseAndUsesConstantLoopWorkspace) 
     normals[40][1] = std::numeric_limits<double>::quiet_NaN();
     ASSERT_EQ(fwd.forwardBatchSum_(fwdSpace.data(), normals.data(), 1, &fwdAcc), 1U);
 }
+
+namespace {
+    template <class T_> T_ EvalSecondOrderStressExpr(const std::vector<T_>& x, const T_& z) {
+        const T_ a = x[0] * x[1] + Dal::exp(0.2 * x[2] + 0.1 * z);
+        const T_ b = Dal::log(x[0] + 2.0) + Dal::sqrt(x[1] * x[1] + 1.0);
+        const T_ c = Dal::pow(x[0], 2.0) + Dal::pow(x[1] + 1.5, x[2] * 0.5);
+        const T_ d = Dal::NCDF(0.3 * x[0] - 0.2 * x[1]) + Dal::NPDF(0.4 * x[2] + 0.1 * z) + Dal::erfc(0.2 * x[1] + 0.1);
+        const T_ e = Dal::max(a / (b + 1.0), x[2] * 0.5) + Dal::min(x[0] + 1.0, x[1] + 2.0) + Dal::abs(x[0] - 0.5);
+        return c + d + e;
+    }
+
+    Jit::Graph_ BuildSecondOrderStressGraph(const std::vector<double>& x) {
+        Jit::RecordScope_ scope;
+        std::vector<Jit::RecordNumber_> rx;
+        rx.reserve(x.size());
+        for (const double v : x)
+            rx.push_back(scope.MarkInput(v));
+        const auto rz = scope.MarkInputNoDiff(0.0);
+        scope.MarkOutput(EvalSecondOrderStressExpr(rx, rz));
+        return scope.BuildGraph();
+    }
+
+    void RunTangentKernelSinglePack(const Jit::Kernel_& kernel,
+                                    const std::vector<double>& x,
+                                    const std::vector<Jit::Pack_>& normals,
+                                    std::vector<Jit::Pack_>* space,
+                                    std::vector<Jit::Pack_>* gradOut,
+                                    std::vector<std::vector<Jit::Pack_>>* hessOut) {
+        space->assign(kernel.workspacePacks_, Jit::Pack_{});
+        for (size_t i = 0; i < x.size(); ++i)
+            (*space)[i].fill(x[i]);
+        for (size_t k = 0; k < normals.size(); ++k)
+            (*space)[x.size() + k] = normals[k];
+        kernel.Prepare(space->data());
+        kernel.Forward(space->data());
+        kernel.Validate(space->data(), 4);
+
+        const size_t nAct = x.size();
+        const size_t nDirs = kernel.outputs_.size() - 1;
+        gradOut->resize(nAct);
+        kernel.ClearAdjoints(space->data());
+        kernel.ClearSeeds(space->data());
+        (*space)[kernel.outputSeeds_[0]].fill(1.0);
+        kernel.Reverse(space->data());
+        for (size_t i = 0; i < nAct; ++i)
+            (*gradOut)[i] = (*space)[kernel.primalPacks_ + i];
+
+        hessOut->assign(nDirs, std::vector<Jit::Pack_>(nAct));
+        for (size_t d = 0; d < nDirs; ++d) {
+            kernel.ClearAdjoints(space->data());
+            kernel.ClearSeeds(space->data());
+            (*space)[kernel.outputSeeds_[1 + d]].fill(1.0);
+            kernel.Reverse(space->data());
+            for (size_t i = 0; i < nAct; ++i)
+                (*hessOut)[d][i] = (*space)[kernel.primalPacks_ + i];
+        }
+    }
+
+    template <class F_>
+    void CheckTangentAgainstAadFd(const std::vector<double>& x,
+                                  const std::vector<size_t>& dirs,
+                                  double actualVal,
+                                  const std::vector<double>& actualGrad,
+                                  const std::vector<std::vector<double>>& actualHess,
+                                  const F_& evalAad,
+                                  double tol) {
+        const auto ref = evalAad(x);
+        ASSERT_NEAR(actualVal, ref.value_, tol);
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(actualGrad[i], ref.grad_[i], tol) << "i=" << i;
+        constexpr double H = 1e-6;
+        for (size_t d = 0; d < dirs.size(); ++d) {
+            auto xp = x, xm = x;
+            xp[dirs[d]] += H;
+            xm[dirs[d]] -= H;
+            const auto gp = evalAad(xp).grad_;
+            const auto gm = evalAad(xm).grad_;
+            for (size_t i = 0; i < x.size(); ++i) {
+                const double fd = (gp[i] - gm[i]) / (2.0 * H);
+                ASSERT_NEAR(actualHess[d][i], fd, std::max(tol, 1e-5 * std::abs(fd))) << "d=" << d << " i=" << i;
+            }
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestBuildTangentGraphFlatOpsMatchesFiniteDiffHessian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> x{1.3, 0.7, 0.9};
+    const std::vector<size_t> dirs{0, 1, 2};
+    const auto tanGraph = Jit::BuildTangentGraph(BuildSecondOrderStressGraph(x), dirs);
+    const auto kernel = Jit::Compile(tanGraph);
+
+    std::vector<Jit::Pack_> normals(1);
+    const std::array<double, 4> zVals{-0.4, 0.1, 0.35, 0.8};
+    for (size_t l = 0; l < 4; ++l)
+        normals[0][l] = zVals[l];
+
+    std::vector<Jit::Pack_> space, grad;
+    std::vector<std::vector<Jit::Pack_>> hess;
+    RunTangentKernelSinglePack(kernel, x, normals, &space, &grad, &hess);
+
+    for (size_t l = 0; l < 4; ++l) {
+        std::vector<double> gLane(x.size());
+        std::vector<std::vector<double>> hLane(dirs.size(), std::vector<double>(x.size()));
+        for (size_t i = 0; i < x.size(); ++i) {
+            gLane[i] = grad[i][l];
+            for (size_t d = 0; d < dirs.size(); ++d)
+                hLane[d][i] = hess[d][i][l];
+        }
+        const auto evalAad = [&](const std::vector<double>& pt) {
+            return EvalWithAad(pt, [&](const std::vector<AAD::Number_>& in) { return EvalSecondOrderStressExpr(in, AAD::Number_(zVals[l])); });
+        };
+        ASSERT_NO_FATAL_FAILURE(CheckTangentAgainstAadFd(x, dirs, space[kernel.outputs_[0]][l], gLane, hLane, evalAad, 1e-6));
+    }
+}
+
+TEST(JitRecordTest, TestBuildTangentGraphLoopBlockMatchesFiniteDiffHessian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 120;
+    Jit::Graph_ g{4, STEPS};
+    const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
+    const auto drift = rate - vol * vol * 0.5;
+    const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+    const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                       {Jit::Log(spot0).slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, MakeStepSchedule(STEPS), {}});
+    g.root_ = (out[2] * (out[1] / static_cast<double>(STEPS))).slot_;
+
+    const std::vector<size_t> dirs{0, 1};
+    const auto tanGraph = Jit::BuildTangentGraph(g, dirs);
+    const auto kernel = Jit::Compile(tanGraph);
+    const std::vector<double> x{100.0, 0.22, 0.04, 150.0};
+    std::vector<Jit::Pack_> normals;
+    std::array<std::vector<double>, 4> laneZ;
+    FillSyntheticLoopNormals(STEPS, &normals, &laneZ);
+
+    std::vector<Jit::Pack_> space, grad;
+    std::vector<std::vector<Jit::Pack_>> hess;
+    RunTangentKernelSinglePack(kernel, x, normals, &space, &grad, &hess);
+
+    for (size_t l = 0; l < 4; ++l) {
+        std::vector<double> gLane(x.size());
+        std::vector<std::vector<double>> hLane(dirs.size(), std::vector<double>(x.size()));
+        for (size_t i = 0; i < x.size(); ++i) {
+            gLane[i] = grad[i][l];
+            for (size_t d = 0; d < dirs.size(); ++d)
+                hLane[d][i] = hess[d][i][l];
+        }
+        const auto evalAad = [&](const std::vector<double>& pt) { return EvalGbmBarrierLoopAad(pt, laneZ[l], STEPS); };
+        ASSERT_NO_FATAL_FAILURE(CheckTangentAgainstAadFd(x, dirs, space[kernel.outputs_[0]][l], gLane, hLane, evalAad, 1e-5));
+    }
+}
+
+namespace {
+    template <class T_> T_ EvalFmaStressExpr(const std::vector<T_>& x, const std::vector<T_>& z) {
+        // Exercises forward FMA forms (a*b+c, c+a*b, a*b-c, c-a*b, a*a+c, a*b+a) and
+        // reverse FMA accumulation across MUL, EXP, DIV (dual + reciprocal), NCDF, NPDF, ERFC
+        // with 16 active inputs (> 13 scratch registers) to cover both register and memory adjoints.
+        T_ acc = x[0] * x[1] + x[2];
+        for (size_t i = 0; i < 14; ++i)
+            acc = acc + x[i] * x[i + 1] - x[i + 2] * z[i % z.size()];
+        const T_ sq = x[0] * x[0] + x[3];
+        const T_ aliased = x[4] * x[5] + x[4];
+        const T_ sub1 = x[6] * x[7] - x[8];
+        const T_ sub2 = x[9] - x[10] * x[11];
+        const T_ expTerm = Dal::exp(0.1 * x[0] + 0.05 * z[0]) + Dal::exp(0.1 * x[0] - 0.03 * z[1]);
+        const T_ denom = x[12] * x[12] + 1.5;
+        const T_ divDual = (x[13] + 2.0) / denom + (x[14] + 1.0) / denom;
+        const T_ recip = T_(1.0) / (x[15] * x[15] + 2.0) + T_(1.0) / (x[15] * x[15] + 3.0);
+        const T_ spec = Dal::NCDF(0.2 * x[1] + 0.1 * z[2]) + Dal::NPDF(0.2 * x[1] - 0.1 * z[3]) + Dal::erfc(0.15 * x[2] + 0.05 * z[0]);
+        return acc + sq + aliased + sub1 + sub2 + expTerm + divDual + recip + spec;
+    }
+    Jit::Graph_ BuildFmaStressGraph(const std::vector<double>& x, size_t nNorm) {
+        Jit::RecordScope_ scope;
+        std::vector<Jit::RecordNumber_> rx, rz;
+        rx.reserve(x.size());
+        rz.reserve(nNorm);
+        for (const double v : x)
+            rx.push_back(scope.MarkInput(v));
+        for (size_t i = 0; i < nNorm; ++i)
+            rz.push_back(scope.MarkInputNoDiff(0.0));
+        scope.MarkOutput(EvalFmaStressExpr(rx, rz));
+        return scope.BuildGraph();
+    }
+
+    void FillFmaStressNormals(size_t nNorm, std::vector<Jit::Pack_>* normals, std::array<std::vector<double>, 4>* laneZ) {
+        normals->assign(nNorm, Jit::Pack_{});
+        for (size_t lane = 0; lane < 4; ++lane) {
+            (*laneZ)[lane].resize(nNorm);
+            for (size_t k = 0; k < nNorm; ++k) {
+                const double val = 0.15 * std::sin(0.7 * static_cast<double>(k + 1) + 1.1 * static_cast<double>(lane));
+                (*normals)[k][lane] = val;
+                (*laneZ)[lane][k] = val;
+            }
+        }
+    }
+
+    void VerifyFmaStressLane(size_t lane,
+                             const std::vector<double>& x,
+                             const std::vector<double>& z,
+                             double actualValue,
+                             const Jit::Pack_* adjoints) {
+        const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) {
+            std::vector<AAD::Number_> zn;
+            zn.reserve(z.size());
+            for (const double v : z)
+                zn.emplace_back(v);
+            return EvalFmaStressExpr(in, zn);
+        });
+        ASSERT_NEAR(actualValue, ref.value_, 1e-11) << lane;
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(adjoints[i][lane], ref.grad_[i], std::max(1e-11, 1e-11 * std::abs(ref.grad_[i])))
+                << "lane=" << lane << " i=" << i;
+    }
+} // namespace
+
+TEST(JitRecordTest, TestForwardAndReverseFmaFusionMatchesAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t N_ACT = 16;
+    constexpr size_t N_NORM = 4;
+    std::vector<double> x(N_ACT);
+    for (size_t i = 0; i < N_ACT; ++i)
+        x[i] = 0.4 + 0.11 * static_cast<double>(i);
+
+    const auto kernel = Jit::Compile(BuildFmaStressGraph(x, N_NORM));
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (size_t i = 0; i < N_ACT; ++i)
+        space[i].fill(x[i]);
+    std::vector<Jit::Pack_> normals;
+    std::array<std::vector<double>, 4> laneZ;
+    FillFmaStressNormals(N_NORM, &normals, &laneZ);
+
+    kernel.Prepare(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.primalPacks_ + N_ACT].fill(1.0);
+    Jit::Pack_ acc{};
+    acc.fill(0.0);
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &acc), 0U);
+
+    for (size_t lane = 0; lane < 4; ++lane)
+        ASSERT_NO_FATAL_FAILURE(VerifyFmaStressLane(lane, x, laneZ[lane], acc[lane], space.data() + kernel.primalPacks_));
+}
+
+namespace {
+    AadEval_ EvalStepInputLoopAad(const std::vector<double>& inputs, const std::vector<double>& z, size_t steps) {
+        return EvalWithAad(inputs, [&](const std::vector<AAD::Number_>& x) {
+            const AAD::Number_ scale = x[0] * x[1] + 0.25;
+            AAD::Number_ state = x[0];
+            for (size_t k = 0; k < steps; ++k) {
+                const size_t i0 = 2 + (k % 3);
+                const size_t i1 = 2 + ((k + 1) % 3);
+                const AAD::Number_ a = x[i0];
+                const AAD::Number_ b = (k % 4 == 0) ? x[i0] : x[i1];
+                const double w = 0.1 * static_cast<double>(k + 1);
+                state = state + (a + w * (b - a)) * scale * (0.05 + 0.02 * z[k]);
+            }
+            return state * state + scale;
+        });
+    }
+
+    AadEval_ EvalLookup2DAad(const std::vector<double>& xs,
+                             const std::vector<double>& ts,
+                             const std::vector<double>& tableVals,
+                             double xVal,
+                             double tVal) {
+        const size_t rows = xs.size();
+        const size_t cols = ts.size();
+        std::vector<double> all;
+        all.reserve(1 + tableVals.size());
+        all.push_back(xVal);
+        all.insert(all.end(), tableVals.begin(), tableVals.end());
+        return EvalWithAad(all, [&](const std::vector<AAD::Number_>& in) -> AAD::Number_ {
+            const auto timeVal = [&](size_t r) -> AAD::Number_ {
+                if (cols == 1 || tVal <= ts.front())
+                    return in[1 + r * cols];
+                if (tVal >= ts.back())
+                    return in[1 + r * cols + cols - 1];
+                const auto up = std::upper_bound(ts.begin(), ts.end(), tVal);
+                const size_t hi = static_cast<size_t>(up - ts.begin());
+                const double wt = (tVal - ts[hi - 1]) / (ts[hi] - ts[hi - 1]);
+                return (1.0 - wt) * in[1 + r * cols + hi - 1] + wt * in[1 + r * cols + hi];
+            };
+            if (rows == 1 || xVal <= xs.front())
+                return timeVal(0);
+            if (xVal >= xs.back())
+                return timeVal(rows - 1);
+            const auto up = std::upper_bound(xs.begin(), xs.end(), xVal);
+            const size_t hi = static_cast<size_t>(up - xs.begin());
+            const AAD::Number_ wx = (in[0] - xs[hi - 1]) / (xs[hi] - xs[hi - 1]);
+            return (1.0 - wx) * timeVal(hi - 1) + wx * timeVal(hi);
+        });
+    }
+} // namespace
+
+TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 12;
+    Jit::Graph_ g{5, STEPS};
+    const auto x0 = g.Input(0), x1 = g.Input(1);
+    const auto scale = x0 * x1 + 0.25;
+
+    // Body: 0 invariants, 3 stepInputs (a, b, c), 1 carry (state), 1 stepParam (w), 1 stepNormal (z).
+    Jit::Graph_ bg{4, 2};
+    const auto a = bg.Input(0), b = bg.Input(1), c = bg.Input(2), st = bg.Input(3);
+    const auto w = bg.Input(4), z = bg.Input(5);
+    const auto next = st + (a + w * (b - a)) * c * (0.05 + 0.02 * z);
+    bg.AddOutput(next.slot_);
+    const size_t bodyId = Jit::AddLoopBody(&g, {0, 1, 1, 1, std::move(bg), 3});
+
+    std::vector<double> params;
+    std::vector<size_t> stepInputs;
+    for (size_t k = 0; k < STEPS; ++k) {
+        params.push_back(0.1 * static_cast<double>(k + 1));
+        const size_t i0 = 2 + (k % 3);
+        const size_t i1 = 2 + ((k + 1) % 3);
+        stepInputs.push_back(i0);
+        stepInputs.push_back((k % 4 == 0) ? i0 : i1);
+        stepInputs.push_back(scale.slot_);
+    }
+    const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {}, {x0.slot_}, std::move(params), {}, std::move(stepInputs)});
+    g.root_ = (out[0] * out[0] + scale).slot_;
+
+    const auto kernel = Jit::Compile(g);
+    ASSERT_TRUE(Jit::Compile(g).cacheHit_);
+    const std::vector<double> inputs{1.3, 0.7, 0.22, 0.31, 0.17};
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (size_t i = 0; i < inputs.size(); ++i)
+        space[i].fill(inputs[i]);
+    std::vector<Jit::Pack_> normals;
+    std::array<std::vector<double>, 4> laneZ;
+    FillSyntheticLoopNormals(STEPS, &normals, &laneZ);
+
+    kernel.Prepare(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.primalPacks_ + inputs.size()].fill(1.0);
+    Jit::Pack_ acc{};
+    acc.fill(0.0);
+    ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &acc), 0U);
+    for (size_t lane = 0; lane < 4; ++lane) {
+        const auto ref = EvalStepInputLoopAad(inputs, laneZ[lane], STEPS);
+        ASSERT_NEAR(acc[lane], ref.value_, 1e-12);
+        for (size_t i = 0; i < inputs.size(); ++i)
+            ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], 1e-11) << "lane=" << lane << " i=" << i;
+    }
+}
+
+namespace {
+    void VerifyLookup2DProbe(const std::vector<double>& xs,
+                             const std::vector<double>& ts,
+                             const std::vector<double>& tableVals,
+                             const std::array<double, 4>& xProbes,
+                             double tVal) {
+        const size_t rows = xs.size();
+        const size_t cols = ts.size();
+        Jit::Graph_ g{1 + rows * cols, 0};
+        const size_t tid = Jit::AddTable2D(&g, {1, rows, cols, xs, ts});
+        g.root_ = Jit::Lookup2D(g.Input(0), g.Literal(tVal), tid).slot_;
+        const auto kernel = Jit::Compile(g);
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t lane = 0; lane < 4; ++lane)
+            space[0][lane] = xProbes[lane];
+        for (size_t i = 0; i < tableVals.size(); ++i)
+            space[1 + i].fill(tableVals[i]);
+        kernel.Prepare(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.primalPacks_ + 1 + rows * cols].fill(1.0);
+        kernel.run_(space.data());
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const auto ref = EvalLookup2DAad(xs, ts, tableVals, xProbes[lane], tVal);
+            ASSERT_NEAR(space[kernel.payoff_][lane], ref.value_, 1e-13) << "t=" << tVal << " lane=" << lane;
+            for (size_t i = 0; i < ref.grad_.size(); ++i)
+                ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], 1e-13) << "t=" << tVal << " lane=" << lane << " i=" << i;
+        }
+    }
+
+    void VerifyLookup2DGrid(const std::vector<double>& xs, const std::vector<double>& ts, const std::vector<double>& tableVals) {
+        // Cover all regimes across 2 four-lane batches: left/right extrap, boundary knots, interior knots, and interior points.
+        const std::array<std::array<double, 4>, 2> xBatches{{
+            {xs.front() - 0.2, xs.front(), xs[2], xs[3] + 0.35 * (xs[4] - xs[3])},
+            {xs[1] + 0.1 * (xs[2] - xs[1]), xs[3], xs.back(), xs.back() + 0.25},
+        }};
+        const std::array<double, 4> tProbes{-0.1, 0.0, 0.65, 3.0};
+        for (const auto& xProbes : xBatches)
+            for (const double tVal : tProbes)
+                ASSERT_NO_FATAL_FAILURE(VerifyLookup2DProbe(xs, ts, tableVals, xProbes, tVal));
+    }
+} // namespace
+
+TEST(JitRecordTest, TestLookup2DForwardAndReverseMatchesPiecewiseLinear) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> nonUniformXs{-0.7, -0.1, 0.25, 0.9, 1.4};
+    const std::vector<double> uniformXs{0.0, 0.5, 1.0, 1.5, 2.0};
+    const std::vector<double> ts{0.0, 0.3, 1.0, 2.5};
+    const size_t rows = nonUniformXs.size();
+    const size_t cols = ts.size();
+    std::vector<double> tableVals(rows * cols);
+    for (size_t r = 0; r < rows; ++r)
+        for (size_t c = 0; c < cols; ++c)
+            tableVals[r * cols + c] = 0.15 + 0.03 * static_cast<double>(r) + 0.015 * static_cast<double>(c) + 0.004 * static_cast<double>(r * c);
+
+    ASSERT_NO_FATAL_FAILURE(VerifyLookup2DGrid(nonUniformXs, ts, tableVals));
+    ASSERT_NO_FATAL_FAILURE(VerifyLookup2DGrid(uniformXs, ts, tableVals));
+}

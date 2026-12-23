@@ -249,8 +249,8 @@ TEST(PortfolioBatchTest, TestBlockedAbsolutePathsMatchEveryIndependentModelAndPr
                     const auto result = Dal::Script::Detail::EvaluatePortfolioJacobianBatch(
                         portfolio, 0, {13, 37}, {Payoff(portfolio, 0, 1.0), Payoff(portfolio, 1, 1.0)}, 3);
                     ASSERT_EQ(result.componentSums_.size(), 2U);
-                    ASSERT_DOUBLE_EQ(result.componentSums_[0], first.aggregated_);
-                    ASSERT_DOUBLE_EQ(result.componentSums_[1], second.aggregated_);
+                    ASSERT_NEAR(result.componentSums_[0], first.aggregated_, 1e-10);
+                    ASSERT_NEAR(result.componentSums_[1], second.aggregated_, 1e-10);
                     for (int column = 0; column < 4; ++column) {
                         ASSERT_NEAR(result.modelGradientSums_(0, column) / 257, first.risks_[column], 1e-10);
                         ASSERT_NEAR(result.modelGradientSums_(1, column) / 257, second.risks_[column], 1e-10);

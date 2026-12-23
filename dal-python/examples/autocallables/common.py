@@ -107,7 +107,7 @@ def simulation_settings(case, aad, second_order):
     return settings
 
 
-def value(case, paths, *, second_order=True, compare=False):
+def value(case, paths, *, second_order=True, compare=False, timings=None):
     import dal
 
     dal.EvaluationDate_Set(dal.Date_(TODAY.year, TODAY.month, TODAY.day))
@@ -127,7 +127,17 @@ def value(case, paths, *, second_order=True, compare=False):
     results = {}
     for name, aad in (("plain", False), ("aad", True)):
         simulation = simulation_settings(case, aad, second_order)
-        result = dal.MonteCarlo_ValueWithSettings(product, model, paths, simulation=simulation)
+        if timings is not None:
+            from table_format import measure_median_ms
+
+            result, elapsed_ms = measure_median_ms(
+                lambda: dal.MonteCarlo_ValueWithSettings(product, model, paths, simulation=simulation),
+                warmup=1,
+                rounds=3,
+            )
+            timings[name] = elapsed_ms
+        else:
+            result = dal.MonteCarlo_ValueWithSettings(product, model, paths, simulation=simulation)
         if not all(math.isfinite(number) for number in result.values()):
             raise ValueError(f"{case.slug}: non-finite {name} result")
         results[name] = result
@@ -142,16 +152,29 @@ def run(slug):
         parser.error("--paths must be in [1, 2147483647]")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from float_format import format_float
+    from table_format import current_aad_engine, print_performance_table, print_table
 
     case = CASES[slug]
-    results = value(case, args.paths, compare=True)
-    print(f"\n{case.title}; notional 1; ACT/365F; {args.paths} Sobol paths")
-    print(f"{'Method / input derivative':<42}{'PV / derivative':>20}")
-    print("-" * 62)
-    print(f"{'MC double':<42}{format_float(results['plain']['PV'], 6):>20}")
-    print(f"{'MC AAD (smoothed barriers)':<42}{format_float(results['aad']['PV'], 6):>20}")
+    timings = {}
+    results = value(case, args.paths, compare=True, timings=timings)
+    rows = [
+        ["MC double", format_float(results["plain"]["PV"], 6)],
+        ["MC AAD (smoothed barriers)", format_float(results["aad"]["PV"], 6)],
+    ]
     for key, number in results["aad"].items():
         if key != "PV":
-            print(f"{key:<42}{format_float(number, 6):>20}")
-    print("-" * 62)
+            rows.append([key, format_float(number, 6)])
+    print_table(
+        f"{case.title}; notional 1; ACT/365F; {args.paths} Sobol paths",
+        ["Method / input derivative", "PV / derivative"],
+        rows,
+        alignments=["<", ">"],
+        min_widths=[32, 18],
+    )
+    print_performance_table(
+        [
+            ("MC double (primal)", "Primal", f"{args.paths} Sobol paths", timings["plain"], "median of 3"),
+            ("MC AAD + 2nd-order", current_aad_engine(), f"{args.paths} Sobol paths", timings["aad"], "median of 3"),
+        ]
+    )
     print("Derivatives hold contract terms fixed; rate/vol/div inputs are decimal units.")
