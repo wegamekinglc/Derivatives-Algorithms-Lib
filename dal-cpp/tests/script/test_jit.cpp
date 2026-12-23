@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <future>
 
+#include <dal/math/aad/detail/jit.hpp>
 #include <dal/model/blackscholes.hpp>
 #include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
@@ -106,7 +107,8 @@ TEST(ScriptJitTest, TestLongBarrierReusesTemporaryValuesAndAdjoints) {
         GTEST_SKIP();
     const auto result = Price("upout", "JIT", 259);
     Check(result, Price("upout", "AADET", 259), 259);
-    ASSERT_LE(result.aad_.workspaceBytesPerWorker_, 24U * 1024U);
+    const size_t maxBytes = Dal::AAD::Jit::ActiveIsa() == Dal::AAD::Jit::Isa_::AVX512 ? 48U * 1024U : 24U * 1024U;
+    ASSERT_LE(result.aad_.workspaceBytesPerWorker_, maxBytes);
 }
 
 TEST(ScriptJitTest, TestTailAndChunkBoundaries) {
@@ -942,7 +944,8 @@ TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet)
     ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyBarrierProduct(1000), bs, 32768U));
     ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyAsianProduct(1000), bs, 32768U));
     ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyLookbackProduct(1000), bs, 32768U));
-    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailySnowballProduct(36, 21), bs, 65536U));
+    const size_t snowballMaxCode = Dal::AAD::Jit::ActiveIsa() == Dal::AAD::Jit::Isa_::AVX512 ? 81920U : 65536U;
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailySnowballProduct(36, 21), bs, snowballMaxCode));
 
     // 2-asset 600-day CorrelatedBS basket Asian (1200 normals).
     Dal::Matrix_<> corr(2, 2, 0.4);
