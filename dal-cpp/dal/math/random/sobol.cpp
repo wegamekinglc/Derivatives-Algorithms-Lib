@@ -21266,7 +21266,9 @@ const uint_least32_t* const DIRECTIONS[21201] = {
             void CheckCapacity(size_t numPaths) const;
             void FillUniform(Vector_<>* dst) override;
             void FillNormal(Vector_<>* dst) override;
+            template <size_t LANES_> bool FillNormalPacksImpl(double* dst, size_t nPacks);
             bool FillNormalPacks(double* dst, size_t nPacks) override;
+            bool FillNormalPacks8(double* dst, size_t nPacks) override;
             std::unique_ptr<Random_> Clone() const override {
                 auto seq = std::make_unique<SobolSet_>(iPath_, precise_, polish_);
                 seq->directions_ = directions_;
@@ -21386,33 +21388,23 @@ const uint_least32_t* const DIRECTIONS[21201] = {
 #endif
         }
 
-        template <bool Shifted_>
+        template <bool Shifted_, size_t LANES_>
         void FillSobolPackRows(uint_least32_t* state,
                                const uint_least32_t* shifts,
-                               const uint_least32_t* r0,
-                               const uint_least32_t* r1,
-                               const uint_least32_t* r2,
-                               const uint_least32_t* r3,
+                               const uint_least32_t* const (&rows)[LANES_],
                                size_t nDim,
                                double* out) {
             for (size_t d = 0; d < nDim; ++d) {
-                const uint_least32_t s0 = state[d] ^ r0[d];
-                const uint_least32_t s1 = s0 ^ r1[d];
-                const uint_least32_t s2 = s1 ^ r2[d];
-                const uint_least32_t s3 = s2 ^ r3[d];
-                state[d] = s3;
-                if constexpr (Shifted_) {
-                    const uint_least32_t sh = shifts[d];
-                    out[4 * d + 0] = (static_cast<double>(s0 ^ sh) + 0.5) * MUL;
-                    out[4 * d + 1] = (static_cast<double>(s1 ^ sh) + 0.5) * MUL;
-                    out[4 * d + 2] = (static_cast<double>(s2 ^ sh) + 0.5) * MUL;
-                    out[4 * d + 3] = (static_cast<double>(s3 ^ sh) + 0.5) * MUL;
-                } else {
-                    out[4 * d + 0] = MUL * static_cast<double>(s0);
-                    out[4 * d + 1] = MUL * static_cast<double>(s1);
-                    out[4 * d + 2] = MUL * static_cast<double>(s2);
-                    out[4 * d + 3] = MUL * static_cast<double>(s3);
+                uint_least32_t s = state[d];
+                const uint_least32_t sh = Shifted_ ? shifts[d] : 0U;
+                for (size_t lane = 0; lane < LANES_; ++lane) {
+                    s ^= rows[lane][d];
+                    if constexpr (Shifted_)
+                        out[LANES_ * d + lane] = (static_cast<double>(s ^ sh) + 0.5) * MUL;
+                    else
+                        out[LANES_ * d + lane] = MUL * static_cast<double>(s);
                 }
+                state[d] = s;
             }
         }
         void FillSobolNormalBlock(double* dst, size_t total, bool precise, bool polish) {
@@ -21424,35 +21416,33 @@ const uint_least32_t* const DIRECTIONS[21201] = {
                 dst[i] = InverseNCDF(dst[i], precise, polish);
         }
 
-        template <bool Shifted_> void FillSobolUniformPacks(SobolSet_* sobol, double* dst, size_t nPacks, size_t nDim) {
+        template <bool Shifted_, size_t LANES_>
+        void FillSobolUniformPacks(SobolSet_* sobol, double* dst, size_t nPacks, size_t nDim) {
             auto* const state = sobol->state_.data();
             const auto* const shifts = Shifted_ ? sobol->shifts_.data() : nullptr;
+            const uint_least32_t* rows[LANES_];
             for (size_t pack = 0; pack < nPacks; ++pack) {
-                const int k0 = TrailingZeros(++sobol->iPath_);
-                const int k1 = TrailingZeros(++sobol->iPath_);
-                const int k2 = TrailingZeros(++sobol->iPath_);
-                const int k3 = TrailingZeros(++sobol->iPath_);
-                const auto* const r0 = &*sobol->directions_.Row(k0).begin();
-                const auto* const r1 = &*sobol->directions_.Row(k1).begin();
-                const auto* const r2 = &*sobol->directions_.Row(k2).begin();
-                const auto* const r3 = &*sobol->directions_.Row(k3).begin();
-                FillSobolPackRows<Shifted_>(state, shifts, r0, r1, r2, r3, nDim, dst + pack * nDim * 4);
+                for (size_t lane = 0; lane < LANES_; ++lane)
+                    rows[lane] = &*sobol->directions_.Row(TrailingZeros(++sobol->iPath_)).begin();
+                FillSobolPackRows<Shifted_, LANES_>(state, shifts, rows, nDim, dst + pack * nDim * LANES_);
             }
         }
-        bool SobolSet_::FillNormalPacks(double* dst, size_t nPacks) {
+        template <size_t LANES_> bool SobolSet_::FillNormalPacksImpl(double* dst, size_t nPacks) {
             if (nPacks == 0)
                 return false;
             const size_t nDim = NDim();
             if (nDim == 0)
                 return true;
-            CheckCapacity(nPacks * 4);
+            CheckCapacity(nPacks * LANES_);
             if (shifts_.empty())
-                FillSobolUniformPacks<false>(this, dst, nPacks, nDim);
+                FillSobolUniformPacks<false, LANES_>(this, dst, nPacks, nDim);
             else
-                FillSobolUniformPacks<true>(this, dst, nPacks, nDim);
-            FillSobolNormalBlock(dst, nPacks * nDim * 4, precise_, polish_);
+                FillSobolUniformPacks<true, LANES_>(this, dst, nPacks, nDim);
+            FillSobolNormalBlock(dst, nPacks * nDim * LANES_, precise_, polish_);
             return true;
         }
+        bool SobolSet_::FillNormalPacks(double* dst, size_t nPacks) { return FillNormalPacksImpl<4>(dst, nPacks); }
+        bool SobolSet_::FillNormalPacks8(double* dst, size_t nPacks) { return FillNormalPacksImpl<8>(dst, nPacks); }
     } // namespace
 
     bool Detail::TryFillSobolNormalPacks(Random_* rsg, double* dst, size_t nPacks) {
