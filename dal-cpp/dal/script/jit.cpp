@@ -61,10 +61,59 @@ namespace Dal::AAD {
             }
         }
 
-        static const auto& Steps(const Model& m) { return m.steps_; }
-        static const auto& Bonds(const Model& m, size_t i) { return m.bonds_[i]; }
-        static const auto& Observations(const Model& m, size_t i) { return m.observations_[i]; }
-        static const auto& Discounts(const Model& m, size_t i) { return m.discountBonds_[i]; }
+        template <class T_> using DiscountObs_ = typename GSR_<T_>::DiscountObservation_;
+        template <class T_> using LiborObs_ = typename GSR_<T_>::LiborObservation_;
+        template <class T_> using SwapObs_ = typename GSR_<T_>::SwapObservation_;
+        template <class T_> static const auto& Steps(const GSR_<T_>& m) { return m.steps_; }
+        template <class T_> static const auto& Bonds(const GSR_<T_>& m, size_t i) { return m.bonds_[i]; }
+        template <class T_> static const auto& Observations(const GSR_<T_>& m, size_t i) { return m.observations_[i]; }
+        template <class T_> static const auto& Discounts(const GSR_<T_>& m, size_t i) { return m.discountBonds_[i]; }
+    };
+
+    struct GsrSlvJitAccess_ {
+        template <class T_> static const GSR_<T_>& Rates(const GSRSLV_<T_>& m) { return *m.rates_; }
+        template <class T_> static const auto& Steps(const GSRSLV_<T_>& m) { return m.steps_; }
+        template <class T_> static const auto& SampleEnds(const GSRSLV_<T_>& m) { return m.sampleEnds_; }
+        template <class T_> static const Matrix_<>& DriverLower(const GSRSLV_<T_>& m) { return m.driverLower_; }
+        template <class T_> static const T_& Kappa(const GSRSLV_<T_>& m) { return m.kappa_; }
+        template <class T_> static const T_& VolOfVol(const GSRSLV_<T_>& m) { return m.volOfVol_; }
+        template <class T_> static const Vector_<>& RateShifts(const GSRSLV_<T_>& m) { return m.rateShifts_; }
+        template <class T_> static const Vector_<>& LeverageTimes(const GSRSLV_<T_>& m) { return m.leverageTimes_; }
+        template <class T_> static const Matrix_<T_>& Leverage(const GSRSLV_<T_>& m) { return m.leverage_; }
+    };
+
+    struct HybridJitAccess_ {
+        template <class T_> static const auto& Components(const HybridModel_<T_>& m) { return m.components_; }
+        template <class T_> static const Matrix_<>& Lower(const HybridModel_<T_>& m) { return m.correlation_->LowerAt(0); }
+        template <class T_> static const auto& Correlation(const HybridModel_<T_>& m) { return m.correlation_; }
+        template <class T_> static size_t CorrelatedFactors(const HybridModel_<T_>& m) { return m.factorNames_.size(); }
+        template <class T_> static size_t TotalFactors(const HybridModel_<T_>& m) { return m.totalFactors_; }
+        template <class T_> static const auto& FactorSlots(const HybridModel_<T_>& m) { return m.factorSlots_; }
+        template <class T_> static const auto& StateOffsets(const HybridModel_<T_>& m) { return m.stateOffsets_; }
+        template <class T_> static const auto& Evolving(const HybridModel_<T_>& m) { return m.evolvingComponents_; }
+        template <class T_> static size_t RateSlot(const HybridModel_<T_>& m) { return m.rateSlot_; }
+        template <class T_> static size_t SpotSlot(const HybridModel_<T_>& m) { return m.spotSlot_; }
+        template <class T_> static const Vector_<>& TimeLine(const HybridModel_<T_>& m) { return m.timeLine_; }
+        template <class T_> static const Vector_<size_t>& ProductGrid(const HybridModel_<T_>& m) { return m.productGridIndices_; }
+        template <class T_> static bool TodayOnTimeLine(const HybridModel_<T_>& m) { return m.todayOnTimeLine_; }
+        template <class T_> static const auto& OutputSlots(const HybridModel_<T_>& m) { return m.outputSlots_; }
+        template <class T_> static const Vector_<T_>& InitialCarry(const HybridModel_<T_>& m) { return m.initialCarry_; }
+        template <class T_> static const Vector_<T_>& Numeraires(const HybridModel_<T_>& m) { return m.numeraires_; }
+        template <class T_> static const T_& BsSpot(const HybridBSEquity_<T_>& c) { return c.spot_; }
+        template <class T_> static const Vector_<T_>& BsDrifts(const HybridBSEquity_<T_>& c) { return c.drifts_; }
+        template <class T_> static const Vector_<T_>& BsStds(const HybridBSEquity_<T_>& c) { return c.stds_; }
+        template <class T_> static const Vector_<T_>& FxLevels(const HybridFxBasket_<T_>& c) { return c.levels_; }
+        template <class T_> static const Vector_<T_>& FxDrifts(const HybridFxBasket_<T_>& c) { return c.drifts_; }
+        template <class T_> static const Vector_<T_>& FxStds(const HybridFxBasket_<T_>& c) { return c.stds_; }
+        template <class T_> static const T_& LvSpot(const HybridLocalVolEquity_<T_>& c) { return c.spot_; }
+        template <class T_> static const T_& LvDiv(const HybridLocalVolEquity_<T_>& c) { return c.div_; }
+        template <class T_> static const Vector_<>& LvRootDt(const HybridLocalVolEquity_<T_>& c) { return c.rootDt_; }
+        template <class T_> static const Vector_<T_>& LvCarry(const HybridLocalVolEquity_<T_>& c) { return c.integratedCarry_; }
+        template <class T_> static const LocalVolSurface_<T_>& LvSurface(const HybridLocalVolEquity_<T_>& c) { return c.surface_; }
+        template <class T_> static const Vector_<>& SurfLogSpots(const LocalVolSurface_<T_>& s) { return s.logSpots_; }
+        template <class T_> static const Vector_<>& SurfTimes(const LocalVolSurface_<T_>& s) { return s.times_; }
+        template <class T_> static const Matrix_<T_>& SurfVols(const LocalVolSurface_<T_>& s) { return s.vols_; }
+        template <class T_> static const GSR_<T_>& GsrModel(const HybridGSRRate_<T_>& c) { return *c.model_; }
     };
 } // namespace Dal::AAD
 
@@ -148,11 +197,15 @@ namespace Dal::Script {
                 recording.Close();
             }
 
+            enum class PullbackKind_ : std::uint8_t { NONE, GSR_SLV, HYBRID };
+
             struct Path_ {
                 Graph_ graph_;
                 std::vector<Sample_> samples_;
                 std::vector<double> passiveValues_;
                 std::unordered_map<std::uint64_t, Scalar_> passiveMap_;
+                PullbackKind_ pullback_ = PullbackKind_::NONE;
+                Vector_<> directInputs_;
 
                 static bool IsStructuralConstant(double x) { return x == 0.0 && !std::signbit(x); }
 
@@ -212,6 +265,7 @@ namespace Dal::Script {
 
                 void BuildRates(const AAD::GSR_<double>& model, const Vector_<>& coefficients, size_t constants) {
                     const size_t n = model.NumFactors();
+                    Admit(Access_::Steps(model).size() <= 512, "Unsupported GSR timeline");
                     graph_.active_ = coefficients.size() + constants;
                     Admit(graph_.Inputs() <= MAX_SLOTS, "GSR coefficient limit");
                     size_t bound = 0;
@@ -347,15 +401,19 @@ namespace Dal::Script {
                     BuildEquity(times, single ? nullptr : correlated, graph_.Input(single ? 2 : 3 * assets));
                 }
 
-                static std::unique_ptr<AAD::HybridModel_<RecordNumber_>> MakeRecordedHybrid(const HybridModelData_& data) {
+                template <class T_> static std::unique_ptr<AAD::HybridModel_<T_>> MakeHybrid(const HybridModelData_& data) {
                     Admit(data.correlation_ != nullptr, "Missing hybrid correlation");
-                    Vector_<std::unique_ptr<AAD::HybridComponent_<RecordNumber_>>> components;
+                    Vector_<std::unique_ptr<AAD::HybridComponent_<T_>>> components;
                     components.reserve(data.components_.size());
                     for (const auto& component : data.components_) {
                         Admit(component != nullptr, "Null hybrid component");
-                        components.push_back(AAD::CreateHybridComponent<RecordNumber_>(*component));
+                        components.push_back(AAD::CreateHybridComponent<T_>(*component));
                     }
-                    return std::make_unique<AAD::HybridModel_<RecordNumber_>>(data.domesticCurrency_, std::move(components), *data.correlation_);
+                    return std::make_unique<AAD::HybridModel_<T_>>(data.domesticCurrency_, std::move(components), *data.correlation_);
+                }
+
+                static std::unique_ptr<AAD::HybridModel_<RecordNumber_>> MakeRecordedHybrid(const HybridModelData_& data) {
+                    return MakeHybrid<RecordNumber_>(data);
                 }
 
                 static void RecordHybridSampleOutputs(const AAD::Scenario_<RecordNumber_>& scenario, RecordScope_* scope) {
@@ -530,7 +588,8 @@ namespace Dal::Script {
                 Scalar_ Observation(size_t id) {
                     if (obsAssets_) {
                         Admit(obsCursor_ < obsAssets_->size(), "Unbound JIT loop observation");
-                        return sample_.spots_.at((*obsAssets_)[obsCursor_++]);
+                        const size_t slot = (*obsAssets_)[obsCursor_++];
+                        return !sample_.observations_.empty() ? sample_.observations_.at(slot) : sample_.spots_.at(slot);
                     }
                     Admit(prepared_ != nullptr, "Unbound JIT observation");
                     const auto& request = prepared_->Plan().Request(id);
@@ -1334,10 +1393,9 @@ namespace Dal::Script {
                 return !s.lsmcRqmcReplicates_ && !s.lsmcTrainingMemoryMb_ && s.rsg_ != "irn";
             }
 
-            Vector_<> BindCoefficients(const AAD::GSR_<double>* rates, size_t dates) {
+            Vector_<> BindCoefficients(const AAD::GSR_<double>* rates, size_t) {
                 Vector_<> inputs;
                 if (rates) {
-                    Admit(dates <= 512, "Unsupported GSR timeline");
                     AAD::GsrJitAccess_::Visit(*rates, [&](double x) {
                         Admit(inputs.size() < MAX_SLOTS, "GSR coefficient limit");
                         inputs.push_back(x);
@@ -1347,11 +1405,11 @@ namespace Dal::Script {
             }
 
             void AppendActiveInputs(const AAD::Model_<double>& model,
-                                    const AAD::GSR_<double>* rates,
+                                    bool prebound,
                                     const Vector_<>& constValues,
                                     size_t expected,
                                     Vector_<>* inputs) {
-                if (!rates) {
+                if (!prebound) {
                     inputs->reserve(expected);
                     for (const auto* parameter : model.Parameters())
                         inputs->push_back(*parameter);
@@ -1503,10 +1561,19 @@ namespace Dal::Script {
                 return modes;
             }
 
-            bool ResolveLoopAsset(int id, size_t sampleId, const PreparedScript_& prepared, const CorrelatedBSModelData_* pair, size_t* asset) {
+            bool ResolveLoopAsset(int id,
+                                  size_t sampleId,
+                                  const PreparedScript_& prepared,
+                                  const CorrelatedBSModelData_* pair,
+                                  size_t* asset,
+                                  bool useOutputSlot = false) {
                 const auto& request = prepared.Plan().Request(id);
                 if (!request.modelSlot_.has_value() || request.modelSlot_->sampleId_ != sampleId)
                     return false;
+                if (useOutputSlot) {
+                    *asset = request.modelSlot_->outputId_;
+                    return true;
+                }
                 if (!pair) {
                     *asset = 0;
                     return true;
@@ -1599,10 +1666,11 @@ namespace Dal::Script {
                                      const CorrelatedBSModelData_* pair,
                                      const std::vector<VecReduceMode_>& vecModes,
                                      size_t* pc,
-                                     LoopStepInfo_* info) {
+                                     LoopStepInfo_* info,
+                                     bool useOutputSlot = false) {
                 if (op == LoadObservation) {
                     size_t asset = 0;
-                    if (*pc >= ops.size() || !ResolveLoopAsset(ops[(*pc)++], sampleId, prepared, pair, &asset))
+                    if (*pc >= ops.size() || !ResolveLoopAsset(ops[(*pc)++], sampleId, prepared, pair, &asset, useOutputSlot))
                         return false;
                     info->obsAssets_.push_back(asset);
                     info->canonOps_.push_back(static_cast<int>(asset));
@@ -1627,12 +1695,13 @@ namespace Dal::Script {
                                    const AADBatchSettings_& settings,
                                    const std::vector<VecReduceMode_>& vecModes,
                                    size_t* pc,
-                                   LoopStepInfo_* info) {
+                                   LoopStepInfo_* info,
+                                   bool useOutputSlot = false) {
                 info->canonOps_.push_back(op);
                 if (InspectLoopSimpleOp(op, ops, constants, pc, info) || InspectLoopAssignOrPayOp(op, ops, pc, info))
                     return true;
                 if (op == LoadObservation || op == VectorAppend)
-                    return InspectLoopObsOrVec(op, ops, sampleId, prepared, pair, vecModes, pc, info);
+                    return InspectLoopObsOrVec(op, ops, sampleId, prepared, pair, vecModes, pc, info, useOutputSlot);
                 return InspectLoopFuzzyOp(op, ops, constants, settings, pc, info);
             }
 
@@ -1673,7 +1742,8 @@ namespace Dal::Script {
                                           const CorrelatedBSModelData_* pair,
                                           const ScriptCompiled_& program,
                                           const AADBatchSettings_& settings,
-                                          const std::vector<VecReduceMode_>& vecModes) {
+                                          const std::vector<VecReduceMode_>& vecModes,
+                                          bool useOutputSlot = false) {
                 LoopStepInfo_ info;
                 info.appendedVecs_.assign(vecModes.size(), 0);
                 if (pinned || dt <= 0.0)
@@ -1683,7 +1753,7 @@ namespace Dal::Script {
                 size_t pc = 0;
                 while (pc < ops.size()) {
                     const int op = ops[pc++];
-                    if (!InspectLoopOpcode(op, ops, constants, i, prepared, pair, settings, vecModes, &pc, &info))
+                    if (!InspectLoopOpcode(op, ops, constants, i, prepared, pair, settings, vecModes, &pc, &info, useOutputSlot))
                         return info;
                 }
                 info.loopable_ = true;
@@ -2721,6 +2791,2027 @@ namespace Dal::Script {
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
             }
+
+            // ---- Shared GSR / HJM observation signature & LoopBlock helpers ----
+
+            struct GsrObsItemSig_ {
+                int kind_ = 0; // 0=Discount, 1=Libor, 2=Swap
+                size_t startIdx_ = 0;
+                size_t endIdx_ = 0;
+                std::vector<size_t> fixedPay_;
+                std::vector<size_t> floatStart_, floatEnd_, floatPay_;
+
+                bool operator==(const GsrObsItemSig_& rhs) const {
+                    return kind_ == rhs.kind_ && startIdx_ == rhs.startIdx_ && endIdx_ == rhs.endIdx_ && fixedPay_ == rhs.fixedPay_ &&
+                           floatStart_ == rhs.floatStart_ && floatEnd_ == rhs.floatEnd_ && floatPay_ == rhs.floatPay_;
+                }
+            };
+
+            struct GsrObsSig_ {
+                size_t nBonds_ = 0;
+                std::vector<GsrObsItemSig_> items_;
+
+                bool operator==(const GsrObsSig_& rhs) const { return nBonds_ == rhs.nBonds_ && items_ == rhs.items_; }
+            };
+
+            template <class T_> GsrObsSig_ BuildGsrObsSig(const AAD::GSR_<T_>& model, size_t sample) {
+                GsrObsSig_ sig;
+                sig.nBonds_ = AAD::GsrJitAccess_::Bonds(model, sample).size();
+                for (const auto& req : AAD::GsrJitAccess_::Observations(model, sample)) {
+                    GsrObsItemSig_ item;
+                    if (const auto* df = std::get_if<AAD::GsrJitAccess_::DiscountObs_<T_>>(&req)) {
+                        item.kind_ = 0;
+                        item.startIdx_ = df->start_.index_;
+                        item.endIdx_ = df->end_.index_;
+                    } else if (const auto* f = std::get_if<AAD::GsrJitAccess_::LiborObs_<T_>>(&req)) {
+                        item.kind_ = 1;
+                        item.startIdx_ = f->start_.index_;
+                        item.endIdx_ = f->end_.index_;
+                    } else {
+                        const auto& sw = std::get<AAD::GsrJitAccess_::SwapObs_<T_>>(req);
+                        item.kind_ = 2;
+                        for (const auto& c : sw.fixed_)
+                            item.fixedPay_.push_back(c.payment_.index_);
+                        for (const auto& c : sw.floating_) {
+                            item.floatStart_.push_back(c.fixing_.start_.index_);
+                            item.floatEnd_.push_back(c.fixing_.end_.index_);
+                            item.floatPay_.push_back(c.payment_.index_);
+                        }
+                    }
+                    sig.items_.push_back(std::move(item));
+                }
+                return sig;
+            }
+
+            template <class T_> void CollectGsrObsAccruals(const AAD::GSR_<T_>& model, size_t sample, std::vector<double>* out) {
+                for (const auto& req : AAD::GsrJitAccess_::Observations(model, sample)) {
+                    if (const auto* f = std::get_if<AAD::GsrJitAccess_::LiborObs_<T_>>(&req)) {
+                        out->push_back(f->accrual_);
+                    } else if (const auto* sw = std::get_if<AAD::GsrJitAccess_::SwapObs_<T_>>(&req)) {
+                        for (const auto& c : sw->fixed_)
+                            out->push_back(c.accrual_);
+                        for (const auto& c : sw->floating_) {
+                            out->push_back(c.fixing_.accrual_);
+                            out->push_back(c.accrual_);
+                        }
+                    }
+                }
+            }
+
+            Values_ EmitGsrBondPrices(
+                Graph_* g, size_t nBonds, size_t nFactors, const Values_& state, const Values_* symY, const Values_& inputs, size_t* inCur) {
+                Values_ prices;
+                prices.reserve(nBonds);
+                Values_ loads(nFactors, g->Literal(0.0));
+                for (size_t b = 0; b < nBonds; ++b) {
+                    Scalar_ exponent = inputs[(*inCur)++];
+                    for (size_t k = 0; k < nFactors; ++k) {
+                        loads[k] = inputs[(*inCur)++];
+                        exponent = exponent - loads[k] * state[k];
+                    }
+                    if (symY) {
+                        size_t yIdx = 0;
+                        for (size_t i = 0; i < nFactors; ++i)
+                            for (size_t j = 0; j <= i; ++j, ++yIdx) {
+                                const double w = i == j ? 0.5 : 1.0;
+                                exponent = exponent - ((*symY)[yIdx] * loads[i]) * (loads[j] * w);
+                            }
+                    }
+                    prices.push_back(AAD::Jit::Exp(exponent));
+                    g->guards_.denominators_.push_back(prices.back().slot_);
+                }
+                return prices;
+            }
+
+            Scalar_ EmitGsrSwapObs(Graph_* g,
+                                   const GsrObsItemSig_& item,
+                                   const Values_& prices,
+                                   const Values_& inputs,
+                                   size_t* inCur,
+                                   const Values_& accruals,
+                                   size_t* accCur) {
+                Scalar_ annuity = g->Literal(0.0);
+                Scalar_ floating = g->Literal(0.0);
+                for (const size_t payIdx : item.fixedPay_)
+                    annuity = annuity + prices[payIdx] * accruals[(*accCur)++];
+                g->guards_.denominators_.push_back(annuity.slot_);
+                for (size_t c = 0; c < item.floatPay_.size(); ++c) {
+                    const Scalar_ scale = inputs[(*inCur)++];
+                    const Scalar_ fixAcc = accruals[(*accCur)++];
+                    const Scalar_ payAcc = accruals[(*accCur)++];
+                    const Scalar_ libor = (scale * prices[item.floatStart_[c]] / prices[item.floatEnd_[c]] - 1.0) / fixAcc;
+                    floating = floating + libor * payAcc * prices[item.floatPay_[c]];
+                }
+                return floating / annuity;
+            }
+
+            void EmitGsrObservations(Graph_* g,
+                                     const GsrObsSig_& sig,
+                                     const Values_& prices,
+                                     const Values_& inputs,
+                                     size_t* inCur,
+                                     const Values_& accruals,
+                                     size_t* accCur,
+                                     Values_* obsOut) {
+                obsOut->clear();
+                obsOut->reserve(sig.items_.size());
+                for (const auto& item : sig.items_) {
+                    if (item.kind_ == 0) {
+                        obsOut->push_back(prices[item.endIdx_] / prices[item.startIdx_]);
+                    } else if (item.kind_ == 1) {
+                        const Scalar_ scale = inputs[(*inCur)++];
+                        const Scalar_ acc = accruals[(*accCur)++];
+                        obsOut->push_back((scale * prices[item.startIdx_] / prices[item.endIdx_] - 1.0) / acc);
+                    } else {
+                        obsOut->push_back(EmitGsrSwapObs(g, item, prices, inputs, inCur, accruals, accCur));
+                    }
+                }
+            }
+
+            struct GenericParamLayout_ {
+                size_t paramCount_ = 0;
+                std::vector<size_t> paramIdx_;
+                std::vector<double> uniformVal_;
+                std::vector<double> table_;
+            };
+
+            GenericParamLayout_ BuildGenericParamLayout(size_t len, const std::vector<std::vector<double>>& cols, bool forceVarying) {
+                GenericParamLayout_ layout;
+                std::vector<std::vector<double>> varying;
+                layout.paramIdx_.assign(cols.size(), NO_OPERAND);
+                layout.uniformVal_.assign(cols.size(), 0.0);
+                for (size_t c = 0; c < cols.size(); ++c)
+                    RegisterStepColumn(cols[c], forceVarying, &varying, &layout.paramIdx_[c], &layout.uniformVal_[c]);
+                layout.paramCount_ = varying.size();
+                layout.table_.resize(len * layout.paramCount_);
+                for (size_t k = 0; k < len; ++k)
+                    for (size_t p = 0; p < layout.paramCount_; ++p)
+                        layout.table_[k * layout.paramCount_ + p] = varying[p][k];
+                return layout;
+            }
+
+            Values_ ResolveLayoutScalars(Graph_* g, size_t paramBase, const GenericParamLayout_& layout, size_t offset, size_t count) {
+                Values_ out;
+                out.reserve(count);
+                for (size_t i = 0; i < count; ++i)
+                    out.push_back(ResolveParamScalar(g, paramBase, layout.paramIdx_[offset + i], layout.uniformVal_[offset + i]));
+                return out;
+            }
+
+            State_ InitModelBodyState(Graph_* bg,
+                                      size_t varBase,
+                                      size_t nVars,
+                                      Scalar_ zero,
+                                      const std::vector<VecReduceMode_>& vecModes,
+                                      const std::vector<size_t>& scalarVecIds) {
+                State_ bodyState;
+                bodyState.vars_.reserve(nVars);
+                for (size_t v = 0; v < nVars; ++v)
+                    bodyState.vars_.push_back(bg->Input(varBase + v));
+                bodyState.vecAcc_.assign(vecModes.size(), zero);
+                bodyState.vecCount_.assign(vecModes.size(), 1);
+                for (size_t s = 0; s < scalarVecIds.size(); ++s)
+                    bodyState.vecAcc_[scalarVecIds[s]] = bg->Input(varBase + nVars + s);
+                return bodyState;
+            }
+
+            void EmitStateOutputs(Graph_* bg, const Values_& modelCarries, const State_& bodyState, const std::vector<size_t>& scalarVecIds) {
+                for (const auto& m : modelCarries)
+                    bg->AddOutput(m.slot_);
+                for (const auto& v : bodyState.vars_)
+                    bg->AddOutput(v.slot_);
+                for (const size_t v : scalarVecIds)
+                    bg->AddOutput(bodyState.vecAcc_[v].slot_);
+            }
+
+            void UnpackGenericStateCarries(const std::vector<Scalar_>& outs,
+                                           size_t modelCount,
+                                           size_t len,
+                                           const LoopStepInfo_& info,
+                                           const std::vector<VecReduceMode_>& vecModes,
+                                           const std::vector<size_t>& scalarVecIds,
+                                           Values_* modelCarries,
+                                           State_* state) {
+                for (size_t m = 0; m < modelCount; ++m)
+                    (*modelCarries)[m] = outs[m];
+                for (size_t v = 0; v < state->vars_.size(); ++v)
+                    state->vars_[v] = outs[modelCount + v];
+                for (size_t s = 0; s < scalarVecIds.size(); ++s)
+                    state->vecAcc_[scalarVecIds[s]] = outs[modelCount + state->vars_.size() + s];
+                for (size_t v = 0; v < vecModes.size(); ++v)
+                    state->vecCount_[v] += len * info.appendedVecs_[v];
+            }
+
+            // ---- Standalone GSR LoopBlock folding (1F & Multi-Factor) ----
+
+            struct GsrLoopCtx_ {
+                const PreparedScript_* prepared_;
+                const AAD::GSR_<double>* model_;
+                const ScriptCompiled_* program_;
+                const AADBatchSettings_& settings_;
+                const Vector_<>& coeffs_;
+                const std::vector<VecReduceMode_>& vecModes_;
+                const std::vector<size_t>& scalarVecIds_;
+                const std::vector<GsrObsSig_>& sigs_;
+                size_t nFactors_;
+                size_t constBase_;
+            };
+
+            size_t MatchGsrRunLength(size_t i,
+                                     const ScriptCompiled_& program,
+                                     const std::vector<LoopStepInfo_>& infos,
+                                     const std::vector<GsrObsSig_>& sigs) {
+                if (!infos[i].loopable_)
+                    return 0;
+                size_t j = i + 1;
+                while (j < infos.size() && SameLoopStep(i, j, program, infos) && sigs[i] == sigs[j])
+                    ++j;
+                return j - i;
+            }
+
+            bool HasGsrLoopRun(const ScriptCompiled_& program, const std::vector<LoopStepInfo_>& infos, const std::vector<GsrObsSig_>& sigs) {
+                size_t i = 0;
+                while (i < infos.size()) {
+                    const size_t len = MatchGsrRunLength(i, program, infos, sigs);
+                    if (len >= MIN_LOOP_RUN)
+                        return true;
+                    i += std::max<size_t>(1, len);
+                }
+                return false;
+            }
+
+            size_t CountGsrStepCoeffSlots(const AAD::GSR_<double>& model, size_t sample) {
+                const size_t n = model.NumFactors();
+                size_t count = 1 + 2 * n + (n * (n + 1)) / 2;
+                count += AAD::GsrJitAccess_::Bonds(model, sample).size() * (1 + n);
+                for (const auto& req : AAD::GsrJitAccess_::Observations(model, sample)) {
+                    if (std::holds_alternative<AAD::GsrJitAccess_::LiborObs_<double>>(req))
+                        ++count;
+                    else if (const auto* sw = std::get_if<AAD::GsrJitAccess_::SwapObs_<double>>(&req))
+                        count += sw->floating_.size();
+                }
+                return count;
+            }
+
+            void AdvanceGsrBodyStep(size_t n, const Values_& stepIn, const Values_& z, size_t* inCur, Values_* state, Scalar_* logNum) {
+                Scalar_ logDisc = stepIn[(*inCur)++];
+                for (size_t k = 0; k < n; ++k) {
+                    const Scalar_ loading = stepIn[(*inCur)++];
+                    const Scalar_ discNorm = stepIn[(*inCur)++];
+                    logDisc = logDisc - (loading * (*state)[k] + discNorm * z[k]);
+                }
+                *logNum = *logNum - logDisc;
+                for (size_t k = 0; k < n; ++k)
+                    for (size_t j = 0; j <= k; ++j)
+                        (*state)[k] = (*state)[k] + stepIn[(*inCur)++] * z[j];
+            }
+
+            GenericParamLayout_ BuildGsrRunParamLayout(size_t start, size_t len, const GsrLoopCtx_& ctx) {
+                const size_t nConst = ctx.program_->ConstStreams()[start].size();
+                std::vector<double> firstAcc;
+                CollectGsrObsAccruals(*ctx.model_, start, &firstAcc);
+                const size_t nAcc = firstAcc.size();
+                std::vector<std::vector<double>> cols(nConst + nAcc, std::vector<double>(len, 0.0));
+                for (size_t k = 0; k < len; ++k) {
+                    for (size_t c = 0; c < nConst; ++c)
+                        cols[c][k] = ctx.program_->ConstStreams()[start + k][c];
+                    std::vector<double> acc;
+                    CollectGsrObsAccruals(*ctx.model_, start + k, &acc);
+                    for (size_t a = 0; a < nAcc; ++a)
+                        cols[nConst + a][k] = acc[a];
+                }
+                return BuildGenericParamLayout(len, cols, false);
+            }
+
+            LoopBody_ BuildGsrEventBody(size_t start,
+                                        const LoopStepInfo_& info,
+                                        const GenericParamLayout_& layout,
+                                        size_t nStepIn,
+                                        size_t nVars,
+                                        const GsrLoopCtx_& ctx) {
+                const size_t n = ctx.nFactors_;
+                const size_t nInv = ctx.settings_.nConstVars_;
+                const size_t carryBase = nInv + nStepIn;
+                const size_t nCarry = n + 1 + nVars + ctx.scalarVecIds_.size();
+                const size_t bodyActive = carryBase + nCarry;
+                Path_ bodyPath(Graph_{bodyActive, layout.paramCount_ + n});
+                auto& bg = bodyPath.graph_;
+                const auto zero = bg.Literal(0.0), one = bg.Literal(1.0);
+                Values_ stepIn, state, z;
+                stepIn.reserve(nStepIn);
+                for (size_t i = 0; i < nStepIn; ++i)
+                    stepIn.push_back(bg.Input(nInv + i));
+                state.reserve(n);
+                for (size_t k = 0; k < n; ++k)
+                    state.push_back(bg.Input(carryBase + k));
+                Scalar_ logNum = bg.Input(carryBase + n);
+                z.reserve(n);
+                for (size_t k = 0; k < n; ++k)
+                    z.push_back(bg.Input(bodyActive + layout.paramCount_ + k));
+
+                size_t inCur = 0;
+                AdvanceGsrBodyStep(n, stepIn, z, &inCur, &state, &logNum);
+                const Scalar_ numeraire = AAD::Jit::Exp(logNum);
+                bg.guards_.denominators_.push_back(numeraire.slot_);
+                const auto& sig = ctx.sigs_[start];
+                const Values_ prices = EmitGsrBondPrices(&bg, sig.nBonds_, n, state, nullptr, stepIn, &inCur);
+                const size_t nConst = ctx.program_->ConstStreams()[start].size();
+                const Values_ paramLits = ResolveLayoutScalars(&bg, bodyActive, layout, 0, nConst);
+                const Values_ accVals = ResolveLayoutScalars(&bg, bodyActive, layout, nConst, layout.paramIdx_.size() - nConst);
+                Sample_ sample{{zero}, numeraire, {}, {}};
+                size_t accCur = 0;
+                EmitGsrObservations(&bg, sig, prices, stepIn, &inCur, accVals, &accCur, &sample.observations_);
+                auto bodyState = InitModelBodyState(&bg, carryBase + n + 1, nVars, zero, ctx.vecModes_, ctx.scalarVecIds_);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[start],
+                                 ctx.program_->ConstStreams()[start], &bodyPath, 0, sample, zero, one, zero, zero, {}, 0, false, &paramLits,
+                                 &info.obsAssets_, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), &bodyState);
+                Values_ carries = state;
+                carries.push_back(logNum);
+                EmitStateOutputs(&bg, carries, bodyState, ctx.scalarVecIds_);
+                return {nInv, nCarry, layout.paramCount_, n, std::move(bg), nStepIn};
+            }
+
+            void LowerGsrInlineStep(size_t i,
+                                    const GsrLoopCtx_& ctx,
+                                    size_t* bound,
+                                    size_t* normalIdx,
+                                    Path_* path,
+                                    Values_* modelState,
+                                    State_* state) {
+                auto& g = path->graph_;
+                const size_t n = ctx.nFactors_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                const auto bind = [&](double value) {
+                    Admit(*bound < ctx.coeffs_.size() && ctx.coeffs_[*bound] == value, "Inconsistent GSR loop coefficient order");
+                    return g.Input((*bound)++);
+                };
+                const auto& step = AAD::GsrJitAccess_::Steps(*ctx.model_)[i];
+                if (step.advances_) {
+                    Scalar_ logDisc = bind(step.a_);
+                    for (size_t k = 0; k < n; ++k) {
+                        const auto loading = bind(step.loading_[k]);
+                        const auto normal = bind(step.discountNormals_[k]);
+                        logDisc = logDisc - (loading * (*modelState)[k] + normal * g.Input(g.active_ + *normalIdx + k));
+                    }
+                    (*modelState)[n] = (*modelState)[n] - logDisc;
+                    for (size_t k = 0; k < n; ++k)
+                        for (size_t j = 0; j <= k; ++j)
+                            (*modelState)[k] = (*modelState)[k] + bind(step.lower_(k, j)) * g.Input(g.active_ + *normalIdx + j);
+                    *normalIdx += n;
+                }
+                Sample_ sample{{zero}, AAD::Jit::Exp((*modelState)[n]), {}, {}};
+                g.guards_.denominators_.push_back(sample.numeraire_.slot_);
+                Values_ rateState(modelState->begin(), modelState->begin() + static_cast<std::ptrdiff_t>(n));
+                const auto prices = path->BondPrices(*ctx.model_, i, rateState, bind);
+                path->Observe(*ctx.model_, i, prices, zero, bind, &sample);
+                path->samples_[i] = std::move(sample);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[i], ctx.program_->ConstStreams()[i],
+                                 path,          i,       path->samples_[i], zero, one, zero, zero, {}, ctx.constBase_, false,
+                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), state);
+            }
+
+            void LowerGsrLoopRun(size_t start,
+                                 size_t len,
+                                 const LoopStepInfo_& info,
+                                 const GsrLoopCtx_& ctx,
+                                 size_t* bound,
+                                 size_t* normalIdx,
+                                 Path_* path,
+                                 Values_* modelState,
+                                 State_* state) {
+                const size_t nStepIn = CountGsrStepCoeffSlots(*ctx.model_, start);
+                const auto layout = BuildGsrRunParamLayout(start, len, ctx);
+                const size_t bodyId = AddLoopBody(&path->graph_, BuildGsrEventBody(start, info, layout, nStepIn, state->vars_.size(), ctx));
+                std::vector<size_t> invs;
+                for (size_t c = 0; c < ctx.settings_.nConstVars_; ++c)
+                    invs.push_back(ctx.constBase_ + c);
+                std::vector<size_t> carries;
+                carries.reserve(modelState->size() + state->vars_.size() + ctx.scalarVecIds_.size());
+                for (const auto& m : *modelState)
+                    carries.push_back(m.slot_);
+                for (const auto& v : state->vars_)
+                    carries.push_back(v.slot_);
+                for (const size_t v : ctx.scalarVecIds_)
+                    carries.push_back(state->vecAcc_[v].slot_);
+                std::vector<size_t> stepInputs;
+                stepInputs.reserve(len * nStepIn);
+                for (size_t k = 0; k < len; ++k) {
+                    Admit(CountGsrStepCoeffSlots(*ctx.model_, start + k) == nStepIn, "Inconsistent GSR loop step input width");
+                    for (size_t s = 0; s < nStepIn; ++s)
+                        stepInputs.push_back((*bound)++);
+                }
+                const auto outs = AddLoop(&path->graph_,
+                                          {bodyId, len, *normalIdx, std::move(invs), std::move(carries), layout.table_, {}, std::move(stepInputs)});
+                *normalIdx += len * ctx.nFactors_;
+                UnpackGenericStateCarries(outs, modelState->size(), len, info, ctx.vecModes_, ctx.scalarVecIds_, modelState, state);
+            }
+
+            void BuildGsrLoopInfos(const PreparedScript_& prepared,
+                                   const AAD::GSR_<double>& model,
+                                   const ScriptCompiled_& program,
+                                   const AADBatchSettings_& settings,
+                                   const std::vector<VecReduceMode_>& vecModes,
+                                   std::vector<LoopStepInfo_>* infos,
+                                   std::vector<GsrObsSig_>* sigs) {
+                const auto& times = prepared.TimeLine();
+                const size_t nEvents = program.NodeStreams().size();
+                std::vector<bool> pinned(nEvents, false);
+                MarkPinnedSamples(prepared, program, &pinned);
+                infos->reserve(nEvents);
+                sigs->reserve(nEvents);
+                double prev = 0.0;
+                const auto& steps = AAD::GsrJitAccess_::Steps(model);
+                for (size_t i = 0; i < nEvents; ++i) {
+                    const double dt = times[i] - prev;
+                    const bool pin = pinned[i] || !steps[i].advances_ || !AAD::GsrJitAccess_::Discounts(model, i).empty();
+                    infos->push_back(InspectLoopStep(i, dt, pin, prepared, nullptr, program, settings, vecModes, true));
+                    sigs->push_back(BuildGsrObsSig(model, i));
+                    prev = times[i];
+                }
+            }
+
+            void LowerGsrLoopSequence(const std::vector<LoopStepInfo_>& infos,
+                                      const GsrLoopCtx_& ctx,
+                                      Path_* path,
+                                      Values_* modelState,
+                                      State_* state) {
+                size_t bound = 0, normalIdx = 0, i = 0;
+                while (i < infos.size()) {
+                    const size_t runLen = MatchGsrRunLength(i, *ctx.program_, infos, ctx.sigs_);
+                    const bool useLoop = runLen >= MIN_LOOP_RUN && !NeedsExtremumInitPeel(infos[i], ctx.vecModes_, *state);
+                    if (useLoop) {
+                        LowerGsrLoopRun(i, runLen, infos[i], ctx, &bound, &normalIdx, path, modelState, state);
+                        i += runLen;
+                    } else {
+                        LowerGsrInlineStep(i, ctx, &bound, &normalIdx, path, modelState, state);
+                        ++i;
+                    }
+                }
+                Admit(bound == ctx.coeffs_.size() && normalIdx == path->graph_.normals_, "Inconsistent GSR loop path dimension");
+            }
+
+            std::optional<Path_> TryBuildGsrLoopPath(const ScriptProduct_& product,
+                                                     const PreparedScript_& prepared,
+                                                     const AAD::GSR_<double>& model,
+                                                     const ScriptCompiled_& program,
+                                                     const AADBatchSettings_& settings,
+                                                     const Vector_<>& coeffs) {
+                const size_t nEvents = program.NodeStreams().size();
+                if (nEvents < 16 || !CheckOneToOneEventTimeline(prepared, program))
+                    return std::nullopt;
+                if (coeffs.size() + settings.nConstVars_ + model.SimDim() > MAX_SLOTS)
+                    return std::nullopt;
+                const auto vecModes = AnalyzeVectorModes(product, program);
+                std::vector<LoopStepInfo_> infos;
+                std::vector<GsrObsSig_> sigs;
+                BuildGsrLoopInfos(prepared, model, program, settings, vecModes, &infos, &sigs);
+                if (!HasGsrLoopRun(program, infos, sigs))
+                    return std::nullopt;
+                Path_ path(Graph_{coeffs.size() + settings.nConstVars_, model.SimDim()});
+                path.samples_.resize(nEvents);
+                Values_ modelState(model.NumFactors() + 1, path.graph_.Literal(0.0));
+                std::vector<size_t> scalarVecIds;
+                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                const GsrLoopCtx_ ctx{&prepared, &model, &program, settings, coeffs, vecModes, scalarVecIds, sigs, model.NumFactors(), coeffs.size()};
+                LowerGsrLoopSequence(infos, ctx, &path, &modelState, &state);
+                path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
+                return path;
+            }
+
+            // ---- Shared Two-Stage Direct Pullback + Standalone GSR-SLV LoopBlock folding ----
+
+            void FinishDirectPullback(const Vector_<AAD::Number_*>& params,
+                                      Vector_<AAD::Number_>* coeffs,
+                                      const Vector_<>& seeds,
+                                      size_t nConstVars,
+                                      AAD::RecordingScope_* recording,
+                                      Vector_<>* risks) {
+                const size_t count = seeds.size() - nConstVars;
+                Admit(coeffs->size() == count, "Inconsistent JIT pullback coefficients");
+                for (size_t i = 0; i < count; ++i)
+                    if (!(*coeffs)[i].IsPassive())
+                        AAD::NativeOperations_::AddSeed((*coeffs)[i], seeds[i]);
+                recording->Reverse();
+                size_t index = 0;
+                for (const auto* parameter : params) {
+                    const double risk = AAD::NativeOperations_::ReadAdjoint(*parameter);
+                    Admit(std::isfinite(risk), "Non-finite JIT sensitivity");
+                    (*risks)[index++] = risk;
+                }
+                std::copy(seeds.begin() + static_cast<std::ptrdiff_t>(count), seeds.end(), risks->begin() + static_cast<std::ptrdiff_t>(index));
+                recording->Close();
+            }
+
+            struct GsrSlvRecordedMeta_ {
+                size_t nFactors_ = 0;
+                size_t symYCount_ = 0;
+                size_t stepSlotCount_ = 0;
+                size_t kappaSlot_ = NO_OPERAND;
+                size_t volOfVolSlot_ = NO_OPERAND;
+                Table2D_ levTable_;
+                Matrix_<> driverLower_;
+                std::vector<size_t> sampleEnds_;
+                std::vector<double> stepTime_, stepDt_, stepSqrtDt_;
+                std::vector<std::vector<size_t>> stepSlots_;
+                std::vector<GsrObsSig_> sigs_;
+                std::vector<std::vector<size_t>> sampleObsSlots_;
+                std::vector<std::vector<double>> sampleAccruals_;
+                std::vector<std::vector<size_t>> sampleDiscountBonds_;
+            };
+
+            template <class Step_, class F_> void VisitGsrSlvStep(const Step_& st, size_t n, const F_& bind) {
+                for (size_t k = 0; k < n; ++k)
+                    bind(st.h_[k]);
+                for (size_t k = 0; k < n; ++k)
+                    bind(st.g_[k]);
+                for (size_t k = 0; k < n; ++k)
+                    bind(st.hg_[k]);
+                for (size_t k = 0; k < n; ++k)
+                    bind(st.covarianceH_[k]);
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t j = 0; j <= i; ++j)
+                        bind(st.covariance_(static_cast<int>(i), static_cast<int>(j)));
+                bind(st.bankBase_);
+                bind(st.bridgeVariance_);
+                bind(st.bridgeStd_);
+            }
+
+            template <class T_, class F_> void VisitGsrSlvAll(const AAD::GSRSLV_<T_>& model, const F_& bind) {
+                const auto& lev = AAD::GsrSlvJitAccess_::Leverage(model);
+                for (int r = 0; r < lev.Rows(); ++r)
+                    for (int c = 0; c < lev.Cols(); ++c)
+                        bind(lev(r, c));
+                bind(AAD::GsrSlvJitAccess_::Kappa(model));
+                bind(AAD::GsrSlvJitAccess_::VolOfVol(model));
+                const auto& rates = AAD::GsrSlvJitAccess_::Rates(model);
+                const auto& steps = AAD::GsrSlvJitAccess_::Steps(model);
+                const auto& ends = AAD::GsrSlvJitAccess_::SampleEnds(model);
+                size_t prev = 0;
+                for (size_t e = 0; e < ends.size(); ++e) {
+                    for (size_t s = prev; s < ends[e]; ++s)
+                        VisitGsrSlvStep(steps[s], rates.NumFactors(), bind);
+                    AAD::GsrJitAccess_::VisitObservations(rates, e, bind);
+                    prev = ends[e];
+                }
+            }
+
+            void PullbackGsrSlv(const PreparedScript_& prepared,
+                                const ModelData_& data,
+                                const AADBatchSettings_& settings,
+                                const Vector_<>& seeds,
+                                Vector_<>* risks) {
+                const auto* slv = dynamic_cast<const GSRSLVModelData_*>(&data);
+                Admit(slv != nullptr, "Unsupported GSR-SLV pullback data");
+                AAD::RecordingScope_ recording;
+                ConfigurePassiveConstants(prepared, settings, &recording);
+                AAD::GSRSLV_<AAD::Number_> model(*slv);
+                model.Allocate(prepared.TimeLine(), prepared.DefLine());
+                Admit(model.Parameters().size() == settings.nParams_, "Inconsistent GSR-SLV parameters");
+                AAD::Rewind(*AAD::Tape());
+                for (auto* p : model.Parameters())
+                    AAD::PutOnTape(*p);
+                recording.StartRecording();
+                model.Init(prepared.TimeLine(), prepared.DefLine());
+                Vector_<AAD::Number_> coeffs;
+                VisitGsrSlvAll(model, [&](const AAD::Number_& c) { coeffs.push_back(c); });
+                recording.FinishRecording();
+                FinishDirectPullback(model.Parameters(), &coeffs, seeds, settings.nConstVars_, &recording, risks);
+            }
+
+            void BindGsrSlvStepsAndSamples(const AAD::GSRSLV_<double>& model, GsrSlvRecordedMeta_* meta, Vector_<>* directInputs) {
+                const auto& rates = AAD::GsrSlvJitAccess_::Rates(model);
+                const auto& steps = AAD::GsrSlvJitAccess_::Steps(model);
+                const auto& ends = AAD::GsrSlvJitAccess_::SampleEnds(model);
+                const size_t n = meta->nFactors_;
+                const auto push = [&](double v) {
+                    const size_t slot = directInputs->size();
+                    directInputs->push_back(v);
+                    return slot;
+                };
+                meta->stepTime_.resize(steps.size());
+                meta->stepDt_.resize(steps.size());
+                meta->stepSqrtDt_.resize(steps.size());
+                meta->stepSlots_.resize(steps.size());
+                meta->sigs_.resize(ends.size());
+                meta->sampleObsSlots_.resize(ends.size());
+                meta->sampleAccruals_.resize(ends.size());
+                meta->sampleDiscountBonds_.resize(ends.size());
+                size_t prev = 0;
+                for (size_t e = 0; e < ends.size(); ++e) {
+                    for (size_t s = prev; s < ends[e]; ++s) {
+                        meta->stepTime_[s] = steps[s].time_;
+                        meta->stepDt_[s] = steps[s].width_;
+                        meta->stepSqrtDt_[s] = steps[s].sqrtWidth_;
+                        VisitGsrSlvStep(steps[s], n, [&](double v) { meta->stepSlots_[s].push_back(push(v)); });
+                    }
+                    meta->sigs_[e] = BuildGsrObsSig(rates, e);
+                    CollectGsrObsAccruals(rates, e, &meta->sampleAccruals_[e]);
+                    AAD::GsrJitAccess_::VisitObservations(rates, e, [&](double v) { meta->sampleObsSlots_[e].push_back(push(v)); });
+                    for (const auto& db : AAD::GsrJitAccess_::Discounts(rates, e))
+                        meta->sampleDiscountBonds_[e].push_back(db.index_);
+                    prev = ends[e];
+                }
+                meta->stepSlotCount_ = steps.empty() ? 0 : meta->stepSlots_[0].size();
+            }
+
+            bool BindGsrSlvMeta(const AAD::GSRSLV_<double>& model,
+                                const AADBatchSettings_& settings,
+                                GsrSlvRecordedMeta_* meta,
+                                Vector_<>* directInputs) {
+                const auto& lev = AAD::GsrSlvJitAccess_::Leverage(model);
+                const size_t rows = static_cast<size_t>(lev.Rows()), cols = static_cast<size_t>(lev.Cols());
+                if (rows == 0 || cols == 0)
+                    return false;
+                const auto& xs = AAD::GsrSlvJitAccess_::RateShifts(model);
+                const auto& ts = AAD::GsrSlvJitAccess_::LeverageTimes(model);
+                meta->levTable_ = {0U, rows, cols, std::vector<double>(xs.begin(), xs.end()), std::vector<double>(ts.begin(), ts.end())};
+                for (int r = 0; r < lev.Rows(); ++r)
+                    for (int c = 0; c < lev.Cols(); ++c)
+                        directInputs->push_back(lev(r, c));
+                meta->kappaSlot_ = directInputs->size();
+                directInputs->push_back(AAD::GsrSlvJitAccess_::Kappa(model));
+                meta->volOfVolSlot_ = directInputs->size();
+                directInputs->push_back(AAD::GsrSlvJitAccess_::VolOfVol(model));
+                const auto& rates = AAD::GsrSlvJitAccess_::Rates(model);
+                meta->nFactors_ = rates.NumFactors();
+                meta->symYCount_ = (meta->nFactors_ * (meta->nFactors_ + 1)) / 2;
+                meta->driverLower_ = AAD::GsrSlvJitAccess_::DriverLower(model);
+                const auto& ends = AAD::GsrSlvJitAccess_::SampleEnds(model);
+                meta->sampleEnds_.assign(ends.begin(), ends.end());
+                BindGsrSlvStepsAndSamples(model, meta, directInputs);
+                return directInputs->size() + settings.nConstVars_ + model.SimDim() <= MAX_SLOTS;
+            }
+
+            Values_ CorrelateGsrSlvDrivers(Graph_* g, size_t n, const Matrix_<>& driverLower, const Values_& rawZ) {
+                Values_ drivers(n + 1, g->Literal(0.0));
+                for (int i = 0; i < driverLower.Rows(); ++i)
+                    for (int j = 0; j <= i; ++j)
+                        if (driverLower(i, j) != 0.0)
+                            drivers[static_cast<size_t>(i)] = drivers[static_cast<size_t>(i)] + rawZ[static_cast<size_t>(j)] * driverLower(i, j);
+                return drivers;
+            }
+
+            struct GsrSlvStepScalars_ {
+                Values_ h_, gv_, hg_, covH_, cov_;
+                Scalar_ bankBase_, bridgeVar_, bridgeStd_;
+            };
+
+            GsrSlvStepScalars_ UnpackGsrSlvStepInputs(Graph_* g, size_t n, const Values_& stepIn, size_t* inCur) {
+                const size_t symY = (n * (n + 1)) / 2;
+                const auto take = [&](size_t count) {
+                    Values_ v;
+                    v.reserve(count);
+                    for (size_t k = 0; k < count; ++k)
+                        v.push_back(stepIn[(*inCur)++]);
+                    return v;
+                };
+                static_cast<void>(g);
+                GsrSlvStepScalars_ s{take(n), take(n), take(n), take(n), take(symY), stepIn[*inCur], stepIn[*inCur + 1], stepIn[*inCur + 2]};
+                *inCur += 3;
+                return s;
+            }
+
+            Scalar_ AdvanceGsrSlvRates(Graph_* g,
+                                       size_t n,
+                                       Scalar_ dt,
+                                       Scalar_ sqrtDt,
+                                       Scalar_ varScale,
+                                       Scalar_ diff,
+                                       const GsrSlvStepScalars_& s,
+                                       const Values_& drivers,
+                                       Values_* state) {
+                const size_t symY = (n * (n + 1)) / 2;
+                const auto zero = g->Literal(0.0);
+                const auto halfDt2 = dt * dt * 0.5;
+                Scalar_ yHH = zero;
+                for (size_t i = 0; i < n; ++i) {
+                    Scalar_ drift = zero;
+                    for (size_t j = 0; j < n; ++j) {
+                        const size_t a = std::max(i, j), b = std::min(i, j);
+                        drift = drift + (*state)[n + (a * (a + 1)) / 2 + b] * s.h_[j];
+                    }
+                    yHH = yHH + s.h_[i] * drift;
+                    (*state)[i] = (*state)[i] + dt * drift + halfDt2 * varScale * s.covH_[i] + diff * sqrtDt * s.gv_[i] * drivers[i];
+                }
+                for (size_t k = 0; k < symY; ++k)
+                    (*state)[n + k] = (*state)[n + k] + dt * varScale * s.cov_[k];
+                return yHH;
+            }
+
+            void EmitGsrSlvSubstep(Graph_* g,
+                                   size_t n,
+                                   size_t levTid,
+                                   const Matrix_<>& driverLower,
+                                   Scalar_ kappa,
+                                   Scalar_ volOfVol,
+                                   Scalar_ t0,
+                                   Scalar_ dt,
+                                   Scalar_ sqrtDt,
+                                   const Values_& stepIn,
+                                   const Values_& rawZ,
+                                   size_t* inCur,
+                                   Values_* state) {
+                const size_t symY = (n * (n + 1)) / 2;
+                const auto zero = g->Literal(0.0);
+                const Values_ drivers = CorrelateGsrSlvDrivers(g, n, driverLower, rawZ);
+                const auto s = UnpackGsrSlvStepInputs(g, n, stepIn, inCur);
+                Scalar_ shift = zero, noiseH = zero;
+                for (size_t k = 0; k < n; ++k) {
+                    shift = shift + s.h_[k] * (*state)[k];
+                    noiseH = noiseH + s.hg_[k] * drivers[k];
+                }
+                const Scalar_ lev = AAD::Jit::Lookup2D(shift, t0, levTid);
+                const Scalar_ var = (*state)[n + symY];
+                const Scalar_ varScale = (lev * lev) * var;
+                const Scalar_ sqrtVar =
+                    AAD::Jit::Select(AAD::Jit::CmpGt(var, zero), AAD::Jit::Sqrt(AAD::Jit::Max(var, g->Literal(1e-300))), zero);
+                const Scalar_ diff = lev * sqrtVar;
+                const Scalar_ yHH = AdvanceGsrSlvRates(g, n, dt, sqrtDt, varScale, diff, s, drivers, state);
+                const Scalar_ dt3Over6 = (dt * dt * dt) * (1.0 / 6.0);
+                (*state)[n + symY + 2] = (*state)[n + symY + 2] + s.bankBase_ + dt * shift + (dt * dt * 0.5) * yHH +
+                                         varScale * s.bridgeVar_ * dt3Over6 + diff * ((dt * 0.5) * sqrtDt * noiseH + s.bridgeStd_ * rawZ[n + 1]);
+                const Scalar_ latVar = (*state)[n + symY + 1] + dt * kappa * (g->Literal(1.0) - var) + volOfVol * sqrtDt * sqrtVar * drivers[n];
+                g->guards_.spots_.push_back(latVar.slot_);
+                (*state)[n + symY + 1] = latVar;
+                (*state)[n + symY] = AAD::Jit::Max(latVar, zero);
+            }
+
+            LoopBody_ BuildGsrSlvPureBody(const GenericParamLayout_& layout, const GsrSlvRecordedMeta_& meta) {
+                const size_t nInv = 2U;
+                const size_t nStepIn = meta.stepSlotCount_;
+                const size_t nCarry = meta.nFactors_ + meta.symYCount_ + 3U;
+                const size_t carryBase = nInv + nStepIn;
+                const size_t bodyActive = carryBase + nCarry;
+                const size_t nNorm = meta.nFactors_ + 2U;
+                Graph_ bg{bodyActive, layout.paramCount_ + nNorm};
+                const size_t levTid = AddTable2D(&bg, meta.levTable_);
+                Values_ stepIn, state, rawZ;
+                for (size_t i = 0; i < nStepIn; ++i)
+                    stepIn.push_back(bg.Input(nInv + i));
+                for (size_t i = 0; i < nCarry; ++i)
+                    state.push_back(bg.Input(carryBase + i));
+                for (size_t i = 0; i < nNorm; ++i)
+                    rawZ.push_back(bg.Input(bodyActive + layout.paramCount_ + i));
+                const auto p = ResolveLayoutScalars(&bg, bodyActive, layout, 0, 3);
+                size_t inCur = 0;
+                EmitGsrSlvSubstep(&bg, meta.nFactors_, levTid, meta.driverLower_, bg.Input(0), bg.Input(1), p[0], p[1], p[2], stepIn, rawZ, &inCur,
+                                  &state);
+                for (const auto& s : state)
+                    bg.AddOutput(s.slot_);
+                return {nInv, nCarry, layout.paramCount_, nNorm, std::move(bg), nStepIn};
+            }
+
+            void EmitGsrSlvInlineSubstep(
+                size_t step, const GsrSlvRecordedMeta_& meta, size_t levTid, size_t* normalIdx, Graph_* g, Values_* modelState) {
+                const size_t nNorm = meta.nFactors_ + 2U;
+                Values_ stepIn, rawZ;
+                for (const size_t slot : meta.stepSlots_[step])
+                    stepIn.push_back({g, slot});
+                for (size_t k = 0; k < nNorm; ++k)
+                    rawZ.push_back(g->Input(g->active_ + *normalIdx + k));
+                size_t inCur = 0;
+                EmitGsrSlvSubstep(g, meta.nFactors_, levTid, meta.driverLower_, {g, meta.kappaSlot_}, {g, meta.volOfVolSlot_},
+                                  g->Literal(meta.stepTime_[step]), g->Literal(meta.stepDt_[step]), g->Literal(meta.stepSqrtDt_[step]), stepIn, rawZ,
+                                  &inCur, modelState);
+                *normalIdx += nNorm;
+            }
+
+            void LowerGsrSlvPureSubsteps(
+                size_t firstStep, size_t count, const GsrSlvRecordedMeta_& meta, size_t levTid, size_t* normalIdx, Graph_* g, Values_* modelState) {
+                if (count == 0)
+                    return;
+                if (count < 2) {
+                    EmitGsrSlvInlineSubstep(firstStep, meta, levTid, normalIdx, g, modelState);
+                    return;
+                }
+                const size_t nNorm = meta.nFactors_ + 2U;
+                std::vector<std::vector<double>> cols(3, std::vector<double>(count, 0.0));
+                for (size_t k = 0; k < count; ++k) {
+                    cols[0][k] = meta.stepTime_[firstStep + k];
+                    cols[1][k] = meta.stepDt_[firstStep + k];
+                    cols[2][k] = meta.stepSqrtDt_[firstStep + k];
+                }
+                const auto layout = BuildGenericParamLayout(count, cols, true);
+                const size_t bodyId = AddLoopBody(g, BuildGsrSlvPureBody(layout, meta));
+                std::vector<size_t> carries, stepInputs;
+                for (const auto& s : *modelState)
+                    carries.push_back(s.slot_);
+                stepInputs.reserve(count * meta.stepSlotCount_);
+                for (size_t k = 0; k < count; ++k)
+                    stepInputs.insert(stepInputs.end(), meta.stepSlots_[firstStep + k].begin(), meta.stepSlots_[firstStep + k].end());
+                const auto outs = AddLoop(g, {bodyId, count, *normalIdx, {meta.kappaSlot_, meta.volOfVolSlot_}, std::move(carries), layout.table_,
+                                              {}, std::move(stepInputs)});
+                *normalIdx += count * nNorm;
+                for (size_t i = 0; i < modelState->size(); ++i)
+                    (*modelState)[i] = outs[i];
+            }
+
+            struct GsrSlvLoopCtx_ {
+                const PreparedScript_* prepared_;
+                const ScriptCompiled_* program_;
+                const AADBatchSettings_& settings_;
+                const std::vector<VecReduceMode_>& vecModes_;
+                const std::vector<size_t>& scalarVecIds_;
+                const GsrSlvRecordedMeta_& meta_;
+                size_t outerLevTid_;
+                size_t constBase_;
+            };
+
+            LoopBody_ BuildGsrSlvEventBody(size_t eventStart,
+                                           const LoopStepInfo_& info,
+                                           const GenericParamLayout_& layout,
+                                           size_t nObsSlots,
+                                           size_t nVars,
+                                           const GsrSlvLoopCtx_& ctx) {
+                const auto& meta = ctx.meta_;
+                const size_t nInv = 2U + ctx.settings_.nConstVars_;
+                const size_t nStepIn = meta.stepSlotCount_ + nObsSlots;
+                const size_t carryBase = nInv + nStepIn;
+                const size_t nModel = meta.nFactors_ + meta.symYCount_ + 3U;
+                const size_t nCarry = nModel + nVars + ctx.scalarVecIds_.size();
+                const size_t bodyActive = carryBase + nCarry;
+                const size_t nNorm = meta.nFactors_ + 2U;
+                Path_ bodyPath(Graph_{bodyActive, layout.paramCount_ + nNorm});
+                auto& bg = bodyPath.graph_;
+                const size_t levTid = AddTable2D(&bg, meta.levTable_);
+                const auto zero = bg.Literal(0.0), one = bg.Literal(1.0);
+                Values_ stepIn, modelState, rawZ;
+                for (size_t i = 0; i < nStepIn; ++i)
+                    stepIn.push_back(bg.Input(nInv + i));
+                for (size_t i = 0; i < nModel; ++i)
+                    modelState.push_back(bg.Input(carryBase + i));
+                for (size_t i = 0; i < nNorm; ++i)
+                    rawZ.push_back(bg.Input(bodyActive + layout.paramCount_ + i));
+                const auto stepP = ResolveLayoutScalars(&bg, bodyActive, layout, 0, 3);
+                size_t inCur = 0;
+                EmitGsrSlvSubstep(&bg, meta.nFactors_, levTid, meta.driverLower_, bg.Input(0), bg.Input(1), stepP[0], stepP[1], stepP[2], stepIn,
+                                  rawZ, &inCur, &modelState);
+                const Scalar_ numeraire = AAD::Jit::Exp(modelState[meta.nFactors_ + meta.symYCount_ + 2]);
+                bg.guards_.denominators_.push_back(numeraire.slot_);
+                Values_ x(modelState.begin(), modelState.begin() + static_cast<std::ptrdiff_t>(meta.nFactors_));
+                Values_ symY(modelState.begin() + static_cast<std::ptrdiff_t>(meta.nFactors_),
+                             modelState.begin() + static_cast<std::ptrdiff_t>(meta.nFactors_ + meta.symYCount_));
+                const auto& sig = meta.sigs_[eventStart];
+                const Values_ prices = EmitGsrBondPrices(&bg, sig.nBonds_, meta.nFactors_, x, &symY, stepIn, &inCur);
+                const size_t nConst = ctx.program_->ConstStreams()[eventStart].size();
+                const Values_ paramLits = ResolveLayoutScalars(&bg, bodyActive, layout, 3, nConst);
+                const Values_ accVals = ResolveLayoutScalars(&bg, bodyActive, layout, 3 + nConst, layout.paramIdx_.size() - 3 - nConst);
+                Sample_ sample{{zero}, numeraire, {}, {}};
+                size_t accCur = 0;
+                EmitGsrObservations(&bg, sig, prices, stepIn, &inCur, accVals, &accCur, &sample.observations_);
+                auto bodyState = InitModelBodyState(&bg, carryBase + nModel, nVars, zero, ctx.vecModes_, ctx.scalarVecIds_);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[eventStart],
+                                 ctx.program_->ConstStreams()[eventStart], &bodyPath, 0, sample, zero, one, zero, zero, {}, 2U, false, &paramLits,
+                                 &info.obsAssets_, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), &bodyState);
+                EmitStateOutputs(&bg, modelState, bodyState, ctx.scalarVecIds_);
+                return {nInv, nCarry, layout.paramCount_, nNorm, std::move(bg), nStepIn};
+            }
+
+            std::vector<size_t> CollectGenericCarries(const Values_& modelState, const State_& state, const std::vector<size_t>& scalarVecIds) {
+                std::vector<size_t> carries;
+                carries.reserve(modelState.size() + state.vars_.size() + scalarVecIds.size());
+                for (const auto& m : modelState)
+                    carries.push_back(m.slot_);
+                for (const auto& v : state.vars_)
+                    carries.push_back(v.slot_);
+                for (const size_t v : scalarVecIds)
+                    carries.push_back(state.vecAcc_[v].slot_);
+                return carries;
+            }
+
+            GenericParamLayout_ BuildGsrSlvEventLayout(size_t eventStart, size_t len, const GsrSlvLoopCtx_& ctx) {
+                const auto& meta = ctx.meta_;
+                const size_t firstStep = meta.sampleEnds_[eventStart] - 1;
+                const size_t nConst = ctx.program_->ConstStreams()[eventStart].size();
+                const size_t nAcc = meta.sampleAccruals_[eventStart].size();
+                std::vector<std::vector<double>> cols(3 + nConst + nAcc, std::vector<double>(len, 0.0));
+                for (size_t k = 0; k < len; ++k) {
+                    cols[0][k] = meta.stepTime_[firstStep + k];
+                    cols[1][k] = meta.stepDt_[firstStep + k];
+                    cols[2][k] = meta.stepSqrtDt_[firstStep + k];
+                    for (size_t c = 0; c < nConst; ++c)
+                        cols[3 + c][k] = ctx.program_->ConstStreams()[eventStart + k][c];
+                    for (size_t a = 0; a < nAcc; ++a)
+                        cols[3 + nConst + a][k] = meta.sampleAccruals_[eventStart + k][a];
+                }
+                return BuildGenericParamLayout(len, cols, false);
+            }
+
+            void LowerGsrSlvEventRun(size_t eventStart,
+                                     size_t len,
+                                     const LoopStepInfo_& info,
+                                     const GsrSlvLoopCtx_& ctx,
+                                     size_t* normalIdx,
+                                     Path_* path,
+                                     Values_* modelState,
+                                     State_* state) {
+                const auto& meta = ctx.meta_;
+                const size_t firstStep = meta.sampleEnds_[eventStart] - 1;
+                const size_t nObsSlots = meta.sampleObsSlots_[eventStart].size();
+                const auto layout = BuildGsrSlvEventLayout(eventStart, len, ctx);
+                const size_t bodyId = AddLoopBody(&path->graph_, BuildGsrSlvEventBody(eventStart, info, layout, nObsSlots, state->vars_.size(), ctx));
+                std::vector<size_t> invs{meta.kappaSlot_, meta.volOfVolSlot_};
+                for (size_t c = 0; c < ctx.settings_.nConstVars_; ++c)
+                    invs.push_back(ctx.constBase_ + c);
+                auto carries = CollectGenericCarries(*modelState, *state, ctx.scalarVecIds_);
+                std::vector<size_t> stepInputs;
+                stepInputs.reserve(len * (meta.stepSlotCount_ + nObsSlots));
+                for (size_t k = 0; k < len; ++k) {
+                    const auto& ss = meta.stepSlots_[firstStep + k];
+                    const auto& os = meta.sampleObsSlots_[eventStart + k];
+                    stepInputs.insert(stepInputs.end(), ss.begin(), ss.end());
+                    stepInputs.insert(stepInputs.end(), os.begin(), os.end());
+                }
+                const auto outs = AddLoop(&path->graph_,
+                                          {bodyId, len, *normalIdx, std::move(invs), std::move(carries), layout.table_, {}, std::move(stepInputs)});
+                *normalIdx += len * (meta.nFactors_ + 2U);
+                UnpackGenericStateCarries(outs, modelState->size(), len, info, ctx.vecModes_, ctx.scalarVecIds_, modelState, state);
+            }
+
+            void LowerGsrSlvInlineEvent(size_t e,
+                                        size_t prevStep,
+                                        const GsrSlvLoopCtx_& ctx,
+                                        size_t* normalIdx,
+                                        Path_* path,
+                                        Values_* modelState,
+                                        State_* state) {
+                const auto& meta = ctx.meta_;
+                auto& g = path->graph_;
+                const size_t target = meta.sampleEnds_[e];
+                LowerGsrSlvPureSubsteps(prevStep, target - prevStep, meta, ctx.outerLevTid_, normalIdx, &g, modelState);
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                const Scalar_ numeraire = AAD::Jit::Exp((*modelState)[meta.nFactors_ + meta.symYCount_ + 2]);
+                g.guards_.denominators_.push_back(numeraire.slot_);
+                Values_ x(modelState->begin(), modelState->begin() + static_cast<std::ptrdiff_t>(meta.nFactors_));
+                Values_ symY(modelState->begin() + static_cast<std::ptrdiff_t>(meta.nFactors_),
+                             modelState->begin() + static_cast<std::ptrdiff_t>(meta.nFactors_ + meta.symYCount_));
+                Values_ obsIn, accVals;
+                for (const size_t s : meta.sampleObsSlots_[e])
+                    obsIn.push_back({&g, s});
+                for (const double a : meta.sampleAccruals_[e])
+                    accVals.push_back(g.Literal(a));
+                size_t inCur = 0, accCur = 0;
+                const Values_ prices = EmitGsrBondPrices(&g, meta.sigs_[e].nBonds_, meta.nFactors_, x, &symY, obsIn, &inCur);
+                Sample_ sample{{zero}, numeraire, {}, {}};
+                EmitGsrObservations(&g, meta.sigs_[e], prices, obsIn, &inCur, accVals, &accCur, &sample.observations_);
+                for (const size_t idx : meta.sampleDiscountBonds_[e])
+                    sample.discounts_.push_back(prices[idx]);
+                path->samples_[e] = std::move(sample);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[e], ctx.program_->ConstStreams()[e],
+                                 path,          e,       path->samples_[e], zero, one, zero, zero, {}, ctx.constBase_, false,
+                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), state);
+            }
+
+            bool HasGsrSlvLoopWork(const ScriptCompiled_& program, const std::vector<LoopStepInfo_>& infos, const GsrSlvRecordedMeta_& meta) {
+                if (meta.stepSlots_.size() >= 8) {
+                    size_t prev = 0;
+                    for (const size_t end : meta.sampleEnds_) {
+                        if (end - prev >= 2)
+                            return true;
+                        prev = end;
+                    }
+                }
+                return HasGsrLoopRun(program, infos, meta.sigs_);
+            }
+
+            std::vector<LoopStepInfo_> BuildGsrSlvLoopInfos(const PreparedScript_& prepared,
+                                                            const ScriptCompiled_& program,
+                                                            const AADBatchSettings_& settings,
+                                                            const std::vector<VecReduceMode_>& vecModes,
+                                                            const GsrSlvRecordedMeta_& meta) {
+                const size_t nEvents = program.NodeStreams().size();
+                std::vector<bool> pinned(nEvents, false);
+                MarkPinnedSamples(prepared, program, &pinned);
+                std::vector<LoopStepInfo_> infos;
+                infos.reserve(nEvents);
+                double prevTime = 0.0;
+                for (size_t e = 0; e < nEvents; ++e) {
+                    const size_t prevEnd = e == 0 ? 0U : meta.sampleEnds_[e - 1];
+                    const bool pin = pinned[e] || (meta.sampleEnds_[e] - prevEnd != 1) || !meta.sampleDiscountBonds_[e].empty();
+                    infos.push_back(InspectLoopStep(e, prepared.TimeLine()[e] - prevTime, pin, prepared, nullptr, program, settings, vecModes, true));
+                    prevTime = prepared.TimeLine()[e];
+                }
+                return infos;
+            }
+
+            void LowerGsrSlvLoopSequence(const std::vector<LoopStepInfo_>& infos,
+                                         const GsrSlvLoopCtx_& ctx,
+                                         Path_* path,
+                                         Values_* modelState,
+                                         State_* state) {
+                size_t e = 0, prevStep = 0, normalIdx = 0;
+                while (e < infos.size()) {
+                    const size_t runLen = MatchGsrRunLength(e, *ctx.program_, infos, ctx.meta_.sigs_);
+                    const bool useLoop = runLen >= MIN_LOOP_RUN && !NeedsExtremumInitPeel(infos[e], ctx.vecModes_, *state);
+                    if (useLoop) {
+                        LowerGsrSlvEventRun(e, runLen, infos[e], ctx, &normalIdx, path, modelState, state);
+                        prevStep = ctx.meta_.sampleEnds_[e + runLen - 1];
+                        e += runLen;
+                    } else {
+                        LowerGsrSlvInlineEvent(e, prevStep, ctx, &normalIdx, path, modelState, state);
+                        prevStep = ctx.meta_.sampleEnds_[e];
+                        ++e;
+                    }
+                }
+                Admit(normalIdx == path->graph_.normals_, "Inconsistent GSR-SLV loop path dimension");
+            }
+
+            std::optional<Path_> TryBuildGsrSlvLoopPath(const ScriptProduct_& product,
+                                                        const PreparedScript_& prepared,
+                                                        const AAD::Model_<double>& model,
+                                                        const ModelData_& data,
+                                                        const ScriptCompiled_& program,
+                                                        const AADBatchSettings_& settings) {
+                const auto* slv = dynamic_cast<const GSRSLVModelData_*>(&data);
+                if (!slv || typeid(model) != typeid(AAD::GSRSLV_<double>) || !CheckOneToOneEventTimeline(prepared, program))
+                    return std::nullopt;
+                const auto& slvModel = static_cast<const AAD::GSRSLV_<double>&>(model);
+                GsrSlvRecordedMeta_ meta;
+                Vector_<> directInputs;
+                if (!BindGsrSlvMeta(slvModel, settings, &meta, &directInputs))
+                    return std::nullopt;
+                const auto vecModes = AnalyzeVectorModes(product, program);
+                const auto infos = BuildGsrSlvLoopInfos(prepared, program, settings, vecModes, meta);
+                if (!HasGsrSlvLoopWork(program, infos, meta))
+                    return std::nullopt;
+                Path_ path(Graph_{directInputs.size() + settings.nConstVars_, slvModel.SimDim()});
+                path.pullback_ = PullbackKind_::GSR_SLV;
+                path.directInputs_ = std::move(directInputs);
+                path.samples_.resize(infos.size());
+                const size_t outerLevTid = AddTable2D(&path.graph_, meta.levTable_);
+                const auto zero = path.graph_.Literal(0.0), one = path.graph_.Literal(1.0);
+                Values_ modelState(meta.nFactors_ + meta.symYCount_ + 3U, zero);
+                modelState[meta.nFactors_ + meta.symYCount_] = one;
+                modelState[meta.nFactors_ + meta.symYCount_ + 1] = one;
+                std::vector<size_t> scalarVecIds;
+                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                const GsrSlvLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLevTid, path.directInputs_.size()};
+                LowerGsrSlvLoopSequence(infos, ctx, &path, &modelState, &state);
+                path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
+                return path;
+            }
+
+            // ---- General HybridModel LoopBlock folding (BS / FXBasket / LocalVol + Det / LogDF / GSR) ----
+
+            enum class HybridCompKind_ : std::uint8_t { DET_RATE, LOGDF_RATE, GSR_RATE, BS, FX, LV };
+
+            struct HybridCompInfo_ {
+                HybridCompKind_ kind_ = HybridCompKind_::DET_RATE;
+                size_t compIndex_ = 0;
+                size_t stateOffset_ = 0;
+                size_t stateDim_ = 0;
+                std::vector<size_t> factorSlots_;
+                size_t lvTableIdx_ = NO_OPERAND;
+            };
+
+            struct HybridOutputRef_ {
+                size_t component_ = 0;
+                size_t observable_ = 0;
+                bool operator==(const HybridOutputRef_& rhs) const { return component_ == rhs.component_ && observable_ == rhs.observable_; }
+            };
+
+            struct GeneralHybridMeta_ {
+                bool detNumeraire_ = true;
+                bool hasGsrRate_ = false;
+                bool needsCarryAdj_ = false;
+                bool todayOnTimeLine_ = false;
+                size_t rateSlot_ = 0;
+                size_t spotSlot_ = 0;
+                size_t totalState_ = 0;
+                size_t corrFactors_ = 0;
+                size_t totalFactors_ = 0;
+                size_t stepSlotCount_ = 0;
+                Matrix_<> lower_;
+                std::vector<HybridCompInfo_> comps_;
+                std::vector<size_t> evolving_;
+                std::vector<Table2D_> lvTables_;
+                std::vector<size_t> initStateSlots_;
+                std::vector<std::vector<size_t>> todaySpotSlots_;
+                std::vector<size_t> productGrid_;
+                std::vector<double> stepTime_, stepSqrtDt_;
+                std::vector<std::vector<size_t>> stepSlots_;
+                std::vector<size_t> sampleNumSlots_;
+                std::vector<std::vector<size_t>> sampleDetDiscounts_;
+                std::vector<GsrObsSig_> sigs_;
+                std::vector<std::vector<size_t>> sampleObsSlots_;
+                std::vector<std::vector<double>> sampleAccruals_;
+                std::vector<std::vector<size_t>> sampleDiscountBonds_;
+                std::vector<std::vector<HybridOutputRef_>> sampleOutputs_;
+            };
+
+            template <class T_, class F_> void VisitHybridLvTables(const AAD::HybridModel_<T_>& m, const F_& bind) {
+                for (const auto& comp : AAD::HybridJitAccess_::Components(m)) {
+                    if (const auto* lv = dynamic_cast<const AAD::HybridLocalVolEquity_<T_>*>(comp.get())) {
+                        const auto& vols = AAD::HybridJitAccess_::SurfVols(AAD::HybridJitAccess_::LvSurface(*lv));
+                        for (int r = 0; r < vols.Rows(); ++r)
+                            for (int c = 0; c < vols.Cols(); ++c)
+                                bind(vols(r, c));
+                    }
+                }
+            }
+
+            template <class T_, class F_> void VisitHybridInitComp(const AAD::HybridComponent_<T_>* comp, const F_& bind) {
+                if (const auto* bs = dynamic_cast<const AAD::HybridBSEquity_<T_>*>(comp)) {
+                    const auto& spot = AAD::HybridJitAccess_::BsSpot(*bs);
+                    bind(Dal::log(spot));
+                    bind(spot);
+                } else if (const auto* fx = dynamic_cast<const AAD::HybridFxBasket_<T_>*>(comp)) {
+                    const auto& lvls = AAD::HybridJitAccess_::FxLevels(*fx);
+                    for (size_t k = 0; k < fx->StateDim(); ++k) {
+                        bind(Dal::log(lvls[3 * k]));
+                        bind(lvls[3 * k]);
+                    }
+                } else if (const auto* lv = dynamic_cast<const AAD::HybridLocalVolEquity_<T_>*>(comp)) {
+                    const auto& spot = AAD::HybridJitAccess_::LvSpot(*lv);
+                    bind(Dal::log(spot));
+                    bind(spot);
+                }
+            }
+
+            template <class T_, class F_>
+            void VisitHybridGsrStep(const AAD::GSR_<T_>& gsr, size_t step, bool needCarry, const T_& carry, const F_& bind) {
+                const auto& st = AAD::GsrJitAccess_::Steps(gsr)[step + 1];
+                bind(st.hybridDrift_);
+                bind(st.hybridBridgeVol_);
+                for (size_t k = 0; k < gsr.NumFactors(); ++k) {
+                    bind(st.loading_[k]);
+                    bind(st.hybridNormals_[k]);
+                    bind(st.hybridStateVol_[k]);
+                }
+                if (needCarry)
+                    bind(carry);
+            }
+
+            template <class T_, class F_>
+            void VisitHybridCompStep(const AAD::HybridComponent_<T_>* comp, size_t step, double dt, bool needCarry, const T_& carry, const F_& bind) {
+                if (const auto* gsr = dynamic_cast<const AAD::HybridGSRRate_<T_>*>(comp)) {
+                    VisitHybridGsrStep(AAD::HybridJitAccess_::GsrModel(*gsr), step, needCarry, carry, bind);
+                } else if (const auto* bs = dynamic_cast<const AAD::HybridBSEquity_<T_>*>(comp)) {
+                    bind(AAD::HybridJitAccess_::BsDrifts(*bs)[step]);
+                    bind(AAD::HybridJitAccess_::BsStds(*bs)[step]);
+                } else if (const auto* fx = dynamic_cast<const AAD::HybridFxBasket_<T_>*>(comp)) {
+                    const auto& dr = AAD::HybridJitAccess_::FxDrifts(*fx);
+                    const auto& sd = AAD::HybridJitAccess_::FxStds(*fx);
+                    for (size_t k = 0; k < fx->StateDim(); ++k) {
+                        bind(dr[step * fx->StateDim() + k]);
+                        bind(sd[step * fx->StateDim() + k]);
+                    }
+                } else if (const auto* lv = dynamic_cast<const AAD::HybridLocalVolEquity_<T_>*>(comp)) {
+                    bind(AAD::HybridJitAccess_::LvCarry(*lv)[step] - AAD::HybridJitAccess_::LvDiv(*lv) * dt);
+                }
+            }
+
+            template <class T_, class F_>
+            void VisitHybridSample(const AAD::HybridModel_<T_>& m, const PreparedScript_& prepared, size_t e, const F_& bind) {
+                const auto& comps = AAD::HybridJitAccess_::Components(m);
+                const size_t rateSlot = AAD::HybridJitAccess_::RateSlot(m);
+                const auto* gsrRate = dynamic_cast<const AAD::HybridGSRRate_<T_>*>(comps[rateSlot].get());
+                const auto& def = prepared.DefLine()[e];
+                if (m.NumeraireIsDeterministic() && def.numeraire_)
+                    bind(AAD::HybridJitAccess_::Numeraires(m)[e]);
+                if (gsrRate)
+                    AAD::GsrJitAccess_::VisitObservations(AAD::HybridJitAccess_::GsrModel(*gsrRate), AAD::HybridJitAccess_::ProductGrid(m)[e], bind);
+                else if (m.NumeraireIsDeterministic() && !def.discountMats_.empty()) {
+                    const T_ logBase = comps[rateSlot]->LogDiscount(prepared.TimeLine()[e]);
+                    for (const double mat : def.discountMats_)
+                        bind(Dal::exp(comps[rateSlot]->LogDiscount(mat) - logBase));
+                }
+            }
+
+            template <class T_, class F_> void VisitHybridAll(const AAD::HybridModel_<T_>& m, const PreparedScript_& prepared, const F_& bind) {
+                VisitHybridLvTables(m, bind);
+                const auto& comps = AAD::HybridJitAccess_::Components(m);
+                for (const auto& comp : comps)
+                    VisitHybridInitComp(comp.get(), bind);
+                const auto& simTimes = AAD::HybridJitAccess_::TimeLine(m);
+                const auto& evolving = AAD::HybridJitAccess_::Evolving(m);
+                const auto& carry = AAD::HybridJitAccess_::InitialCarry(m);
+                const auto& pg = AAD::HybridJitAccess_::ProductGrid(m);
+                const bool needCarry = !m.NumeraireIsDeterministic() && evolving.size() > 1;
+                size_t prev = 0;
+                for (size_t e = 0; e < pg.size(); ++e) {
+                    for (size_t s = prev; s < pg[e]; ++s) {
+                        const double dt = simTimes[s + 1] - simTimes[s];
+                        for (const size_t ci : evolving)
+                            VisitHybridCompStep(comps[ci].get(), s, dt, needCarry, carry[s], bind);
+                    }
+                    VisitHybridSample(m, prepared, e, bind);
+                    prev = pg[e];
+                }
+            }
+
+            void PullbackHybrid(const PreparedScript_& prepared,
+                                const ModelData_& data,
+                                const AADBatchSettings_& settings,
+                                const Vector_<>& seeds,
+                                Vector_<>* risks) {
+                const auto* hybrid = dynamic_cast<const HybridModelData_*>(&data);
+                Admit(hybrid != nullptr, "Unsupported hybrid pullback data");
+                AAD::RecordingScope_ recording;
+                ConfigurePassiveConstants(prepared, settings, &recording);
+                auto model = Path_::MakeHybrid<AAD::Number_>(*hybrid);
+                model->Allocate(prepared.TimeLine(), prepared.DefLine());
+                Admit(model->Parameters().size() == settings.nParams_, "Inconsistent hybrid parameters");
+                AAD::Rewind(*AAD::Tape());
+                for (auto* p : model->Parameters())
+                    AAD::PutOnTape(*p);
+                recording.StartRecording();
+                model->Init(prepared.TimeLine(), prepared.DefLine());
+                Vector_<AAD::Number_> coeffs;
+                VisitHybridAll(*model, prepared, [&](const AAD::Number_& c) { coeffs.push_back(c); });
+                recording.FinishRecording();
+                FinishDirectPullback(model->Parameters(), &coeffs, seeds, settings.nConstVars_, &recording, risks);
+            }
+
+            bool ClassifyHybridRateComp(const AAD::HybridComponent_<double>* comp, HybridCompInfo_* ci, GeneralHybridMeta_* meta) {
+                if (dynamic_cast<const AAD::HybridDeterministicRate_<double>*>(comp)) {
+                    ci->kind_ = HybridCompKind_::DET_RATE;
+                    return true;
+                }
+                if (dynamic_cast<const AAD::HybridLogDfRate_<double>*>(comp)) {
+                    ci->kind_ = HybridCompKind_::LOGDF_RATE;
+                    return true;
+                }
+                if (dynamic_cast<const AAD::HybridGSRRate_<double>*>(comp)) {
+                    ci->kind_ = HybridCompKind_::GSR_RATE;
+                    meta->hasGsrRate_ = true;
+                    return true;
+                }
+                return false;
+            }
+
+            bool ClassifyHybridAssetComp(
+                const AAD::HybridComponent_<double>* comp, HybridCompInfo_* ci, GeneralHybridMeta_* meta, Vector_<>* directInputs) {
+                if (dynamic_cast<const AAD::HybridBSEquity_<double>*>(comp)) {
+                    ci->kind_ = HybridCompKind_::BS;
+                    return true;
+                }
+                if (dynamic_cast<const AAD::HybridFxBasket_<double>*>(comp)) {
+                    ci->kind_ = HybridCompKind_::FX;
+                    return true;
+                }
+                if (const auto* lv = dynamic_cast<const AAD::HybridLocalVolEquity_<double>*>(comp)) {
+                    const auto& surf = AAD::HybridJitAccess_::LvSurface(*lv);
+                    const auto& vols = AAD::HybridJitAccess_::SurfVols(surf);
+                    const size_t rows = static_cast<size_t>(vols.Rows()), cols = static_cast<size_t>(vols.Cols());
+                    if (rows == 0 || cols == 0)
+                        return false;
+                    const size_t base = directInputs->size();
+                    for (int r = 0; r < vols.Rows(); ++r)
+                        for (int c = 0; c < vols.Cols(); ++c)
+                            directInputs->push_back(vols(r, c));
+                    const auto& xs = AAD::HybridJitAccess_::SurfLogSpots(surf);
+                    const auto& ts = AAD::HybridJitAccess_::SurfTimes(surf);
+                    ci->kind_ = HybridCompKind_::LV;
+                    ci->lvTableIdx_ = meta->lvTables_.size();
+                    meta->lvTables_.push_back(
+                        {base, rows, cols, std::vector<double>(xs.begin(), xs.end()), std::vector<double>(ts.begin(), ts.end())});
+                    return true;
+                }
+                return false;
+            }
+
+            bool ClassifyHybridComponents(const AAD::HybridModel_<double>& model, GeneralHybridMeta_* meta, Vector_<>* directInputs) {
+                const auto& comps = AAD::HybridJitAccess_::Components(model);
+                const auto& offsets = AAD::HybridJitAccess_::StateOffsets(model);
+                const auto& fslots = AAD::HybridJitAccess_::FactorSlots(model);
+                meta->comps_.resize(comps.size());
+                for (size_t i = 0; i < comps.size(); ++i) {
+                    auto& ci = meta->comps_[i];
+                    ci.compIndex_ = i;
+                    ci.stateOffset_ = offsets[i];
+                    ci.stateDim_ = comps[i]->StateDim();
+                    ci.factorSlots_.assign(fslots[i].begin(), fslots[i].end());
+                    if (!ClassifyHybridRateComp(comps[i].get(), &ci, meta) && !ClassifyHybridAssetComp(comps[i].get(), &ci, meta, directInputs))
+                        return false;
+                }
+                return true;
+            }
+
+            void PopulateHybridHeader(const AAD::HybridModel_<double>& model, GeneralHybridMeta_* meta) {
+                meta->detNumeraire_ = model.NumeraireIsDeterministic();
+                meta->rateSlot_ = AAD::HybridJitAccess_::RateSlot(model);
+                meta->spotSlot_ = AAD::HybridJitAccess_::SpotSlot(model);
+                meta->totalState_ = model.StateDim();
+                meta->corrFactors_ = AAD::HybridJitAccess_::CorrelatedFactors(model);
+                meta->totalFactors_ = AAD::HybridJitAccess_::TotalFactors(model);
+                meta->todayOnTimeLine_ = AAD::HybridJitAccess_::TodayOnTimeLine(model);
+                meta->lower_ = AAD::HybridJitAccess_::Lower(model);
+                const auto& ev = AAD::HybridJitAccess_::Evolving(model);
+                meta->evolving_.assign(ev.begin(), ev.end());
+                meta->needsCarryAdj_ = !meta->detNumeraire_ && meta->evolving_.size() > 1;
+                const auto& pg = AAD::HybridJitAccess_::ProductGrid(model);
+                meta->productGrid_.assign(pg.begin(), pg.end());
+            }
+
+            void BindHybridInitSlots(const AAD::HybridModel_<double>& model, GeneralHybridMeta_* meta, Vector_<>* directInputs) {
+                const auto& comps = AAD::HybridJitAccess_::Components(model);
+                meta->initStateSlots_.assign(meta->totalState_, NO_OPERAND);
+                meta->todaySpotSlots_.resize(comps.size());
+                const auto push = [&](double v) {
+                    const size_t s = directInputs->size();
+                    directInputs->push_back(v);
+                    return s;
+                };
+                for (size_t i = 0; i < comps.size(); ++i) {
+                    size_t k = 0;
+                    bool isLog = true;
+                    VisitHybridInitComp(comps[i].get(), [&](double v) {
+                        if (isLog)
+                            meta->initStateSlots_[meta->comps_[i].stateOffset_ + k] = push(v);
+                        else {
+                            meta->todaySpotSlots_[i].push_back(push(v));
+                            ++k;
+                        }
+                        isLog = !isLog;
+                    });
+                }
+            }
+
+            void BindHybridRateSample(const AAD::HybridModel_<double>& model,
+                                      const PreparedScript_& prepared,
+                                      size_t e,
+                                      GeneralHybridMeta_* meta,
+                                      Vector_<>* directInputs) {
+                const auto& comps = AAD::HybridJitAccess_::Components(model);
+                const auto& def = prepared.DefLine()[e];
+                const auto push = [&](double v) {
+                    const size_t s = directInputs->size();
+                    directInputs->push_back(v);
+                    return s;
+                };
+                if (meta->hasGsrRate_) {
+                    const auto& gsr = AAD::HybridJitAccess_::GsrModel(
+                        static_cast<const AAD::HybridGSRRate_<double>&>(*comps[meta->rateSlot_]));
+                    const size_t gridIdx = meta->productGrid_[e];
+                    meta->sigs_[e] = BuildGsrObsSig(gsr, gridIdx);
+                    CollectGsrObsAccruals(gsr, gridIdx, &meta->sampleAccruals_[e]);
+                    AAD::GsrJitAccess_::VisitObservations(gsr, gridIdx, [&](double v) { meta->sampleObsSlots_[e].push_back(push(v)); });
+                    for (const auto& db : AAD::GsrJitAccess_::Discounts(gsr, gridIdx))
+                        meta->sampleDiscountBonds_[e].push_back(db.index_);
+                } else if (meta->detNumeraire_ && !def.discountMats_.empty()) {
+                    const double logBase = comps[meta->rateSlot_]->LogDiscount(prepared.TimeLine()[e]);
+                    for (const double mat : def.discountMats_)
+                        meta->sampleDetDiscounts_[e].push_back(push(std::exp(comps[meta->rateSlot_]->LogDiscount(mat) - logBase)));
+                }
+            }
+
+            void BindHybridSampleEntry(const AAD::HybridModel_<double>& model,
+                                       const PreparedScript_& prepared,
+                                       size_t e,
+                                       GeneralHybridMeta_* meta,
+                                       Vector_<>* directInputs) {
+                if (meta->detNumeraire_ && prepared.DefLine()[e].numeraire_) {
+                    meta->sampleNumSlots_[e] = directInputs->size();
+                    directInputs->push_back(AAD::HybridJitAccess_::Numeraires(model)[e]);
+                }
+                BindHybridRateSample(model, prepared, e, meta, directInputs);
+                for (const auto& os : AAD::HybridJitAccess_::OutputSlots(model)[e])
+                    meta->sampleOutputs_[e].push_back({os.component_, os.observable_});
+            }
+
+            void BindHybridStepsAndSamples(
+                const AAD::HybridModel_<double>& model, const PreparedScript_& prepared, GeneralHybridMeta_* meta, Vector_<>* directInputs) {
+                const auto& simTimes = AAD::HybridJitAccess_::TimeLine(model);
+                const size_t nSteps = simTimes.size() - 1;
+                const size_t nSamples = prepared.TimeLine().size();
+                meta->stepTime_.resize(nSteps);
+                meta->stepSqrtDt_.resize(nSteps);
+                meta->stepSlots_.resize(nSteps);
+                meta->sampleNumSlots_.assign(nSamples, NO_OPERAND);
+                meta->sampleDetDiscounts_.resize(nSamples);
+                meta->sigs_.resize(nSamples);
+                meta->sampleObsSlots_.resize(nSamples);
+                meta->sampleAccruals_.resize(nSamples);
+                meta->sampleDiscountBonds_.resize(nSamples);
+                meta->sampleOutputs_.resize(nSamples);
+                const auto& comps = AAD::HybridJitAccess_::Components(model);
+                const auto& carry = AAD::HybridJitAccess_::InitialCarry(model);
+                const auto push = [&](double v) {
+                    const size_t s = directInputs->size();
+                    directInputs->push_back(v);
+                    return s;
+                };
+                size_t prev = 0;
+                for (size_t e = 0; e < nSamples; ++e) {
+                    for (size_t s = prev; s < meta->productGrid_[e]; ++s) {
+                        const double dt = simTimes[s + 1] - simTimes[s];
+                        meta->stepTime_[s] = simTimes[s];
+                        meta->stepSqrtDt_[s] = std::sqrt(dt);
+                        for (const size_t ci : meta->evolving_)
+                            VisitHybridCompStep(comps[ci].get(), s, dt, meta->needsCarryAdj_, carry[s],
+                                                [&](double v) { meta->stepSlots_[s].push_back(push(v)); });
+                    }
+                    BindHybridSampleEntry(model, prepared, e, meta, directInputs);
+                    prev = meta->productGrid_[e];
+                }
+                meta->stepSlotCount_ = nSteps == 0 ? 0 : meta->stepSlots_[0].size();
+            }
+
+            bool BindHybridMeta(const AAD::HybridModel_<double>& model,
+                                const PreparedScript_& prepared,
+                                const AADBatchSettings_& settings,
+                                GeneralHybridMeta_* meta,
+                                Vector_<>* directInputs) {
+                if (!dynamic_cast<const ConstantFactorCorrelation_*>(AAD::HybridJitAccess_::Correlation(model).get()))
+                    return false;
+                if (!ClassifyHybridComponents(model, meta, directInputs))
+                    return false;
+                PopulateHybridHeader(model, meta);
+                const size_t nSteps = AAD::HybridJitAccess_::TimeLine(model).size() - 1;
+                if (meta->productGrid_.empty() || meta->productGrid_.back() != nSteps || nSteps * meta->totalFactors_ != model.SimDim())
+                    return false;
+                BindHybridInitSlots(model, meta, directInputs);
+                BindHybridStepsAndSamples(model, prepared, meta, directInputs);
+                return directInputs->size() + settings.nConstVars_ + model.SimDim() <= MAX_SLOTS;
+            }
+
+            Values_ CorrelateHybridFactors(Graph_* g, const GeneralHybridMeta_& meta, const Values_& rawZ) {
+                const auto zero = g->Literal(0.0);
+                Values_ factors(meta.totalFactors_, zero);
+                for (size_t i = 0; i < meta.corrFactors_; ++i) {
+                    Scalar_ sum = zero;
+                    for (size_t j = 0; j <= i; ++j) {
+                        const double entry = meta.lower_(static_cast<int>(i), static_cast<int>(j));
+                        if (entry != 0.0)
+                            sum = sum + rawZ[j] * entry;
+                    }
+                    factors[i] = sum;
+                }
+                for (size_t i = meta.corrFactors_; i < meta.totalFactors_; ++i)
+                    factors[i] = rawZ[i];
+                return factors;
+            }
+
+            void EmitHybridGsrStep(const HybridCompInfo_& ci,
+                                   bool needCarry,
+                                   const Values_& factors,
+                                   const Values_& stepIn,
+                                   size_t* inCur,
+                                   Values_* state,
+                                   Scalar_* carryAdj) {
+                const size_t off = ci.stateOffset_, n = ci.stateDim_ - 1;
+                const Scalar_ drift = stepIn[(*inCur)++];
+                const Scalar_ bridgeVol = stepIn[(*inCur)++];
+                Scalar_ inc = drift + bridgeVol * factors[ci.factorSlots_[n]];
+                for (size_t k = 0; k < n; ++k) {
+                    const Scalar_ load = stepIn[(*inCur)++];
+                    const Scalar_ hNorm = stepIn[(*inCur)++];
+                    const Scalar_ sVol = stepIn[(*inCur)++];
+                    inc = inc + load * (*state)[off + k] + hNorm * factors[ci.factorSlots_[k]];
+                    (*state)[off + k] = (*state)[off + k] + sVol * factors[ci.factorSlots_[k]];
+                }
+                const Scalar_ prevLogNum = (*state)[off + n];
+                (*state)[off + n] = prevLogNum + inc;
+                if (needCarry)
+                    *carryAdj = ((*state)[off + n] - prevLogNum) - stepIn[(*inCur)++];
+            }
+
+            void EmitHybridAssetStep(Graph_* g,
+                                     const HybridCompInfo_& ci,
+                                     const std::vector<size_t>& lvTids,
+                                     Scalar_ t0,
+                                     Scalar_ sqrtDt,
+                                     bool needCarry,
+                                     Scalar_ carryAdj,
+                                     const Values_& factors,
+                                     const Values_& stepIn,
+                                     size_t* inCur,
+                                     Values_* state) {
+                const size_t off = ci.stateOffset_;
+                if (ci.kind_ == HybridCompKind_::BS) {
+                    const Scalar_ drift = stepIn[(*inCur)++];
+                    const Scalar_ sd = stepIn[(*inCur)++];
+                    const Scalar_ d = needCarry ? (drift + carryAdj) : drift;
+                    (*state)[off] = (*state)[off] + d + sd * factors[ci.factorSlots_[0]];
+                } else if (ci.kind_ == HybridCompKind_::FX) {
+                    for (size_t k = 0; k < ci.stateDim_; ++k) {
+                        const Scalar_ drift = stepIn[(*inCur)++];
+                        const Scalar_ sd = stepIn[(*inCur)++];
+                        (*state)[off + k] = (*state)[off + k] + drift + sd * factors[ci.factorSlots_[k]];
+                    }
+                    if (needCarry)
+                        (*state)[off] = (*state)[off] + carryAdj;
+                } else if (ci.kind_ == HybridCompKind_::LV) {
+                    const Scalar_ netCarry = stepIn[(*inCur)++];
+                    const Scalar_ vol = AAD::Jit::Lookup2D((*state)[off], t0, lvTids[ci.lvTableIdx_]);
+                    const Scalar_ sd = vol * sqrtDt;
+                    const Scalar_ carry = needCarry ? (netCarry + carryAdj) : netCarry;
+                    (*state)[off] = (*state)[off] + (carry - (g->Literal(0.5) * sd) * sd + sd * factors[ci.factorSlots_[0]]);
+                }
+            }
+
+            void EmitHybridSubstep(Graph_* g,
+                                   const GeneralHybridMeta_& meta,
+                                   const std::vector<size_t>& lvTids,
+                                   Scalar_ t0,
+                                   Scalar_ sqrtDt,
+                                   const Values_& stepIn,
+                                   const Values_& rawZ,
+                                   size_t* inCur,
+                                   Values_* state) {
+                const Values_ factors = CorrelateHybridFactors(g, meta, rawZ);
+                Scalar_ carryAdj = g->Literal(0.0);
+                for (const size_t idx : meta.evolving_) {
+                    const auto& ci = meta.comps_[idx];
+                    if (ci.kind_ == HybridCompKind_::GSR_RATE)
+                        EmitHybridGsrStep(ci, meta.needsCarryAdj_, factors, stepIn, inCur, state, &carryAdj);
+                    else
+                        EmitHybridAssetStep(g, ci, lvTids, t0, sqrtDt, meta.needsCarryAdj_, carryAdj, factors, stepIn, inCur, state);
+                }
+            }
+
+            std::vector<size_t> RegisterHybridLvTables(Graph_* g, const GeneralHybridMeta_& meta) {
+                std::vector<size_t> tids;
+                tids.reserve(meta.lvTables_.size());
+                for (const auto& tbl : meta.lvTables_)
+                    tids.push_back(AddTable2D(g, tbl));
+                return tids;
+            }
+
+            Scalar_ EmitHybridSampleNumeraire(Graph_* g,
+                                              const GeneralHybridMeta_& meta,
+                                              bool usesNum,
+                                              const Values_& state,
+                                              const Values_& obsIn,
+                                              size_t* inCur) {
+                if (!usesNum)
+                    return g->Literal(1.0);
+                if (meta.detNumeraire_) {
+                    const Scalar_ num = obsIn[(*inCur)++];
+                    g->guards_.denominators_.push_back(num.slot_);
+                    return num;
+                }
+                const auto& rc = meta.comps_[meta.rateSlot_];
+                const Scalar_ num = AAD::Jit::Exp(state[rc.stateOffset_ + rc.stateDim_ - 1]);
+                g->guards_.denominators_.push_back(num.slot_);
+                return num;
+            }
+
+            Values_ EmitHybridGsrSampleObs(Graph_* g,
+                                           const GeneralHybridMeta_& meta,
+                                           size_t e,
+                                           const Values_& state,
+                                           const Values_& obsIn,
+                                           size_t* inCur,
+                                           const Values_& accVals,
+                                           size_t* accCur,
+                                           Values_* gsrPricesOut) {
+                Values_ gsrObs;
+                if (!meta.hasGsrRate_ || (meta.sigs_[e].nBonds_ == 0 && meta.sigs_[e].items_.empty()))
+                    return gsrObs;
+                const auto& rc = meta.comps_[meta.rateSlot_];
+                const size_t n = rc.stateDim_ - 1;
+                Values_ x(state.begin() + static_cast<std::ptrdiff_t>(rc.stateOffset_),
+                          state.begin() + static_cast<std::ptrdiff_t>(rc.stateOffset_ + n));
+                *gsrPricesOut = EmitGsrBondPrices(g, meta.sigs_[e].nBonds_, n, x, nullptr, obsIn, inCur);
+                EmitGsrObservations(g, meta.sigs_[e], *gsrPricesOut, obsIn, inCur, accVals, accCur, &gsrObs);
+                return gsrObs;
+            }
+
+            Scalar_ ResolveHybridOutputValue(Graph_* g,
+                                             const GeneralHybridMeta_& meta,
+                                             const HybridOutputRef_& ref,
+                                             bool today,
+                                             Scalar_ spot0,
+                                             const Values_& state,
+                                             const Values_& gsrObs) {
+                if (ref.component_ == meta.rateSlot_)
+                    return gsrObs[ref.observable_];
+                if (ref.component_ == meta.spotSlot_ && ref.observable_ == 0)
+                    return spot0;
+                return today ? Scalar_{g, meta.todaySpotSlots_[ref.component_][ref.observable_]}
+                             : AAD::Jit::Exp(state[meta.comps_[ref.component_].stateOffset_ + ref.observable_]);
+            }
+
+            Sample_ EmitHybridSample(Graph_* g,
+                                     const GeneralHybridMeta_& meta,
+                                     size_t e,
+                                     bool today,
+                                     bool usesNum,
+                                     const Values_& state,
+                                     const Values_& obsIn,
+                                     size_t* inCur,
+                                     const Values_& accVals,
+                                     size_t* accCur,
+                                     Values_* gsrPricesOut) {
+                const Scalar_ numeraire = EmitHybridSampleNumeraire(g, meta, usesNum, state, obsIn, inCur);
+                const Values_ gsrObs = EmitHybridGsrSampleObs(g, meta, e, state, obsIn, inCur, accVals, accCur, gsrPricesOut);
+                const auto& sc = meta.comps_[meta.spotSlot_];
+                const Scalar_ spot0 = today ? Scalar_{g, meta.todaySpotSlots_[meta.spotSlot_][0]} : AAD::Jit::Exp(state[sc.stateOffset_]);
+                g->guards_.spots_.push_back(spot0.slot_);
+                Sample_ sample{{spot0}, numeraire, {}, {}};
+                sample.observations_.reserve(meta.sampleOutputs_[e].size());
+                for (const auto& ref : meta.sampleOutputs_[e]) {
+                    const Scalar_ val = ResolveHybridOutputValue(g, meta, ref, today, spot0, state, gsrObs);
+                    g->guards_.spots_.push_back(val.slot_);
+                    sample.observations_.push_back(val);
+                }
+                return sample;
+            }
+
+            LoopBody_ BuildHybridPureBody(const GenericParamLayout_& layout, const GeneralHybridMeta_& meta) {
+                const size_t nStepIn = meta.stepSlotCount_;
+                const size_t nCarry = meta.totalState_;
+                const size_t bodyActive = nStepIn + nCarry;
+                const size_t nNorm = meta.totalFactors_;
+                Graph_ bg{bodyActive, layout.paramCount_ + nNorm};
+                const auto lvTids = RegisterHybridLvTables(&bg, meta);
+                Values_ stepIn, state, rawZ;
+                for (size_t i = 0; i < nStepIn; ++i)
+                    stepIn.push_back(bg.Input(i));
+                for (size_t i = 0; i < nCarry; ++i)
+                    state.push_back(bg.Input(nStepIn + i));
+                for (size_t i = 0; i < nNorm; ++i)
+                    rawZ.push_back(bg.Input(bodyActive + layout.paramCount_ + i));
+                const auto zero = bg.Literal(0.0);
+                Scalar_ t0 = zero, sqrtDt = zero;
+                if (!meta.lvTables_.empty()) {
+                    const auto p = ResolveLayoutScalars(&bg, bodyActive, layout, 0, 2);
+                    t0 = p[0];
+                    sqrtDt = p[1];
+                }
+                size_t inCur = 0;
+                EmitHybridSubstep(&bg, meta, lvTids, t0, sqrtDt, stepIn, rawZ, &inCur, &state);
+                for (const auto& s : state)
+                    bg.AddOutput(s.slot_);
+                return {0U, nCarry, layout.paramCount_, nNorm, std::move(bg), nStepIn};
+            }
+
+            void EmitHybridInlineSubstep(size_t step,
+                                         const GeneralHybridMeta_& meta,
+                                         const std::vector<size_t>& outerLvTids,
+                                         size_t* normalIdx,
+                                         Graph_* g,
+                                         Values_* modelState) {
+                Values_ stepIn, rawZ;
+                for (const size_t slot : meta.stepSlots_[step])
+                    stepIn.push_back({g, slot});
+                for (size_t k = 0; k < meta.totalFactors_; ++k)
+                    rawZ.push_back(g->Input(g->active_ + *normalIdx + k));
+                size_t inCur = 0;
+                EmitHybridSubstep(g, meta, outerLvTids, g->Literal(meta.stepTime_[step]), g->Literal(meta.stepSqrtDt_[step]), stepIn, rawZ, &inCur,
+                                  modelState);
+                *normalIdx += meta.totalFactors_;
+            }
+
+            void LowerHybridPureSubsteps(size_t firstStep,
+                                         size_t count,
+                                         const GeneralHybridMeta_& meta,
+                                         const std::vector<size_t>& outerLvTids,
+                                         size_t* normalIdx,
+                                         Graph_* g,
+                                         Values_* modelState) {
+                if (count == 0)
+                    return;
+                if (count < 2) {
+                    EmitHybridInlineSubstep(firstStep, meta, outerLvTids, normalIdx, g, modelState);
+                    return;
+                }
+                std::vector<std::vector<double>> cols;
+                if (!meta.lvTables_.empty()) {
+                    cols.assign(2, std::vector<double>(count, 0.0));
+                    for (size_t k = 0; k < count; ++k) {
+                        cols[0][k] = meta.stepTime_[firstStep + k];
+                        cols[1][k] = meta.stepSqrtDt_[firstStep + k];
+                    }
+                }
+                const auto layout = BuildGenericParamLayout(count, cols, true);
+                const size_t bodyId = AddLoopBody(g, BuildHybridPureBody(layout, meta));
+                std::vector<size_t> carries, stepInputs;
+                for (const auto& s : *modelState)
+                    carries.push_back(s.slot_);
+                stepInputs.reserve(count * meta.stepSlotCount_);
+                for (size_t k = 0; k < count; ++k)
+                    stepInputs.insert(stepInputs.end(), meta.stepSlots_[firstStep + k].begin(), meta.stepSlots_[firstStep + k].end());
+                const auto outs = AddLoop(g, {bodyId, count, *normalIdx, {}, std::move(carries), layout.table_, {}, std::move(stepInputs)});
+                *normalIdx += count * meta.totalFactors_;
+                for (size_t i = 0; i < modelState->size(); ++i)
+                    (*modelState)[i] = outs[i];
+            }
+
+            struct GeneralHybridLoopCtx_ {
+                const PreparedScript_* prepared_;
+                const ScriptCompiled_* program_;
+                const AADBatchSettings_& settings_;
+                const std::vector<VecReduceMode_>& vecModes_;
+                const std::vector<size_t>& scalarVecIds_;
+                const GeneralHybridMeta_& meta_;
+                std::vector<size_t> outerLvTids_;
+                size_t constBase_;
+            };
+
+            size_t MatchHybridRunLength(size_t i,
+                                        const PreparedScript_& prepared,
+                                        const ScriptCompiled_& program,
+                                        const std::vector<LoopStepInfo_>& infos,
+                                        const GeneralHybridMeta_& meta) {
+                if (!infos[i].loopable_)
+                    return 0;
+                size_t j = i + 1;
+                while (j < infos.size() && SameLoopStep(i, j, program, infos) &&
+                       prepared.DefLine()[i].numeraire_ == prepared.DefLine()[j].numeraire_ && meta.sampleOutputs_[i] == meta.sampleOutputs_[j] &&
+                       (!meta.hasGsrRate_ || meta.sigs_[i] == meta.sigs_[j]))
+                    ++j;
+                return j - i;
+            }
+
+            bool HasGeneralHybridLoopWork(const PreparedScript_& prepared,
+                                          const ScriptCompiled_& program,
+                                          const std::vector<LoopStepInfo_>& infos,
+                                          const GeneralHybridMeta_& meta) {
+                if (meta.stepSlots_.size() >= 8) {
+                    size_t prev = 0;
+                    for (const size_t grid : meta.productGrid_) {
+                        if (grid - prev >= 2)
+                            return true;
+                        prev = grid;
+                    }
+                }
+                size_t i = 0;
+                while (i < infos.size()) {
+                    const size_t len = MatchHybridRunLength(i, prepared, program, infos, meta);
+                    if (len >= MIN_LOOP_RUN)
+                        return true;
+                    i += std::max<size_t>(1, len);
+                }
+                return false;
+            }
+
+            LoopBody_ BuildHybridEventBody(size_t eventStart,
+                                           const LoopStepInfo_& info,
+                                           const GenericParamLayout_& layout,
+                                           size_t nObsSlots,
+                                           size_t nVars,
+                                           const GeneralHybridLoopCtx_& ctx) {
+                const auto& meta = ctx.meta_;
+                const size_t nInv = ctx.settings_.nConstVars_;
+                const size_t nStepIn = meta.stepSlotCount_ + nObsSlots;
+                const size_t carryBase = nInv + nStepIn;
+                const size_t nModel = meta.totalState_;
+                const size_t nCarry = nModel + nVars + ctx.scalarVecIds_.size();
+                const size_t bodyActive = carryBase + nCarry;
+                const size_t nNorm = meta.totalFactors_;
+                Path_ bodyPath(Graph_{bodyActive, layout.paramCount_ + nNorm});
+                auto& bg = bodyPath.graph_;
+                const auto lvTids = RegisterHybridLvTables(&bg, meta);
+                const auto zero = bg.Literal(0.0), one = bg.Literal(1.0);
+                Values_ stepIn, modelState, rawZ;
+                for (size_t i = 0; i < nStepIn; ++i)
+                    stepIn.push_back(bg.Input(nInv + i));
+                for (size_t i = 0; i < nModel; ++i)
+                    modelState.push_back(bg.Input(carryBase + i));
+                for (size_t i = 0; i < nNorm; ++i)
+                    rawZ.push_back(bg.Input(bodyActive + layout.paramCount_ + i));
+                const size_t nLvCols = meta.lvTables_.empty() ? 0U : 2U;
+                Scalar_ t0 = zero, sqrtDt = zero;
+                if (nLvCols == 2) {
+                    const auto stepP = ResolveLayoutScalars(&bg, bodyActive, layout, 0, 2);
+                    t0 = stepP[0];
+                    sqrtDt = stepP[1];
+                }
+                size_t inCur = 0, accCur = 0;
+                EmitHybridSubstep(&bg, meta, lvTids, t0, sqrtDt, stepIn, rawZ, &inCur, &modelState);
+                const size_t nConst = ctx.program_->ConstStreams()[eventStart].size();
+                const Values_ paramLits = ResolveLayoutScalars(&bg, bodyActive, layout, nLvCols, nConst);
+                const Values_ accVals = ResolveLayoutScalars(&bg, bodyActive, layout, nLvCols + nConst, layout.paramIdx_.size() - nLvCols - nConst);
+                const bool usesNum = ctx.prepared_->DefLine()[eventStart].numeraire_;
+                Values_ gsrPrices;
+                const Sample_ sample =
+                    EmitHybridSample(&bg, meta, eventStart, false, usesNum, modelState, stepIn, &inCur, accVals, &accCur, &gsrPrices);
+                auto bodyState = InitModelBodyState(&bg, carryBase + nModel, nVars, zero, ctx.vecModes_, ctx.scalarVecIds_);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[eventStart],
+                                 ctx.program_->ConstStreams()[eventStart], &bodyPath, 0, sample, zero, one, zero, zero, {}, 0U, false, &paramLits,
+                                 &info.obsAssets_, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), &bodyState);
+                EmitStateOutputs(&bg, modelState, bodyState, ctx.scalarVecIds_);
+                return {nInv, nCarry, layout.paramCount_, nNorm, std::move(bg), nStepIn};
+            }
+
+            GenericParamLayout_ BuildHybridEventLayout(size_t eventStart, size_t len, const GeneralHybridLoopCtx_& ctx) {
+                const auto& meta = ctx.meta_;
+                const size_t firstStep = meta.productGrid_[eventStart] - 1;
+                const size_t nLvCols = meta.lvTables_.empty() ? 0U : 2U;
+                const size_t nConst = ctx.program_->ConstStreams()[eventStart].size();
+                const size_t nAcc = meta.hasGsrRate_ ? meta.sampleAccruals_[eventStart].size() : 0U;
+                std::vector<std::vector<double>> cols(nLvCols + nConst + nAcc, std::vector<double>(len, 0.0));
+                for (size_t k = 0; k < len; ++k) {
+                    if (nLvCols == 2) {
+                        cols[0][k] = meta.stepTime_[firstStep + k];
+                        cols[1][k] = meta.stepSqrtDt_[firstStep + k];
+                    }
+                    for (size_t c = 0; c < nConst; ++c)
+                        cols[nLvCols + c][k] = ctx.program_->ConstStreams()[eventStart + k][c];
+                    for (size_t a = 0; a < nAcc; ++a)
+                        cols[nLvCols + nConst + a][k] = meta.sampleAccruals_[eventStart + k][a];
+                }
+                return BuildGenericParamLayout(len, cols, false);
+            }
+
+            std::vector<size_t>
+            CollectHybridEventStepInputs(size_t eventStart, size_t len, bool passDetNum, size_t nObsSlots, const GeneralHybridMeta_& meta) {
+                const size_t firstStep = meta.productGrid_[eventStart] - 1;
+                std::vector<size_t> stepInputs;
+                stepInputs.reserve(len * (meta.stepSlotCount_ + nObsSlots));
+                for (size_t k = 0; k < len; ++k) {
+                    const auto& ss = meta.stepSlots_[firstStep + k];
+                    stepInputs.insert(stepInputs.end(), ss.begin(), ss.end());
+                    if (passDetNum)
+                        stepInputs.push_back(meta.sampleNumSlots_[eventStart + k]);
+                    if (meta.hasGsrRate_) {
+                        const auto& os = meta.sampleObsSlots_[eventStart + k];
+                        stepInputs.insert(stepInputs.end(), os.begin(), os.end());
+                    }
+                }
+                return stepInputs;
+            }
+
+            void LowerHybridEventRun(size_t eventStart,
+                                     size_t len,
+                                     const LoopStepInfo_& info,
+                                     const GeneralHybridLoopCtx_& ctx,
+                                     size_t* normalIdx,
+                                     Path_* path,
+                                     Values_* modelState,
+                                     State_* state) {
+                const auto& meta = ctx.meta_;
+                const bool passDetNum = meta.detNumeraire_ && ctx.prepared_->DefLine()[eventStart].numeraire_;
+                const size_t nObsSlots = (passDetNum ? 1U : 0U) + (meta.hasGsrRate_ ? meta.sampleObsSlots_[eventStart].size() : 0U);
+                const auto layout = BuildHybridEventLayout(eventStart, len, ctx);
+                const size_t bodyId = AddLoopBody(&path->graph_, BuildHybridEventBody(eventStart, info, layout, nObsSlots, state->vars_.size(), ctx));
+                std::vector<size_t> invs;
+                for (size_t c = 0; c < ctx.settings_.nConstVars_; ++c)
+                    invs.push_back(ctx.constBase_ + c);
+                auto carries = CollectGenericCarries(*modelState, *state, ctx.scalarVecIds_);
+                auto stepInputs = CollectHybridEventStepInputs(eventStart, len, passDetNum, nObsSlots, meta);
+                const auto outs = AddLoop(&path->graph_,
+                                          {bodyId, len, *normalIdx, std::move(invs), std::move(carries), layout.table_, {}, std::move(stepInputs)});
+                *normalIdx += len * meta.totalFactors_;
+                UnpackGenericStateCarries(outs, modelState->size(), len, info, ctx.vecModes_, ctx.scalarVecIds_, modelState, state);
+            }
+
+            void FillHybridInlineDiscounts(Graph_* g, const GeneralHybridMeta_& meta, size_t e, const Values_& gsrPrices, Sample_* sample) {
+                if (meta.hasGsrRate_) {
+                    for (const size_t idx : meta.sampleDiscountBonds_[e])
+                        sample->discounts_.push_back(gsrPrices[idx]);
+                    return;
+                }
+                for (const size_t s : meta.sampleDetDiscounts_[e]) {
+                    g->guards_.denominators_.push_back(s);
+                    sample->discounts_.push_back({g, s});
+                }
+            }
+
+            void LowerHybridInlineEvent(size_t e,
+                                        size_t prevStep,
+                                        const GeneralHybridLoopCtx_& ctx,
+                                        size_t* normalIdx,
+                                        Path_* path,
+                                        Values_* modelState,
+                                        State_* state) {
+                const auto& meta = ctx.meta_;
+                auto& g = path->graph_;
+                const size_t target = meta.productGrid_[e];
+                LowerHybridPureSubsteps(prevStep, target - prevStep, meta, ctx.outerLvTids_, normalIdx, &g, modelState);
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                const bool usesNum = ctx.prepared_->DefLine()[e].numeraire_;
+                Values_ obsIn, accVals;
+                if (meta.detNumeraire_ && usesNum)
+                    obsIn.push_back({&g, meta.sampleNumSlots_[e]});
+                if (meta.hasGsrRate_) {
+                    for (const size_t s : meta.sampleObsSlots_[e])
+                        obsIn.push_back({&g, s});
+                    for (const double a : meta.sampleAccruals_[e])
+                        accVals.push_back(g.Literal(a));
+                }
+                size_t inCur = 0, accCur = 0;
+                Values_ gsrPrices;
+                Sample_ sample = EmitHybridSample(&g, meta, e, meta.todayOnTimeLine_ && e == 0, usesNum, *modelState, obsIn, &inCur, accVals,
+                                                  &accCur, &gsrPrices);
+                FillHybridInlineDiscounts(&g, meta, e, gsrPrices, &sample);
+                path->samples_[e] = std::move(sample);
+                EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[e], ctx.program_->ConstStreams()[e],
+                                 path,          e,       path->samples_[e], zero, one, zero, zero, {}, ctx.constBase_, false,
+                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                ev.Lower(0, ev.ops_.size(), state);
+            }
+
+            std::vector<LoopStepInfo_> BuildGeneralHybridLoopInfos(const PreparedScript_& prepared,
+                                                                   const ScriptCompiled_& program,
+                                                                   const AADBatchSettings_& settings,
+                                                                   const std::vector<VecReduceMode_>& vecModes,
+                                                                   const GeneralHybridMeta_& meta) {
+                const size_t nEvents = program.NodeStreams().size();
+                std::vector<bool> pinned(nEvents, false);
+                MarkPinnedSamples(prepared, program, &pinned);
+                std::vector<LoopStepInfo_> infos;
+                infos.reserve(nEvents);
+                double prevTime = 0.0;
+                for (size_t e = 0; e < nEvents; ++e) {
+                    const size_t prevGrid = e == 0 ? 0U : meta.productGrid_[e - 1];
+                    const bool pin = pinned[e] || (meta.productGrid_[e] - prevGrid != 1) || !prepared.DefLine()[e].discountMats_.empty() ||
+                                     (meta.todayOnTimeLine_ && e == 0);
+                    infos.push_back(InspectLoopStep(e, prepared.TimeLine()[e] - prevTime, pin, prepared, nullptr, program, settings, vecModes, true));
+                    prevTime = prepared.TimeLine()[e];
+                }
+                return infos;
+            }
+
+            void LowerGeneralHybridSequence(const std::vector<LoopStepInfo_>& infos,
+                                            const GeneralHybridLoopCtx_& ctx,
+                                            Path_* path,
+                                            Values_* modelState,
+                                            State_* state) {
+                size_t e = 0, prevStep = 0, normalIdx = 0;
+                while (e < infos.size()) {
+                    const size_t runLen = MatchHybridRunLength(e, *ctx.prepared_, *ctx.program_, infos, ctx.meta_);
+                    const bool useLoop = runLen >= MIN_LOOP_RUN && !NeedsExtremumInitPeel(infos[e], ctx.vecModes_, *state);
+                    if (useLoop) {
+                        LowerHybridEventRun(e, runLen, infos[e], ctx, &normalIdx, path, modelState, state);
+                        prevStep = ctx.meta_.productGrid_[e + runLen - 1];
+                        e += runLen;
+                    } else {
+                        LowerHybridInlineEvent(e, prevStep, ctx, &normalIdx, path, modelState, state);
+                        prevStep = ctx.meta_.productGrid_[e];
+                        ++e;
+                    }
+                }
+                Admit(normalIdx == path->graph_.normals_, "Inconsistent general hybrid loop path dimension");
+            }
+
+            std::optional<Path_> TryBuildGeneralHybridLoopPath(const ScriptProduct_& product,
+                                                               const PreparedScript_& prepared,
+                                                               const AAD::Model_<double>& model,
+                                                               const ModelData_& data,
+                                                               const ScriptCompiled_& program,
+                                                               const AADBatchSettings_& settings) {
+                const auto* hybrid = dynamic_cast<const HybridModelData_*>(&data);
+                if (!hybrid || typeid(model) != typeid(AAD::HybridModel_<double>) || !CheckOneToOneEventTimeline(prepared, program))
+                    return std::nullopt;
+                const auto& hybridModel = static_cast<const AAD::HybridModel_<double>&>(model);
+                GeneralHybridMeta_ meta;
+                Vector_<> directInputs;
+                if (!BindHybridMeta(hybridModel, prepared, settings, &meta, &directInputs))
+                    return std::nullopt;
+                const auto vecModes = AnalyzeVectorModes(product, program);
+                const auto infos = BuildGeneralHybridLoopInfos(prepared, program, settings, vecModes, meta);
+                if (!HasGeneralHybridLoopWork(prepared, program, infos, meta))
+                    return std::nullopt;
+                Path_ path(Graph_{directInputs.size() + settings.nConstVars_, hybridModel.SimDim()});
+                path.pullback_ = PullbackKind_::HYBRID;
+                path.directInputs_ = std::move(directInputs);
+                path.samples_.resize(infos.size());
+                const auto outerLvTids = RegisterHybridLvTables(&path.graph_, meta);
+                Values_ modelState(meta.totalState_, path.graph_.Literal(0.0));
+                for (size_t i = 0; i < meta.totalState_; ++i)
+                    if (meta.initStateSlots_[i] != NO_OPERAND)
+                        modelState[i] = {&path.graph_, meta.initStateSlots_[i]};
+                std::vector<size_t> scalarVecIds;
+                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                const GeneralHybridLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLvTids, path.directInputs_.size()};
+                LowerGeneralHybridSequence(infos, ctx, &path, &modelState, &state);
+                path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
+                return path;
+            }
+
+            std::optional<Path_> TryBuildLoopedPath(const ScriptProduct_& product,
+                                                    const PreparedScript_& prepared,
+                                                    const AAD::Model_<double>& model,
+                                                    const ModelData_& data,
+                                                    const AAD::GSR_<double>* rates,
+                                                    const ScriptCompiled_& program,
+                                                    const AADBatchSettings_& settings,
+                                                    const Vector_<>& inputs) {
+                if (rates)
+                    return TryBuildGsrLoopPath(product, prepared, *rates, program, settings, inputs);
+                if (auto looped = TryBuildEquityLoopPath(product, prepared, model, data, program, settings))
+                    return looped;
+                if (auto looped = TryBuildLocalVolHybridLoopPath(product, prepared, model, data, program, settings))
+                    return looped;
+                if (auto looped = TryBuildGsrSlvLoopPath(product, prepared, model, data, program, settings))
+                    return looped;
+                return TryBuildGeneralHybridLoopPath(product, prepared, model, data, program, settings);
+            }
+            void FinalizeJitRisks(const PreparedScript_& prepared,
+                                  const ModelData_& data,
+                                  const AAD::GSR_<double>* rates,
+                                  PullbackKind_ pullback,
+                                  const AADBatchSettings_& settings,
+                                  Vector_<>* rawRisks,
+                                  Vector_<>* outRisks) {
+                if (rates)
+                    PullbackRates(prepared, data, settings, *rawRisks, outRisks);
+                else if (pullback == PullbackKind_::GSR_SLV)
+                    PullbackGsrSlv(prepared, data, settings, *rawRisks, outRisks);
+                else if (pullback == PullbackKind_::HYBRID)
+                    PullbackHybrid(prepared, data, settings, *rawRisks, outRisks);
+                else
+                    *outRisks = std::move(*rawRisks);
+            }
         } // namespace
 
         bool TryJit(const ScriptProduct_& product,
@@ -2738,17 +4829,15 @@ namespace Dal::Script {
                 const auto& times = prepared->TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 auto inputs = BindCoefficients(rates, times.size());
-                std::optional<Path_> looped;
-                if (!rates && !exercise) {
-                    looped = TryBuildEquityLoopPath(product, *prepared, model, data, *program, settings);
-                    if (!looped)
-                        looped = TryBuildLocalVolHybridLoopPath(product, *prepared, model, data, *program, settings);
-                }
+                auto looped = exercise ? std::nullopt : TryBuildLoopedPath(product, *prepared, model, data, rates, *program, settings, inputs);
                 if (!looped) {
                     looped.emplace(*prepared, settings, model, &data, rates, inputs, product.ConstVarValues());
                     Record(product, prepared, &data, *program, settings, exercise, &*looped);
                 }
-                const auto& path = *looped;
+                auto& path = *looped;
+                const bool direct = path.pullback_ != PullbackKind_::NONE;
+                if (direct)
+                    inputs = std::move(path.directInputs_);
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const auto code = CompileWide(graph);
@@ -2757,14 +4846,11 @@ namespace Dal::Script {
                     (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * packBytes + graph.active_ * sizeof(double);
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                AppendActiveInputs(model, rates, product.ConstVarValues(), graph.active_, &inputs);
+                AppendActiveInputs(model, rates != nullptr || direct, product.ConstVarValues(), graph.active_, &inputs);
                 AADBatchValues_ totals(graph.active_);
                 Evaluate(path, code, model, inputs, settings, exercise ? exercise->offset_ : 0, &totals);
                 result->aggregated_ = totals.aggregated_;
-                if (rates)
-                    PullbackRates(*prepared, data, settings, totals.risks_, &result->risks_);
-                else
-                    result->risks_ = std::move(totals.risks_);
+                FinalizeJitRisks(*prepared, data, rates, path.pullback_, settings, &totals.risks_, &result->risks_);
                 result->aad_ = {"JIT", "", code.codeBytes_, bytes, elapsed, code.cacheHit_};
                 return true;
             } catch (const Unsupported_& unsupported) {
@@ -2968,7 +5054,7 @@ namespace Dal::Script {
                                    (tanGraph.active_ + secondOrderCols.size()) * sizeof(double);
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                AppendActiveInputs(model, nullptr, product.ConstVarValues(), tanGraph.active_, &inputs);
+                AppendActiveInputs(model, false, product.ConstVarValues(), tanGraph.active_, &inputs);
                 EvaluateSecondOrder(tanGraph, looped->passiveValues_, code, model, inputs, settings, secondOrderCols, result);
                 result->aad_ = {"JIT", "", code.codeBytes_, bytes, elapsed, code.cacheHit_};
                 return true;

@@ -9,6 +9,7 @@
 
 namespace Dal::AAD {
     template <class T_ = double> class GSRSLV_ final : public Model_<T_> {
+        friend struct GsrSlvJitAccess_;
         struct Step_ {
             double time_, width_, sqrtWidth_;
             Vector_<T_> g_, h_, hg_, covarianceH_;

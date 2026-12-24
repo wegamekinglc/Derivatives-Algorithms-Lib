@@ -1971,6 +1971,7 @@ namespace Dal::AAD::Jit {
                 size_t bodyInputs_ = 0;
                 size_t bodyActive_ = 0;
                 size_t tableOffset_ = 0;
+                bool directStepIn_ = false;
             };
 
             struct CompiledBody_ {
@@ -1984,6 +1985,7 @@ namespace Dal::AAD::Jit {
                 size_t framePacks_ = 0;
                 size_t adjPacks_ = 0;
                 bool needsOuter_ = false;
+                bool directStepIn_ = false;
                 Guards_ guards_;
                 Xbyak::Label fwdLabel_;
                 Xbyak::Label revLabel_;
@@ -2094,8 +2096,10 @@ namespace Dal::AAD::Jit {
             }
             [[nodiscard]] Xbyak::Address LoopPrimalAddress(Slot_ slot, const Primals_& plan) const {
                 const size_t invAndStep = loopMode_.invariants_ + loopMode_.stepInputs_;
-                if (slot < invAndStep)
+                if (slot < loopMode_.invariants_)
                     return ptr[r13 + slot * PACK_BYTES];
+                if (slot < invAndStep)
+                    return loopMode_.directStepIn_ ? ptr[r15 + (slot - loopMode_.invariants_) * PACK_BYTES] : ptr[r13 + slot * PACK_BYTES];
                 if (slot < loopMode_.bodyActive_)
                     return ptr[rbx + (slot - invAndStep) * PACK_BYTES];
                 if (slot < loopMode_.bodyInputs_)
@@ -2635,7 +2639,9 @@ namespace Dal::AAD::Jit {
                     xor_(r10d, r10d);
                 if (cb.needsOuter_)
                     mov(rax, rbx);
-                if (cb.stepInputs_)
+                if (cb.directStepIn_)
+                    lea(r11, ptr[rbx + loopCall.stepInputs_[0] * PACK_BYTES]);
+                else if (cb.stepInputs_)
                     lea(r11, ptr[rip + stepU32Pool_[callStepInIndex_[callId]].second]);
             }
 
@@ -2713,8 +2719,12 @@ namespace Dal::AAD::Jit {
             }
 
             Xbyak::Address AdjointSlot(Slot_ slot) const {
-                if (loopMode_.active_)
-                    return ptr[rbp + (slot - Scratch_::REGISTERS) * PACK_BYTES];
+                if (loopMode_.active_) {
+                    const size_t s = slot - Scratch_::REGISTERS;
+                    if (loopMode_.directStepIn_ && s >= loopMode_.invariants_ && s < loopMode_.invariants_ + loopMode_.stepInputs_)
+                        return ptr[r15 + (primalPacks_ + (s - loopMode_.invariants_)) * PACK_BYTES];
+                    return ptr[rbp + s * PACK_BYTES];
+                }
                 return Address(primalPacks_ + slot - Scratch_::REGISTERS);
             }
             static VReg Register(Slot_ slot) { return VReg(3 + slot); }
@@ -3307,6 +3317,25 @@ namespace Dal::AAD::Jit {
                 return idx;
             }
 
+            void BindLoopReverseStepInArgs(
+                size_t callId, size_t stepOutIdx, size_t last, const LoopCall_& loopCall, const CompiledBody_& cb) {
+                if (cb.directStepIn_) {
+                    const size_t lastSlot = loopCall.stepInputs_[0] + last * cb.stepInputs_;
+                    lea(rax, ptr[rbx + lastSlot * PACK_BYTES]);
+                    return;
+                }
+                if (!cb.stepInputs_)
+                    return;
+                const size_t stepBytes = cb.stepInputs_ * sizeof(std::uint32_t);
+                Admit(last * stepBytes <= static_cast<size_t>(std::numeric_limits<std::int32_t>::max()), "JIT step table offset limit");
+                lea(r11, ptr[rip + stepU32Pool_[stepOutIdx].second]);
+                lea(rax, ptr[rip + stepU32Pool_[callStepInIndex_[callId]].second]);
+                if (last > 0) {
+                    add(r11, static_cast<std::int32_t>(last * stepBytes));
+                    add(rax, static_cast<std::int32_t>(last * stepBytes));
+                }
+            }
+
             void BindLoopReverseStepArgs(size_t callId,
                                          size_t stepOutIdx,
                                          size_t last,
@@ -3329,16 +3358,7 @@ namespace Dal::AAD::Jit {
                 }
                 if (cb.needsOuter_)
                     mov(r10, rbx);
-                if (cb.stepInputs_) {
-                    const size_t stepBytes = cb.stepInputs_ * sizeof(std::uint32_t);
-                    Admit(last * stepBytes <= static_cast<size_t>(std::numeric_limits<std::int32_t>::max()), "JIT step table offset limit");
-                    lea(r11, ptr[rip + stepU32Pool_[stepOutIdx].second]);
-                    lea(rax, ptr[rip + stepU32Pool_[callStepInIndex_[callId]].second]);
-                    if (last > 0) {
-                        add(r11, static_cast<std::int32_t>(last * stepBytes));
-                        add(rax, static_cast<std::int32_t>(last * stepBytes));
-                    }
-                }
+                BindLoopReverseStepInArgs(callId, stepOutIdx, last, loopCall, cb);
             }
 
             void ReverseLoop(const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Scratch_* scratch) {
@@ -3346,7 +3366,7 @@ namespace Dal::AAD::Jit {
                 const size_t callId = node.right_;
                 const auto& loopCall = graph.loopCalls_[callId];
                 const auto& cb = compiledBodies_[bodyId];
-                const size_t stepOutIdx = cb.stepInputs_ ? EmitStepOutAdjTable(loopCall, graph, plan, scratch) : NO_OPERAND;
+                const size_t stepOutIdx = (cb.stepInputs_ && !cb.directStepIn_) ? EmitStepOutAdjTable(loopCall, graph, plan, scratch) : NO_OPERAND;
                 PrepareLoopReverseInputs(callId, loopCall, cb, graph, plan, streamNormals, scratch);
                 const size_t last = loopCall.steps_ - 1;
                 const size_t lastTape = loopTapeOffset_[callId] + last * cb.framePacks_;
@@ -3751,8 +3771,10 @@ namespace Dal::AAD::Jit {
 
             void LoadLoopGuardValue(const VReg& dst, size_t physSlot, const CompiledBody_& cb) {
                 const size_t invAndStep = cb.invariants_ + cb.stepInputs_;
-                if (physSlot < invAndStep)
+                if (physSlot < cb.invariants_)
                     vmovapd(dst, ptr[r13 + physSlot * PACK_BYTES]);
+                else if (physSlot < invAndStep)
+                    vmovapd(dst, cb.directStepIn_ ? ptr[r15 + (physSlot - cb.invariants_) * PACK_BYTES] : ptr[r13 + physSlot * PACK_BYTES]);
                 else if (physSlot < cb.bodyActive_)
                     vmovapd(dst, ptr[rbx + (physSlot - invAndStep) * PACK_BYTES]);
                 else if (physSlot < cb.bodyActive_ + cb.stepParams_)
@@ -3891,17 +3913,7 @@ namespace Dal::AAD::Jit {
                 L(clean);
             }
 
-            void EmitLoopForwardStep(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb, Xbyak::Label* failRet) {
-                const size_t bFirst = lb.body_.Inputs();
-                size_t ymm0Node = NO_OPERAND;
-                for (auto i : bPlan.path_)
-                    Forward(i, lb.body_.nodes_[i - bFirst], lb.body_, bPlan, &ymm0Node, true);
-                for (size_t k = 0; k < lb.carries_; ++k) {
-                    LoadOperandInto(V(0), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
-                    vmovapd(ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES], V(0));
-                }
-                if (!cb.guards_.Empty())
-                    EmitLoopStepGuards(cb, failRet);
+            void AdvanceLoopForwardPtrs(const LoopBody_& lb, const CompiledBody_& cb) {
                 if (forwardOnly_) {
                     for (size_t k = 0; k < lb.carries_; ++k) {
                         vmovapd(V(0), ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES]);
@@ -3914,6 +3926,22 @@ namespace Dal::AAD::Jit {
                     add(r12, static_cast<std::int32_t>(lb.stepNormals_ * PACK_BYTES));
                 if (lb.stepParams_)
                     add(r14, static_cast<std::int32_t>(lb.stepParams_ * sizeof(double)));
+                if (cb.directStepIn_)
+                    add(r15, static_cast<std::int32_t>(lb.stepInputs_ * PACK_BYTES));
+            }
+
+            void EmitLoopForwardStep(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb, Xbyak::Label* failRet) {
+                const size_t bFirst = lb.body_.Inputs();
+                size_t ymm0Node = NO_OPERAND;
+                for (auto i : bPlan.path_)
+                    Forward(i, lb.body_.nodes_[i - bFirst], lb.body_, bPlan, &ymm0Node, true);
+                for (size_t k = 0; k < lb.carries_; ++k) {
+                    LoadOperandInto(V(0), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
+                    vmovapd(ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES], V(0));
+                }
+                if (!cb.guards_.Empty())
+                    EmitLoopStepGuards(cb, failRet);
+                AdvanceLoopForwardPtrs(lb, cb);
             }
 
             void EmitLoopForwardGather(size_t invariants, size_t stepInputs) {
@@ -3933,6 +3961,25 @@ namespace Dal::AAD::Jit {
                 mov(ptr[rsp + LOOP_FWD_STEPIN_OFF], r9);
             }
 
+            void InitLoopForwardState(const LoopBody_& lb, const CompiledBody_& cb) {
+                mov(rbx, rdi);
+                mov(r12, rsi);
+                mov(r13, rdx);
+                mov(r14, rcx);
+                mov(rbp, r9);
+                mov(ptr[rsp + LOOP_FWD_FLAG_OFF], r10);
+                if (cb.needsOuter_)
+                    mov(ptr[rsp + LOOP_FWD_OUTER_OFF], rax);
+                if (cb.directStepIn_) {
+                    mov(ptr[rsp + LOOP_FWD_STEPIN_OFF], r8);
+                    mov(r15, r11);
+                } else {
+                    mov(r15, r8);
+                    if (lb.stepInputs_)
+                        mov(ptr[rsp + LOOP_FWD_STEPIN_OFF], r11);
+                }
+            }
+
             void EmitLoopForwardBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
                 Xbyak::Label fwdLoop, doneRet, failRet;
                 const int stackBytes = cb->needsOuter_ ? (LOOP_FWD_FLAG_OFF + 24) : (LOOP_FWD_FLAG_OFF + 8);
@@ -3946,23 +3993,16 @@ namespace Dal::AAD::Jit {
                 sub(rsp, stackBytes);
                 for (int r = 6; r < NUM_VREGS; ++r)
                     vmovupd(ptr[rsp + (r - 6) * PB], VReg(r));
-                mov(rbx, rdi);
-                mov(r12, rsi);
-                mov(r13, rdx);
-                mov(r14, rcx);
-                mov(r15, r8);
-                mov(rbp, r9);
-                mov(ptr[rsp + LOOP_FWD_FLAG_OFF], r10);
-                if (cb->needsOuter_)
-                    mov(ptr[rsp + LOOP_FWD_OUTER_OFF], rax);
-                if (lb.stepInputs_)
-                    mov(ptr[rsp + LOOP_FWD_STEPIN_OFF], r11);
+                InitLoopForwardState(lb, *cb);
 
                 L(fwdLoop);
-                if (lb.stepInputs_)
+                if (lb.stepInputs_ && !cb->directStepIn_)
                     EmitLoopForwardGather(lb.invariants_, lb.stepInputs_);
                 EmitLoopForwardStep(lb, bPlan, *cb, &failRet);
-                dec(r15);
+                if (cb->directStepIn_)
+                    dec(qword[rsp + LOOP_FWD_STEPIN_OFF]);
+                else
+                    dec(r15);
                 jnz(fwdLoop, T_NEAR);
                 xor_(eax, eax);
 
@@ -4024,26 +4064,52 @@ namespace Dal::AAD::Jit {
                 sub(qword[rsp + LOOP_REV_STEPOUT_OFF], static_cast<std::int32_t>(stepInputs * sizeof(std::uint32_t)));
             }
 
+            void AdvanceLoopReversePtrs(const LoopBody_& lb, const CompiledBody_& cb) {
+                sub(rbx, static_cast<std::int32_t>(cb.framePacks_ * PACK_BYTES));
+                if (lb.stepNormals_)
+                    sub(r12, static_cast<std::int32_t>(lb.stepNormals_ * PACK_BYTES));
+                if (lb.stepParams_)
+                    sub(r14, static_cast<std::int32_t>(lb.stepParams_ * sizeof(double)));
+                if (cb.directStepIn_)
+                    sub(r15, static_cast<std::int32_t>(lb.stepInputs_ * PACK_BYTES));
+            }
+
             void EmitLoopReverseStep(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
                 const size_t carryBase = lb.invariants_ + lb.stepInputs_;
                 const size_t seedBase = carryBase + lb.carries_;
-                if (lb.stepInputs_)
+                if (lb.stepInputs_ && !cb->directStepIn_)
                     EmitLoopReverseGather(lb.invariants_, lb.stepInputs_);
                 vxorpd(V(0), V(0), V(0));
                 for (size_t k = 0; k < lb.carries_; ++k)
                     vmovapd(ptr[rbp + (carryBase + k) * PACK_BYTES], V(0));
                 EmitMultiReverse(lb.body_, bPlan, true, &cb->adjPacks_);
-                if (lb.stepInputs_)
+                if (lb.stepInputs_ && !cb->directStepIn_)
                     EmitLoopReverseScatter(lb.invariants_, lb.stepInputs_);
                 for (size_t k = 0; k < lb.carries_; ++k) {
                     vmovapd(V(0), ptr[rbp + (carryBase + k) * PACK_BYTES]);
                     vmovapd(ptr[rbp + (seedBase + k) * PACK_BYTES], V(0));
                 }
-                sub(rbx, static_cast<std::int32_t>(cb->framePacks_ * PACK_BYTES));
-                if (lb.stepNormals_)
-                    sub(r12, static_cast<std::int32_t>(lb.stepNormals_ * PACK_BYTES));
-                if (lb.stepParams_)
-                    sub(r14, static_cast<std::int32_t>(lb.stepParams_ * sizeof(double)));
+                AdvanceLoopReversePtrs(lb, *cb);
+            }
+
+            void InitLoopReverseState(const LoopBody_& lb, const CompiledBody_& cb) {
+                mov(rbx, rdi);
+                mov(r12, rsi);
+                mov(r13, rdx);
+                mov(r14, rcx);
+                mov(rbp, r9);
+                if (cb.needsOuter_)
+                    mov(ptr[rsp + LOOP_REV_OUTER_OFF], r10);
+                if (cb.directStepIn_) {
+                    mov(ptr[rsp + LOOP_REV_STEPIN_OFF], r8);
+                    mov(r15, rax);
+                } else {
+                    mov(r15, r8);
+                    if (lb.stepInputs_) {
+                        mov(ptr[rsp + LOOP_REV_STEPOUT_OFF], r11);
+                        mov(ptr[rsp + LOOP_REV_STEPIN_OFF], rax);
+                    }
+                }
             }
 
             void EmitLoopReverseBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
@@ -4059,21 +4125,13 @@ namespace Dal::AAD::Jit {
                 sub(rsp, stackBytes);
                 for (int r = 3; r < NUM_VREGS; ++r)
                     vmovupd(ptr[rsp + (r - 3) * PB], VReg(r));
-                mov(rbx, rdi);
-                mov(r12, rsi);
-                mov(r13, rdx);
-                mov(r14, rcx);
-                mov(r15, r8);
-                mov(rbp, r9);
-                if (cb->needsOuter_)
-                    mov(ptr[rsp + LOOP_REV_OUTER_OFF], r10);
-                if (lb.stepInputs_) {
-                    mov(ptr[rsp + LOOP_REV_STEPOUT_OFF], r11);
-                    mov(ptr[rsp + LOOP_REV_STEPIN_OFF], rax);
-                }
+                InitLoopReverseState(lb, *cb);
                 L(revLoop);
                 EmitLoopReverseStep(lb, bPlan, cb);
-                dec(r15);
+                if (cb->directStepIn_)
+                    dec(qword[rsp + LOOP_REV_STEPIN_OFF]);
+                else
+                    dec(r15);
                 jnz(revLoop, T_NEAR);
                 for (int r = 3; r < NUM_VREGS; ++r)
                     vmovupd(VReg(r), ptr[rsp + (r - 3) * PB]);
@@ -4107,8 +4165,35 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitLoopBodies(const Graph_& graph) {
+            static bool IsContiguousActiveStepInputs(const std::vector<size_t>& slots, size_t expected, size_t active) {
+                if (slots.size() != expected || slots.empty())
+                    return false;
+                const size_t base = slots[0];
+                if (base + expected > active)
+                    return false;
+                for (size_t i = 1; i < expected; ++i)
+                    if (slots[i] != base + i)
+                        return false;
+                return true;
+            }
+
+            static bool CanUseDirectStepInputs(size_t bodyId, const LoopBody_& lb, const Graph_& graph) {
+                if (lb.stepInputs_ == 0)
+                    return false;
+                bool used = false;
+                for (const auto& call : graph.loopCalls_) {
+                    if (call.bodyId_ != bodyId)
+                        continue;
+                    used = true;
+                    if (!IsContiguousActiveStepInputs(call.stepInputs_, call.steps_ * lb.stepInputs_, graph.active_))
+                        return false;
+                }
+                return used;
+            }
+
+            void PlanLoopBodies(const Graph_& graph, std::vector<Primals_>* bodyPlans) {
                 compiledBodies_.resize(graph.loopBodies_.size());
+                bodyPlans->reserve(graph.loopBodies_.size());
                 for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
                     const auto& lb = *graph.loopBodies_[b];
                     auto& cb = compiledBodies_[b];
@@ -4120,16 +4205,33 @@ namespace Dal::AAD::Jit {
                     cb.bodyInputs_ = lb.body_.Inputs();
                     cb.bodyActive_ = lb.body_.active_;
                     cb.needsOuter_ = lb.stepInputs_ > 0 || !lb.body_.tables_.empty();
+                    cb.directStepIn_ = CanUseDirectStepInputs(b, lb, graph);
                     cb.guards_ = lb.body_.guards_;
-                    const Primals_ bPlan(lb.body_, &cb.guards_, true, forwardOnly_, fma_, FREG_COUNT);
-                    forwardSpills_ += bPlan.spills_;
-                    cb.framePacks_ = lb.carries_ + (bPlan.count_ - lb.body_.Inputs());
+                    bodyPlans->emplace_back(lb.body_, &cb.guards_, true, forwardOnly_, fma_, FREG_COUNT);
+                    forwardSpills_ += bodyPlans->back().spills_;
+                    cb.framePacks_ = lb.carries_ + (bodyPlans->back().count_ - lb.body_.Inputs());
+                    cb.adjPacks_ = forwardOnly_ ? 0 : (lb.body_.Slots() + lb.carries_);
+                }
+            }
+
+            void EmitLoopBodies(const Graph_& graph, const std::vector<Primals_>& bodyPlans) {
+                for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
+                    const auto& lb = *graph.loopBodies_[b];
+                    auto& cb = compiledBodies_[b];
+                    const size_t reservedAdj = cb.adjPacks_;
                     cb.adjPacks_ = forwardOnly_ ? 0 : (lb.body_.active_ + lb.carries_);
-                    loopMode_ = {true,          lb.invariants_,    lb.stepInputs_,   lb.carries_,        lb.stepParams_,
-                                 lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_, bodyTableOffset_[b]};
-                    EmitLoopForwardBody(lb, bPlan, &cb);
-                    if (!forwardOnly_)
-                        EmitLoopReverseBody(lb, bPlan, &cb);
+                    if (cb.directStepIn_) {
+                        Admit(static_cast<size_t>(primalPacks_ + cb.stepInputs_) * PACK_BYTES <=
+                                  static_cast<size_t>(std::numeric_limits<std::int32_t>::max()),
+                              "JIT direct step input offset limit");
+                    }
+                    loopMode_ = {true,          lb.invariants_,    lb.stepInputs_,    lb.carries_,        lb.stepParams_,
+                                 lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_,  bodyTableOffset_[b], cb.directStepIn_};
+                    EmitLoopForwardBody(lb, bodyPlans[b], &cb);
+                    if (!forwardOnly_) {
+                        EmitLoopReverseBody(lb, bodyPlans[b], &cb);
+                        Admit(cb.adjPacks_ <= reservedAdj, "JIT loop adjoint budget exceeded");
+                    }
                     loopMode_ = {};
                 }
             }
@@ -4181,7 +4283,8 @@ namespace Dal::AAD::Jit {
                         callParamIndex_[c] = stepParamPool_.size();
                         stepParamPool_.emplace_back(call.stepParams_, Xbyak::Label{});
                     }
-                    RegisterLoopStepInputs(c, call, plan);
+                    if (!cb.directStepIn_)
+                        RegisterLoopStepInputs(c, call, plan);
                 }
                 return cursor;
             }
@@ -4545,8 +4648,10 @@ namespace Dal::AAD::Jit {
                 passiveOffset_ = plan.count_;
                 InitLookupTables(graph);
                 EmitPrepareEntry(graph, plan);
-                EmitLoopBodies(graph);
+                std::vector<Primals_> bodyPlans;
+                PlanLoopBodies(graph, &bodyPlans);
                 primalPacks_ = PlanLoopWorkspace(graph, plan, plan.count_ + passiveParams_);
+                EmitLoopBodies(graph, bodyPlans);
                 for (auto& rt : lookupTables_)
                     rt.adjBaseSlot_ = primalPacks_ + rt.baseSlot_;
                 const size_t outCount = graph.OutputCount();

@@ -1273,3 +1273,150 @@ TEST(ScriptJitTest, TestLocalVolHybridLoopedLongPathsCompileAndMatchAadet) {
     ASSERT_LT(lvGsrJit.aad_.codeBytes_, 262144U);
     Check(lvGsrJit, lvGsrRef, 515);
 }
+
+namespace {
+    Handle_<Dal::GSRCurveData_> MakeLongGsrCurve() {
+        Dal::Matrix_<> proj(1, 3, 0.0);
+        proj(0, 1) = -0.032;
+        proj(0, 2) = -0.32;
+        return Handle_<Dal::GSRCurveData_>(
+            new Dal::GSRCurveData_("curve_long", TODAY, "USD", {TODAY, TODAY.AddDays(365), TODAY.AddDays(3650)}, {0.0, -0.03, -0.30}, {"3M"}, proj));
+    }
+
+    Handle_<ModelData_> MakeLongGsr1FModel() {
+        const Handle_<Dal::GSRVolData_> vol(new Dal::GSRVolData_("vol1", {TODAY, TODAY.AddDays(180)}, {0.014, 0.016}, {TODAY}, {1.0}));
+        return Handle_<ModelData_>(new Dal::GSRModelData_("gsr1f_long", MakeLongGsrCurve(), vol));
+    }
+
+    Handle_<ModelData_> MakeLongGsr2FModel() {
+        Dal::MultiFactorGSRVolSettings_ mv;
+        mv.factorNames_ = {"R0", "R1"};
+        mv.gKnotDates_ = {TODAY, TODAY.AddDays(180)};
+        mv.hKnotDates_ = {TODAY};
+        mv.gValues_ = Dal::Matrix_<>(2, 2);
+        mv.gValues_(0, 0) = 0.015;
+        mv.gValues_(0, 1) = 0.018;
+        mv.gValues_(1, 0) = 0.009;
+        mv.gValues_(1, 1) = 0.011;
+        mv.hValues_ = Dal::Matrix_<>(2, 1);
+        mv.hValues_(0, 0) = 1.0;
+        mv.hValues_(1, 0) = 0.65;
+        mv.correlations_ = Dal::Matrix_<>(2, 2, 0.35);
+        mv.correlations_(0, 0) = mv.correlations_(1, 1) = 1.0;
+        const Handle_<Dal::MultiFactorGSRVolData_> multiVol(new Dal::MultiFactorGSRVolData_("mv2", mv));
+        return Handle_<ModelData_>(new Dal::MultiFactorGSRModelData_("gsr2f_long", MakeLongGsrCurve(), multiVol));
+    }
+
+    Handle_<ModelData_> MakeLongGsrSlvModel(double maxStep) {
+        Dal::MultiFactorGSRVolSettings_ mv;
+        mv.factorNames_ = {"R0"};
+        mv.gKnotDates_ = {TODAY};
+        mv.hKnotDates_ = {TODAY};
+        mv.gValues_ = Dal::Matrix_<>(1, 1, 0.015);
+        mv.hValues_ = Dal::Matrix_<>(1, 1, 1.0);
+        mv.correlations_ = Dal::Matrix_<>(1, 1, 1.0);
+        const Handle_<Dal::MultiFactorGSRVolData_> vol(new Dal::MultiFactorGSRVolData_("v", mv));
+        const Handle_<Dal::MultiFactorGSRModelData_> g(new Dal::MultiFactorGSRModelData_("g_slv", MakeLongGsrCurve(), vol));
+        Dal::Matrix_<> lev(5, 3);
+        const double vals[5][3] = {{1.25, 1.20, 1.18}, {1.10, 1.08, 1.06}, {1.00, 1.00, 1.00}, {0.92, 0.94, 0.95}, {0.85, 0.88, 0.90}};
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 3; ++j)
+                lev(i, j) = vals[i][j];
+        const Handle_<Dal::GSRLeverageData_> leverage(new Dal::GSRLeverageData_("lev_l", {-0.04, -0.02, 0.0, 0.02, 0.04}, {0.0, 0.5, 1.0}, lev));
+        Dal::GSRSLVSettings_ slv;
+        slv.kappa_ = 1.2;
+        slv.volOfVol_ = 0.35;
+        slv.varianceCorrelations_ = {-0.25};
+        slv.maxStep_ = maxStep;
+        return Handle_<ModelData_>(new Dal::GSRSLVModelData_("slv_long", g, leverage, slv));
+    }
+
+    Handle_<ModelData_> MakeLongHybridFxModel() {
+        const Handle_<Dal::HybridBSEquityData_> a(new Dal::HybridBSEquityData_("a", "EQ[A]", "EUR", "W2", 100.0, 0.20, 0.01));
+        const Handle_<Dal::HybridBSEquityData_> b(new Dal::HybridBSEquityData_("b", "EQ[B]", "EUR", "W1", 80.0, 0.26, 0.02));
+        Dal::HybridSettings_ fx;
+        fx.domesticCurrency_ = "USD";
+        fx.components_ = {Handle_<Dal::HybridComponentData_>(new Dal::HybridFxBasketData_("euro", "USD", "EUR", "W3", 1.15, 0.11, 0.03, {a, b})),
+                          Handle_<Dal::HybridComponentData_>(new Dal::HybridDeterministicRateData_("cash", "USD", 0.045)),
+                          Handle_<Dal::HybridComponentData_>(new Dal::HybridBSEquityData_("us", "EQ[C]", "USD", "W4", 95.0, 0.18, 0.01))};
+        fx.correlation_ =
+            Dal::AssembleHybridCorrelation("corr", fx.components_, {{"W1", "W2", 0.5}, {"W1", "W3", -0.25}, {"W2", "W3", 0.3}, {"W3", "W4", -0.15}});
+        return Handle_<ModelData_>(new Dal::HybridModelData_("hybrid_fx_long", fx));
+    }
+
+    Script::ScriptProductData_ MakeDailyLiborRangeAccrualProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("LO"), Cell_(TODAY)};
+        Dal::Vector_<String_> events{"0.025", "acc = 0"};
+        for (int d = 1; d <= days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("IF FIX(IR[USD,LIBOR_3M_LCH]) >= LO:0.001 THEN acc = acc + 1 END");
+        }
+        events.back() += " pay PAYS 100.0 * acc / " + String_(std::to_string(days));
+        return {"daily_libor_ra", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailyLiborAvgProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("K")};
+        Dal::Vector_<String_> events{"0.03"};
+        for (int d = 1; d < days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("APPEND(r, FIX(IR[USD,LIBOR_3M_LCH]))");
+        }
+        dates.push_back(Cell_(TODAY.AddDays(days)));
+        events.push_back("APPEND(r, FIX(IR[USD,LIBOR_3M_LCH])) pay PAYS 100.0 * MAX(AVERAGE(r) - K, 0)");
+        return {"daily_libor_avg", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailyHybridIdxBarrierProduct(int days, const String_& idx) {
+        Dal::Vector_<Cell_> dates{Cell_("B"), Cell_("K"), Cell_(TODAY)};
+        Dal::Vector_<String_> events{"130.0", "100.0", "alive = 1"};
+        for (int d = 1; d <= days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("IF FIX(" + idx + ") >= B:0.5 THEN alive = 0 END");
+        }
+        events.back() += " pay PAYS alive * MAX(FIX(" + idx + ") - K, 0)";
+        return {"daily_hybrid_barrier", dates, events};
+    }
+
+    Script::ScriptProductData_ MakeDailyFxAsianProduct(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("K")};
+        Dal::Vector_<String_> events{"95.0"};
+        const String_ expr = "0.5 * FIX(EQ[A]) * FIX(FX[EUR/USD]) / 1.15 + 0.25 * FIX(EQ[B]) * FIX(FX[EUR/USD]) / 0.92 + 0.25 * FIX(EQ[C])";
+        for (int d = 1; d < days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("APPEND(b, " + expr + ")");
+        }
+        dates.push_back(Cell_(TODAY.AddDays(days)));
+        events.push_back("APPEND(b, " + expr + ") pay PAYS MAX(AVERAGE(b) - K, 0)");
+        return {"daily_fx_asian", dates, events};
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestGsrGsrSlvAndGeneralHybridLoopedLongPathsCompileAndMatchAadet) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    // 1. Standalone 1F & 2F GSR daily-observed LoopBlock paths.
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyLiborRangeAccrualProduct(200), MakeLongGsr1FModel(), 32768U, 259));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyLiborAvgProduct(120), MakeLongGsr2FModel(), 32768U, 259));
+
+    // 2. Standalone GSR-SLV fine-substep and daily-observed LoopBlock paths.
+    const Script::ScriptProductData_ quarterlyCap(
+        "slv_qcap",
+        {Cell_("K"), Cell_(TODAY.AddDays(91)), Cell_(TODAY.AddDays(182)), Cell_(TODAY.AddDays(273)), Cell_(TODAY.AddDays(364))},
+        {"0.03", "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)", "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)",
+         "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)", "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(quarterlyCap, MakeLongGsrSlvModel(1.0 / 200.0), 32768U, 259));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyLiborRangeAccrualProduct(100), MakeLongGsrSlvModel(1.0), 32768U, 259));
+
+    // 3. General HybridModel: BS+GSR, FXBasket+BS+DetRate, and LocalVol+GSR (substep & daily-observed).
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyHybridIdxBarrierProduct(200, "EQ[A]"), MakeHybridGsrEqModel(1), 32768U, 259));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(MakeDailyFxAsianProduct(200), MakeLongHybridFxModel(), 32768U, 259));
+    const auto spots15 = Dal::Vector::XRange(50.0, 180.0, 15);
+    const auto times13 = Dal::Vector::XRange(0.0, 2.0, 13);
+    const Script::ScriptProductData_ lvGsrSubstep(
+        "lv_gsr_sub", {Cell_("K"), Cell_(TODAY.AddDays(182)), Cell_(TODAY.AddDays(365))},
+        {"100.0", "a = FIX(EQ[LV])", "pay PAYS MAX(0.5 * (a + FIX(EQ[LV])) - K, 0) + 50.0 * MAX(FIX(IR[USD,SWAP,2Y]) - 0.03, 0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(lvGsrSubstep, MakeHybridLocalVolGsrModel(spots15, times13, 1.0 / 180.0), 32768U, 259));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet(
+        MakeDailyHybridIdxBarrierProduct(100, "EQ[LV]"), MakeHybridLocalVolGsrModel(spots15, times13, 1.0), 32768U, 259));
+}
