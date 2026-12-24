@@ -1137,6 +1137,110 @@ TEST(ScriptJitTest, TestPrimalDoubleSimulationMatchesTreeEvaluatorAcrossSharpBra
 }
 
 namespace {
+    Handle_<ModelData_> ConstantSpot(double spot = 100.0) { return Handle_<ModelData_>(new BSModelData_("bs", spot, 0.0)); }
+
+    void CheckHardAppend(const Script::ScriptProductData_& product,
+                         const Handle_<ModelData_>& model,
+                         size_t paths,
+                         double expected,
+                         bool supported = true) {
+        SCOPED_TRACE(::testing::Message() << product.Name().c_str() << " paths=" << paths << " expected=" << expected);
+        const auto check = [&](const char* mode, const Script::SimResults_& result) {
+            SCOPED_TRACE(mode);
+            const double price = result.aggregated_ / paths;
+            ASSERT_TRUE(std::isfinite(price));
+            ASSERT_NEAR(price, expected, 1e-10);
+        };
+        const auto valuation = Cases::Valuation();
+        Script::MonteCarloSettings_ tree, stream, jit;
+        tree.compiled_ = false;
+        stream.aadEngine_ = "AADET";
+        jit.aadEngine_ = "JIT";
+        auto metadata = Dal::CreateModel<double>(model);
+        const auto prepared = Script::PrepareScript(product, metadata.get(), valuation, jit);
+        Script::SimResults_ direct(Dal::Vector_<String_>{});
+        const bool usedJit = Script::Detail::TryDoubleScalarJit(prepared, *metadata, model.get(), &prepared.CompiledProgram(false), paths, jit.rsg_,
+                                                                jit.useBb_, Script::Detail::ScalarSimulationObjective_{}, &direct);
+        ASSERT_EQ(usedJit, supported && Script::JitAvailable());
+        if (usedJit)
+            check("direct", direct);
+        check("prepared", Script::MCSimulation<double>(prepared, model, paths));
+        check("default", Script::MCSimulation<double>(product, model, paths, valuation));
+        check("tree", Script::MCSimulation<double>(product, model, paths, valuation, tree));
+        check("AADET", Script::MCSimulation<double>(product, model, paths, valuation, stream));
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestHardBranchAppendMixedLanesAndTail) {
+    const Script::ScriptProductData_ product("mixed", {Cell_(TODAY.AddDays(365))},
+                                             {"IF SPOT() > 100 THEN APPEND(v, SPOT()) ELSE APPEND(v, 2 * SPOT()) END pay PAYS SUM(v)"});
+    auto rng = Script::CreateRNG("sobol", 1, false);
+    rng->SkipNormalTo(0);
+    Dal::Vector_<> normal(1);
+    double sum = 0.0;
+    for (size_t path = 1; path <= 257; ++path) {
+        rng->FillNormal(&normal);
+        const double spot = 100.0 * std::exp(0.04 - 0.055 - 0.5 * 0.24 * 0.24 + 0.24 * normal[0]);
+        if (path <= 4)
+            ASSERT_EQ(spot > 100.0, path == 2);
+        sum += spot > 100.0 ? spot : 2.0 * spot;
+        if (path == 4 || path == 257)
+            CheckHardAppend(product, Cases::Model("call"), path, std::exp(-0.04) * sum / path);
+    }
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendNestedVectors) {
+    const Script::ScriptProductData_ product("nested", {Cell_(TODAY.AddDays(1))},
+                                             {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 5) "
+                                              "IF SPOT() > 110 THEN APPEND(v, 7) ELSE APPEND(v, 2) END APPEND(w, SUM(v)) "
+                                              "ELSE APPEND(w, -1) APPEND(v, 0) APPEND(v, 1) END pay PAYS 100 * SUM(v) + SUM(w)"});
+    CheckHardAppend(product, ConstantSpot(120.0), 5, 1616.0);
+    CheckHardAppend(product, ConstantSpot(), 5, 1111.0);
+    CheckHardAppend(product, ConstantSpot(80.0), 5, 499.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPreservesOrder) {
+    // At 2^54, adding 1 or 2 before cancelling the prefix would round it away.
+    const Script::ScriptProductData_ product("order", {Cell_("K"), Cell_(TODAY.AddDays(1))},
+                                             {"18014398509481984", "APPEND(v, K) IF SPOT() > 90 THEN APPEND(v, -K) APPEND(v, 1) "
+                                                                   "ELSE APPEND(v, -K) APPEND(v, 2) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 1.0);
+    CheckHardAppend(product, ConstantSpot(80.0), 5, 2.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendAcrossEvents) {
+    const String_ branch = "IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END";
+    const auto model = ConstantSpot();
+    const Cell_ first(TODAY.AddDays(1));
+    CheckHardAppend({"single", {first}, {branch + " pay PAYS SUM(v)"}}, model, 5, 7.0);
+    const Script::ScriptProductData_ repeated("repeated", {first, Cell_(TODAY.AddDays(2)), Cell_(TODAY.AddDays(3)), Cell_(TODAY.AddDays(6))},
+                                              {branch, branch, branch, "pay PAYS SUM(v)"});
+    CheckHardAppend(repeated, model, 9, 21.0);
+    const auto aad = Script::MCSimulation<Number_>(repeated, model, 9, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_DOUBLE_EQ(aad.aggregated_ / 9, 21.0);
+    if (Script::JitAvailable())
+        ASSERT_EQ(aad.aad_.fallback_, "Unsupported JIT branch");
+    CheckRecordedReplay(aad, Script::MCSimulation<Number_>(repeated, model, 9, Cases::Valuation(), Cases::Settings("AADET")));
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendLoopFitsJitGraph) {
+    const Script::ScriptProductData_ product("loop", {Cell_(TODAY.AddDays(1))},
+                                             {"FOR(i, 0, 256) IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 1792.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendUnequalLengthsFallBack) {
+    const Cell_ date(TODAY.AddDays(1));
+    const Script::ScriptProductData_ oneSided("one_sided", {date}, {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 7) END pay PAYS AVERAGE(v)"});
+    CheckHardAppend(oneSided, ConstantSpot(), 5, 5.5, false);
+    CheckHardAppend(oneSided, ConstantSpot(80.0), 5, 4.0, false);
+    const Script::ScriptProductData_ different("different_vectors", {date},
+                                               {"IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(w, 2) END pay PAYS 100 * SUM(v) + SUM(w)"});
+    CheckHardAppend(different, ConstantSpot(), 5, 700.0, false);
+    CheckHardAppend(different, ConstantSpot(80.0), 5, 2.0, false);
+}
+
+namespace {
     void CheckSecondOrderJitMatchesAadet(const Script::ScriptProductData_& product,
                                          const Handle_<ModelData_>& model,
                                          const Dal::Vector_<String_>& secondOrderInputs,
