@@ -1000,11 +1000,34 @@ namespace Dal::AAD::Jit {
             return FoldArithmetic(op, lv, rv);
         }
 
+        // A one-ulp change in the arithmetic feeding a hard comparison can switch the entire payoff.
+        // Follow inline arithmetic and selections, including identities such as x + 0 and x ^ 1.
+        std::vector<bool> ComparisonArithmetic(const Graph_& g, bool forwardOnly) {
+            if (!forwardOnly)
+                return {};
+            const size_t first = g.Inputs();
+            std::vector<bool> compared(g.Slots(), false);
+            for (size_t i = g.Slots(); i-- > first;) {
+                const auto& node = g.nodes_[i - first];
+                const auto op = node.op_;
+                const bool arithmetic = op == Op_::ADD || op == Op_::SUB || op == Op_::MUL || op == Op_::DIV || op == Op_::POW ||
+                                        IsInlineUnaryOp(op) || IsExtremumOp(op) || op == Op_::SELECT;
+                if (!IsCmpOp(op) && !(compared[i] && arithmetic))
+                    continue;
+                for (const auto arg : {node.left_, node.right_, node.third_})
+                    if (arg < i)
+                        compared[arg] = true;
+            }
+            return compared;
+        }
+
         class Simplifier_;
-        Graph_ Simplify(const Graph_& raw, size_t marketInputs = NO_OPERAND, bool hoistMarketDiv = true);
+        Graph_ Simplify(const Graph_& raw, bool forwardOnly, size_t marketInputs = NO_OPERAND, bool hoistMarketDiv = true);
 
         class Simplifier_ {
             const Graph_& raw_;
+            bool forwardOnly_;
+            std::vector<bool> compared_;
             size_t marketInputs_;
             bool hoistMarketDiv_;
             Graph_ out_;
@@ -1161,12 +1184,13 @@ namespace Dal::AAD::Jit {
                 return NO_OPERAND;
             }
 
-            size_t TrySimplifyAlgebraic(Op_ op, size_t l, size_t r) {
+            size_t TrySimplifyAlgebraic(size_t i, Op_ op, size_t l, size_t r) {
                 if (op == Op_::ADD || op == Op_::SUB)
                     return TrySimplifyAddSub(op, l, r);
                 if (op == Op_::MUL)
                     return TrySimplifyMul(l, r);
-                if (op == Op_::DIV)
+                // Multiplication by a rounded reciprocal need not round like division.
+                if (op == Op_::DIV && !(forwardOnly_ && compared_[i]))
                     return TrySimplifyDiv(l, r);
                 if (op == Op_::POW)
                     return TrySimplifyPow(l, r);
@@ -1222,7 +1246,7 @@ namespace Dal::AAD::Jit {
                 MarkBoundedInput(node.right_, r);
                 if (const size_t folded = TryFold(node.op_, l, r, false); folded != NO_OPERAND)
                     return folded;
-                if (const size_t reduced = TrySimplifyAlgebraic(node.op_, l, r); reduced != NO_OPERAND)
+                if (const size_t reduced = TrySimplifyAlgebraic(i, node.op_, l, r); reduced != NO_OPERAND)
                     return reduced;
                 const bool active = !IsMaskOp(node.op_) && (isActive_[l] || isActive_[r]);
                 return EmitNode(node.op_, l, r, NO_OPERAND, active, IsBoundedExtremum(node.op_, l, r));
@@ -1243,7 +1267,7 @@ namespace Dal::AAD::Jit {
                     return bodyRemap_[rawBodyId];
                 const auto& rawBody = *raw_.loopBodies_[rawBodyId];
                 LoopBody_ simplified{rawBody.invariants_, rawBody.carries_, rawBody.stepParams_, rawBody.stepNormals_,
-                                     Simplify(rawBody.body_, rawBody.invariants_, false), rawBody.stepInputs_};
+                                     Simplify(rawBody.body_, forwardOnly_, rawBody.invariants_, false), rawBody.stepInputs_};
                 const size_t outId = out_.loopBodies_.size();
                 out_.loopBodies_.push_back(std::make_shared<const LoopBody_>(std::move(simplified)));
                 bodyRemap_[rawBodyId] = outId;
@@ -1360,8 +1384,9 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            explicit Simplifier_(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv)
-                : raw_(raw), marketInputs_(marketInputs == NO_OPERAND ? raw.active_ : marketInputs), hoistMarketDiv_(hoistMarketDiv),
+            explicit Simplifier_(const Graph_& raw, bool forwardOnly, size_t marketInputs, bool hoistMarketDiv)
+                : raw_(raw), forwardOnly_(forwardOnly), marketInputs_(marketInputs == NO_OPERAND ? raw.active_ : marketInputs),
+                  hoistMarketDiv_(hoistMarketDiv),
                   out_{raw.active_, raw.normals_, raw.passiveParams_}, remap_(raw.Slots(), NO_OPERAND),
                   bodyRemap_(raw.loopBodies_.size(), NO_OPERAND), isConst_(raw.Inputs(), false), constVal_(raw.Inputs(), 0.0),
                   isActive_(raw.Inputs(), false), isMarket_(raw.Inputs(), false), isBoundedFinite_(raw.Inputs(), false),
@@ -1369,6 +1394,7 @@ namespace Dal::AAD::Jit {
                 const size_t rawSlots = raw_.Slots();
                 Admit(rawSlots <= MAX_SLOTS, "Invalid JIT graph");
                 ValidateOutputs(rawSlots);
+                compared_ = ComparisonArithmetic(raw_, forwardOnly_);
                 out_.tables_ = raw_.tables_;
                 out_.nodes_.reserve(raw_.nodes_.size());
                 constMap_.reserve(64);
@@ -1397,8 +1423,8 @@ namespace Dal::AAD::Jit {
             }
         };
 
-        Graph_ Simplify(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv) {
-            return Simplifier_(raw, marketInputs, hoistMarketDiv).Run();
+        Graph_ Simplify(const Graph_& raw, bool forwardOnly, size_t marketInputs, bool hoistMarketDiv) {
+            return Simplifier_(raw, forwardOnly, marketInputs, hoistMarketDiv).Run();
         }
 
         // Logical slots are stable cache keys. Only values read by reverse or by the caller survive the forward sweep.
@@ -1851,10 +1877,14 @@ namespace Dal::AAD::Jit {
                 return CanFuseMul(g, node.left_, i, forceAllPath, useCount, last) ? node.left_ : NO_SLOT;
             }
 
-            void PlanFmaFusion(const Graph_& g, const std::vector<std::uint16_t>& useCount, bool forceAllPath, Slots_* last) {
+            void PlanFmaFusion(const Graph_& g, const std::vector<std::uint16_t>& useCount, bool forceAllPath, bool forwardOnly, Slots_* last) {
+                // Recompute on the simplified graph so newly exposed multiplies round before subtraction.
+                const auto compared = ComparisonArithmetic(g, forwardOnly);
                 const size_t first = g.Inputs();
                 const auto end = static_cast<Slot_>(g.Slots());
                 for (Slot_ i = static_cast<Slot_>(first); i < end; ++i) {
+                    if (forwardOnly && compared[i])
+                        continue;
                     const Slot_ m = FindFusableMul(g, g.nodes_[i - first], i, forceAllPath, useCount, *last);
                     if (m == NO_SLOT)
                         continue;
@@ -1932,7 +1962,7 @@ namespace Dal::AAD::Jit {
                 PinLoopStepInputs(g, pinCaller);
                 MarkBackward(g, pin, &last, &useCount);
                 if (enableFma)
-                    PlanFmaFusion(g, useCount, forceAllPath, &last);
+                    PlanFmaFusion(g, useCount, forceAllPath, forwardOnly, &last);
                 Partition(g, last, forceAllPath, pin);
                 Assign(g, last);
                 guards->Visit([&](size_t& slot) { slot = address_[slot]; });
@@ -4534,7 +4564,7 @@ namespace Dal::AAD::Jit {
         public:
             explicit Code_(const Graph_& raw, bool forwardOnly = false)
                 : CodeGenerator(4096, Xbyak::AutoGrow), forwardOnly_(forwardOnly), fma_(AVX512_ || HasFma()) {
-                const Graph_ graph = Simplify(raw);
+                const Graph_ graph = Simplify(raw, forwardOnly_);
                 guards_ = graph.guards_;
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
