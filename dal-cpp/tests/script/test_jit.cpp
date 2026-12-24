@@ -1143,13 +1143,14 @@ namespace {
                          const Handle_<ModelData_>& model,
                          size_t paths,
                          double expected,
-                         bool supported = true) {
+                         bool supported = true,
+                         double absError = 0.0) {
         SCOPED_TRACE(::testing::Message() << product.Name().c_str() << " paths=" << paths << " expected=" << expected);
         const auto check = [&](const char* mode, const Script::SimResults_& result) {
             SCOPED_TRACE(mode);
             const double price = result.aggregated_ / paths;
             ASSERT_TRUE(std::isfinite(price));
-            ASSERT_NEAR(price, expected, 1e-10);
+            ASSERT_NEAR(price, expected, absError);
         };
         const auto valuation = Cases::Valuation();
         Script::MonteCarloSettings_ tree, stream, jit;
@@ -1185,7 +1186,7 @@ TEST(ScriptJitTest, TestHardBranchAppendMixedLanesAndTail) {
             ASSERT_EQ(spot > 100.0, path == 2);
         sum += spot > 100.0 ? spot : 2.0 * spot;
         if (path == 4 || path == 257)
-            CheckHardAppend(product, Cases::Model("call"), path, std::exp(-0.04) * sum / path);
+            CheckHardAppend(product, Cases::Model("call"), path, std::exp(-0.04) * sum / path, true, 1e-10);
     }
 }
 
@@ -1259,6 +1260,37 @@ TEST(ScriptJitTest, TestHardBranchAppendRebindsRepeatedLiterals) {
     CheckHardAppend(second, ConstantSpot(), 5, 9.0);
     CheckHardAppend(second, ConstantSpot(120.0), 5, 39.0);
     CheckHardAppend(first, ConstantSpot(), 5, 21.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundingSingle) {
+    // 10 * 0.1 rounds to 1. Fusing the comparison subtraction leaves a positive residual.
+    const Script::ScriptProductData_ product("single_rounding", {Cell_(TODAY.AddDays(1))},
+                                             {"x = (SPOT() + 9) * 0.1 IF x > 1 THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(1.0), 5, 2.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundingRepeated) {
+    const auto model = ConstantSpot(1.0);
+    const auto check = [&](const String_& expression, const String_& condition, double expected) {
+        SCOPED_TRACE(::testing::Message() << expression.c_str() << " with " << condition.c_str());
+        const String_ event = "x = " + expression + " FOR(i, 0, 2) IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END END pay PAYS SUM(v)";
+        CheckHardAppend({"repeated_rounding", {Cell_(TODAY.AddDays(1))}, {event}}, model, 5, expected);
+    };
+    check("(SPOT() + 9) * 0.1", "x > 1", 4.0);
+    check("(SPOT() + 9) * 0.1", "x = 1", 14.0);
+    check("(SPOT() + 9) * 0.1", "1 >= x", 14.0);
+    check("(SPOT() + 9) * 0.1 + 0", "x > 1", 4.0);
+    check("(SPOT() + 9) / 10", "x > 1", 4.0);
+    // Multiplying by a rounded reciprocal can already change the quotient by one ulp.
+    check("(SPOT() + 2) / 10", "x = 0.3", 14.0);
+    check("(SPOT() + 2) * 0.1", "x > 0.3", 14.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundingScalarBranches) {
+    const Script::ScriptProductData_ product("scalar_rounding", {Cell_(TODAY.AddDays(1))},
+                                             {"APPEND(v, 1) x = (SPOT() + 9) * 0.1 IF x > 1 THEN a = 7 ELSE a = 2 END "
+                                              "IF x > 1 THEN b = 7 ELSE b = 2 END pay PAYS SUM(v) + a + b"});
+    CheckHardAppend(product, ConstantSpot(1.0), 5, 5.0);
 }
 
 TEST(ScriptJitTest, TestHardBranchAppendRepeatedExpressionFitsJitGraph) {
