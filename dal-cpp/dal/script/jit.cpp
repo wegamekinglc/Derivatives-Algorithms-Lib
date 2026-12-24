@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -512,6 +515,8 @@ namespace Dal::Script {
                 const std::vector<VecReduceMode_>* vecModes_ = nullptr;
                 size_t obsCursor_ = 0;
                 bool secondOrder_ = false;
+                using BranchKey_ = std::tuple<Op_, size_t, size_t, size_t>;
+                std::optional<std::map<BranchKey_, Scalar_>> branchValues_ = std::nullopt;
 
                 Scalar_ SampleObservation(size_t sampleId, size_t outputId) const {
                     const auto& sample = path_->samples_.at(sampleId);
@@ -563,11 +568,21 @@ namespace Dal::Script {
                         features_.push_back(ResolveFeature(def, state));
                 }
 
-                void MergeHardBranchValues(Scalar_ cond, const Values_& yes, size_t first, Values_* values) const {
+                Scalar_ BranchValue(Op_ op, Scalar_ left, Scalar_ right, Scalar_ third = {nullptr, NO_OPERAND}) {
+                    const auto emit = [&] { return op == Op_::SELECT ? Select(left, right, third) : Binary(op, left, right); };
+                    if (!branchValues_)
+                        return emit();
+                    const auto [it, inserted] = branchValues_->try_emplace({op, left.slot_, right.slot_, third.slot_});
+                    if (inserted)
+                        it->second = emit();
+                    return it->second;
+                }
+
+                void MergeHardBranchValues(Scalar_ cond, const Values_& yes, size_t first, Values_* values) {
                     for (size_t k = first; k < values->size(); ++k) {
                         auto& value = (*values)[k];
                         if (yes[k].slot_ != value.slot_)
-                            value = Select(cond, yes[k], value);
+                            value = BranchValue(Op_::SELECT, cond, yes[k], value);
                     }
                 }
 
@@ -595,24 +610,24 @@ namespace Dal::Script {
                     return end;
                 }
 
-                bool HardCompare(int op, State_* state) const {
+                bool HardCompare(int op, State_* state) {
                     auto& bstack = state->boolStack_;
                     if (op == Equal)
-                        bstack.push_back(CmpEq(state->Pop(), zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_EQ, state->Pop(), zero_));
                     else if (op == Sup)
-                        bstack.push_back(CmpGt(state->Pop(), zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_GT, state->Pop(), zero_));
                     else if (op == SupEqual)
-                        bstack.push_back(CmpGe(state->Pop(), zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_GE, state->Pop(), zero_));
                     else if (op == True)
-                        bstack.push_back(CmpEq(zero_, zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_EQ, zero_, zero_));
                     else if (op == False)
-                        bstack.push_back(CmpNe(zero_, zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_NE, zero_, zero_));
                     else
                         return false;
                     return true;
                 }
 
-                bool HardCondition(int op, State_* state) const {
+                bool HardCondition(int op, State_* state) {
                     if (HardCompare(op, state))
                         return true;
                     auto& bstack = state->boolStack_;
@@ -661,6 +676,12 @@ namespace Dal::Script {
                     int Next() {
                         Admit(pc_ < end_, "Truncated JIT instruction");
                         return event_.ops_[pc_++];
+                    }
+                    bool BeforeHardCompare() const {
+                        if (pc_ >= end_)
+                            return false;
+                        const int next = event_.ops_[pc_];
+                        return next == Equal || next == Sup || next == SupEqual;
                     }
                     double Scalar() { return event_.constants_[Next()]; }
                     Scalar_ LiteralAt(int idx) {
@@ -774,12 +795,16 @@ namespace Dal::Script {
                     case AddConst:
                         stack.back() = stack.back() + cursor->Literal();
                         return true;
+                    case Sub:
                     case SubConst:
-                        stack.back() = stack.back() - cursor->Literal();
+                    case ConstSub: {
+                        const auto other = op == Sub ? state->Pop() : cursor->Literal();
+                        auto& value = stack.back();
+                        const auto left = op == ConstSub ? other : value;
+                        const auto right = op == ConstSub ? value : other;
+                        value = branchValues_ && cursor->BeforeHardCompare() ? BranchValue(Op_::SUB, left, right) : left - right;
                         return true;
-                    case ConstSub:
-                        stack.back() = cursor->Literal() - stack.back();
-                        return true;
+                    }
                     case MultiConst:
                         stack.back() = stack.back() * cursor->Literal();
                         return true;
@@ -868,8 +893,6 @@ namespace Dal::Script {
                     switch (op) {
                     case Add:
                         return Op_::ADD;
-                    case Sub:
-                        return Op_::SUB;
                     case Div:
                         return Op_::DIV;
                     case Min2:
@@ -988,6 +1011,9 @@ namespace Dal::Script {
                 }
 
                 void Lower(size_t pc, size_t end, State_* state, size_t depth = 0) {
+                    // Reuse branch expressions only within one forward event. Reverse recordings need their original active nodes.
+                    if (depth == 0 && !state->vectors_.empty() && !exercise_ && !secondOrder_ && (!prepared_ || !prepared_->Simulation().enableAad_))
+                        branchValues_.emplace();
                     Cursor_ cursor{*this, pc, end};
                     while (cursor.pc_ < end) {
                         const int op = cursor.Next();

@@ -1229,6 +1229,45 @@ TEST(ScriptJitTest, TestHardBranchAppendLoopFitsJitGraph) {
     CheckHardAppend(product, ConstantSpot(), 5, 1792.0);
 }
 
+TEST(ScriptJitTest, TestHardBranchAppendDistinctPredicates) {
+    const Script::ScriptProductData_ product("predicates", {Cell_(TODAY.AddDays(1))},
+                                             {"IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF 90 > SPOT() THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > 110 THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > SPOT() THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() >= SPOT() THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 7.0 + 2.0 + 2.0 + 2.0 + 7.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendDistinctValues) {
+    const Script::ScriptProductData_ product("values", {Cell_(TODAY.AddDays(1))},
+                                             {"IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > 90 THEN APPEND(v, 13) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > 90 THEN APPEND(v, 13) ELSE APPEND(v, 3) END "
+                                              "IF SPOT() > 90 THEN APPEND(v, 3) ELSE APPEND(v, 13) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 7.0 + 13.0 + 13.0 + 3.0);
+    CheckHardAppend(product, ConstantSpot(80.0), 5, 2.0 + 2.0 + 3.0 + 13.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRebindsRepeatedLiterals) {
+    const auto repeated = [](const String_& branch) {
+        return Script::ScriptProductData_("rebind", {Cell_(TODAY.AddDays(1))}, {"FOR(i, 0, 3) " + branch + " END pay PAYS SUM(v)"});
+    };
+    const auto first = repeated("IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END");
+    const auto second = repeated("IF SPOT() > 110 THEN APPEND(v, 13) ELSE APPEND(v, 3) END");
+    CheckHardAppend(first, ConstantSpot(), 5, 21.0);
+    CheckHardAppend(second, ConstantSpot(), 5, 9.0);
+    CheckHardAppend(second, ConstantSpot(120.0), 5, 39.0);
+    CheckHardAppend(first, ConstantSpot(), 5, 21.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRepeatedExpressionFitsJitGraph) {
+    // Four fresh slots per iteration (subtract, compare, select, add) would exhaust the graph.
+    const Script::ScriptProductData_ product("repeated_expression", {Cell_(TODAY.AddDays(1))},
+                                             {"FOR(i, 0, 8192) IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 8192.0 * 7.0);
+}
+
 TEST(ScriptJitTest, TestHardBranchAppendUnequalLengthsFallBack) {
     const Cell_ date(TODAY.AddDays(1));
     const Script::ScriptProductData_ oneSided("one_sided", {date}, {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 7) END pay PAYS AVERAGE(v)"});
