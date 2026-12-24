@@ -1168,8 +1168,10 @@ namespace Dal::Script {
                 bool ownsTls_ = false;
 
                 static TlsJitBuffers_<PackT_>& ThreadLocal() {
-                    thread_local TlsJitBuffers_<PackT_> buffers;
-                    return buffers;
+                    thread_local std::unique_ptr<TlsJitBuffers_<PackT_>> buffers;
+                    if (!buffers)
+                        buffers = std::make_unique<TlsJitBuffers_<PackT_>>();
+                    return *buffers;
                 }
 
             public:
