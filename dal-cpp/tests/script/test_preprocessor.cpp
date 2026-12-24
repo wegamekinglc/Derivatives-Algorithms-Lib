@@ -94,9 +94,13 @@ TEST(ScriptPreprocessorTest, TestMultipleEventsSameDateConcatenated) {
 
     ASSERT_EQ(result.events_.size(), 1);
     const auto& statement = result.events_.at(Date_(2023, 12, 1));
-    ASSERT_NE(statement.find("x = 1"), String_::npos);
-    ASSERT_NE(statement.find("y = 2"), String_::npos);
-    ASSERT_NE(statement.find("\n"), String_::npos);
+    ASSERT_EQ(statement, "x = 1\ny = 2");
+    const auto& sources = result.sources_.at(Date_(2023, 12, 1));
+    ASSERT_EQ(sources.size(), 2u);
+    ASSERT_EQ(sources[0].offset_, 0u);
+    ASSERT_EQ(sources[0].row_, 1u);
+    ASSERT_EQ(sources[1].offset_, statement.find("y = 2"));
+    ASSERT_EQ(sources[1].row_, 2u);
 }
 
 TEST(ScriptPreprocessorTest, TestMacroNotAtFrontThrows) {

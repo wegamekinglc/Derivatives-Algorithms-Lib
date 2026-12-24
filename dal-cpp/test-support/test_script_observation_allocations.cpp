@@ -5,6 +5,7 @@
 #include <dal/platform/platform.hpp>
 #include <dal/script/parser.hpp>
 #include <dal/script/preparation.hpp>
+#include <dal/script/preprocessor.hpp>
 #include <dal/storage/globals.hpp>
 
 #include "bcg_allocation_probe.hpp"
@@ -80,6 +81,31 @@ TEST(ScriptObservationAllocationTest, TestDatesDoNotCauseTwoConsecutiveTokenBuff
         ASSERT_FALSE(measured.failedClosed_);
         ASSERT_LE(measured.allocationRequests_, 2u);
     }
+}
+
+TEST(ScriptObservationAllocationTest, TestScheduleStoresOneLongStatementPerDate) {
+    if (Probe::MSVC_CHECKED_ITERATORS)
+        GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";
+
+    const Cell_ schedule("START: 2027-01-04 END: 2027-02-01 FREQ: 1W");
+    const Dal::Script::Preprocessor_ preprocessor;
+    const auto measure = [&](const Dal::String_& statement, Probe::Snapshot_* measured) {
+        const Vector_<std::pair<Cell_, Dal::String_>> table{{schedule, statement}};
+        Probe::Reset_();
+        Probe::Measurement_ measurement;
+        const auto result = preprocessor.Process(table);
+        *measured = measurement.Finish_();
+        ASSERT_TRUE(measured->balanced_);
+        ASSERT_FALSE(measured->failedClosed_);
+        ASSERT_EQ(result.events_.size(), 4u);
+        for (const auto& event : result.events_)
+            ASSERT_EQ(event.second, statement);
+    };
+    Probe::Snapshot_ shortText{}, longText{};
+    ASSERT_NO_FATAL_FAILURE(measure("x=1", &shortText));
+    ASSERT_NO_FATAL_FAILURE(measure("IF spot() > BARRIER:0.1 THEN alive = 0 END", &longText));
+    // One macro expansion plus the four stored descriptions.
+    ASSERT_LE(longText.allocationRequests_, shortText.allocationRequests_ + 5);
 }
 
 TEST(ScriptObservationAllocationTest, TestRepeatedBarrierBatchesNodeAllocations) {

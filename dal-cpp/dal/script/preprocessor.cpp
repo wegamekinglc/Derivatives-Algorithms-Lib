@@ -6,6 +6,7 @@
 #include <cmath>
 #include <optional>
 #include <regex>
+#include <utility>
 
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
@@ -27,14 +28,16 @@ namespace Dal::Script {
             }
         }
 
-        void AppendEvent(PreprocessedEvents_* result, const Date_& date, const String_& statement, size_t row) {
-            auto found = result->events_.find(date);
-            const size_t offset = found == result->events_.end() ? 0 : found->second.size() + 1;
-            result->sources_[date].push_back({offset, row, date});
-            if (found == result->events_.end())
-                result->events_[date] = statement;
-            else
-                found->second += "\n" + statement;
+        void AppendEvent(PreprocessedEvents_* result, const Date_& date, String_ statement, size_t row) {
+            // try_emplace leaves the statement intact when two rows share a date.
+            const auto [event, inserted] = result->events_.try_emplace(date, std::move(statement));
+            const size_t offset = inserted ? 0 : event->second.size() + 1;
+            auto source = result->sources_.try_emplace(result->sources_.end(), date);
+            source->second.push_back({offset, row, date});
+            if (!inserted) {
+                event->second.push_back('\n');
+                event->second += statement;
+            }
         }
 
         //  An identifier pattern with a replacement free of '$' format escapes makes the
@@ -130,14 +133,12 @@ namespace Dal::Script {
         return replaced;
     }
 
-    String_ Preprocessor_::ExpandSchedulePlaceholders(const String_& statement,
-                                                      const Date_& begin,
-                                                      const Date_& end) const {
-        //  Most schedule rows name no placeholder, so their dates are formatted only on demand
-        const auto expand = [](const String_& text, const char* placeholder, const Date_& date) {
-            return text.find(placeholder) == String_::npos ? text : ReplaceOutsideIndices(text, placeholder, Date::ToString(date));
-        };
-        return expand(expand(statement, "PeriodBegin", begin), "PeriodEnd", end);
+    String_ Preprocessor_::ExpandSchedulePlaceholders(const String_& statement, const Date_& begin, const Date_& end) const {
+        auto result =
+            statement.find("PeriodBegin") == String_::npos ? statement : ReplaceOutsideIndices(statement, "PeriodBegin", Date::ToString(begin));
+        if (result.find("PeriodEnd") != String_::npos)
+            return ReplaceOutsideIndices(result, "PeriodEnd", Date::ToString(end));
+        return result;
     }
 
     PreprocessedEvents_ Preprocessor_::Process(const Vector_<std::pair<Cell_, String_>>& events) const {
@@ -157,15 +158,12 @@ namespace Dal::Script {
                     const auto schedule = ExpandWithSource([&] { return ParseSchedule(Tokenize(desc)); }, row, std::nullopt);
                     String_ replaced = ExpandWithSource([&] { return ExpandMacros(event.second, macros); }, row, std::nullopt);
 
-                    for (const auto& s : schedule) {
-                        auto startDate = std::get<0>(s);
-                        auto endDate = std::get<1>(s);
-                        auto fixDate = std::get<2>(s);
-                        // Replace placeholders of `PeriodBegin` and `PeriodEnd`
-                        auto final_statement =
-                            ExpandWithSource([&] { return ExpandSchedulePlaceholders(replaced, startDate, endDate); }, row, fixDate);
-
-                        AppendEvent(&result, fixDate, final_statement, row);
+                    for (const auto& period : schedule) {
+                        const auto startDate = std::get<0>(period);
+                        const auto endDate = std::get<1>(period);
+                        const auto fixDate = std::get<2>(period);
+                        auto statement = ExpandWithSource([&] { return ExpandSchedulePlaceholders(replaced, startDate, endDate); }, row, fixDate);
+                        AppendEvent(&result, fixDate, std::move(statement), row);
                     }
                 } else {
                     REQUIRE2(desc != "FIX", String_("ReservedIdentifier: FIX is a function; rename the definition; row=" + std::to_string(row)),
@@ -191,7 +189,7 @@ namespace Dal::Script {
             } else {
                 auto d = Cell::ToDate(cell);
                 String_ replaced = ExpandWithSource([&] { return ExpandMacros(event.second, macros); }, row, d);
-                AppendEvent(&result, d, replaced, row);
+                AppendEvent(&result, d, std::move(replaced), row);
             }
         }
         return result;
