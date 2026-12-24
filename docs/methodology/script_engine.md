@@ -214,8 +214,10 @@ elapsed times.
 
 Tree and compiled double/AAD evaluators share their reduction semantics.
 Both hard and fuzzy `IF` branches may use `APPEND` and indexed assignments.
-For a fuzzy branch, each side starts with the same incoming vectors. The
-result length is the longer branch length; missing entries on either side
+A hard `IF` selects one branch per path. Its `APPEND` statements preserve
+existing entries and add values in statement order.
+When a fuzzy `IF` blends both branches, each starts with the same vectors.
+The result has the length of the longer vector. Missing entries on either side
 count as zero, and each entry is blended by the fuzzy branch weight. Vector
 reductions such as `AVERAGE`, `MIN`, and `MAX` include these padded entries.
 LSMC supports vector reads and writes, retaining all script
@@ -1369,9 +1371,8 @@ This is the parallel structure described in
 
 ### Value-Only vs AAD Evaluation
 
-The `double` instantiation walks the AST with an `Evaluator_<double>` (or, in
-compiled mode, an `EvalState_<double>` over the pre-compiled node/const
-streams) and accumulates the payoff slot across paths. The
+The `double` instantiation accumulates the payoff slot across paths in both
+tree-walk and compiled modes. When using the general tape evaluator, the
 `AAD::Number_` instantiation additionally:
 
 1. Activates the worker's tape and registers model parameters, constant
@@ -1398,17 +1399,23 @@ labelled by model parameter and constant variable.
 
 Legacy and model-aware prepared scripts have two execution modes. The tree-walk
 mode evaluates the preprocessed AST directly with `Evaluator_<double>` for value-only paths and
-`FuzzyEvaluator_<AAD::Number_>` for AAD paths. The compiled mode first lowers
-the same AST into flat per-event streams and then evaluates those streams with
-`EvalState_<T>`.
+`FuzzyEvaluator_<AAD::Number_>` for AAD paths. Compiled mode lowers the same
+AST into flat per-event streams. DAL can interpret these streams with
+`EvalState_<T>` or compile eligible requests to native code.
 
 `compiled` selects the evaluator implementation. It does not change prefetch,
 model capabilities, today policy, error semantics, or cashflow rules. The default is
 `compiled = true` for both `MCSimulation<double>` and
-`MCSimulation<AAD::Number_>`. An unset flag also selects the stream evaluator.
+`MCSimulation<AAD::Number_>`. An unset flag also selects compiled execution.
 Callers can pass `compiled = false` to select tree-walk evaluation. Both modes
 are required to produce the same payoff and risk numbers, aside from normal
 floating-point association noise.
+
+For scalar `double` pricing, the [forward-only JIT](aad/engines.md#execution-and-limits)
+can compile both branches of a hard `IF` and select each appended value per
+path. This requires both branches to append the same number of entries to
+each vector. If any vector's counts differ or the graph exceeds its slot
+limit, DAL evaluates the entire request with `EvalState_<double>`.
 
 Choose the evaluator using complete requests representative of the product,
 path count, model, and double/AAD mode. Include preparation when measuring cold

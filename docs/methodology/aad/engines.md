@@ -112,9 +112,9 @@ that exchange settings or simulation results across binary boundaries.
   in the tile while checking model, denominator, branch and payoff guards
   inline on all four lanes. Only live lanes in the final tail pack can
   trigger fallback. Workers accumulate results locally in chunk order and
-  publish completed chunks for ordered reduction. The limits are 512 time
-  samples, 8,192 graph slots and 64 MiB of aggregate lane, tile and risk
-  storage.
+  publish completed chunks for ordered reduction. The limits are 32,768
+  graph slots and 64 MiB of aggregate lane, tile and risk storage.
+  GSR and unrolled Black–Scholes paths allow up to 512 time samples.
   The raw script API uses general sweeps to preserve the exact
   summation order of direct batch collectors. Unsupported operations, other
   models, branch guard failures and explicit profiling also use the general
@@ -124,9 +124,10 @@ that exchange settings or simulation results across binary boundaries.
 Native emission requires a Linux or Windows x86-64 build (GCC, Clang or MSVC),
 AVX2 at runtime and permission to make generated code executable. Set
 `DAL_ENABLE_AAD_JIT=OFF` in CMake for a portable AADET build. If native code
-cannot be generated, AADET remains available. Explicit AADET skips compilation.
-Passive pricing, finite differences and hand-written analytical formulas keep
-their original implementations.
+cannot be generated, AADET remains available. Explicit AADET skips native
+compilation. Eligible [compiled scripts](../script_engine.md#tree-walk-and-compiled-evaluation)
+can use a forward-only JIT kernel even when AAD is disabled. Finite differences
+and hand-written analytical formulas keep their original implementations.
 
 ## Observing execution
 
