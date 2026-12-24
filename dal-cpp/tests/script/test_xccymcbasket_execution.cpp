@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <dal/curve/xccygaussianstaged.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/specialfunctions.hpp>
 
 #include "xccymcbasketfixture.hpp"
@@ -162,4 +163,35 @@ TEST(XccyMcBasketTest, TestBothFittedModelsRunCanonicalBasketWithSelectedBasisPa
         ASSERT_TRUE(std::isfinite(result.Snapshot().members_[2].completedEstimate_->estimate_.gradient_[0]));
         ASSERT_EQ(spec.knotDates_[2], Date_(2028, 11, 8));
     }
+}
+
+TEST(XccyMcBasketTest, TestCompiledJitBasketMatchesAadet) {
+    const auto spec = NonflatSpec();
+    const auto model = Data(spec);
+    const auto context = Context(spec, Empty());
+    auto settings = AadSettings();
+    settings.batches_ = 3;
+    settings.pathsPerBatch_ = 13;
+    settings.retainPaths_ = false;
+
+    const auto aadet = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PreparedXccyMcBasket_(Members(), context, model, settings).Evaluate();
+    }();
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jit = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PreparedXccyMcBasket_(Members(), context, model, settings).Evaluate();
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& a = aadet.Snapshot().members_[i].completedEstimate_->estimate_;
+        const auto& j = jit.Snapshot().members_[i].completedEstimate_->estimate_;
+        ASSERT_NEAR(j.mean_, a.mean_, 1e-11);
+        ASSERT_EQ(j.gradient_.size(), a.gradient_.size());
+        for (size_t g = 0; g < j.gradient_.size(); ++g)
+            ASSERT_NEAR(j.gradient_[g], a.gradient_[g], 1e-9);
+    }
+    ASSERT_EQ(AAD::Tape()->nodes_.Size(), 0U);
 }
