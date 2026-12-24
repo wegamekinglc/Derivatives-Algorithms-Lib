@@ -37,6 +37,16 @@ BENCHMARKS = (
     "cholesky_perf",
     "rate_risk_perf",
 )
+PARSER_BENCHMARK = "script_perf"
+# The same driver runs on both revisions. Check coverage independently so removing a row cannot hide a regression.
+PARSER_CASES = frozenset({
+    "preprocess (stage 1)", "parse (stage 2)", "construct (stage 1+2)",
+    "parse vanilla", "parse dated fixing", "parse day count", "parse nested (128)",
+    "parse vector loop (64)", "parse long names", "parse distinct (32)", "parse repeated (32)",
+    "parse lagged (32)", "parse alternating (32)", "construct alternating (32)",
+    "parse cursor (8)", "parse cursor (64)", "parse cursor (512)",
+    "parse whole (8)", "parse whole (64)", "parse whole (512)", "lex (512)",
+})
 FAST_SOBOL_CASE = "Sobol FillNormal fast (100K x 10D)"
 OLD_PRECISE_SOBOL_CASE = "Sobol FillNormal precise (100K x 10D)"
 PRECISE_SOBOL_CASE = "Sobol FillNormal precise opt-in (100K x 10D)"
@@ -52,14 +62,22 @@ ROW = re.compile(
 )
 
 
-def parse_benchmark_output(output: str) -> dict[str, float]:
+def parse_benchmark_output(output: str, *, parser_suite: bool = False) -> dict[str, float]:
     """Return each case's reported minimum duration in nanoseconds."""
     results = {}
     for line in output.splitlines():
         match = ROW.match(line)
         if match:
             minimum = Decimal(match.group("minimum"))
-            results[match.group("name")] = float(minimum * UNIT_TO_NS[match.group("minimum_unit")])
+            name = match.group("name")
+            value = float(minimum * UNIT_TO_NS[match.group("minimum_unit")])
+            if parser_suite and name in results:
+                raise ValueError(f"duplicate parser benchmark: {name}")
+            if parser_suite and (not math.isfinite(value) or value <= 0 or int(match.group("reps")) < 10):
+                raise ValueError(f"invalid parser benchmark sample: {name}")
+            results[name] = value
+    if parser_suite and (missing := PARSER_CASES - results.keys()):
+        raise ValueError(f"missing parser benchmarks: {sorted(missing)}")
     if not results:
         raise ValueError("benchmark output contained no result rows")
     return results
@@ -67,7 +85,7 @@ def parse_benchmark_output(output: str) -> dict[str, float]:
 
 def benchmark_binary_path(build_root: Path, benchmark: str) -> Path:
     """Resolved gated-binary path without requiring its existence."""
-    if benchmark not in BENCHMARKS:
+    if benchmark not in BENCHMARKS and benchmark != PARSER_BENCHMARK:
         raise ValueError(f"unsupported benchmark: {benchmark}")
     resolved_root = build_root.resolve()
     return (resolved_root / "dal-cpp" / "benchmarks" / benchmark / benchmark).resolve()
@@ -181,10 +199,12 @@ def run_benchmark(
 def run_binary(binary: Path, output_file: Path) -> dict[str, float]:
     environment = os.environ.copy()
     environment.setdefault("DAL_NUM_THREADS", "4")
+    parser_suite = binary.name == PARSER_BENCHMARK
+    command = [str(binary), "--parser-only"] if parser_suite else [str(binary)]
     # Running the validated, locally built executable is this tool's purpose; no shell parses the path.
     try:
         completed = subprocess.run(  # nosemgrep
-            [str(binary)],  # nosemgrep
+            command,  # nosemgrep
             check=False,
             capture_output=True,
             text=True,
@@ -202,7 +222,7 @@ def run_binary(binary: Path, output_file: Path) -> dict[str, float]:
     output_file.write_text(completed.stdout + completed.stderr, encoding="utf-8")
     if completed.returncode:
         raise RuntimeError(f"{binary.name} exited with {completed.returncode}; see {output_file}")
-    return parse_benchmark_output(completed.stdout)
+    return parse_benchmark_output(completed.stdout, parser_suite=parser_suite)
 
 
 def collect_samples(
@@ -224,6 +244,8 @@ def collect_samples(
         # benchmark to the gate): its head cases are reported as not-gated rows and never
         # compared. Absent on the head side means the PR dropped gated coverage: fail loudly here.
         present = {side: benchmark_binary_path(roots[side], benchmark).is_file() for side in ("base", "head")}
+        if benchmark == PARSER_BENCHMARK and not present["base"]:
+            raise RuntimeError(f"{benchmark}: parser suite requires a base binary with the same driver")
         if not present["head"]:
             raise RuntimeError(f"{benchmark}: gated benchmark binary is missing on the head side")
         for sample in range(sample_count):
@@ -572,7 +594,7 @@ def markdown_report(
     overhead_checks: list[dict[str, object]] | None = None,
 ) -> str:
     lines = [
-        "## Paired benchmark regression gate",
+        "## Parser benchmark regression gate" if PARSER_BENCHMARK in comparisons else "## Paired benchmark regression gate",
         "",
         f"{round_count} independent rounds of {sample_count} interleaved process-level samples; "
         f"failure requires every round to exceed +{threshold_percent:.2f}%.",
@@ -648,7 +670,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--head-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--summary-file", type=Path)
-    parser.add_argument("--benchmarks", nargs="+", choices=BENCHMARKS, default=list(BENCHMARKS))
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--benchmarks", nargs="+", choices=BENCHMARKS, default=list(BENCHMARKS))
+    selection.add_argument(
+        "--parser-suite", action="store_const", dest="benchmarks", const=[PARSER_BENCHMARK],
+        help="Compare all parser workloads using script_perf --parser-only on both revisions.",
+    )
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--confirmation-rounds", type=int, default=2)
     parser.add_argument("--threshold-percent", type=float, default=4.0)
