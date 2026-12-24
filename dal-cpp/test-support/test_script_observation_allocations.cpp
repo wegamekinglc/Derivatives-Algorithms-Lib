@@ -66,6 +66,27 @@ TEST(ScriptObservationAllocationTest, TestDenseInputLimitsTokenBufferGrowth) {
     ASSERT_LE(measured.allocationRequests_, 3u);
 }
 
+TEST(ScriptObservationAllocationTest, TestDecimalLiteralDoesNotNeedAnOwningString) {
+    if (Probe::MSVC_CHECKED_ITERATORS)
+        GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";
+
+    const Dal::String_ literal = "x=0.125000000000000000000000000000000000";
+    Dal::Script::Parser_ parser;
+    Probe::Reset_();
+    Probe::Measurement_ measurement;
+    const auto event = parser.Parse(literal);
+    const auto measured = measurement.Finish_();
+    ASSERT_TRUE(measured.balanced_);
+    ASSERT_FALSE(measured.failedClosed_);
+    ASSERT_EQ(event.size(), 1u);
+    ASSERT_EQ(event.front()->arguments_.size(), 2u);
+    const auto* value = dynamic_cast<const Dal::Script::NodeConst_*>(event.front()->arguments_[1].get());
+    ASSERT_NE(value, nullptr);
+    ASSERT_DOUBLE_EQ(value->constVal_, 0.125);
+    // Token views, the event, the assignment's children and at most two node blocks.
+    ASSERT_LE(measured.allocationRequests_, 5u);
+}
+
 TEST(ScriptObservationAllocationTest, TestDatesDoNotCauseTwoConsecutiveTokenBufferGrowths) {
     if (Probe::MSVC_CHECKED_ITERATORS)
         GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";

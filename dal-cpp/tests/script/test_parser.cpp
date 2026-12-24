@@ -114,12 +114,12 @@ TEST(ScriptTest, TestParseScientificNotationConstants) {
 }
 
 TEST(ScriptTest, TestNumericLiteralBoundariesForBothTokenSources) {
-    const String_ text = "x=0000120 x=4294967295 x=4294967296 x=3.125 x=1e-7";
+    const String_ text = "x=0000120 x=4294967295 x=4294967296 x=3.125 x=1e-7 x=.125 x=1.234567890123456789";
     Parser_ parser;
     const auto event = parser.Parse(text);
     const auto tokens = Lex(text);
     auto cur = tokens.begin();
-    const double expected[] = {120.0, 4294967295.0, 4294967296.0, 3.125, 1e-7};
+    const double expected[] = {120.0, 4294967295.0, 4294967296.0, 3.125, 1e-7, 0.125, 1.234567890123456789};
     ASSERT_EQ(event.size(), std::size(expected));
     for (size_t i = 0; i < event.size(); ++i) {
         const auto statement = parser.ParseStatement(cur, tokens.end());
@@ -128,6 +128,8 @@ TEST(ScriptTest, TestNumericLiteralBoundariesForBothTokenSources) {
     }
     ASSERT_EQ(cur, tokens.end());
     ASSERT_THROW(parser.Parse("x=120bad"), Exception_);
+    // A C numeric conversion could read the exponent across the separate '+' token.
+    ASSERT_THROW(parser.Parse("x=0x1p+2"), Exception_);
     ASSERT_THROW(parser.Parse("x=1e999"), std::out_of_range);
 }
 

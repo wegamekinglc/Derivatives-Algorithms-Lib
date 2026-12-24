@@ -60,6 +60,19 @@ namespace Dal::Script {
 
         bool StartsNumber(char c) { return c == '.' || (c >= '0' && c <= '9'); }
 
+        // Tokens point into a null-terminated event or their own string. Reject conversions crossing the token boundary.
+        std::optional<double> TryNumber(const char* first, const char* last) {
+            char* end;
+            const int previousError = errno;
+            errno = 0;
+            const double value = std::strtod(first, &end);
+            const bool numeric = end != first && end == last && errno != ERANGE;
+            errno = previousError;
+            if (numeric)
+                return value;
+            return std::nullopt;
+        }
+
         template <class TokIt_> bool IsVectorReduction(const TokIt_& cur, const TokIt_& end) {
             return end - cur >= 4 && cur[1].Text() == "(" && cur[3].Text() == ")" && !IsIndex(cur[2]) &&
                    IsOneOf(cur->Text(), "SUM", "AVERAGE", "MIN", "MAX");
@@ -243,11 +256,16 @@ namespace Dal::Script {
         if (text.size() == 1 && text[0] != '.') {
             value = text[0] - '0';
         } else {
-            // Unsigned integers fitting 32 bits are exact in double. Keep stod's range and syntax checks otherwise.
+            // Unsigned integers fitting 32 bits are exact in double.
             uint32_t integer;
             const auto end = text.data() + text.size();
             const auto parsed = std::from_chars(text.data(), end, integer);
-            value = parsed.ec == std::errc{} && parsed.ptr == end ? static_cast<double>(integer) : String::ToDouble(CopyText(*cur));
+            if (parsed.ec == std::errc{} && parsed.ptr == end)
+                value = static_cast<double>(integer);
+            else if (const auto number = TryNumber(text.data(), end))
+                value = *number;
+            else
+                value = String::ToDouble(CopyText(*cur)); // Preserve the original syntax and range diagnostics.
         }
         ++cur;
         return MakeNode<NodeConst_>(value);
@@ -288,14 +306,7 @@ namespace Dal::Script {
     }
 
     std::optional<double> Parser_::NumericConstant(const String_& key) const {
-        // Match stod's literal syntax and range checks without throwing on every loop index.
-        char* end;
-        const int previousError = errno;
-        errno = 0;
-        const double value = std::strtod(key.c_str(), &end);
-        const bool numeric = !key.empty() && end == key.data() + key.size() && errno != ERANGE;
-        errno = previousError;
-        if (numeric)
+        if (const auto value = TryNumber(key.data(), key.data() + key.size()))
             return value;
         if (const auto constant = constVariables_.find(key); constant != constVariables_.end())
             return constant->second;
