@@ -58,6 +58,13 @@ namespace Dal::Script {
 
         template <class... Words_> bool IsOneOf(Detail::ScriptText_ name, Words_... words) { return ((name == words) || ...); }
 
+        bool StartsNumber(char c) { return c == '.' || (c >= '0' && c <= '9'); }
+
+        template <class TokIt_> bool IsVectorReduction(const TokIt_& cur, const TokIt_& end) {
+            return end - cur >= 4 && cur[1].Text() == "(" && cur[3].Text() == ")" && !IsIndex(cur[2]) &&
+                   IsOneOf(cur->Text(), "SUM", "AVERAGE", "MIN", "MAX");
+        }
+
         bool IsReserved(Detail::ScriptText_ name) {
             switch (name.size()) {
             case 1:
@@ -194,7 +201,7 @@ namespace Dal::Script {
         if (IsIndex(*cur))
             return ParseVectorEntry(cur);
         const Detail::ScriptText_ name = cur->Text();
-        if (name[0] == '.' || (name[0] >= '0' && name[0] <= '9'))
+        if (StartsNumber(name[0]))
             return ParseConst(cur);
         if (name == "SPOT") {
             auto spot = MakeNode<NodeSpot_>();
@@ -210,10 +217,13 @@ namespace Dal::Script {
             ++cur;
             return MakeNode<NodeConst_>(ParseDCF(cur, end));
         }
-        if (end - cur >= 4 && cur[1].Text() == "(" && cur[3].Text() == ")" && !IsIndex(cur[2]) &&
-            (name == "SUM" || name == "AVERAGE" || name == "MIN" || name == "MAX"))
+        if (IsVectorReduction(cur, end))
             return ParseVectorReduction(cur, end);
+        return ParseBuiltinOrVar(cur, end);
+    }
 
+    template <class TokIt_> Expression_ Parser_::ParseBuiltinOrVar(TokIt_& cur, const TokIt_& end) {
+        const Detail::ScriptText_ name = cur->Text();
         const auto* function = FindBuiltinFunction(name);
         if (!function)
             return ParseVar(cur);
@@ -597,48 +607,36 @@ namespace Dal::Script {
                 return *date;
             return Date::FromString(text);
         }
+
+        template <class TokIt_> String_ ReadDCFField(TokIt_* cur, const TokIt_& close) {
+            String_ text;
+            while (*cur != close && (*cur)->Text()[0] != ',') {
+                text += (*cur)->Text();
+                ++*cur;
+            }
+            return text;
+        }
+
+        template <class TokIt_> String_ ReadDCFDateText(TokIt_* cur, const TokIt_& close, const char* missing) {
+            // Preserve the existing acceptance of repeated separators before dates.
+            while (*cur != close && (*cur)->Text()[0] == ',')
+                ++*cur;
+            REQUIRE2(*cur != close, missing, ScriptError_);
+            return ReadDCFField(cur, close);
+        }
     } // namespace
 
     template <class TokIt_> double Parser_::ParseDCF(TokIt_& cur, const TokIt_& end) {
-        // TODO: we assume `DCF` function won't contain another nested function
         REQUIRE2(cur != end && cur->Text()[0] == '(', "missing opening '(' after `DCF`", ScriptError_);
-        auto closeIt = FindMatch(cur, end);
+        const auto close = FindMatch(cur, end);
         ++cur;
-
-        // Parse basis and dates between parentheses
-        REQUIRE2(cur != closeIt, "missing `basis` for `DCF`", ScriptError_);
-        String_ day_basis = "";
-        while (cur != closeIt && cur->Text()[0] != ',') {
-            day_basis += cur->Text();
-            ++cur;
-        }
-        REQUIRE2(cur != closeIt, "missing `start` for `DCF`", ScriptError_);
-        ++cur;
-        while (cur != closeIt && cur->Text()[0] == ',')
-            ++cur;
-        REQUIRE2(cur != closeIt, "missing `start` for `DCF`", ScriptError_);
-
-        String_ start_date = "";
-        while (cur != closeIt && cur->Text()[0] != ',') {
-            start_date += cur->Text();
-            ++cur;
-        }
-        REQUIRE2(cur != closeIt, "missing `end` for `DCF`", ScriptError_);
-        ++cur;
-        while (cur != closeIt && cur->Text()[0] == ',')
-            ++cur;
-        REQUIRE2(cur != closeIt, "missing `end` for `DCF`", ScriptError_);
-
-        String_ end_date = "";
-        while (cur != closeIt && cur->Text()[0] != ',') {
-            end_date += cur->Text();
-            ++cur;
-        }
-        REQUIRE2(cur == closeIt, "too many arguments for `DCF`", ScriptError_);
-
-        cur = ++closeIt;
-        // TODO: we only implement normal day count fraction convention and leave `context` as empty
-        return DayBasis_(day_basis)(ReadScriptDate(start_date), ReadScriptDate(end_date), nullptr);
+        REQUIRE2(cur != close, "missing `basis` for `DCF`", ScriptError_);
+        const auto basis = ReadDCFField(&cur, close);
+        const auto startDate = ReadDCFDateText(&cur, close, "missing `start` for `DCF`");
+        const auto endDate = ReadDCFDateText(&cur, close, "missing `end` for `DCF`");
+        REQUIRE2(cur == close, "too many arguments for `DCF`", ScriptError_);
+        cur = close + 1;
+        return DayBasis_(basis)(ReadScriptDate(startDate), ReadScriptDate(endDate), nullptr);
     }
 
     template <class TokIt_> Expression_ Parser_::ParseFix(TokIt_& cur, const TokIt_& end) {

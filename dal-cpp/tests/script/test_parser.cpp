@@ -252,6 +252,20 @@ TEST(ScriptTest, TestParserDCFRejectsExtraArguments) {
     ASSERT_THROW(parser.Parse("x = DCF(ACT365F, 2023-04-23, 2024-04-23, 2025-04-23)"), ScriptError_);
 }
 
+TEST(ScriptTest, TestDCFSeparatorsAndCursorPosition) {
+    const String_ input = "x = DCF(ACT365F,, 2024-02-28,, 2024-03-01) y = 2";
+    Parser_ parser;
+    const auto tokens = Lex(input);
+    auto cur = tokens.begin();
+    const auto statement = parser.ParseStatement(cur, tokens.end());
+    ASSERT_NE(cur, tokens.end());
+    ASSERT_EQ(cur->Text(), "y");
+    ASSERT_NEAR(Downcast<NodeConst_>(statement->arguments_[1])->constVal_, 2.0 / 365.0, 1e-10);
+    ASSERT_NO_FATAL_FAILURE(AssertParserError("x = DCF(ACT365F,,)", "missing `start` for `DCF`"));
+    ASSERT_NO_FATAL_FAILURE(AssertParserError("x = DCF(ACT365F, 2024-02-28)", "missing `end` for `DCF`"));
+    ASSERT_NO_FATAL_FAILURE(AssertParserError("x = DCF(ACT365F, 2024-02-28, 2024-03-01,)", "too many arguments for `DCF`"));
+}
+
 TEST(ScriptTest, TestDateLiteralsRetainStrictFixingAndFlexibleDayCount) {
     Parser_ parser;
     const auto event = parser.Parse("x = DCF(ACT365F, 02/28/2024, 2024-03-01) y = FIX(EQ[AAPL], 2024-02-29)");

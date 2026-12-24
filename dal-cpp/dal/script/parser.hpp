@@ -115,6 +115,7 @@ namespace Dal::Script {
 
         // Level 6, variables, constants, functions
         template <class TokIt_> Expression_ ParseVarConstFunc(TokIt_& cur, const TokIt_& end);
+        template <class TokIt_> Expression_ ParseBuiltinOrVar(TokIt_& cur, const TokIt_& end);
         template <class TokIt_> Expression_ ParseConst(TokIt_& cur);
         template <class TokIt_> Expression_ ParseVar(TokIt_& cur);
         template <class TokIt_> Expression_ ParseVectorEntry(TokIt_& cur);

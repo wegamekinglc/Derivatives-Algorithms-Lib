@@ -62,6 +62,13 @@ ROW = re.compile(
 )
 
 
+def validate_parser_sample(name: str, value: float, reps: int, results: dict[str, float]) -> None:
+    if name in results:
+        raise ValueError(f"duplicate parser benchmark: {name}")
+    if not math.isfinite(value) or value <= 0 or reps < 10:
+        raise ValueError(f"invalid parser benchmark sample: {name}")
+
+
 def parse_benchmark_output(output: str, *, parser_suite: bool = False) -> dict[str, float]:
     """Return each case's reported minimum duration in nanoseconds."""
     results = {}
@@ -71,10 +78,8 @@ def parse_benchmark_output(output: str, *, parser_suite: bool = False) -> dict[s
             minimum = Decimal(match.group("minimum"))
             name = match.group("name")
             value = float(minimum * UNIT_TO_NS[match.group("minimum_unit")])
-            if parser_suite and name in results:
-                raise ValueError(f"duplicate parser benchmark: {name}")
-            if parser_suite and (not math.isfinite(value) or value <= 0 or int(match.group("reps")) < 10):
-                raise ValueError(f"invalid parser benchmark sample: {name}")
+            if parser_suite:
+                validate_parser_sample(name, value, int(match.group("reps")), results)
             results[name] = value
     if parser_suite and (missing := PARSER_CASES - results.keys()):
         raise ValueError(f"missing parser benchmarks: {sorted(missing)}")
