@@ -1000,34 +1000,115 @@ namespace Dal::AAD::Jit {
             return FoldArithmetic(op, lv, rv);
         }
 
-        // A one-ulp change in the arithmetic feeding a hard comparison can switch the entire payoff.
-        // Follow arithmetic through function arguments and selections, including identities such as x + 0 and x ^ 1.
-        std::vector<bool> ComparisonArithmetic(const Graph_& g, bool forwardOnly) {
+        struct ComparisonInputs_ {
+            std::vector<bool> slots_;
+            std::vector<ComparisonInputs_> bodies_;
+
+            [[nodiscard]] bool Contains(size_t slot) const { return !slots_.empty() && slots_[slot]; }
+            [[nodiscard]] const ComparisonInputs_& Body(size_t id) const { return slots_.empty() ? *this : bodies_[id]; }
+        };
+
+        template <class F_>
+        void TraceLoopInput(const LoopBody_& body, const std::vector<const LoopCall_*>& calls, size_t slot, const F_& mark) {
+            const size_t carryBase = body.invariants_ + body.stepInputs_;
+            for (const auto* call : calls) {
+                if (slot < body.invariants_) {
+                    mark(NO_OPERAND, call->invariants_[slot]);
+                } else if (slot < carryBase) {
+                    for (size_t i = slot - body.invariants_; i < call->stepInputs_.size(); i += body.stepInputs_)
+                        mark(NO_OPERAND, call->stepInputs_[i]);
+                } else {
+                    // A carry reads the caller's initial value, then the previous iteration's output.
+                    const size_t k = slot - carryBase;
+                    mark(NO_OPERAND, call->initCarries_[k]);
+                    if (call->steps_ > 1)
+                        mark(call->bodyId_, body.body_.outputs_[k]);
+                }
+            }
+        }
+
+        // One rounding decision per slot of a shared loop body, across all calls and iterations.
+        ComparisonInputs_ ComparisonArithmetic(const Graph_& g, bool forwardOnly) {
             if (!forwardOnly)
                 return {};
-            const size_t first = g.Inputs();
-            std::vector<bool> compared(g.Slots(), false);
-            for (size_t i = g.Slots(); i-- > first;) {
-                const auto& node = g.nodes_[i - first];
-                const auto op = node.op_;
-                const bool arithmetic = op == Op_::ADD || op == Op_::SUB || op == Op_::MUL || op == Op_::DIV || op == Op_::POW ||
-                                        OpArity(op) == Arity_::UNARY || IsExtremumOp(op) || op == Op_::SELECT;
-                if (!IsCmpOp(op) && !(compared[i] && arithmetic))
+            ComparisonInputs_ compared;
+            compared.bodies_.resize(g.loopBodies_.size());
+            std::vector<std::vector<const LoopCall_*>> callers(g.loopBodies_.size());
+            std::vector<std::pair<size_t, size_t>> pending;
+            // NO_OPERAND denotes the outer graph. A carry can lead back to itself, so enqueue each slot once.
+            const auto slotsFor = [&](size_t body) -> std::vector<bool>& {
+                return body == NO_OPERAND ? compared.slots_ : compared.bodies_[body].slots_;
+            };
+            const auto mark = [&](size_t body, size_t slot) {
+                auto& slots = slotsFor(body);
+                Admit(slot < slots.size(), "Invalid JIT comparison input");
+                if (!slots[slot]) {
+                    slots[slot] = true;
+                    pending.emplace_back(body, slot);
+                }
+            };
+            const auto seed = [&](const Graph_& graph, size_t body) {
+                Admit(graph.Slots() <= MAX_SLOTS, "Invalid JIT graph");
+                slotsFor(body).resize(graph.Slots());
+                for (size_t i = 0; i < graph.nodes_.size(); ++i) {
+                    const auto& node = graph.nodes_[i];
+                    if (IsCmpOp(node.op_))
+                        mark(body, graph.Inputs() + i);
+                    if (node.op_ != Op_::LOOP)
+                        continue;
+                    Admit(body == NO_OPERAND && node.left_ < g.loopBodies_.size() && node.right_ < g.loopCalls_.size(), "Invalid JIT loop call");
+                    const auto& call = g.loopCalls_[node.right_];
+                    const auto& lb = *g.loopBodies_[node.left_];
+                    Admit(call.bodyId_ == node.left_ && call.steps_ > 0 && call.invariants_.size() == lb.invariants_ &&
+                              call.initCarries_.size() == lb.carries_ && call.stepInputs_.size() == call.steps_ * lb.stepInputs_,
+                          "Invalid JIT loop binding");
+                    callers[node.left_].push_back(&call);
+                }
+            };
+            seed(g, NO_OPERAND);
+            for (size_t b = 0; b < g.loopBodies_.size(); ++b) {
+                const auto& lb = *g.loopBodies_[b];
+                Admit(lb.body_.loopCalls_.empty() && lb.body_.active_ == lb.invariants_ + lb.stepInputs_ + lb.carries_ &&
+                          lb.body_.outputs_.size() == lb.carries_,
+                      "Invalid JIT loop body");
+                seed(lb.body_, b);
+            }
+            while (!pending.empty()) {
+                const auto [body, slot] = pending.back();
+                pending.pop_back();
+                const auto& graph = body == NO_OPERAND ? g : g.loopBodies_[body]->body_;
+                if (slot < graph.Inputs()) {
+                    if (body != NO_OPERAND && slot < graph.active_)
+                        TraceLoopInput(*g.loopBodies_[body], callers[body], slot, mark);
                     continue;
-                for (const auto arg : {node.left_, node.right_, node.third_})
-                    if (arg < i)
-                        compared[arg] = true;
+                }
+                const auto& node = graph.nodes_[slot - graph.Inputs()];
+                if (node.op_ == Op_::LOOP_OUT) {
+                    Admit(body == NO_OPERAND && node.left_ >= g.Inputs() && node.left_ < slot, "Invalid JIT loop output");
+                    const auto& loop = g.nodes_[node.left_ - g.Inputs()];
+                    Admit(loop.op_ == Op_::LOOP && node.right_ < g.loopBodies_[loop.left_]->carries_, "Invalid JIT loop reference");
+                    mark(loop.left_, g.loopBodies_[loop.left_]->body_.outputs_[node.right_]);
+                    continue;
+                }
+                Admit(node.op_ != Op_::LOOP, "Invalid JIT loop operand");
+                const auto arity = OpArity(node.op_);
+                if (arity == Arity_::ZERO)
+                    continue;
+                mark(body, node.left_);
+                if (arity != Arity_::UNARY)
+                    mark(body, node.right_);
+                if (arity == Arity_::TERNARY)
+                    mark(body, node.third_);
             }
             return compared;
         }
 
         class Simplifier_;
-        Graph_ Simplify(const Graph_& raw, bool forwardOnly, size_t marketInputs = NO_OPERAND, bool hoistMarketDiv = true);
+        Graph_ Simplify(const Graph_& raw, const ComparisonInputs_& compared, size_t marketInputs = NO_OPERAND, bool hoistMarketDiv = true);
 
         class Simplifier_ {
             const Graph_& raw_;
-            bool forwardOnly_;
-            std::vector<bool> compared_;
+            const ComparisonInputs_& compared_;
             size_t marketInputs_;
             bool hoistMarketDiv_;
             Graph_ out_;
@@ -1190,7 +1271,7 @@ namespace Dal::AAD::Jit {
                 if (op == Op_::MUL)
                     return TrySimplifyMul(l, r);
                 // Multiplication by a rounded reciprocal need not round like division.
-                if (op == Op_::DIV && !(forwardOnly_ && compared_[i]))
+                if (op == Op_::DIV && !compared_.Contains(i))
                     return TrySimplifyDiv(l, r);
                 if (op == Op_::POW)
                     return TrySimplifyPow(l, r);
@@ -1267,7 +1348,7 @@ namespace Dal::AAD::Jit {
                     return bodyRemap_[rawBodyId];
                 const auto& rawBody = *raw_.loopBodies_[rawBodyId];
                 LoopBody_ simplified{rawBody.invariants_, rawBody.carries_, rawBody.stepParams_, rawBody.stepNormals_,
-                                     Simplify(rawBody.body_, forwardOnly_, rawBody.invariants_, false), rawBody.stepInputs_};
+                                     Simplify(rawBody.body_, compared_.Body(rawBodyId), rawBody.invariants_, false), rawBody.stepInputs_};
                 const size_t outId = out_.loopBodies_.size();
                 out_.loopBodies_.push_back(std::make_shared<const LoopBody_>(std::move(simplified)));
                 bodyRemap_[rawBodyId] = outId;
@@ -1384,8 +1465,8 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            explicit Simplifier_(const Graph_& raw, bool forwardOnly, size_t marketInputs, bool hoistMarketDiv)
-                : raw_(raw), forwardOnly_(forwardOnly), marketInputs_(marketInputs == NO_OPERAND ? raw.active_ : marketInputs),
+            explicit Simplifier_(const Graph_& raw, const ComparisonInputs_& compared, size_t marketInputs, bool hoistMarketDiv)
+                : raw_(raw), compared_(compared), marketInputs_(marketInputs == NO_OPERAND ? raw.active_ : marketInputs),
                   hoistMarketDiv_(hoistMarketDiv),
                   out_{raw.active_, raw.normals_, raw.passiveParams_}, remap_(raw.Slots(), NO_OPERAND),
                   bodyRemap_(raw.loopBodies_.size(), NO_OPERAND), isConst_(raw.Inputs(), false), constVal_(raw.Inputs(), 0.0),
@@ -1394,7 +1475,6 @@ namespace Dal::AAD::Jit {
                 const size_t rawSlots = raw_.Slots();
                 Admit(rawSlots <= MAX_SLOTS, "Invalid JIT graph");
                 ValidateOutputs(rawSlots);
-                compared_ = ComparisonArithmetic(raw_, forwardOnly_);
                 out_.tables_ = raw_.tables_;
                 out_.nodes_.reserve(raw_.nodes_.size());
                 constMap_.reserve(64);
@@ -1423,8 +1503,8 @@ namespace Dal::AAD::Jit {
             }
         };
 
-        Graph_ Simplify(const Graph_& raw, bool forwardOnly, size_t marketInputs, bool hoistMarketDiv) {
-            return Simplifier_(raw, forwardOnly, marketInputs, hoistMarketDiv).Run();
+        Graph_ Simplify(const Graph_& raw, const ComparisonInputs_& compared, size_t marketInputs, bool hoistMarketDiv) {
+            return Simplifier_(raw, compared, marketInputs, hoistMarketDiv).Run();
         }
 
         // Logical slots are stable cache keys. Only values read by reverse or by the caller survive the forward sweep.
@@ -1877,13 +1957,15 @@ namespace Dal::AAD::Jit {
                 return CanFuseMul(g, node.left_, i, forceAllPath, useCount, last) ? node.left_ : NO_SLOT;
             }
 
-            void PlanFmaFusion(const Graph_& g, const std::vector<std::uint16_t>& useCount, bool forceAllPath, bool forwardOnly, Slots_* last) {
-                // Recompute on the simplified graph so newly exposed multiplies round before subtraction.
-                const auto compared = ComparisonArithmetic(g, forwardOnly);
+            void PlanFmaFusion(const Graph_& g,
+                               const std::vector<std::uint16_t>& useCount,
+                               bool forceAllPath,
+                               const ComparisonInputs_& compared,
+                               Slots_* last) {
                 const size_t first = g.Inputs();
                 const auto end = static_cast<Slot_>(g.Slots());
                 for (Slot_ i = static_cast<Slot_>(first); i < end; ++i) {
-                    if (forwardOnly && compared[i])
+                    if (compared.Contains(i))
                         continue;
                     const Slot_ m = FindFusableMul(g, g.nodes_[i - first], i, forceAllPath, useCount, *last);
                     if (m == NO_SLOT)
@@ -1934,6 +2016,7 @@ namespace Dal::AAD::Jit {
 
             Primals_(const Graph_& g,
                      Guards_* guards,
+                     const ComparisonInputs_& compared,
                      bool forceAllPath = false,
                      bool forwardOnly = false,
                      bool enableFma = false,
@@ -1962,7 +2045,7 @@ namespace Dal::AAD::Jit {
                 PinLoopStepInputs(g, pinCaller);
                 MarkBackward(g, pin, &last, &useCount);
                 if (enableFma)
-                    PlanFmaFusion(g, useCount, forceAllPath, forwardOnly, &last);
+                    PlanFmaFusion(g, useCount, forceAllPath, compared, &last);
                 Partition(g, last, forceAllPath, pin);
                 Assign(g, last);
                 guards->Visit([&](size_t& slot) { slot = address_[slot]; });
@@ -4137,7 +4220,7 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitLoopBodies(const Graph_& graph) {
+            void EmitLoopBodies(const Graph_& graph, const ComparisonInputs_& compared) {
                 compiledBodies_.resize(graph.loopBodies_.size());
                 for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
                     const auto& lb = *graph.loopBodies_[b];
@@ -4151,7 +4234,7 @@ namespace Dal::AAD::Jit {
                     cb.bodyActive_ = lb.body_.active_;
                     cb.needsOuter_ = lb.stepInputs_ > 0 || !lb.body_.tables_.empty();
                     cb.guards_ = lb.body_.guards_;
-                    const Primals_ bPlan(lb.body_, &cb.guards_, true, forwardOnly_, fma_, FREG_COUNT);
+                    const Primals_ bPlan(lb.body_, &cb.guards_, compared.Body(b), true, forwardOnly_, fma_, FREG_COUNT);
                     forwardSpills_ += bPlan.spills_;
                     cb.framePacks_ = lb.carries_ + (bPlan.count_ - lb.body_.Inputs());
                     cb.adjPacks_ = forwardOnly_ ? 0 : (lb.body_.active_ + lb.carries_);
@@ -4564,18 +4647,20 @@ namespace Dal::AAD::Jit {
         public:
             explicit Code_(const Graph_& raw, bool forwardOnly = false)
                 : CodeGenerator(4096, Xbyak::AutoGrow), forwardOnly_(forwardOnly), fma_(AVX512_ || HasFma()) {
-                const Graph_ graph = Simplify(raw, forwardOnly_);
+                const Graph_ graph = Simplify(raw, ComparisonArithmetic(raw, forwardOnly_));
                 guards_ = graph.guards_;
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
-                const Primals_ plan(graph, &guards_, false, forwardOnly_, fma_, FREG_COUNT);
+                // Simplification can expose a multiply or remap the slots and loop body IDs.
+                const auto compared = ComparisonArithmetic(graph, forwardOnly_ && fma_);
+                const Primals_ plan(graph, &guards_, compared, false, forwardOnly_, fma_, FREG_COUNT);
                 forwardSpills_ += plan.spills_;
                 activeInputs_ = graph.active_;
                 passiveParams_ = graph.passiveParams_;
                 passiveOffset_ = plan.count_;
                 InitLookupTables(graph);
                 EmitPrepareEntry(graph, plan);
-                EmitLoopBodies(graph);
+                EmitLoopBodies(graph, compared);
                 primalPacks_ = PlanLoopWorkspace(graph, plan, plan.count_ + passiveParams_);
                 for (auto& rt : lookupTables_)
                     rt.adjBaseSlot_ = primalPacks_ + rt.baseSlot_;
