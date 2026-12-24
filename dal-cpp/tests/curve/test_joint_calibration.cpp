@@ -13,6 +13,7 @@
 #include <dal/curve/ycinstrument.hpp>
 #include <dal/curve/yczerorate.hpp>
 #include <dal/currency/currencydata.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/protocol/rateconvention.hpp>
 #include <dal/time/date.hpp>
@@ -718,4 +719,37 @@ TEST(JointCalibrationTest, TestDiagnosticsFieldsArePopulated) {
     }
     // jointRmsResidual_ must be <= jointMaxAbsResidual_.
     ASSERT_LE(result.jointRmsResidual_, result.jointMaxAbsResidual_ + 1.0e-15);
+}
+
+TEST(JointCalibrationTest, TestCompiledJitMatchesAadetAndUsesJitSweeps) {
+    RegisterAll_::Init();
+    const Date_ today(2024, 1, 15);
+    const Ccy_ ccy("USD");
+    const PrototypeSet_ proto = BuildPrototypes(today, ccy);
+    JointMultiCurveCalibrationSpec_ spec = BuildCanonicalJointSpec(today, ccy, proto);
+    spec.liborBasis_ = DayBasis_("ACT_365F");
+
+    JointMultiCurveCalibrationOptions_ options;
+    options.computeJacobianAtSolution_ = true;
+
+    JointMultiCurveCalibrationResult_ aadetResult;
+    {
+        const AAD::EngineScope_ scope("AADET");
+        aadetResult = CalibrateJointMultiCurve(spec, options);
+    }
+
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    JointMultiCurveCalibrationResult_ jitResult;
+    {
+        const AAD::EngineScope_ scope("JIT");
+        jitResult = CalibrateJointMultiCurve(spec, options);
+    }
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_TRUE(jitResult.converged_);
+    ASSERT_EQ(jitResult.jacobianAtSolution_.Rows(), aadetResult.jacobianAtSolution_.Rows());
+    ASSERT_EQ(jitResult.jacobianAtSolution_.Cols(), aadetResult.jacobianAtSolution_.Cols());
+    for (int r = 0; r < jitResult.jacobianAtSolution_.Rows(); ++r)
+        for (int c = 0; c < jitResult.jacobianAtSolution_.Cols(); ++c)
+            ASSERT_NEAR(jitResult.jacobianAtSolution_(r, c), aadetResult.jacobianAtSolution_(r, c), 1.0e-10);
 }
