@@ -2,8 +2,12 @@
 // Created by wegam on 2026/5/30.
 //
 
+#include <algorithm>
+#include <string_view>
+
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
+#include <dal/script/detail/tokenview.hpp>
 #include <dal/script/lexer.hpp>
 #include <dal/utilities/exceptions.hpp>
 
@@ -29,8 +33,8 @@ namespace Dal::Script {
                     ++start;
                     continue;
                 }
-                if (numeric && (str[start] == '+' || str[start] == '-') && start > tokenStart &&
-                    (str[start - 1] == 'e' || str[start - 1] == 'E') && start + 1 < str.size() && IsDigit(str[start + 1])) {
+                if (numeric && (str[start] == '+' || str[start] == '-') && start > tokenStart && (str[start - 1] == 'e' || str[start - 1] == 'E') &&
+                    start + 1 < str.size() && IsDigit(str[start + 1])) {
                     ++start;
                     continue;
                 }
@@ -144,13 +148,13 @@ namespace Dal::Script {
             return String_("\\x") + hexDigits[lead >> 4] + hexDigits[lead & 0x0F];
         }
 
-        size_t ScriptTokenEnd(const String_& str, size_t pos, const SourceLocation_& source) {
-            if (IsWord(str[pos]))
-                return WordEnd(str, pos);
+        size_t OperatorEnd(const String_& str, size_t pos, const SourceLocation_& source) {
+            constexpr std::string_view OPERATORS = "/-,;:()+*^<>=";
+            const char c = str[pos];
             const size_t end = pos + 1;
-            if (String_("!<>").find(str[pos]) != String_::npos && end < str.size() && str[end] == '=')
+            if ((c == '!' || c == '<' || c == '>') && end < str.size() && str[end] == '=')
                 return end + 1;
-            REQUIRE2(String_("/-,;:()+*^<>=").find(str[pos]) != String_::npos,
+            REQUIRE2(OPERATORS.find(c) != std::string_view::npos,
                      "InvalidScript: unexpected character '" + QuotedCharacter(str, pos) + "'; " + source.Describe(), ScriptError_);
             return end;
         }
@@ -187,37 +191,61 @@ namespace Dal::Script {
 
     Vector_<Token_> Lex(const String_& str, const Vector_<SourceOrigin_>& origins) { return Lex(str, origins, nullptr); }
 
+    namespace {
+        template <class Emit_> void Scan(const String_& str, const Vector_<SourceOrigin_>& origins, SourceLocation_* failureSource, Emit_ emit) {
+            SourceLocation_ source;
+            size_t origin = 0;
+            for (size_t pos = 0; pos < str.size();) {
+                if (IsSpace(str[pos])) {
+                    ++pos;
+                    continue;
+                }
+                AdvanceSource(str, pos, &source);
+                ApplyOrigins(origins, pos, &origin, &source);
+                if (failureSource)
+                    *failureSource = source;
+                const auto wordEnd = IsWord(str[pos]) ? WordEnd(str, pos) : pos;
+                const auto literalEnd = IndexLiteralEnd(str, pos, wordEnd, source);
+                if (literalEnd != pos) {
+                    emit(source, str.data() + pos, literalEnd - pos, true);
+                    pos = literalEnd;
+                    continue;
+                }
+                const auto end = wordEnd != pos ? wordEnd : OperatorEnd(str, pos, source);
+                emit(source, str.data() + pos, end - pos, false);
+                // Only whitespace and index literals can contain newlines.
+                source.column_ += end - pos;
+                source.offset_ = end;
+                pos = end;
+            }
+        }
+    } // namespace
+
     Vector_<Token_> Lex(const String_& str, const Vector_<SourceOrigin_>& origins, SourceLocation_* failureSource) {
         Vector_<Token_> result;
-        SourceLocation_ source;
-        size_t origin = 0;
-        for (size_t pos = 0; pos < str.size();) {
-            if (IsSpace(str[pos])) {
-                ++pos;
-                continue;
-            }
-            AdvanceSource(str, pos, &source);
-            ApplyOrigins(origins, pos, &origin, &source);
-            if (failureSource)
-                *failureSource = source;
-            const auto wordEnd = WordEnd(str, pos);
-            const auto literalEnd = IndexLiteralEnd(str, pos, wordEnd, source);
-            if (literalEnd != pos) {
-                result.push_back({source, IndexLiteral_{str.substr(pos, literalEnd - pos)}});
-                pos = literalEnd;
-                continue;
-            }
-            const auto end = wordEnd != pos ? wordEnd : ScriptTokenEnd(str, pos, source);
-            result.push_back({source, String_(str.substr(pos, end - pos))});
-            pos = end;
-        }
+        result.reserve(std::min<size_t>(str.size(), 16));
+        Scan(str, origins, failureSource, [&](const SourceLocation_& source, const char* data, size_t size, bool index) {
+            result.emplace_back();
+            auto& token = result.back();
+            token.source_ = source;
+            auto& text = index ? token.value_.emplace<IndexLiteral_>().raw_ : std::get<String_>(token.value_);
+            text.assign(data, size);
+        });
+        return result;
+    }
+
+    Vector_<Detail::TokenView_> Detail::LexViews(const String_& event, const Vector_<SourceOrigin_>& origins, SourceLocation_* failure) {
+        Vector_<TokenView_> result;
+        result.reserve(std::min<size_t>(event.size(), 16));
+        Scan(event, origins, failure,
+             [&](const SourceLocation_& source, const char* data, size_t length, bool index) { result.push_back({source, {data, length}, index}); });
         return result;
     }
 
     Vector_<String_> Tokenize(const String_& str) {
         Vector_<String_> result;
-        for (const auto& token : Lex(str))
-            result.push_back(token.Text());
+        result.reserve(std::min<size_t>(str.size(), 16));
+        Scan(str, {}, nullptr, [&](const SourceLocation_&, const char* data, size_t length, bool) { result.emplace_back(data, data + length); });
         return result;
     }
 } // namespace Dal::Script
