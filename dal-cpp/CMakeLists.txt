@@ -194,7 +194,7 @@ set(strict_fp_sources
     dal/math/aad/sharedsecondorder.cpp
     dal/model/dupirequotesecondorder.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
-    set_source_files_properties(dal/math/inversenormal.cpp dal/math/inversenormalavx2.cpp dal/math/inversenormalfma.cpp ${strict_fp_sources}
+    set_source_files_properties(dal/math/inversenormal.cpp dal/math/inversenormalavx2.cpp dal/math/inversenormalfma.cpp dal/math/inversenormalavx512.cpp ${strict_fp_sources}
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 elseif(MSVC)
     list(TRANSFORM strict_fp_sources PREPEND "${PROJECT_SOURCE_DIR}/")
@@ -206,13 +206,15 @@ elseif(MSVC)
     set_property(SOURCE ${contract_fp_sources} APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:/fp:contract>")
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND (MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU"))
-    set_source_files_properties(dal/math/inversenormal.cpp dal/math/inversenormalavx2.cpp dal/math/inversenormalfma.cpp
-        PROPERTIES COMPILE_DEFINITIONS DAL_NORMAL_AVX2)
+    set_source_files_properties(dal/math/inversenormal.cpp dal/math/inversenormalavx2.cpp dal/math/inversenormalfma.cpp dal/math/inversenormalavx512.cpp
+        PROPERTIES COMPILE_DEFINITIONS "DAL_NORMAL_AVX2;DAL_NORMAL_AVX512")
     if(MSVC)
         set_property(SOURCE dal/math/inversenormalavx2.cpp dal/math/inversenormalfma.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
+        set_property(SOURCE dal/math/inversenormalavx512.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX512")
     else()
         set_property(SOURCE dal/math/inversenormalavx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mno-fma")
         set_property(SOURCE dal/math/inversenormalfma.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
+        set_property(SOURCE dal/math/inversenormalavx512.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl;-mfma")
     endif()
 endif()
 

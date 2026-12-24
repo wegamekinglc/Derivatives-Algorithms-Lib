@@ -1161,7 +1161,8 @@ namespace Dal::Script {
                 if constexpr (PackLanes<PackT_>() == 4)
                     return Dal::Detail::TryFillNormalPacks(random, buf->data(), tilePacks);
                 else
-                    return FillWideNormalPacks(normals, tilePacks, random, buf, pack4Buf);
+                    return Dal::Detail::TryFillNormalPacks8(random, buf->data(), tilePacks) ||
+                           FillWideNormalPacks(normals, tilePacks, random, buf, pack4Buf);
             }
 
             template <class PackT_>
