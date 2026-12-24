@@ -1725,3 +1725,247 @@ TEST(JitRecordTest, TestRecordScopeLookup2DMatchesPiecewiseLinearAad) {
     const auto kernel = Jit::Compile(graph);
     ASSERT_NO_FATAL_FAILURE(CheckRecordedLookup2DProbes(kernel, xs, ts, vals, {-0.8, -0.1, 0.55, 1.6}, 0.7));
 }
+
+namespace {
+    std::vector<double> MakeMonotonicGrid(size_t n, double lo, double hi, bool uniform) {
+        std::vector<double> grid(n);
+        if (n == 1) {
+            grid[0] = 0.5 * (lo + hi);
+            return grid;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const double u = static_cast<double>(i) / static_cast<double>(n - 1);
+            const double s = uniform ? u : (0.65 * u + 0.35 * u * u);
+            grid[i] = lo + (hi - lo) * s;
+        }
+        return grid;
+    }
+
+    void RunLookup2DWithSeeds(const std::vector<double>& xs,
+                              const std::vector<double>& ts,
+                              const std::vector<double>& vals,
+                              const std::array<double, 4>& xProbes,
+                              const std::array<double, 4>& seeds,
+                              double tVal) {
+        Jit::Graph_ g{1 + vals.size(), 0};
+        const size_t tid = Jit::AddTable2D(&g, {1, xs.size(), ts.size(), xs, ts});
+        g.root_ = Jit::Lookup2D(g.Input(0), g.Literal(tVal), tid).slot_;
+        const auto kernel = Jit::Compile(g);
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t lane = 0; lane < 4; ++lane)
+            space[0][lane] = xProbes[lane];
+        for (size_t i = 0; i < vals.size(); ++i)
+            space[1 + i].fill(vals[i]);
+        kernel.Prepare(space.data());
+        kernel.ClearAdjoints(space.data());
+        for (size_t lane = 0; lane < 4; ++lane)
+            space[kernel.primalPacks_ + 1 + vals.size()][lane] = seeds[lane];
+        kernel.run_(space.data());
+        for (size_t lane = 0; lane < 4; ++lane) {
+            if (!std::isfinite(xProbes[lane])) {
+                ASSERT_TRUE(std::isnan(space[kernel.payoff_][lane]));
+                for (size_t i = 0; i < 1 + vals.size(); ++i)
+                    ASSERT_DOUBLE_EQ(space[kernel.primalPacks_ + i][lane], 0.0);
+                continue;
+            }
+            const auto ref = EvalLookup2DAad(xs, ts, vals, xProbes[lane], tVal);
+            ASSERT_NEAR(space[kernel.payoff_][lane], ref.value_, 1e-13);
+            for (size_t i = 0; i < ref.grad_.size(); ++i)
+                ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], seeds[lane] * ref.grad_[i], 1e-13);
+        }
+    }
+
+    AAD::Number_ EvalLookup2DStepNumber(const std::vector<AAD::Number_>& in,
+                                        const std::vector<double>& xs,
+                                        const std::vector<double>& ts,
+                                        const AAD::Number_& x,
+                                        double tv) {
+        const size_t cols = ts.size();
+        const auto rowVal = [&](size_t r) -> AAD::Number_ {
+            if (cols == 1 || tv <= ts.front())
+                return in[1 + r * cols];
+            if (tv >= ts.back())
+                return in[1 + r * cols + (cols - 1)];
+            size_t j = 0;
+            while (j + 2 < cols && ts[j + 1] <= tv)
+                ++j;
+            const double wt = (tv - ts[j]) / (ts[j + 1] - ts[j]);
+            return in[1 + r * cols + j] * (1.0 - wt) + in[1 + r * cols + j + 1] * wt;
+        };
+        const double xv = Dal::AAD::Value(x);
+        if (xv <= xs.front())
+            return rowVal(0);
+        if (xv >= xs.back())
+            return rowVal(xs.size() - 1);
+        size_t r = 0;
+        while (r + 2 < xs.size() && xs[r + 1] <= xv)
+            ++r;
+        const AAD::Number_ wx = (x - xs[r]) / (xs[r + 1] - xs[r]);
+        return rowVal(r) * (1.0 - wx) + rowVal(r + 1) * wx;
+    }
+
+    void VerifyDynamicTimeLoopLookup(const std::vector<double>& xs, const std::vector<double>& ts) {
+        const auto vals = MakeSampleLookup2DValues(xs.size(), ts.size());
+        const std::vector<double> tSched{-0.1, 0.0, 0.45, 1.35, 3.0};
+        Jit::LoopBody_ lb;
+        lb.carries_ = 1;
+        lb.stepParams_ = 1;
+        lb.body_ = Jit::Graph_{1, 1};
+        const size_t tid = Jit::AddTable2D(&lb.body_, {1, xs.size(), ts.size(), xs, ts});
+        const auto curX = lb.body_.Input(0);
+        const auto stepT = lb.body_.Input(1);
+        lb.body_.AddOutput((curX + 0.25 * Jit::Lookup2D(curX, stepT, tid)).slot_);
+
+        Jit::Graph_ g{1 + vals.size(), 0};
+        const size_t bid = Jit::AddLoopBody(&g, std::move(lb));
+        const auto out = Jit::AddLoop(&g, {bid, tSched.size(), 0, {}, {g.Input(0).slot_}, tSched, {}});
+        g.root_ = out[0].slot_;
+        const auto kernel = Jit::Compile(g);
+        const std::array<double, 4> xInit{xs.front() - 0.15, xs[1], xs[xs.size() / 2] + 0.03, xs.back() + 0.15};
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t lane = 0; lane < 4; ++lane)
+            space[0][lane] = xInit[lane];
+        for (size_t i = 0; i < vals.size(); ++i)
+            space[1 + i].fill(vals[i]);
+        kernel.Prepare(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.primalPacks_ + 1 + vals.size()].fill(1.0);
+        kernel.run_(space.data());
+
+        for (size_t lane = 0; lane < 4; ++lane) {
+            std::vector<double> inVals(1 + vals.size());
+            inVals[0] = xInit[lane];
+            std::copy(vals.begin(), vals.end(), inVals.begin() + 1);
+            const auto ref = EvalWithAad(inVals, [&](const std::vector<AAD::Number_>& in) -> AAD::Number_ {
+                AAD::Number_ cur = in[0];
+                for (const double tv : tSched)
+                    cur = cur + 0.25 * EvalLookup2DStepNumber(in, xs, ts, cur, tv);
+                return cur;
+            });
+            ASSERT_NEAR(space[kernel.payoff_][lane], ref.value_, 1e-12);
+            for (size_t i = 0; i < ref.grad_.size(); ++i)
+                ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], 1e-12);
+        }
+    }
+
+    void CheckAvx512Lookup2DLanes(const Jit::Kernel_& k512,
+                                  const std::vector<Jit::Pack512_>& space,
+                                  const std::vector<double>& xs,
+                                  const std::vector<double>& ts,
+                                  const std::vector<double>& vals,
+                                  const std::array<double, 8>& xIn,
+                                  const std::array<double, 8>& seeds,
+                                  double tVal) {
+        for (size_t l = 0; l < 8; ++l) {
+            if (!std::isfinite(xIn[l])) {
+                ASSERT_TRUE(std::isnan(space[k512.payoff_][l]));
+                for (size_t i = 0; i < 1 + vals.size(); ++i)
+                    ASSERT_DOUBLE_EQ(space[k512.primalPacks_ + i][l], 0.0);
+                continue;
+            }
+            const auto ref = EvalLookup2DAad(xs, ts, vals, xIn[l] * 1.05 + 0.02, tVal);
+            ASSERT_NEAR(space[k512.payoff_][l], ref.value_, 1e-12);
+            ASSERT_NEAR(space[k512.primalPacks_][l], seeds[l] * 1.05 * ref.grad_[0], 1e-12);
+            for (size_t i = 1; i < ref.grad_.size(); ++i)
+                ASSERT_NEAR(space[k512.primalPacks_ + i][l], seeds[l] * ref.grad_[i], 1e-12);
+        }
+    }
+
+    void VerifyAvx512Lookup2DEightLane(const std::vector<double>& xs, const std::vector<double>& ts, double tVal) {
+        const auto vals = MakeSampleLookup2DValues(xs.size(), ts.size());
+        Jit::Graph_ g{1 + vals.size(), 0};
+        const size_t tid = Jit::AddTable2D(&g, {1, xs.size(), ts.size(), xs, ts});
+        g.root_ = Jit::Lookup2D(g.Input(0) * 1.05 + 0.02, g.Literal(tVal), tid).slot_;
+        const auto k512 = Jit::Compile(g, Jit::Isa_::AVX512, false);
+        ASSERT_EQ(k512.lanes_, 8U);
+        ASSERT_TRUE(ContainsEvexPrefix(k512.codeBegin_, k512.codeBytes_));
+        ASSERT_EQ(k512.forwardSpills_, 0U);
+        ASSERT_EQ(k512.reverseSpills_, 0U);
+        if (!Jit::Avx512Available())
+            return;
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const std::array<double, 8> xIn{xs.front() - 0.3, xs.front(), xs[xs.size() / 2], xs[xs.size() - 2] + 0.01,
+                                        xs.back() + 0.3,  qnan,       -inf,              inf};
+        const std::array<double, 8> seeds{1.0, 0.0, 1.5, -0.75, 0.5, 1.0, 1.0, 1.0};
+        std::vector<Jit::Pack512_> space(k512.workspacePacks_);
+        for (size_t l = 0; l < 8; ++l)
+            space[0][l] = xIn[l];
+        for (size_t i = 0; i < vals.size(); ++i)
+            space[1 + i].fill(vals[i]);
+        k512.Prepare(space.data());
+        k512.ClearAdjoints(space.data());
+        for (size_t l = 0; l < 8; ++l)
+            space[k512.primalPacks_ + 1 + vals.size()][l] = seeds[l];
+        k512.Run(space.data());
+        ASSERT_NO_FATAL_FAILURE(CheckAvx512Lookup2DLanes(k512, space, xs, ts, vals, xIn, seeds, tVal));
+    }
+} // namespace
+
+TEST(JitRecordTest, TestLookup2DEdgeShapesNonFiniteAndZeroAdjointFastPaths) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const std::vector<double> ts{0.0, 0.4, 1.0, 2.0};
+    // 1. rows == 1 (sameCol & diffCol, finite + non-finite)
+    const auto row1Vals = MakeSampleLookup2DValues(1, ts.size());
+    for (const double tv : {0.0, 0.65})
+        ASSERT_NO_FATAL_FAILURE(RunLookup2DWithSeeds({0.5}, ts, row1Vals, {qnan, -inf, inf, 0.5}, {1.0, 1.0, 1.0, 1.0}, tv));
+
+    // 2. cols == 1 with non-finite + partial-zero + all-zero adjoint seeds
+    const std::vector<double> xs{-0.6, -0.1, 0.35, 1.2};
+    const auto col1Vals = MakeSampleLookup2DValues(xs.size(), 1);
+    ASSERT_NO_FATAL_FAILURE(RunLookup2DWithSeeds(xs, {0.5}, col1Vals, {qnan, -inf, inf, 0.2}, {1.0, 1.0, 1.0, 1.0}, 0.5));
+    ASSERT_NO_FATAL_FAILURE(RunLookup2DWithSeeds(xs, {0.5}, col1Vals, {-0.8, -0.1, 0.2, 1.5}, {0.0, 1.5, 0.0, -0.7}, 0.5));
+    ASSERT_NO_FATAL_FAILURE(RunLookup2DWithSeeds(xs, {0.5}, col1Vals, {-0.8, -0.1, 0.2, 1.5}, {0.0, 0.0, 0.0, 0.0}, 0.5));
+
+    // 3. Intermediate active x (exercises !accumulate && address < Scratch_::REGISTERS in ReverseLookup2D)
+    const auto vals = MakeSampleLookup2DValues(xs.size(), ts.size());
+    Jit::Graph_ g{1 + vals.size(), 0};
+    const size_t tid = Jit::AddTable2D(&g, {1, xs.size(), ts.size(), xs, ts});
+    const auto shiftedX = g.Input(0) * 1.1 + 0.05;
+    g.root_ = Jit::Lookup2D(shiftedX, g.Literal(0.65), tid).slot_;
+    const auto kernel = Jit::Compile(g);
+    const std::array<double, 4> xIn{-0.8, 0.0, 0.45, 1.5};
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (size_t l = 0; l < 4; ++l)
+        space[0][l] = xIn[l];
+    for (size_t i = 0; i < vals.size(); ++i)
+        space[1 + i].fill(vals[i]);
+    kernel.Prepare(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.primalPacks_ + 1 + vals.size()].fill(1.0);
+    kernel.run_(space.data());
+    for (size_t l = 0; l < 4; ++l) {
+        const auto ref = EvalLookup2DAad(xs, ts, vals, xIn[l] * 1.1 + 0.05, 0.65);
+        ASSERT_NEAR(space[kernel.payoff_][l], ref.value_, 1e-13);
+        ASSERT_NEAR(space[kernel.primalPacks_][l], 1.1 * ref.grad_[0], 1e-13);
+    }
+}
+
+TEST(JitRecordTest, TestLookup2DLargeGridsAndDynamicTimeInLoopBlock) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> ts{0.0, 0.5, 1.2, 2.0};
+    const auto unif24 = MakeMonotonicGrid(24, -1.0, 1.0, true);
+    const auto nonUnif24 = MakeMonotonicGrid(24, -1.0, 1.0, false);
+    const auto nonUnif72 = MakeMonotonicGrid(72, -1.5, 1.5, false);
+    for (const auto& xs : {unif24, nonUnif24, nonUnif72}) {
+        const auto vals = MakeSampleLookup2DValues(xs.size(), ts.size());
+        const std::array<double, 4> probes{xs.front() - 0.1, xs[xs.size() / 3], xs[xs.size() / 2] + 0.013, xs.back() + 0.1};
+        ASSERT_NO_FATAL_FAILURE(RunLookup2DWithSeeds(xs, ts, vals, probes, {1.0, 0.0, -0.5, 1.2}, 0.85));
+        ASSERT_NO_FATAL_FAILURE(RunLookup2DWithSeeds(xs, ts, vals, probes, {1.0, 1.0, 1.0, 1.0}, 0.0));
+    }
+    ASSERT_NO_FATAL_FAILURE(VerifyDynamicTimeLoopLookup(MakeMonotonicGrid(16, -0.8, 0.8, true), ts));
+    ASSERT_NO_FATAL_FAILURE(VerifyDynamicTimeLoopLookup(MakeMonotonicGrid(20, -0.8, 0.8, false), ts));
+}
+
+TEST(JitRecordTest, TestLookup2DAvx512CodegenAndEightLaneParity) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> ts{0.0, 0.4, 1.2, 2.0};
+    ASSERT_NO_FATAL_FAILURE(VerifyAvx512Lookup2DEightLane(MakeMonotonicGrid(24, -1.0, 1.0, true), ts, 0.8));
+    ASSERT_NO_FATAL_FAILURE(VerifyAvx512Lookup2DEightLane(MakeMonotonicGrid(24, -1.0, 1.0, false), ts, 0.8));
+    ASSERT_NO_FATAL_FAILURE(VerifyAvx512Lookup2DEightLane(MakeMonotonicGrid(72, -1.0, 1.0, false), ts, 0.0));
+}
