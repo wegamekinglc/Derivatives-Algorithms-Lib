@@ -1775,33 +1775,34 @@ namespace {
         }
     }
 
+    AAD::Number_ EvalLookup2DRowNumber(const std::vector<AAD::Number_>& in, const std::vector<double>& ts, size_t r, double tv) {
+        const size_t cols = ts.size();
+        if (cols == 1 || tv <= ts.front())
+            return in[1 + r * cols];
+        if (tv >= ts.back())
+            return in[1 + r * cols + (cols - 1)];
+        size_t j = 0;
+        while (j + 2 < cols && ts[j + 1] <= tv)
+            ++j;
+        const double wt = (tv - ts[j]) / (ts[j + 1] - ts[j]);
+        return in[1 + r * cols + j] * (1.0 - wt) + in[1 + r * cols + j + 1] * wt;
+    }
+
     AAD::Number_ EvalLookup2DStepNumber(const std::vector<AAD::Number_>& in,
                                         const std::vector<double>& xs,
                                         const std::vector<double>& ts,
                                         const AAD::Number_& x,
                                         double tv) {
-        const size_t cols = ts.size();
-        const auto rowVal = [&](size_t r) -> AAD::Number_ {
-            if (cols == 1 || tv <= ts.front())
-                return in[1 + r * cols];
-            if (tv >= ts.back())
-                return in[1 + r * cols + (cols - 1)];
-            size_t j = 0;
-            while (j + 2 < cols && ts[j + 1] <= tv)
-                ++j;
-            const double wt = (tv - ts[j]) / (ts[j + 1] - ts[j]);
-            return in[1 + r * cols + j] * (1.0 - wt) + in[1 + r * cols + j + 1] * wt;
-        };
         const double xv = Dal::AAD::Value(x);
         if (xv <= xs.front())
-            return rowVal(0);
+            return EvalLookup2DRowNumber(in, ts, 0, tv);
         if (xv >= xs.back())
-            return rowVal(xs.size() - 1);
+            return EvalLookup2DRowNumber(in, ts, xs.size() - 1, tv);
         size_t r = 0;
         while (r + 2 < xs.size() && xs[r + 1] <= xv)
             ++r;
         const AAD::Number_ wx = (x - xs[r]) / (xs[r + 1] - xs[r]);
-        return rowVal(r) * (1.0 - wx) + rowVal(r + 1) * wx;
+        return EvalLookup2DRowNumber(in, ts, r, tv) * (1.0 - wx) + EvalLookup2DRowNumber(in, ts, r + 1, tv) * wx;
     }
 
     void VerifyDynamicTimeLoopLookup(const std::vector<double>& xs, const std::vector<double>& ts) {
