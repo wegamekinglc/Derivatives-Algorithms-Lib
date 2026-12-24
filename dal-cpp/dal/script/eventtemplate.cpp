@@ -14,39 +14,57 @@ namespace Dal::Script::Detail {
             return source;
         }
 
+        auto Constructor(const NodeConst_& node) {
+            return [value = node.constVal_](const SourceOrigin_*) { return MakeNode<NodeConst_>(value); };
+        }
+
+        auto Constructor(const NodeVar_& node) {
+            return [name = node.name_](const SourceOrigin_*) { return MakeNode<NodeVar_>(name); };
+        }
+
+        auto Constructor(const NodeConstVar_& node) {
+            return [name = node.name_, value = node.constVal_](const SourceOrigin_*) { return MakeNode<NodeConstVar_>(name, value); };
+        }
+
+        auto Constructor(const NodeIf_& node) {
+            return [firstElse = node.firstElse_](const SourceOrigin_*) {
+                auto result = MakeNode<NodeIf_>();
+                result->firstElse_ = firstElse;
+                return result;
+            };
+        }
+
+        auto Constructor(const NodeVectorEntry_& node) {
+            return [name = node.name_, entry = node.entry_, source = node.source_](const SourceOrigin_* origin) {
+                return MakeNode<NodeVectorEntry_>(name, entry, Rebind(source, origin));
+            };
+        }
+
+        auto Constructor(const NodeVectorReduce_& node) {
+            return [name = node.name_, kind = node.kind_, source = node.source_](const SourceOrigin_* origin) {
+                return MakeNode<NodeVectorReduce_>(name, kind, Rebind(source, origin));
+            };
+        }
+
+        auto Constructor(const NodeVectorAppend_& node) {
+            return [name = node.name_, source = node.source_](const SourceOrigin_* origin) {
+                return MakeNode<NodeVectorAppend_>(name, Rebind(source, origin));
+            };
+        }
+
+        auto Constructor(const NodeExercise_& node) {
+            return [eps = node.eps_, source = node.source_](const SourceOrigin_* origin) {
+                auto result = MakeNode<NodeExercise_>();
+                result->source_ = Rebind(source, origin);
+                result->eps_ = eps;
+                return result;
+            };
+        }
+
         template <class T_> auto Constructor(const T_& node) {
-            if constexpr (std::is_same_v<T_, NodeConst_>) {
-                return [value = node.constVal_](const SourceOrigin_*) { return MakeNode<T_>(value); };
-            } else if constexpr (std::is_same_v<T_, NodeVar_>) {
-                return [name = node.name_](const SourceOrigin_*) { return MakeNode<T_>(name); };
-            } else if constexpr (std::is_same_v<T_, NodeConstVar_>) {
-                return [name = node.name_, value = node.constVal_](const SourceOrigin_*) { return MakeNode<T_>(name, value); };
-            } else if constexpr (std::is_same_v<T_, NodeIf_>) {
-                return [firstElse = node.firstElse_](const SourceOrigin_*) {
-                    auto result = MakeNode<T_>();
-                    result->firstElse_ = firstElse;
-                    return result;
-                };
-            } else if constexpr (std::is_base_of_v<CompNode_, T_>) {
+            if constexpr (std::is_base_of_v<CompNode_, T_>) {
                 return [eps = node.eps_](const SourceOrigin_*) {
                     auto result = MakeNode<T_>();
-                    result->eps_ = eps;
-                    return result;
-                };
-            } else if constexpr (std::is_same_v<T_, NodeVectorEntry_>) {
-                return [name = node.name_, entry = node.entry_, source = node.source_](const SourceOrigin_* origin) {
-                    return MakeNode<T_>(name, entry, Rebind(source, origin));
-                };
-            } else if constexpr (std::is_same_v<T_, NodeVectorReduce_>) {
-                return [name = node.name_, kind = node.kind_, source = node.source_](const SourceOrigin_* origin) {
-                    return MakeNode<T_>(name, kind, Rebind(source, origin));
-                };
-            } else if constexpr (std::is_same_v<T_, NodeVectorAppend_>) {
-                return [name = node.name_, source = node.source_](const SourceOrigin_* origin) { return MakeNode<T_>(name, Rebind(source, origin)); };
-            } else if constexpr (std::is_same_v<T_, NodeExercise_>) {
-                return [eps = node.eps_, source = node.source_](const SourceOrigin_* origin) {
-                    auto result = MakeNode<T_>();
-                    result->source_ = Rebind(source, origin);
                     result->eps_ = eps;
                     return result;
                 };

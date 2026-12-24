@@ -48,23 +48,18 @@ namespace Dal::Script {
             return nullptr;
         }
 
+        template <class... Words_> bool IsOneOf(Detail::ScriptText_ name, Words_... words) { return ((name == words) || ...); }
+
         bool IsReserved(Detail::ScriptText_ name) {
             switch (name.size()) {
             case 2:
-                return name == "IF" || name == "OR" || name == "ON";
+                return IsOneOf(name, "IF", "OR", "ON");
             case 3:
-                return name == "END" || name == "DCF" || name == "AND" || name == "FIX" || name == "FOR" || name == "SUM" ||
-                       FindBuiltinFunction(name);
+                return IsOneOf(name, "END", "DCF", "AND", "FIX", "FOR", "SUM") || FindBuiltinFunction(name);
             case 4:
-                return name == "THEN" || name == "ELSE" || name == "PAYS" || name == "SPOT" || FindBuiltinFunction(name);
-            case 6:
-                return name == "APPEND";
-            case 7:
-                return name == "AVERAGE";
-            case 8:
-                return name == "EXERCISE";
+                return IsOneOf(name, "THEN", "ELSE", "PAYS", "SPOT") || FindBuiltinFunction(name);
             default:
-                return false;
+                return IsOneOf(name, "APPEND", "AVERAGE", "EXERCISE");
             }
         }
 
@@ -452,11 +447,13 @@ namespace Dal::Script {
         return top;
     }
 
-    Statement_ Parser_::ParseAssign(TokIt_& cur, const TokIt_& end, Expression_& lhs) {
+    Statement_ Parser_::ParseAssign(TokIt_& cur, const TokIt_& end, Expression_& lhs, bool scalar) {
         const auto source = cur->source_;
         ++cur;
         REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
         auto rhs = ParseExpr(cur, end);
+        if (!scalar)
+            return MakeBaseBinary<NodeVectorAssign_>(lhs, rhs);
         auto top = MakeBaseBinary<NodeAssign_>(lhs, rhs);
         Downcast<NodeAssign_>(top)->source_ = source;
         return top;
@@ -614,8 +611,7 @@ namespace Dal::Script {
         REQUIRE2(cur != end && cur->Text() == "(",
                  "ReservedIdentifier: FIX is a function; use FIX(index[,date]) or rename the variable; " + functionSource.Describe(), ScriptError_);
         ++cur;
-        REQUIRE2(cur != end && cur->index_,
-                 "InvalidIndex: FIX requires an unquoted index literal; " + functionSource.Describe(), ScriptError_);
+        REQUIRE2(cur != end && cur->index_, "InvalidIndex: FIX requires an unquoted index literal; " + functionSource.Describe(), ScriptError_);
         IndexLiteral_ literal{cur->Copy()};
         const auto source = cur->source_;
         Handle_<Index_> index;
@@ -691,8 +687,8 @@ namespace Dal::Script {
         bool NextIs(PaymentIt_ cur, PaymentIt_ end, const char* text) { return end - cur >= 2 && cur[1].Text() == text; }
 
         Date_ ReadPaymentLiteral(PaymentIt_ cur, PaymentIt_ end) {
-            REQUIRE(end - cur >= 5 && cur[0].Text().size() == 4 && cur[1].Text() == "-" && cur[2].Text().size() == 2 &&
-                        cur[3].Text() == "-" && cur[4].Text().size() == 2 && cur[4].source_.offset_ == cur[0].source_.offset_ + 8,
+            REQUIRE(end - cur >= 5 && cur[0].Text().size() == 4 && cur[1].Text() == "-" && cur[2].Text().size() == 2 && cur[3].Text() == "-" &&
+                        cur[4].Text().size() == 2 && cur[4].source_.offset_ == cur[0].source_.offset_ + 8,
                     "PAYS expects a contiguous YYYY-MM-DD date literal");
             return ReadScriptDate(cur[0].Copy() + "-" + cur[2].Copy() + "-" + cur[4].Copy());
         }
@@ -901,15 +897,9 @@ namespace Dal::Script {
         REQUIRE2(scalar || typeid(*lhs) == typeid(NodeVectorEntry_),
                  "InvalidAssignmentTarget: expected a mutable variable or vector entry; " + source.Describe(), ScriptError_);
         REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
-        if (cur->Text() == "=") {
-            if (!scalar) {
-                ++cur;
-                REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
-                auto rhs = ParseExpr(cur, end);
-                return MakeBaseBinary<NodeVectorAssign_>(lhs, rhs);
-            }
-            return ParseAssign(cur, end, lhs);
-        } else if (cur->Text() == "PAYS") {
+        if (cur->Text() == "=")
+            return ParseAssign(cur, end, lhs, scalar);
+        if (cur->Text() == "PAYS") {
             REQUIRE2(scalar, "InvalidPaymentTarget: expected a scalar variable; " + source.Describe(), ScriptError_);
             return ParsePays(cur, end, lhs);
         }
@@ -941,6 +931,15 @@ namespace Dal::Script {
         }
     }
 
+    namespace {
+        bool CanCache(const String_& event, const Vector_<SourceOrigin_>& origins) {
+            // Merged rows need the full origin map. Scoped buffers must not survive the caller's budget.
+            constexpr size_t MAX_CACHED_BYTES = 1024;
+            return event.size() <= MAX_CACHED_BYTES && (origins.empty() || (origins.size() == 1 && origins.front().offset_ == 0)) &&
+                   !Dal::Detail::CurrentBufferBudget();
+        }
+    } // namespace
+
     Event_ Parser_::Parse(const String_& event, const Vector_<SourceOrigin_>& origins) { return Parse(event, origins, nullptr); }
 
     Event_ Parser_::Parse(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context) {
@@ -955,30 +954,34 @@ namespace Dal::Script {
         if (context)
             *context = {};
 
-        // Merged rows need the full origin map. Scoped buffers must not survive the caller's budget.
-        constexpr size_t MAX_CACHED_BYTES = 1024;
-        if (event.size() > MAX_CACHED_BYTES || origins.size() > 1 || (!origins.empty() && origins.front().offset_ != 0) ||
-            Dal::Detail::CurrentBufferBudget())
+        if (!CanCache(event, origins))
             return ParseTokens(ReadTokens(event, origins, context), context);
+        if (cachedText_ && std::equal(event.begin(), event.end(), cachedText_->begin(), cachedText_->end()))
+            return ParseCached(origins.empty() ? nullptr : &origins.front(), context);
 
         // Only copy a potential repeat. The hash decides when to populate the cache, never whether to use it.
-        if (!cachedText_ || !std::equal(event.begin(), event.end(), cachedText_->begin(), cachedText_->end())) {
-            const auto hash = std::hash<std::string_view>{}({event.data(), event.size()});
-            if (previousHash_ != hash) {
-                previousHash_ = hash;
-                return ParseTokens(ReadTokens(event, origins, context), context);
-            }
-            auto text = std::make_shared<const String_>(event);
-            auto tokens = ReadTokens(*text, origins, context);
-            ParseContext_ last;
-            auto result = ParseTokens(tokens, context ? context : &last);
-            template_ = Detail::EventTemplate_::Compile(result, context ? context->source_ : last.source_);
-            cachedTokens_ = template_ ? Vector_<Detail::TokenView_>() : std::move(tokens);
-            cachedText_ = std::move(text);
-            return result;
-        }
+        const auto hash = std::hash<std::string_view>{}({event.data(), event.size()});
+        if (previousHash_ == hash)
+            return ParseAndCache(event, origins, context);
+        previousHash_ = hash;
+        return ParseTokens(ReadTokens(event, origins, context), context);
+    }
+
+    Event_ Parser_::ParseAndCache(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context) {
+        auto text = std::make_shared<const String_>(event);
+        auto tokens = ReadTokens(*text, origins, context);
+        ParseContext_ last;
+        if (!context)
+            context = &last;
+        auto result = ParseTokens(tokens, context);
+        template_ = Detail::EventTemplate_::Compile(result, context->source_);
+        cachedTokens_ = template_ ? Vector_<Detail::TokenView_>() : std::move(tokens);
+        cachedText_ = std::move(text);
+        return result;
+    }
+
+    Event_ Parser_::ParseCached(const SourceOrigin_* origin, ParseContext_* context) {
         if (template_) {
-            const auto* origin = origins.empty() ? nullptr : &origins.front();
             auto result = template_->Instantiate(origin);
             hasPays_ = template_->hasPays_;
             hasExercise_ = template_->hasExercise_;
@@ -986,13 +989,11 @@ namespace Dal::Script {
                 *context = {template_->LastStatement(origin), result.size() - 1};
             return result;
         }
-        if (!cachedTokens_.empty() && (!origins.empty() || cachedTokens_.front().source_.eventDate_)) {
-            const size_t row = origins.empty() ? 0 : origins.front().row_;
-            const std::optional<Date_> date = origins.empty() ? std::nullopt : std::optional<Date_>(origins.front().eventDate_);
-            for (auto& token : cachedTokens_) {
-                token.source_.row_ = row;
-                token.source_.eventDate_ = date;
-            }
+        const size_t row = origin ? origin->row_ : 0;
+        const std::optional<Date_> date = origin ? std::optional<Date_>(origin->eventDate_) : std::nullopt;
+        for (auto& token : cachedTokens_) {
+            token.source_.row_ = row;
+            token.source_.eventDate_ = date;
         }
         return ParseTokens(cachedTokens_, context);
     }

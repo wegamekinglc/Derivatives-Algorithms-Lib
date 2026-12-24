@@ -54,6 +54,8 @@ namespace Dal::Script {
         // Helpers
 
         Vector_<Detail::TokenView_> ReadTokens(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context);
+        Event_ ParseAndCache(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context);
+        Event_ ParseCached(const SourceOrigin_* origin, ParseContext_* context);
         Event_ ParseTokens(const Vector_<Detail::TokenView_>& tokens, ParseContext_* context);
         Statement_ ReadStatement(TokIt_& cur, const TokIt_& end);
         size_t StatementAtLexFailure(const String_& event, const Vector_<SourceOrigin_>& origins, const SourceLocation_& failure) const;
@@ -89,7 +91,7 @@ namespace Dal::Script {
         void ParseCondOptionals(TokIt_& cur, const TokIt_& end, double& eps);
 
         // Expressions
-        Statement_ ParseAssign(TokIt_& cur, const TokIt_& end, Expression_& lhs);
+        Statement_ ParseAssign(TokIt_& cur, const TokIt_& end, Expression_& lhs, bool scalar);
         Statement_ ParsePays(TokIt_& cur, const TokIt_& end, Expression_& lhs);
 
         // Parent, Level1, '+' and '-'
