@@ -134,8 +134,9 @@ namespace Dal::Script {
     }
 
     String_ Preprocessor_::ExpandSchedulePlaceholders(const String_& statement, const Date_& begin, const Date_& end) const {
-        auto result =
-            statement.find("PeriodBegin") == String_::npos ? statement : ReplaceOutsideIndices(statement, "PeriodBegin", Date::ToString(begin));
+        // Matching value categories avoid an extra copy per period on MSVC.
+        auto result = statement.find("PeriodBegin") == String_::npos ? String_(statement)
+                                                                     : ReplaceOutsideIndices(statement, "PeriodBegin", Date::ToString(begin));
         if (result.find("PeriodEnd") != String_::npos)
             return ReplaceOutsideIndices(result, "PeriodEnd", Date::ToString(end));
         return result;
