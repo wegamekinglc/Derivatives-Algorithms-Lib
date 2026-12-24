@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <set>
 
@@ -14,8 +15,11 @@
 #include <dal/script/parser.hpp>
 #include <dal/script/visitor/all.hpp>
 #include <dal/script/visitor/vectorops.hpp>
+#include <dal/time/dateincrement.hpp>
 #include <dal/time/dateutils.hpp>
 #include <dal/time/daybasis.hpp>
+#include <dal/time/holidays.hpp>
+#include <dal/time/schedules.hpp>
 
 namespace {
     const std::set<Dal::String_> RESERVED_KEY_WORDS = {"IF",  "END", "THEN", "ELSE", "DCF", "PAYS",     "AND", "OR",     "SPOT", "MAX",
@@ -436,7 +440,6 @@ namespace Dal::Script {
         if (cur != end && cur->Text() == "ON") {
             const auto onSource = cur->source_;
             ++cur;
-            REQUIRE2(cur != end, "InvalidPaymentDate: PAYS expects a YYYY-MM-DD date literal after ON; " + onSource.Describe(), ScriptError_);
             Downcast<NodePays_>(top)->paymentDate_ = ParsePaymentDate(cur, end, onSource);
         }
         Downcast<NodePays_>(top)->source_ = source;
@@ -604,30 +607,117 @@ namespace Dal::Script {
         }
     }
 
-    Date_ Parser_::ParsePaymentDate(TokIt_& cur, const TokIt_& end, const SourceLocation_& fallback) {
-        const auto dateSource = cur == end ? fallback : cur->source_;
-        String_ date;
-        size_t nextOffset = dateSource.offset_;
-        //  The date literal is a contiguous run of digit/dash tokens, so statements (ELSE,
-        //  END, another assignment...) may follow ON <date> within the same event text
-        const auto dateToken = [](const String_& text) {
-            return !text.empty() && text.find_first_not_of("0123456789-") == String_::npos;
+    namespace {
+        struct PaymentLag_ {
+            int days_ = 0;
+            bool businessDays_ = false;
+
+            [[nodiscard]] Date_ Apply(const Date_& base, const Holidays_& calendar) const {
+                // NBusDays(0) can roll a holiday. Only BIZRULE should roll a zero lag.
+                if (days_ == 0)
+                    return base;
+                REQUIRE(days_ <= Date::Maximum() - base, "payment lag exceeds the supported date range");
+                return businessDays_ ? Date::NBusDays(days_, calendar)->FwdFrom(base) : base.AddDays(days_);
+            }
         };
-        while (cur != end && dateToken(cur->Text()) && cur->source_.offset_ == nextOffset) {
-            date += cur->Text();
-            nextOffset = cur->source_.offset_ + cur->Text().size();
-            ++cur;
+
+        PaymentLag_ ReadPaymentLag(const String_& text, bool implicitBusinessDays) {
+            const auto* end = text.data() + text.size();
+            int days = 0;
+            const auto parsed = std::from_chars(text.data(), end, days);
+            const String_ unit(parsed.ptr, end);
+            const bool businessDays = unit == "BD" || (implicitBusinessDays && unit.empty());
+            REQUIRE(parsed.ec == std::errc{} && days >= 0 && (businessDays || unit == "D" || unit == "CD"),
+                    "expected a nonnegative payment lag in D, CD or BD");
+            return {days, businessDays};
         }
-        static const std::regex ISO_DATE("[0-9]{4}-[0-9]{2}-[0-9]{2}");
-        REQUIRE2(std::regex_match(date, ISO_DATE),
-                 "InvalidPaymentDate: PAYS expects a strict YYYY-MM-DD date literal after ON; input=" + date + "; " + dateSource.Describe(),
-                 ScriptError_);
+
+        using PaymentIt_ = Vector_<Token_>::const_iterator;
+
+        bool NextIs(PaymentIt_ cur, PaymentIt_ end, const char* text) { return end - cur >= 2 && cur[1].Text() == text; }
+
+        Date_ ReadPaymentLiteral(PaymentIt_ cur, PaymentIt_ end) {
+            REQUIRE(end - cur >= 5 && cur[0].Text().size() == 4 && cur[1].Text() == "-" && cur[2].Text().size() == 2 &&
+                        cur[3].Text() == "-" && cur[4].Text().size() == 2 && cur[4].source_.offset_ == cur[0].source_.offset_ + 8,
+                    "PAYS expects a contiguous YYYY-MM-DD date literal");
+            return Date::FromString(cur[0].Text() + "-" + cur[2].Text() + "-" + cur[4].Text());
+        }
+
+        struct PaymentTerms_ {
+            Date_ base_;
+            PaymentLag_ lag_;
+        };
+
+        PaymentTerms_ ReadPaymentTerms(PaymentIt_* position, PaymentIt_ end, const SourceLocation_& onSource) {
+            auto& cur = *position;
+            const bool fromT = cur->Text() == "T";
+            Date_ base;
+            if (!fromT && NextIs(cur, end, "-")) {
+                base = ReadPaymentLiteral(cur, end);
+                cur += 5;
+                if (cur == end || cur->Text() != "+")
+                    return {base, {}};
+                ++cur;
+            } else {
+                REQUIRE(onSource.eventDate_ && onSource.eventDate_->IsValid(), "a relative payment lag requires a dated event");
+                base = *onSource.eventDate_;
+                if (fromT) {
+                    REQUIRE(NextIs(cur, end, "+"), "expected T+lag");
+                    cur += 2;
+                }
+            }
+            REQUIRE(cur != end, "missing payment lag");
+            const auto lag = ReadPaymentLag(cur->Text(), fromT);
+            ++cur;
+            return {base, lag};
+        }
+
+        struct PaymentOptions_ {
+            std::optional<Holidays_> calendar_;
+            std::optional<BizDayConvention_> rule_;
+
+            [[nodiscard]] Date_ Resolve(const PaymentTerms_& terms) const {
+                const auto& holidays = calendar_ ? *calendar_ : Holidays::None();
+                const auto date = terms.lag_.Apply(terms.base_, holidays);
+                return rule_ ? Holidays::Adjust(holidays, date, *rule_) : date;
+            }
+        };
+
+        PaymentOptions_ ReadPaymentOptions(PaymentIt_* position, PaymentIt_ end) {
+            auto& cur = *position;
+            PaymentOptions_ options;
+            while (NextIs(cur, end, ":")) {
+                const auto& field = cur->Text();
+                REQUIRE(field == "CALENDAR" || field == "BIZRULE", "unknown payment date option");
+                REQUIRE(end - cur >= 3, "missing value for " + field);
+                cur += 2;
+                if (field == "CALENDAR") {
+                    REQUIRE(!options.calendar_, "duplicate payment CALENDAR");
+                    options.calendar_.emplace(cur->Text());
+                } else {
+                    REQUIRE(!options.rule_, "duplicate payment BIZRULE");
+                    options.rule_.emplace(cur->Text());
+                }
+                ++cur;
+            }
+            REQUIRE(cur == end || (cur->Text() != "+" && cur->Text() != "-"), "PAYS allows only one nonnegative payment lag");
+            return options;
+        }
+    } // namespace
+
+    Date_ Parser_::ParsePaymentDate(TokIt_& cur, const TokIt_& end, const SourceLocation_& onSource) {
+        REQUIRE2(cur != end, "InvalidPaymentDate: expected a date or payment lag after ON; " + onSource.Describe(), ScriptError_);
+        auto next = cur;
         try {
-            const auto paymentDate = Date::FromString(date);
-            REQUIRE(paymentDate.IsValid(), "date is outside the supported range");
-            return paymentDate;
+            const auto terms = ReadPaymentTerms(&next, end, onSource);
+            const auto lastTerm = next - 1;
+            const auto options = ReadPaymentOptions(&next, end);
+            cur = next;
+            next = lastTerm;
+            return options.Resolve(terms);
         } catch (const Exception_& error) {
-            THROW2("InvalidPaymentDate: " + date + "; " + dateSource.Describe() + "; " + String_(error.what()), ScriptError_);
+            cur = next == end ? next - 1 : next;
+            THROW2("InvalidPaymentDate: input=" + cur->Text() + "; " + cur->source_.Describe() + "; " + String_(error.what()), ScriptError_);
         }
     }
 
