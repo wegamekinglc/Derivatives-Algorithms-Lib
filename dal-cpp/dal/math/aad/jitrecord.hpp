@@ -229,6 +229,7 @@ namespace Dal::AAD::Jit {
         }
 
         [[nodiscard]] Kernel_ Compile() const { return Jit::Compile(BuildGraph()); }
+        [[nodiscard]] Kernel_ CompileWide() const { return Jit::CompileWide(BuildGraph()); }
     };
 
     namespace Detail {

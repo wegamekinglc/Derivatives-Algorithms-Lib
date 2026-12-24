@@ -1725,3 +1725,63 @@ TEST(JitRecordTest, TestRecordScopeLookup2DMatchesPiecewiseLinearAad) {
     const auto kernel = Jit::Compile(graph);
     ASSERT_NO_FATAL_FAILURE(CheckRecordedLookup2DProbes(kernel, xs, ts, vals, {-0.8, -0.1, 0.55, 1.6}, 0.7));
 }
+
+namespace {
+    void VerifyAvx512EightRowJacobian(const Jit::Kernel_& wide) {
+        std::vector<Jit::Pack512_> space(wide.workspacePacks_);
+        for (size_t i = 0; i < 8; ++i)
+            space[i].fill(0.5 + 0.1 * static_cast<double>(i));
+        wide.Prepare(space.data());
+        wide.Forward(space.data());
+        wide.ClearSeeds(space.data());
+        for (size_t row = 0; row < 8; ++row)
+            space[wide.outputSeeds_[row]][row] = 1.0;
+        wide.ClearAdjoints(space.data());
+        wide.Reverse(space.data());
+        for (size_t row = 0; row < 8; ++row) {
+            const double a = 0.5 + 0.1 * static_cast<double>(row);
+            const double b = 0.5 + 0.1 * static_cast<double>((row + 1) % 8);
+            ASSERT_NEAR(space[wide.primalPacks_ + row][row], b * std::exp(a * b) + a, 1e-12);
+            ASSERT_NEAR(space[wide.primalPacks_ + ((row + 1) % 8)][row], a * std::exp(a * b) - 1.0, 1e-12);
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestRecordScopeCompileWideAndAvx512TangentJacobianCodegen) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::RecordScope_ rec;
+    std::vector<Jit::RecordNumber_> x;
+    for (size_t i = 0; i < 8; ++i)
+        x.push_back(rec.MarkInput(0.5 + 0.1 * static_cast<double>(i)));
+    for (size_t i = 0; i < 8; ++i) {
+        const auto& a = x[i];
+        const auto& b = x[(i + 1) % 8];
+        rec.MarkOutput(Dal::exp(a * b) + a * a * 0.5 - b);
+    }
+    const auto wide = rec.CompileWide();
+    ASSERT_EQ(wide.isa_, Jit::ActiveIsa());
+    ASSERT_EQ(wide.lanes_, wide.isa_ == Jit::Isa_::AVX512 ? 8U : 4U);
+    ASSERT_EQ(wide.outputs_.size(), 8U);
+
+    // Second-order tangent graph compiled for AVX-512 emits valid EVEX code with reduced spills.
+    Jit::Graph_ primal{4, 2};
+    const auto s = primal.Input(0), v = primal.Input(1), r = primal.Input(2), k = primal.Input(3);
+    const auto z0 = primal.Input(4), z1 = primal.Input(5);
+    const auto spot = s * Jit::Exp((r - 0.5 * v * v) + v * z0);
+    const auto spot2 = spot * Jit::Exp((r - 0.5 * v * v) + v * z1);
+    const auto payoff = Jit::Max(0.5 * (spot + spot2) - k, primal.Literal(0.0));
+    primal.root_ = (Jit::Exp(-r) * payoff).slot_;
+    const auto tanGraph = Jit::BuildTangentGraph(primal, {0, 1, 2, 3});
+    const auto k2 = Jit::Compile(tanGraph, Jit::Isa_::AVX2, true);
+    const auto k512 = Jit::Compile(tanGraph, Jit::Isa_::AVX512, false);
+    ASSERT_EQ(k512.isa_, Jit::Isa_::AVX512);
+    ASSERT_EQ(k512.lanes_, 8U);
+    ASSERT_TRUE(ContainsEvexPrefix(k512.codeBegin_, k512.codeBytes_));
+    ASSERT_NE(k512.forward512_, nullptr);
+    ASSERT_NE(k512.reverse512_, nullptr);
+    ASSERT_LE(k512.forwardSpills_ + k512.reverseSpills_, k2.forwardSpills_ + k2.reverseSpills_);
+
+    if (Jit::Avx512Available())
+        ASSERT_NO_FATAL_FAILURE(VerifyAvx512EightRowJacobian(wide));
+}
