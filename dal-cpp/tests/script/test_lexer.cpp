@@ -6,6 +6,7 @@
 
 #include <locale>
 
+#include <dal/math/buffercapacity.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/lexer.hpp>
 #include <dal/utilities/exceptions.hpp>
@@ -57,6 +58,21 @@ TEST(ScriptLexerTest, TestTokenizeOperatorsAndParens) {
         ASSERT_EQ(tokens[i], expected[i]);
 }
 
+TEST(ScriptLexerTest, TestDenseExpressionFitsSingleTokenBuffer) {
+    const String_ text = "x=((1+2))";
+    BufferCapacityBudget_ budget(text.size() * sizeof(Token_));
+    {
+        BufferCapacityScope_ scope(&budget);
+        const auto tokens = Lex(text);
+        ASSERT_EQ(tokens.size(), text.size());
+        for (size_t i = 0; i < text.size(); ++i) {
+            ASSERT_EQ(tokens[i].Text(), String_(1, text[i]));
+            ASSERT_EQ(tokens[i].source_.offset_, i);
+        }
+    }
+    ASSERT_EQ(budget.CapacityBytes(), 0);
+}
+
 TEST(ScriptLexerTest, TestTokenizeComparators) {
     auto tokens = Tokenize("a >= b != c <= d");
     Vector_<String_> expected = {"a", ">=", "b", "!=", "c", "<=", "d"};
@@ -71,6 +87,17 @@ TEST(ScriptLexerTest, TestTokenizeScheduleColon) {
     ASSERT_EQ(tokens.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i)
         ASSERT_EQ(tokens[i], expected[i]);
+}
+
+TEST(ScriptLexerTest, TestScheduleTokensNeedNoPositionBuffer) {
+    const String_ text = "START: 2027-02-15 FREQ: 1W";
+    BufferCapacityBudget_ budget(64);
+    BufferCapacityScope_ scope(&budget);
+    const auto tokens = Tokenize(text);
+    ASSERT_EQ(tokens.size(), 10);
+    ASSERT_EQ(tokens.front(), "START");
+    ASSERT_EQ(tokens.back(), "1W");
+    ASSERT_EQ(budget.PeakCapacityBytes(), 0);
 }
 
 TEST(ScriptLexerTest, TestIndexLiteralTokens) {

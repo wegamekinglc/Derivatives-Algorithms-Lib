@@ -66,6 +66,34 @@ namespace {
              << " us/iter" << endl;
     }
 
+    void BenchmarkEvent(const String_& label, const String_& text, size_t iterations) {
+        const Vector_<SourceOrigin_> origins{{0, 1, Date_(2026, 9, 11)}};
+        size_t sink = 0;
+        Timer_ timer;
+        for (size_t i = 0; i < iterations; ++i) {
+            Parser_ parser;
+            sink += parser.Parse(text, origins).size();
+        }
+        Bench::DoNotOptimize(&sink);
+        Report(label, timer.Elapsed<microseconds>(), iterations);
+    }
+
+    void BenchmarkSeries(const String_& label, const Vector_<String_>& scripts) {
+        constexpr size_t ITERATIONS = 2000;
+        Vector_<Vector_<SourceOrigin_>> origins;
+        for (size_t i = 0; i < scripts.size(); ++i)
+            origins.push_back({{0, i + 1, Date_(2027, 1, 1).AddDays(static_cast<int>(i))}});
+        size_t sink = 0;
+        Timer_ timer;
+        for (size_t i = 0; i < ITERATIONS; ++i) {
+            Parser_ parser;
+            for (size_t j = 0; j < scripts.size(); ++j)
+                sink += parser.Parse(scripts[j], origins[j]).size();
+        }
+        Bench::DoNotOptimize(&sink);
+        Report(label, timer.Elapsed<microseconds>(), ITERATIONS);
+    }
+
     void BenchmarkEvaluation(const String_& label, const ScriptProduct_& product, bool compiled) {
         constexpr size_t ITERATIONS = 100000;
         AAD::Scenario_<double> path(1);
@@ -154,6 +182,21 @@ int main() {
         Bench::DoNotOptimize(&sink);
         Report("construct (stage 1+2)", timer.Elapsed<microseconds>(), kIterations);
     }
+
+    // Each single-event case starts with a fresh parser, unlike the recurring schedule above.
+    BenchmarkEvent("parse vanilla", "pay PAYS MAX(spot() - 120.0, 0.0)", 50000);
+    BenchmarkEvent("parse dated fixing", "pay PAYS FIX(EQ[AAPL], 2026-09-10) ON 2026-09-15", 20000);
+    BenchmarkEvent("parse day count", "pay PAYS DCF(ACT365F, 2026-06-11, 2026-09-11)", 20000);
+    BenchmarkEvent("parse nested (128)", "x = " + String_(128, '(') + "spot()" + String_(128, ')'), 2000);
+    BenchmarkEvent("parse vector loop (64)", "FOR(i, 0, 64) v[i] = v[i] + i END pay PAYS SUM(v)", 500);
+    BenchmarkEvent("parse long names", "accumulated_observation_value = previous_observation_value + SPOT()", 50000);
+
+    Vector_<String_> distinct;
+    for (int i = 0; i < 32; ++i)
+        distinct.push_back("pay PAYS MAX(SPOT() - " + String::FromInt(100 + i) + ", 0)");
+    BenchmarkSeries("parse distinct (32)", distinct);
+    BenchmarkSeries("parse repeated (32)", Vector_<String_>(32, distinct.front()));
+    BenchmarkSeries("parse lagged (32)", Vector_<String_>(32, "pay PAYS SPOT() ON 2D"));
 
     ScriptProduct_ scalar({Cell_(Date_(2022, 10, 25))}, {"pay PAYS SPOT() + 2 * SPOT()"});
     ScriptProduct_ vector({Cell_(Date_(2022, 10, 25))}, {"APPEND(v, SPOT()) APPEND(v, 2 * SPOT()) pay PAYS SUM(v)"});

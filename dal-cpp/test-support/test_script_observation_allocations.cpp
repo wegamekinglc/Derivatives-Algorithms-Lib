@@ -3,6 +3,7 @@
 #include <dal/indice/detail/fixingobserver.hpp>
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/parser.hpp>
 #include <dal/script/preparation.hpp>
 #include <dal/storage/globals.hpp>
 
@@ -45,6 +46,28 @@ TEST(ScriptObservationAllocationTest, TestProbeCountsTemporaryAllocations) {
     ASSERT_TRUE(measured.balanced_);
     ASSERT_FALSE(measured.failedClosed_);
     ASSERT_EQ(measured.allocationRequests_, 2u);
+}
+
+TEST(ScriptObservationAllocationTest, TestRepeatedBarrierBatchesNodeAllocations) {
+    if (Probe::MSVC_CHECKED_ITERATORS)
+        GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";
+
+    Dal::Script::Parser_ parser;
+    const Dal::String_ text("IF SPOT() > 150:0.1 THEN alive = 0 END");
+    Vector_<Dal::Script::SourceOrigin_> origins{{0, 1, Date_(2027, 1, 4)}};
+    for (int i = 0; i < 2; ++i)
+        ASSERT_EQ(parser.Parse(text, origins).size(), 1);
+
+    origins.front().eventDate_ = Date_(2027, 1, 11);
+    Probe::Reset_();
+    Probe::Measurement_ measurement;
+    const auto event = parser.Parse(text, origins);
+    const auto measured = measurement.Finish_();
+    ASSERT_EQ(event.size(), 1);
+    ASSERT_TRUE(measured.balanced_);
+    ASSERT_FALSE(measured.failedClosed_);
+    // One node block, one event vector and four child lists.
+    ASSERT_LE(measured.allocationRequests_, 6u);
 }
 
 TEST(ScriptObservationAllocationTest, TestExactAndFuzzyRepeatedPathsAllocateNothing) {

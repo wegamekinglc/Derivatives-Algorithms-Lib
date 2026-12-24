@@ -4,13 +4,19 @@
 
 #pragma once
 
-#include <regex>
 #include <map>
-#include <dal/script/node.hpp>
+#include <memory>
+#include <optional>
+
+#include <dal/script/detail/tokenview.hpp>
 #include <dal/script/lexer.hpp>
+#include <dal/script/node.hpp>
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal::Script {
+    namespace Detail {
+        class EventTemplate_;
+    } // namespace Detail
 
     struct ParseContext_ {
         SourceLocation_ source_;
@@ -18,10 +24,21 @@ namespace Dal::Script {
     };
 
     class Parser_ {
-        using TokIt_ = Vector_<Token_>::const_iterator;
+        using TokIt_ = Vector_<Detail::TokenView_>::const_iterator;
+        using OwnedIt_ = Vector_<Token_>::const_iterator;
         std::map<String_, double> constVariables_;
         std::map<String_, Vector_<double>> numericVectors_;
         std::map<String_, double> loopIndices_;
+        std::optional<size_t> previousHash_;
+        std::shared_ptr<const String_> cachedText_;
+        std::shared_ptr<const Detail::EventTemplate_> template_;
+        Vector_<Detail::TokenView_> cachedTokens_;
+        struct Parentheses_ {
+            TokIt_ begin_;
+            Vector_<size_t> close_;
+            explicit Parentheses_(const Vector_<Detail::TokenView_>& tokens);
+        };
+        std::optional<Parentheses_> parentheses_;
         String_ preparationError_;
         // One EXERCISE statement per event, and only at the event top level;
         // hasPays_/hasExercise_ let ScriptProduct_ answer payoff queries without re-walking the AST
@@ -36,38 +53,24 @@ namespace Dal::Script {
 
         // Helpers
 
-        Vector_<Token_> ReadTokens(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context);
+        Vector_<Detail::TokenView_> ReadTokens(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context);
+        Event_ ParseTokens(const Vector_<Detail::TokenView_>& tokens, ParseContext_* context);
+        Statement_ ReadStatement(TokIt_& cur, const TokIt_& end);
         size_t StatementAtLexFailure(const String_& event, const Vector_<SourceOrigin_>& origins, const SourceLocation_& failure) const;
 
-        // Find matching closing char, for example matching ) for a (, skipping through nested pairs
-        // does not change the cur iterator, assumed to be on the opening,
-        // and returns an iterator on the closing match
-        template <char OpChar, char ClChar>
-        static TokIt_ FindMatch(TokIt_ cur, const TokIt_& end) {
-            unsigned opens = 1;
-            ++cur;
-            while (cur != end && opens > 0) {
-                opens += (cur->Text()[0] == OpChar) - (cur->Text()[0] == ClChar);
-                ++cur;
-            }
-
-            if( cur == end && opens > 0)
-                THROW2(String_( "opening ") + OpChar + " has no matching closing " + ClChar, ScriptError_);
-            return --cur;
-        }
+        [[nodiscard]] TokIt_ FindMatch(TokIt_ cur, const TokIt_& end) const;
 
         // Parentheses, Level5
         using ParseFunc = Expression_ (Parser_::*)(TokIt_&, const TokIt_&);
 
-        template <ParseFunc FuncOnMatch_, ParseFunc FuncOnNoMatch_>
-        Expression_ ParseParentheses(TokIt_& cur, const TokIt_& end) {
+        template <ParseFunc FuncOnMatch_, ParseFunc FuncOnNoMatch_> Expression_ ParseParentheses(TokIt_& cur, const TokIt_& end) {
             REQUIRE2(cur != end, "unexpected end of expression", ScriptError_);
             Expression_ tree;
 
             // Do we have an opening "("?
             if (cur->Text() == "(") {
                 // Find match
-                auto closeIt = FindMatch<'(',')'>(cur, end);
+                auto closeIt = FindMatch(cur, end);
 
                 // Parse the parentheses condition/expression, including nested parentheses,
                 // by recursively calling the parent parseCond/parseExpr
@@ -118,12 +121,11 @@ namespace Dal::Script {
         Statement_ ParseVectorAppend(TokIt_& cur, const TokIt_& end);
         Statement_ ParseExercise(TokIt_& cur, const TokIt_& end);
         Expression_ ParseExerciseCondition(TokIt_& cur, const TokIt_& end, const SourceLocation_& source);
-        [[nodiscard]] static bool IsBareName(const Token_& token);
         [[nodiscard]] static bool IsVectorIdentifier(const String_& name);
-        [[nodiscard]] bool IsFreshLoopIndex(const Token_& token) const;
+        [[nodiscard]] bool IsFreshLoopIndex(const String_& name) const;
         [[nodiscard]] bool CanExercise() const { return ifLevel_ == 0 && forLevel_ == 0; }
-        [[nodiscard]] double NumericConstant(const String_& key, const String_& error) const;
-        [[nodiscard]] static size_t NonnegativeInteger(double value, const String_& error);
+        [[nodiscard]] std::optional<double> NumericConstant(const String_& key) const;
+        [[nodiscard]] static bool IsNonnegativeInteger(double value);
         String_ ParseVectorName(TokIt_& cur, const TokIt_& end, const SourceLocation_& source, const String_& operation);
         int ParseForBound(TokIt_& cur, const TokIt_& end, const String_& context);
         struct ForHeader_ {
@@ -142,7 +144,7 @@ namespace Dal::Script {
     public:
         explicit Parser_(const std::map<String_, double>& constVariables = {}, const std::map<String_, Vector_<double>>& numericVectors = {})
             : constVariables_(constVariables), numericVectors_(numericVectors) {}
-        Statement_ ParseStatement(TokIt_& cur, const TokIt_& end);
+        Statement_ ParseStatement(OwnedIt_& cur, const OwnedIt_& end);
         Event_ Parse(const String_& event, const Vector_<SourceOrigin_>& origins = {});
         Event_ Parse(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context);
         [[nodiscard]] const String_& PreparationError() const { return preparationError_; }

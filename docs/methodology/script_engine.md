@@ -54,15 +54,25 @@ the lexer (`dal-cpp/dal/script/lexer.cpp`) and builds an expression tree of
 child expressions in `arguments_`, so arithmetic, conditions, assignments, and
 control flow all share one polymorphic hierarchy.
 
+Each parse returns an independent tree. The parser allocates nodes in blocks
+and releases each block when its last node is destroyed. A visitor can move a
+subtree out of its parent and retain it after the parser is gone.
+
+For repeated short events with identical spelling, a parser can reuse a
+sequence of node constructors. It binds the current source row and event date
+to the new tree on each call. Events with `FIX`, delayed payments or `FOR`
+still go through the grammar so index resolution, payment dates and loop
+limits are checked on every call. Merged rows keep their full origin map.
+
 ### Lexer
 
-`Lex` (`dal-cpp/dal/script/lexer.hpp`) produces positioned `Token_` values for
-the parser. Each token holds either ordinary text or an `IndexLiteral_` with
-the complete raw index spelling. `SourceLocation_` carries the character offset
-and one-based line and column in the expanded event text; source origins from
-the preprocessor add the original one-based table row and expanded event date.
-`Tokenize` projects these tokens to strings for schedule parsing and existing
-callers that do not need type or position information.
+The parser reads token text through views into the event string. The public
+`Lex` function (`dal-cpp/dal/script/lexer.hpp`) uses the same scanner and returns
+positioned `Token_` values that own their text, including the complete spelling
+of an `IndexLiteral_`. `SourceLocation_` records the offset and one-based line
+and column in the expanded event text. The preprocessor supplies the one-based
+table row and expanded event date. `Tokenize` produces strings directly for
+schedule parsing.
 
 The lexer preserves bracket contents, FX slashes, and EQ delivery suffixes as
 one index literal. Scalar numeric literals accept decimal notation and a signed
