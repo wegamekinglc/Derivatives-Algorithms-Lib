@@ -1269,6 +1269,22 @@ TEST(ScriptJitTest, TestHardBranchAppendRoundingSingle) {
     CheckHardAppend(product, ConstantSpot(1.0), 5, 2.0);
 }
 
+TEST(ScriptJitTest, TestHardBranchAppendRoundingThroughFunctions) {
+    // Two ulps at 100 keep the rounded product strictly below or above 10 on either side.
+    const double step = 2.0 * (std::nextafter(100.0, 101.0) - 100.0);
+    const auto check = [&](const String_& condition) {
+        SCOPED_TRACE(condition.c_str());
+        const Script::ScriptProductData_ product("function_rounding", {Cell_(TODAY.AddDays(1))},
+                                                 {"IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)"});
+        CheckHardAppend(product, ConstantSpot(1.0), 5, 2.0);
+        CheckHardAppend(product, ConstantSpot(1.0 - step), 5, 2.0);
+        CheckHardAppend(product, ConstantSpot(1.0 + step), 5, 7.0);
+    };
+    check("EXP((SPOT() + 99) * 0.1 - 10) > 1");
+    check("LOG((SPOT() + 99) * 0.1 - 9) > 0");
+    check("EXP((SPOT() + 99) / 10 - 10) > 1");
+}
+
 TEST(ScriptJitTest, TestHardBranchAppendRoundingRepeated) {
     const auto model = ConstantSpot(1.0);
     const auto check = [&](const String_& expression, const String_& condition, double expected) {
@@ -1284,6 +1300,10 @@ TEST(ScriptJitTest, TestHardBranchAppendRoundingRepeated) {
     // Multiplying by a rounded reciprocal can already change the quotient by one ulp.
     check("(SPOT() + 2) / 10", "x = 0.3", 14.0);
     check("(SPOT() + 2) * 0.1", "x > 0.3", 14.0);
+    check("EXP((SPOT() + 99) * 0.1 - 10)", "x > 1", 4.0);
+    // Scale the difference so the one-ulp distinction survives both functions.
+    check("LOG(EXP(((SPOT() + 2) / 10 - 0.3) * 16))", "x > 0", 4.0);
+    check("LOG(EXP(((SPOT() + 2) * 0.1 - 0.3) * 16))", "x > 0", 14.0);
 }
 
 TEST(ScriptJitTest, TestHardBranchAppendRoundingScalarBranches) {
