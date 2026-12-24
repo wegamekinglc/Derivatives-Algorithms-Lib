@@ -2803,10 +2803,11 @@ namespace Dal::Script {
                 Admit(dynamic_cast<const AAD::GSR_<double>*>(&model) == nullptr, "Unsupported GSR second-order JIT");
             }
 
+            template <class PackT_>
             void RunSecondOrderPack(const Kernel_& kernel,
                                     const std::vector<size_t>& cols,
                                     size_t lanes,
-                                    AAD::Jit::Pack_* space,
+                                    PackT_* space,
                                     double* total,
                                     Vector_<>* risks,
                                     Vector_<>* hDiag) {
@@ -2833,6 +2834,7 @@ namespace Dal::Script {
                 }
             }
 
+            template <class PackT_>
             void RunSecondOrderBatch(size_t nActive,
                                      size_t nNorm,
                                      size_t maxTilePacks,
@@ -2841,28 +2843,30 @@ namespace Dal::Script {
                                      const PathBatch_& batch,
                                      Random_* random,
                                      Vector_<>* draws,
-                                     AAD::Jit::Pack_* space,
-                                     AAD::Jit::Pack_* normalsBuf,
+                                     PackT_* space,
+                                     PackT_* normalsBuf,
+                                     std::vector<AAD::Jit::Pack_>* pack4Buf,
                                      SecondOrderChunk_* out) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 double total = 0.0;
                 std::fill(out->risks_.begin(), out->risks_.end(), 0.0);
                 std::fill(out->secondOrderRisks_.begin(), out->secondOrderRisks_.end(), 0.0);
                 if (random)
                     random->SkipNormalTo(batch.firstPath_);
-                const size_t fullPacks = batch.pathCount_ / 4;
+                const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
                     const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
-                    FillNormalTile(nNorm, tilePacks, random, draws, normalsBuf);
+                    FillNormalTile(nNorm, tilePacks, random, draws, normalsBuf, pack4Buf);
                     for (size_t p = 0; p < tilePacks; ++p) {
                         if (nNorm > 0)
-                            std::memcpy(space + nActive, normalsBuf + p * nNorm, nNorm * sizeof(AAD::Jit::Pack_));
-                        RunSecondOrderPack(kernel, cols, 4, space, &total, &out->risks_, &out->secondOrderRisks_);
+                            std::memcpy(space + nActive, normalsBuf + p * nNorm, nNorm * sizeof(PackT_));
+                        RunSecondOrderPack(kernel, cols, LANES, space, &total, &out->risks_, &out->secondOrderRisks_);
                     }
                 }
-                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
                     FillTailPack(nNorm, tail, random, draws, normalsBuf);
                     if (nNorm > 0)
-                        std::memcpy(space + nActive, normalsBuf, nNorm * sizeof(AAD::Jit::Pack_));
+                        std::memcpy(space + nActive, normalsBuf, nNorm * sizeof(PackT_));
                     RunSecondOrderPack(kernel, cols, tail, space, &total, &out->risks_, &out->secondOrderRisks_);
                 }
                 out->aggregated_ = total;
@@ -2879,14 +2883,15 @@ namespace Dal::Script {
                 }
             }
 
-            void EvaluateSecondOrder(const Graph_& graph,
-                                     const std::vector<double>& passiveValues,
-                                     const Kernel_& kernel,
-                                     const AAD::Model_<double>& model,
-                                     const Vector_<>& inputs,
-                                     const AADBatchSettings_& settings,
-                                     const std::vector<size_t>& cols,
-                                     SimResults_* result) {
+            template <class PackT_>
+            void EvaluateSecondOrderTyped(const Graph_& graph,
+                                          const std::vector<double>& passiveValues,
+                                          const Kernel_& kernel,
+                                          const AAD::Model_<double>& model,
+                                          const Vector_<>& inputs,
+                                          const AADBatchSettings_& settings,
+                                          const std::vector<size_t>& cols,
+                                          SimResults_* result) {
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
                 const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_ + cols.size()) * sizeof(double));
@@ -2896,15 +2901,16 @@ namespace Dal::Script {
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
                     Vector_<> draws(graph.normals_);
-                    std::vector<AAD::Jit::Pack_> space(kernel.workspacePacks_);
-                    std::vector<AAD::Jit::Pack_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    std::vector<PackT_> space(kernel.workspacePacks_);
+                    std::vector<PackT_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    std::vector<AAD::Jit::Pack_> pack4Buf;
                     for (size_t i = 0; i < graph.active_; ++i)
                         space[i].fill(inputs[i]);
                     kernel.BindPassiveParams(space.data(), passiveValues);
                     kernel.Prepare(space.data());
                     run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
                         RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, batch, random.get(), &draws, space.data(),
-                                            normalsBuf.data(), values);
+                                            normalsBuf.data(), &pack4Buf, values);
                         NormalizeSecondOrderChunk(invPaths, values);
                     });
                 };
@@ -2915,6 +2921,20 @@ namespace Dal::Script {
                     for (size_t d = 0; d < cols.size(); ++d)
                         result->secondOrderRisks_[d] += partial.secondOrderRisks_[d];
                 });
+            }
+
+            void EvaluateSecondOrder(const Graph_& graph,
+                                     const std::vector<double>& passiveValues,
+                                     const Kernel_& kernel,
+                                     const AAD::Model_<double>& model,
+                                     const Vector_<>& inputs,
+                                     const AADBatchSettings_& settings,
+                                     const std::vector<size_t>& cols,
+                                     SimResults_* result) {
+                if (kernel.lanes_ == 8)
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack512_>(graph, passiveValues, kernel, model, inputs, settings, cols, result);
+                else
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack_>(graph, passiveValues, kernel, model, inputs, settings, cols, result);
             }
         } // namespace
 
@@ -2941,8 +2961,9 @@ namespace Dal::Script {
                 }
                 const auto tanGraph = BuildTangentGraph(looped->graph_, secondOrderCols);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
-                const auto code = Compile(tanGraph);
-                const auto bytes = (code.workspacePacks_ + MaxTilePacks(tanGraph.normals_) * tanGraph.normals_) * sizeof(AAD::Jit::Pack_) +
+                const auto code = CompileWide(tanGraph);
+                const size_t packBytes = code.lanes_ * sizeof(double);
+                const auto bytes = (code.workspacePacks_ + MaxTilePacks(tanGraph.normals_) * tanGraph.normals_) * packBytes +
                                    (tanGraph.active_ + secondOrderCols.size()) * sizeof(double);
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -3638,11 +3659,12 @@ namespace Dal::Script {
                 Path_ path(rep, settings, *model, modelData.get(), rates, inputs, allConsts);
                 const size_t modelActive = path.graph_.active_ - totalConsts;
                 LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, &path);
-                const auto kernel = Compile(path.graph_);
+                const auto kernel = CompileWide(path.graph_);
                 const size_t maxTilePacks = MaxTilePacks(path.graph_.normals_);
                 const size_t workers = std::max<size_t>(1, ThreadPool_::GetInstance()->NumThreads());
+                const size_t packBytes = kernel.lanes_ * sizeof(double);
                 const size_t bytes =
-                    (kernel.workspacePacks_ + maxTilePacks * std::max<size_t>(1, path.graph_.normals_)) * sizeof(AAD::Jit::Pack_);
+                    (kernel.workspacePacks_ + maxTilePacks * std::max<size_t>(1, path.graph_.normals_)) * packBytes;
                 Admit(bytes * workers <= 64 * 1024 * 1024, "Portfolio JIT worker memory limit");
                 AppendActiveInputs(*model, rates, allConsts, path.graph_.active_, &inputs);
                 return {&rep,        modelData,   std::move(model), rates,  std::move(constOffsets), std::move(constCounts),
@@ -3696,22 +3718,23 @@ namespace Dal::Script {
                 result->prefixReversals_ = 1;
             }
 
-            void ZeroPackBuffer(std::vector<AAD::Jit::Pack_>* buf) {
+            template <class PackT_> void ZeroPackBuffer(std::vector<PackT_>* buf) {
                 for (auto& pack : *buf)
                     pack.fill(0.0);
             }
 
-            void SumComponentLanes(const std::vector<AAD::Jit::Pack_>& outAcc, size_t lanes, Vector_<double>* componentSums) {
+            template <class PackT_> void SumComponentLanes(const std::vector<PackT_>& outAcc, size_t lanes, Vector_<double>* componentSums) {
                 for (size_t k = 0; k < outAcc.size(); ++k)
                     for (size_t lane = 0; lane < lanes; ++lane)
                         (*componentSums)[k] += outAcc[k][lane];
             }
 
+            template <class PackT_>
             void SumJacobianSlice(size_t nOut,
                                   size_t active,
                                   size_t lanes,
-                                  const std::vector<AAD::Jit::Pack_>& outAcc,
-                                  const std::vector<AAD::Jit::Pack_>& rowAdjoints,
+                                  const std::vector<PackT_>& outAcc,
+                                  const std::vector<PackT_>& rowAdjoints,
                                   Vector_<double>* componentSums,
                                   std::vector<Vector_<double>>* rowRisks) {
                 SumComponentLanes(outAcc, lanes, componentSums);
@@ -3719,15 +3742,18 @@ namespace Dal::Script {
                     SumLanes(active, lanes, rowAdjoints.data() + k * active, &(*rowRisks)[k]);
             }
 
+            template <class PackT_>
             void RunWeightedPacks(const PortfolioPlan_& plan,
                                   const PathBatch_& batch,
                                   Random_* random,
                                   Vector_<>* draws,
-                                  std::vector<AAD::Jit::Pack_>* space,
-                                  std::vector<AAD::Jit::Pack_>* normalsBuf,
-                                  std::vector<AAD::Jit::Pack_>* outAcc,
+                                  std::vector<PackT_>* space,
+                                  std::vector<PackT_>* normalsBuf,
+                                  std::vector<PackT_>* outAcc,
+                                  std::vector<AAD::Jit::Pack_>* pack4Buf,
                                   Vector_<double>* componentSums,
                                   Vector_<double>* risks) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = plan.path_.graph_;
                 const auto& kernel = plan.kernel_;
                 auto* adjoints = space->data() + kernel.primalPacks_;
@@ -3735,34 +3761,35 @@ namespace Dal::Script {
                 std::fill(componentSums->begin(), componentSums->end(), 0.0);
                 if (random)
                     random->SkipNormalTo(batch.firstPath_);
-                const size_t fullPacks = batch.pathCount_ / 4;
+                const size_t fullPacks = batch.pathCount_ / LANES;
                 if (fullPacks > 0) {
                     kernel.ClearAdjoints(space->data());
                     ZeroPackBuffer(outAcc);
                     for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
                         const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
-                        FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data());
-                        Admit(kernel.runBatch_(space->data(), normalsBuf->data(), tilePacks, outAcc->data()) == 0, "Invalid portfolio JIT batch");
+                        FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data(), pack4Buf);
+                        Admit(kernel.RunBatch(space->data(), normalsBuf->data(), tilePacks, outAcc->data()) == 0, "Invalid portfolio JIT batch");
                     }
-                    SumComponentLanes(*outAcc, 4, componentSums);
-                    SumLanes(graph.active_, 4, adjoints, risks);
+                    SumComponentLanes(*outAcc, LANES, componentSums);
+                    SumLanes(graph.active_, LANES, adjoints, risks);
                 }
-                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
                     kernel.ClearAdjoints(space->data());
                     ZeroPackBuffer(outAcc);
                     FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
-                    Admit(kernel.runBatch_(space->data(), normalsBuf->data(), 1, outAcc->data()) == 0, "Invalid portfolio JIT tail");
+                    Admit(kernel.RunBatch(space->data(), normalsBuf->data(), 1, outAcc->data()) == 0, "Invalid portfolio JIT tail");
                     SumComponentLanes(*outAcc, tail, componentSums);
                     SumLanes(graph.active_, tail, adjoints, risks);
                 }
             }
 
+            template <class PackT_>
             void EvaluateJacobianPack(const PortfolioPlan_& plan,
-                                      const AAD::Jit::Pack_* normals,
+                                      const PackT_* normals,
                                       size_t lanes,
-                                      std::vector<AAD::Jit::Pack_>* space,
-                                      std::vector<AAD::Jit::Pack_>* outAcc,
-                                      std::vector<AAD::Jit::Pack_>* rowAdjoints) {
+                                      std::vector<PackT_>* space,
+                                      std::vector<PackT_>* outAcc,
+                                      std::vector<PackT_>* rowAdjoints) {
                 const auto& graph = plan.path_.graph_;
                 const auto& kernel = plan.kernel_;
                 const size_t nOut = graph.OutputCount();
@@ -3788,52 +3815,58 @@ namespace Dal::Script {
                 (*space)[kernel.outputSeeds_[nOut - 1]].fill(0.0);
             }
 
+            template <class PackT_>
             void RunJacobianFullPacks(const PortfolioPlan_& plan,
                                       size_t fullPacks,
                                       Random_* random,
                                       Vector_<>* draws,
-                                      std::vector<AAD::Jit::Pack_>* space,
-                                      std::vector<AAD::Jit::Pack_>* normalsBuf,
-                                      std::vector<AAD::Jit::Pack_>* outAcc,
-                                      std::vector<AAD::Jit::Pack_>* rowAdjoints,
+                                      std::vector<PackT_>* space,
+                                      std::vector<PackT_>* normalsBuf,
+                                      std::vector<PackT_>* outAcc,
+                                      std::vector<PackT_>* rowAdjoints,
+                                      std::vector<AAD::Jit::Pack_>* pack4Buf,
                                       Vector_<double>* componentSums,
                                       std::vector<Vector_<double>>* rowRisks) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = plan.path_.graph_;
                 ZeroPackBuffer(outAcc);
                 ZeroPackBuffer(rowAdjoints);
                 for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
                     const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
-                    FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data());
+                    FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data(), pack4Buf);
                     for (size_t p = 0; p < tilePacks; ++p)
-                        EvaluateJacobianPack(plan, normalsBuf->data() + p * graph.normals_, 4, space, outAcc, rowAdjoints);
+                        EvaluateJacobianPack(plan, normalsBuf->data() + p * graph.normals_, LANES, space, outAcc, rowAdjoints);
                 }
-                SumJacobianSlice(graph.OutputCount(), graph.active_, 4, *outAcc, *rowAdjoints, componentSums, rowRisks);
+                SumJacobianSlice(graph.OutputCount(), graph.active_, LANES, *outAcc, *rowAdjoints, componentSums, rowRisks);
             }
 
+            template <class PackT_>
             void RunJacobianPacks(const PortfolioPlan_& plan,
                                   const PathBatch_& batch,
                                   Random_* random,
                                   Vector_<>* draws,
-                                  std::vector<AAD::Jit::Pack_>* space,
-                                  std::vector<AAD::Jit::Pack_>* normalsBuf,
-                                  std::vector<AAD::Jit::Pack_>* outAcc,
-                                  std::vector<AAD::Jit::Pack_>* rowAdjoints,
+                                  std::vector<PackT_>* space,
+                                  std::vector<PackT_>* normalsBuf,
+                                  std::vector<PackT_>* outAcc,
+                                  std::vector<PackT_>* rowAdjoints,
+                                  std::vector<AAD::Jit::Pack_>* pack4Buf,
                                   Vector_<double>* componentSums,
                                   std::vector<Vector_<double>>* rowRisks) {
+                constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = plan.path_.graph_;
                 std::fill(componentSums->begin(), componentSums->end(), 0.0);
                 for (auto& r : *rowRisks)
                     std::fill(r.begin(), r.end(), 0.0);
                 if (graph.OutputCount() == 1) {
                     (*space)[plan.kernel_.outputSeeds_[0]].fill(1.0);
-                    RunWeightedPacks(plan, batch, random, draws, space, normalsBuf, outAcc, componentSums, &(*rowRisks)[0]);
+                    RunWeightedPacks(plan, batch, random, draws, space, normalsBuf, outAcc, pack4Buf, componentSums, &(*rowRisks)[0]);
                     return;
                 }
                 if (random)
                     random->SkipNormalTo(batch.firstPath_);
-                if (const size_t fullPacks = batch.pathCount_ / 4; fullPacks > 0)
-                    RunJacobianFullPacks(plan, fullPacks, random, draws, space, normalsBuf, outAcc, rowAdjoints, componentSums, rowRisks);
-                if (const size_t tail = batch.pathCount_ % 4; tail > 0) {
+                if (const size_t fullPacks = batch.pathCount_ / LANES; fullPacks > 0)
+                    RunJacobianFullPacks(plan, fullPacks, random, draws, space, normalsBuf, outAcc, rowAdjoints, pack4Buf, componentSums, rowRisks);
+                if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
                     ZeroPackBuffer(outAcc);
                     ZeroPackBuffer(rowAdjoints);
                     FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
@@ -3871,21 +3904,20 @@ namespace Dal::Script {
                     }
                 }
             }
-        } // namespace
 
-        bool TryJitPortfolioWeightedBatches(
-            const JitPortfolioSelection_& sel,
-            const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume) {
-            using namespace AAD::Jit;
-            try {
-                const auto plan = BuildPortfolioPlan(sel);
+            template <class PackT_>
+            void RunPortfolioWeightedTyped(
+                const JitPortfolioSelection_& sel,
+                const PortfolioPlan_& plan,
+                const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume) {
                 const auto& graph = plan.path_.graph_;
                 const auto& sim = plan.rep_->Simulation();
                 auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
                 Vector_<> draws(graph.normals_);
-                std::vector<AAD::Jit::Pack_> space(plan.kernel_.workspacePacks_);
-                std::vector<AAD::Jit::Pack_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
-                std::vector<AAD::Jit::Pack_> outAcc(graph.OutputCount());
+                std::vector<PackT_> space(plan.kernel_.workspacePacks_);
+                std::vector<PackT_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                std::vector<PackT_> outAcc(graph.OutputCount());
+                std::vector<AAD::Jit::Pack_> pack4Buf;
                 Vector_<double> risks(graph.active_, 0.0);
                 for (size_t i = 0; i < graph.active_; ++i)
                     space[i].fill(plan.inputs_[i]);
@@ -3895,7 +3927,7 @@ namespace Dal::Script {
                     space[plan.kernel_.outputSeeds_[k]].fill(sel.weights_[k]);
                 consume([&](const PathBatch_& batch) {
                     PortfolioWeightedBatchResult_ result(sel.outputs_.size());
-                    RunWeightedPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &result.componentSums_, &risks);
+                    RunWeightedPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &pack4Buf, &result.componentSums_, &risks);
                     double weighted = 0.0;
                     for (size_t k = 0; k < sel.outputs_.size(); ++k) {
                         Admit(std::isfinite(result.componentSums_[k]), "Non-finite portfolio component");
@@ -3915,6 +3947,52 @@ namespace Dal::Script {
                     FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
                     return result;
                 });
+            }
+
+            template <class PackT_>
+            void RunPortfolioJacobianTyped(
+                const JitPortfolioSelection_& sel,
+                const PortfolioPlan_& plan,
+                size_t width,
+                const std::function<void(const std::function<PortfolioJacobianBatchResult_(const PathBatch_&)>&)>& consume) {
+                const auto& graph = plan.path_.graph_;
+                const auto& sim = plan.rep_->Simulation();
+                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                Vector_<> draws(graph.normals_);
+                std::vector<PackT_> space(plan.kernel_.workspacePacks_);
+                std::vector<PackT_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                std::vector<PackT_> outAcc(graph.OutputCount());
+                std::vector<PackT_> rowAdjoints(graph.OutputCount() * graph.active_);
+                std::vector<AAD::Jit::Pack_> pack4Buf;
+                std::vector<Vector_<double>> rowRisks(graph.OutputCount(), Vector_<double>(graph.active_, 0.0));
+                for (size_t i = 0; i < graph.active_; ++i)
+                    space[i].fill(plan.inputs_[i]);
+                plan.kernel_.BindPassiveParams(space.data(), plan.path_.passiveValues_);
+                plan.kernel_.Prepare(space.data());
+                plan.kernel_.ClearSeeds(space.data());
+                consume([&](const PathBatch_& batch) {
+                    PortfolioJacobianBatchResult_ result(sel.outputs_.size());
+                    RunJacobianPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &rowAdjoints, &pack4Buf,
+                                     &result.componentSums_, &rowRisks);
+                    for (const double c : result.componentSums_)
+                        Admit(std::isfinite(c), "Non-finite portfolio component");
+                    BuildJacobianResultMatrices(sel, plan, width, rowRisks, &result);
+                    FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
+                    return result;
+                });
+            }
+        } // namespace
+
+        bool TryJitPortfolioWeightedBatches(
+            const JitPortfolioSelection_& sel,
+            const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume) {
+            using namespace AAD::Jit;
+            try {
+                const auto plan = BuildPortfolioPlan(sel);
+                if (plan.kernel_.lanes_ == 8)
+                    RunPortfolioWeightedTyped<AAD::Jit::Pack512_>(sel, plan, consume);
+                else
+                    RunPortfolioWeightedTyped<AAD::Jit::Pack_>(sel, plan, consume);
                 return true;
             } catch (const Unsupported_&) {
                 return false;
@@ -3928,30 +4006,10 @@ namespace Dal::Script {
             using namespace AAD::Jit;
             try {
                 const auto plan = BuildPortfolioPlan(sel);
-                const auto& graph = plan.path_.graph_;
-                const auto& sim = plan.rep_->Simulation();
-                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
-                Vector_<> draws(graph.normals_);
-                std::vector<AAD::Jit::Pack_> space(plan.kernel_.workspacePacks_);
-                std::vector<AAD::Jit::Pack_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
-                std::vector<AAD::Jit::Pack_> outAcc(graph.OutputCount());
-                std::vector<AAD::Jit::Pack_> rowAdjoints(graph.OutputCount() * graph.active_);
-                std::vector<Vector_<double>> rowRisks(graph.OutputCount(), Vector_<double>(graph.active_, 0.0));
-                for (size_t i = 0; i < graph.active_; ++i)
-                    space[i].fill(plan.inputs_[i]);
-                plan.kernel_.BindPassiveParams(space.data(), plan.path_.passiveValues_);
-                plan.kernel_.Prepare(space.data());
-                plan.kernel_.ClearSeeds(space.data());
-                consume([&](const PathBatch_& batch) {
-                    PortfolioJacobianBatchResult_ result(sel.outputs_.size());
-                    RunJacobianPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &rowAdjoints, &result.componentSums_,
-                                     &rowRisks);
-                    for (const double c : result.componentSums_)
-                        Admit(std::isfinite(c), "Non-finite portfolio component");
-                    BuildJacobianResultMatrices(sel, plan, width, rowRisks, &result);
-                    FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
-                    return result;
-                });
+                if (plan.kernel_.lanes_ == 8)
+                    RunPortfolioJacobianTyped<AAD::Jit::Pack512_>(sel, plan, width, consume);
+                else
+                    RunPortfolioJacobianTyped<AAD::Jit::Pack_>(sel, plan, width, consume);
                 return true;
             } catch (const Unsupported_&) {
                 return false;
