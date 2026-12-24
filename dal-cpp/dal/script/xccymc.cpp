@@ -396,6 +396,19 @@ namespace Dal {
             }
         }
 
+        void MarkXccyScopeInputs(const Vector_<>& probeCoeffs,
+                                 size_t dim,
+                                 AAD::Jit::RecordScope_* scope,
+                                 Vector_<AAD::Jit::RecordNumber_>* recCoeffs,
+                                 Vector_<AAD::Jit::RecordNumber_>* recNormals) {
+            recCoeffs->Resize(probeCoeffs.size());
+            for (size_t i = 0; i < probeCoeffs.size(); ++i)
+                (*recCoeffs)[i] = scope->MarkInput(probeCoeffs[i]);
+            recNormals->Resize(dim);
+            for (size_t d = 0; d < dim; ++d)
+                (*recNormals)[d] = scope->MarkInputNoDiff(0.0);
+        }
+
         std::shared_ptr<const XccyMcInternal::CompiledXccyKernel_> BuildCompiledXccyKernel(const Script::PreparedXccyScript_& zero,
                                                                                            const Script::PreparedXccyScript_& unit,
                                                                                            const Handle_<XccyGaussianModelData_>& model,
@@ -414,12 +427,8 @@ namespace Dal {
             ExtractModelCoefficients(lowProv.Model(), rateSpecs, &probeCoeffs);
 
             AAD::Jit::RecordScope_ scope;
-            Vector_<AAD::Jit::RecordNumber_> recCoeffs(probeCoeffs.size());
-            for (size_t i = 0; i < probeCoeffs.size(); ++i)
-                recCoeffs[i] = scope.MarkInput(probeCoeffs[i]);
-            Vector_<AAD::Jit::RecordNumber_> recNormals(dim);
-            for (size_t d = 0; d < dim; ++d)
-                recNormals[d] = scope.MarkInputNoDiff(0.0);
+            Vector_<AAD::Jit::RecordNumber_> recCoeffs, recNormals;
+            MarkXccyScopeInputs(probeCoeffs, dim, &scope, &recCoeffs, &recNormals);
 
             size_t cursor = 0;
             const auto states = RecordGaussianStates(lowProv.Model(), recCoeffs, recNormals, &cursor);
