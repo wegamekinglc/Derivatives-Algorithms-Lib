@@ -4494,18 +4494,11 @@ namespace Dal::AAD::Jit {
                 hasPrepare_ = true;
                 const auto first = graph.Inputs();
                 endbr64();
-                push(rbx);
-#ifdef _WIN32
-                mov(rbx, rcx);
-#else
-                mov(rbx, rdi);
-#endif
+                EmitSpacePrologue();
                 size_t ymm0Node = NO_OPERAND;
                 for (auto i : plan.market_)
                     Forward(i, graph.nodes_[i - first], graph, plan, &ymm0Node, false);
-                vzeroupper();
-                pop(rbx);
-                ret();
+                EmitSpaceEpilogue();
             }
 
             static bool UseSharedLoopReverse(const Graph_& raw, const Graph_& graph) {
