@@ -1001,7 +1001,7 @@ namespace Dal::AAD::Jit {
         }
 
         // A one-ulp change in the arithmetic feeding a hard comparison can switch the entire payoff.
-        // Follow inline arithmetic and selections, including identities such as x + 0 and x ^ 1.
+        // Follow arithmetic through function arguments and selections, including identities such as x + 0 and x ^ 1.
         std::vector<bool> ComparisonArithmetic(const Graph_& g, bool forwardOnly) {
             if (!forwardOnly)
                 return {};
@@ -1011,7 +1011,7 @@ namespace Dal::AAD::Jit {
                 const auto& node = g.nodes_[i - first];
                 const auto op = node.op_;
                 const bool arithmetic = op == Op_::ADD || op == Op_::SUB || op == Op_::MUL || op == Op_::DIV || op == Op_::POW ||
-                                        IsInlineUnaryOp(op) || IsExtremumOp(op) || op == Op_::SELECT;
+                                        OpArity(op) == Arity_::UNARY || IsExtremumOp(op) || op == Op_::SELECT;
                 if (!IsCmpOp(op) && !(compared[i] && arithmetic))
                     continue;
                 for (const auto arg : {node.left_, node.right_, node.third_})
