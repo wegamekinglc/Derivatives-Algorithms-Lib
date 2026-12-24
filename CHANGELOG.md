@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-24
+
+- Set [script payment lags](docs/methodology/script_engine.md#payment-lag)
+  from event dates or schedule boundaries with calendar days, business days,
+  named holiday centers and business-day adjustments.
+
 ## 2026-12-22
 
 - [Automatic smoothing for scripted AAD](docs/methodology/script_engine.md#automatic-smoothing)

@@ -10,6 +10,7 @@ before simulation or valuation. The implementation lives in `dal-cpp/dal/script/
 - [Parser and AST](#parser-and-ast)
 - [Vectors and Bounded Loops](#vectors-and-bounded-loops)
 - [Events and Schedules](#events-and-schedules)
+  - [Payment lag](#payment-lag)
 - [Public C++ Settings](#public-c-settings)
 - [Historical Fixing Preparation](#historical-fixing-preparation)
 - [Core Double/Tree Fixing Valuation](#core-doubletree-fixing-valuation)
@@ -99,9 +100,9 @@ alphabetic token becomes either a `NodeVar_` (looked up in the
 preprocessor's constant-variable map and promoted to `NodeConstVar_` if it
 resolves there), or a vector name in a vector operation. Statements include
 scalar assignments (`=`, `NodeAssign_`), vector-entry assignments
-(`NodeVectorAssign_`), `APPEND` (`NodeVectorAppend_`), pays clauses (`PAYS`,
-`NodePays_`; an optional `ON <YYYY-MM-DD>` suffix delays settlement to that
-date), `FOR/END` blocks (expanded into `NodeCollect_`), and
+(`NodeVectorAssign_`), `APPEND` (`NodeVectorAppend_`), payments (`PAYS`,
+`NodePays_`, with an optional [payment date or lag](#payment-lag)),
+`FOR/END` blocks (expanded into `NodeCollect_`), and
 `IF/THEN/ELSE/END` blocks (`NodeIf_`, with
 `firstElse_` indexing the else-branch within `arguments_`), or early-exercise
 clauses (`EXERCISE <value> [IF <condition>]`, `NodeExercise_`, at most one per
@@ -364,6 +365,44 @@ virtual replaces `PeriodBegin` / `PeriodEnd` placeholders for each period of a
 recurring schedule, producing one dated event description per period. The parser
 and event layer see only the expanded, dated descriptions — they know nothing
 about schedules.
+
+### Payment lag
+
+`PAYS` determines the amount on the event date. Omit `ON` to pay that day,
+or specify a settlement date or a lag. Each line below is a separate example.
+
+```text
+pay PAYS amount ON 2023-08-01
+pay PAYS amount ON T+2BD
+pay PAYS amount ON 5D BIZRULE: ModifiedFollowing
+pay PAYS amount ON PeriodEnd + 2BD CALENDAR: CN.SSE
+```
+
+`T` is the date of this event, even when valuing it later. A lag counts
+from the day after its anchor. Use a nonnegative integer followed by `BD`
+for business days or `D` (also `CD`) for calendar days. `T+2` and `2BD`
+both mean `T+2BD`. For a Friday event with the default Monday–Friday
+calendar, `T+2BD` pays on Tuesday and `T+2D` pays on Sunday.
+
+A literal `YYYY-MM-DD` or an expanded `PeriodBegin` or `PeriodEnd` can
+also anchor a lag. Include the unit after these anchors. For example, on
+a `FIXING: BEGIN` schedule, `T+2BD` counts from the period start and
+`PeriodEnd + 2BD` counts from the period end.
+
+The `ON` clause accepts two optional fields in either order, once each.
+Payment settings are independent of the schedule's adjustment settings.
+
+- `CALENDAR:` selects one [holiday center](dates.md#holiday-centers-and-business-days)
+  such as `CN.SSE`, `CN.IB` or `TARGET`. Its holidays and working weekends
+  apply to business-day counting and rolling.
+- `BIZRULE:` adjusts the result **after** adding the lag. Choices are
+  `Unadjusted` (default), `Following`, `ModifiedFollowing` and `Preceding`.
+  A zero lag leaves the anchor unchanged unless a roll is requested.
+
+The parser resolves each payment date once after macro and schedule
+expansion. The lag must be literal at that point. A final date before
+the event fails validation. The [discounting and settlement rules](#retained-observations-and-payment-dates)
+are the same as for a fixed payment date.
 
 ### Variable Indexing and the Payoff Slot
 
@@ -703,7 +742,7 @@ at the fixing sample. A known fixing of 80 paid at time `T` under a constant
 rate `r` contributes `80 * exp(-r*T)`. Even with no future FIX, future events
 retain their timeline and numeraire requests.
 
-`PAYS expr ON <date>` delays settlement past the event: preparation requests
+When a [payment date or lag](#payment-lag) delays settlement, preparation requests
 the discount factor `P(t_event, t_payment)` as an extra maturity in the paying
 event's `SampleDef_::discountMats_`, the model fills `Sample_::discounts_`
 (BS and correlated BS from their flat rate, GSR and hybrid rate components
@@ -728,8 +767,7 @@ discount risk through March 31 and no exposure to a fresh spot forecast.
 Historical replay preserves derivatives with respect to script constants.
 Models without discount-factor support fail
 preparation with `UnsupportedDelayedPayment` (GSR-SLV rate components and
-legacy unprepared products). There is no payment-calendar adjustment,
-business-day rolling, or currency conversion on the payment date.
+legacy unprepared products). A payment lag does not convert currencies.
 
 Model-aware exact and fuzzy preparation retain future branches in the AST and
 compiled streams, skipping domain analysis and constant-condition pruning.
