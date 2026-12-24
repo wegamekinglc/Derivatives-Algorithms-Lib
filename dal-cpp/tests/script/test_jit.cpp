@@ -1306,6 +1306,57 @@ TEST(ScriptJitTest, TestHardBranchAppendRoundingRepeated) {
     check("LOG(EXP(((SPOT() + 2) * 0.1 - 0.3) * 16))", "x > 0", 14.0);
 }
 
+TEST(ScriptJitTest, TestHardBranchAppendLoopRoundingOutput) {
+    const auto model = ConstantSpot(1.0);
+    const String_ gap = "(SPOT() + 99) * 0.1 - 10";
+    const String_ nested = "LOG(EXP(" + gap + "))";
+    const String_ branch = "IF x > y THEN APPEND(v, 7) ELSE APPEND(v, 2) END";
+    const auto check = [&](int days, const String_& x, const String_& y, const String_& append, double expected) {
+        SCOPED_TRACE(::testing::Message() << days << " days, x=" << x.c_str() << ", y=" << y.c_str());
+        Cases::ProductEvents_ events;
+        for (int d = 1; d < days; ++d)
+            events.Add(d, "x = " + x);
+        events.Add(days, "y = " + y + " " + append + " pay PAYS SUM(v)");
+        CheckHardAppend({"loop_output", events.dates_, events.events_}, model, 5, expected);
+    };
+    // The same expression is evaluated inline on the final date and in a loop only above 64 dates.
+    check(64, gap, gap, branch, 2.0);
+    check(65, gap, gap, branch, 2.0);
+    check(65, "(SPOT() + 109) * 0.1 - 10", gap, branch, 7.0);
+    check(65, gap, gap, branch, 2.0);
+    check(65, nested, nested, branch, 2.0);
+    check(65, gap, gap, "FOR(i, 0, 2) " + branch + " END", 4.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendLoopRoundingInputs) {
+    const auto check = [](const String_& initial, const String_& step) {
+        SCOPED_TRACE(initial.c_str());
+        Cases::ProductEvents_ events;
+        events.Add(1, "hit = 0 " + initial);
+        for (int d = 2; d <= 65; ++d)
+            events.Add(d, step);
+        events.Add(66, "IF hit > 0 THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+        CheckHardAppend({"loop_inputs", events.dates_, events.events_}, ConstantSpot(1.0), 5, 2.0);
+    };
+    // Only the first iteration reads the initial x. Later iterations must also see rounded carry values.
+    check("x = (SPOT() + 99) * 0.1 - 10", "IF x > 0 THEN hit = 1 END x = SPOT() - 1");
+    check("x = (SPOT() + 2) / 10", "IF x > 0.3 THEN hit = 1 END x = SPOT() - 1");
+    check("x = SPOT() - 1", "IF x > 0 THEN hit = 1 END x = (SPOT() + 99) * 0.1 - 10");
+    check("x = SPOT() - 1 lag = x", "IF lag > 0 THEN hit = 1 END lag = x x = (SPOT() + 99) * 0.1 - 10");
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendLoopRoundingSharedBody) {
+    Cases::ProductEvents_ events;
+    const String_ step = "x = (SPOT() + 99) * 0.1 - 10 y = (SPOT() + 9) * 0.1 - 1";
+    for (int d = 1; d <= 32; ++d)
+        events.Add(d, step);
+    events.Add(33, "IF x > 0 THEN APPEND(v, 7) ELSE APPEND(v, 2) END");
+    for (int d = 34; d <= 65; ++d)
+        events.Add(d, step);
+    events.Add(66, "IF y > 0 THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+    CheckHardAppend({"shared_body", events.dates_, events.events_}, ConstantSpot(1.0), 5, 4.0);
+}
+
 TEST(ScriptJitTest, TestHardBranchAppendRoundingScalarBranches) {
     const Script::ScriptProductData_ product("scalar_rounding", {Cell_(TODAY.AddDays(1))},
                                              {"APPEND(v, 1) x = (SPOT() + 9) * 0.1 IF x > 1 THEN a = 7 ELSE a = 2 END "
