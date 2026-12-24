@@ -563,13 +563,12 @@ namespace Dal::Script {
                         features_.push_back(ResolveFeature(def, state));
                 }
 
-                void MergeHardBranchVars(Scalar_ cond, const State_& yes, State_* state) const {
-                    Admit(yes.vecCount_ == state->vecCount_ && yes.vectors_.size() == state->vectors_.size(), "Conditional JIT vector append");
-                    for (size_t v = 0; v < yes.vectors_.size(); ++v)
-                        Admit(yes.vectors_[v].size() == state->vectors_[v].size(), "Conditional JIT vector append");
-                    for (size_t k = 0; k < state->vars_.size(); ++k)
-                        if (yes.vars_[k].slot_ != state->vars_[k].slot_)
-                            state->vars_[k] = Select(cond, yes.vars_[k], state->vars_[k]);
+                void MergeHardBranchValues(Scalar_ cond, const Values_& yes, size_t first, Values_* values) const {
+                    for (size_t k = first; k < values->size(); ++k) {
+                        auto& value = (*values)[k];
+                        if (yes[k].slot_ != value.slot_)
+                            value = Select(cond, yes[k], value);
+                    }
                 }
 
                 size_t HardBranch(size_t pc, bool hasElse, State_* state, size_t depth) {
@@ -579,11 +578,20 @@ namespace Dal::Script {
                     const size_t end = hasElse ? static_cast<size_t>(ops_[pc + 2]) : middle;
                     const size_t bodyStart = pc + (hasElse ? 3U : 2U);
                     Admit(bodyStart <= middle && middle <= end && end <= ops_.size(), "Unsupported branch layout");
+                    // Both arms share the incoming prefix. Only entries appended in this branch need selection.
+                    std::vector<size_t> prefixSizes(state->vectors_.size());
+                    for (size_t v = 0; v < prefixSizes.size(); ++v)
+                        prefixSizes[v] = state->vectors_[v].size();
                     auto yes = *state;
                     Lower(bodyStart, middle, &yes, depth + 1);
                     if (hasElse)
                         Lower(middle, end, state, depth + 1);
-                    MergeHardBranchVars(cond, yes, state);
+                    Admit(yes.vecCount_ == state->vecCount_ && yes.vectors_.size() == state->vectors_.size(), "Conditional JIT vector append");
+                    for (size_t v = 0; v < yes.vectors_.size(); ++v) {
+                        Admit(yes.vectors_[v].size() == state->vectors_[v].size(), "Conditional JIT vector append");
+                        MergeHardBranchValues(cond, yes.vectors_[v], prefixSizes[v], &state->vectors_[v]);
+                    }
+                    MergeHardBranchValues(cond, yes.vars_, 0, &state->vars_);
                     return end;
                 }
 
