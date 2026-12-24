@@ -48,6 +48,40 @@ TEST(ScriptObservationAllocationTest, TestProbeCountsTemporaryAllocations) {
     ASSERT_EQ(measured.allocationRequests_, 2u);
 }
 
+TEST(ScriptObservationAllocationTest, TestDenseInputLimitsTokenBufferGrowth) {
+    if (Probe::MSVC_CHECKED_ITERATORS)
+        GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";
+
+    Dal::String_ input;
+    for (int i = 0; i < 512; ++i)
+        input += "x=1 ";
+    Probe::Reset_();
+    Probe::Measurement_ measurement;
+    const auto tokens = Dal::Script::Lex(input);
+    const auto measured = measurement.Finish_();
+    ASSERT_EQ(tokens.size(), 1536u);
+    ASSERT_TRUE(measured.balanced_);
+    ASSERT_FALSE(measured.failedClosed_);
+    ASSERT_LE(measured.allocationRequests_, 3u);
+}
+
+TEST(ScriptObservationAllocationTest, TestDatesDoNotCauseTwoConsecutiveTokenBufferGrowths) {
+    if (Probe::MSVC_CHECKED_ITERATORS)
+        GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";
+
+    const Dal::String_ examples[] = {"pay PAYS FIX(EQ[AAPL], 2026-09-10) ON 2026-09-15", "pay PAYS DCF(ACT365F, 2026-06-11, 2026-09-11)"};
+    for (const auto& text : examples) {
+        Probe::Reset_();
+        Probe::Measurement_ measurement;
+        const auto tokens = Dal::Script::Lex(text);
+        const auto measured = measurement.Finish_();
+        ASSERT_EQ(tokens.size(), 18u);
+        ASSERT_TRUE(measured.balanced_);
+        ASSERT_FALSE(measured.failedClosed_);
+        ASSERT_LE(measured.allocationRequests_, 2u);
+    }
+}
+
 TEST(ScriptObservationAllocationTest, TestRepeatedBarrierBatchesNodeAllocations) {
     if (Probe::MSVC_CHECKED_ITERATORS)
         GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";
@@ -68,6 +102,30 @@ TEST(ScriptObservationAllocationTest, TestRepeatedBarrierBatchesNodeAllocations)
     ASSERT_FALSE(measured.failedClosed_);
     // One node block, one event vector and four child lists.
     ASSERT_LE(measured.allocationRequests_, 6u);
+}
+
+TEST(ScriptObservationAllocationTest, TestAlternatingEventsReuseBothTemplates) {
+    if (Probe::MSVC_CHECKED_ITERATORS)
+        GTEST_SKIP() << "MSVC checked iterators add STL bookkeeping allocations";
+
+    Dal::Script::Parser_ parser;
+    const Dal::String_ events[] = {"pay PAYS MAX(SPOT() - 120, 0)", "pay PAYS MAX(SPOT() - 121, 0)"};
+    Vector_<Dal::Script::SourceOrigin_> origins{{0, 1, Date_(2027, 1, 4)}};
+    for (int i = 0; i < 4; ++i)
+        ASSERT_EQ(parser.Parse(events[i % 2], origins).size(), 1u);
+
+    for (const auto& text : events) {
+        ++origins.front().row_;
+        Probe::Reset_();
+        Probe::Measurement_ measurement;
+        const auto event = parser.Parse(text, origins);
+        const auto measured = measurement.Finish_();
+        ASSERT_EQ(event.size(), 1u);
+        ASSERT_TRUE(measured.balanced_);
+        ASSERT_FALSE(measured.failedClosed_);
+        // One block of nodes, one event and the PAYS, MAX and subtraction child lists.
+        ASSERT_LE(measured.allocationRequests_, 5u);
+    }
 }
 
 TEST(ScriptObservationAllocationTest, TestExactAndFuzzyRepeatedPathsAllocateNothing) {

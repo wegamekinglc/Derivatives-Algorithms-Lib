@@ -6,8 +6,10 @@
 #include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <string_view>
+#include <type_traits>
 #include <typeinfo>
 
 #include <dal/platform/platform.hpp>
@@ -29,6 +31,12 @@
 
 namespace Dal::Script {
     namespace {
+        bool IsIndex(const Detail::TokenView_& token) { return token.index_; }
+        bool IsIndex(const Token_& token) { return std::holds_alternative<IndexLiteral_>(token.value_); }
+
+        String_ CopyText(const Detail::TokenView_& token) { return token.Copy(); }
+        String_ CopyText(const Token_& token) { return token.Text(); }
+
         struct BuiltinFunction_ {
             Detail::ScriptText_ name_;
             Expression_ (*factory_)();
@@ -52,6 +60,8 @@ namespace Dal::Script {
 
         bool IsReserved(Detail::ScriptText_ name) {
             switch (name.size()) {
+            case 1:
+                return false;
             case 2:
                 return IsOneOf(name, "IF", "OR", "ON");
             case 3:
@@ -61,6 +71,19 @@ namespace Dal::Script {
             default:
                 return IsOneOf(name, "APPEND", "AVERAGE", "EXERCISE");
             }
+        }
+
+        template <class TokenType_> void RequireVariableName(const TokenType_& token) {
+            const Detail::ScriptText_ name = token.Text();
+            const char first = name.empty() ? 0 : name[0];
+            REQUIRE2((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z'), "Variable name " + CopyText(token) + " is invalid",
+                     ScriptError_);
+            if (!IsReserved(name))
+                return;
+            REQUIRE2(name != "FIX", "ReservedIdentifier: FIX is a function; rename the variable; " + token.source_.Describe(), ScriptError_);
+            REQUIRE2(name != "EXERCISE", "ReservedIdentifier: EXERCISE is a statement; rename the variable; " + token.source_.Describe(),
+                     ScriptError_);
+            THROW2("Variable name " + CopyText(token) + " is conflicted with an existing key word", ScriptError_);
         }
 
         // Downstream evaluators only read the first two operands of a flat extremum
@@ -78,42 +101,46 @@ namespace Dal::Script {
         }
     } // namespace
 
-    Parser_::Parentheses_::Parentheses_(const Vector_<Detail::TokenView_>& tokens) : begin_(tokens.begin()), close_(tokens.size()) {
+    void Parser_::Parentheses_::Build() {
+        close_.Resize(size_);
         // Scan backwards, using the slots of closing tokens as a stack of unmatched closers.
-        size_t next = tokens.size();
-        for (size_t i = tokens.size(); i-- > 0;) {
-            const char c = tokens[i].Text()[0];
+        size_t next = size_;
+        for (size_t i = size_; i-- > 0;) {
+            const char c = begin_[i].Text()[0];
             if (c == ')') {
                 close_[i] = next;
                 next = i;
             } else if (c == '(') {
                 close_[i] = next;
-                if (next != tokens.size())
+                if (next != size_)
                     next = close_[next];
             }
         }
     }
 
-    Parser_::TokIt_ Parser_::FindMatch(TokIt_ cur, const TokIt_& end) const {
-        if (parentheses_) {
-            const auto& pairs = *parentheses_;
-            const auto close = pairs.begin_ + pairs.close_[cur - pairs.begin_];
-            if (close < end)
+    template <class TokIt_> TokIt_ Parser_::FindMatch(TokIt_ cur, const TokIt_& end) {
+        if constexpr (std::is_same_v<TokIt_, ViewIt_>) {
+            if (parentheses_) {
+                auto& pairs = *parentheses_;
+                if (pairs.close_.empty())
+                    pairs.Build();
+                const auto close = pairs.begin_ + pairs.close_[cur - pairs.begin_];
+                REQUIRE2(close < end, "opening ( has no matching closing )", ScriptError_);
                 return close;
-        } else {
-            size_t depth = 1;
-            while (++cur != end) {
-                const char c = cur->Text()[0];
-                if (c == '(')
-                    ++depth;
-                else if (c == ')' && --depth == 0)
-                    return cur;
             }
+        }
+        size_t depth = 1;
+        while (++cur != end) {
+            const char c = cur->Text()[0];
+            if (c == '(')
+                ++depth;
+            else if (c == ')' && --depth == 0)
+                return cur;
         }
         THROW2("opening ( has no matching closing )", ScriptError_);
     }
 
-    Expression_ Parser_::ParseExpr(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseExpr(TokIt_& cur, const TokIt_& end) {
         auto lhs = ParseExprL2(cur, end);
         while (cur != end && (cur->Text()[0] == '+' || cur->Text()[0] == '-')) {
             char op = cur->Text()[0];
@@ -125,7 +152,7 @@ namespace Dal::Script {
         return lhs;
     }
 
-    Expression_ Parser_::ParseExprL2(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseExprL2(TokIt_& cur, const TokIt_& end) {
         auto lhs = ParseExprL3(cur, end);
         while (cur != end && (cur->Text()[0] == '*' || cur->Text()[0] == '/')) {
             char op = cur->Text()[0];
@@ -137,7 +164,7 @@ namespace Dal::Script {
         return lhs;
     }
 
-    Expression_ Parser_::ParseExprL3(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseExprL3(TokIt_& cur, const TokIt_& end) {
         auto lhs = ParseExprL4(cur, end);
         while (cur != end && cur->Text()[0] == '^') {
             ++cur;
@@ -148,7 +175,7 @@ namespace Dal::Script {
         return lhs;
     }
 
-    Expression_ Parser_::ParseExprL4(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseExprL4(TokIt_& cur, const TokIt_& end) {
         if (cur != end && (cur->Text()[0] == '+' || cur->Text()[0] == '-')) {
             char op = cur->Text()[0];
             ++cur;
@@ -159,14 +186,14 @@ namespace Dal::Script {
             top->arguments_[0] = std::move(rhs);
             return top;
         }
-        return ParseParentheses<&Parser_::ParseExpr, &Parser_::ParseVarConstFunc>(cur, end);
+        return ParseParentheses<TokIt_, &Parser_::ParseExpr, &Parser_::ParseVarConstFunc>(cur, end);
     }
 
-    Expression_ Parser_::ParseVarConstFunc(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseVarConstFunc(TokIt_& cur, const TokIt_& end) {
         REQUIRE2(cur != end, "unexpected end of expression", ScriptError_);
-        if (cur->index_)
+        if (IsIndex(*cur))
             return ParseVectorEntry(cur);
-        const auto name = cur->Text();
+        const Detail::ScriptText_ name = cur->Text();
         if (name[0] == '.' || (name[0] >= '0' && name[0] <= '9'))
             return ParseConst(cur);
         if (name == "SPOT") {
@@ -183,7 +210,7 @@ namespace Dal::Script {
             ++cur;
             return MakeNode<NodeConst_>(ParseDCF(cur, end));
         }
-        if (end - cur >= 4 && cur[1].Text() == "(" && cur[3].Text() == ")" && !cur[2].index_ &&
+        if (end - cur >= 4 && cur[1].Text() == "(" && cur[3].Text() == ")" && !IsIndex(cur[2]) &&
             (name == "SUM" || name == "AVERAGE" || name == "MIN" || name == "MAX"))
             return ParseVectorReduction(cur, end);
 
@@ -200,25 +227,32 @@ namespace Dal::Script {
         return top;
     }
 
-    Expression_ Parser_::ParseConst(TokIt_& cur) {
-        const auto text = cur->Text();
-        const double value = text.size() == 1 && text[0] != '.' ? text[0] - '0' : String::ToDouble(cur->Copy());
+    template <class TokIt_> Expression_ Parser_::ParseConst(TokIt_& cur) {
+        const Detail::ScriptText_ text = cur->Text();
+        double value;
+        if (text.size() == 1 && text[0] != '.') {
+            value = text[0] - '0';
+        } else {
+            // Unsigned integers fitting 32 bits are exact in double. Keep stod's range and syntax checks otherwise.
+            uint32_t integer;
+            const auto end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, integer);
+            value = parsed.ec == std::errc{} && parsed.ptr == end ? static_cast<double>(integer) : String::ToDouble(CopyText(*cur));
+        }
         ++cur;
         return MakeNode<NodeConst_>(value);
     }
 
-    Expression_ Parser_::ParseVar(TokIt_& cur) {
-        if (cur->index_)
+    template <class TokIt_> Expression_ Parser_::ParseVar(TokIt_& cur) {
+        if (IsIndex(*cur))
             return ParseVectorEntry(cur);
-        auto name = cur->Copy();
-        const char first = name[0];
-        REQUIRE2((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z'), "Variable name " + name + " is invalid", ScriptError_);
-        if (IsReserved(name)) {
-            REQUIRE2(name != "FIX", "ReservedIdentifier: FIX is a function; rename the variable; " + cur->source_.Describe(), ScriptError_);
-            REQUIRE2(name != "EXERCISE", "ReservedIdentifier: EXERCISE is a statement; rename the variable; " + cur->source_.Describe(),
-                     ScriptError_);
-            THROW2("Variable name " + name + " is conflicted with an existing key word", ScriptError_);
+        RequireVariableName(*cur);
+        if (constVariables_.empty() && numericVectors_.empty() && loopIndices_.empty()) {
+            auto variable = MakeNode<NodeVar_>(CopyText(*cur));
+            ++cur;
+            return variable;
         }
+        auto name = CopyText(*cur);
         REQUIRE2(!numericVectors_.count(name), "ImmutableVector: predefined vector requires indexed access; " + cur->source_.Describe(),
                  ScriptError_);
         Expression_ top;
@@ -264,8 +298,9 @@ namespace Dal::Script {
         return std::isfinite(value) && value >= 0.0 && value <= 1000000.0 && std::floor(value) == value;
     }
 
+    template <class TokIt_>
     String_ Parser_::ParseVectorName(TokIt_& cur, const TokIt_& end, const SourceLocation_& source, const String_& operation) {
-        const auto name = cur != end && !cur->index_ ? cur->Copy() : String_();
+        const auto name = cur != end && !IsIndex(*cur) ? CopyText(*cur) : String_();
         REQUIRE2(IsVectorIdentifier(name) && !IsReserved(name), operation + ": expected a vector name; " + source.Describe(), ScriptError_);
         REQUIRE2(!loopIndices_.count(name), "InvalidFor: loop index cannot name a vector; " + source.Describe(), ScriptError_);
         REQUIRE2(!constVariables_.count(name), operation + ": scalar constant is not a vector; " + source.Describe(), ScriptError_);
@@ -273,8 +308,8 @@ namespace Dal::Script {
         return name;
     }
 
-    Expression_ Parser_::ParseVectorEntry(TokIt_& cur) {
-        const auto raw = cur->Text();
+    template <class TokIt_> Expression_ Parser_::ParseVectorEntry(TokIt_& cur) {
+        const Detail::ScriptText_ raw = cur->Text();
         const auto& source = cur->source_;
         const auto open = raw.find('[');
         const auto close = raw.find(']');
@@ -299,8 +334,8 @@ namespace Dal::Script {
         return MakeNode<NodeVectorEntry_>(std::move(name), entry, source);
     }
 
-    Expression_ Parser_::ParseVectorReduction(TokIt_& cur, const TokIt_& end) {
-        const auto function = cur->Text();
+    template <class TokIt_> Expression_ Parser_::ParseVectorReduction(TokIt_& cur, const TokIt_& end) {
+        const Detail::ScriptText_ function = cur->Text();
         const auto source = cur->source_;
         ++cur;
         REQUIRE2(cur != end && cur->Text() == "(", "InvalidVectorReduction: expected '('; " + source.Describe(), ScriptError_);
@@ -319,7 +354,7 @@ namespace Dal::Script {
         return MakeNode<NodeVectorReduce_>(name, kind, source);
     }
 
-    Statement_ Parser_::ParseVectorAppend(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Statement_ Parser_::ParseVectorAppend(TokIt_& cur, const TokIt_& end) {
         const auto source = cur->source_;
         ++cur;
         REQUIRE2(cur != end && cur->Text() == "(", "InvalidVectorAppend: expected '('; " + source.Describe(), ScriptError_);
@@ -338,7 +373,7 @@ namespace Dal::Script {
         return append;
     }
 
-    int Parser_::ParseForBound(TokIt_& cur, const TokIt_& end, const String_& context) {
+    template <class TokIt_> int Parser_::ParseForBound(TokIt_& cur, const TokIt_& end, const String_& context) {
         REQUIRE2(cur != end, "InvalidFor: missing loop bound" + context, ScriptError_);
         int sign = 1;
         if (cur->Text() == "-" || cur->Text() == "+") {
@@ -346,7 +381,7 @@ namespace Dal::Script {
             ++cur;
         }
         REQUIRE2(cur != end, "InvalidFor: missing loop bound" + context, ScriptError_);
-        const auto bound = NumericConstant(cur->Copy());
+        const auto bound = NumericConstant(CopyText(*cur));
         REQUIRE2(bound, "InvalidFor: bound must be an integer constant" + context, ScriptError_);
         ++cur;
         const double value = sign * *bound;
@@ -354,11 +389,11 @@ namespace Dal::Script {
         return static_cast<int>(value);
     }
 
-    Parser_::ForHeader_ Parser_::ParseForHeader(TokIt_& cur, const TokIt_& end, const String_& context) {
+    template <class TokIt_> Parser_::ForHeader_ Parser_::ParseForHeader(TokIt_& cur, const TokIt_& end, const String_& context) {
         ++cur;
         REQUIRE2(cur != end && cur->Text() == "(", "InvalidFor: expected '('" + context, ScriptError_);
         ++cur;
-        const auto indexName = cur != end && !cur->index_ ? cur->Copy() : String_();
+        const auto indexName = cur != end && !IsIndex(*cur) ? CopyText(*cur) : String_();
         REQUIRE2(IsFreshLoopIndex(indexName), "InvalidFor: expected a fresh loop index" + context, ScriptError_);
         ++cur;
         REQUIRE2(cur != end && cur->Text() == ",", "InvalidFor: expected ',' after loop index" + context, ScriptError_);
@@ -373,7 +408,8 @@ namespace Dal::Script {
         return {indexName, first, last};
     }
 
-    Parser_::TokIt_ Parser_::ParseForIteration(TokIt_ body, const TokIt_& end, bool emit, NodeCollect_* collected, const String_& context) {
+    template <class TokIt_>
+    TokIt_ Parser_::ParseForIteration(TokIt_ body, const TokIt_& end, bool emit, NodeCollect_* collected, const String_& context) {
         while (body != end && body->Text() != "END") {
             REQUIRE2(parsedStatements_ < 100000, "InvalidFor: expanded program exceeds 100000 parsed statements" + context, ScriptError_);
             ++parsedStatements_;
@@ -387,7 +423,7 @@ namespace Dal::Script {
         return body;
     }
 
-    Statement_ Parser_::ParseFor(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Statement_ Parser_::ParseFor(TokIt_& cur, const TokIt_& end) {
         const String_ context = "; " + cur->source_.Describe();
         const auto header = ParseForHeader(cur, end, context);
         const TokIt_ bodyStart = cur;
@@ -418,7 +454,7 @@ namespace Dal::Script {
         return collected;
     }
 
-    Statement_ Parser_::ParseIf(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Statement_ Parser_::ParseIf(TokIt_& cur, const TokIt_& end) {
         ++cur;
         REQUIRE2(cur != end, "`if` is not followed by `then`", ScriptError_);
         auto cond = ParseCond(cur, end);
@@ -447,7 +483,7 @@ namespace Dal::Script {
         return top;
     }
 
-    Statement_ Parser_::ParseAssign(TokIt_& cur, const TokIt_& end, Expression_& lhs, bool scalar) {
+    template <class TokIt_> Statement_ Parser_::ParseAssign(TokIt_& cur, const TokIt_& end, Expression_& lhs, bool scalar) {
         const auto source = cur->source_;
         ++cur;
         REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
@@ -459,7 +495,7 @@ namespace Dal::Script {
         return top;
     }
 
-    Statement_ Parser_::ParsePays(TokIt_& cur, const TokIt_& end, Expression_& lhs) {
+    template <class TokIt_> Statement_ Parser_::ParsePays(TokIt_& cur, const TokIt_& end, Expression_& lhs) {
         const auto source = cur->source_;
         hasPays_ = true;
         ++cur;
@@ -475,7 +511,7 @@ namespace Dal::Script {
         return top;
     }
 
-    Expression_ Parser_::ParseCond(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseCond(TokIt_& cur, const TokIt_& end) {
         auto lhs = ParseCondL2(cur, end);
         while (cur != end && cur->Text() == "OR") {
             ++cur;
@@ -486,21 +522,21 @@ namespace Dal::Script {
         return lhs;
     }
 
-    Expression_ Parser_::ParseCondL2(TokIt_& cur, const TokIt_& end) {
-        auto lhs = ParseParentheses<&Parser_::ParseCond, &Parser_::ParseCondElem>(cur, end);
+    template <class TokIt_> Expression_ Parser_::ParseCondL2(TokIt_& cur, const TokIt_& end) {
+        auto lhs = ParseParentheses<TokIt_, &Parser_::ParseCond, &Parser_::ParseCondElem>(cur, end);
         while (cur != end && cur->Text() == "AND") {
             ++cur;
             REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
-            auto rhs = ParseParentheses<&Parser_::ParseCond, &Parser_::ParseCondElem>(cur, end);
+            auto rhs = ParseParentheses<TokIt_, &Parser_::ParseCond, &Parser_::ParseCondElem>(cur, end);
             lhs = MakeBaseBinary<NodeAnd_>(lhs, rhs);
         }
         return lhs;
     }
 
-    Expression_ Parser_::ParseCondElem(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseCondElem(TokIt_& cur, const TokIt_& end) {
         auto lhs = ParseExpr(cur, end);
         REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
-        const auto comparator = cur->Text();
+        const Detail::ScriptText_ comparator = cur->Text();
         ++cur;
         REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
         auto rhs = ParseExpr(cur, end);
@@ -524,16 +560,16 @@ namespace Dal::Script {
             THROW2("elementary condition has no valid comparator", ScriptError_);
     }
 
-    void Parser_::ParseCondOptionals(TokIt_& cur, const TokIt_& end, double& eps) {
+    template <class TokIt_> void Parser_::ParseCondOptionals(TokIt_& cur, const TokIt_& end, double& eps) {
         eps = -1.0;
         while (cur != end && (cur->Text() == ";" || cur->Text() == ":")) {
             ++cur;
             REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
-            eps = String::ToDouble(cur->Copy());
+            eps = String::ToDouble(CopyText(*cur));
             //  a zero width divides by zero in CSpr at the kink; a negative one would
             //  silently read as "unset" against the -1 sentinel
             REQUIRE2(std::isfinite(eps) && eps > 0.0,
-                     "InvalidSmoothing: the ;eps option expects a finite positive width, got '" + cur->Copy() + "'; " + cur->source_.Describe(),
+                     "InvalidSmoothing: the ;eps option expects a finite positive width, got '" + CopyText(*cur) + "'; " + cur->source_.Describe(),
                      ScriptError_);
             ++cur;
         }
@@ -563,7 +599,7 @@ namespace Dal::Script {
         }
     } // namespace
 
-    double Parser_::ParseDCF(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> double Parser_::ParseDCF(TokIt_& cur, const TokIt_& end) {
         // TODO: we assume `DCF` function won't contain another nested function
         REQUIRE2(cur != end && cur->Text()[0] == '(', "missing opening '(' after `DCF`", ScriptError_);
         auto closeIt = FindMatch(cur, end);
@@ -605,14 +641,14 @@ namespace Dal::Script {
         return DayBasis_(day_basis)(ReadScriptDate(start_date), ReadScriptDate(end_date), nullptr);
     }
 
-    Expression_ Parser_::ParseFix(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Expression_ Parser_::ParseFix(TokIt_& cur, const TokIt_& end) {
         const auto functionSource = cur->source_;
         ++cur;
         REQUIRE2(cur != end && cur->Text() == "(",
                  "ReservedIdentifier: FIX is a function; use FIX(index[,date]) or rename the variable; " + functionSource.Describe(), ScriptError_);
         ++cur;
-        REQUIRE2(cur != end && cur->index_, "InvalidIndex: FIX requires an unquoted index literal; " + functionSource.Describe(), ScriptError_);
-        IndexLiteral_ literal{cur->Copy()};
+        REQUIRE2(cur != end && IsIndex(*cur), "InvalidIndex: FIX requires an unquoted index literal; " + functionSource.Describe(), ScriptError_);
+        IndexLiteral_ literal{CopyText(*cur)};
         const auto source = cur->source_;
         Handle_<Index_> index;
         try {
@@ -636,7 +672,7 @@ namespace Dal::Script {
         return node;
     }
 
-    Date_ Parser_::ParseFixingDate(TokIt_& cur, const TokIt_& end, const SourceLocation_& fallback) {
+    template <class TokIt_> Date_ Parser_::ParseFixingDate(TokIt_& cur, const TokIt_& end, const SourceLocation_& fallback) {
         const auto dateSource = cur == end ? fallback : cur->source_;
         String_ date;
         size_t nextOffset = dateSource.offset_;
@@ -682,15 +718,13 @@ namespace Dal::Script {
             return {days, businessDays};
         }
 
-        using PaymentIt_ = Vector_<Detail::TokenView_>::const_iterator;
+        template <class PaymentIt_> bool NextIs(PaymentIt_ cur, PaymentIt_ end, const char* text) { return end - cur >= 2 && cur[1].Text() == text; }
 
-        bool NextIs(PaymentIt_ cur, PaymentIt_ end, const char* text) { return end - cur >= 2 && cur[1].Text() == text; }
-
-        Date_ ReadPaymentLiteral(PaymentIt_ cur, PaymentIt_ end) {
+        template <class PaymentIt_> Date_ ReadPaymentLiteral(PaymentIt_ cur, PaymentIt_ end) {
             REQUIRE(end - cur >= 5 && cur[0].Text().size() == 4 && cur[1].Text() == "-" && cur[2].Text().size() == 2 && cur[3].Text() == "-" &&
                         cur[4].Text().size() == 2 && cur[4].source_.offset_ == cur[0].source_.offset_ + 8,
                     "PAYS expects a contiguous YYYY-MM-DD date literal");
-            return ReadScriptDate(cur[0].Copy() + "-" + cur[2].Copy() + "-" + cur[4].Copy());
+            return ReadScriptDate(CopyText(cur[0]) + "-" + CopyText(cur[2]) + "-" + CopyText(cur[4]));
         }
 
         struct PaymentTerms_ {
@@ -698,7 +732,7 @@ namespace Dal::Script {
             PaymentLag_ lag_;
         };
 
-        PaymentTerms_ ReadPaymentTerms(PaymentIt_* position, PaymentIt_ end, const SourceLocation_& onSource) {
+        template <class PaymentIt_> PaymentTerms_ ReadPaymentTerms(PaymentIt_* position, PaymentIt_ end, const SourceLocation_& onSource) {
             auto& cur = *position;
             const bool fromT = cur->Text() == "T";
             Date_ base;
@@ -717,7 +751,7 @@ namespace Dal::Script {
                 }
             }
             REQUIRE(cur != end, "missing payment lag");
-            const auto lag = ReadPaymentLag(cur->Copy(), fromT);
+            const auto lag = ReadPaymentLag(CopyText(*cur), fromT);
             ++cur;
             return {base, lag};
         }
@@ -733,20 +767,20 @@ namespace Dal::Script {
             }
         };
 
-        PaymentOptions_ ReadPaymentOptions(PaymentIt_* position, PaymentIt_ end) {
+        template <class PaymentIt_> PaymentOptions_ ReadPaymentOptions(PaymentIt_* position, PaymentIt_ end) {
             auto& cur = *position;
             PaymentOptions_ options;
             while (NextIs(cur, end, ":")) {
-                const auto field = cur->Copy();
+                const auto field = CopyText(*cur);
                 REQUIRE(field == "CALENDAR" || field == "BIZRULE", "unknown payment date option");
                 REQUIRE(end - cur >= 3, "missing value for " + field);
                 cur += 2;
                 if (field == "CALENDAR") {
                     REQUIRE(!options.calendar_, "duplicate payment CALENDAR");
-                    options.calendar_.emplace(cur->Copy());
+                    options.calendar_.emplace(CopyText(*cur));
                 } else {
                     REQUIRE(!options.rule_, "duplicate payment BIZRULE");
-                    options.rule_.emplace(cur->Copy());
+                    options.rule_.emplace(CopyText(*cur));
                 }
                 ++cur;
             }
@@ -755,7 +789,7 @@ namespace Dal::Script {
         }
     } // namespace
 
-    Date_ Parser_::ParsePaymentDate(TokIt_& cur, const TokIt_& end, const SourceLocation_& onSource) {
+    template <class TokIt_> Date_ Parser_::ParsePaymentDate(TokIt_& cur, const TokIt_& end, const SourceLocation_& onSource) {
         REQUIRE2(cur != end, "InvalidPaymentDate: expected a date or payment lag after ON; " + onSource.Describe(), ScriptError_);
         auto next = cur;
         try {
@@ -767,11 +801,11 @@ namespace Dal::Script {
             return options.Resolve(terms);
         } catch (const Exception_& error) {
             cur = next == end ? next - 1 : next;
-            THROW2("InvalidPaymentDate: input=" + cur->Copy() + "; " + cur->source_.Describe() + "; " + String_(error.what()), ScriptError_);
+            THROW2("InvalidPaymentDate: input=" + CopyText(*cur) + "; " + cur->source_.Describe() + "; " + String_(error.what()), ScriptError_);
         }
     }
 
-    Vector_<Expression_> Parser_::ParseFuncArg(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Vector_<Expression_> Parser_::ParseFuncArg(TokIt_& cur, const TokIt_& end) {
         REQUIRE2(cur != end && cur->Text()[0] == '(', "No opening ( following function name", ScriptError_);
         if (end - cur >= 2 && cur[1].Text()[0] == ')') {
             cur += 2;
@@ -829,17 +863,17 @@ namespace Dal::Script {
         return top;
     }
 
-    Expression_ Parser_::ParseExerciseCondition(TokIt_& cur, const TokIt_& end, const SourceLocation_& source) {
+    template <class TokIt_> Expression_ Parser_::ParseExerciseCondition(TokIt_& cur, const TokIt_& end, const SourceLocation_& source) {
         ++cur; // the IF introducer, greedily bound to the exercise statement
         REQUIRE2(cur != end, "unexpected end of statement; EXERCISE requires a condition after IF; " + source.Describe(), ScriptError_);
         auto cond = ParseCond(cur, end);
         if (cur != end && IsReserved(cur->Text()))
-            THROW2("InvalidExerciseCondition: EXERCISE condition ends on the statement keyword '" + cur->Copy() + "'; " + cur->source_.Describe(),
+            THROW2("InvalidExerciseCondition: EXERCISE condition ends on the statement keyword '" + CopyText(*cur) + "'; " + cur->source_.Describe(),
                    ScriptError_);
         return cond;
     }
 
-    Statement_ Parser_::ParseExercise(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Statement_ Parser_::ParseExercise(TokIt_& cur, const TokIt_& end) {
         const auto source = cur->source_;
         hasExercise_ = true;
         ++cur;
@@ -862,22 +896,11 @@ namespace Dal::Script {
     }
 
     Statement_ Parser_::ParseStatement(OwnedIt_& cur, const OwnedIt_& end) {
-        Vector_<Detail::TokenView_> views;
-        views.reserve(end - cur);
-        for (auto it = cur; it != end; ++it)
-            views.push_back({it->source_, it->Text(), std::holds_alternative<IndexLiteral_>(it->value_)});
-        auto pos = views.cbegin();
-        try {
-            auto statement = ReadStatement(pos, views.end());
-            cur += pos - views.begin();
-            return statement;
-        } catch (...) {
-            cur += pos - views.begin();
-            throw;
-        }
+        Detail::NodeArena_ arena(5 * sizeof(Node_));
+        return ReadStatement(cur, end);
     }
 
-    Statement_ Parser_::ReadStatement(TokIt_& cur, const TokIt_& end) {
+    template <class TokIt_> Statement_ Parser_::ReadStatement(TokIt_& cur, const TokIt_& end) {
         REQUIRE2(cur != end, "unexpected end of statement", ScriptError_);
         if (cur->Text() == "IF")
             return ParseIf(cur, end);
@@ -956,15 +979,24 @@ namespace Dal::Script {
 
         if (!CanCache(event, origins))
             return ParseTokens(ReadTokens(event, origins, context), context);
-        if (cachedText_ && std::equal(event.begin(), event.end(), cachedText_->begin(), cachedText_->end()))
-            return ParseCached(origins.empty() ? nullptr : &origins.front(), context);
+        for (auto& cached : cache_) {
+            if (cached.text_ && std::equal(event.begin(), event.end(), cached.text_->begin(), cached.text_->end()))
+                return ParseCached(cached, origins.empty() ? nullptr : &origins.front(), context);
+        }
 
-        // Only copy a potential repeat. The hash decides when to populate the cache, never whether to use it.
-        const auto hash = std::hash<std::string_view>{}({event.data(), event.size()});
-        if (previousHash_ == hash)
+        if (ShouldCache(event))
             return ParseAndCache(event, origins, context);
-        previousHash_ = hash;
         return ParseTokens(ReadTokens(event, origins, context), context);
+    }
+
+    bool Parser_::ShouldCache(const String_& event) {
+        // Remember two misses for alternating schedules. Only exact text matches can reuse an entry.
+        const auto hash = std::hash<std::string_view>{}({event.data(), event.size()});
+        if (previousHash_ == hash || olderHash_ == hash)
+            return true;
+        olderHash_ = previousHash_;
+        previousHash_ = hash;
+        return false;
     }
 
     Event_ Parser_::ParseAndCache(const String_& event, const Vector_<SourceOrigin_>& origins, ParseContext_* context) {
@@ -974,35 +1006,39 @@ namespace Dal::Script {
         if (!context)
             context = &last;
         auto result = ParseTokens(tokens, context);
-        template_ = Detail::EventTemplate_::Compile(result, context->source_);
-        cachedTokens_ = template_ ? Vector_<Detail::TokenView_>() : std::move(tokens);
-        cachedText_ = std::move(text);
+        CachedEvent_ entry;
+        entry.template_ = Detail::EventTemplate_::Compile(result, context->source_);
+        entry.text_ = std::move(text);
+        if (!entry.template_)
+            entry.tokens_ = std::move(tokens);
+        cache_[nextSlot_] = std::move(entry);
+        nextSlot_ = (nextSlot_ + 1) % cache_.size();
         return result;
     }
 
-    Event_ Parser_::ParseCached(const SourceOrigin_* origin, ParseContext_* context) {
-        if (template_) {
-            auto result = template_->Instantiate(origin);
-            hasPays_ = template_->hasPays_;
-            hasExercise_ = template_->hasExercise_;
+    Event_ Parser_::ParseCached(CachedEvent_& cached, const SourceOrigin_* origin, ParseContext_* context) {
+        if (cached.template_) {
+            auto result = cached.template_->Instantiate(origin);
+            hasPays_ = cached.template_->hasPays_;
+            hasExercise_ = cached.template_->hasExercise_;
             if (context)
-                *context = {template_->LastStatement(origin), result.size() - 1};
+                *context = {cached.template_->LastStatement(origin), result.size() - 1};
             return result;
         }
         const size_t row = origin ? origin->row_ : 0;
         const std::optional<Date_> date = origin ? std::optional<Date_>(origin->eventDate_) : std::nullopt;
-        for (auto& token : cachedTokens_) {
+        for (auto& token : cached.tokens_) {
             token.source_.row_ = row;
             token.source_.eventDate_ = date;
         }
-        return ParseTokens(cachedTokens_, context);
+        return ParseTokens(cached.tokens_, context);
     }
 
     Event_ Parser_::ParseTokens(const Vector_<Detail::TokenView_>& tokens, ParseContext_* context) {
         Detail::NodeArena_ arena(std::clamp<size_t>(tokens.size(), 5, 16) * sizeof(Node_));
         Event_ e;
         auto it = tokens.begin();
-        // Bound rescans on long expressions, without allocating an index for short events.
+        // Build the index on the first matching request. Long sequences of assignments may never need it.
         if (tokens.size() > 32)
             parentheses_.emplace(tokens);
         try {
