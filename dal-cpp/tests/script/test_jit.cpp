@@ -1024,7 +1024,7 @@ TEST(ScriptJitTest, TestLoopBlockLongPathsExceeding512StepsCompileAndMatchAadet)
     }
     dates.push_back(Cell_(TODAY.AddDays(600)));
     events.push_back("APPEND(avg, 0.5 * (FIX(EQ[A]) + FIX(EQ[B]))) pay PAYS MAX(AVERAGE(avg) - K, 0)");
-    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"basket_asian_600", dates, events}, cbs, 16384U));
+    ASSERT_NO_FATAL_FAILURE(CheckLongPathJitMatchesAadet({"basket_asian_600", dates, events}, cbs, 32768U));
 }
 
 namespace {
