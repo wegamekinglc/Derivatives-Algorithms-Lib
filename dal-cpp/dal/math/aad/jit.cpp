@@ -2261,7 +2261,10 @@ namespace Dal::AAD::Jit {
             static VReg V(int r) { return VReg(r); }
             static I32Reg I32(int r) { return I32Reg(r); }
 
+            enum class LookupColMode_ { SameOnly, DiffOnly, Runtime };
+
             struct TableSub_ {
+                Xbyak::Label findLowerLabel_;
                 Xbyak::Label fwdSameLabel_;
                 Xbyak::Label fwdDiffLabel_;
                 Xbyak::Label fwdDynTLabel_;
@@ -2274,6 +2277,9 @@ namespace Dal::AAD::Jit {
                 bool usedRevSame_ = false;
                 bool usedRevDiff_ = false;
                 bool usedRevDynT_ = false;
+
+                bool UsedFwd() const { return usedFwdSame_ || usedFwdDiff_ || usedFwdDynT_; }
+                bool UsedRev() const { return usedRevSame_ || usedRevDiff_ || usedRevDynT_; }
             };
 
             struct LoopMode_ {
@@ -2285,7 +2291,7 @@ namespace Dal::AAD::Jit {
                 size_t stepNormals_ = 0;
                 size_t bodyInputs_ = 0;
                 size_t bodyActive_ = 0;
-                size_t tableOffset_ = 0;
+                const std::vector<size_t>* tableMap_ = nullptr;
                 bool directStepIn_ = false;
             };
 
@@ -2316,8 +2322,8 @@ namespace Dal::AAD::Jit {
             Guards_ guards_;
             std::vector<Lookup2DRuntime_> lookupTables_;
             std::vector<TableSub_> tableSubs_;
-            size_t outerTableOffset_ = 0;
-            std::vector<size_t> bodyTableOffset_;
+            std::vector<size_t> outerTableMap_;
+            std::vector<std::vector<size_t>> bodyTableMap_;
             size_t workspacePacks_ = 0;
             size_t loopFailOffset_ = NO_OPERAND;
             size_t loopDiscardOffset_ = NO_OPERAND;
@@ -3067,7 +3073,7 @@ namespace Dal::AAD::Jit {
 
             void ForwardLookup2D(
                 const Node_& node, const VReg& dst, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals) {
-                const size_t rtIdx = (loopMode_.active_ ? loopMode_.tableOffset_ : outerTableOffset_) + node.third_;
+                const size_t rtIdx = loopMode_.active_ ? (*loopMode_.tableMap_)[node.third_] : outerTableMap_[node.third_];
                 auto& tableSub = tableSubs_[rtIdx];
                 LoadOuterSpaceReg(r8, LOOP_FWD_OUTER_OFF);
                 if (IsConstNode(g, node.right_)) {
@@ -3915,7 +3921,7 @@ namespace Dal::AAD::Jit {
             }
 
             void ReverseLookup2D(const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Scratch_* scratch) {
-                const size_t rtIdx = (loopMode_.active_ ? loopMode_.tableOffset_ : outerTableOffset_) + node.third_;
+                const size_t rtIdx = loopMode_.active_ ? (*loopMode_.tableMap_)[node.third_] : outerTableMap_[node.third_];
                 auto& tableSub = tableSubs_[rtIdx];
                 LoadPrimal(V(1), node.left_, graph, plan, streamNormals);
                 LoadOuterSpaceReg(r8, LOOP_REV_OUTER_OFF);
@@ -4642,24 +4648,32 @@ namespace Dal::AAD::Jit {
                 ret();
             }
 
-            void InitLookupTables(const Graph_& graph) {
-                size_t total = graph.tables_.size();
-                for (const auto& lb : graph.loopBodies_)
-                    total += lb->body_.tables_.size();
-                lookupTables_.reserve(total);
-                const auto pushTables = [&](const std::vector<Table2D_>& tables) {
-                    for (const auto& t : tables) {
-                        Admit(t.baseSlot_ + t.rows_ * t.cols_ <= graph.active_, "JIT table outside active inputs");
-                        lookupTables_.push_back(Lookup2DRuntime_::Build(t));
-                    }
-                };
-                outerTableOffset_ = 0;
-                pushTables(graph.tables_);
-                bodyTableOffset_.resize(graph.loopBodies_.size());
-                for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
-                    bodyTableOffset_[b] = lookupTables_.size();
-                    pushTables(graph.loopBodies_[b]->body_.tables_);
+            static bool SameLookupTable(const Lookup2DRuntime_& rt, const Table2D_& t) {
+                if (rt.baseSlot_ != t.baseSlot_ || rt.rows_ != t.rows_ || rt.cols_ != t.cols_ || rt.ts_ != t.ts_)
+                    return false;
+                return std::equal(t.xs_.begin(), t.xs_.end(), rt.xs_.begin());
+            }
+
+            size_t InternLookupTable(const Table2D_& t, size_t activeLimit) {
+                Admit(t.baseSlot_ + t.rows_ * t.cols_ <= activeLimit, "JIT table outside active inputs");
+                for (size_t i = 0; i < lookupTables_.size(); ++i) {
+                    if (SameLookupTable(lookupTables_[i], t))
+                        return i;
                 }
+                lookupTables_.push_back(Lookup2DRuntime_::Build(t));
+                return lookupTables_.size() - 1;
+            }
+
+            void InitLookupTables(const Graph_& graph) {
+                const auto mapTables = [&](const std::vector<Table2D_>& tables, std::vector<size_t>* map) {
+                    map->reserve(tables.size());
+                    for (const auto& t : tables)
+                        map->push_back(InternLookupTable(t, graph.active_));
+                };
+                mapTables(graph.tables_, &outerTableMap_);
+                bodyTableMap_.resize(graph.loopBodies_.size());
+                for (size_t b = 0; b < graph.loopBodies_.size(); ++b)
+                    mapTables(graph.loopBodies_[b]->body_.tables_, &bodyTableMap_[b]);
                 tableSubs_.resize(lookupTables_.size());
             }
 
@@ -5147,17 +5161,32 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            template <bool SameCol_> void EmitLookup2DFwdRow1(const Lookup2DRuntime_& rt) {
+            void EmitLookup2DFindLowerCall(
+                const Lookup2DRuntime_& rt, const TableSub_& tableSub, bool useFindSub, int scratchOff, std::int32_t rowStride) {
+                if (useFindSub)
+                    call(tableSub.findLowerLabel_);
+                else
+                    EmitFindLowerAndWeightVec(rt, scratchOff, rowStride);
+            }
+
+            template <LookupColMode_ Mode_> void EmitLookup2DFwdRow1(const Lookup2DRuntime_& rt) {
                 add(r9, static_cast<std::int32_t>(rt.baseSlot_));
                 shl(r9, AVX512_ ? 6 : 5);
                 add(r8, r9);
                 vmovapd(V(3), ptr[r8]);
-                if constexpr (!SameCol_) {
+                if constexpr (Mode_ != LookupColMode_::SameOnly) {
+                    Xbyak::Label doneCol;
+                    if constexpr (Mode_ == LookupColMode_::Runtime) {
+                        test(r10d, r10d);
+                        jnz(doneCol, T_NEAR);
+                    }
                     vmovapd(V(5), ptr[r8 + PB]);
                     vmovq(Xbyak::Xmm(1), r11);
                     vbroadcastsd(V(1), Xbyak::Xmm(1));
                     vsubpd(V(5), V(5), V(3));
                     EmitFmaOrMulAdd(V(3), V(1), V(5));
+                    if constexpr (Mode_ == LookupColMode_::Runtime)
+                        L(doneCol);
                 }
                 vsubpd(V(4), V(0), V(0));
                 vaddpd(V(0), V(3), V(4));
@@ -5178,7 +5207,8 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            template <bool SameCol_> void EmitLookup2DFwdMulti(const Lookup2DRuntime_& rt) {
+            template <LookupColMode_ Mode_>
+            void EmitLookup2DFwdMulti(const Lookup2DRuntime_& rt, const TableSub_& tableSub, bool useFindSub) {
                 constexpr int fwdFrame = PB + 16;
                 const auto rowStride = static_cast<std::int32_t>(rt.cols_ * PACK_BYTES);
                 sub(rsp, fwdFrame);
@@ -5193,12 +5223,17 @@ namespace Dal::AAD::Jit {
                 vbroadcastsd(V(3), ptr[rsi + static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double))]);
                 vmaxpd(V(0), V(0), V(2));
                 vminpd(V(0), V(0), V(3));
-                EmitFindLowerAndWeightVec(rt, PB, rowStride);
+                EmitLookup2DFindLowerCall(rt, tableSub, useFindSub, PB, rowStride);
                 lea(rsi, ptr[r8 + rowStride]);
                 EmitLookup2DLoadColPair(rt, r8, rsi, V(2), V(3), V(4));
                 vsubpd(V(3), V(3), V(2));
                 EmitFmaOrMulAdd(V(2), V(0), V(3));
-                if constexpr (!SameCol_) {
+                if constexpr (Mode_ != LookupColMode_::SameOnly) {
+                    Xbyak::Label doneCol;
+                    if constexpr (Mode_ == LookupColMode_::Runtime) {
+                        test(r10d, r10d);
+                        jnz(doneCol, T_NEAR);
+                    }
                     add(r8, PB);
                     add(rsi, PB);
                     EmitLookup2DLoadColPair(rt, r8, rsi, V(3), V(5), V(4));
@@ -5208,36 +5243,60 @@ namespace Dal::AAD::Jit {
                     vbroadcastsd(V(5), Xbyak::Xmm(5));
                     vsubpd(V(3), V(3), V(2));
                     EmitFmaOrMulAdd(V(2), V(5), V(3));
+                    if constexpr (Mode_ == LookupColMode_::Runtime)
+                        L(doneCol);
                 }
                 vaddpd(V(0), V(2), ptr[rsp]);
                 add(rsp, fwdFrame);
                 ret();
             }
 
-            template <bool SameCol_> void EmitLookup2DFwdCore(const Lookup2DRuntime_& rt) {
+            template <LookupColMode_ Mode_>
+            void EmitLookup2DFwdCore(const Lookup2DRuntime_& rt, const TableSub_& tableSub, bool useFindSub) {
                 if (rt.rows_ == 1)
-                    EmitLookup2DFwdRow1<SameCol_>(rt);
+                    EmitLookup2DFwdRow1<Mode_>(rt);
                 else
-                    EmitLookup2DFwdMulti<SameCol_>(rt);
+                    EmitLookup2DFwdMulti<Mode_>(rt, tableSub, useFindSub);
             }
 
-            void EmitLookup2DFwdSub(const Lookup2DRuntime_& rt, TableSub_* tableSub) {
+            void EmitLookup2DFwdRuntimeSub(const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub) {
+                Xbyak::Label fwdBody;
+                if (tableSub->usedFwdSame_) {
+                    L(tableSub->fwdSameLabel_);
+                    mov(r10d, 1);
+                    jmp(fwdBody, T_NEAR);
+                }
+                if (tableSub->usedFwdDiff_) {
+                    L(tableSub->fwdDiffLabel_);
+                    xor_(r10d, r10d);
+                    if (tableSub->usedFwdDynT_)
+                        jmp(fwdBody, T_NEAR);
+                }
                 if (tableSub->usedFwdDynT_) {
                     L(tableSub->fwdDynTLabel_);
                     EmitResolveTimeBracketInline(rt, Xbyak::Xmm(1));
-                    if (rt.cols_ > 1) {
-                        test(r10d, r10d);
-                        jnz(tableSub->fwdSameLabel_, T_NEAR);
-                        jmp(tableSub->fwdDiffLabel_, T_NEAR);
-                    }
                 }
-                if (tableSub->usedFwdSame_ || tableSub->usedFwdDynT_) {
+                L(fwdBody);
+                EmitLookup2DFwdCore<LookupColMode_::Runtime>(rt, *tableSub, useFindSub);
+            }
+
+            void EmitLookup2DFwdSub(const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub) {
+                const bool needSame = tableSub->usedFwdSame_ || tableSub->usedFwdDynT_;
+                const bool needDiff = rt.cols_ > 1 && (tableSub->usedFwdDiff_ || tableSub->usedFwdDynT_);
+                if (needSame && needDiff) {
+                    EmitLookup2DFwdRuntimeSub(rt, tableSub, useFindSub);
+                    return;
+                }
+                if (tableSub->usedFwdDynT_) {
+                    L(tableSub->fwdDynTLabel_);
+                    EmitResolveTimeBracketInline(rt, Xbyak::Xmm(1));
+                }
+                if (needSame) {
                     L(tableSub->fwdSameLabel_);
-                    EmitLookup2DFwdCore<true>(rt);
-                }
-                if (rt.cols_ > 1 && (tableSub->usedFwdDiff_ || tableSub->usedFwdDynT_)) {
+                    EmitLookup2DFwdCore<LookupColMode_::SameOnly>(rt, *tableSub, useFindSub);
+                } else {
                     L(tableSub->fwdDiffLabel_);
-                    EmitLookup2DFwdCore<false>(rt);
+                    EmitLookup2DFwdCore<LookupColMode_::DiffOnly>(rt, *tableSub, useFindSub);
                 }
             }
 
@@ -5271,19 +5330,7 @@ namespace Dal::AAD::Jit {
                 ret();
             }
 
-            template <bool SameCol_> void EmitLookup2DRevRow1(const Lookup2DRuntime_& rt, int revFrame) {
-                vmovupd(V(0), ptr[rsp + 4 * PB]);
-                vsubpd(V(4), V(0), V(0));
-                if constexpr (AVX512_) {
-                    vcmppd(k1, V(4), V(4), _CMP_EQ_OQ);
-                    vmovupd(V(4) | k1 | T_z, ptr[rsp + 3 * PB]);
-                } else {
-                    vcmppd(V(4), V(4), V(4), _CMP_EQ_OQ);
-                    vandpd(V(4), V(4), ptr[rsp + 3 * PB]);
-                }
-                add(r9, static_cast<std::int32_t>(rt.adjBaseSlot_));
-                shl(r9, AVX512_ ? 6 : 5);
-                add(r8, r9);
+            template <bool SameCol_> void EmitLookup2DRevRow1Scatter() {
                 if constexpr (SameCol_) {
                     vaddpd(V(4), V(4), ptr[r8]);
                     vmovapd(ptr[r8], V(4));
@@ -5298,6 +5345,35 @@ namespace Dal::AAD::Jit {
                     vmulpd(V(5), V(4), V(1));
                     vaddpd(V(5), V(5), ptr[r8 + PB]);
                     vmovapd(ptr[r8 + PB], V(5));
+                }
+            }
+
+            template <LookupColMode_ Mode_> void EmitLookup2DRevRow1(const Lookup2DRuntime_& rt, int revFrame) {
+                vmovupd(V(0), ptr[rsp + 4 * PB]);
+                vsubpd(V(4), V(0), V(0));
+                if constexpr (AVX512_) {
+                    vcmppd(k1, V(4), V(4), _CMP_EQ_OQ);
+                    vmovupd(V(4) | k1 | T_z, ptr[rsp + 3 * PB]);
+                } else {
+                    vcmppd(V(4), V(4), V(4), _CMP_EQ_OQ);
+                    vandpd(V(4), V(4), ptr[rsp + 3 * PB]);
+                }
+                add(r9, static_cast<std::int32_t>(rt.adjBaseSlot_));
+                shl(r9, AVX512_ ? 6 : 5);
+                add(r8, r9);
+                if constexpr (Mode_ == LookupColMode_::SameOnly) {
+                    EmitLookup2DRevRow1Scatter<true>();
+                } else if constexpr (Mode_ == LookupColMode_::DiffOnly) {
+                    EmitLookup2DRevRow1Scatter<false>();
+                } else {
+                    Xbyak::Label diffLbl, doneLbl;
+                    test(r10d, r10d);
+                    jz(diffLbl, T_NEAR);
+                    EmitLookup2DRevRow1Scatter<true>();
+                    jmp(doneLbl, T_NEAR);
+                    L(diffLbl);
+                    EmitLookup2DRevRow1Scatter<false>();
+                    L(doneLbl);
                 }
                 vxorpd(V(1), V(1), V(1));
                 EmitLookup2DRevRestoreFrame(revFrame);
@@ -5336,11 +5412,16 @@ namespace Dal::AAD::Jit {
                 vminpd(V(0), V(0), V(4));
             }
 
-            template <bool SameCol_> void EmitLookup2DRevComputeDx(const Lookup2DRuntime_& rt, std::int32_t rowStride) {
+            template <LookupColMode_ Mode_> void EmitLookup2DRevComputeDx(const Lookup2DRuntime_& rt, std::int32_t rowStride) {
                 lea(rsi, ptr[r8 + rowStride]);
                 EmitLookup2DLoadColPair(rt, r8, rsi, V(2), V(5), V(4));
                 vsubpd(V(5), V(5), V(2));
-                if constexpr (!SameCol_) {
+                if constexpr (Mode_ != LookupColMode_::SameOnly) {
+                    Xbyak::Label skipDiffDx;
+                    if constexpr (Mode_ == LookupColMode_::Runtime) {
+                        cmp(dword[rsp + 7 * PB], 0);
+                        jnz(skipDiffDx, T_NEAR);
+                    }
                     vmovq(Xbyak::Xmm(2), r11);
                     vbroadcastsd(V(2), Xbyak::Xmm(2));
                     vbroadcastsd(V(4), ptr[rip + ConstLabel(1.0)]);
@@ -5355,6 +5436,8 @@ namespace Dal::AAD::Jit {
                     vbroadcastsd(V(2), Xbyak::Xmm(2));
                     vmovupd(V(5), ptr[rsp + 6 * PB]);
                     EmitFmaOrMulAdd(V(5), V(2), V(4));
+                    if constexpr (Mode_ == LookupColMode_::Runtime)
+                        L(skipDiffDx);
                 }
                 vmulpd(V(5), V(5), V(3));
                 vmulpd(V(5), V(5), ptr[rsp + 3 * PB]);
@@ -5442,12 +5525,24 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            template <bool SameCol_> void EmitLookup2DRevCore(const Lookup2DRuntime_& rt, int revFrame) {
+            template <bool SameCol_> void EmitLookup2DRevScatterMode(const Lookup2DRuntime_& rt, std::int32_t rowStride) {
+                if (rt.rows_ == 2)
+                    EmitLookup2DRevScatterRow2<SameCol_>(rowStride);
+                else if constexpr (AVX512_)
+                    EmitLookup2DRevScatter512<SameCol_>(rowStride);
+                else
+                    EmitLookup2DRevScatterAvx2<SameCol_>(rowStride);
+            }
+
+            template <LookupColMode_ Mode_>
+            void EmitLookup2DRevCore(const Lookup2DRuntime_& rt, int revFrame, const TableSub_& tableSub, bool useFindSub) {
                 if (rt.rows_ == 1) {
-                    EmitLookup2DRevRow1<SameCol_>(rt, revFrame);
+                    EmitLookup2DRevRow1<Mode_>(rt, revFrame);
                     return;
                 }
                 const auto rowStride = static_cast<std::int32_t>(rt.cols_ * PACK_BYTES);
+                if constexpr (Mode_ == LookupColMode_::Runtime)
+                    mov(dword[rsp + 7 * PB], r10d);
                 mov(r10, r9);
                 add(r10, static_cast<std::int32_t>(rt.adjBaseSlot_));
                 shl(r10, AVX512_ ? 6 : 5);
@@ -5458,75 +5553,110 @@ namespace Dal::AAD::Jit {
                 mov(rsi, reinterpret_cast<std::uintptr_t>(rt.xs_.data()));
                 mov(rdi, reinterpret_cast<std::uintptr_t>(rt.invDx_.data()));
                 EmitLookup2DRevPrepareMasks(rt);
-                EmitFindLowerAndWeightVec(rt, 5 * PB, rowStride);
-                EmitLookup2DRevComputeDx<SameCol_>(rt, rowStride);
+                EmitLookup2DFindLowerCall(rt, tableSub, useFindSub, 5 * PB, rowStride);
+                EmitLookup2DRevComputeDx<Mode_>(rt, rowStride);
                 vmovupd(V(2), ptr[rsp + 3 * PB]);
                 vmulpd(V(3), V(2), V(0));
                 vsubpd(V(2), V(2), V(3));
-                if (rt.rows_ == 2)
-                    EmitLookup2DRevScatterRow2<SameCol_>(rowStride);
-                else if constexpr (AVX512_)
-                    EmitLookup2DRevScatter512<SameCol_>(rowStride);
-                else
-                    EmitLookup2DRevScatterAvx2<SameCol_>(rowStride);
+                if constexpr (Mode_ == LookupColMode_::SameOnly) {
+                    EmitLookup2DRevScatterMode<true>(rt, rowStride);
+                } else if constexpr (Mode_ == LookupColMode_::DiffOnly) {
+                    EmitLookup2DRevScatterMode<false>(rt, rowStride);
+                } else {
+                    Xbyak::Label diffScatter, doneScatter;
+                    cmp(dword[rsp + 7 * PB], 0);
+                    jz(diffScatter, T_NEAR);
+                    EmitLookup2DRevScatterMode<true>(rt, rowStride);
+                    jmp(doneScatter, T_NEAR);
+                    L(diffScatter);
+                    EmitLookup2DRevScatterMode<false>(rt, rowStride);
+                    L(doneScatter);
+                }
                 vmovupd(V(1), ptr[rsp + 4 * PB]);
                 EmitLookup2DRevRestoreFrame(revFrame);
             }
 
-            template <bool SameCol_>
-            void EmitLookup2DRevEntry(const Lookup2DRuntime_& rt,
-                                      bool directUsed,
-                                      bool dynUsed,
-                                      Xbyak::Label* entryLbl,
-                                      Xbyak::Label* bodyLbl,
-                                      Xbyak::Label* zeroRet,
-                                      int revFrame) {
-                if (!directUsed && !dynUsed)
-                    return;
-                if (directUsed) {
-                    L(*entryLbl);
+            void EmitLookup2DRevRuntimeSub(
+                const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub, Xbyak::Label* zeroRet, int revFrame) {
+                Xbyak::Label revBody;
+                if (tableSub->usedRevSame_) {
+                    L(tableSub->revSameLabel_);
                     EmitZeroAdjFastExit(zeroRet);
                     EmitLookup2DRevSaveFrame(revFrame);
+                    mov(r10d, 1);
+                    jmp(revBody, T_NEAR);
                 }
-                L(*bodyLbl);
-                EmitLookup2DRevCore<SameCol_>(rt, revFrame);
+                if (tableSub->usedRevDiff_) {
+                    L(tableSub->revDiffLabel_);
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    xor_(r10d, r10d);
+                    if (tableSub->usedRevDynT_)
+                        jmp(revBody, T_NEAR);
+                }
+                if (tableSub->usedRevDynT_) {
+                    L(tableSub->revDynTLabel_);
+                    vmovq(rdx, Xbyak::Xmm(2));
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    vmovq(Xbyak::Xmm(2), rdx);
+                    EmitResolveTimeBracketInline(rt, Xbyak::Xmm(2));
+                }
+                L(revBody);
+                EmitLookup2DRevCore<LookupColMode_::Runtime>(rt, revFrame, *tableSub, useFindSub);
             }
 
-            void EmitLookup2DRevDynT(const Lookup2DRuntime_& rt,
-                                     TableSub_* tableSub,
-                                     Xbyak::Label* sameBody,
-                                     Xbyak::Label* diffBody,
-                                     Xbyak::Label* zeroRet,
-                                     int revFrame) {
-                L(tableSub->revDynTLabel_);
-                vmovq(rdx, Xbyak::Xmm(2));
-                EmitZeroAdjFastExit(zeroRet);
-                EmitLookup2DRevSaveFrame(revFrame);
-                vmovq(Xbyak::Xmm(2), rdx);
-                EmitResolveTimeBracketInline(rt, Xbyak::Xmm(2));
-                if (rt.cols_ > 1) {
-                    test(r10d, r10d);
-                    jnz(*sameBody, T_NEAR);
-                    jmp(*diffBody, T_NEAR);
+            void EmitLookup2DRevSingleSub(
+                const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub, bool needSame, Xbyak::Label* zeroRet, int revFrame) {
+                Xbyak::Label bodyLbl;
+                if (tableSub->usedRevDynT_) {
+                    L(tableSub->revDynTLabel_);
+                    vmovq(rdx, Xbyak::Xmm(2));
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    vmovq(Xbyak::Xmm(2), rdx);
+                    EmitResolveTimeBracketInline(rt, Xbyak::Xmm(2));
+                    if (tableSub->usedRevSame_)
+                        jmp(bodyLbl, T_NEAR);
+                }
+                if (needSame) {
+                    if (tableSub->usedRevSame_) {
+                        L(tableSub->revSameLabel_);
+                        EmitZeroAdjFastExit(zeroRet);
+                        EmitLookup2DRevSaveFrame(revFrame);
+                    }
+                    L(bodyLbl);
+                    EmitLookup2DRevCore<LookupColMode_::SameOnly>(rt, revFrame, *tableSub, useFindSub);
                 } else {
-                    jmp(*sameBody, T_NEAR);
+                    L(tableSub->revDiffLabel_);
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    EmitLookup2DRevCore<LookupColMode_::DiffOnly>(rt, revFrame, *tableSub, useFindSub);
                 }
             }
 
-            void EmitLookup2DRevSub(const Lookup2DRuntime_& rt, TableSub_* tableSub) {
-                if (!tableSub->usedRevSame_ && !tableSub->usedRevDiff_ && !tableSub->usedRevDynT_)
-                    return;
+            void EmitLookup2DRevSub(const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub) {
                 constexpr int revFrame = 7 * PB + 16;
-                Xbyak::Label sameBody, diffBody, zeroRet;
-                if (tableSub->usedRevDynT_)
-                    EmitLookup2DRevDynT(rt, tableSub, &sameBody, &diffBody, &zeroRet, revFrame);
-                EmitLookup2DRevEntry<true>(
-                    rt, tableSub->usedRevSame_, tableSub->usedRevDynT_, &tableSub->revSameLabel_, &sameBody, &zeroRet, revFrame);
-                if (rt.cols_ > 1)
-                    EmitLookup2DRevEntry<false>(
-                        rt, tableSub->usedRevDiff_, tableSub->usedRevDynT_, &tableSub->revDiffLabel_, &diffBody, &zeroRet, revFrame);
+                const bool needSame = tableSub->usedRevSame_ || tableSub->usedRevDynT_;
+                const bool needDiff = rt.cols_ > 1 && (tableSub->usedRevDiff_ || tableSub->usedRevDynT_);
+                Xbyak::Label zeroRet;
+                if (needSame && needDiff)
+                    EmitLookup2DRevRuntimeSub(rt, tableSub, useFindSub, &zeroRet, revFrame);
+                else
+                    EmitLookup2DRevSingleSub(rt, tableSub, useFindSub, needSame, &zeroRet, revFrame);
                 L(zeroRet);
                 vxorpd(V(1), V(1), V(1));
+                ret();
+            }
+
+            void EmitLookup2DFindLowerSub(const Lookup2DRuntime_& rt, TableSub_* tableSub) {
+                L(tableSub->findLowerLabel_);
+                const bool needsScratch = !rt.uniformX_ && rt.rows_ > 24;
+                if (needsScratch)
+                    sub(rsp, 16);
+                EmitFindLowerAndWeightVec(rt, 0, static_cast<std::int32_t>(rt.cols_ * PACK_BYTES));
+                if (needsScratch)
+                    add(rsp, 16);
                 ret();
             }
 
@@ -5534,9 +5664,15 @@ namespace Dal::AAD::Jit {
                 for (size_t i = 0; i < lookupTables_.size(); ++i) {
                     const auto& rt = lookupTables_[i];
                     auto& tableSub = tableSubs_[i];
-                    EmitLookup2DFwdSub(rt, &tableSub);
-                    if (!forwardOnly_)
-                        EmitLookup2DRevSub(rt, &tableSub);
+                    const bool usedFwd = tableSub.UsedFwd();
+                    const bool usedRev = !forwardOnly_ && tableSub.UsedRev();
+                    const bool useFindSub = rt.rows_ > 2 && usedFwd && usedRev;
+                    if (useFindSub)
+                        EmitLookup2DFindLowerSub(rt, &tableSub);
+                    if (usedFwd)
+                        EmitLookup2DFwdSub(rt, &tableSub, useFindSub);
+                    if (usedRev)
+                        EmitLookup2DRevSub(rt, &tableSub, useFindSub);
                 }
             }
 
@@ -5601,7 +5737,7 @@ namespace Dal::AAD::Jit {
                               "JIT direct step input offset limit");
                     }
                     loopMode_ = {true,          lb.invariants_,    lb.stepInputs_,    lb.carries_,        lb.stepParams_,
-                                 lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_,  bodyTableOffset_[b], cb.directStepIn_};
+                                 lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_,  &bodyTableMap_[b], cb.directStepIn_};
                     EmitLoopForwardBody(lb, bodyPlans[b], &cb);
                     if (!forwardOnly_) {
                         EmitLoopReverseBody(lb, bodyPlans[b], &cb);
