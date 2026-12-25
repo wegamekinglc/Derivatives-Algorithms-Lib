@@ -6644,7 +6644,8 @@ namespace Dal::AAD::Jit {
                                                    const CompiledBody_& cb,
                                                    const Primals_& singlePlan,
                                                    const Primals_& dualPlan) const {
-                const size_t maxNodes = AVX512_ ? 96U : 40U;
+                // Keep dual-pack unrolling to compact loop bodies so even AVX-512 codegen stays compact (< 16 KiB).
+                constexpr size_t maxNodes = 40U;
                 if (lb.body_.nodes_.size() > maxNodes || dualPlan.spills_ > singlePlan.spills_)
                     return false;
                 if (forwardOnly_ || AVX512_)
