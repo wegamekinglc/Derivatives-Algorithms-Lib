@@ -1307,10 +1307,9 @@ TEST(ScriptJitTest, TestHardBranchAppendPowerLoopRounding) {
     check("x = SPOT() * 0.3 IF x ^ (SPOT() + 2) < 0.026999999999999996 THEN hit = 1 ELSE hit = 0 END", "hit > 0", 2.0);
 }
 
-TEST(ScriptJitTest, TestHardBranchAppendPowerSharedBody) {
-    const String_ step = "x = (SPOT() * 0.3) ^ 3 y = (SPOT() * 0.3) ^ (SPOT() + 2)";
-    const auto check = [&](const String_& first, const String_& second, double expected) {
-        SCOPED_TRACE(::testing::Message() << first.c_str() << " then " << second.c_str());
+namespace {
+    void CheckSharedPowerBody(const String_& step, const String_& first, const String_& second, double expected) {
+        SCOPED_TRACE(::testing::Message() << step.c_str() << " with " << first.c_str() << " then " << second.c_str());
         Cases::ProductEvents_ events;
         for (int d = 1; d <= 32; ++d)
             events.Add(d, step);
@@ -1319,9 +1318,44 @@ TEST(ScriptJitTest, TestHardBranchAppendPowerSharedBody) {
             events.Add(d, step);
         events.Add(66, "IF " + second + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
         CheckHardAppend({"power_shared", events.dates_, events.events_}, ConstantSpot(1.0), 5, expected);
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerSharedBody) {
+    const String_ step = "x = (SPOT() * 0.3) ^ 3 y = (SPOT() * 0.3) ^ (SPOT() + 2)";
+    CheckSharedPowerBody(step, "x = 0.027", "y < 0.026999999999999996", 4.0);
+    CheckSharedPowerBody(step, "x = 0.026999999999999996", "y = 0.026999999999999996", 14.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerOuterRounding) {
+    const auto model = ConstantSpot(1.0);
+    const auto check = [&](const String_& function, const String_& factor, const String_& ulp) {
+        const String_ reference = function + "(" + factor + " ^ 3)";
+        for (const String_& exponent : {String_("3"), String_("(SPOT() + 2)")}) {
+            const String_ prefix = "x = SPOT() * " + factor + " IF " + function + "(x ^ " + exponent + ")";
+            const auto price = [&](const String_& branch, double expected) {
+                const String_ event = prefix + branch;
+                SCOPED_TRACE(event.c_str());
+                CheckHardAppend({"power_outer", {Cell_(TODAY.AddDays(1))}, {event}}, model, 5, expected);
+            };
+            const String_ append = " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)";
+            price(" < " + reference + append, 2.0);
+            price(" < " + reference + " THEN a = 7 ELSE a = 2 END pay PAYS a", 2.0);
+            price(" = " + reference + append, 7.0);
+            price(" > " + reference + " - " + ulp + append, 7.0);
+            price(" < " + reference + " + " + ulp + append, 7.0);
+        }
     };
-    check("x = 0.027", "y < 0.026999999999999996", 4.0);
-    check("x = 0.026999999999999996", "y = 0.026999999999999996", 14.0);
+    // The magnitudes of the two references lie in [1, 2) and [1/16, 1/8), respectively.
+    check("EXP", "0.71", "2 ^ (-52)");
+    check("LOG", "0.96", "2 ^ (-56)");
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerOuterSharedBody) {
+    CheckSharedPowerBody("x = EXP((SPOT() * 0.71) ^ 3) y = EXP((SPOT() * 0.71) ^ (SPOT() + 2))",
+                         "x < EXP(0.71 ^ 3)", "y < EXP(0.71 ^ 3)", 4.0);
+    CheckSharedPowerBody("x = LOG((SPOT() * 0.96) ^ 3) y = LOG((SPOT() * 0.96) ^ (SPOT() + 2))",
+                         "x < LOG(0.96 ^ 3)", "y < LOG(0.96 ^ 3)", 4.0);
 }
 
 TEST(ScriptJitTest, TestHardBranchAppendRoundingThroughFunctions) {
