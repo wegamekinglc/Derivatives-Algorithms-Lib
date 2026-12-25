@@ -251,6 +251,7 @@ namespace Dal::AAD::Jit {
             size_t npdfOffset_ = 0;
             size_t erfcOffset_ = 0;
             size_t powOffset_ = 0;
+            size_t libmPowOffset_ = 0;
             Xbyak::Label expLabel_;
             Xbyak::Label logLabel_;
             Xbyak::Label ncdfLabel_;
@@ -702,6 +703,7 @@ namespace Dal::AAD::Jit {
                 powOffset_ = getSize();
                 endbr64();
                 if (!fma) {
+                    libmPowOffset_ = powOffset_;
                     EmitSlowBinaryFallback(Op_::POW);
                     return;
                 }
@@ -737,6 +739,9 @@ namespace Dal::AAD::Jit {
                 ret();
 
                 L(slow);
+                // Hard comparisons enter here directly: exp(p * log(x)) can round differently from std::pow.
+                libmPowOffset_ = getSize();
+                endbr64();
                 EmitSlowBinaryFallback(Op_::POW);
 
                 EmitVec(&cAbsMask, 0x7fffffffffffffffULL);
@@ -757,7 +762,7 @@ namespace Dal::AAD::Jit {
                 setProtectModeRE();
             }
 
-            [[nodiscard]] std::uintptr_t Address(Op_ op) const {
+            [[nodiscard]] std::uintptr_t Address(Op_ op, bool useLibmPow) const {
                 const auto base = reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>());
                 switch (op) {
                 case Op_::EXP:
@@ -771,16 +776,16 @@ namespace Dal::AAD::Jit {
                 case Op_::ERFC:
                     return base + erfcOffset_;
                 case Op_::POW:
-                    return base + powOffset_;
+                    return base + (useLibmPow ? libmPowOffset_ : powOffset_);
                 default:
                     throw Unsupported_{"Unsupported JIT math stub"};
                 }
             }
         };
 
-        template <bool AVX512_> std::uintptr_t FastMathAddress(Op_ op) {
+        template <bool AVX512_> std::uintptr_t FastMathAddress(Op_ op, bool useLibmPow = false) {
             static const VectorMathStubs_<AVX512_> stubs;
-            return stubs.Address(op);
+            return stubs.Address(op, useLibmPow);
         }
 
         double FoldArithmetic(Op_ op, double lv, double rv) {
@@ -1194,7 +1199,8 @@ namespace Dal::AAD::Jit {
                 // Multiplication by a rounded reciprocal need not round like division.
                 if (op == Op_::DIV && !compared_.Contains(i))
                     return TrySimplifyDiv(l, r);
-                if (op == Op_::POW)
+                // Even a short product chain can differ from std::pow by an ulp at a branch boundary.
+                if (op == Op_::POW && !compared_.Contains(i))
                     return TrySimplifyPow(l, r);
                 return NO_OPERAND;
             }
@@ -1452,6 +1458,7 @@ namespace Dal::AAD::Jit {
             struct Use_ {
                 bool active_ = false, varies_ = false, reverse_ = false, callerPinned_ = false, uniform_ = false;
             };
+            const ComparisonInputs_& compared_;
             std::vector<Use_> use_;
             std::vector<Slot_> address_, market_, path_, fusedMul_;
             std::vector<bool> fusedSkipped_;
@@ -1900,15 +1907,11 @@ namespace Dal::AAD::Jit {
                 return CanFuseMul(g, node.left_, i, forceAllPath, useCount, last) ? node.left_ : NO_SLOT;
             }
 
-            void PlanFmaFusion(const Graph_& g,
-                               const std::vector<std::uint16_t>& useCount,
-                               bool forceAllPath,
-                               const ComparisonInputs_& compared,
-                               Slots_* last) {
+            void PlanFmaFusion(const Graph_& g, const std::vector<std::uint16_t>& useCount, bool forceAllPath, Slots_* last) {
                 const size_t first = g.Inputs();
                 const auto end = static_cast<Slot_>(g.Slots());
                 for (Slot_ i = static_cast<Slot_>(first); i < end; ++i) {
-                    if (compared.Contains(i))
+                    if (compared_.Contains(i))
                         continue;
                     const Slot_ m = FindFusableMul(g, g.nodes_[i - first], i, forceAllPath, useCount, *last);
                     if (m == NO_SLOT)
@@ -1964,7 +1967,7 @@ namespace Dal::AAD::Jit {
                      bool forwardOnly = false,
                      bool enableFma = false,
                      std::uint8_t fregCount = FREG_COUNT)
-                : use_(g.Slots()), address_(g.Slots(), NO_SLOT), fusedMul_(g.Slots(), NO_SLOT), fusedSkipped_(g.Slots(), false),
+                : compared_(compared), use_(g.Slots()), address_(g.Slots(), NO_SLOT), fusedMul_(g.Slots(), NO_SLOT), fusedSkipped_(g.Slots(), false),
                   freg_(g.Slots(), NO_REG), count_(g.Inputs()), fregCount_(fregCount) {
                 const auto end = static_cast<Slot_>(g.Slots());
                 std::vector<Slot_> last(end, 0);
@@ -1988,7 +1991,7 @@ namespace Dal::AAD::Jit {
                 PinLoopStepInputs(g, pinCaller);
                 MarkBackward(g, pin, &last, &useCount);
                 if (enableFma)
-                    PlanFmaFusion(g, useCount, forceAllPath, compared, &last);
+                    PlanFmaFusion(g, useCount, forceAllPath, &last);
                 Partition(g, last, forceAllPath, pin);
                 Assign(g, last);
                 guards->Visit([&](size_t& slot) { slot = address_[slot]; });
@@ -2369,8 +2372,14 @@ namespace Dal::AAD::Jit {
                     vmovapd(dst, V(0));
             }
 
-            void ForwardStubBinary(
-                const Node_& node, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals, bool toFReg, const VReg& dst) {
+            void ForwardStubBinary(size_t output,
+                                   const Node_& node,
+                                   const Graph_& g,
+                                   const Primals_& plan,
+                                   size_t ymm0Node,
+                                   bool streamNormals,
+                                   bool toFReg,
+                                   const VReg& dst) {
                 if (node.right_ == ymm0Node && plan.freg_[node.right_] == Primals_::NO_REG) {
                     vmovapd(V(1), V(0));
                     if (node.left_ != node.right_)
@@ -2379,7 +2388,7 @@ namespace Dal::AAD::Jit {
                     LoadOperandInto(V(0), node.left_, g, plan, ymm0Node, streamNormals);
                     LoadOperandInto(V(1), node.right_, g, plan, NO_OPERAND, streamNormals);
                 }
-                mov(rax, FastMathAddress<AVX512_>(node.op_));
+                mov(rax, FastMathAddress<AVX512_>(node.op_, plan.compared_.Contains(output)));
                 call(rax);
                 if (toFReg)
                     vmovapd(dst, V(0));
@@ -2660,7 +2669,7 @@ namespace Dal::AAD::Jit {
                 else if (IsStubUnaryOp(node.op_))
                     ForwardStubUnary(node, g, plan, ymm0Node, streamNormals, toFReg, dst);
                 else if (IsStubBinaryOp(node.op_))
-                    ForwardStubBinary(node, g, plan, ymm0Node, streamNormals, toFReg, dst);
+                    ForwardStubBinary(output, node, g, plan, ymm0Node, streamNormals, toFReg, dst);
                 else if (IsInlineUnaryOp(node.op_))
                     ForwardInlineUnary(node, dst, g, plan, ymm0Node, streamNormals);
                 else if (node.op_ == Op_::SELECT)
