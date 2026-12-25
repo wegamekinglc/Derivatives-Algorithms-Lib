@@ -1489,6 +1489,29 @@ TEST(ScriptJitTest, TestHardBranchAppendRepeatedExpressionFitsJitGraph) {
     CheckHardAppend(product, ConstantSpot(), 5, 8192.0 * 7.0);
 }
 
+TEST(ScriptJitTest, TestHardBranchAppendRepeatedOperandsAtGraphLimit) {
+    // A fresh add and select per entry used to exhaust the graph at 5,457 pairs.
+    for (const int pairs : {5456, 5457}) {
+        SCOPED_TRACE(pairs);
+        const String_ loop = "FOR(i, 0, " + String_(std::to_string(pairs)) + ") ";
+        const String_ event = "IF SPOT() > 1.5 THEN " + loop + "APPEND(v, SPOT()+SPOT()) APPEND(v, SPOT()+SPOT()) END ELSE " +
+                              loop + "APPEND(v, 2) APPEND(v, 2) END END pay PAYS SUM(v)";
+        const Script::ScriptProductData_ product("repeated_operands", {Cell_(TODAY.AddDays(1))}, {event});
+        CheckHardAppend(product, ConstantSpot(1.0), 257, 4.0 * pairs);
+        CheckHardAppend(product, ConstantSpot(2.0), 257, 8.0 * pairs);
+    }
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendDistinctOperandsExceedGraphLimit) {
+    // Each addition reads a different x. Its result, the branch selection and the ordered sum need distinct slots.
+    const Script::ScriptProductData_ product("distinct_operands", {Cell_(TODAY.AddDays(1))},
+                                             {"x = 0 IF SPOT() > 1.5 THEN FOR(i, 0, 6000) "
+                                              "x = x + SPOT() APPEND(v, x) x = x + SPOT() APPEND(v, x) END ELSE "
+                                              "FOR(i, 0, 6000) APPEND(v, 2) APPEND(v, 2) END END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(1.0), 257, 24000.0, false);
+    CheckHardAppend(product, ConstantSpot(2.0), 257, 12000.0 * 12001.0, false);
+}
+
 TEST(ScriptJitTest, TestHardBranchAppendUnequalLengthsFallBack) {
     const Cell_ date(TODAY.AddDays(1));
     const Script::ScriptProductData_ oneSided("one_sided", {date}, {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 7) END pay PAYS AVERAGE(v)"});
