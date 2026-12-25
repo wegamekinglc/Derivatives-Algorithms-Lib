@@ -167,24 +167,56 @@ namespace {
         ASSERT_EQ(nextClone, nextScalar);
     }
 
+    void CheckBridgeNormalPacks8Case(bool useSobol, bool shifted, bool precise, size_t nSteps, size_t nFactors, size_t nPacks) {
+        auto batched = MakeBridgeForPackTest(useSobol, shifted, precise, nSteps, nFactors);
+        auto scalar = MakeBridgeForPackTest(useSobol, shifted, precise, nSteps, nFactors);
+        const size_t dim = nSteps * nFactors;
+        Vector_<> buf(nPacks * dim * 8);
+        ASSERT_TRUE(Detail::TryFillNormalPacks8(batched.get(), buf.data(), nPacks));
+        Vector_<> draw(dim);
+        for (size_t pack = 0; pack < nPacks; ++pack) {
+            for (size_t lane = 0; lane < 8; ++lane) {
+                scalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_NEAR(buf[(pack * dim + k) * 8 + lane], draw[k], 1e-13);
+            }
+        }
+        auto cloned = batched->Clone();
+        Vector_<> nextBatched, nextScalar, nextClone;
+        batched->FillNormal(&nextBatched);
+        scalar->FillNormal(&nextScalar);
+        cloned->FillNormal(&nextClone);
+        ASSERT_EQ(nextBatched, nextScalar);
+        ASSERT_EQ(nextClone, nextScalar);
+    }
+
     void CheckBridgePackRejectionAndExhaustion() {
         auto irnSingle = NewTestBridge("IRN", false);
         auto irnFactor = NewTestBridge("IRN", true);
-        Vector_<> tmp(24);
+        Vector_<> tmp(48);
         ASSERT_FALSE(Detail::TryFillNormalPacks(irnSingle.get(), tmp.data(), 1));
         ASSERT_FALSE(Detail::TryFillNormalPacks(irnFactor.get(), tmp.data(), 1));
+        ASSERT_FALSE(Detail::TryFillNormalPacks8(irnSingle.get(), tmp.data(), 1));
+        ASSERT_FALSE(Detail::TryFillNormalPacks8(irnFactor.get(), tmp.data(), 1));
         auto sobolBridge = MakeBridgeForPackTest(true, false, false, 4, 1);
         ASSERT_FALSE(Detail::TryFillNormalPacks(sobolBridge.get(), tmp.data(), 0));
+        ASSERT_FALSE(Detail::TryFillNormalPacks8(sobolBridge.get(), tmp.data(), 0));
         const size_t maximum = std::numeric_limits<uint32_t>::max();
         BrownianBridge_ nearEnd(std::unique_ptr<Random_>(NewSobol(2, maximum - 2)));
-        Vector_<> sentinel(8, 7.0);
+        Vector_<> sentinel(16, 7.0);
         try {
             Detail::TryFillNormalPacks(&nearEnd, sentinel.data(), 1);
             FAIL() << "Expected bridged Sobol exhaustion";
         } catch (const Exception_& error) {
             ASSERT_NE(String_(error.what()).find("RandomSequenceExhausted"), String_::npos);
         }
-        ASSERT_EQ(sentinel, Vector_<>(8, 7.0));
+        try {
+            Detail::TryFillNormalPacks8(&nearEnd, sentinel.data(), 1);
+            FAIL() << "Expected bridged Sobol 8-lane exhaustion";
+        } catch (const Exception_& error) {
+            ASSERT_NE(String_(error.what()).find("RandomSequenceExhausted"), String_::npos);
+        }
+        ASSERT_EQ(sentinel, Vector_<>(16, 7.0));
     }
 } // namespace
 
@@ -196,9 +228,14 @@ TEST(RandomTest, TestBridgeBatchedNormalPacksMatchScalarDraws) {
                 ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(true, true, precise, nSteps, 2, nPacks));
                 ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(false, false, precise, nSteps, 1, nPacks));
                 ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(false, false, precise, nSteps, 3, nPacks));
+                ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacks8Case(true, false, precise, nSteps, 1, nPacks));
+                ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacks8Case(true, true, precise, nSteps, 2, nPacks));
+                ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacks8Case(false, false, precise, nSteps, 1, nPacks));
+                ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacks8Case(false, false, precise, nSteps, 3, nPacks));
             }
         }
     }
     ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(true, false, false, 52, 1, 8));
+    ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacks8Case(true, false, false, 52, 1, 8));
     ASSERT_NO_FATAL_FAILURE(CheckBridgePackRejectionAndExhaustion());
 }

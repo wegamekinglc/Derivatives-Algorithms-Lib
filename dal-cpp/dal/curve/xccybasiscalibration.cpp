@@ -212,11 +212,14 @@ namespace Dal {
             Vector_<TypedBlockStorage_<double>> foreignBlocks_;
             Vector_<TypedBlockStorage_<AAD::Number_>> domesticAadBlocks_;
             Vector_<TypedBlockStorage_<AAD::Number_>> foreignAadBlocks_;
+            Vector_<TypedBlockStorage_<AAD::Jit::RecordNumber_>> domesticRecBlocks_;
+            Vector_<TypedBlockStorage_<AAD::Jit::RecordNumber_>> foreignRecBlocks_;
             CurveDefinition_ basisDefinition_;
             CurveJacobianMode_ jacobianMode_;
             double bumpSize_;
             FdScheme_ fdScheme_;
             int* evaluationCount_;
+            std::optional<CompiledResidualKernel_> compiledKernel_;
 
             template <class T_> void BuildBlocks(Vector_<TypedBlockStorage_<T_>>& domestic, Vector_<TypedBlockStorage_<T_>>& foreign) const {
                 domestic.reserve(plans_.size());
@@ -231,6 +234,8 @@ namespace Dal {
             template <class T_> const TypedBlockStorage_<T_>& DomesticBlock(size_t i) const {
                 if constexpr (std::is_same_v<T_, double>)
                     return domesticBlocks_[i];
+                else if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>)
+                    return domesticRecBlocks_[i];
                 else
                     return domesticAadBlocks_[i];
             }
@@ -238,6 +243,8 @@ namespace Dal {
             template <class T_> const TypedBlockStorage_<T_>& ForeignBlock(size_t i) const {
                 if constexpr (std::is_same_v<T_, double>)
                     return foreignBlocks_[i];
+                else if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>)
+                    return foreignRecBlocks_[i];
                 else
                     return foreignAadBlocks_[i];
             }
@@ -270,6 +277,7 @@ namespace Dal {
                                       const Handle_<MarketFixingSnapshot_>& fixings,
                                       const Vector_<XccyCashflowPlan_>& plans,
                                       const CurveDefinition_& basisDefinition,
+                                      const Vector_<>& guess,
                                       CurveJacobianMode_ jacobianMode,
                                       int* evaluationCount)
                 : valuationTime_(valuationTime), pair_(spec.basisPair_), collateralCurrency_(collateralCurrency),
@@ -282,13 +290,21 @@ namespace Dal {
                 for (const auto& instrument : spec.instruments_)
                     marketRates_.push_back(instrument->MarketRate());
                 BuildBlocks<double>(domesticBlocks_, foreignBlocks_);
-                if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC)
+                if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC) {
                     BuildBlocks<AAD::Number_>(domesticAadBlocks_, foreignAadBlocks_);
+                    BuildBlocks<AAD::Jit::RecordNumber_>(domesticRecBlocks_, foreignRecBlocks_);
+                    compiledKernel_ = CompiledResidualKernel_::TryCompile(guess, [&](const Vector_<AAD::Jit::RecordNumber_>& parameters) {
+                        return Residuals<AAD::Jit::RecordNumber_>(parameters);
+                    });
+                }
             }
 
             [[nodiscard]] double BumpSize() const override { return bumpSize_; }
             [[nodiscard]] Vector_<> F(const Vector_<>& x) const override {
                 ++*evaluationCount_;
+                Vector_<> residuals;
+                if (compiledKernel_ && compiledKernel_->TryEvalResiduals(x, &residuals))
+                    return residuals;
                 return Residuals<double>(x);
             }
 
@@ -300,6 +316,9 @@ namespace Dal {
             [[nodiscard]] std::unique_ptr<Underdetermined::Jacobian_> Gradient(const Vector_<>& x, const Vector_<>&) const override {
                 if (jacobianMode_ != CurveJacobianMode_::Value_::ANALYTIC)
                     return nullptr;
+                if (compiledKernel_)
+                    if (auto compiled = compiledKernel_->TryEvalJacobian(x))
+                        return compiled;
                 return TapeResidualJacobian(x,
                                             [&](const Vector_<Dal::AAD::Number_>& parameters) { return Residuals<Dal::AAD::Number_>(parameters); });
             }
@@ -1204,7 +1223,7 @@ namespace Dal {
         std::unique_ptr<Sparse::TriDiagonal_> weights(Underdetermined::WeightsPWC(knotDateTimes, spec.smoothingWeight_));
 
         int evaluationCount = 0;
-        XccyBasisCalibrationFunc_ func(spec, valuationTime, collateralCurrency, fixings, plans, basisDefinition, options.jacobianMode_,
+        XccyBasisCalibrationFunc_ func(spec, valuationTime, collateralCurrency, fixings, plans, basisDefinition, guess, options.jacobianMode_,
                                        &evaluationCount);
         CurveSolveOutput_ solve =
             RunCurveCalibration(func, guess, tolerance, spec.solveMode_ == CurveSolveMode_::Value_::EXACT, options.computeEffJacobianInverse_,

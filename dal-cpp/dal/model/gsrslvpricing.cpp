@@ -1,12 +1,17 @@
 #include <dal/platform/platform.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <set>
+#include <vector>
 
-#include <dal/math/random/pseudorandom.hpp>
 #include <dal/curve/tapeguard.hpp>
+#include <dal/math/aad/detail/tapejit.hpp>
+#include <dal/math/aad/jitrecord.hpp>
+#include <dal/math/random/pseudorandom.hpp>
 #include <dal/model/gsrslv.hpp>
 #include <dal/model/gsrslvpricinginternal.hpp>
 
@@ -47,6 +52,8 @@ namespace Dal {
             }
 
             template <class T_> T_ Positive(const T_& value, const AAD::Scenario_<T_>& path) const {
+                if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>)
+                    return Dal::max(T_(0.0), value) / path[sample_].numeraire_;
                 REQUIRE(std::isfinite(AAD::Value(value)), "InvalidGSRSLVPricing: payoff overflow");
                 const T_ price = AAD::Value(value) > 0.0 ? T_(value / path[sample_].numeraire_) : T_(0.0);
                 REQUIRE(std::isfinite(AAD::Value(price)), "InvalidGSRSLVPricing: payoff overflow");
@@ -291,6 +298,263 @@ namespace Dal {
             const T_ coarse = 0.5 * (payoff.Positive(T_(direct + halves[0]), outer) + payoff.Positive(T_(direct + halves[1]), outer));
             return {fine, std::max(0.0, AAD::Value(coarse) - AAD::Value(fine))};
         }
+
+        template <class PackT_> struct SlvTlsWorkspace_ {
+            std::vector<PackT_> space_;
+            std::vector<PackT_> normalsBuf_;
+            std::vector<PackT_> outBuf_;
+            Vector_<> draw_;
+        };
+
+        template <class PackT_> SlvTlsWorkspace_<PackT_>& SlvWorkspace(size_t spacePacks, size_t normPacks, size_t outPacks, size_t dim) {
+            thread_local SlvTlsWorkspace_<PackT_> ws;
+            if (ws.space_.size() < spacePacks)
+                ws.space_.resize(spacePacks);
+            if (ws.normalsBuf_.size() < normPacks)
+                ws.normalsBuf_.resize(normPacks);
+            if (ws.outBuf_.size() < outPacks)
+                ws.outBuf_.resize(outPacks);
+            ws.draw_.Resize(dim);
+            return ws;
+        }
+
+        void CopySlvParameters(const GSRSLVModelData_& data, Vector_<>* out) {
+            out->clear();
+            out->reserve(2 + static_cast<size_t>(data.leverage_->values_.Rows() * data.leverage_->values_.Cols()));
+            out->push_back(data.kappa_);
+            out->push_back(data.volOfVol_);
+            for (int r = 0; r < data.leverage_->values_.Rows(); ++r)
+                for (int c = 0; c < data.leverage_->values_.Cols(); ++c)
+                    out->push_back(data.leverage_->values_(r, c));
+        }
+
+        template <class PackT_>
+        void PackAntitheticPairs(size_t dim,
+                                 int pairBase,
+                                 int packPairs,
+                                 const Vector_<Vector_<>>& cachedNormals,
+                                 PseudoRandom_* generator,
+                                 Vector_<>* draw,
+                                 PackT_* dst) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            for (size_t d = 0; d < dim; ++d)
+                dst[d].fill(0.0);
+            for (int k = 0; k < packPairs; ++k) {
+                const Vector_<>* src = nullptr;
+                if (generator) {
+                    generator->FillNormal(draw);
+                    src = draw;
+                } else {
+                    src = &cachedNormals[pairBase + k];
+                }
+                for (size_t d = 0; d < dim; ++d) {
+                    const double z = (*src)[d];
+                    dst[d][2 * k] = z;
+                    dst[d][2 * k + 1] = -z;
+                }
+            }
+            for (size_t lane = static_cast<size_t>(2 * packPairs); lane < LANES; ++lane)
+                for (size_t d = 0; d < dim; ++d)
+                    dst[d][lane] = 0.0;
+        }
+
+        struct CompiledSlvKernel_ {
+            AAD::Jit::Kernel_ kernel_;
+            size_t slvCount_ = 0;
+            size_t dim_ = 0;
+            size_t payoffs_ = 0;
+            Vector_<String_> slvLabels_;
+            Handle_<MultiFactorGSRModelData_> gaussian_;
+            Vector_<> rateShifts_;
+            Vector_<> leverageTimes_;
+            Vector_<> varianceCorrelations_;
+            double maxStep_ = 0.0;
+
+            [[nodiscard]] bool MatchesGeometry(const GSRSLVModelData_& data) const {
+                return data.gaussian_.get() == gaussian_.get() && data.leverage_->rateShifts_ == rateShifts_ &&
+                       data.leverage_->times_ == leverageTimes_ && data.varianceCorrelations_ == varianceCorrelations_ &&
+                       data.maxStep_ == maxStep_;
+            }
+
+            [[nodiscard]] bool ResolveLabelColumns(const Vector_<String_>& labels, Vector_<size_t>* cols) const {
+                cols->clear();
+                cols->reserve(labels.size());
+                for (const auto& label : labels) {
+                    const auto it = std::find(slvLabels_.begin(), slvLabels_.end(), label);
+                    if (it == slvLabels_.end())
+                        return false;
+                    cols->push_back(static_cast<size_t>(it - slvLabels_.begin()));
+                }
+                return true;
+            }
+
+            static std::optional<CompiledSlvKernel_> BuildKernel(const GSRSLVModelData_& data,
+                                                                 const Vector_<>& outerTimeline,
+                                                                 const Vector_<AAD::SampleDef_>& outerDefinitions,
+                                                                 const Vector_<Payoff_>& payoffs) {
+                const auto start = std::chrono::steady_clock::now();
+                AAD::GSRSLV_<AAD::Jit::RecordNumber_> model(data);
+                model.Allocate(outerTimeline, outerDefinitions);
+                const auto& names = model.ParameterLabels();
+                const size_t firstSLV = static_cast<size_t>(std::find(names.begin(), names.end(), String_("kappa")) - names.begin());
+                const size_t totalParams = model.Parameters().size();
+                if (firstSLV >= totalParams)
+                    return std::nullopt;
+                AAD::Jit::RecordScope_ scope;
+                for (size_t p = firstSLV; p < totalParams; ++p)
+                    *model.Parameters()[p] = scope.MarkInput(AAD::Value(*model.Parameters()[p]));
+                model.Init(outerTimeline, outerDefinitions);
+                const size_t dim = model.SimDim();
+                Vector_<AAD::Jit::RecordNumber_> recNormals(dim);
+                for (size_t d = 0; d < dim; ++d)
+                    recNormals[d] = scope.MarkInputNoDiff(0.0);
+                AAD::Scenario_<AAD::Jit::RecordNumber_> path;
+                AAD::AllocatePath(outerDefinitions, path);
+                model.GenerateRecordedPath(recNormals, &path);
+                for (const auto& payoff : payoffs)
+                    scope.MarkOutput(payoff.Positive(payoff.Sum(payoff.terms_, path), path));
+                auto kernel = scope.CompileWide();
+                if (!kernel.cacheHit_)
+                    AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                CompiledSlvKernel_ out;
+                out.kernel_ = std::move(kernel);
+                out.slvCount_ = totalParams - firstSLV;
+                out.dim_ = dim;
+                out.payoffs_ = payoffs.size();
+                out.slvLabels_ = Vector_<String_>(names.begin() + firstSLV, names.end());
+                out.gaussian_ = data.gaussian_;
+                out.rateShifts_ = data.leverage_->rateShifts_;
+                out.leverageTimes_ = data.leverage_->times_;
+                out.varianceCorrelations_ = data.varianceCorrelations_;
+                out.maxStep_ = data.maxStep_;
+                return out;
+            }
+
+            static std::optional<CompiledSlvKernel_> TryBuild(const GSRSLVModelData_& data,
+                                                              const Vector_<>& outerTimeline,
+                                                              const Vector_<AAD::SampleDef_>& outerDefinitions,
+                                                              const Vector_<Payoff_>& payoffs) {
+                if (!AAD::CaptureEngine().jit_ || !AAD::Jit::Available() || payoffs.empty())
+                    return std::nullopt;
+                try {
+                    return BuildKernel(data, outerTimeline, outerDefinitions, payoffs);
+                } catch (const AAD::Jit::Unsupported_&) {
+                    return std::nullopt;
+                } catch (const Exception_&) {
+                    return std::nullopt;
+                }
+            }
+
+            template <class PackT_>
+            bool AccumulatePricePack(const PackT_* packOut, int count, int* pairIdx, Vector_<>* means, Vector_<>* squares) const {
+                for (int k = 0; k < count; ++k, ++(*pairIdx)) {
+                    for (size_t i = 0; i < payoffs_; ++i) {
+                        const double v0 = packOut[i][2 * k], v1 = packOut[i][2 * k + 1];
+                        if (!std::isfinite(v0) || !std::isfinite(v1))
+                            return false;
+                        const double avg = 0.5 * (v0 + v1);
+                        const double delta = avg - (*means)[i];
+                        (*means)[i] += delta / static_cast<double>(*pairIdx + 1);
+                        (*squares)[i] += delta * (avg - (*means)[i]);
+                    }
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            bool EvalPriceTyped(const GSRSLVModelData_& data,
+                                int pairs,
+                                int seed,
+                                const Vector_<Vector_<>>& cachedNormals,
+                                Vector_<GSRMonteCarloPrice_>* out) const {
+                constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+                constexpr int PAIRS_PER_PACK = static_cast<int>(LANES / 2);
+                const size_t tilePacks = 32;
+                auto& ws = SlvWorkspace<PackT_>(kernel_.workspacePacks_, tilePacks * std::max<size_t>(1, dim_), tilePacks * payoffs_, dim_);
+                Vector_<> params;
+                CopySlvParameters(data, &params);
+                for (size_t i = 0; i < slvCount_; ++i)
+                    ws.space_[i].fill(params[i]);
+                kernel_.Prepare(ws.space_.data());
+                auto generator = cachedNormals.empty() ? Generator(seed, dim_, 0) : nullptr;
+                Vector_<> means(payoffs_, 0.0), squares(payoffs_, 0.0), conditional(payoffs_, 0.0);
+                int pairIdx = 0;
+                while (pairIdx < pairs) {
+                    const int batchPairs = std::min(pairs - pairIdx, static_cast<int>(tilePacks) * PAIRS_PER_PACK);
+                    const size_t packs = static_cast<size_t>((batchPairs + PAIRS_PER_PACK - 1) / PAIRS_PER_PACK);
+                    for (size_t p = 0; p < packs; ++p) {
+                        const int base = pairIdx + static_cast<int>(p) * PAIRS_PER_PACK;
+                        const int count = std::min(PAIRS_PER_PACK, pairs - base);
+                        PackAntitheticPairs(dim_, base, count, cachedNormals, generator.get(), &ws.draw_, ws.normalsBuf_.data() + p * dim_);
+                    }
+                    kernel_.ForwardBatch(ws.space_.data(), ws.normalsBuf_.data(), packs, ws.outBuf_.data());
+                    for (size_t p = 0; p < packs; ++p) {
+                        const int count = std::min(PAIRS_PER_PACK, pairs - pairIdx);
+                        if (!AccumulatePricePack(ws.outBuf_.data() + p * payoffs_, count, &pairIdx, &means, &squares))
+                            return false;
+                    }
+                }
+                *out = SamplingPrices(means, squares, conditional, pairs);
+                return true;
+            }
+
+            template <class PackT_>
+            bool AccumulateJacobianRow(size_t row, size_t liveLanes, const Vector_<size_t>& cols, PackT_* space, Matrix_<>* acc) const {
+                for (size_t lane = 0; lane < liveLanes; ++lane)
+                    if (!std::isfinite(space[kernel_.outputs_[row]][lane]))
+                        return false;
+                kernel_.ClearSeeds(space);
+                for (size_t lane = 0; lane < liveLanes; ++lane)
+                    space[kernel_.outputSeeds_[row]][lane] = 1.0;
+                kernel_.ClearAdjoints(space);
+                kernel_.Reverse(space);
+                AAD::Jit::CountSweep(true);
+                for (size_t c = 0; c < cols.size(); ++c) {
+                    const auto& grad = space[kernel_.primalPacks_ + cols[c]];
+                    double sum = 0.0;
+                    for (size_t lane = 0; lane < liveLanes; ++lane)
+                        sum += grad[lane];
+                    if (!std::isfinite(sum))
+                        return false;
+                    (*acc)(static_cast<int>(row), static_cast<int>(c)) += sum;
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            bool EvalJacobianTyped(const GSRSLVModelData_& data,
+                                   const Vector_<size_t>& cols,
+                                   int pairs,
+                                   int seed,
+                                   const Vector_<Vector_<>>& cachedNormals,
+                                   Matrix_<>* result) const {
+                constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+                constexpr int PAIRS_PER_PACK = static_cast<int>(LANES / 2);
+                auto& ws = SlvWorkspace<PackT_>(kernel_.workspacePacks_, std::max<size_t>(1, dim_), payoffs_, dim_);
+                Vector_<> params;
+                CopySlvParameters(data, &params);
+                for (size_t i = 0; i < slvCount_; ++i)
+                    ws.space_[i].fill(params[i]);
+                kernel_.Prepare(ws.space_.data());
+                auto generator = cachedNormals.empty() ? Generator(seed, dim_, 0) : nullptr;
+                Matrix_<> acc(static_cast<int>(payoffs_), static_cast<int>(cols.size()), 0.0);
+                for (int pairIdx = 0; pairIdx < pairs; pairIdx += PAIRS_PER_PACK) {
+                    const int count = std::min(PAIRS_PER_PACK, pairs - pairIdx);
+                    const size_t liveLanes = static_cast<size_t>(2 * count);
+                    PackAntitheticPairs(dim_, pairIdx, count, cachedNormals, generator.get(), &ws.draw_, ws.space_.data() + slvCount_);
+                    kernel_.Forward(ws.space_.data());
+                    for (size_t row = 0; row < payoffs_; ++row)
+                        if (!AccumulateJacobianRow(row, liveLanes, cols, ws.space_.data(), &acc))
+                            return false;
+                }
+                const double invPaths = 1.0 / static_cast<double>(2 * pairs);
+                for (int r = 0; r < acc.Rows(); ++r)
+                    for (int c = 0; c < acc.Cols(); ++c)
+                        acc(r, c) *= invPaths;
+                *result = std::move(acc);
+                return true;
+            }
+        };
     } // namespace
 
     namespace GSRSLVPricingInternal {
@@ -303,6 +567,7 @@ namespace Dal {
             Vector_<Vector_<>> normals_;
             size_t dimension_;
             GSRMonteCarloSettings_ settings_;
+            std::optional<CompiledSlvKernel_> compiled_;
 
             void FillNormals(PseudoRandom_* generator, int pair, Vector_<>* normals) const {
                 if (generator)
@@ -412,10 +677,23 @@ namespace Dal {
                     generator->FillNormal(&normals);
                 }
             }
+            if (!prepared->conditional_)
+                prepared->compiled_ = CompiledSlvKernel_::TryBuild(data, outerTimeline, outerDefinitions, prepared->payoffs_);
             data_ = std::move(prepared);
         }
 
         Vector_<GSRMonteCarloPrice_> PreparedPricer_::Price(const GSRSLVModelData_& data) const {
+            if (data_->compiled_ && AAD::CaptureEngine().jit_ && data_->compiled_->MatchesGeometry(data)) {
+                Vector_<GSRMonteCarloPrice_> compiledOut;
+                const bool ok =
+                    data_->compiled_->kernel_.lanes_ == 8
+                        ? data_->compiled_->EvalPriceTyped<AAD::Jit::Pack512_>(data, data_->settings_.paths_ / 2, data_->settings_.seed_,
+                                                                               data_->normals_, &compiledOut)
+                        : data_->compiled_->EvalPriceTyped<AAD::Jit::Pack_>(data, data_->settings_.paths_ / 2, data_->settings_.seed_,
+                                                                            data_->normals_, &compiledOut);
+                if (ok)
+                    return compiledOut;
+            }
             const size_t count = data_->payoffs_.size();
             Vector_<> first(count), firstConditional(count), means(count, 0.0), squares(count, 0.0), conditional(count, 0.0);
             data_->Samples<double>(
@@ -442,6 +720,20 @@ namespace Dal {
             std::set<String_> unique;
             for (const auto& label : labels)
                 REQUIRE(unique.insert(label).second, "InvalidGSRSLVPricing: duplicate Jacobian parameter " + label);
+            if (data_->compiled_ && AAD::CaptureEngine().jit_ && data_->compiled_->MatchesGeometry(data)) {
+                Vector_<size_t> cols;
+                if (data_->compiled_->ResolveLabelColumns(labels, &cols)) {
+                    Matrix_<> compiledJac;
+                    const bool ok =
+                        data_->compiled_->kernel_.lanes_ == 8
+                            ? data_->compiled_->EvalJacobianTyped<AAD::Jit::Pack512_>(data, cols, data_->settings_.paths_ / 2,
+                                                                                      data_->settings_.seed_, data_->normals_, &compiledJac)
+                            : data_->compiled_->EvalJacobianTyped<AAD::Jit::Pack_>(data, cols, data_->settings_.paths_ / 2,
+                                                                                   data_->settings_.seed_, data_->normals_, &compiledJac);
+                    if (ok)
+                        return compiledJac;
+                }
+            }
             TapeGuard_ guard(AAD::Tape());
             Matrix_<> result(data_->payoffs_.size(), labels.size(), 0.0);
             const int pairs = data_->settings_.paths_ / 2;

@@ -123,6 +123,7 @@ namespace Dal {
         template class DiscountZeroRate_<AAD::Number_>;
         template class DiscountZeroRate_<AAD::Number_, DiscountCurve_<AAD::Number_>>;
         template class DiscountZeroRate_<AAD::Jit::RecordNumber_>;
+        template class DiscountZeroRate_<AAD::Jit::RecordNumber_, DiscountCurve_<AAD::Jit::RecordNumber_>>;
     } // namespace Tape
 
     std::unique_ptr<DiscountCurve_> NewDiscountZeroRate(const String_& name,

@@ -9,6 +9,7 @@
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/ycimp.hpp>
 #include <dal/curve/ycinstrument.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/storage/_repository.hpp>
 #include <dal/storage/globals.hpp>
@@ -443,4 +444,30 @@ TEST(XccyJointCalibrationTest, TestOmittedFixingsCaptureAllHistoricalRequestsOnc
     JointXccyCalibrationSpec_ emptyExplicit = fixture.spec_;
     emptyExplicit.fixings_ = Handle_<MarketFixingSnapshot_>(new MarketFixingSnapshot_());
     AssertCalibrationFailsWith(emptyExplicit, FxIndexName(config.pair_).c_str());
+}
+
+TEST(XccyJointCalibrationTest, TestCompiledJitMatchesAadetAndUsesJitSweeps) {
+    const JointFixture_ fixture = MakeJointFixture();
+    JointXccyCalibrationOptions_ options;
+    options.computeForwardJacobian_ = true;
+
+    const auto aadetResult = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return CalibrateJointXccyMarket(fixture.spec_, options);
+    }();
+
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jitResult = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return CalibrateJointXccyMarket(fixture.spec_, options);
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_TRUE(jitResult.converged_);
+    AssertParameters(PwcParameters(*jitResult.basisCurve_), PwcParameters(*aadetResult.basisCurve_));
+    ASSERT_EQ(jitResult.jacobianAtSolution_.Rows(), aadetResult.jacobianAtSolution_.Rows());
+    ASSERT_EQ(jitResult.jacobianAtSolution_.Cols(), aadetResult.jacobianAtSolution_.Cols());
+    for (int r = 0; r < jitResult.jacobianAtSolution_.Rows(); ++r)
+        for (int c = 0; c < jitResult.jacobianAtSolution_.Cols(); ++c)
+            ASSERT_NEAR(jitResult.jacobianAtSolution_(r, c), aadetResult.jacobianAtSolution_(r, c), 1.0e-10);
 }

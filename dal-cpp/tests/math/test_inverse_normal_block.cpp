@@ -113,3 +113,22 @@ TEST(InverseNormalBlockTest, TestVectorAndRemainderBoundaries) {
             AssertSame(values[i + 1], Dal::InverseNCDF(expected[i + 1], false, false));
     }
 }
+
+TEST(InverseNormalBlockTest, TestMixedCentralAndTailMasksAcrossEightLanes) {
+    // Exercise every 8-lane tail bitmask pattern (0..255) across 256*8 = 2048 values.
+    std::vector<double> values(256 * 8);
+    for (unsigned mask = 0; mask < 256; ++mask) {
+        for (size_t lane = 0; lane < 8; ++lane) {
+            const bool inTail = ((mask >> lane) & 1U) != 0U;
+            if (inTail)
+                values[mask * 8 + lane] = (lane & 1U) ? (0.999 - 0.001 * static_cast<double>(lane)) : (0.001 + 0.001 * static_cast<double>(lane));
+            else
+                values[mask * 8 + lane] = 0.1 + 0.1 * static_cast<double>(lane);
+        }
+    }
+    auto expected = values;
+    for (auto& value : expected)
+        value = Dal::InverseNCDF(value, false, false);
+    Dal::Math::InverseNCDFBlock(values.data(), values.size());
+    ASSERT_EQ(std::memcmp(values.data(), expected.data(), values.size() * sizeof(double)), 0);
+}
