@@ -158,23 +158,25 @@ namespace Dal::Script {
             };
 
             // ActiveWait can run unrelated AAD tasks. Open the tape only after joining the workers.
+            template <class T_> std::unique_ptr<AAD::GSR_<T_>> MakeGsrModel(const ModelData_& data) {
+                using Model = AAD::GSR_<T_>;
+                if (const auto* basis = dynamic_cast<const GSRBasisModelData_*>(&data))
+                    return std::make_unique<Model>(*basis);
+                if (const auto* multi = dynamic_cast<const MultiFactorGSRModelData_*>(&data))
+                    return std::make_unique<Model>(*multi);
+                if (const auto* single = dynamic_cast<const GSRModelData_*>(&data))
+                    return std::make_unique<Model>(*single);
+                throw Unsupported_{"Unsupported GSR data"};
+            }
+
             void PullbackRates(const PreparedScript_& prepared,
                                const ModelData_& data,
                                const AADBatchSettings_& settings,
                                const Vector_<>& seeds,
                                Vector_<>* risks) {
-                using Model = AAD::GSR_<AAD::Number_>;
                 AAD::RecordingScope_ recording;
                 ConfigurePassiveConstants(prepared, settings, &recording);
-                std::unique_ptr<Model> model;
-                if (const auto* basis = dynamic_cast<const GSRBasisModelData_*>(&data))
-                    model = std::make_unique<Model>(*basis);
-                else if (const auto* multi = dynamic_cast<const MultiFactorGSRModelData_*>(&data))
-                    model = std::make_unique<Model>(*multi);
-                else if (const auto* single = dynamic_cast<const GSRModelData_*>(&data))
-                    model = std::make_unique<Model>(*single);
-                else
-                    throw Unsupported_{"Unsupported GSR data"};
+                auto model = MakeGsrModel<AAD::Number_>(data);
                 model->Allocate(prepared.TimeLine(), prepared.DefLine());
                 Admit(model->Parameters().size() == settings.nParams_, "Inconsistent GSR parameters");
                 AAD::Rewind(*AAD::Tape());
@@ -269,15 +271,35 @@ namespace Dal::Script {
                         sample->discounts_.push_back(price(bond));
                 }
 
-                void BuildRates(const AAD::GSR_<double>& model, const Vector_<>& coefficients, size_t constants) {
+                template <class Step_, class Bind_>
+                void AdvanceFlatRateStep(const Step_& step, size_t n, const Bind_& bind, size_t* random, Values_* state, Scalar_* logNum) {
+                    auto logDiscount = bind(step.a_);
+                    for (size_t k = 0; k < n; ++k) {
+                        const auto loading = bind(step.loading_[k]);
+                        const auto normal = bind(step.discountNormals_[k]);
+                        logDiscount = logDiscount - (loading * (*state)[k] + normal * graph_.Input(*random + k));
+                    }
+                    *logNum = *logNum - logDiscount;
+                    for (size_t k = 0; k < n; ++k)
+                        for (size_t j = 0; j <= k; ++j)
+                            (*state)[k] = (*state)[k] + bind(step.lower_(k, j)) * graph_.Input(*random + j);
+                    *random += n;
+                }
+
+                void BuildRates(const AAD::GSR_<double>& model,
+                                const Vector_<>& coefficients,
+                                size_t constants,
+                                const std::vector<size_t>* coeffSlots = nullptr) {
                     const size_t n = model.NumFactors();
                     Admit(Access_::Steps(model).size() <= 512, "Unsupported GSR timeline");
-                    graph_.active_ = coefficients.size() + constants;
-                    Admit(graph_.Inputs() <= MAX_SLOTS, "GSR coefficient limit");
+                    if (!coeffSlots) {
+                        graph_.active_ = coefficients.size() + constants;
+                        Admit(graph_.Inputs() <= MAX_SLOTS, "GSR coefficient limit");
+                    }
                     size_t bound = 0;
-                    const auto bind = [&](double value) {
+                    const auto bind = [&](double value) -> Scalar_ {
                         Admit(bound < coefficients.size() && coefficients[bound] == value, "Inconsistent GSR coefficient order");
-                        return graph_.Input(bound++);
+                        return coeffSlots ? Scalar_{&graph_, (*coeffSlots)[bound++]} : graph_.Input(bound++);
                     };
                     const auto zero = graph_.Literal(0.0);
                     Values_ state(n, zero);
@@ -285,20 +307,8 @@ namespace Dal::Script {
                     size_t random = graph_.active_;
                     const auto& steps = Access_::Steps(model);
                     for (size_t i = 0; i < steps.size(); ++i) {
-                        const auto& step = steps[i];
-                        if (step.advances_) {
-                            auto logDiscount = bind(step.a_);
-                            for (size_t k = 0; k < n; ++k) {
-                                const auto loading = bind(step.loading_[k]);
-                                const auto normal = bind(step.discountNormals_[k]);
-                                logDiscount = logDiscount - (loading * state[k] + normal * graph_.Input(random + k));
-                            }
-                            logNumeraire = logNumeraire - logDiscount;
-                            for (size_t k = 0; k < n; ++k)
-                                for (size_t j = 0; j <= k; ++j)
-                                    state[k] = state[k] + bind(step.lower_(k, j)) * graph_.Input(random + j);
-                            random += n;
-                        }
+                        if (steps[i].advances_)
+                            AdvanceFlatRateStep(steps[i], n, bind, &random, &state, &logNumeraire);
                         Sample_ sample{{zero}, AAD::Jit::Exp(logNumeraire), {}, {}};
                         graph_.guards_.denominators_.push_back(sample.numeraire_.slot_);
                         const auto prices = BondPrices(model, i, state, bind);
@@ -522,6 +532,52 @@ namespace Dal::Script {
                     UnpackHybridSamples(scenario);
                 }
 
+                template <class RecModel_, class VisitFn_>
+                static Graph_ RecordCoeffGraph(const Vector_<>& times,
+                                               const Vector_<AAD::SampleDef_>& defLine,
+                                               const AADBatchSettings_& settings,
+                                               const AAD::Model_<double>& doubleModel,
+                                               const Vector_<>& constValues,
+                                               RecModel_* recorded,
+                                               const VisitFn_& visitFn,
+                                               std::vector<size_t>* coeffSlots) {
+                    recorded->Allocate(times, defLine);
+                    Admit(recorded->Parameters().size() == settings.nParams_ && recorded->SimDim() == doubleModel.SimDim(),
+                          "Inconsistent recorded JIT dimensions");
+                    RecordScope_ scope;
+                    const auto& recParams = recorded->Parameters();
+                    const auto& dblParams = doubleModel.Parameters();
+                    for (size_t i = 0; i < recParams.size(); ++i)
+                        *recParams[i] = scope.MarkInput(*dblParams[i]);
+                    for (size_t i = 0; i < settings.nConstVars_; ++i)
+                        scope.MarkInput(i < constValues.size() ? constValues[i] : 0.0);
+                    for (size_t i = 0; i < recorded->SimDim(); ++i)
+                        scope.MarkInputNoDiff(0.0);
+                    recorded->Init(times, defLine);
+                    visitFn(*recorded, [&](const RecordNumber_& c) { scope.MarkOutput(c); });
+                    Graph_ g = scope.BuildGraph();
+                    *coeffSlots = std::move(g.outputs_);
+                    g.outputs_.clear();
+                    g.root_ = NO_OPERAND;
+                    return g;
+                }
+
+                void BuildGsrRecorded(const Vector_<>& times,
+                                      const Vector_<AAD::SampleDef_>& defLine,
+                                      const AADBatchSettings_& settings,
+                                      const AAD::GSR_<double>& doubleModel,
+                                      const ModelData_& data,
+                                      const Vector_<>& coefficients,
+                                      const Vector_<>& constValues) {
+                    auto recorded = MakeGsrModel<RecordNumber_>(data);
+                    std::vector<size_t> coeffSlots;
+                    graph_ = RecordCoeffGraph(
+                        times, defLine, settings, doubleModel, constValues, recorded.get(),
+                        [](const AAD::GSR_<RecordNumber_>& m, const auto& fn) { AAD::GsrJitAccess_::Visit(m, fn); }, &coeffSlots);
+                    Admit(coeffSlots.size() == coefficients.size(), "Inconsistent recorded GSR coefficients");
+                    BuildRates(doubleModel, coefficients, settings.nConstVars_, &coeffSlots);
+                }
+
                 explicit Path_(Graph_ graph) : graph_(std::move(graph)) {}
 
                 Path_(const PreparedScript_* prepared,
@@ -531,9 +587,14 @@ namespace Dal::Script {
                       const ModelData_* data,
                       const AAD::GSR_<double>* rates,
                       const Vector_<>& inputs,
-                      const Vector_<>& constValues)
+                      const Vector_<>& constValues,
+                      bool recordRates = false,
+                      const Vector_<AAD::SampleDef_>* defLine = nullptr)
                     : graph_{settings.nParams_ + settings.nConstVars_, model.SimDim()} {
-                    if (rates)
+                    if (rates && recordRates) {
+                        Admit(data != nullptr && (prepared != nullptr || defLine != nullptr), "Unprepared GSR second-order JIT");
+                        BuildGsrRecorded(times, prepared ? prepared->DefLine() : *defLine, settings, *rates, *data, inputs, constValues);
+                    } else if (rates)
                         BuildRates(*rates, inputs, settings.nConstVars_);
                     else if (const auto* hybrid = data ? dynamic_cast<const HybridModelData_*>(data) : nullptr;
                              hybrid && typeid(model) == typeid(AAD::HybridModel_<double>)) {
@@ -2525,6 +2586,7 @@ namespace Dal::Script {
                 Scalar_ carryRate_;
                 std::vector<Scalar_> logDfs_;
                 std::vector<Scalar_> stepCarries_;
+                bool secondOrder_ = false;
             };
 
             Scalar_ LocalVolLogDiscount(Graph_* g, const LocalVolHybridSpec_& spec, double time) {
@@ -2671,7 +2733,7 @@ namespace Dal::Script {
                 auto bodyState = InitLocalVolBodyState(&bg, carryBase, nVars, zero, ctx);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[eventStart],
                                  ctx.program_->ConstStreams()[eventStart], &bodyPath, 0, sample, zero, one, zero, zero, {}, logDf ? 0U : 2U, false,
-                                 &paramLits, &info.obsAssets_, &ctx.vecModes_, 0};
+                                 &paramLits, &info.obsAssets_, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), &bodyState);
                 EmitLocalVolBodyOutputs(&bg, logSpot, bodyState, ctx);
                 return {nInv, nCarry, layout.paramCount_, 1, std::move(bg), nStepIn};
@@ -2795,7 +2857,7 @@ namespace Dal::Script {
                 path->samples_[i] = std::move(sample);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[i], ctx.program_->ConstStreams()[i],
                                  path,          i,       path->samples_[i], zero, one, zero, zero, {}, ctx.constBase_, false,
-                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                                 nullptr,       nullptr, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), state);
             }
 
@@ -2844,9 +2906,12 @@ namespace Dal::Script {
                                                                 const AAD::Model_<double>& model,
                                                                 const ModelData_& data,
                                                                 const ScriptCompiled_& program,
-                                                                const AADBatchSettings_& settings) {
+                                                                const AADBatchSettings_& settings,
+                                                                bool secondOrder = false) {
                 const auto spec = MatchLocalVolHybrid(prepared, model, data, program, settings);
                 if (!spec)
+                    return std::nullopt;
+                if (secondOrder && spec->table_.rows_ * spec->table_.cols_ > 64)
                     return std::nullopt;
                 const auto vecModes = AnalyzeVectorModes(product, program);
                 std::vector<LoopStepInfo_> infos;
@@ -2867,7 +2932,7 @@ namespace Dal::Script {
                 auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
                 const LocalVolLoopCtx_ ctx{&prepared,    &program, settings, vecModes, scalarVecIds, *spec, outerTableId,
                                            path.graph_.active_ - settings.nConstVars_, spot, rate, carryRate, std::move(logDfs),
-                                           std::move(stepCarries)};
+                                           std::move(stepCarries), secondOrder};
                 LowerLocalVolSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &logSpot, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
@@ -3096,6 +3161,10 @@ namespace Dal::Script {
                 const std::vector<GsrObsSig_>& sigs_;
                 size_t nFactors_;
                 size_t constBase_;
+                const std::vector<size_t>* coeffSlots_ = nullptr;
+                bool secondOrder_ = false;
+
+                [[nodiscard]] size_t CoeffSlot(size_t i) const { return coeffSlots_ ? (*coeffSlots_)[i] : i; }
             };
 
             size_t MatchGsrRunLength(size_t i,
@@ -3205,7 +3274,7 @@ namespace Dal::Script {
                 auto bodyState = InitModelBodyState(&bg, carryBase + n + 1, nVars, zero, ctx.vecModes_, ctx.scalarVecIds_);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[start],
                                  ctx.program_->ConstStreams()[start], &bodyPath, 0, sample, zero, one, zero, zero, {}, 0, false, &paramLits,
-                                 &info.obsAssets_, &ctx.vecModes_, 0};
+                                 &info.obsAssets_, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), &bodyState);
                 Values_ carries = state;
                 carries.push_back(logNum);
@@ -3223,9 +3292,9 @@ namespace Dal::Script {
                 auto& g = path->graph_;
                 const size_t n = ctx.nFactors_;
                 const auto zero = g.Literal(0.0), one = g.Literal(1.0);
-                const auto bind = [&](double value) {
+                const auto bind = [&](double value) -> Scalar_ {
                     Admit(*bound < ctx.coeffs_.size() && ctx.coeffs_[*bound] == value, "Inconsistent GSR loop coefficient order");
-                    return g.Input((*bound)++);
+                    return {&g, ctx.CoeffSlot((*bound)++)};
                 };
                 const auto& step = AAD::GsrJitAccess_::Steps(*ctx.model_)[i];
                 if (step.advances_) {
@@ -3249,7 +3318,7 @@ namespace Dal::Script {
                 path->samples_[i] = std::move(sample);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[i], ctx.program_->ConstStreams()[i],
                                  path,          i,       path->samples_[i], zero, one, zero, zero, {}, ctx.constBase_, false,
-                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                                 nullptr,       nullptr, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), state);
             }
 
@@ -3281,7 +3350,7 @@ namespace Dal::Script {
                 for (size_t k = 0; k < len; ++k) {
                     Admit(CountGsrStepCoeffSlots(*ctx.model_, start + k) == nStepIn, "Inconsistent GSR loop step input width");
                     for (size_t s = 0; s < nStepIn; ++s)
-                        stepInputs.push_back((*bound)++);
+                        stepInputs.push_back(ctx.CoeffSlot((*bound)++));
                 }
                 const auto outs = AddLoop(&path->graph_,
                                           {bodyId, len, *normalIdx, std::move(invs), std::move(carries), layout.table_, {}, std::move(stepInputs)});
@@ -3333,16 +3402,36 @@ namespace Dal::Script {
                 Admit(bound == ctx.coeffs_.size() && normalIdx == path->graph_.normals_, "Inconsistent GSR loop path dimension");
             }
 
+            Path_ InitGsrLoopPath(const ScriptProduct_& product,
+                                  const PreparedScript_& prepared,
+                                  const AAD::GSR_<double>& model,
+                                  const ModelData_& data,
+                                  const AADBatchSettings_& settings,
+                                  const Vector_<>& coeffs,
+                                  bool secondOrder,
+                                  std::vector<size_t>* coeffSlots) {
+                if (!secondOrder)
+                    return Path_(Graph_{coeffs.size() + settings.nConstVars_, model.SimDim()});
+                auto recorded = MakeGsrModel<RecordNumber_>(data);
+                Graph_ g = Path_::RecordCoeffGraph(
+                    prepared.TimeLine(), prepared.DefLine(), settings, model, product.ConstVarValues(), recorded.get(),
+                    [](const AAD::GSR_<RecordNumber_>& m, const auto& fn) { AAD::GsrJitAccess_::Visit(m, fn); }, coeffSlots);
+                Admit(coeffSlots->size() == coeffs.size(), "Inconsistent recorded GSR loop coefficients");
+                return Path_(std::move(g));
+            }
+
             std::optional<Path_> TryBuildGsrLoopPath(const ScriptProduct_& product,
                                                      const PreparedScript_& prepared,
                                                      const AAD::GSR_<double>& model,
+                                                     const ModelData_& data,
                                                      const ScriptCompiled_& program,
                                                      const AADBatchSettings_& settings,
-                                                     const Vector_<>& coeffs) {
+                                                     const Vector_<>& coeffs,
+                                                     bool secondOrder = false) {
                 const size_t nEvents = program.NodeStreams().size();
                 if (nEvents < 16 || !CheckOneToOneEventTimeline(prepared, program))
                     return std::nullopt;
-                if (coeffs.size() + settings.nConstVars_ + model.SimDim() > MAX_SLOTS)
+                if (!secondOrder && coeffs.size() + settings.nConstVars_ + model.SimDim() > MAX_SLOTS)
                     return std::nullopt;
                 const auto vecModes = AnalyzeVectorModes(product, program);
                 std::vector<LoopStepInfo_> infos;
@@ -3350,12 +3439,15 @@ namespace Dal::Script {
                 BuildGsrLoopInfos(prepared, model, program, settings, vecModes, &infos, &sigs);
                 if (!HasGsrLoopRun(program, infos, sigs))
                     return std::nullopt;
-                Path_ path(Graph_{coeffs.size() + settings.nConstVars_, model.SimDim()});
+                std::vector<size_t> coeffSlots;
+                Path_ path = InitGsrLoopPath(product, prepared, model, data, settings, coeffs, secondOrder, &coeffSlots);
                 path.samples_.resize(nEvents);
                 Values_ modelState(model.NumFactors() + 1, path.graph_.Literal(0.0));
                 std::vector<size_t> scalarVecIds;
                 auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
-                const GsrLoopCtx_ ctx{&prepared, &model, &program, settings, coeffs, vecModes, scalarVecIds, sigs, model.NumFactors(), coeffs.size()};
+                const size_t constBase = secondOrder ? settings.nParams_ : coeffs.size();
+                const GsrLoopCtx_ ctx{&prepared, &model,    &program, settings, coeffs, vecModes, scalarVecIds, sigs, model.NumFactors(),
+                                      constBase, secondOrder ? &coeffSlots : nullptr, secondOrder};
                 LowerGsrLoopSequence(infos, ctx, &path, &modelState, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
@@ -3698,6 +3790,7 @@ namespace Dal::Script {
                 const GsrSlvRecordedMeta_& meta_;
                 size_t outerLevTid_;
                 size_t constBase_;
+                bool secondOrder_ = false;
             };
 
             LoopBody_ BuildGsrSlvEventBody(size_t eventStart,
@@ -3745,7 +3838,7 @@ namespace Dal::Script {
                 auto bodyState = InitModelBodyState(&bg, carryBase + nModel, nVars, zero, ctx.vecModes_, ctx.scalarVecIds_);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[eventStart],
                                  ctx.program_->ConstStreams()[eventStart], &bodyPath, 0, sample, zero, one, zero, zero, {}, 2U, false, &paramLits,
-                                 &info.obsAssets_, &ctx.vecModes_, 0};
+                                 &info.obsAssets_, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), &bodyState);
                 EmitStateOutputs(&bg, modelState, bodyState, ctx.scalarVecIds_);
                 return {nInv, nCarry, layout.paramCount_, nNorm, std::move(bg), nStepIn};
@@ -3843,7 +3936,7 @@ namespace Dal::Script {
                 path->samples_[e] = std::move(sample);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[e], ctx.program_->ConstStreams()[e],
                                  path,          e,       path->samples_[e], zero, one, zero, zero, {}, ctx.constBase_, false,
-                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                                 nullptr,       nullptr, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), state);
             }
 
@@ -3901,12 +3994,73 @@ namespace Dal::Script {
                 Admit(normalIdx == path->graph_.normals_, "Inconsistent GSR-SLV loop path dimension");
             }
 
+            bool RemapContiguousTableBase(
+                const std::vector<size_t>& coeffSlots, size_t oldBase, size_t count, size_t active, size_t* newBase) {
+                if (count == 0 || oldBase + count > coeffSlots.size())
+                    return false;
+                const size_t base = coeffSlots[oldBase];
+                if (base + count > active)
+                    return false;
+                for (size_t k = 1; k < count; ++k)
+                    if (coeffSlots[oldBase + k] != base + k)
+                        return false;
+                *newBase = base;
+                return true;
+            }
+
+            void RemapSlotVec(const std::vector<size_t>& coeffSlots, std::vector<size_t>* slots) {
+                for (size_t& s : *slots)
+                    if (s != NO_OPERAND)
+                        s = coeffSlots[s];
+            }
+
+            void RemapSlotVec2D(const std::vector<size_t>& coeffSlots, std::vector<std::vector<size_t>>* rows) {
+                for (auto& row : *rows)
+                    RemapSlotVec(coeffSlots, &row);
+            }
+
+            bool RemapGsrSlvMeta(const std::vector<size_t>& coeffSlots, size_t active, GsrSlvRecordedMeta_* meta) {
+                const size_t levCount = meta->levTable_.rows_ * meta->levTable_.cols_;
+                if (levCount > 64 || !RemapContiguousTableBase(coeffSlots, meta->levTable_.baseSlot_, levCount, active, &meta->levTable_.baseSlot_))
+                    return false;
+                meta->kappaSlot_ = coeffSlots[meta->kappaSlot_];
+                meta->volOfVolSlot_ = coeffSlots[meta->volOfVolSlot_];
+                RemapSlotVec2D(coeffSlots, &meta->stepSlots_);
+                RemapSlotVec2D(coeffSlots, &meta->sampleObsSlots_);
+                return true;
+            }
+
+            std::optional<Path_> InitGsrSlvLoopPath(const ScriptProduct_& product,
+                                                    const PreparedScript_& prepared,
+                                                    const AAD::GSRSLV_<double>& slvModel,
+                                                    const GSRSLVModelData_& slv,
+                                                    const AADBatchSettings_& settings,
+                                                    bool secondOrder,
+                                                    GsrSlvRecordedMeta_* meta,
+                                                    Vector_<>* directInputs) {
+                if (!secondOrder) {
+                    Path_ path(Graph_{directInputs->size() + settings.nConstVars_, slvModel.SimDim()});
+                    path.pullback_ = PullbackKind_::GSR_SLV;
+                    path.directInputs_ = std::move(*directInputs);
+                    return path;
+                }
+                AAD::GSRSLV_<RecordNumber_> recorded(slv);
+                std::vector<size_t> coeffSlots;
+                Graph_ g = Path_::RecordCoeffGraph(
+                    prepared.TimeLine(), prepared.DefLine(), settings, slvModel, product.ConstVarValues(), &recorded,
+                    [](const AAD::GSRSLV_<RecordNumber_>& m, const auto& fn) { VisitGsrSlvAll(m, fn); }, &coeffSlots);
+                if (coeffSlots.size() != directInputs->size() || !RemapGsrSlvMeta(coeffSlots, g.active_, meta))
+                    return std::nullopt;
+                return Path_(std::move(g));
+            }
+
             std::optional<Path_> TryBuildGsrSlvLoopPath(const ScriptProduct_& product,
                                                         const PreparedScript_& prepared,
                                                         const AAD::Model_<double>& model,
                                                         const ModelData_& data,
                                                         const ScriptCompiled_& program,
-                                                        const AADBatchSettings_& settings) {
+                                                        const AADBatchSettings_& settings,
+                                                        bool secondOrder = false) {
                 const auto* slv = dynamic_cast<const GSRSLVModelData_*>(&data);
                 if (!slv || typeid(model) != typeid(AAD::GSRSLV_<double>) || !CheckOneToOneEventTimeline(prepared, program))
                     return std::nullopt;
@@ -3919,9 +4073,10 @@ namespace Dal::Script {
                 const auto infos = BuildGsrSlvLoopInfos(prepared, program, settings, vecModes, meta);
                 if (!HasGsrSlvLoopWork(program, infos, meta))
                     return std::nullopt;
-                Path_ path(Graph_{directInputs.size() + settings.nConstVars_, slvModel.SimDim()});
-                path.pullback_ = PullbackKind_::GSR_SLV;
-                path.directInputs_ = std::move(directInputs);
+                auto pathOpt = InitGsrSlvLoopPath(product, prepared, slvModel, *slv, settings, secondOrder, &meta, &directInputs);
+                if (!pathOpt)
+                    return std::nullopt;
+                auto& path = *pathOpt;
                 path.samples_.resize(infos.size());
                 const size_t outerLevTid = AddTable2D(&path.graph_, meta.levTable_);
                 const auto zero = path.graph_.Literal(0.0), one = path.graph_.Literal(1.0);
@@ -3930,7 +4085,8 @@ namespace Dal::Script {
                 modelState[meta.nFactors_ + meta.symYCount_ + 1] = one;
                 std::vector<size_t> scalarVecIds;
                 auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
-                const GsrSlvLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLevTid, path.directInputs_.size()};
+                const size_t constBase = secondOrder ? settings.nParams_ : path.directInputs_.size();
+                const GsrSlvLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLevTid, constBase, secondOrder};
                 LowerGsrSlvLoopSequence(infos, ctx, &path, &modelState, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
@@ -4584,6 +4740,7 @@ namespace Dal::Script {
                 const GeneralHybridMeta_& meta_;
                 std::vector<size_t> outerLvTids_;
                 size_t constBase_;
+                bool secondOrder_ = false;
             };
 
             size_t MatchHybridRunLength(size_t i,
@@ -4667,7 +4824,7 @@ namespace Dal::Script {
                 auto bodyState = InitModelBodyState(&bg, carryBase + nModel, nVars, zero, ctx.vecModes_, ctx.scalarVecIds_);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[eventStart],
                                  ctx.program_->ConstStreams()[eventStart], &bodyPath, 0, sample, zero, one, zero, zero, {}, 0U, false, &paramLits,
-                                 &info.obsAssets_, &ctx.vecModes_, 0};
+                                 &info.obsAssets_, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), &bodyState);
                 EmitStateOutputs(&bg, modelState, bodyState, ctx.scalarVecIds_);
                 return {nInv, nCarry, layout.paramCount_, nNorm, std::move(bg), nStepIn};
@@ -4777,7 +4934,7 @@ namespace Dal::Script {
                 path->samples_[e] = std::move(sample);
                 EventProgram_ ev{ctx.prepared_, nullptr, ctx.settings_, ctx.program_->NodeStreams()[e], ctx.program_->ConstStreams()[e],
                                  path,          e,       path->samples_[e], zero, one, zero, zero, {}, ctx.constBase_, false,
-                                 nullptr,       nullptr, &ctx.vecModes_, 0};
+                                 nullptr,       nullptr, &ctx.vecModes_, 0, ctx.secondOrder_};
                 ev.Lower(0, ev.ops_.size(), state);
             }
 
@@ -4824,12 +4981,70 @@ namespace Dal::Script {
                 Admit(normalIdx == path->graph_.normals_, "Inconsistent general hybrid loop path dimension");
             }
 
+            bool RemapGeneralHybridMeta(const std::vector<size_t>& coeffSlots, size_t active, GeneralHybridMeta_* meta) {
+                for (auto& tbl : meta->lvTables_) {
+                    const size_t count = tbl.rows_ * tbl.cols_;
+                    if (count > 64 || !RemapContiguousTableBase(coeffSlots, tbl.baseSlot_, count, active, &tbl.baseSlot_))
+                        return false;
+                }
+                RemapSlotVec(coeffSlots, &meta->initStateSlots_);
+                RemapSlotVec2D(coeffSlots, &meta->todaySpotSlots_);
+                RemapSlotVec2D(coeffSlots, &meta->stepSlots_);
+                RemapSlotVec(coeffSlots, &meta->sampleNumSlots_);
+                RemapSlotVec2D(coeffSlots, &meta->sampleDetDiscounts_);
+                RemapSlotVec2D(coeffSlots, &meta->sampleObsSlots_);
+                return true;
+            }
+
+            std::optional<Path_> InitGeneralHybridLoopPath(const ScriptProduct_& product,
+                                                           const PreparedScript_& prepared,
+                                                           const AAD::HybridModel_<double>& hybridModel,
+                                                           const HybridModelData_& hybrid,
+                                                           const AADBatchSettings_& settings,
+                                                           bool secondOrder,
+                                                           GeneralHybridMeta_* meta,
+                                                           Vector_<>* directInputs) {
+                if (!secondOrder) {
+                    Path_ path(Graph_{directInputs->size() + settings.nConstVars_, hybridModel.SimDim()});
+                    path.pullback_ = PullbackKind_::HYBRID;
+                    path.directInputs_ = std::move(*directInputs);
+                    return path;
+                }
+                auto recorded = Path_::MakeRecordedHybrid(hybrid);
+                std::vector<size_t> coeffSlots;
+                Graph_ g = Path_::RecordCoeffGraph(
+                    prepared.TimeLine(), prepared.DefLine(), settings, hybridModel, product.ConstVarValues(), recorded.get(),
+                    [&](const AAD::HybridModel_<RecordNumber_>& m, const auto& fn) { VisitHybridAll(m, prepared, fn); }, &coeffSlots);
+                if (coeffSlots.size() != directInputs->size() || !RemapGeneralHybridMeta(coeffSlots, g.active_, meta))
+                    return std::nullopt;
+                return Path_(std::move(g));
+            }
+
+            Values_ InitHybridModelState(Graph_* g, const GeneralHybridMeta_& meta) {
+                Values_ modelState(meta.totalState_, g->Literal(0.0));
+                for (size_t i = 0; i < meta.totalState_; ++i)
+                    if (meta.initStateSlots_[i] != NO_OPERAND)
+                        modelState[i] = {g, meta.initStateSlots_[i]};
+                return modelState;
+            }
+
+            bool ShouldUseGeneralHybridLoop(const PreparedScript_& prepared,
+                                            const ScriptCompiled_& program,
+                                            const std::vector<LoopStepInfo_>& infos,
+                                            const GeneralHybridMeta_& meta,
+                                            bool secondOrder) {
+                if (secondOrder && infos.size() <= 128 && meta.lvTables_.empty())
+                    return false;
+                return HasGeneralHybridLoopWork(prepared, program, infos, meta);
+            }
+
             std::optional<Path_> TryBuildGeneralHybridLoopPath(const ScriptProduct_& product,
                                                                const PreparedScript_& prepared,
                                                                const AAD::Model_<double>& model,
                                                                const ModelData_& data,
                                                                const ScriptCompiled_& program,
-                                                               const AADBatchSettings_& settings) {
+                                                               const AADBatchSettings_& settings,
+                                                               bool secondOrder = false) {
                 const auto* hybrid = dynamic_cast<const HybridModelData_*>(&data);
                 if (!hybrid || typeid(model) != typeid(AAD::HybridModel_<double>) || !CheckOneToOneEventTimeline(prepared, program))
                     return std::nullopt;
@@ -4840,20 +5055,19 @@ namespace Dal::Script {
                     return std::nullopt;
                 const auto vecModes = AnalyzeVectorModes(product, program);
                 const auto infos = BuildGeneralHybridLoopInfos(prepared, program, settings, vecModes, meta);
-                if (!HasGeneralHybridLoopWork(prepared, program, infos, meta))
+                if (!ShouldUseGeneralHybridLoop(prepared, program, infos, meta, secondOrder))
                     return std::nullopt;
-                Path_ path(Graph_{directInputs.size() + settings.nConstVars_, hybridModel.SimDim()});
-                path.pullback_ = PullbackKind_::HYBRID;
-                path.directInputs_ = std::move(directInputs);
+                auto pathOpt = InitGeneralHybridLoopPath(product, prepared, hybridModel, *hybrid, settings, secondOrder, &meta, &directInputs);
+                if (!pathOpt)
+                    return std::nullopt;
+                auto& path = *pathOpt;
                 path.samples_.resize(infos.size());
                 const auto outerLvTids = RegisterHybridLvTables(&path.graph_, meta);
-                Values_ modelState(meta.totalState_, path.graph_.Literal(0.0));
-                for (size_t i = 0; i < meta.totalState_; ++i)
-                    if (meta.initStateSlots_[i] != NO_OPERAND)
-                        modelState[i] = {&path.graph_, meta.initStateSlots_[i]};
+                auto modelState = InitHybridModelState(&path.graph_, meta);
                 std::vector<size_t> scalarVecIds;
                 auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
-                const GeneralHybridLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLvTids, path.directInputs_.size()};
+                const size_t constBase = secondOrder ? settings.nParams_ : path.directInputs_.size();
+                const GeneralHybridLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLvTids, constBase, secondOrder};
                 LowerGeneralHybridSequence(infos, ctx, &path, &modelState, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
@@ -4866,16 +5080,17 @@ namespace Dal::Script {
                                                     const AAD::GSR_<double>* rates,
                                                     const ScriptCompiled_& program,
                                                     const AADBatchSettings_& settings,
-                                                    const Vector_<>& inputs) {
+                                                    const Vector_<>& inputs,
+                                                    bool secondOrder = false) {
                 if (rates)
-                    return TryBuildGsrLoopPath(product, prepared, *rates, program, settings, inputs);
-                if (auto looped = TryBuildEquityLoopPath(product, prepared, model, data, program, settings))
+                    return TryBuildGsrLoopPath(product, prepared, *rates, data, program, settings, inputs, secondOrder);
+                if (auto looped = TryBuildEquityLoopPath(product, prepared, model, data, program, settings, secondOrder))
                     return looped;
-                if (auto looped = TryBuildLocalVolHybridLoopPath(product, prepared, model, data, program, settings))
+                if (auto looped = TryBuildLocalVolHybridLoopPath(product, prepared, model, data, program, settings, secondOrder))
                     return looped;
-                if (auto looped = TryBuildGsrSlvLoopPath(product, prepared, model, data, program, settings))
+                if (auto looped = TryBuildGsrSlvLoopPath(product, prepared, model, data, program, settings, secondOrder))
                     return looped;
-                return TryBuildGeneralHybridLoopPath(product, prepared, model, data, program, settings);
+                return TryBuildGeneralHybridLoopPath(product, prepared, model, data, program, settings, secondOrder);
             }
             void FinalizeJitRisks(const PreparedScript_& prepared,
                                   const ModelData_& data,
@@ -4961,34 +5176,35 @@ namespace Dal::Script {
 
             void CheckSecondOrderPath(const ScriptProduct_& product,
                                       const ScriptCompiled_* program,
-                                      const AAD::Model_<double>& model,
                                       const AADBatchSettings_& settings,
                                       const std::vector<size_t>& cols) {
                 Admit(JitAvailable() && ResolveSweep(false, 1), "Native JIT unavailable");
-                Admit(program != nullptr && settings.nPaths_ > 0 && !cols.empty() && cols.size() <= 8, "Unsupported second-order JIT");
+                Admit(program != nullptr && settings.nPaths_ > 0 && !cols.empty(), "Unsupported second-order JIT");
                 Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
                 Admit(settings.rsg_ != "irn" && product.PastEvents().empty() && !product.ContainsExercise(), "Unsupported second-order JIT");
-                Admit(dynamic_cast<const AAD::GSR_<double>*>(&model) == nullptr, "Unsupported GSR second-order JIT");
             }
 
             template <class PackT_>
             void RunSecondOrderPack(const Kernel_& kernel,
                                     const std::vector<size_t>& cols,
                                     size_t lanes,
+                                    bool includePrimal,
                                     PackT_* space,
                                     double* total,
                                     Vector_<>* risks,
                                     Vector_<>* hDiag) {
                 kernel.Forward(space);
                 kernel.Validate(space, lanes);
-                const auto& pvPack = space[kernel.outputs_[0]];
-                for (size_t l = 0; l < lanes; ++l)
-                    *total += pvPack[l];
-                kernel.ClearAdjoints(space);
-                kernel.ClearSeeds(space);
-                space[kernel.outputSeeds_[0]].fill(1.0);
-                kernel.Reverse(space);
-                SumLanes(kernel.activeInputs_, lanes, space + kernel.primalPacks_, risks);
+                if (includePrimal) {
+                    const auto& pvPack = space[kernel.outputs_[0]];
+                    for (size_t l = 0; l < lanes; ++l)
+                        *total += pvPack[l];
+                    kernel.ClearAdjoints(space);
+                    kernel.ClearSeeds(space);
+                    space[kernel.outputSeeds_[0]].fill(1.0);
+                    kernel.Reverse(space);
+                    SumLanes(kernel.activeInputs_, lanes, space + kernel.primalPacks_, risks);
+                }
                 for (size_t d = 0; d < cols.size(); ++d) {
                     kernel.ClearAdjoints(space);
                     kernel.ClearSeeds(space);
@@ -5008,6 +5224,7 @@ namespace Dal::Script {
                                      size_t maxTilePacks,
                                      const Kernel_& kernel,
                                      const std::vector<size_t>& cols,
+                                     bool includePrimal,
                                      const PathBatch_& batch,
                                      Random_* random,
                                      Vector_<>* draws,
@@ -5028,22 +5245,24 @@ namespace Dal::Script {
                     for (size_t p = 0; p < tilePacks; ++p) {
                         if (nNorm > 0)
                             std::memcpy(space + nActive, normalsBuf + p * nNorm, nNorm * sizeof(PackT_));
-                        RunSecondOrderPack(kernel, cols, LANES, space, &total, &out->risks_, &out->secondOrderRisks_);
+                        RunSecondOrderPack(kernel, cols, LANES, includePrimal, space, &total, &out->risks_, &out->secondOrderRisks_);
                     }
                 }
                 if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
                     FillTailPack(nNorm, tail, random, draws, normalsBuf);
                     if (nNorm > 0)
                         std::memcpy(space + nActive, normalsBuf, nNorm * sizeof(PackT_));
-                    RunSecondOrderPack(kernel, cols, tail, space, &total, &out->risks_, &out->secondOrderRisks_);
+                    RunSecondOrderPack(kernel, cols, tail, includePrimal, space, &total, &out->risks_, &out->secondOrderRisks_);
                 }
                 out->aggregated_ = total;
             }
 
-            void NormalizeSecondOrderChunk(double invPaths, SecondOrderChunk_* chunk) {
-                for (double& r : chunk->risks_) {
-                    Admit(std::isfinite(r), "Non-finite JIT adjoint");
-                    r *= invPaths;
+            void NormalizeSecondOrderChunk(double invPaths, bool includePrimal, SecondOrderChunk_* chunk) {
+                if (includePrimal) {
+                    for (double& r : chunk->risks_) {
+                        Admit(std::isfinite(r), "Non-finite JIT adjoint");
+                        r *= invPaths;
+                    }
                 }
                 for (double& h : chunk->secondOrderRisks_) {
                     Admit(std::isfinite(h), "Non-finite JIT second-order adjoint");
@@ -5059,12 +5278,14 @@ namespace Dal::Script {
                                           const Vector_<>& inputs,
                                           const AADBatchSettings_& settings,
                                           const std::vector<size_t>& cols,
+                                          size_t colOffset,
+                                          bool includePrimal,
                                           SimResults_* result) {
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
                 const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_ + cols.size()) * sizeof(double));
                 OrderedChunkResults_<SecondOrderChunk_> partials(
-                    MakeSimulationPartials(capacity, [&] { return SecondOrderChunk_(graph.active_, cols.size()); }));
+                    MakeSimulationPartials(capacity, [&] { return SecondOrderChunk_(includePrimal ? graph.active_ : 0U, cols.size()); }));
                 const double invPaths = 1.0 / static_cast<double>(settings.nPaths_);
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
@@ -5078,17 +5299,19 @@ namespace Dal::Script {
                     kernel.BindPassiveParams(tls.space_.data(), passiveValues);
                     kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
-                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, batch, random.get(), &tls.draws_,
-                                            tls.space_.data(), tls.normalsBuf_.data(), &tls.pack4Buf_, values);
-                        NormalizeSecondOrderChunk(invPaths, values);
+                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, includePrimal, batch, random.get(),
+                                            &tls.draws_, tls.space_.data(), tls.normalsBuf_.data(), &tls.pack4Buf_, values);
+                        NormalizeSecondOrderChunk(invPaths, includePrimal, values);
                     });
                 };
                 RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](const SecondOrderChunk_& partial) {
-                    result->aggregated_ += partial.aggregated_;
-                    for (size_t i = 0; i < graph.active_; ++i)
-                        result->risks_[i] += partial.risks_[i];
+                    if (includePrimal) {
+                        result->aggregated_ += partial.aggregated_;
+                        for (size_t i = 0; i < graph.active_; ++i)
+                            result->risks_[i] += partial.risks_[i];
+                    }
                     for (size_t d = 0; d < cols.size(); ++d)
-                        result->secondOrderRisks_[d] += partial.secondOrderRisks_[d];
+                        result->secondOrderRisks_[colOffset + d] += partial.secondOrderRisks_[d];
                 });
             }
 
@@ -5099,11 +5322,67 @@ namespace Dal::Script {
                                      const Vector_<>& inputs,
                                      const AADBatchSettings_& settings,
                                      const std::vector<size_t>& cols,
+                                     size_t colOffset,
+                                     bool includePrimal,
                                      SimResults_* result) {
                 if (kernel.lanes_ == 8)
-                    EvaluateSecondOrderTyped<AAD::Jit::Pack512_>(graph, passiveValues, kernel, model, inputs, settings, cols, result);
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack512_>(
+                        graph, passiveValues, kernel, model, inputs, settings, cols, colOffset, includePrimal, result);
                 else
-                    EvaluateSecondOrderTyped<AAD::Jit::Pack_>(graph, passiveValues, kernel, model, inputs, settings, cols, result);
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack_>(
+                        graph, passiveValues, kernel, model, inputs, settings, cols, colOffset, includePrimal, result);
+            }
+
+            struct CompiledTangentChunk_ {
+                Graph_ graph_;
+                Kernel_ code_;
+                size_t workerBytes_ = 0;
+            };
+
+            CompiledTangentChunk_ CompileSecondOrderChunk(const Graph_& primal,
+                                                          const std::vector<size_t>& cols,
+                                                          size_t offset,
+                                                          size_t* chunkSize,
+                                                          size_t workers) {
+                constexpr size_t WORKER_MEM_LIMIT = 64 * 1024 * 1024;
+                for (;;) {
+                    const size_t len = std::min(*chunkSize, cols.size() - offset);
+                    const std::vector<size_t> subCols(
+                        cols.begin() + static_cast<std::ptrdiff_t>(offset), cols.begin() + static_cast<std::ptrdiff_t>(offset + len));
+                    try {
+                        Graph_ tanGraph = BuildTangentGraph(primal, subCols);
+                        const Kernel_ code = CompileWide(tanGraph);
+                        const size_t packBytes = code.lanes_ * sizeof(double);
+                        const size_t bytes = (code.workspacePacks_ + MaxTilePacks(tanGraph.normals_) * tanGraph.normals_) * packBytes +
+                                             (tanGraph.active_ + len) * sizeof(double);
+                        Admit(bytes * workers <= WORKER_MEM_LIMIT, "JIT worker memory limit");
+                        return {std::move(tanGraph), code, bytes};
+                    } catch (const Unsupported_&) {
+                        if (len <= 1)
+                            throw;
+                        *chunkSize = len / 2;
+                    }
+                }
+            }
+
+            Path_ BuildSecondOrderPrimalPath(const ScriptProduct_& product,
+                                             const PreparedScript_* prepared,
+                                             const AAD::Model_<double>& model,
+                                             const ModelData_& data,
+                                             const ScriptCompiled_& program,
+                                             const AADBatchSettings_& settings) {
+                const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
+                const auto rateCoeffs = BindCoefficients(rates, times.size());
+                if (prepared) {
+                    if (auto looped = TryBuildLoopedPath(product, *prepared, model, data, rates, program, settings, rateCoeffs, true))
+                        return std::move(*looped);
+                }
+                const auto defLine = prepared ? Vector_<AAD::SampleDef_>{} : product.DefLine();
+                Path_ path(prepared, times, settings, model, &data, rates, rateCoeffs, product.ConstVarValues(), rates != nullptr,
+                           prepared ? nullptr : &defLine);
+                Record(product, prepared, &data, program, settings, nullptr, &path, true);
+                return path;
             }
         } // namespace
 
@@ -5117,28 +5396,34 @@ namespace Dal::Script {
                                SimResults_* result) {
             using namespace AAD::Jit;
             try {
-                CheckSecondOrderPath(product, program, model, settings, secondOrderCols);
+                CheckSecondOrderPath(product, program, settings, secondOrderCols);
                 const auto start = std::chrono::steady_clock::now();
-                const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
-                Vector_<> inputs;
-                std::optional<Path_> looped;
-                if (prepared)
-                    looped = TryBuildEquityLoopPath(product, *prepared, model, data, *program, settings, true);
-                if (!looped) {
-                    looped.emplace(prepared, times, settings, model, &data, nullptr, inputs, product.ConstVarValues());
-                    Record(product, prepared, &data, *program, settings, nullptr, &*looped, true);
-                }
-                const auto tanGraph = BuildTangentGraph(looped->graph_, secondOrderCols);
+                auto primal = BuildSecondOrderPrimalPath(product, prepared, model, data, *program, settings);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
-                const auto code = CompileWide(tanGraph);
-                const size_t packBytes = code.lanes_ * sizeof(double);
-                const auto bytes = (code.workspacePacks_ + MaxTilePacks(tanGraph.normals_) * tanGraph.normals_) * packBytes +
-                                   (tanGraph.active_ + secondOrderCols.size()) * sizeof(double);
-                Admit(bytes * workers <= 64 * 1024 * 1024, "JIT worker memory limit");
-                const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                AppendActiveInputs(model, false, product.ConstVarValues(), tanGraph.active_, &inputs);
-                EvaluateSecondOrder(tanGraph, looped->passiveValues_, code, model, inputs, settings, secondOrderCols, result);
-                result->aad_ = {"JIT", "", code.codeBytes_, bytes, elapsed, code.cacheHit_};
+                Vector_<> inputs;
+                AppendActiveInputs(model, false, product.ConstVarValues(), primal.graph_.active_, &inputs);
+
+                size_t chunkSize = std::min<size_t>(secondOrderCols.size(), 8U);
+                size_t totalCodeBytes = 0, maxWorkerBytes = 0;
+                bool allCacheHit = true;
+                double compileSeconds = 0.0;
+                for (size_t offset = 0; offset < secondOrderCols.size();) {
+                    const auto c0 = std::chrono::steady_clock::now();
+                    auto chunk = CompileSecondOrderChunk(primal.graph_, secondOrderCols, offset, &chunkSize, workers);
+                    compileSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+                    const size_t len = chunk.graph_.OutputCount() - 1;
+                    const std::vector<size_t> subCols(
+                        secondOrderCols.begin() + static_cast<std::ptrdiff_t>(offset),
+                        secondOrderCols.begin() + static_cast<std::ptrdiff_t>(offset + len));
+                    EvaluateSecondOrder(
+                        chunk.graph_, primal.passiveValues_, chunk.code_, model, inputs, settings, subCols, offset, offset == 0, result);
+                    totalCodeBytes += chunk.code_.codeBytes_;
+                    maxWorkerBytes = std::max(maxWorkerBytes, chunk.workerBytes_);
+                    allCacheHit = allCacheHit && chunk.code_.cacheHit_;
+                    offset += len;
+                }
+                const auto totalSetup = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                result->aad_ = {"JIT", "", totalCodeBytes, maxWorkerBytes, std::min(compileSeconds, totalSetup), allCacheHit};
                 return true;
             } catch (const Unsupported_& unsupported) {
                 result->aggregated_ = 0.0;
