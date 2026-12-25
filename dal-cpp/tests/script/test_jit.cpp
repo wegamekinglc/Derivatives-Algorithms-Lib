@@ -1510,6 +1510,17 @@ TEST(ScriptJitTest, TestHardBranchAppendDistinctOperandsExceedGraphLimit) {
                                               "FOR(i, 0, 6000) APPEND(v, 2) APPEND(v, 2) END END pay PAYS SUM(v)"});
     CheckHardAppend(product, ConstantSpot(1.0), 257, 24000.0, false);
     CheckHardAppend(product, ConstantSpot(2.0), 257, 12000.0 * 12001.0, false);
+
+    // Each caller can also execute another request's replay chunks while waiting for its own price.
+    Script::MonteCarloSettings_ jit;
+    jit.aadEngine_ = "JIT";
+    std::array<std::future<double>, 4> prices;
+    for (size_t i = 0; i < prices.size(); ++i)
+        prices[i] = std::async(std::launch::async, [&, i] {
+            return Script::MCSimulation<double>(product, ConstantSpot(i % 2 ? 2.0 : 1.0), 257, Cases::Valuation(), jit).aggregated_ / 257;
+        });
+    for (size_t i = 0; i < prices.size(); ++i)
+        ASSERT_EQ(prices[i].get(), i % 2 ? 12000.0 * 12001.0 : 24000.0);
 }
 
 TEST(ScriptJitTest, TestHardBranchAppendUnequalLengthsFallBack) {

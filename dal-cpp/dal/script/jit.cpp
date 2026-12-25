@@ -1034,7 +1034,8 @@ namespace Dal::Script {
                         a = ApplyExtremum(a, b, kind == Op_::MAX);
                         return;
                     }
-                    a = Binary(kind, a, b);
+                    // Repeated branch operands must share a slot before their appends are merged and the graph is simplified.
+                    a = BranchValue(kind, a, b);
                     if (kind == Op_::POW)
                         path_->graph_.guards_.spots_.push_back(a.slot_);
                 }
