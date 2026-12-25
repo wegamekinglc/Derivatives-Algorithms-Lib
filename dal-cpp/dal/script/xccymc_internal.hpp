@@ -3,13 +3,29 @@
 #include <dal/script/xccymc.hpp>
 
 namespace Dal::XccyMcInternal {
+    struct CompiledXccyKernel_;
     struct CouponViews_ {
         double low_, high_;
     };
     class CoefficientExecution_ {
     public:
         virtual ~CoefficientExecution_() = default;
+        [[nodiscard]] virtual size_t BatchWidth() const { return 1; }
         [[nodiscard]] virtual CalibrationAffineCoefficients_ Next(const Vector_<>& normals, CalibrationMcResult_* estimate) = 0;
+        virtual void NextBatch(const Vector_<Vector_<>>& normalsBatch,
+                               CalibrationMcResult_* estimate,
+                               Vector_<CalibrationAffineCoefficients_>* out,
+                               size_t* failedIndex);
+        virtual void BeginBatchAccumulation() {}
+        virtual void AccumulateBatch(const Vector_<Vector_<>>& normalsBatch,
+                                     size_t totalBatchPaths,
+                                     CalibrationMcResult_* estimate,
+                                     CalibrationMcBatchValue_* batch,
+                                     size_t* failedIndex);
+        virtual void EndBatchAccumulation(size_t totalBatchPaths, CalibrationMcBatchValue_* batch) {
+            (void)totalBatchPaths;
+            (void)batch;
+        }
     };
     struct Member_ {
         PreparedCalibrationInstrument_ admitted_;
@@ -22,6 +38,7 @@ namespace Dal::XccyMcInternal {
         XccyMcReservation_ reservation_;
         String_ identity_;
         double coupon_;
+        std::shared_ptr<const CompiledXccyKernel_> compiledKernel_;
 
         Member_(const Handle_<CalibrationInstrument_>& instrument,
                 const String_& measure,

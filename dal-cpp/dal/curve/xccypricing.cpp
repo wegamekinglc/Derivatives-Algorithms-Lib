@@ -8,6 +8,7 @@
 #include <dal/curve/xccycash.hpp>
 #include <dal/curve/xccypricing.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/time/dateincrement.hpp>
 
 namespace Dal {
@@ -171,6 +172,8 @@ namespace Dal {
 
     template double XccyFxForward(const XccyMarketView_<double>&, const Date_&, bool, const CollateralType_&, const CollateralType_&);
     template AAD::Number_ XccyFxForward(const XccyMarketView_<AAD::Number_>&, const Date_&, bool, const CollateralType_&, const CollateralType_&);
+    template AAD::Jit::RecordNumber_
+    XccyFxForward(const XccyMarketView_<AAD::Jit::RecordNumber_>&, const Date_&, bool, const CollateralType_&, const CollateralType_&);
 
     XccyCashflowPlan_ BuildXccyCashflowPlan(const Date_& start, const Date_& maturity, const CrossCurrencySwapConfig_& config) {
         ValidateResetConfig(config);
@@ -254,6 +257,8 @@ namespace Dal {
     ResolveXccyNotionals(const XccyCashflowPlan_&, const XccyMarketView_<double>&, const MarketFixingSnapshot_&);
     template XccyResolvedNotionals_<Dal::AAD::Number_>
     ResolveXccyNotionals(const XccyCashflowPlan_&, const XccyMarketView_<Dal::AAD::Number_>&, const MarketFixingSnapshot_&);
+    template XccyResolvedNotionals_<Dal::AAD::Jit::RecordNumber_>
+    ResolveXccyNotionals(const XccyCashflowPlan_&, const XccyMarketView_<Dal::AAD::Jit::RecordNumber_>&, const MarketFixingSnapshot_&);
 
 } // namespace Dal
 
@@ -475,4 +480,10 @@ namespace Dal {
     PriceXccyContract(const XccyCashflowPlan_&, const XccyMarketView_<Dal::AAD::Number_>&, const MarketFixingSnapshot_&, double, bool, bool);
     template double PriceXccyParSpread(const XccyCashflowPlan_&, const XccyMarketView_<double>&, const MarketFixingSnapshot_&);
     template Dal::AAD::Number_ PriceXccyParSpread(const XccyCashflowPlan_&, const XccyMarketView_<Dal::AAD::Number_>&, const MarketFixingSnapshot_&);
+    template XccyContractValues_<Dal::AAD::Jit::RecordNumber_>
+    XccyContractValues(const XccyCashflowPlan_&, const XccyMarketView_<Dal::AAD::Jit::RecordNumber_>&, const MarketFixingSnapshot_&);
+    template Dal::AAD::Jit::RecordNumber_ PriceXccyContract(
+        const XccyCashflowPlan_&, const XccyMarketView_<Dal::AAD::Jit::RecordNumber_>&, const MarketFixingSnapshot_&, double, bool, bool);
+    template Dal::AAD::Jit::RecordNumber_
+    PriceXccyParSpread(const XccyCashflowPlan_&, const XccyMarketView_<Dal::AAD::Jit::RecordNumber_>&, const MarketFixingSnapshot_&);
 } // namespace Dal

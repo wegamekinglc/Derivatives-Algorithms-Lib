@@ -1197,13 +1197,87 @@ namespace Dal::Script {
                 graph.root_ = ExerciseValue(*exercise, pays, intrinsics, features, numeraires, zero).slot_;
             }
 
+            constexpr size_t MAX_TLS_BUFFER_BYTES = 4U * 1024U * 1024U;
+
+            template <class Vec_> void EnsureAtLeast(Vec_* buf, size_t n) {
+                if (buf->size() < n)
+                    buf->resize(n);
+            }
+
+            template <class T_> void TrimIfOversized(std::vector<T_>* buf) {
+                if (buf->capacity() * sizeof(T_) > MAX_TLS_BUFFER_BYTES)
+                    std::vector<T_>().swap(*buf);
+            }
+
+            void TrimIfOversized(Vector_<>* buf) {
+                if (buf->capacity() * sizeof(double) > MAX_TLS_BUFFER_BYTES) {
+                    Vector_<> empty;
+                    buf->Swap(&empty);
+                }
+            }
+
+            template <class PackT_> struct TlsJitBuffers_ {
+                Vector_<> draws_;
+                Vector_<> risks_;
+                std::vector<PackT_> space_;
+                std::vector<PackT_> normalsBuf_;
+                std::vector<PackT_> outBuf_;
+                std::vector<PackT_> rowAdjoints_;
+                std::vector<AAD::Jit::Pack_> pack4Buf_;
+                bool inUse_ = false;
+            };
+
+            template <class PackT_> class TlsJitLease_ {
+                std::unique_ptr<TlsJitBuffers_<PackT_>> fallback_;
+                TlsJitBuffers_<PackT_>* ptr_ = nullptr;
+                bool ownsTls_ = false;
+
+                static TlsJitBuffers_<PackT_>& ThreadLocal() {
+                    thread_local std::unique_ptr<TlsJitBuffers_<PackT_>> buffers;
+                    if (!buffers)
+                        buffers = std::make_unique<TlsJitBuffers_<PackT_>>();
+                    return *buffers;
+                }
+
+            public:
+                TlsJitLease_() {
+                    auto& tls = ThreadLocal();
+                    if (!tls.inUse_) {
+                        tls.inUse_ = true;
+                        ptr_ = &tls;
+                        ownsTls_ = true;
+                    } else {
+                        fallback_ = std::make_unique<TlsJitBuffers_<PackT_>>();
+                        ptr_ = fallback_.get();
+                    }
+                }
+
+                ~TlsJitLease_() {
+                    if (!ownsTls_)
+                        return;
+                    TrimIfOversized(&ptr_->draws_);
+                    TrimIfOversized(&ptr_->risks_);
+                    TrimIfOversized(&ptr_->space_);
+                    TrimIfOversized(&ptr_->normalsBuf_);
+                    TrimIfOversized(&ptr_->outBuf_);
+                    TrimIfOversized(&ptr_->rowAdjoints_);
+                    TrimIfOversized(&ptr_->pack4Buf_);
+                    ptr_->inUse_ = false;
+                }
+
+                TlsJitLease_(const TlsJitLease_&) = delete;
+                TlsJitLease_& operator=(const TlsJitLease_&) = delete;
+
+                [[nodiscard]] TlsJitBuffers_<PackT_>& Get() const { return *ptr_; }
+            };
+
             size_t MaxTilePacks(size_t normals) { return normals ? std::clamp<size_t>(256 / normals, 4, 64) : 64; }
 
             FORCE_INLINE bool FillWideNormalPacks(
                 size_t normals, size_t tilePacks, Random_* random, AAD::Jit::Pack512_* buf, std::vector<AAD::Jit::Pack_>* pack4Buf) {
                 if (!pack4Buf)
                     return false;
-                pack4Buf->resize(2 * tilePacks * normals);
+                EnsureAtLeast(pack4Buf, 2 * tilePacks * normals);
                 if (!Dal::Detail::TryFillNormalPacks(random, pack4Buf->data()->data(), 2 * tilePacks))
                     return false;
                 for (size_t pack = 0; pack < tilePacks; ++pack) {
@@ -1348,29 +1422,30 @@ namespace Dal::Script {
                 OrderedChunkResults_<AADBatchValues_> partials(MakeSimulationPartials(capacity, [&] { return AADBatchValues_(graph.active_); }));
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
-                    Vector_<> draws(graph.normals_);
-                    Vector_<> risks(graph.active_);
-                    std::vector<PackT_> space(kernel.workspacePacks_);
-                    std::vector<PackT_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
-                    std::vector<AAD::Jit::Pack_> pack4Buf;
-                    auto* adjoints = space.data() + kernel.primalPacks_;
+                    TlsJitLease_<PackT_> lease;
+                    auto& tls = lease.Get();
+                    tls.draws_.Resize(graph.normals_);
+                    tls.risks_.Resize(graph.active_);
+                    EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                    EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    auto* adjoints = tls.space_.data() + kernel.primalPacks_;
                     adjoints[graph.active_].fill(1.0);
                     for (size_t i = 0; i < graph.active_; ++i)
-                        space[i].fill(inputs[i]);
-                    kernel.BindPassiveParams(space.data(), path.passiveValues_);
-                    kernel.Prepare(space.data());
+                        tls.space_[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, AADBatchValues_* values, std::unique_ptr<Random_>) {
-                        std::fill(risks.begin(), risks.end(), 0.0);
+                        std::fill(tls.risks_.begin(), tls.risks_.end(), 0.0);
                         if (random)
                             random->SkipNormalTo(offset + batch.firstPath_);
-                        double total = RunEvaluateFullPacks(graph, kernel, batch.pathCount_ / LANES, maxTilePacks, random.get(), &draws,
-                                                            space.data(), adjoints, normalsBuf.data(), &pack4Buf, &risks);
-                        total += RunEvaluateTailPack(graph, kernel, batch.pathCount_ % LANES, random.get(), &draws, space.data(), adjoints,
-                                                     normalsBuf.data(), &risks);
+                        double total = RunEvaluateFullPacks(graph, kernel, batch.pathCount_ / LANES, maxTilePacks, random.get(), &tls.draws_,
+                                                            tls.space_.data(), adjoints, tls.normalsBuf_.data(), &tls.pack4Buf_, &tls.risks_);
+                        total += RunEvaluateTailPack(graph, kernel, batch.pathCount_ % LANES, random.get(), &tls.draws_, tls.space_.data(), adjoints,
+                                                     tls.normalsBuf_.data(), &tls.risks_);
                         values->aggregated_ = total;
                         for (size_t i = 0; i < graph.active_; ++i) {
-                            Admit(std::isfinite(risks[i]), "Non-finite JIT adjoint");
-                            values->risks_[i] = risks[i] / static_cast<double>(settings.nPaths_);
+                            Admit(std::isfinite(tls.risks_[i]), "Non-finite JIT adjoint");
+                            values->risks_[i] = tls.risks_[i] / static_cast<double>(settings.nPaths_);
                         }
                     });
                 };
@@ -4993,17 +5068,18 @@ namespace Dal::Script {
                 const double invPaths = 1.0 / static_cast<double>(settings.nPaths_);
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
-                    Vector_<> draws(graph.normals_);
-                    std::vector<PackT_> space(kernel.workspacePacks_);
-                    std::vector<PackT_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
-                    std::vector<AAD::Jit::Pack_> pack4Buf;
+                    TlsJitLease_<PackT_> lease;
+                    auto& tls = lease.Get();
+                    tls.draws_.Resize(graph.normals_);
+                    EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                    EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, graph.normals_));
                     for (size_t i = 0; i < graph.active_; ++i)
-                        space[i].fill(inputs[i]);
-                    kernel.BindPassiveParams(space.data(), passiveValues);
-                    kernel.Prepare(space.data());
+                        tls.space_[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(tls.space_.data(), passiveValues);
+                    kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
-                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, batch, random.get(), &draws, space.data(),
-                                            normalsBuf.data(), &pack4Buf, values);
+                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, batch, random.get(), &tls.draws_,
+                                            tls.space_.data(), tls.normalsBuf_.data(), &tls.pack4Buf_, values);
                         NormalizeSecondOrderChunk(invPaths, values);
                     });
                 };
@@ -5259,26 +5335,22 @@ namespace Dal::Script {
 
             template <class PackT_> struct TrainingWorker_ {
                 std::unique_ptr<Random_> random_;
-                Vector_<> draws_;
                 std::vector<PackT_> space_;
-                std::vector<PackT_> normalsBuf_;
-                std::vector<PackT_> outBuf_;
-                std::vector<AAD::Jit::Pack_> pack4Buf_;
+                size_t outCount_ = 0;
 
                 TrainingWorker_(const JitLsmcTrainingRequest_& req,
                                 const Kernel_& kernel,
                                 const Vector_<>& inputs,
                                 const std::vector<double>& passiveValues,
-                                size_t normals,
-                                size_t maxTilePacks,
+                                size_t,
+                                size_t,
                                 size_t outCount)
                     : random_(CreateRNG(req.prepared_.Simulation().rsg_,
                                         req.model_,
                                         req.prepared_.Simulation().useBb_,
                                         req.scrambleKey_,
                                         req.prepared_.Simulation().normalPrecision_)),
-                      draws_(normals), space_(kernel.workspacePacks_), normalsBuf_(maxTilePacks * std::max<size_t>(1, normals)),
-                      outBuf_(maxTilePacks * outCount) {
+                      space_(kernel.workspacePacks_), outCount_(outCount) {
                     for (size_t i = 0; i < inputs.size(); ++i)
                         space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(space_.data(), passiveValues);
@@ -5294,25 +5366,30 @@ namespace Dal::Script {
                                   const PathBatch_& batch,
                                   TrainingWorker_<PackT_>* worker) {
                 constexpr size_t LANES = PackLanes<PackT_>();
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                tls.draws_.Resize(normals);
+                EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, normals));
+                EnsureAtLeast(&tls.outBuf_, maxTilePacks * worker->outCount_);
                 if (worker->random_)
                     worker->random_->SkipTo(req.pathOffset_ + batch.firstPath_);
                 const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
                     const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
                     const size_t basePath = batch.firstPath_ + done * LANES;
-                    FillTrainingTile(normals, tilePacks, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &worker->draws_,
-                                     worker->normalsBuf_.data(), &worker->pack4Buf_);
-                    kernel.ForwardBatch(worker->space_.data(), worker->normalsBuf_.data(), tilePacks, worker->outBuf_.data());
-                    if (!ScatterTrainingOutputs(req, worker->outBuf_.data(), tilePacks, basePath, LANES))
+                    FillTrainingTile(normals, tilePacks, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &tls.draws_,
+                                     tls.normalsBuf_.data(), &tls.pack4Buf_);
+                    kernel.ForwardBatch(worker->space_.data(), tls.normalsBuf_.data(), tilePacks, tls.outBuf_.data());
+                    if (!ScatterTrainingOutputs(req, tls.outBuf_.data(), tilePacks, basePath, LANES))
                         return false;
                 }
                 const size_t tail = batch.pathCount_ % LANES;
                 if (tail > 0) {
                     const size_t basePath = batch.firstPath_ + fullPacks * LANES;
-                    FillTrainingTail(normals, tail, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &worker->draws_,
-                                     worker->normalsBuf_.data());
-                    kernel.ForwardBatch(worker->space_.data(), worker->normalsBuf_.data(), 1, worker->outBuf_.data());
-                    if (!ScatterTrainingOutputs(req, worker->outBuf_.data(), 1, basePath, tail))
+                    FillTrainingTail(normals, tail, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &tls.draws_,
+                                     tls.normalsBuf_.data());
+                    kernel.ForwardBatch(worker->space_.data(), tls.normalsBuf_.data(), 1, tls.outBuf_.data());
+                    if (!ScatterTrainingOutputs(req, tls.outBuf_.data(), 1, basePath, tail))
                         return false;
                 }
                 return true;
@@ -5412,20 +5489,21 @@ namespace Dal::Script {
                 std::atomic<bool> failed{false};
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
-                    Vector_<> draws(graph.normals_);
-                    std::vector<PackT_> space(kernel.workspacePacks_);
-                    std::vector<PackT_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
-                    std::vector<PackT_> outBuf(maxTilePacks);
-                    std::vector<AAD::Jit::Pack_> pack4Buf;
+                    TlsJitLease_<PackT_> lease;
+                    auto& tls = lease.Get();
+                    tls.draws_.Resize(graph.normals_);
+                    EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                    EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    EnsureAtLeast(&tls.outBuf_, maxTilePacks);
                     for (size_t i = 0; i < graph.active_; ++i)
-                        space[i].fill(inputs[i]);
-                    kernel.BindPassiveParams(space.data(), path.passiveValues_);
-                    kernel.Prepare(space.data());
+                        tls.space_[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
                         if (failed.load(std::memory_order_relaxed))
                             return;
-                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, offset, batch, random.get(), &draws, space.data(),
-                                                  normalsBuf.data(), outBuf.data(), &pack4Buf, value))
+                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, offset, batch, random.get(), &tls.draws_, tls.space_.data(),
+                                                  tls.normalsBuf_.data(), tls.outBuf_.data(), &tls.pack4Buf_, value))
                             failed.store(true, std::memory_order_relaxed);
                     });
                 };
@@ -5509,19 +5587,20 @@ namespace Dal::Script {
                 std::atomic<bool> failed{false};
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
-                    Vector_<> draws(graph.normals_);
-                    std::vector<PackT_> space(kernel.workspacePacks_);
-                    std::vector<PackT_> normalsBuf(maxTilePacks * std::max<size_t>(1, graph.normals_));
-                    std::vector<AAD::Jit::Pack_> pack4Buf;
+                    TlsJitLease_<PackT_> lease;
+                    auto& tls = lease.Get();
+                    tls.draws_.Resize(graph.normals_);
+                    EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                    EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, graph.normals_));
                     for (size_t i = 0; i < graph.active_; ++i)
-                        space[i].fill(inputs[i]);
-                    kernel.BindPassiveParams(space.data(), path.passiveValues_);
-                    kernel.Prepare(space.data());
+                        tls.space_[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
                         if (failed.load(std::memory_order_relaxed))
                             return;
-                        if (!RunForwardSumBatch(graph.normals_, kernel, maxTilePacks, batch, random.get(), &draws, space.data(),
-                                                normalsBuf.data(), &pack4Buf, value))
+                        if (!RunForwardSumBatch(graph.normals_, kernel, maxTilePacks, batch, random.get(), &tls.draws_, tls.space_.data(),
+                                                tls.normalsBuf_.data(), &tls.pack4Buf_, value))
                             failed.store(true, std::memory_order_relaxed);
                     });
                 };
@@ -6006,36 +6085,38 @@ namespace Dal::Script {
                 const auto& graph = plan.path_.graph_;
                 const auto& sim = plan.rep_->Simulation();
                 auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
-                Vector_<> draws(graph.normals_);
-                std::vector<PackT_> space(plan.kernel_.workspacePacks_);
-                std::vector<PackT_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
-                std::vector<PackT_> outAcc(graph.OutputCount());
-                std::vector<AAD::Jit::Pack_> pack4Buf;
-                Vector_<double> risks(graph.active_, 0.0);
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                tls.draws_.Resize(graph.normals_);
+                tls.risks_.Resize(graph.active_);
+                EnsureAtLeast(&tls.space_, plan.kernel_.workspacePacks_);
+                EnsureAtLeast(&tls.normalsBuf_, plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                tls.outBuf_.resize(graph.OutputCount());
                 for (size_t i = 0; i < graph.active_; ++i)
-                    space[i].fill(plan.inputs_[i]);
-                plan.kernel_.BindPassiveParams(space.data(), plan.path_.passiveValues_);
-                plan.kernel_.Prepare(space.data());
+                    tls.space_[i].fill(plan.inputs_[i]);
+                plan.kernel_.BindPassiveParams(tls.space_.data(), plan.path_.passiveValues_);
+                plan.kernel_.Prepare(tls.space_.data());
                 for (size_t k = 0; k < sel.weights_.size(); ++k)
-                    space[plan.kernel_.outputSeeds_[k]].fill(sel.weights_[k]);
+                    tls.space_[plan.kernel_.outputSeeds_[k]].fill(sel.weights_[k]);
                 consume([&](const PathBatch_& batch) {
                     PortfolioWeightedBatchResult_ result(sel.outputs_.size());
-                    RunWeightedPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &pack4Buf, &result.componentSums_, &risks);
+                    RunWeightedPacks(plan, batch, random.get(), &tls.draws_, &tls.space_, &tls.normalsBuf_, &tls.outBuf_, &tls.pack4Buf_,
+                                     &result.componentSums_, &tls.risks_);
                     double weighted = 0.0;
                     for (size_t k = 0; k < sel.outputs_.size(); ++k) {
                         Admit(std::isfinite(result.componentSums_[k]), "Non-finite portfolio component");
                         weighted += sel.weights_[k] * result.componentSums_[k];
                     }
                     Admit(std::isfinite(weighted), "Non-finite portfolio weighted sum");
-                    ValidateFiniteRow(risks);
+                    ValidateFiniteRow(tls.risks_);
                     result.weightedSum_ = weighted;
-                    const auto modelGrad = PullbackPortfolioModelRow(plan, risks);
+                    const auto modelGrad = PullbackPortfolioModelRow(plan, tls.risks_);
                     result.modelGradientSums_ = ProjectPortfolioVector(modelGrad, 0, modelGrad.size(), sel.modelInputs_);
                     result.constantGradientSums_.reserve(sel.tradePositions_.size());
                     for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
                         const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
                         result.constantGradientSums_.push_back(
-                            ProjectPortfolioVector(risks, plan.modelActive_ + plan.constOffsets_[t], plan.constCounts_[t], cols));
+                            ProjectPortfolioVector(tls.risks_, plan.modelActive_ + plan.constOffsets_[t], plan.constCounts_[t], cols));
                     }
                     FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
                     return result;
@@ -6051,22 +6132,23 @@ namespace Dal::Script {
                 const auto& graph = plan.path_.graph_;
                 const auto& sim = plan.rep_->Simulation();
                 auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
-                Vector_<> draws(graph.normals_);
-                std::vector<PackT_> space(plan.kernel_.workspacePacks_);
-                std::vector<PackT_> normalsBuf(plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
-                std::vector<PackT_> outAcc(graph.OutputCount());
-                std::vector<PackT_> rowAdjoints(graph.OutputCount() * graph.active_);
-                std::vector<AAD::Jit::Pack_> pack4Buf;
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                tls.draws_.Resize(graph.normals_);
+                EnsureAtLeast(&tls.space_, plan.kernel_.workspacePacks_);
+                EnsureAtLeast(&tls.normalsBuf_, plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                tls.outBuf_.resize(graph.OutputCount());
+                tls.rowAdjoints_.resize(graph.OutputCount() * graph.active_);
                 std::vector<Vector_<double>> rowRisks(graph.OutputCount(), Vector_<double>(graph.active_, 0.0));
                 for (size_t i = 0; i < graph.active_; ++i)
-                    space[i].fill(plan.inputs_[i]);
-                plan.kernel_.BindPassiveParams(space.data(), plan.path_.passiveValues_);
-                plan.kernel_.Prepare(space.data());
-                plan.kernel_.ClearSeeds(space.data());
+                    tls.space_[i].fill(plan.inputs_[i]);
+                plan.kernel_.BindPassiveParams(tls.space_.data(), plan.path_.passiveValues_);
+                plan.kernel_.Prepare(tls.space_.data());
+                plan.kernel_.ClearSeeds(tls.space_.data());
                 consume([&](const PathBatch_& batch) {
                     PortfolioJacobianBatchResult_ result(sel.outputs_.size());
-                    RunJacobianPacks(plan, batch, random.get(), &draws, &space, &normalsBuf, &outAcc, &rowAdjoints, &pack4Buf,
-                                     &result.componentSums_, &rowRisks);
+                    RunJacobianPacks(plan, batch, random.get(), &tls.draws_, &tls.space_, &tls.normalsBuf_, &tls.outBuf_, &tls.rowAdjoints_,
+                                     &tls.pack4Buf_, &result.componentSums_, &rowRisks);
                     for (const double c : result.componentSums_)
                         Admit(std::isfinite(c), "Non-finite portfolio component");
                     BuildJacobianResultMatrices(sel, plan, width, rowRisks, &result);
