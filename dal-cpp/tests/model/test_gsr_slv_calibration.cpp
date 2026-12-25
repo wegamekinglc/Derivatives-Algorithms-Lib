@@ -2,6 +2,7 @@
 
 #include <dal/platform/platform.hpp>
 
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/specialfunctions.hpp>
 #include <dal/model/gsrmarketcalibration.hpp>
@@ -521,4 +522,35 @@ TEST(GSRSLVCalibrationTest, TestBoundsRankAndMalformedCalibration) {
     const auto incomplete = CalibrateGSRSLV(Model(0.8), quotes, {{"leverage:0:0", 0.1, 2.0, 1.0}}, settings);
     ASSERT_FALSE(incomplete.converged_);
     ASSERT_THROW(GSRSLVQuoteRisk(Model(0.8), quotes, {{"leverage:0:0", 0.1, 2.0, 1.0}}, {Bond()}, settings), Exception_);
+}
+
+TEST(GSRSLVCalibrationTest, TestCompiledJitMatchesAadetPricesAndJacobian) {
+    GSRSLVCalibrationSettings_ settings;
+    settings.pricing_ = {256, 1729};
+    settings.validation_ = {256, 81173};
+    settings.useAADJacobian_ = true;
+    const auto initial = Model(0.85, 0.35);
+    const Vector_<EuropeanRateOption_> options{Bond(0.95), Bond(0.98)};
+    const auto targetPrices = PriceGSRSLVEuropeanOptions(Model(1.15, 0.45), options, settings.pricing_);
+    const Vector_<CalibrationQuote_> quotes{
+        {"b0", options[0], targetPrices[0].price_, 0.002},
+        {"b1", options[1], targetPrices[1].price_, 0.002},
+    };
+    const Vector_<GSRSLVCalibrationParameter_> parameters{{"leverage:0:0", 0.2, 2.0, 1.0}, {"volOfVol", 0.05, 1.5, 0.35}};
+
+    const auto aadetFit = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return CalibrateGSRSLV(initial, quotes, parameters, settings);
+    }();
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jitFit = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return CalibrateGSRSLV(initial, quotes, parameters, settings);
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_TRUE(jitFit.converged_);
+    ASSERT_EQ(jitFit.parameters_.size(), aadetFit.parameters_.size());
+    for (size_t i = 0; i < jitFit.parameters_.size(); ++i)
+        ASSERT_NEAR(jitFit.parameters_[i], aadetFit.parameters_[i], 1e-10);
 }
