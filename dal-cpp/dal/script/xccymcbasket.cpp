@@ -225,29 +225,115 @@ namespace Dal {
             member.actualRanges_.push_back({range.firstPath_, range.firstPath_, range.firstCoordinate_, range.firstCoordinate_});
             auto batch = EmptyBatch(header_.settings_.parameterLabels_.size());
             Vector_<> first;
-            for (size_t path = range.firstPath_; path < range.pathEnd_; ++path) {
-                p->failedPath_ = path;
-                const auto& normals = adapter.Next();
-                Consumed(path, adapter.Cursor(), p);
-                if (path == range.firstPath_)
-                    first = normals;
-                Call(hook, "AfterDraw", i, b, path);
-                const auto c = execution->Next(normals, &work->estimate_);
-                XccyMcInternal::Accumulate(c, range.pathEnd_ - range.firstPath_, &batch);
-                ++member.completedPaths_;
-                if (header_.settings_.retainPaths_)
-                    member.retainedPaths_.push_back({path, adapter.Cursor() - normals.size(), c});
-            }
+            const size_t batchPaths = range.pathEnd_ - range.firstPath_;
+            if (hook || execution->BatchWidth() <= 1)
+                RunBatchScalar(i, b, range, batchPaths, execution, hook, &adapter, &first, &batch, work, p);
+            else
+                RunBatchVectorized(i, range, batchPaths, execution, &adapter, &first, &batch, work, p);
             adapter.Finish();
             const auto row = Row(*batch.coefficients_);
             Check(row.size() == Multiply(2, Add(1, header_.settings_.parameterLabels_.size())), "CalibrationContextMismatch", "/derivatives",
                   "complete ordered native coefficient columns");
             XccyMcInternal::FinishBatch(members_[i].coupon_, &batch);
-            member.batches_.push_back({b, range.pathEnd_ - range.firstPath_, range, std::move(first), row});
+            member.batches_.push_back({b, batchPaths, range, std::move(first), row});
             ++member.completedBatches_;
             work->estimate_.batches_.push_back(std::move(batch));
-            work->estimate_.ranges_.push_back({range.firstPath_, range.pathEnd_ - range.firstPath_});
-            work->estimate_.pathsPerView_ += range.pathEnd_ - range.firstPath_;
+            work->estimate_.ranges_.push_back({range.firstPath_, batchPaths});
+            work->estimate_.pathsPerView_ += batchPaths;
+        }
+        void RunBatchScalar(size_t i,
+                            size_t b,
+                            const XccyMcRange_& range,
+                            size_t batchPaths,
+                            XccyMcInternal::CoefficientExecution_* execution,
+                            const Hook_& hook,
+                            ScalarNormals_* adapter,
+                            Vector_<>* first,
+                            CalibrationMcBatchValue_* batch,
+                            XccyMcResult_* work,
+                            XccyMcBasketPartialSnapshot_* p) const {
+            auto& member = p->members_[i];
+            for (size_t path = range.firstPath_; path < range.pathEnd_; ++path) {
+                p->failedPath_ = path;
+                const auto& normals = adapter->Next();
+                Consumed(path, adapter->Cursor(), p);
+                if (path == range.firstPath_)
+                    *first = normals;
+                Call(hook, "AfterDraw", i, b, path);
+                const auto c = execution->Next(normals, &work->estimate_);
+                XccyMcInternal::Accumulate(c, batchPaths, batch);
+                ++member.completedPaths_;
+                if (header_.settings_.retainPaths_)
+                    member.retainedPaths_.push_back({path, adapter->Cursor() - normals.size(), c});
+            }
+        }
+        void RecordConsumedPrefix(size_t startPath, size_t count, const Vector_<size_t>& cursors, XccyMcBasketPartialSnapshot_* p) const {
+            for (size_t k = 0; k < count; ++k)
+                Consumed(startPath + k, cursors[k], p);
+        }
+        void DispatchVectorizedChunk(size_t i,
+                                     size_t path,
+                                     size_t batchPaths,
+                                     const Vector_<Vector_<>>& chunk,
+                                     const Vector_<size_t>& cursors,
+                                     XccyMcInternal::CoefficientExecution_* execution,
+                                     CalibrationMcBatchValue_* batch,
+                                     XccyMcResult_* work,
+                                     XccyMcBasketPartialSnapshot_* p,
+                                     Vector_<CalibrationAffineCoefficients_>* coeffs) const {
+            auto& member = p->members_[i];
+            size_t failedOffset = 0;
+            try {
+                if (!header_.settings_.retainPaths_) {
+                    execution->AccumulateBatch(chunk, batchPaths, &work->estimate_, batch, &failedOffset);
+                    RecordConsumedPrefix(path, chunk.size(), cursors, p);
+                    member.completedPaths_ += chunk.size();
+                    return;
+                }
+                execution->NextBatch(chunk, &work->estimate_, coeffs, &failedOffset);
+                RecordConsumedPrefix(path, chunk.size(), cursors, p);
+                for (size_t k = 0; k < chunk.size(); ++k) {
+                    XccyMcInternal::Accumulate((*coeffs)[k], batchPaths, batch);
+                    ++member.completedPaths_;
+                    member.retainedPaths_.push_back({path + k, cursors[k] - chunk[k].size(), std::move((*coeffs)[k])});
+                }
+            } catch (...) {
+                p->failedPath_ = path + failedOffset;
+                RecordConsumedPrefix(path, failedOffset + 1, cursors, p);
+                throw;
+            }
+        }
+        void RunBatchVectorized(size_t i,
+                                const XccyMcRange_& range,
+                                size_t batchPaths,
+                                XccyMcInternal::CoefficientExecution_* execution,
+                                ScalarNormals_* adapter,
+                                Vector_<>* first,
+                                CalibrationMcBatchValue_* batch,
+                                XccyMcResult_* work,
+                                XccyMcBasketPartialSnapshot_* p) const {
+            const size_t width = execution->BatchWidth();
+            Vector_<Vector_<>> chunk;
+            Vector_<size_t> cursors;
+            Vector_<CalibrationAffineCoefficients_> coeffs;
+            if (!header_.settings_.retainPaths_)
+                execution->BeginBatchAccumulation();
+            for (size_t path = range.firstPath_; path < range.pathEnd_;) {
+                const size_t count = std::min(width, range.pathEnd_ - path);
+                chunk.clear();
+                cursors.clear();
+                for (size_t k = 0; k < count; ++k) {
+                    const auto& normals = adapter->Next();
+                    if (path + k == range.firstPath_)
+                        *first = normals;
+                    chunk.push_back(normals);
+                    cursors.push_back(adapter->Cursor());
+                }
+                DispatchVectorizedChunk(i, path, batchPaths, chunk, cursors, execution, batch, work, p, &coeffs);
+                path += count;
+            }
+            if (!header_.settings_.retainPaths_)
+                execution->EndBatchAccumulation(batchPaths, batch);
         }
         void RunMember(size_t i, const Handle_<XccyGaussianModelData_>& data, const Hook_& hook, XccyMcBasketPartialSnapshot_* p) const {
             p->failedMember_ = i;

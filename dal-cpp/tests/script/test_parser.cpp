@@ -113,6 +113,26 @@ TEST(ScriptTest, TestParseScientificNotationConstants) {
     ASSERT_NO_THROW(static_cast<void>(parser.Parse("x = 1e-7 + 2.5E+3")));
 }
 
+TEST(ScriptTest, TestNumericLiteralBoundariesForBothTokenSources) {
+    const String_ text = "x=0000120 x=4294967295 x=4294967296 x=3.125 x=1e-7 x=.125 x=1.234567890123456789";
+    Parser_ parser;
+    const auto event = parser.Parse(text);
+    const auto tokens = Lex(text);
+    auto cur = tokens.begin();
+    const double expected[] = {120.0, 4294967295.0, 4294967296.0, 3.125, 1e-7, 0.125, 1.234567890123456789};
+    ASSERT_EQ(event.size(), std::size(expected));
+    for (size_t i = 0; i < event.size(); ++i) {
+        const auto statement = parser.ParseStatement(cur, tokens.end());
+        ASSERT_DOUBLE_EQ(Downcast<NodeConst_>(statement->arguments_[1])->constVal_, expected[i]);
+        ASSERT_DOUBLE_EQ(Downcast<NodeConst_>(event[i]->arguments_[1])->constVal_, expected[i]);
+    }
+    ASSERT_EQ(cur, tokens.end());
+    ASSERT_THROW(parser.Parse("x=120bad"), Exception_);
+    // A C numeric conversion could read the exponent across the separate '+' token.
+    ASSERT_THROW(parser.Parse("x=0x1p+2"), Exception_);
+    ASSERT_THROW(parser.Parse("x=1e999"), std::out_of_range);
+}
+
 TEST(ScriptTest, TestParseLog) {
     Parser_ parser;
     String_ event = R"(
@@ -232,6 +252,20 @@ TEST(ScriptTest, TestParserDCF) {
 TEST(ScriptTest, TestParserDCFRejectsExtraArguments) {
     Parser_ parser;
     ASSERT_THROW(parser.Parse("x = DCF(ACT365F, 2023-04-23, 2024-04-23, 2025-04-23)"), ScriptError_);
+}
+
+TEST(ScriptTest, TestDCFSeparatorsAndCursorPosition) {
+    const String_ input = "x = DCF(ACT365F,, 2024-02-28,, 2024-03-01) y = 2";
+    Parser_ parser;
+    const auto tokens = Lex(input);
+    auto cur = tokens.begin();
+    const auto statement = parser.ParseStatement(cur, tokens.end());
+    ASSERT_NE(cur, tokens.end());
+    ASSERT_EQ(cur->Text(), "y");
+    ASSERT_NEAR(Downcast<NodeConst_>(statement->arguments_[1])->constVal_, 2.0 / 365.0, 1e-10);
+    ASSERT_NO_FATAL_FAILURE(AssertParserError("x = DCF(ACT365F,,)", "missing `start` for `DCF`"));
+    ASSERT_NO_FATAL_FAILURE(AssertParserError("x = DCF(ACT365F, 2024-02-28)", "missing `end` for `DCF`"));
+    ASSERT_NO_FATAL_FAILURE(AssertParserError("x = DCF(ACT365F, 2024-02-28, 2024-03-01,)", "too many arguments for `DCF`"));
 }
 
 TEST(ScriptTest, TestDateLiteralsRetainStrictFixingAndFlexibleDayCount) {
@@ -537,6 +571,27 @@ TEST(ScriptTest, TestRepeatedExerciseVectorsAndDynamicFixings) {
     }
 }
 
+TEST(ScriptTest, TestOwnedTokenCursorUsesBoundedSpacePerStatement) {
+    String_ text;
+    for (int i = 0; i < 512; ++i)
+        text += "x=1 ";
+    const auto tokens = Lex(text);
+    auto it = tokens.begin();
+    Parser_ parser;
+    BufferCapacityBudget_ budget(4096);
+    {
+        BufferCapacityScope_ scope(&budget);
+        for (size_t i = 0; i < 512; ++i) {
+            const auto statement = parser.ParseStatement(it, tokens.end());
+            ASSERT_EQ(it - tokens.begin(), 3 * (i + 1));
+            ASSERT_EQ(Downcast<NodeAssign_>(statement)->source_.offset_, 4 * i + 1);
+            ASSERT_DOUBLE_EQ(Downcast<NodeConst_>(statement->arguments_[1])->constVal_, 1.0);
+        }
+    }
+    ASSERT_EQ(it, tokens.end());
+    ASSERT_EQ(budget.CapacityBytes(), 0u);
+}
+
 TEST(ScriptTest, TestOwnedTokenCursorAndIndependentNames) {
     const auto tokens = Lex("a = 2\nlong_variable_name = FIX(EQ[Example]) b = (1 + )");
     auto it = tokens.begin();
@@ -549,6 +604,74 @@ TEST(ScriptTest, TestOwnedTokenCursorAndIndependentNames) {
     ASSERT_EQ(it->Text(), "b");
     ASSERT_THROW(parser.ParseStatement(it, tokens.end()), ScriptError_);
     ASSERT_EQ(it->Text(), ")");
+}
+
+TEST(ScriptTest, TestOwnedTokenCursorRespectsSubrangeAndNestedStatements) {
+    const Date_ date(2027, 2, 4);
+    const auto tokens = Lex("FOR(i, 0, 2) v[i] = MAX((i+1), 0) END pay PAYS SUM(v) ON 2D x = (2+3)", {{0, 7, date}});
+    Parser_ parser;
+    auto it = tokens.begin();
+    const auto loop = parser.ParseStatement(it, tokens.end());
+    ASSERT_EQ(loop->arguments_.size(), 2u);
+    ASSERT_EQ(it->Text(), "pay");
+    const auto payment = parser.ParseStatement(it, tokens.end());
+    ASSERT_EQ(Downcast<NodePays_>(payment)->paymentDate_, date.AddDays(2));
+    ASSERT_EQ(Downcast<NodePays_>(payment)->source_.row_, 7u);
+    ASSERT_EQ(it->Text(), "x");
+    const auto start = it;
+    ASSERT_THROW(parser.ParseStatement(it, tokens.end() - 1), ScriptError_);
+    ASSERT_EQ(it->Text(), "(");
+    it = start;
+    ASSERT_NE(parser.ParseStatement(it, tokens.end()), nullptr);
+    ASSERT_EQ(it, tokens.end());
+}
+
+TEST(ScriptTest, TestAlternatingEventsKeepIndependentBindingsAndLocations) {
+    Parser_ parser;
+    const String_ first = "lower = SPOT() pay PAYS lower";
+    const String_ second = "LOWER = SPOT() EXERCISE LOWER";
+    const Date_ date(2027, 2, 4);
+    for (size_t row = 1; row <= 10; ++row) {
+        const bool pays = row % 2 != 0;
+        const auto current = date.AddDays(static_cast<int>(row));
+        ParseContext_ context;
+        const auto event = parser.Parse(pays ? first : second, {{0, row, current}}, &context);
+        ASSERT_EQ(event.size(), 2u);
+        ASSERT_EQ(parser.HasPays(), pays);
+        ASSERT_EQ(parser.HasExercise(), !pays);
+        ASSERT_STREQ(Downcast<NodeVar_>(event.front()->arguments_[0])->name_.c_str(), pays ? "lower" : "LOWER");
+        ASSERT_EQ(Downcast<NodeSpot_>(event.front()->arguments_[1])->source_.eventDate_, current);
+        ASSERT_EQ(context.statement_, 1u);
+        ASSERT_EQ(context.source_.row_, row);
+        ASSERT_EQ(context.source_.eventDate_, current);
+    }
+    Parser_ copy = parser;
+    for (int i = 0; i < 4; ++i)
+        ASSERT_EQ(parser.Parse("pay PAYS 7").size(), 1u);
+    ASSERT_EQ(copy.Parse(first).size(), 2u);
+    ASSERT_TRUE(copy.HasPays());
+    ASSERT_EQ(copy.Parse(second).size(), 2u);
+    ASSERT_TRUE(copy.HasExercise());
+}
+
+TEST(ScriptTest, TestAlternatingTokenCacheSurvivesCopyAndEviction) {
+    const String_ lagged = "pay PAYS FIX(EQ[Abc]) ON 2D";
+    const String_ simple = "pay PAYS 3";
+    const Date_ date(2027, 2, 4);
+    Parser_ parser;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(parser.Parse(lagged, {{0, 1, date}}).size(), 1u);
+        ASSERT_EQ(parser.Parse(simple).size(), 1u);
+    }
+    Parser_ copy = parser;
+    AssertScriptError([&] { copy.Parse(lagged); }, {"InvalidPaymentDate"});
+    for (int i = 0; i < 2; ++i)
+        ASSERT_EQ(parser.Parse("pay PAYS 7").size(), 1u);
+    const auto next = date.AddDays(10);
+    const auto payment = copy.Parse(lagged, {{0, 9, next}});
+    ASSERT_EQ(Downcast<NodePays_>(payment.front())->paymentDate_, next.AddDays(2));
+    ASSERT_EQ(Downcast<NodeFix_>(payment.front()->arguments_[1])->source_.row_, 9u);
+    ASSERT_DOUBLE_EQ(Downcast<NodeConst_>(copy.Parse(simple).front()->arguments_[1])->constVal_, 3.0);
 }
 
 TEST(ScriptTest, TestParserReleasesScopedTokenStorageWithEvent) {

@@ -246,6 +246,107 @@ namespace Dal::Script {
                 }
                 return result;
             }
+            AAD::Jit::RecordNumber_ RecordObservation(size_t obsId, const Plan_& plan, const AAD::Scenario_<AAD::Jit::RecordNumber_>& samples) {
+                const auto& req = plan.observations_->Requests()[obsId];
+                if (req.historyValueId_)
+                    return AAD::Jit::RecordNumber_(plan.observations_->KnownValues()[*req.historyValueId_]);
+                const auto slot = *req.modelSlot_;
+                return samples[slot.sampleId_].observations_[slot.outputId_];
+            }
+            AAD::Jit::RecordNumber_ RecordExpr(const Node_& node,
+                                               const Plan_& plan,
+                                               const AAD::Scenario_<AAD::Jit::RecordNumber_>& samples,
+                                               size_t sampleIdx,
+                                               const Vector_<AAD::Jit::RecordNumber_>& vars,
+                                               const Vector_<AAD::Jit::RecordNumber_>& constVars);
+            AAD::Jit::RecordNumber_ RecordLeaf(const Node_& node,
+                                               const Plan_& plan,
+                                               const AAD::Scenario_<AAD::Jit::RecordNumber_>& samples,
+                                               size_t sampleIdx,
+                                               const Vector_<AAD::Jit::RecordNumber_>& vars,
+                                               const Vector_<AAD::Jit::RecordNumber_>& constVars) {
+                if (const auto* c = dynamic_cast<const NodeConst_*>(&node))
+                    return AAD::Jit::RecordNumber_(c->constVal_);
+                if (const auto* cv = dynamic_cast<const NodeConstVar_*>(&node))
+                    return constVars[cv->index_];
+                if (const auto* v = dynamic_cast<const NodeVar_*>(&node))
+                    return vars[v->index_];
+                if (const auto* f = dynamic_cast<const NodeFix_*>(&node))
+                    return RecordObservation(*f->observationId_, plan, samples);
+                if (const auto* s = dynamic_cast<const NodeSpot_*>(&node))
+                    return s->observationId_ ? RecordObservation(*s->observationId_, plan, samples) : samples[sampleIdx].spot_;
+                throw AAD::Jit::Unsupported_{};
+            }
+            AAD::Jit::RecordNumber_ RecordUnaryExpr(const Node_& node, const AAD::Jit::RecordNumber_& x) {
+                if (dynamic_cast<const NodeUPlus_*>(&node))
+                    return x;
+                if (dynamic_cast<const NodeUMinus_*>(&node))
+                    return -x;
+                if (dynamic_cast<const NodeLog_*>(&node))
+                    return Dal::log(x);
+                if (dynamic_cast<const NodeSqrt_*>(&node))
+                    return Dal::sqrt(x);
+                if (dynamic_cast<const NodeExp_*>(&node))
+                    return Dal::exp(x);
+                throw AAD::Jit::Unsupported_{};
+            }
+            AAD::Jit::RecordNumber_ RecordBinaryExpr(const Node_& node, const AAD::Jit::RecordNumber_& l, const AAD::Jit::RecordNumber_& r) {
+                if (dynamic_cast<const NodeAdd_*>(&node))
+                    return l + r;
+                if (dynamic_cast<const NodeSub_*>(&node))
+                    return l - r;
+                if (dynamic_cast<const NodeMulti_*>(&node))
+                    return l * r;
+                if (dynamic_cast<const NodeDiv_*>(&node))
+                    return l / r;
+                if (dynamic_cast<const NodePow_*>(&node))
+                    return Dal::pow(l, r);
+                if (dynamic_cast<const NodeMax_*>(&node))
+                    return Dal::max(l, r);
+                if (dynamic_cast<const NodeMin_*>(&node))
+                    return Dal::min(l, r);
+                throw AAD::Jit::Unsupported_{};
+            }
+            AAD::Jit::RecordNumber_ RecordExpr(const Node_& node,
+                                               const Plan_& plan,
+                                               const AAD::Scenario_<AAD::Jit::RecordNumber_>& samples,
+                                               size_t sampleIdx,
+                                               const Vector_<AAD::Jit::RecordNumber_>& vars,
+                                               const Vector_<AAD::Jit::RecordNumber_>& constVars) {
+                if (node.arguments_.empty())
+                    return RecordLeaf(node, plan, samples, sampleIdx, vars, constVars);
+                if (node.arguments_.size() == 1)
+                    return RecordUnaryExpr(node, RecordExpr(*node.arguments_[0], plan, samples, sampleIdx, vars, constVars));
+                if (node.arguments_.size() == 2) {
+                    const auto l = RecordExpr(*node.arguments_[0], plan, samples, sampleIdx, vars, constVars);
+                    const auto r = RecordExpr(*node.arguments_[1], plan, samples, sampleIdx, vars, constVars);
+                    return RecordBinaryExpr(node, l, r);
+                }
+                throw AAD::Jit::Unsupported_{};
+            }
+            Vector_<XccyScriptPayment_<AAD::Jit::RecordNumber_>>
+            RecordPlanPayments(const Plan_& plan, const AAD::Scenario_<AAD::Jit::RecordNumber_>& samples) {
+                const auto& product = *plan.product_;
+                Vector_<AAD::Jit::RecordNumber_> vars(product.VarNames().size(), AAD::Jit::RecordNumber_(0.));
+                const auto constVars = Apply([](double value) { return AAD::Jit::RecordNumber_(value); }, product.ConstVarValues());
+                Vector_<XccyScriptPayment_<AAD::Jit::RecordNumber_>> result;
+                const auto payoff = product.PayOffIdx();
+                for (const auto& statement : plan.statements_) {
+                    const auto* pays = dynamic_cast<const NodePays_*>(statement.node_);
+                    if (!pays || pays->discountId_ || pays->paymentDate_)
+                        throw AAD::Jit::Unsupported_{};
+                    const auto varIdx = static_cast<size_t>(Downcast<NodeVar_>(pays->arguments_[0])->index_);
+                    const auto raw = RecordExpr(*pays->arguments_[1], plan, samples, statement.sample_, vars, constVars);
+                    const auto discounted = raw / samples[statement.sample_].numeraire_;
+                    vars[varIdx] = vars[varIdx] + discounted;
+                    if (varIdx == payoff) {
+                        Check(std::isfinite(AAD::Value(discounted)), "CalibrationNumericalFailure", "/execution/payment",
+                              "finite discounted source cashflow", "", Diagnostic(plan));
+                        result.push_back({statement.date_, discounted});
+                    }
+                }
+                return result;
+            }
             template <class T_> Vector_<XccyScriptPayment_<T_>> Evaluate(const Plan_& plan, const AAD::Scenario_<T_>& samples, bool compiled) {
                 const auto& product = *plan.product_;
                 const Vector_<> seed(product.VarNames().size(), 0.);
@@ -390,6 +491,10 @@ namespace Dal::Script {
         return XccyScriptDetail::Evaluate(*plan_, path.samples_, compiled);
     } catch (const CalibrationError_& error) {
         XccyScriptDetail::OwnFailure(Instrument(), path.data_, error, CalibrationStage_::Value_::Evaluate);
+    }
+    Vector_<XccyScriptPayment_<AAD::Jit::RecordNumber_>>
+    PreparedXccyScript_::RecordPayments(const AAD::Scenario_<AAD::Jit::RecordNumber_>& samples) const {
+        return XccyScriptDetail::RecordPlanPayments(*plan_, samples);
     }
     template <class T_>
     XccyScriptPathProvider_<T_>::XccyScriptPathProvider_(const PreparedXccyScript_& prepared, const Handle_<XccyGaussianModelData_>& candidate)

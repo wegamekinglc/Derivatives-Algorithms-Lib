@@ -87,8 +87,11 @@ select the affected subset with `--benchmarks`:
 Do not add another executable to the regression verdict ad hoc. The paired gate rejects names
 outside this allowlist.
 
-All other benchmark targets are smoke/coverage evidence, not part of this regression verdict.
-That includes the historically excluded `matrix_perf` and `script_perf`, plus newer targets such
+The [script parser suite](../../dal-cpp/benchmarks/script_perf/README.md) runs separately
+with `--parser-suite`. Both builds use the head's `script_perf` driver and their own core
+libraries. Only the front-end rows selected by `--parser-only` enter this comparison.
+
+Other benchmark targets provide smoke coverage. These include `matrix_perf` and targets such
 as `script_mc_perf`, `curve_calibration_perf`, `xccy_perf`, `ycinstrument_perf`,
 `threadpool_perf`, and `quote_risk_perf`. Run them as informational evidence only when the
 changed path or user request calls for them.
@@ -253,9 +256,9 @@ thread settings. Linux additionally retains each smoke run's `/usr/bin/time --ve
 record and the paired gate's raw outputs, `results.json`, and `summary.md`.
 
 Linux builds the full head benchmark inventory for smoke coverage. The historical
-baseline builds only the nine gated native targets and `_dal`, which supply the
-native and Python comparisons. Non-gated native benchmarks are smoke-tested on
-the head; their historical build dependencies do not enter the paired comparison.
+baseline builds the nine gated native targets and `_dal`, then builds `script_perf`
+for the separate parser comparison. The parser results and raw samples are in
+`benchmark-results/parser-paired/`.
 
 Both jobs use `.github/scripts/run_benchmarks.py` to discover smoke cases through CTest's
 JSON inventory and execute each registered command, including its arguments and working
@@ -470,7 +473,7 @@ Do not edit or create the benchmark in advisory mode. If implementation is reque
 - Do not compare one run, non-interleaved machines, different build types, or different compiler
   and CPU settings.
 - Do not use stale installed binaries or reuse one side's build directory for the other.
-- Do not gate on targets outside the nine-target allowlist.
+- Keep the nine-target native gate and the separate parser suite scoped to their allowlists.
 - Do not edit production or benchmark code during pure measurement.
 - Do not commit, push, change PR state, submit a review, resolve threads, or merge.
 - Do not assert a regression when the environment is noisy or the samples are incomplete.

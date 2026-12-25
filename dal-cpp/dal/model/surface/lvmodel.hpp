@@ -43,6 +43,7 @@ namespace Dal {
         }
 
         template <class T_> class LocalVolSurface_ {
+            friend struct HybridJitAccess_;
             Vector_<> logSpots_;
             Vector_<> times_;
             Matrix_<T_> vols_;

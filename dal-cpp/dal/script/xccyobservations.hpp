@@ -1,6 +1,7 @@
 #pragma once
 
 #include <dal/curve/xccyscript.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/model/xccygaussian.hpp>
 #include <dal/script/observationplan.hpp>
 
@@ -69,6 +70,8 @@ namespace Dal::Script {
         [[nodiscard]] const Handle_<CalibrationInstrument_>& Instrument() const;
         void RequireCompatible(const Handle_<CalibrationInstrument_>& instrument, const CalibrationPreparationContext_& context) const;
         template <class T_> [[nodiscard]] Vector_<XccyScriptPayment_<T_>> EvaluatePayments(const XccyScriptPath_<T_>& path, bool compiled) const;
+        [[nodiscard]] Vector_<XccyScriptPayment_<AAD::Jit::RecordNumber_>>
+        RecordPayments(const AAD::Scenario_<AAD::Jit::RecordNumber_>& samples) const;
     };
 
     template <class T_ = double> class XccyScriptPathProvider_ {
