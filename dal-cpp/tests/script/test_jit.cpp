@@ -1269,6 +1269,61 @@ TEST(ScriptJitTest, TestHardBranchAppendRoundingSingle) {
     CheckHardAppend(product, ConstantSpot(1.0), 5, 2.0);
 }
 
+TEST(ScriptJitTest, TestHardBranchAppendPowerRounding) {
+    const auto model = ConstantSpot(1.0);
+    const auto check = [&](const String_& condition, double expected, bool twice = false) {
+        SCOPED_TRACE(::testing::Message() << condition.c_str() << " twice=" << twice);
+        String_ branch = "IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END";
+        if (twice)
+            branch = "FOR(i, 0, 2) " + branch + " END";
+        const String_ event = "x = SPOT() * 0.3 " + branch + " pay PAYS SUM(v)";
+        CheckHardAppend({"power", {Cell_(TODAY.AddDays(1))}, {event}}, model, 5, expected);
+    };
+    // pow(0.3, 3) rounds one double below 0.027. Repeated products and exp(3 * log(0.3)) straddle it.
+    check("x ^ 3 = 0.027", 2.0);
+    check("x ^ 3 = 0.027", 4.0, true);
+    check("x ^ 3 = x * x * x", 2.0);
+    for (const String_& power : {String_("x ^ 3"), String_("x ^ (SPOT() + 2)")}) {
+        check(power + " = 0.026999999999999996", 7.0);
+        check(power + " > 0.026999999999999996", 2.0);
+        check(power + " < 0.026999999999999996", 2.0);
+        check(power + " > 0.026999999999999993", 7.0);
+        check(power + " < 0.027", 7.0);
+    }
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerLoopRounding) {
+    const auto check = [](const String_& step, const String_& condition, double expected) {
+        SCOPED_TRACE(::testing::Message() << step.c_str() << " then " << condition.c_str());
+        Cases::ProductEvents_ events;
+        for (int d = 1; d <= 64; ++d)
+            events.Add(d, step);
+        events.Add(65, "IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+        CheckHardAppend({"power_loop", events.dates_, events.events_}, ConstantSpot(1.0), 5, expected);
+    };
+    check("x = (SPOT() * 0.3) ^ 3", "x = 0.027", 2.0);
+    check("x = (SPOT() * 0.3) ^ 3", "x = 0.026999999999999996", 7.0);
+    check("x = SPOT() * 0.3", "x ^ 3 = 0.027", 2.0);
+    check("x = SPOT() * 0.3 IF x ^ (SPOT() + 2) < 0.026999999999999996 THEN hit = 1 ELSE hit = 0 END", "hit > 0", 2.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerSharedBody) {
+    const String_ step = "x = (SPOT() * 0.3) ^ 3 y = (SPOT() * 0.3) ^ (SPOT() + 2)";
+    const auto check = [&](const String_& first, const String_& second, double expected) {
+        SCOPED_TRACE(::testing::Message() << first.c_str() << " then " << second.c_str());
+        Cases::ProductEvents_ events;
+        for (int d = 1; d <= 32; ++d)
+            events.Add(d, step);
+        events.Add(33, "IF " + first + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END");
+        for (int d = 34; d <= 65; ++d)
+            events.Add(d, step);
+        events.Add(66, "IF " + second + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+        CheckHardAppend({"power_shared", events.dates_, events.events_}, ConstantSpot(1.0), 5, expected);
+    };
+    check("x = 0.027", "y < 0.026999999999999996", 4.0);
+    check("x = 0.026999999999999996", "y = 0.026999999999999996", 14.0);
+}
+
 TEST(ScriptJitTest, TestHardBranchAppendRoundingThroughFunctions) {
     // Two ulps at 100 keep the rounded product strictly below or above 10 on either side.
     const double step = 2.0 * (std::nextafter(100.0, 101.0) - 100.0);
