@@ -6,6 +6,7 @@
 
 #include <dal/math/optimization/boundedgn.hpp>
 #include <dal/model/gsrcalibration.hpp>
+#include <dal/model/gsreuropeaninternal.hpp>
 
 namespace Dal {
     namespace {
@@ -56,6 +57,7 @@ namespace Dal {
         class Problem_ {
             const MultiFactorGSRModelData_& initial_;
             const Vector_<CalibrationQuote_>& quotes_;
+            Vector_<EuropeanRateOption_> options_;
             const Vector_<GSRCalibrationParameter_>& parameters_;
             const GSRCalibrationSettings_& settings_;
             Vector_<> guess_;
@@ -68,6 +70,9 @@ namespace Dal {
                      const GSRCalibrationSettings_& settings)
                 : initial_(initial), quotes_(quotes), parameters_(parameters), settings_(settings) {
                 REQUIRE(!parameters.empty(), "InvalidGSRCalibration: selected parameters must be nonempty");
+                options_.reserve(quotes.size());
+                for (const auto& quote : quotes)
+                    options_.push_back(quote.option_);
                 Vector_<std::pair<int, int>> used;
                 for (const auto& parameter : parameters) {
                     ValidateParameter(parameter, initial.vol_->gValues_);
@@ -107,9 +112,10 @@ namespace Dal {
                 const auto model = Model(x);
                 auto pricing = settings_.pricing_;
                 pricing.estimateError_ = false;
+                const auto prices = GSRInternal::PriceEuropeanOptions(*model, options_, pricing);
                 Vector_<> result;
-                for (const auto& quote : quotes_)
-                    result.push_back((PriceGSREuropeanOption(*model, quote.option_, pricing).price_ - quote.price_) / quote.priceScale_);
+                for (size_t i = 0; i < quotes_.size(); ++i)
+                    result.push_back((prices[i].price_ - quotes_[i].price_) / quotes_[i].priceScale_);
                 if (settings_.priorWeight_ > 0.0)
                     for (size_t i = 0; i < x.size(); ++i)
                         result.push_back(std::sqrt(settings_.priorWeight_) * (x[i] - guess_[i]));
