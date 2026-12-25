@@ -6233,18 +6233,21 @@ namespace Dal::CalibrationMcInternal {
             return inputs;
         }
 
-        bool CalibrationMcJitAadEligible(const CalibrationMcSettings_& settings) {
+        bool CalibrationMcJitModeEligible(const CalibrationMcSettings_& settings) {
+            // Retained path arrays require bit-exact parity with scalar tree/compiled evaluation.
+            if (settings.retainPaths_ || !settings.compiled_ || AAD::ProfilingActive())
+                return false;
             if (!settings.aad_)
                 return true;
-            return !settings.retainPaths_ && !AAD::HasCallerRecording() && !AAD::Tape()->multi_ && AAD::Tape()->numAdj_ == 1;
+            return !AAD::HasCallerRecording() && !AAD::Tape()->multi_ && AAD::Tape()->numAdj_ == 1;
         }
 
         bool CalibrationMcJitEligible(const Script::PreparedScript_& script, const CalibrationMcSettings_& settings) {
-            if (!settings.compiled_ || !AAD::CaptureEngine().jit_ || !AAD::Jit::Available() || AAD::ProfilingActive())
+            if (!AAD::CaptureEngine().jit_ || !AAD::Jit::Available())
                 return false;
             if (!script.Product().PastEvents().empty() || script.Product().ContainsExercise())
                 return false;
-            return CalibrationMcJitAadEligible(settings);
+            return CalibrationMcJitModeEligible(settings);
         }
 
         std::shared_ptr<const CalibrationMcJitPlan_> BuildCalibrationMcPlan(const Script::PreparedScript_& script,
@@ -6285,50 +6288,6 @@ namespace Dal::CalibrationMcInternal {
             plan->nParams_ = gsr.Parameters().size();
             plan->aad_ = settings.aad_;
             return plan;
-        }
-
-        template <class PackT_>
-        void RunCalibRetainRange(const CalibrationMcJitPlan_& plan,
-                                 const CalibrationMcBatch_& range,
-                                 size_t maxTilePacks,
-                                 PseudoRandom_* rng,
-                                 Vector_<>* draws,
-                                 PackT_* space,
-                                 PackT_* normalsBuf,
-                                 PackT_* outBuf,
-                                 std::vector<AAD::Jit::Pack_>* pack4Buf,
-                                 double* meanOut,
-                                 double* pathValuesDst) {
-            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
-            const auto& kernel = plan.kernel_;
-            rng->SkipNormalTo(range.firstPath_);
-            double total = 0.0;
-            size_t outIdx = 0;
-            const size_t fullPacks = range.pathCount_ / LANES;
-            for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
-                const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
-                FillNormalTile(plan.nNormals_, tilePacks, rng, draws, normalsBuf, pack4Buf);
-                kernel.ForwardBatch(space, normalsBuf, tilePacks, outBuf);
-                for (size_t p = 0; p < tilePacks; ++p)
-                    for (size_t l = 0; l < LANES; ++l) {
-                        const double v = outBuf[p][l];
-                        Admit(std::isfinite(v), "Non-finite CalibrationMC JIT payoff");
-                        pathValuesDst[outIdx++] = v;
-                        total += v;
-                    }
-            }
-            if (const size_t tail = range.pathCount_ % LANES; tail > 0) {
-                FillTailPack(plan.nNormals_, tail, rng, draws, normalsBuf);
-                kernel.ForwardBatch(space, normalsBuf, 1, outBuf);
-                for (size_t l = 0; l < tail; ++l) {
-                    const double v = outBuf[0][l];
-                    Admit(std::isfinite(v), "Non-finite CalibrationMC JIT tail payoff");
-                    pathValuesDst[outIdx++] = v;
-                    total += v;
-                }
-            }
-            Admit(std::isfinite(total), "Non-finite CalibrationMC JIT mean");
-            *meanOut = total / static_cast<double>(range.pathCount_);
         }
 
         template <class PackT_>
@@ -6454,45 +6413,19 @@ namespace Dal::CalibrationMcInternal {
             AAD::Jit::CountSweep(true);
         }
 
-        std::vector<size_t> PrepareCalibOutputBuffers(const CalibrationMcSettings_& settings,
-                                                      const Vector_<CalibrationMcBatch_>& ranges,
-                                                      Vector_<>* means,
-                                                      std::vector<Vector_<>>* rawRisks,
-                                                      Vector_<>* pathValues) {
-            means->Resize(ranges.size());
-            if (settings.aad_)
-                rawRisks->resize(ranges.size());
-            std::vector<size_t> pathOffsets;
-            if (!settings.retainPaths_)
-                return pathOffsets;
-            pathOffsets.resize(ranges.size(), 0);
-            size_t totalPaths = 0;
-            for (size_t r = 0; r < ranges.size(); ++r) {
-                pathOffsets[r] = totalPaths;
-                totalPaths += ranges[r].pathCount_;
-            }
-            pathValues->Resize(totalPaths);
-            return pathOffsets;
-        }
-
         template <class PackT_>
         void RunSingleCalibRange(const CalibrationMcJitPlan_& plan,
                                  const CalibrationMcSettings_& settings,
                                  const CalibrationMcBatch_& range,
-                                 size_t pathOffset,
                                  size_t maxTilePacks,
                                  PseudoRandom_* rng,
                                  TlsJitBuffers_<PackT_>* tls,
                                  PackT_* adjoints,
                                  double* meanOut,
-                                 Vector_<>* rawRisksOut,
-                                 Vector_<>* pathValues) {
+                                 Vector_<>* rawRisksOut) {
             if (settings.aad_)
                 RunCalibAadRange(plan, range, maxTilePacks, rng, &tls->draws_, tls->space_.data(), adjoints, tls->normalsBuf_.data(),
                                  &tls->pack4Buf_, meanOut, rawRisksOut);
-            else if (settings.retainPaths_)
-                RunCalibRetainRange(plan, range, maxTilePacks, rng, &tls->draws_, tls->space_.data(), tls->normalsBuf_.data(), tls->outBuf_.data(),
-                                    &tls->pack4Buf_, meanOut, pathValues->data() + pathOffset);
             else
                 RunCalibForwardRange(plan, range, maxTilePacks, rng, &tls->draws_, tls->space_.data(), tls->normalsBuf_.data(), &tls->pack4Buf_,
                                      meanOut);
@@ -6509,8 +6442,6 @@ namespace Dal::CalibrationMcInternal {
             tls->draws_.Resize(plan.nNormals_);
             EnsureAtLeast(&tls->space_, kernel.workspacePacks_);
             EnsureAtLeast(&tls->normalsBuf_, maxTilePacks * std::max<size_t>(1, plan.nNormals_));
-            if (settings.retainPaths_)
-                EnsureAtLeast(&tls->outBuf_, maxTilePacks);
             for (size_t i = 0; i < plan.nActive_; ++i)
                 tls->space_[i].fill(inputs[i]);
             kernel.BindPassiveParams(tls->space_.data(), plan.passiveValues_);
@@ -6525,13 +6456,11 @@ namespace Dal::CalibrationMcInternal {
                                 const CalibrationMcSettings_& settings,
                                 const Vector_<>& inputs,
                                 const Vector_<CalibrationMcBatch_>& ranges,
-                                const std::vector<size_t>& pathOffsets,
                                 size_t maxTilePacks,
                                 std::atomic<size_t>* nextRange,
                                 std::atomic<bool>* failed,
                                 Vector_<>* means,
-                                std::vector<Vector_<>>* rawRisks,
-                                Vector_<>* pathValues) {
+                                std::vector<Vector_<>>* rawRisks) {
             auto rng = New(RNGType_("MRG32"), settings.seed_, plan.nNormals_, true);
             TlsJitLease_<PackT_> lease;
             PackT_* adjoints = nullptr;
@@ -6541,10 +6470,8 @@ namespace Dal::CalibrationMcInternal {
                     const size_t r = nextRange->fetch_add(1, std::memory_order_relaxed);
                     if (r >= ranges.size())
                         break;
-                    const size_t offset = pathOffsets.empty() ? 0U : pathOffsets[r];
                     Vector_<>* riskDst = settings.aad_ ? &(*rawRisks)[r] : nullptr;
-                    RunSingleCalibRange(plan, settings, ranges[r], offset, maxTilePacks, rng.get(), &lease.Get(), adjoints, &(*means)[r], riskDst,
-                                        pathValues);
+                    RunSingleCalibRange(plan, settings, ranges[r], maxTilePacks, rng.get(), &lease.Get(), adjoints, &(*means)[r], riskDst);
                 }
             } catch (const Unsupported_&) {
                 failed->store(true, std::memory_order_relaxed);
@@ -6576,23 +6503,22 @@ namespace Dal::CalibrationMcInternal {
                                      const Vector_<>& inputs,
                                      const Vector_<CalibrationMcBatch_>& ranges,
                                      Vector_<>* means,
-                                     std::vector<Vector_<>>* rawRisks,
-                                     Vector_<>* pathValues) {
+                                     std::vector<Vector_<>>* rawRisks) {
             constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
             const size_t maxTilePacks = MaxTilePacks(plan.nNormals_);
-            const size_t outPacks = settings.retainPaths_ ? maxTilePacks : 0U;
             const size_t workerBytes =
-                (plan.kernel_.workspacePacks_ + maxTilePacks * std::max<size_t>(1, plan.nNormals_) + outPacks) * (LANES * sizeof(double)) +
+                (plan.kernel_.workspacePacks_ + maxTilePacks * std::max<size_t>(1, plan.nNormals_)) * (LANES * sizeof(double)) +
                 plan.nActive_ * sizeof(double);
             auto* pool = ThreadPool_::GetInstance();
             const size_t nThreads = std::min(pool->NumThreads(), ranges.size());
             Admit(workerBytes * std::max<size_t>(1, nThreads) <= 64U * 1024U * 1024U, "CalibrationMC JIT worker memory limit");
-            const auto pathOffsets = PrepareCalibOutputBuffers(settings, ranges, means, rawRisks, pathValues);
+            means->Resize(ranges.size());
+            if (settings.aad_)
+                rawRisks->resize(ranges.size());
             std::atomic<size_t> nextRange{0};
             std::atomic<bool> failed{false};
             DispatchCalibWorkers(pool, nThreads, [&] {
-                RunCalibWorkerLoop<PackT_>(plan, settings, inputs, ranges, pathOffsets, maxTilePacks, &nextRange, &failed, means, rawRisks,
-                                           pathValues);
+                RunCalibWorkerLoop<PackT_>(plan, settings, inputs, ranges, maxTilePacks, &nextRange, &failed, means, rawRisks);
             });
             Admit(!failed.load(std::memory_order_relaxed), "CalibrationMC JIT batch failed");
         }
@@ -6661,20 +6587,17 @@ namespace Dal::CalibrationMcInternal {
                               const Vector_<>& inputs,
                               const Vector_<CalibrationMcBatch_>& ranges,
                               Vector_<>* means,
-                              std::vector<Vector_<>>* rawRisks,
-                              Vector_<>* pathValues) {
+                              std::vector<Vector_<>>* rawRisks) {
             if (plan.kernel_.lanes_ == 8)
-                ExecuteCalibRangesTyped<AAD::Jit::Pack512_>(plan, settings, inputs, ranges, means, rawRisks, pathValues);
+                ExecuteCalibRangesTyped<AAD::Jit::Pack512_>(plan, settings, inputs, ranges, means, rawRisks);
             else
-                ExecuteCalibRangesTyped<AAD::Jit::Pack_>(plan, settings, inputs, ranges, means, rawRisks, pathValues);
+                ExecuteCalibRangesTyped<AAD::Jit::Pack_>(plan, settings, inputs, ranges, means, rawRisks);
         }
-        void StoreCalibMeans(const Vector_<>& means, size_t nCols, bool retainPaths, Vector_<>* pathValues, CalibrationMcResult_* result) {
+        void StoreCalibMeans(const Vector_<>& means, size_t nCols, CalibrationMcResult_* result) {
             result->batches_.clear();
             result->batches_.reserve(means.size());
             for (const double m : means)
                 result->batches_.push_back({m, Vector_<>(nCols, 0.0)});
-            if (retainPaths)
-                result->pathValues_ = std::move(*pathValues);
         }
     } // namespace
 
@@ -6715,19 +6638,16 @@ namespace Dal::CalibrationMcInternal {
                                                      Vector_<>(inputs.begin(), inputs.begin() + static_cast<std::ptrdiff_t>(nCoeffs)));
             Vector_<> means;
             std::vector<Vector_<>> rawRisks;
-            Vector_<> pathValues;
-            ExecuteCalibPlan(*plan, settings, inputs, result->ranges_, &means, &rawRisks, &pathValues);
-            StoreCalibMeans(means, columns.size(), settings.retainPaths_, &pathValues, result);
+            ExecuteCalibPlan(*plan, settings, inputs, result->ranges_, &means, &rawRisks);
+            StoreCalibMeans(means, columns.size(), result);
             if (settings.aad_)
                 PullbackCalibrationMcBatches(script, *data, columns, nCoeffs, rawRisks, result);
             return true;
         } catch (const Unsupported_&) {
             result->batches_.clear();
-            result->pathValues_.clear();
             return false;
         } catch (const Exception_&) {
             result->batches_.clear();
-            result->pathValues_.clear();
             return false;
         }
     }

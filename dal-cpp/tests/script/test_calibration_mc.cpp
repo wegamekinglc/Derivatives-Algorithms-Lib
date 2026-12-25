@@ -797,7 +797,7 @@ TEST(CalibrationMcTest, TestJitMatchesAadetAcrossPrimalAadRetainAffineAndRefresh
     fwdSettings.validationBatches_ = 3;
     fwdSettings.validationPathsPerBatch_ = 17;
     fwdSettings.maxPathsPerView_ = 128;
-    fwdSettings.retainPaths_ = true;
+    fwdSettings.retainPaths_ = false;
     const auto aadetFwd = [&] {
         const AAD::EngineScope_ scope("AADET");
         return PrepareCalibrationMc(option, "Price", ctx, fwdSettings).Evaluate(option, ctx, false);
@@ -807,9 +807,19 @@ TEST(CalibrationMcTest, TestJitMatchesAadetAcrossPrimalAadRetainAffineAndRefresh
         return PrepareCalibrationMc(option, "Price", ctx, fwdSettings).Evaluate(option, ctx, false);
     }();
     ASSERT_NEAR(jitFwd.mean_, aadetFwd.mean_, 1e-12);
-    ASSERT_EQ(jitFwd.pathValues_.size(), aadetFwd.pathValues_.size());
-    for (size_t i = 0; i < jitFwd.pathValues_.size(); ++i)
-        ASSERT_NEAR(jitFwd.pathValues_[i], aadetFwd.pathValues_[i], 1e-12);
+    ASSERT_NEAR(jitFwd.standardError_, aadetFwd.standardError_, 1e-12);
+
+    auto retainSettings = fwdSettings;
+    retainSettings.retainPaths_ = true;
+    const auto aadetRetain = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PrepareCalibrationMc(option, "Price", ctx, retainSettings).Evaluate(option, ctx, false);
+    }();
+    const auto jitRetain = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PrepareCalibrationMc(option, "Price", ctx, retainSettings).Evaluate(option, ctx, false);
+    }();
+    ASSERT_EQ(jitRetain.pathValues_, aadetRetain.pathValues_);
 
     auto aadSettings = fwdSettings;
     aadSettings.aad_ = true;
