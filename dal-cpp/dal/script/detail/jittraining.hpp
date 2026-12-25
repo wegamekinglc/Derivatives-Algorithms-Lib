@@ -45,6 +45,23 @@ namespace Dal::Script::Detail {
         double* value_;
     };
 
+    struct JitLsmcHardReplayRequest_ {
+        const PreparedScript_& prepared_;
+        const AAD::Model_<double>& model_;
+        const ModelData_* modelData_;
+        const ScriptCompiled_* compiled_;
+        const Vector_<size_t>& eventToExercise_;
+        const Vector_<ExerciseRegression_>& regressions_;
+        bool anyConditional_;
+        const BatchPlan_& batchPlan_;
+        size_t pricingOffset_;
+        std::optional<uint64_t> scrambleKey_;
+        double* sumOut_;
+        double* sumSqOut_;
+        Vector_<size_t>* exerciseCountsOut_;
+    };
+
     bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& request);
     bool TryJitLsmcValue(const JitLsmcValueRequest_& request);
+    bool TryJitLsmcHardReplay(const JitLsmcHardReplayRequest_& request);
 } // namespace Dal::Script::Detail

@@ -942,7 +942,9 @@ namespace Dal::Script {
 
         bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
             const auto& simulation = ctx.prepared_.Simulation();
-            if (!simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_)
+            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive())
+                return false;
+            if (!simulation.enableAad_ && simulation.lsmcRqmcReplicates_)
                 return false;
             const Detail::JitLsmcTrainingRequest_ request{ctx.prepared_,
                                                           *ctx.model_,
@@ -1447,6 +1449,45 @@ namespace Dal::Script {
             }
         }
 
+        bool TryRunJitHardReplay(const LsmcContext_& ctx,
+                                 const BatchPlan_& batchPlan,
+                                 size_t pricingPathOffset,
+                                 const Vector_<ExerciseRegression_>& regressions,
+                                 ReplayOutcome_* out) {
+            const auto& simulation = ctx.prepared_.Simulation();
+            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive() || simulation.lsmcRqmcReplicates_)
+                return false;
+            out->sum_ = 0.0;
+            out->sumSq_ = 0.0;
+            out->exerciseCounts_ = Vector_<size_t>(ctx.scan_.days_.size(), 0);
+            const Detail::JitLsmcHardReplayRequest_ request{ctx.prepared_,
+                                                            *ctx.model_,
+                                                            ctx.modelData_,
+                                                            ctx.compiled_,
+                                                            ctx.scan_.eventToExercise_,
+                                                            regressions,
+                                                            ctx.scan_.anyConditional_,
+                                                            batchPlan,
+                                                            pricingPathOffset,
+                                                            ctx.scrambleKey_,
+                                                            &out->sum_,
+                                                            &out->sumSq_,
+                                                            &out->exerciseCounts_};
+            return Detail::TryJitLsmcHardReplay(request);
+        }
+
+        ReplayOutcome_ ReduceReplayOutcomes(const Vector_<>& chunkSums, const Vector_<ReplayOutcome_>& outcomes, size_t nDays) {
+            ReplayOutcome_ reduction{0.0, 0.0, Vector_<size_t>(nDays, 0)};
+            for (const double sum : chunkSums)
+                reduction.sum_ += sum;
+            for (const auto& outcome : outcomes) {
+                reduction.sumSq_ += outcome.sumSq_;
+                for (size_t k = 0; k < nDays; ++k)
+                    reduction.exerciseCounts_[k] += outcome.exerciseCounts_[k];
+            }
+            return reduction;
+        }
+
         //  Phase C evaluates the frozen strategy on a disjoint Sobol block. Each
         //  worker reuses its evaluator and scalar state; batch-index reduction
         //  preserves thread invariance.
@@ -1455,6 +1496,9 @@ namespace Dal::Script {
                                       size_t pricingPathOffset,
                                       const Vector_<ExerciseRegression_>& regressions) {
             AAD::ProfilingSpan_ replay(AAD::AADProfilingPhase_::Value_::LSM_REPLAY);
+            ReplayOutcome_ jitOutcome;
+            if (TryRunJitHardReplay(ctx, batchPlan, pricingPathOffset, regressions, &jitOutcome))
+                return jitOutcome;
             const Detail::ChunkPlan_ chunks(batchPlan.PathCount());
             REQUIRE(batchPlan.BatchCount() <= 1 || batchPlan.BatchSize() % chunks.BatchSize() == 0,
                     "LSMC replay batches must align with numeric chunks");
@@ -1485,15 +1529,7 @@ namespace Dal::Script {
 
             // Fixed reduction order keeps results independent of worker scheduling.
             AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
-            ReplayOutcome_ reduction{0.0, 0.0, Vector_<size_t>(ctx.scan_.days_.size(), 0)};
-            for (const double sum : chunkSums)
-                reduction.sum_ += sum;
-            for (const auto& outcome : outcomes) {
-                reduction.sumSq_ += outcome.sumSq_;
-                for (size_t k = 0; k < reduction.exerciseCounts_.size(); ++k)
-                    reduction.exerciseCounts_[k] += outcome.exerciseCounts_[k];
-            }
-            return reduction;
+            return ReduceReplayOutcomes(chunkSums, outcomes, ctx.scan_.days_.size());
         }
 
         void FillDiagnostics(LsmcDiagnostics_* diagnostics,
@@ -2300,7 +2336,11 @@ namespace Dal::Script {
         return FitRegression(rows, sums, degree, chunks);
     }
 
-    SimResults_ MCLsmcSimulation(const PreparedScript_& prepared, AAD::Model_<double>* mdl, size_t nPaths, LsmcDiagnostics_* diagnostics) {
+    SimResults_ MCLsmcSimulation(const PreparedScript_& prepared,
+                                 AAD::Model_<double>* mdl,
+                                 size_t nPaths,
+                                 LsmcDiagnostics_* diagnostics,
+                                 const ModelData_* modelData) {
         if (diagnostics)
             *diagnostics = {};
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
@@ -2318,6 +2358,7 @@ namespace Dal::Script {
         const std::optional<uint64_t> trainingKey =
             counts.replicates_ > 1 ? std::optional<uint64_t>(LsmcScrambleKey(false, simulation.lsmcTrainingSeed_.value_or(0))) : std::nullopt;
         LsmcContext_ ctx{prepared, mdl, scan, storage, compiled, nullptr, trainingKey};
+        ctx.modelData_ = modelData;
         ctx.trainingDiagnostics_ = diagnostics;
         prepare.Finish();
         const auto trained = TrainFrozenPolicy(ctx, counts);
@@ -2434,6 +2475,7 @@ namespace Dal::Script {
         const auto trained = [&] {
             LsmcStorage_ storage;
             LsmcContext_ ctx{prepared, model.get(), scan, storage, &hardCompiled, nullptr, trainingKey};
+            ctx.modelData_ = modelData.get();
             return TrainFrozenPolicy(ctx, counts);
         }();
         auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);

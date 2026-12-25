@@ -856,3 +856,52 @@ TEST(ScriptAmericanCashflowTest, TestZeroSecondFactorMatchesBridgePolicyAndHisto
     const double expected = (0.035 + 0.05 - 0.033 - 0.01) * std::exp(-RATE * (pay - afterExercise) / 365.0);
     ASSERT_NEAR(actual, expected, 2e-7);
 }
+
+TEST(ScriptAmericanCashflowTest, TestJitMatchesAadetAcrossPrimalFrozenAadTwoFactorAndRetrainedBump) {
+    const auto product = SwaptionScript(true);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
+    const auto model1f = Handle_<ModelData_>(FlatGsr(0.02));
+
+    MonteCarloSettings_ sim;
+    sim.compiled_ = true;
+    sim.lsmcTrainingPaths_ = 512;
+    sim.aadEngine_ = "AADET";
+    const auto aadetFwd = MCSimulation<double>(product, model1f, 512, valuation, sim);
+    sim.aadEngine_ = "JIT";
+    const auto jitFwd = MCSimulation<double>(product, model1f, 512, valuation, sim);
+    ASSERT_NEAR(jitFwd.aggregated_ / 512.0, aadetFwd.aggregated_ / 512.0, 1e-12);
+
+    sim.enableAad_ = true;
+    sim.smooth_ = 1e-3;
+    sim.aadEngine_ = "AADET";
+    const auto aadetAad = MCSimulation<AAD::Number_>(product, model1f, 512, valuation, sim);
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    sim.aadEngine_ = "JIT";
+    const auto jitAad = MCSimulation<AAD::Number_>(product, model1f, 512, valuation, sim);
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_NEAR(jitAad.aggregated_ / 512.0, aadetAad.aggregated_ / 512.0, 1e-12);
+    for (size_t i = 0; i < aadetAad.risks_.size(); ++i)
+        ASSERT_NEAR(jitAad.risks_[i], aadetAad.risks_[i], 1e-8);
+
+    sim.lsmcPolicyRiskMode_ = "RetrainedBump";
+    sim.aadEngine_ = "AADET";
+    const auto aadetRetrain = MCSimulation<AAD::Number_>(product, model1f, 256, valuation, sim);
+    sim.aadEngine_ = "JIT";
+    const auto jitRetrain = MCSimulation<AAD::Number_>(product, model1f, 256, valuation, sim);
+    ASSERT_NEAR(jitRetrain.aggregated_ / 256.0, aadetRetrain.aggregated_ / 256.0, 1e-12);
+    for (size_t i = 0; i < aadetRetrain.risks_.size(); ++i)
+        ASSERT_NEAR(jitRetrain.risks_[i], aadetRetrain.risks_[i], 1e-7);
+
+    const auto model2f = NamedGsr(TODAY, TwoFactorSettings(TODAY));
+    sim.lsmcPolicyRiskMode_ = "Frozen";
+    sim.lsmcBasisDegree_ = 2;
+    sim.aadEngine_ = "AADET";
+    const auto aadet2f = MCSimulation<AAD::Number_>(product, model2f, 512, valuation, sim);
+    sim.aadEngine_ = "JIT";
+    const auto jit2f = MCSimulation<AAD::Number_>(product, model2f, 512, valuation, sim);
+    ASSERT_NEAR(jit2f.aggregated_ / 512.0, aadet2f.aggregated_ / 512.0, 1e-11);
+    for (size_t i = 0; i < aadet2f.risks_.size(); ++i)
+        ASSERT_NEAR(jit2f.risks_[i], aadet2f.risks_[i], 1e-6 * (1.0 + std::abs(aadet2f.risks_[i])));
+}
