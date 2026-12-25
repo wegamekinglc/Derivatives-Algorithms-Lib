@@ -41,7 +41,19 @@ namespace Dal::PDE {
         struct CoefficientScratch_ {
             Vector_<> where_{0.0};
             Vector_<> muValue_;
+            SquareMatrix_<> varValue_{1};
         };
+
+        struct StepBuffers_ {
+            Vector_<> src_, rhs_, dst_;
+        };
+
+        StepBuffers_& ThreadStepBuffers() {
+            static thread_local std::unique_ptr<StepBuffers_> buffers;
+            if (!buffers)
+                buffers = std::make_unique<StepBuffers_>();
+            return *buffers;
+        }
 
         void SampleAt(const ScalarCoeff_& discounting,
                       const VectorCoeff_& advection,
@@ -53,14 +65,13 @@ namespace Dal::PDE {
                       double* var) {
             scratch->where_[0] = x;
             scratch->muValue_.clear();
-            SquareMatrix_<> varValue;
             discounting.Value(scratch->where_, r);
             advection.Value(scratch->where_, &scratch->muValue_);
-            diffusion.Value(scratch->where_, &varValue);
-            REQUIRE(scratch->muValue_.size() == 1 && varValue.Rows() == 1 && varValue.Cols() == 1,
+            diffusion.Value(scratch->where_, &scratch->varValue_);
+            REQUIRE(scratch->muValue_.size() == 1 && scratch->varValue_.Rows() == 1 && scratch->varValue_.Cols() == 1,
                     "advection/diffusion shape must match one spatial dimension");
             *mu = scratch->muValue_[0];
-            *var = varValue(0, 0);
+            *var = scratch->varValue_(0, 0);
         }
 
         void SampleCoefficients(const Vector_<>& x,
@@ -126,6 +137,26 @@ namespace Dal::PDE {
             }
             *left = (*oldVals[layer])(0, 0, 0);
             *right = (*oldVals[layer])(0, 0, n - 1);
+        }
+        void StepSingleLayer(int n,
+                             double theta,
+                             const Sparse::TriDiagonal_& explicitOp,
+                             const SquareMatrixDecomposition_* implicitSolve,
+                             const Cube_<>& srcCube,
+                             double leftBoundary,
+                             double rightBoundary,
+                             Cube_<>* target,
+                             StepBuffers_* buf) {
+            buf->src_.Resize(n);
+            std::copy(srcCube.SliceBegin(0, 0), srcCube.SliceEnd(0, 0), buf->src_.begin());
+            explicitOp.MultiplyLeft(buf->src_, &buf->rhs_);
+            buf->rhs_[0] = leftBoundary;
+            buf->rhs_[n - 1] = rightBoundary;
+            if (theta > 0.0)
+                implicitSolve->SolveLeft(buf->rhs_, &buf->dst_);
+            else
+                buf->rhs_.Swap(&buf->dst_);
+            std::copy(buf->dst_.begin(), buf->dst_.end(), target->SliceBegin(0, 0));
         }
     } // namespace
 
@@ -218,28 +249,13 @@ namespace Dal::PDE {
         if (!vectorAlias && newVals->size() != oldVals.size())
             newVals->Resize(oldVals.size());
 
+        auto& buf = ThreadStepBuffers();
         for (size_t layer = 0; layer < oldVals.size(); ++layer) {
-            const Cube_<>& srcCube = *oldVals[layer];
-            double leftBoundary = 0.0;
-            double rightBoundary = 0.0;
+            double leftBoundary = 0.0, rightBoundary = 0.0;
             TargetBoundaries(oldVals, *newVals, layer, n, &leftBoundary, &rightBoundary);
-
-            Vector_<> src(srcCube.SliceBegin(0, 0), srcCube.SliceEnd(0, 0));
-            Vector_<> rhs;
-            explicitOp_->MultiplyLeft(src, &rhs);
-            rhs[0] = leftBoundary;
-            rhs[n - 1] = rightBoundary;
-
-            Vector_<> dst;
-            if (theta_ > 0.0)
-                implicitSolve_->SolveLeft(rhs, &dst);
-            else
-                rhs.Swap(&dst);
-
             EnsureTargetLayer(newVals, layer, n);
-            Cube_<>& target = *(*newVals)[layer];
-            for (int k = 0; k < n; ++k)
-                target(0, 0, k) = dst[k];
+            StepSingleLayer(n, theta_, *explicitOp_, implicitSolve_.get(), *oldVals[layer], leftBoundary, rightBoundary, (*newVals)[layer].get(),
+                            &buf);
         }
     }
 } // namespace Dal::PDE

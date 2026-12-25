@@ -20,6 +20,140 @@ namespace Dal::PDE::SampledThetaDetail {
             REQUIRE(scale > 0.0, "Sampled theta-step tridiagonal matrix is singular");
             return scale;
         }
+
+        bool SafeNormal(double value) noexcept {
+            const double mag = std::abs(value);
+            return mag == 0.0 || (mag >= 0x1p-450 && mag <= 0x1p450);
+        }
+
+        template <class Values_> bool AllSafeNormal(const Values_& values) noexcept {
+            for (double value : values)
+                if (!SafeNormal(value))
+                    return false;
+            return true;
+        }
+
+        void ScaleAllRowsFast(int n, int cols, double invScale, Matrix_<>* result) noexcept {
+            for (int row = 0; row < n; ++row) {
+                double* r = &(*result)(row, 0);
+                for (int c = 0; c < cols; ++c)
+                    r[c] *= invScale;
+            }
+        }
+
+        void ForwardEliminateFast(int n, int cols, const double* lower, const int* swaps, Matrix_<>* result) noexcept {
+            for (int row = 0; row < n - 1; ++row) {
+                double* r0 = &(*result)(row, 0);
+                double* r1 = &(*result)(row + 1, 0);
+                const double l = lower[row];
+                if (swaps[row] != 0) {
+                    for (int c = 0; c < cols; ++c) {
+                        const double old = r0[c];
+                        r0[c] = r1[c];
+                        r1[c] = old - l * r0[c];
+                    }
+                } else {
+                    for (int c = 0; c < cols; ++c)
+                        r1[c] -= l * r0[c];
+                }
+            }
+        }
+
+        void ForwardBackSubFast(int n, int cols, const double* diag, const double* upper, const double* secUpper, Matrix_<>* result) noexcept {
+            for (int row = n - 1; row >= 0; --row) {
+                double* r0 = &(*result)(row, 0);
+                const double d = diag[row];
+                if (row + 2 < n) {
+                    const double* r1 = &(*result)(row + 1, 0);
+                    const double* r2 = &(*result)(row + 2, 0);
+                    const double u1 = upper[row], u2 = secUpper[row];
+                    for (int c = 0; c < cols; ++c)
+                        r0[c] = (r0[c] - u1 * r1[c] - u2 * r2[c]) / d;
+                } else if (row + 1 < n) {
+                    const double* r1 = &(*result)(row + 1, 0);
+                    const double u1 = upper[row];
+                    for (int c = 0; c < cols; ++c)
+                        r0[c] = (r0[c] - u1 * r1[c]) / d;
+                } else {
+                    for (int c = 0; c < cols; ++c)
+                        r0[c] /= d;
+                }
+            }
+        }
+
+        void TransposeForwardFast(
+            int n, int cols, const double* diag, const double* upper, const double* secUpper, double invScale, Matrix_<>* result) noexcept {
+            for (int row = 0; row < n; ++row) {
+                double* r0 = &(*result)(row, 0);
+                const double d = diag[row];
+                if (row > 1) {
+                    const double* r1 = &(*result)(row - 1, 0);
+                    const double* r2 = &(*result)(row - 2, 0);
+                    const double u1 = upper[row - 1], u2 = secUpper[row - 2];
+                    for (int c = 0; c < cols; ++c)
+                        r0[c] = (r0[c] * invScale - u1 * r1[c] - u2 * r2[c]) / d;
+                } else if (row > 0) {
+                    const double* r1 = &(*result)(row - 1, 0);
+                    const double u1 = upper[row - 1];
+                    for (int c = 0; c < cols; ++c)
+                        r0[c] = (r0[c] * invScale - u1 * r1[c]) / d;
+                } else {
+                    for (int c = 0; c < cols; ++c)
+                        r0[c] = (r0[c] * invScale) / d;
+                }
+            }
+        }
+
+        void TransposeBackFast(int n, int cols, const double* lower, const int* swaps, Matrix_<>* result) noexcept {
+            for (int row = n - 2; row >= 0; --row) {
+                double* r0 = &(*result)(row, 0);
+                double* r1 = &(*result)(row + 1, 0);
+                const double l = lower[row];
+                if (swaps[row] != 0) {
+                    for (int c = 0; c < cols; ++c) {
+                        const double lv = r1[c];
+                        const double v = r0[c] - l * lv;
+                        r0[c] = lv;
+                        r1[c] = v;
+                    }
+                } else {
+                    for (int c = 0; c < cols; ++c)
+                        r0[c] -= l * r1[c];
+                }
+            }
+        }
+
+        bool CanSolveFast(double scale,
+                          const Matrix_<>& rhs,
+                          const Vector_<>& lower,
+                          const Vector_<>& diag,
+                          const Vector_<>& upper,
+                          const Vector_<>& secUpper) noexcept {
+            return SafeNormal(scale) && AllSafeNormal(rhs) && AllSafeNormal(lower) && AllSafeNormal(diag) && AllSafeNormal(upper) &&
+                   AllSafeNormal(secUpper);
+        }
+        void ScaleBandFast(Vector_<>* band, double invScale) noexcept {
+            for (double& value : *band)
+                value *= invScale;
+        }
+
+        void ScaleBandChecked(Vector_<>* band, double scale) {
+            for (double& value : *band)
+                value = Quotient(value, scale, FACTOR_RANGE);
+        }
+
+        void NormalizeBands(double scale, Vector_<>* lower, Vector_<>* diagonal, Vector_<>* upper) {
+            if (SafeNormal(scale) && AllSafeNormal(*lower) && AllSafeNormal(*diagonal) && AllSafeNormal(*upper)) {
+                const double invScale = 1.0 / scale;
+                ScaleBandFast(lower, invScale);
+                ScaleBandFast(diagonal, invScale);
+                ScaleBandFast(upper, invScale);
+                return;
+            }
+            ScaleBandChecked(lower, scale);
+            ScaleBandChecked(diagonal, scale);
+            ScaleBandChecked(upper, scale);
+        }
     } // namespace
 
     TridiagonalFactors_::TridiagonalFactors_(Vector_<> lower, Vector_<> diagonal, Vector_<> upper, double tolerance)
@@ -34,9 +168,7 @@ namespace Dal::PDE::SampledThetaDetail {
         scale_ = MatrixScale(lower_, diagonal_, upper_);
         secondUpper_ = Vector_<>(std::max(0, n - 2), 0.0);
         swaps_ = Vector_<int>(n - 1, 0);
-        for (auto* values : {&lower_, &diagonal_, &upper_})
-            for (double& value : *values)
-                value = Quotient(value, scale_, FACTOR_RANGE);
+        NormalizeBands(scale_, &lower_, &diagonal_, &upper_);
         for (int row = 0; row < n - 1; ++row)
             FactorColumn(row, tolerance);
         REQUIRE(std::abs(diagonal_.back()) > tolerance, "Sampled theta-step normalized final pivot is at or below tolerance");
@@ -117,12 +249,44 @@ namespace Dal::PDE::SampledThetaDetail {
                            [threshold](double value) { return value != 0.0 && std::abs(value) < threshold; });
     }
 
+    namespace {
+        bool TrySolveFast(double scale,
+                          bool transpose,
+                          const Vector_<>& lower,
+                          const Vector_<>& diag,
+                          const Vector_<>& upper,
+                          const Vector_<>& secUpper,
+                          const Vector_<int>& swaps,
+                          const Matrix_<>& rhs,
+                          Matrix_<>* result) noexcept {
+            if (!CanSolveFast(scale, rhs, lower, diag, upper, secUpper))
+                return false;
+            const int n = static_cast<int>(diag.size()), cols = rhs.Cols();
+            const double invScale = 1.0 / scale;
+            if (transpose) {
+                TransposeForwardFast(n, cols, diag.data(), upper.data(), secUpper.data(), invScale, result);
+                TransposeBackFast(n, cols, lower.data(), swaps.data(), result);
+            } else {
+                ScaleAllRowsFast(n, cols, invScale, result);
+                ForwardEliminateFast(n, cols, lower.data(), swaps.data(), result);
+                ForwardBackSubFast(n, cols, diag.data(), upper.data(), secUpper.data(), result);
+            }
+            return AllSafeNormal(*result);
+        }
+        void ValidateRhsFinite(const Matrix_<>& rhs, size_t expectedRows) {
+            REQUIRE(static_cast<size_t>(rhs.Rows()) == expectedRows && rhs.Cols() > 0 && expectedRows > 0,
+                    "Sampled theta-step tridiagonal RHS shape is inconsistent");
+            for (double value : rhs)
+                REQUIRE(std::isfinite(value), "Sampled theta-step tridiagonal RHS entries must be finite");
+        }
+    } // namespace
+
     Matrix_<> TridiagonalFactors_::Solve(const Matrix_<>& rhs, bool transpose) const {
-        REQUIRE(static_cast<size_t>(rhs.Rows()) == diagonal_.size() && rhs.Cols() > 0 && !diagonal_.empty(),
-                "Sampled theta-step tridiagonal RHS shape is inconsistent");
-        for (double value : rhs)
-            REQUIRE(std::isfinite(value), "Sampled theta-step tridiagonal RHS entries must be finite");
+        ValidateRhsFinite(rhs, diagonal_.size());
         Matrix_<> result(rhs);
+        if (TrySolveFast(scale_, transpose, lower_, diagonal_, upper_, secondUpper_, swaps_, rhs, &result))
+            return result;
+        result = rhs;
         for (int column = 0; column < rhs.Cols(); ++column) {
             const bool lateScaling = NeedsLateScaling(column, rhs);
             if (!lateScaling)
