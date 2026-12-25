@@ -1262,6 +1262,24 @@ TEST(ScriptJitTest, TestHardBranchAppendRebindsRepeatedLiterals) {
     CheckHardAppend(first, ConstantSpot(), 5, 21.0);
 }
 
+TEST(ScriptJitTest, TestHardBranchAppendRoundedSpotBarrier) {
+    const auto check = [](const String_& level, double barrier) {
+        const Script::ScriptProductData_ product("spot_barrier", {Cell_("K"), Cell_(TODAY.AddDays(1))},
+                                                 {level, "IF SPOT() >= K THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                                         "IF SPOT() > " + level + " THEN APPEND(v, 13) ELSE APPEND(v, 3) END pay PAYS SUM(v)"});
+        // A rounded exp(log(spot)) can land on either side of the original spot.
+        for (double spot : {std::nextafter(barrier, 0.0), barrier, std::nextafter(barrier, 2.0 * barrier)}) {
+            SCOPED_TRACE(::testing::Message() << "barrier=" << level.c_str() << " spot=" << spot);
+            const double price = std::exp(std::log(spot));
+            CheckHardAppend(product, ConstantSpot(spot), 5, (price >= barrier ? 7.0 : 2.0) + (price > barrier ? 13.0 : 3.0));
+        }
+    };
+    check("100", 100.0);
+    check("150", 150.0);
+    check("0.9", 0.9);
+    check("1", 1.0);
+}
+
 TEST(ScriptJitTest, TestHardBranchAppendRoundingSingle) {
     // 10 * 0.1 rounds to 1. Fusing the comparison subtraction leaves a positive residual.
     const Script::ScriptProductData_ product("single_rounding", {Cell_(TODAY.AddDays(1))},
