@@ -20,7 +20,7 @@ namespace Dal::Script::Detail {
         template <class T_> bool Record(const Node_& node);
         template <class... T_> bool RecordOneOf(const Node_& node) { return (Record<T_>(node) || ...); }
         bool Append(const Node_& node);
-        Expression_ Instantiate(size_t* next, const SourceOrigin_* origin) const;
+        void Instantiate(size_t* next, const SourceOrigin_* origin, size_t count, Vector_<Expression_>* output) const;
 
     public:
         static std::shared_ptr<const EventTemplate_> Compile(const Event_& event, const SourceLocation_& last);

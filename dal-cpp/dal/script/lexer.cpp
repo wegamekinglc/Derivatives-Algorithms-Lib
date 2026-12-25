@@ -3,8 +3,10 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <string_view>
 
+#include <dal/math/bufferallocation.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
 #include <dal/script/detail/tokenview.hpp>
@@ -26,14 +28,16 @@ namespace Dal::Script {
         }
 
         size_t WordEnd(const String_& str, size_t start) {
-            const size_t tokenStart = start;
-            const bool numeric = start < str.size() && (IsDigit(str[start]) || str[start] == '.');
+            if (!IsWord(str[start]))
+                return start;
+            const size_t tokenStart = start++;
+            const bool numeric = IsDigit(str[tokenStart]) || str[tokenStart] == '.';
             while (start < str.size()) {
                 if (IsWord(str[start])) {
                     ++start;
                     continue;
                 }
-                if (numeric && (str[start] == '+' || str[start] == '-') && start > tokenStart && (str[start - 1] == 'e' || str[start - 1] == 'E') &&
+                if (numeric && (str[start] == '+' || str[start] == '-') && (str[start - 1] == 'e' || str[start - 1] == 'E') &&
                     start + 1 < str.size() && IsDigit(str[start + 1])) {
                     ++start;
                     continue;
@@ -149,12 +153,17 @@ namespace Dal::Script {
         }
 
         size_t OperatorEnd(const String_& str, size_t pos, const SourceLocation_& source) {
-            constexpr std::string_view OPERATORS = "/-,;:()+*^<>=";
+            static constexpr auto OPERATORS = [] {
+                std::array<bool, 256> table{};
+                for (const char op : std::string_view("/-,;:()+*^<>="))
+                    table[static_cast<unsigned char>(op)] = true;
+                return table;
+            }();
             const char c = str[pos];
             const size_t end = pos + 1;
             if ((c == '!' || c == '<' || c == '>') && end < str.size() && str[end] == '=')
                 return end + 1;
-            REQUIRE2(OPERATORS.find(c) != std::string_view::npos,
+            REQUIRE2(OPERATORS[static_cast<unsigned char>(c)],
                      "InvalidScript: unexpected character '" + QuotedCharacter(str, pos) + "'; " + source.Describe(), ScriptError_);
             return end;
         }
@@ -192,6 +201,22 @@ namespace Dal::Script {
     Vector_<Token_> Lex(const String_& str, const Vector_<SourceOrigin_>& origins) { return Lex(str, origins, nullptr); }
 
     namespace {
+        constexpr size_t INITIAL_TOKENS = 16;
+        constexpr size_t INITIAL_VIEWS = 32;
+
+        template <size_t Sample_, class T_> void ReserveDenseTokens(Vector_<T_>* result, size_t bytes, size_t offset) {
+            if (result->size() != Sample_ || Dal::Detail::CurrentBufferBudget())
+                return;
+            // Estimate density once, with a bounded projection for long input.
+            constexpr size_t PROJECTION_BYTES = 2048;
+            const size_t estimate = std::min(bytes, PROJECTION_BYTES) * Sample_ / offset;
+            // Round up so a short estimate cannot trigger two consecutive reallocations.
+            size_t capacity = 2 * Sample_;
+            while (capacity < estimate)
+                capacity *= 2;
+            result->reserve(capacity);
+        }
+
         template <class Emit_> void Scan(const String_& str, const Vector_<SourceOrigin_>& origins, SourceLocation_* failureSource, Emit_ emit) {
             SourceLocation_ source;
             size_t origin = 0;
@@ -204,7 +229,7 @@ namespace Dal::Script {
                 ApplyOrigins(origins, pos, &origin, &source);
                 if (failureSource)
                     *failureSource = source;
-                const auto wordEnd = IsWord(str[pos]) ? WordEnd(str, pos) : pos;
+                const auto wordEnd = WordEnd(str, pos);
                 const auto literalEnd = IndexLiteralEnd(str, pos, wordEnd, source);
                 if (literalEnd != pos) {
                     emit(source, str.data() + pos, literalEnd - pos, true);
@@ -223,8 +248,9 @@ namespace Dal::Script {
 
     Vector_<Token_> Lex(const String_& str, const Vector_<SourceOrigin_>& origins, SourceLocation_* failureSource) {
         Vector_<Token_> result;
-        result.reserve(std::min<size_t>(str.size(), 16));
+        result.reserve(std::min(str.size(), INITIAL_TOKENS));
         Scan(str, origins, failureSource, [&](const SourceLocation_& source, const char* data, size_t size, bool index) {
+            ReserveDenseTokens<INITIAL_TOKENS>(&result, str.size(), source.offset_);
             result.emplace_back();
             auto& token = result.back();
             token.source_ = source;
@@ -236,9 +262,13 @@ namespace Dal::Script {
 
     Vector_<Detail::TokenView_> Detail::LexViews(const String_& event, const Vector_<SourceOrigin_>& origins, SourceLocation_* failure) {
         Vector_<TokenView_> result;
-        result.reserve(std::min<size_t>(event.size(), 16));
-        Scan(event, origins, failure,
-             [&](const SourceLocation_& source, const char* data, size_t length, bool index) { result.push_back({source, {data, length}, index}); });
+        // A single dated payment often needs more than 16 views. Preserve the caller's scoped capacity behavior.
+        const size_t initial = Dal::Detail::CurrentBufferBudget() ? INITIAL_TOKENS : INITIAL_VIEWS;
+        result.reserve(std::min(event.size(), initial));
+        Scan(event, origins, failure, [&](const SourceLocation_& source, const char* data, size_t length, bool index) {
+            ReserveDenseTokens<INITIAL_VIEWS>(&result, event.size(), source.offset_);
+            result.push_back({source, {data, length}, index});
+        });
         return result;
     }
 

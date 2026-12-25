@@ -1,5 +1,6 @@
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 
 #include <dal/platform/platform.hpp>
 #include <dal/script/detail/eventtemplate.hpp>
@@ -126,24 +127,22 @@ namespace Dal::Script::Detail {
         return result;
     }
 
-    Expression_ EventTemplate_::Instantiate(size_t* next, const SourceOrigin_* origin) const {
-        const auto& step = steps_[(*next)++];
-        auto result = step.make_(origin);
-        if (step.arity_) {
-            result->arguments_.Resize(step.arity_);
-            for (auto& argument : result->arguments_)
-                argument = Instantiate(next, origin);
+    void EventTemplate_::Instantiate(size_t* next, const SourceOrigin_* origin, size_t count, Vector_<Expression_>* output) const {
+        output->reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& step = steps_[(*next)++];
+            auto node = step.make_(origin);
+            if (step.arity_)
+                Instantiate(next, origin, step.arity_, &node->arguments_);
+            output->push_back(std::move(node));
         }
-        return result;
     }
 
     Event_ EventTemplate_::Instantiate(const SourceOrigin_* origin) const {
         NodeArena_ arena(bytes_);
         Event_ result;
-        result.reserve(statements_);
         size_t next = 0;
-        for (size_t i = 0; i < statements_; ++i)
-            result.push_back(Instantiate(&next, origin));
+        Instantiate(&next, origin, statements_, &result);
         return result;
     }
 
