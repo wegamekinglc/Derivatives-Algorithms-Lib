@@ -61,9 +61,15 @@ namespace Dal::AAD {
             }
         }
 
-        template <class T_> using DiscountObs_ = typename GSR_<T_>::DiscountObservation_;
-        template <class T_> using LiborObs_ = typename GSR_<T_>::LiborObservation_;
-        template <class T_> using SwapObs_ = typename GSR_<T_>::SwapObservation_;
+        template <class T_, class R_> static const auto* AsDiscountObs(const R_& req) {
+            return std::get_if<typename GSR_<T_>::DiscountObservation_>(&req);
+        }
+        template <class T_, class R_> static const auto* AsLiborObs(const R_& req) {
+            return std::get_if<typename GSR_<T_>::LiborObservation_>(&req);
+        }
+        template <class T_, class R_> static const auto* AsSwapObs(const R_& req) {
+            return std::get_if<typename GSR_<T_>::SwapObservation_>(&req);
+        }
         template <class T_> static const auto& Steps(const GSR_<T_>& m) { return m.steps_; }
         template <class T_> static const auto& Bonds(const GSR_<T_>& m, size_t i) { return m.bonds_[i]; }
         template <class T_> static const auto& Observations(const GSR_<T_>& m, size_t i) { return m.observations_[i]; }
@@ -2819,20 +2825,20 @@ namespace Dal::Script {
                 sig.nBonds_ = AAD::GsrJitAccess_::Bonds(model, sample).size();
                 for (const auto& req : AAD::GsrJitAccess_::Observations(model, sample)) {
                     GsrObsItemSig_ item;
-                    if (const auto* df = std::get_if<AAD::GsrJitAccess_::DiscountObs_<T_>>(&req)) {
+                    if (const auto* df = AAD::GsrJitAccess_::AsDiscountObs<T_>(req)) {
                         item.kind_ = 0;
                         item.startIdx_ = df->start_.index_;
                         item.endIdx_ = df->end_.index_;
-                    } else if (const auto* f = std::get_if<AAD::GsrJitAccess_::LiborObs_<T_>>(&req)) {
+                    } else if (const auto* f = AAD::GsrJitAccess_::AsLiborObs<T_>(req)) {
                         item.kind_ = 1;
                         item.startIdx_ = f->start_.index_;
                         item.endIdx_ = f->end_.index_;
                     } else {
-                        const auto& sw = std::get<AAD::GsrJitAccess_::SwapObs_<T_>>(req);
+                        const auto* sw = AAD::GsrJitAccess_::AsSwapObs<T_>(req);
                         item.kind_ = 2;
-                        for (const auto& c : sw.fixed_)
+                        for (const auto& c : sw->fixed_)
                             item.fixedPay_.push_back(c.payment_.index_);
-                        for (const auto& c : sw.floating_) {
+                        for (const auto& c : sw->floating_) {
                             item.floatStart_.push_back(c.fixing_.start_.index_);
                             item.floatEnd_.push_back(c.fixing_.end_.index_);
                             item.floatPay_.push_back(c.payment_.index_);
@@ -2845,9 +2851,9 @@ namespace Dal::Script {
 
             template <class T_> void CollectGsrObsAccruals(const AAD::GSR_<T_>& model, size_t sample, std::vector<double>* out) {
                 for (const auto& req : AAD::GsrJitAccess_::Observations(model, sample)) {
-                    if (const auto* f = std::get_if<AAD::GsrJitAccess_::LiborObs_<T_>>(&req)) {
+                    if (const auto* f = AAD::GsrJitAccess_::AsLiborObs<T_>(req)) {
                         out->push_back(f->accrual_);
-                    } else if (const auto* sw = std::get_if<AAD::GsrJitAccess_::SwapObs_<T_>>(&req)) {
+                    } else if (const auto* sw = AAD::GsrJitAccess_::AsSwapObs<T_>(req)) {
                         for (const auto& c : sw->fixed_)
                             out->push_back(c.accrual_);
                         for (const auto& c : sw->floating_) {
@@ -3045,9 +3051,9 @@ namespace Dal::Script {
                 size_t count = 1 + 2 * n + (n * (n + 1)) / 2;
                 count += AAD::GsrJitAccess_::Bonds(model, sample).size() * (1 + n);
                 for (const auto& req : AAD::GsrJitAccess_::Observations(model, sample)) {
-                    if (std::holds_alternative<AAD::GsrJitAccess_::LiborObs_<double>>(req))
+                    if (AAD::GsrJitAccess_::AsLiborObs<double>(req))
                         ++count;
-                    else if (const auto* sw = std::get_if<AAD::GsrJitAccess_::SwapObs_<double>>(&req))
+                    else if (const auto* sw = AAD::GsrJitAccess_::AsSwapObs<double>(req))
                         count += sw->floating_.size();
                 }
                 return count;
