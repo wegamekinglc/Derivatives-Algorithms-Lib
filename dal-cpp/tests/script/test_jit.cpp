@@ -1273,3 +1273,61 @@ TEST(ScriptJitTest, TestLocalVolHybridLoopedLongPathsCompileAndMatchAadet) {
     ASSERT_LT(lvGsrJit.aad_.codeBytes_, 262144U);
     Check(lvGsrJit, lvGsrRef, 515);
 }
+
+namespace {
+    bool MatchesTlsRef(double actual, double ref, size_t nPaths) { return std::abs(actual - ref) <= 1e-8 * static_cast<double>(nPaths); }
+
+    bool RunTlsAlternatingIteration(const Script::ScriptProductData_& uocProd,
+                                    const Script::ScriptProductData_& callProd,
+                                    const Script::ScriptProductData_& basketProd,
+                                    const Handle_<ModelData_>& callModel,
+                                    const Handle_<ModelData_>& basketModel,
+                                    const Script::MonteCarloSettings_& jitCfg,
+                                    const Script::MonteCarloSettings_& fwdCfg,
+                                    const std::array<double, 5>& refs) {
+        const auto uocJit = Script::MCSimulation<Number_>(uocProd, callModel, 2048, Cases::Valuation(), jitCfg);
+        const auto callJit = Script::MCSimulation<Number_>(callProd, callModel, 4096, Cases::Valuation(), jitCfg);
+        const auto basketJit = Script::MCSimulation<Number_>(basketProd, basketModel, 4096, Cases::Valuation(), jitCfg);
+        const auto callFwd = Script::MCSimulation<double>(callProd, callModel, 4096, Cases::Valuation(), fwdCfg);
+        const auto uocFwd = Script::MCSimulation<double>(uocProd, callModel, 2048, Cases::Valuation(), fwdCfg);
+        return MatchesTlsRef(uocJit.aggregated_, refs[0], 2048) && MatchesTlsRef(callJit.aggregated_, refs[1], 4096) &&
+               MatchesTlsRef(basketJit.aggregated_, refs[2], 4096) && MatchesTlsRef(callFwd.aggregated_, refs[3], 4096) &&
+               MatchesTlsRef(uocFwd.aggregated_, refs[4], 2048);
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestTlsWorkspaceReuseAcrossAlternatingSizesAndConcurrentWorkers) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto callProd = Cases::Product("call");
+    const auto callModel = Cases::Model("call");
+    const auto basketProd = Cases::Product("basket");
+    const auto basketModel = Cases::Model("basket");
+    const auto uocProd = MakeDailyBarrierProduct(250);
+    const auto jitCfg = Cases::Settings("JIT");
+    auto fwdCfg = jitCfg;
+    fwdCfg.enableAad_ = false;
+    auto fwdRefCfg = Cases::Settings("AADET");
+    fwdRefCfg.enableAad_ = false;
+
+    const std::array<double, 5> refs{
+        Script::MCSimulation<Number_>(uocProd, callModel, 2048, Cases::Valuation(), Cases::Settings("AADET")).aggregated_,
+        Script::MCSimulation<Number_>(callProd, callModel, 4096, Cases::Valuation(), Cases::Settings("AADET")).aggregated_,
+        Script::MCSimulation<Number_>(basketProd, basketModel, 4096, Cases::Valuation(), Cases::Settings("AADET")).aggregated_,
+        Script::MCSimulation<double>(callProd, callModel, 4096, Cases::Valuation(), fwdRefCfg).aggregated_,
+        Script::MCSimulation<double>(uocProd, callModel, 2048, Cases::Valuation(), fwdRefCfg).aggregated_,
+    };
+
+    std::vector<std::thread> threads;
+    std::atomic<bool> ok{true};
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            for (int iter = 0; iter < 6; ++iter)
+                if (!RunTlsAlternatingIteration(uocProd, callProd, basketProd, callModel, basketModel, jitCfg, fwdCfg, refs))
+                    ok.store(false, std::memory_order_relaxed);
+        });
+    }
+    for (auto& th : threads)
+        th.join();
+    ASSERT_TRUE(ok.load());
+}
