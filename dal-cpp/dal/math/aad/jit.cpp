@@ -1136,6 +1136,12 @@ namespace Dal::AAD::Jit {
                 }
             };
 
+            struct HoistedBody_ {
+                size_t origInv_ = 0;
+                std::vector<Node_> nodes_;
+                std::vector<size_t> frontierLocal_;
+            };
+
             const Graph_& raw_;
             size_t marketInputs_;
             bool hoistMarketDiv_;
@@ -1143,6 +1149,7 @@ namespace Dal::AAD::Jit {
             Graph_ out_;
             std::vector<size_t> remap_;
             std::vector<size_t> bodyRemap_;
+            std::vector<HoistedBody_> hoistedBodies_;
             std::vector<bool> isConst_;
             std::vector<double> constVal_;
             std::vector<bool> isActive_;
@@ -1435,15 +1442,206 @@ namespace Dal::AAD::Jit {
                 return SimplifyBinary(i, node);
             }
 
+            static bool IsHoistableLoopOp(Op_ op) {
+                return op != Op_::PARAM && op != Op_::LOOKUP2D && op != Op_::LOOP && op != Op_::LOOP_OUT;
+            }
+
+            template <class F_> static void VisitNodeOps(const Node_& n, const F_& fn) {
+                if (n.op_ == Op_::CONSTANT || n.op_ == Op_::PARAM)
+                    return;
+                if (n.left_ != NO_SLOT)
+                    fn(n.left_);
+                if (n.right_ != NO_SLOT)
+                    fn(n.right_);
+                if (n.op_ == Op_::SELECT && n.third_ != NO_SLOT)
+                    fn(n.third_);
+            }
+
+            static Node_ RemapNodeOps(Node_ n, const std::vector<size_t>& slotMap) {
+                if (n.op_ == Op_::CONSTANT || n.op_ == Op_::PARAM)
+                    return n;
+                if (n.left_ != NO_SLOT)
+                    n.left_ = static_cast<Slot_>(slotMap[n.left_]);
+                if (n.right_ != NO_SLOT)
+                    n.right_ = static_cast<Slot_>(slotMap[n.right_]);
+                if (n.op_ == Op_::SELECT && n.third_ != NO_SLOT)
+                    n.third_ = static_cast<Slot_>(slotMap[n.third_]);
+                return n;
+            }
+
+            static std::vector<bool> BuildGuardedMask(const Graph_& body) {
+                std::vector<bool> guarded(body.Slots(), false);
+                const auto mark = [&](const std::vector<size_t>& vec) {
+                    for (const size_t s : vec)
+                        if (s < guarded.size())
+                            guarded[s] = true;
+                };
+                mark(body.guards_.spots_);
+                mark(body.guards_.denominators_);
+                mark(body.guards_.degrees_);
+                return guarded;
+            }
+
+            static bool NodeOperandsInvariant(const Node_& n, const std::vector<bool>& isInv) {
+                bool ok = true;
+                VisitNodeOps(n, [&](size_t op) { ok = ok && isInv[op]; });
+                return ok;
+            }
+
+            static void MarkBodyInvariantNodes(const Graph_& body, size_t origInv, std::vector<bool>* isInv) {
+                const size_t first = body.Inputs();
+                const auto guarded = BuildGuardedMask(body);
+                isInv->assign(body.Slots(), false);
+                for (size_t i = 0; i < origInv; ++i)
+                    (*isInv)[i] = true;
+                for (size_t i = first; i < body.Slots(); ++i) {
+                    const auto& n = body.nodes_[i - first];
+                    if (n.op_ == Op_::CONSTANT)
+                        (*isInv)[i] = true;
+                    else if (!guarded[i] && IsHoistableLoopOp(n.op_))
+                        (*isInv)[i] = NodeOperandsInvariant(n, *isInv);
+                }
+            }
+
+            static bool IsHoistableSlot(const Graph_& body, size_t s, const std::vector<bool>& isInv) {
+                return s >= body.Inputs() && isInv[s] && body.nodes_[s - body.Inputs()].op_ != Op_::CONSTANT;
+            }
+
+            static std::vector<size_t> CollectInvariantFrontier(const Graph_& body, const std::vector<bool>& isInv) {
+                const size_t first = body.Inputs();
+                std::vector<bool> isFront(body.Slots(), false);
+                for (size_t i = first; i < body.Slots(); ++i)
+                    if (!isInv[i])
+                        VisitNodeOps(body.nodes_[i - first], [&](size_t s) { isFront[s] = isFront[s] || IsHoistableSlot(body, s, isInv); });
+                for (const size_t o : body.outputs_)
+                    if (IsHoistableSlot(body, o, isInv))
+                        isFront[o] = true;
+                std::vector<size_t> frontier;
+                for (size_t i = first; i < body.Slots(); ++i)
+                    if (isFront[i])
+                        frontier.push_back(i);
+                return frontier;
+            }
+
+            static std::vector<bool> MarkHoistedDeps(const Graph_& body, const std::vector<size_t>& frontier) {
+                const size_t first = body.Inputs();
+                std::vector<bool> needed(body.Slots(), false);
+                for (const size_t f : frontier)
+                    needed[f] = true;
+                for (size_t i = body.Slots(); i-- > first;)
+                    if (needed[i])
+                        VisitNodeOps(body.nodes_[i - first], [&](size_t op) {
+                            if (op >= first)
+                                needed[op] = true;
+                        });
+                return needed;
+            }
+
+            static void CollectHoistedSubgraph(
+                const Graph_& body, size_t origInv, const std::vector<size_t>& frontier, HoistedBody_* hoisted) {
+                const size_t first = body.Inputs();
+                const auto needed = MarkHoistedDeps(body, frontier);
+                std::vector<size_t> localMap(body.Slots(), NO_OPERAND);
+                for (size_t i = 0; i < origInv; ++i)
+                    localMap[i] = i;
+                hoisted->origInv_ = origInv;
+                for (size_t i = first; i < body.Slots(); ++i) {
+                    if (!needed[i])
+                        continue;
+                    localMap[i] = origInv + hoisted->nodes_.size();
+                    hoisted->nodes_.push_back(RemapNodeOps(body.nodes_[i - first], localMap));
+                }
+                hoisted->frontierLocal_.reserve(frontier.size());
+                for (const size_t f : frontier)
+                    hoisted->frontierLocal_.push_back(localMap[f] - origInv);
+            }
+
+            static Graph_ RebuildHoistedBody(const Graph_& body,
+                                             size_t origInv,
+                                             const std::vector<bool>& isInv,
+                                             const std::vector<size_t>& frontier) {
+                const size_t extra = frontier.size();
+                const size_t first = body.Inputs();
+                Graph_ nb{body.active_ + extra, body.normals_, body.passiveParams_};
+                nb.tables_ = body.tables_;
+                std::vector<size_t> slotMap(body.Slots(), NO_OPERAND);
+                for (size_t i = 0; i < origInv; ++i)
+                    slotMap[i] = i;
+                for (size_t i = origInv; i < first; ++i)
+                    slotMap[i] = i + extra;
+                for (size_t h = 0; h < extra; ++h)
+                    slotMap[frontier[h]] = origInv + h;
+                for (size_t i = first; i < body.Slots(); ++i)
+                    if (!IsHoistableSlot(body, i, isInv))
+                        slotMap[i] = nb.Push(RemapNodeOps(body.nodes_[i - first], slotMap)).slot_;
+                nb.outputs_.reserve(body.outputs_.size());
+                for (const size_t o : body.outputs_)
+                    nb.outputs_.push_back(slotMap[o]);
+                nb.root_ = nb.outputs_.front();
+                nb.guards_ = body.guards_;
+                nb.guards_.Visit([&](size_t& s) { s = slotMap[s]; });
+                return nb;
+            }
+
+            size_t ReplayHoistedSelect(size_t l, size_t r, size_t t) {
+                if (isConst_[l])
+                    return constVal_[l] != 0.0 ? r : t;
+                if (r == t)
+                    return r;
+                return EmitNode(Op_::SELECT, l, r, t, isActive_[r] || isActive_[t], isBoundedFinite_[r] && isBoundedFinite_[t]);
+            }
+
+            size_t ReplayHoistedUnary(Op_ op, size_t l) {
+                if (const size_t folded = TryFold(op, l, NO_OPERAND, true); folded != NO_OPERAND)
+                    return folded;
+                if (const size_t reduced = TrySimplifyUnary(op, l); reduced != NO_OPERAND)
+                    return reduced;
+                return EmitNode(op, l, NO_OPERAND, NO_OPERAND, !IsMaskOp(op) && isActive_[l], false);
+            }
+
+            size_t ReplayHoistedBinary(Op_ op, size_t l, size_t r) {
+                if (const size_t folded = TryFold(op, l, r, false); folded != NO_OPERAND)
+                    return folded;
+                if (const size_t reduced = TrySimplifyAlgebraic(op, l, r); reduced != NO_OPERAND)
+                    return reduced;
+                return EmitNode(op, l, r, NO_OPERAND, !IsMaskOp(op) && (isActive_[l] || isActive_[r]), IsBoundedExtremum(op, l, r));
+            }
+
+            size_t ReplayHoistedNode(const Node_& n, const std::vector<size_t>& localMap) {
+                if (n.op_ == Op_::CONSTANT)
+                    return PushConst(n.literal_);
+                const size_t l = localMap[n.left_];
+                if (n.op_ == Op_::SELECT)
+                    return ReplayHoistedSelect(l, localMap[n.right_], localMap[n.third_]);
+                if (OpArity(n.op_) == Arity_::UNARY)
+                    return ReplayHoistedUnary(n.op_, l);
+                return ReplayHoistedBinary(n.op_, l, localMap[n.right_]);
+            }
+
             size_t SimplifyLoopBody(size_t rawBodyId) {
                 Admit(rawBodyId < raw_.loopBodies_.size(), "Invalid JIT loop body");
                 if (bodyRemap_[rawBodyId] != NO_OPERAND)
                     return bodyRemap_[rawBodyId];
                 const auto& rawBody = *raw_.loopBodies_[rawBodyId];
-                LoopBody_ simplified{rawBody.invariants_, rawBody.carries_, rawBody.stepParams_, rawBody.stepNormals_,
-                                     Simplify(rawBody.body_, rawBody.invariants_, false, forwardOnly_), rawBody.stepInputs_};
+                Graph_ sBody = Simplify(rawBody.body_, rawBody.invariants_, false, forwardOnly_);
+                HoistedBody_ hoisted;
+                size_t newInv = rawBody.invariants_;
+                if (rawBody.invariants_ > 0 && !sBody.nodes_.empty()) {
+                    std::vector<bool> isInv;
+                    MarkBodyInvariantNodes(sBody, rawBody.invariants_, &isInv);
+                    const auto frontier = CollectInvariantFrontier(sBody, isInv);
+                    if (!frontier.empty() && rawBody.invariants_ + frontier.size() <= 64) {
+                        CollectHoistedSubgraph(sBody, rawBody.invariants_, frontier, &hoisted);
+                        sBody = Simplify(RebuildHoistedBody(sBody, rawBody.invariants_, isInv, frontier),
+                                         rawBody.invariants_ + frontier.size(), false, forwardOnly_);
+                        newInv = rawBody.invariants_ + frontier.size();
+                    }
+                }
+                LoopBody_ simplified{newInv, rawBody.carries_, rawBody.stepParams_, rawBody.stepNormals_,
+                                     std::move(sBody), rawBody.stepInputs_};
                 const size_t outId = out_.loopBodies_.size();
                 out_.loopBodies_.push_back(std::make_shared<const LoopBody_>(std::move(simplified)));
+                hoistedBodies_[rawBodyId] = std::move(hoisted);
                 bodyRemap_[rawBodyId] = outId;
                 return outId;
             }
@@ -1460,6 +1658,24 @@ namespace Dal::AAD::Jit {
                 return active;
             }
 
+            bool AppendHoistedInvariants(size_t rawBodyId, std::vector<size_t>* invariants) {
+                const auto& h = hoistedBodies_[rawBodyId];
+                if (h.frontierLocal_.empty())
+                    return false;
+                std::vector<size_t> localMap(h.origInv_ + h.nodes_.size(), NO_OPERAND);
+                for (size_t j = 0; j < h.origInv_; ++j)
+                    localMap[j] = (*invariants)[j];
+                for (size_t idx = 0; idx < h.nodes_.size(); ++idx)
+                    localMap[h.origInv_ + idx] = ReplayHoistedNode(h.nodes_[idx], localMap);
+                bool active = false;
+                for (const size_t fIdx : h.frontierLocal_) {
+                    const size_t outerSlot = localMap[h.origInv_ + fIdx];
+                    invariants->push_back(outerSlot);
+                    active = active || isActive_[outerSlot];
+                }
+                return active;
+            }
+
             size_t SimplifyLoop(size_t i, const Node_& node) {
                 Admit(node.right_ < raw_.loopCalls_.size() && node.third_ == NO_SLOT, "Invalid JIT loop call");
                 const size_t outBodyId = SimplifyLoopBody(node.left_);
@@ -1471,7 +1687,8 @@ namespace Dal::AAD::Jit {
                 mapped.normalOffset_ = rawCall.normalOffset_;
                 mapped.stepParams_ = rawCall.stepParams_;
                 mapped.outSlots_.assign(body.carries_, NO_OPERAND);
-                const bool invActive = RemapSlotVector(rawCall.invariants_, i, &mapped.invariants_);
+                bool invActive = RemapSlotVector(rawCall.invariants_, i, &mapped.invariants_);
+                invActive = AppendHoistedInvariants(node.left_, &mapped.invariants_) || invActive;
                 const bool carryActive = RemapSlotVector(rawCall.initCarries_, i, &mapped.initCarries_);
                 const bool stepInActive = RemapSlotVector(rawCall.stepInputs_, i, &mapped.stepInputs_);
                 const bool hasTables = !body.body_.tables_.empty();
@@ -1570,7 +1787,8 @@ namespace Dal::AAD::Jit {
             explicit Simplifier_(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv, bool forwardOnly)
                 : raw_(raw), marketInputs_(marketInputs == NO_OPERAND ? raw.active_ : marketInputs), hoistMarketDiv_(hoistMarketDiv),
                   forwardOnly_(forwardOnly), out_{raw.active_, raw.normals_, raw.passiveParams_}, remap_(raw.Slots(), NO_OPERAND),
-                  bodyRemap_(raw.loopBodies_.size(), NO_OPERAND), isConst_(raw.Inputs(), false), constVal_(raw.Inputs(), 0.0),
+                  bodyRemap_(raw.loopBodies_.size(), NO_OPERAND), hoistedBodies_(raw.loopBodies_.size()),
+                  isConst_(raw.Inputs(), false), constVal_(raw.Inputs(), 0.0),
                   isActive_(raw.Inputs(), false), isMarket_(raw.Inputs(), false), isBoundedFinite_(raw.Inputs(), false),
                   degreeGuarded_(raw.Slots(), false) {
                 const size_t rawSlots = raw_.Slots();
@@ -2288,11 +2506,16 @@ namespace Dal::AAD::Jit {
                 size_t bodyActive_ = 0;
                 size_t framePacks_ = 0;
                 size_t adjPacks_ = 0;
+                size_t dualFramePacks_ = 0;
+                size_t dualAdjPacks_ = 0;
                 bool needsOuter_ = false;
                 bool directStepIn_ = false;
                 Guards_ guards_;
+                Guards_ dualGuards_;
                 Xbyak::Label fwdLabel_;
                 Xbyak::Label revLabel_;
+                Xbyak::Label dualFwdLabel_;
+                Xbyak::Label dualRevLabel_;
             };
 
             size_t primalPacks_ = 0, payoff_ = 0, activeInputs_ = 0;
@@ -2312,6 +2535,8 @@ namespace Dal::AAD::Jit {
             size_t loopDiscardOffset_ = NO_OPERAND;
             size_t loopInvOffset_ = 0;
             size_t loopAdjOffset_ = 0;
+            size_t loopInvStride_ = 0;
+            size_t loopAdjStride_ = 0;
             std::vector<size_t> loopCarrySeedOffset_;
             std::vector<size_t> loopTapeOffset_;
             std::vector<CompiledBody_> compiledBodies_;
@@ -2328,6 +2553,9 @@ namespace Dal::AAD::Jit {
                 size_t normBytes_ = 0;
                 size_t packBAdjOff_ = 0;
                 size_t rootSeed_ = NO_OPERAND;
+                size_t loopFramePacks_ = 0;
+                size_t loopInvStride_ = 0;
+                size_t loopAdjStride_ = 0;
 
                 void SetPackA() {
                     packB_ = false;
@@ -2346,6 +2574,7 @@ namespace Dal::AAD::Jit {
             Guards_ dualGuards_;
             std::unique_ptr<Primals_> dualPlan_;
             bool useDualPack_ = false;
+            bool useDualLoop_ = false;
             size_t dualFramePacks_ = 0;
             size_t dualAdjOff_ = 0;
             const std::vector<size_t>* loadedFwdInvs_ = nullptr;
@@ -2375,7 +2604,12 @@ namespace Dal::AAD::Jit {
                 size_t spills_ = 0;
                 size_t plannedSpills_ = 0;
 
-                Scratch_(const Graph_& g, size_t seed, bool accumulateInputs, const Primals_* plan = nullptr, Slot_ regLimit = REGISTERS)
+                Scratch_(const Graph_& g,
+                         size_t seed,
+                         bool accumulateInputs,
+                         const Primals_* plan = nullptr,
+                         Slot_ regLimit = REGISTERS,
+                         bool planLoops = false)
                     : addresses_(g.Slots(), NO_SLOT), count_(static_cast<Slot_>(g.active_ + 1)), fixedSlots_(static_cast<Slot_>(g.active_ + 1)),
                       peakCount_(static_cast<Slot_>(g.active_ + 1)), regLimit_(regLimit) {
                     if (accumulateInputs)
@@ -2383,7 +2617,7 @@ namespace Dal::AAD::Jit {
                             addresses_[i] = static_cast<Slot_>(REGISTERS + i);
                     addresses_[g.root_] = static_cast<Slot_>(REGISTERS + seed);
                     InitFree();
-                    if (plan && g.loopCalls_.empty())
+                    if (plan && (planLoops || g.loopCalls_.empty()))
                         PlanReverseRegs(g, *plan, true);
                 }
 
@@ -2457,12 +2691,35 @@ namespace Dal::AAD::Jit {
                         fn(node.right_);
                 }
 
-                template <class F_> static void VisitReverseOperands(const Node_& node, const Primals_& plan, const F_& fn) {
+                template <class F_> static void VisitLoopRevOperands(const Graph_& g, const Node_& node, const Primals_& plan, const F_& fn) {
+                    const auto& call = g.loopCalls_[node.right_];
+                    for (const size_t s : call.initCarries_)
+                        if (plan.Active(s))
+                            fn(static_cast<Slot_>(s));
+                    for (const size_t s : call.invariants_)
+                        if (plan.Active(s))
+                            fn(static_cast<Slot_>(s));
+                    for (const size_t s : call.stepInputs_)
+                        if (plan.Active(s))
+                            fn(static_cast<Slot_>(s));
+                }
+
+                template <class F_> static void VisitSelectRevOperands(const Node_& node, const Primals_& plan, const F_& fn) {
+                    if (plan.Active(node.right_))
+                        fn(node.right_);
+                    if (node.third_ != node.right_ && plan.Active(node.third_))
+                        fn(node.third_);
+                }
+
+                template <class F_> static void VisitReverseOperands(const Graph_& g, const Node_& node, const Primals_& plan, const F_& fn) {
+                    if (node.op_ == Op_::LOOP) {
+                        VisitLoopRevOperands(g, node, plan, fn);
+                        return;
+                    }
+                    if (node.op_ == Op_::LOOP_OUT)
+                        return;
                     if (node.op_ == Op_::SELECT) {
-                        if (plan.Active(node.right_))
-                            fn(node.right_);
-                        if (node.third_ != node.right_ && plan.Active(node.third_))
-                            fn(node.third_);
+                        VisitSelectRevOperands(node, plan, fn);
                         return;
                     }
                     if (node.op_ == Op_::LOOKUP2D) {
@@ -2532,7 +2789,7 @@ namespace Dal::AAD::Jit {
                             continue;
                         if (simSlot[i] != NO_SLOT)
                             simFree.push_back(simSlot[i]);
-                        VisitReverseOperands(g.nodes_[i - first], plan, [&](Slot_ s) {
+                        VisitReverseOperands(g, g.nodes_[i - first], plan, [&](Slot_ s) {
                             if (s >= first && birth[s] == i && plannedReg_[s] == NO_SLOT && simSlot[s] == NO_SLOT)
                                 simSlot[s] = AllocSimSpill(&simCount, &simFree);
                         });
@@ -2547,7 +2804,7 @@ namespace Dal::AAD::Jit {
                     for (size_t i = slots; i-- > first;) {
                         if (!plan.use_[i].reverse_)
                             continue;
-                        VisitReverseOperands(g.nodes_[i - first], plan, [&](Slot_ s) {
+                        VisitReverseOperands(g, g.nodes_[i - first], plan, [&](Slot_ s) {
                             if (s >= first && (!singleRoot || s != g.root_) && birth[s] == 0)
                                 birth[s] = static_cast<Slot_>(i);
                         });
@@ -2567,7 +2824,7 @@ namespace Dal::AAD::Jit {
                         if (!plan.use_[i].reverse_)
                             continue;
                         ExpireRevReg(static_cast<Slot_>(i), plannedReg_, &activeRegs, &freeRegs);
-                        VisitReverseOperands(g.nodes_[i - first], plan, [&](Slot_ s) {
+                        VisitReverseOperands(g, g.nodes_[i - first], plan, [&](Slot_ s) {
                             if (s >= first && birth[s] == i)
                                 AssignPlannedRevReg(s, &activeRegs, &freeRegs);
                         });
@@ -2599,8 +2856,10 @@ namespace Dal::AAD::Jit {
             }
             [[nodiscard]] Xbyak::Address Address(size_t index) const { return ptr[rbx + index * PACK_BYTES]; }
             [[nodiscard]] Xbyak::Address NodePrimalAddress(size_t addr) const {
-                if (loopMode_.active_)
-                    return ptr[rbx + (loopMode_.carries_ + (addr - loopMode_.bodyInputs_)) * PACK_BYTES];
+                if (loopMode_.active_) {
+                    const size_t base = dual_.packB_ ? dual_.loopFramePacks_ : 0U;
+                    return ptr[rbx + (base + loopMode_.carries_ + (addr - loopMode_.bodyInputs_)) * PACK_BYTES];
+                }
                 if (dual_.packB_ && addr >= dual_.marketEnd_)
                     return ptr[rbp + (addr - dual_.marketEnd_) * PACK_BYTES];
                 return Address(addr);
@@ -2612,16 +2871,17 @@ namespace Dal::AAD::Jit {
                     return ptr[rbp + (slot - dual_.marketEnd_) * PACK_BYTES];
                 return Address(slot);
             }
+            [[nodiscard]] size_t DualOffset(size_t stride) const { return dual_.packB_ ? stride : 0U; }
             [[nodiscard]] Xbyak::Address LoopPrimalAddress(Slot_ slot, const Primals_& plan) const {
                 const size_t invAndStep = loopMode_.invariants_ + loopMode_.stepInputs_;
                 if (slot < loopMode_.invariants_)
-                    return ptr[r13 + slot * PACK_BYTES];
+                    return ptr[r13 + (DualOffset(dual_.loopInvStride_) + slot) * PACK_BYTES];
                 if (slot < invAndStep)
                     return loopMode_.directStepIn_ ? ptr[r15 + (slot - loopMode_.invariants_) * PACK_BYTES] : ptr[r13 + slot * PACK_BYTES];
                 if (slot < loopMode_.bodyActive_)
-                    return ptr[rbx + (slot - invAndStep) * PACK_BYTES];
+                    return ptr[rbx + (DualOffset(dual_.loopFramePacks_) + (slot - invAndStep)) * PACK_BYTES];
                 if (slot < loopMode_.bodyInputs_)
-                    return ptr[r12 + (slot - loopMode_.bodyActive_ - loopMode_.stepParams_) * PACK_BYTES];
+                    return ptr[r12 + DualOffset(dual_.normBytes_) + (slot - loopMode_.bodyActive_ - loopMode_.stepParams_) * PACK_BYTES];
                 return NodePrimalAddress(plan.address_[slot]);
             }
             [[nodiscard]] Xbyak::Address PrimalAddress(Slot_ slot, const Graph_& g, const Primals_& plan, bool streamNormals) const {
@@ -2635,7 +2895,7 @@ namespace Dal::AAD::Jit {
             }
             [[nodiscard]] Xbyak::Address SeedAddress(size_t k) const {
                 if (loopMode_.active_)
-                    return ptr[rbp + (loopMode_.bodyActive_ + k) * PACK_BYTES];
+                    return ptr[rbp + ((dual_.packB_ ? dual_.loopAdjStride_ : 0U) + loopMode_.bodyActive_ + k) * PACK_BYTES];
                 return Address(primalPacks_ + activeInputs_ + k);
             }
             [[nodiscard]] VReg FReg(std::uint8_t idx) const { return VReg(dual_.fregBase_ + idx); }
@@ -3178,8 +3438,10 @@ namespace Dal::AAD::Jit {
                 const size_t callId = g.nodes_[node.left_ - g.Inputs()].right_;
                 const auto& call = g.loopCalls_[callId];
                 const auto& cb = compiledBodies_[call.bodyId_];
-                const size_t finalOffset =
-                    forwardOnly_ ? (loopTapeOffset_[callId] + node.right_) : (loopTapeOffset_[callId] + call.steps_ * cb.framePacks_ + node.right_);
+                const size_t stepPacks = dual_.active_ ? (2 * cb.dualFramePacks_) : cb.framePacks_;
+                const size_t packOff = dual_.packB_ ? cb.dualFramePacks_ : 0U;
+                const size_t finalOffset = forwardOnly_ ? (loopTapeOffset_[callId] + packOff + node.right_)
+                                                        : (loopTapeOffset_[callId] + call.steps_ * stepPacks + packOff + node.right_);
                 const bool toFReg = plan.freg_[output] != Primals_::NO_REG;
                 const VReg dst = toFReg ? FReg(plan.freg_[output]) : V(0);
                 vmovapd(dst, Address(finalOffset));
@@ -3228,7 +3490,7 @@ namespace Dal::AAD::Jit {
                 if (loopMode_.active_) {
                     if (loopMode_.directStepIn_ && idx >= loopMode_.invariants_ && idx < loopMode_.invariants_ + loopMode_.stepInputs_)
                         return ptr[r15 + (primalPacks_ + (idx - loopMode_.invariants_)) * PACK_BYTES];
-                    return ptr[rbp + idx * PACK_BYTES];
+                    return ptr[rbp + ((dual_.packB_ ? dual_.loopAdjStride_ : 0U) + idx) * PACK_BYTES];
                 }
                 if (dual_.packB_ && idx != dual_.rootSeed_)
                     return ptr[rbp + (dual_.packBAdjOff_ + idx) * PACK_BYTES];
@@ -3887,7 +4149,8 @@ namespace Dal::AAD::Jit {
 
             void ReverseLoopOut(const Node_& node, const Graph_& graph) {
                 const size_t callId = graph.nodes_[node.left_ - graph.Inputs()].right_;
-                vmovapd(Address(loopCarrySeedOffset_[callId] + node.right_), V(0));
+                const size_t seedOff = dual_.packB_ ? compiledBodies_[graph.loopCalls_[callId].bodyId_].carries_ : 0U;
+                vmovapd(Address(loopCarrySeedOffset_[callId] + seedOff + node.right_), V(0));
             }
 
             void ReverseLookup2D(const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Scratch_* scratch) {
@@ -4244,28 +4507,29 @@ namespace Dal::AAD::Jit {
 
             void LoadLoopGuardValue(const VReg& dst, size_t physSlot, const CompiledBody_& cb) {
                 const size_t invAndStep = cb.invariants_ + cb.stepInputs_;
-                if (physSlot < cb.invariants_)
-                    vmovapd(dst, ptr[r13 + physSlot * PACK_BYTES]);
-                else if (physSlot < invAndStep)
+                if (physSlot < cb.invariants_) {
+                    vmovapd(dst, ptr[r13 + (DualOffset(dual_.loopInvStride_) + physSlot) * PACK_BYTES]);
+                } else if (physSlot < invAndStep) {
                     vmovapd(dst, cb.directStepIn_ ? ptr[r15 + (physSlot - cb.invariants_) * PACK_BYTES] : ptr[r13 + physSlot * PACK_BYTES]);
-                else if (physSlot < cb.bodyActive_)
-                    vmovapd(dst, ptr[rbx + (physSlot - invAndStep) * PACK_BYTES]);
-                else if (physSlot < cb.bodyActive_ + cb.stepParams_)
+                } else if (physSlot < cb.bodyActive_) {
+                    vmovapd(dst, ptr[rbx + (DualOffset(dual_.loopFramePacks_) + (physSlot - invAndStep)) * PACK_BYTES]);
+                } else if (physSlot < cb.bodyActive_ + cb.stepParams_) {
                     vbroadcastsd(dst, ptr[r14 + (physSlot - cb.bodyActive_) * sizeof(double)]);
-                else if (physSlot < cb.bodyInputs_)
-                    vmovapd(dst, ptr[r12 + (physSlot - cb.bodyActive_ - cb.stepParams_) * PACK_BYTES]);
-                else
-                    vmovapd(dst, ptr[rbx + (cb.carries_ + (physSlot - cb.bodyInputs_)) * PACK_BYTES]);
+                } else if (physSlot < cb.bodyInputs_) {
+                    vmovapd(dst, ptr[r12 + DualOffset(dual_.normBytes_) + (physSlot - cb.bodyActive_ - cb.stepParams_) * PACK_BYTES]);
+                } else {
+                    vmovapd(dst, ptr[rbx + (DualOffset(dual_.loopFramePacks_) + cb.carries_ + (physSlot - cb.bodyInputs_)) * PACK_BYTES]);
+                }
             }
 
-            void EmitLoopStepGuardChecksAvx512(const CompiledBody_& cb) {
-                for (const auto slot : cb.guards_.spots_) {
+            void EmitLoopStepGuardChecksAvx512(const CompiledBody_& cb, const Guards_& guards) {
+                for (const auto slot : guards.spots_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vandpd(V(0), V(6), V(0));
                     vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
                     korb(k5, k5, k1);
                 }
-                for (const auto slot : cb.guards_.denominators_) {
+                for (const auto slot : guards.denominators_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vandpd(V(1), V(6), V(0));
                     vcmppd(k1, V(1), V(7), _CMP_NLT_UQ);
@@ -4273,7 +4537,7 @@ namespace Dal::AAD::Jit {
                     korb(k1, k1, k2);
                     korb(k6, k6, k1);
                 }
-                for (const auto slot : cb.guards_.degrees_) {
+                for (const auto slot : guards.degrees_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vcmppd(k1, V(0), V(9), _CMP_GE_OQ);
                     vcmppd(k2, V(0), V(10), _CMP_LE_OQ);
@@ -4287,20 +4551,20 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitLoopStepGuardsAvx512(const CompiledBody_& cb, Xbyak::Label* failRet) {
+            void EmitLoopStepGuardsAvx512(const CompiledBody_& cb, const Guards_& guards, Xbyak::Label* failRet) {
                 kxorb(k5, k5, k5);
                 kxorb(k6, k6, k6);
                 kxorb(k7, k7, k7);
                 vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
                 vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
-                if (!cb.guards_.denominators_.empty() || !cb.guards_.degrees_.empty())
+                if (!guards.denominators_.empty() || !guards.degrees_.empty())
                     vxorpd(V(8), V(8), V(8));
-                if (!cb.guards_.degrees_.empty()) {
+                if (!guards.degrees_.empty()) {
                     vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
                     vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
                     vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
                 }
-                EmitLoopStepGuardChecksAvx512(cb);
+                EmitLoopStepGuardChecksAvx512(cb, guards);
                 Xbyak::Label clean;
                 korb(k1, k5, k6);
                 korb(k1, k1, k7);
@@ -4321,14 +4585,14 @@ namespace Dal::AAD::Jit {
                 L(clean);
             }
 
-            void EmitLoopStepGuardChecks(const CompiledBody_& cb) {
-                for (const auto slot : cb.guards_.spots_) {
+            void EmitLoopStepGuardChecks(const CompiledBody_& cb, const Guards_& guards) {
+                for (const auto slot : guards.spots_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vandpd(V(0), V(6), V(0));
                     vcmppd(V(0), V(0), V(7), _CMP_NLT_UQ);
                     vorpd(V(5), V(5), V(0));
                 }
-                for (const auto slot : cb.guards_.denominators_) {
+                for (const auto slot : guards.denominators_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vandpd(V(1), V(6), V(0));
                     vcmppd(V(1), V(1), V(7), _CMP_NLT_UQ);
@@ -4336,7 +4600,7 @@ namespace Dal::AAD::Jit {
                     vorpd(V(1), V(1), V(2));
                     vorpd(V(13), V(13), V(1));
                 }
-                for (const auto slot : cb.guards_.degrees_) {
+                for (const auto slot : guards.degrees_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vcmppd(V(1), V(0), V(9), _CMP_GE_OQ);
                     vcmppd(V(2), V(0), V(10), _CMP_LE_OQ);
@@ -4350,9 +4614,9 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitLoopStepGuards(const CompiledBody_& cb, Xbyak::Label* failRet) {
+            void EmitLoopStepGuards(const CompiledBody_& cb, const Guards_& guards, Xbyak::Label* failRet) {
                 if constexpr (AVX512_) {
-                    EmitLoopStepGuardsAvx512(cb, failRet);
+                    EmitLoopStepGuardsAvx512(cb, guards, failRet);
                     return;
                 }
                 vxorpd(V(5), V(5), V(5));
@@ -4360,15 +4624,15 @@ namespace Dal::AAD::Jit {
                 vxorpd(V(14), V(14), V(14));
                 vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
                 vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
-                if (!cb.guards_.denominators_.empty() || !cb.guards_.degrees_.empty())
+                if (!guards.denominators_.empty() || !guards.degrees_.empty())
                     vxorpd(V(8), V(8), V(8));
-                if (!cb.guards_.degrees_.empty()) {
+                if (!guards.degrees_.empty()) {
                     vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
                     vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
                     vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
                     EmitAllOnes(V(12));
                 }
-                EmitLoopStepGuardChecks(cb);
+                EmitLoopStepGuardChecks(cb, guards);
                 Xbyak::Label clean;
                 vorpd(V(0), V(5), V(13));
                 vorpd(V(0), V(0), V(14));
@@ -4386,11 +4650,136 @@ namespace Dal::AAD::Jit {
                 L(clean);
             }
 
+            static bool GuardsContainCarry(const CompiledBody_& cb, const Guards_& guards) {
+                const auto check = [&](const std::vector<size_t>& slots) {
+                    for (const size_t s : slots)
+                        if (s >= cb.invariants_ + cb.stepInputs_ && s < cb.bodyActive_)
+                            return true;
+                    return false;
+                };
+                return check(guards.spots_) || check(guards.denominators_) || check(guards.degrees_);
+            }
+
+            [[nodiscard]] bool CanDirectForwardCarries(const LoopBody_& lb, const CompiledBody_& cb, const Guards_& guards) const {
+                return forwardOnly_ && lb.carries_ <= 4 && !GuardsContainCarry(cb, guards);
+            }
+
+            void EmitLoopGuardConsts(const Guards_& guards) {
+                vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
+                vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
+                if (!guards.denominators_.empty() || !guards.degrees_.empty())
+                    vxorpd(V(8), V(8), V(8));
+                if (!guards.degrees_.empty()) {
+                    vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
+                    vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
+                    vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
+                    if constexpr (!AVX512_)
+                        EmitAllOnes(V(12));
+                }
+            }
+
+            void EmitLoopDualGuardChecksAvx512(const CompiledBody_& cb, const Guards_& guards) {
+                for (const auto slot : guards.spots_) {
+                    LoadLoopGuardValue(V(0), slot, cb);
+                    vandpd(V(0), V(6), V(0));
+                    vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
+                    korb(k5, k5, k1);
+                }
+                for (const auto slot : guards.denominators_) {
+                    LoadLoopGuardValue(V(0), slot, cb);
+                    vandpd(V(1), V(6), V(0));
+                    vcmppd(k1, V(1), V(7), _CMP_NLT_UQ);
+                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
+                    korb(k1, k1, k2);
+                    korb(k5, k5, k1);
+                }
+                for (const auto slot : guards.degrees_) {
+                    LoadLoopGuardValue(V(0), slot, cb);
+                    vcmppd(k1, V(0), V(9), _CMP_GE_OQ);
+                    vcmppd(k2, V(0), V(10), _CMP_LE_OQ);
+                    kandb(k1, k1, k2);
+                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
+                    korb(k1, k1, k2);
+                    vcmppd(k2, V(0), V(11), _CMP_EQ_OQ);
+                    korb(k1, k1, k2);
+                    knotb(k1, k1);
+                    korb(k5, k5, k1);
+                }
+            }
+
+            void EmitLoopDualGuardChecksAvx2(const CompiledBody_& cb, const Guards_& guards) {
+                for (const auto slot : guards.spots_) {
+                    LoadLoopGuardValue(V(0), slot, cb);
+                    vandpd(V(0), V(6), V(0));
+                    vcmppd(V(0), V(0), V(7), _CMP_NLT_UQ);
+                    vorpd(V(5), V(5), V(0));
+                }
+                for (const auto slot : guards.denominators_) {
+                    LoadLoopGuardValue(V(0), slot, cb);
+                    vandpd(V(1), V(6), V(0));
+                    vcmppd(V(1), V(1), V(7), _CMP_NLT_UQ);
+                    vcmppd(V(2), V(0), V(8), _CMP_EQ_OQ);
+                    vorpd(V(1), V(1), V(2));
+                    vorpd(V(5), V(5), V(1));
+                }
+                for (const auto slot : guards.degrees_) {
+                    LoadLoopGuardValue(V(0), slot, cb);
+                    vcmppd(V(1), V(0), V(9), _CMP_GE_OQ);
+                    vcmppd(V(2), V(0), V(10), _CMP_LE_OQ);
+                    vandpd(V(1), V(1), V(2));
+                    vcmppd(V(2), V(0), V(8), _CMP_EQ_OQ);
+                    vorpd(V(1), V(1), V(2));
+                    vcmppd(V(2), V(0), V(11), _CMP_EQ_OQ);
+                    vorpd(V(1), V(1), V(2));
+                    vandnpd(V(1), V(1), V(12));
+                    vorpd(V(5), V(5), V(1));
+                }
+            }
+
+            void EmitLoopDualStepGuards(const CompiledBody_& cb, Xbyak::Label* failRetA, Xbyak::Label* failRetB) {
+                EmitLoopGuardConsts(cb.dualGuards_);
+                Xbyak::Label checkB, done;
+                if constexpr (AVX512_) {
+                    kxorb(k5, k5, k5);
+                    dual_.SetPackA();
+                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_);
+                    kmovb(eax, k5);
+                } else {
+                    vxorpd(V(5), V(5), V(5));
+                    dual_.SetPackA();
+                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
+                    vmovmskpd(eax, V(5));
+                }
+                test(eax, eax);
+                jz(checkB, T_NEAR);
+                cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
+                jne(*failRetA, T_NEAR);
+                L(checkB);
+                if constexpr (AVX512_) {
+                    kxorb(k5, k5, k5);
+                    dual_.SetPackB();
+                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_);
+                    kmovb(eax, k5);
+                } else {
+                    vxorpd(V(5), V(5), V(5));
+                    dual_.SetPackB();
+                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
+                    vmovmskpd(eax, V(5));
+                }
+                test(eax, eax);
+                jz(done, T_NEAR);
+                cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
+                jne(*failRetB, T_NEAR);
+                L(done);
+            }
+
             void AdvanceLoopForwardPtrs(const LoopBody_& lb, const CompiledBody_& cb) {
                 if (forwardOnly_) {
-                    for (size_t k = 0; k < lb.carries_; ++k) {
-                        vmovapd(V(0), ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES]);
-                        vmovapd(ptr[rbx + k * PACK_BYTES], V(0));
+                    if (!CanDirectForwardCarries(lb, cb, cb.guards_)) {
+                        for (size_t k = 0; k < lb.carries_; ++k) {
+                            vmovapd(V(0), ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES]);
+                            vmovapd(ptr[rbx + k * PACK_BYTES], V(0));
+                        }
                     }
                 } else {
                     add(rbx, static_cast<std::int32_t>(cb.framePacks_ * PACK_BYTES));
@@ -4403,18 +4792,181 @@ namespace Dal::AAD::Jit {
                     add(r15, static_cast<std::int32_t>(lb.stepInputs_ * PACK_BYTES));
             }
 
+            void StoreSingleLoopCarries(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
+                if (CanDirectForwardCarries(lb, cb, cb.guards_)) {
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        LoadOperandInto(V(static_cast<int>(k)), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        vmovapd(ptr[rbx + k * PACK_BYTES], V(static_cast<int>(k)));
+                    return;
+                }
+                for (size_t k = 0; k < lb.carries_; ++k) {
+                    LoadOperandInto(V(0), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
+                    vmovapd(ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES], V(0));
+                }
+            }
+
             void EmitLoopForwardStep(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb, Xbyak::Label* failRet) {
                 const size_t bFirst = lb.body_.Inputs();
                 size_t ymm0Node = NO_OPERAND;
                 for (auto i : bPlan.path_)
                     Forward(i, lb.body_.nodes_[i - bFirst], lb.body_, bPlan, &ymm0Node, true);
-                for (size_t k = 0; k < lb.carries_; ++k) {
-                    LoadOperandInto(V(0), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
-                    vmovapd(ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES], V(0));
-                }
+                StoreSingleLoopCarries(lb, bPlan, cb);
                 if (!cb.guards_.Empty())
-                    EmitLoopStepGuards(cb, failRet);
+                    EmitLoopStepGuards(cb, cb.guards_, failRet);
                 AdvanceLoopForwardPtrs(lb, cb);
+            }
+
+            void AdvanceLoopDualForwardPtrs(const LoopBody_& lb, const CompiledBody_& cb) {
+                const size_t df = cb.dualFramePacks_;
+                if (forwardOnly_) {
+                    if (!CanDirectForwardCarries(lb, cb, cb.dualGuards_)) {
+                        for (size_t k = 0; k < lb.carries_; ++k) {
+                            vmovapd(V(0), ptr[rbx + (2 * df + k) * PACK_BYTES]);
+                            vmovapd(ptr[rbx + k * PACK_BYTES], V(0));
+                            vmovapd(V(1), ptr[rbx + (2 * df + lb.carries_ + k) * PACK_BYTES]);
+                            vmovapd(ptr[rbx + (df + k) * PACK_BYTES], V(1));
+                        }
+                    }
+                } else {
+                    add(rbx, static_cast<std::int32_t>(2 * df * PACK_BYTES));
+                }
+                if (lb.stepNormals_)
+                    add(r12, static_cast<std::int32_t>(lb.stepNormals_ * PACK_BYTES));
+                if (lb.stepParams_)
+                    add(r14, static_cast<std::int32_t>(lb.stepParams_ * sizeof(double)));
+                if (cb.directStepIn_)
+                    add(r15, static_cast<std::int32_t>(lb.stepInputs_ * PACK_BYTES));
+            }
+
+            [[nodiscard]] bool CanUseDualMathStub(size_t idx, const Node_& node, const Primals_& plan) const {
+                return fma_ && (node.op_ == Op_::EXP || node.op_ == Op_::LOG) && plan.fusedMul_[idx] == NO_SLOT;
+            }
+
+            void StoreLoopDualCarries(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
+                const size_t df = cb.dualFramePacks_;
+                if (CanDirectForwardCarries(lb, cb, cb.dualGuards_)) {
+                    dual_.SetPackA();
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        LoadOperandInto(V(static_cast<int>(k)), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        vmovapd(ptr[rbx + k * PACK_BYTES], V(static_cast<int>(k)));
+                    dual_.SetPackB();
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        LoadOperandInto(V(static_cast<int>(k)), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        vmovapd(ptr[rbx + (df + k) * PACK_BYTES], V(static_cast<int>(k)));
+                    return;
+                }
+                const size_t nextBBase = forwardOnly_ ? (2 * df + lb.carries_) : (3 * df);
+                for (size_t k = 0; k < lb.carries_; ++k) {
+                    const Slot_ out = static_cast<Slot_>(lb.body_.outputs_[k]);
+                    dual_.SetPackA();
+                    LoadOperandInto(V(0), out, lb.body_, bPlan, NO_OPERAND, true);
+                    vmovapd(ptr[rbx + (2 * df + k) * PACK_BYTES], V(0));
+                    dual_.SetPackB();
+                    LoadOperandInto(V(1), out, lb.body_, bPlan, NO_OPERAND, true);
+                    vmovapd(ptr[rbx + (nextBBase + k) * PACK_BYTES], V(1));
+                }
+            }
+
+            void EmitLoopDualForwardStep(const LoopBody_& lb,
+                                         const Primals_& bPlan,
+                                         const CompiledBody_& cb,
+                                         Xbyak::Label* failRetA,
+                                         Xbyak::Label* failRetB) {
+                const size_t bFirst = lb.body_.Inputs();
+                for (const auto i : bPlan.path_) {
+                    const auto& node = lb.body_.nodes_[i - bFirst];
+                    if (CanUseDualMathStub(i, node, bPlan)) {
+                        EmitDualMathStub(i, node, lb.body_, bPlan);
+                        continue;
+                    }
+                    size_t noA = NO_OPERAND, noB = NO_OPERAND;
+                    dual_.SetPackA();
+                    Forward(i, node, lb.body_, bPlan, &noA, true);
+                    dual_.SetPackB();
+                    Forward(i, node, lb.body_, bPlan, &noB, true);
+                }
+                StoreLoopDualCarries(lb, bPlan, cb);
+                if (!cb.dualGuards_.Empty())
+                    EmitLoopDualStepGuards(cb, failRetA, failRetB);
+                AdvanceLoopDualForwardPtrs(lb, cb);
+            }
+
+            static bool HasPathFRegBeforeLoop(const Graph_& graph, const Primals_& plan) {
+                const size_t first = graph.Inputs();
+                size_t lastLoopPos = 0;
+                bool hasLoop = false;
+                for (size_t pos = 0; pos < plan.path_.size(); ++pos) {
+                    if (graph.nodes_[plan.path_[pos] - first].op_ == Op_::LOOP) {
+                        lastLoopPos = pos;
+                        hasLoop = true;
+                    }
+                }
+                if (!hasLoop)
+                    return false;
+                for (size_t pos = 0; pos < lastLoopPos; ++pos)
+                    if (plan.freg_[plan.path_[pos]] != Primals_::NO_REG)
+                        return true;
+                return false;
+            }
+
+            void EmitLoopFRegPrologue(bool saveFRegs) {
+                if (!saveFRegs)
+                    return;
+                for (int r = 6; r < NUM_VREGS; ++r)
+                    vmovupd(ptr[rsp + (r - 6) * PB], VReg(r));
+            }
+
+            void EmitLoopFRegEpilogue(bool saveFRegs) {
+                if (!saveFRegs)
+                    return;
+                for (int r = 6; r < NUM_VREGS; ++r)
+                    vmovupd(VReg(r), ptr[rsp + (r - 6) * PB]);
+            }
+
+            void EmitLoopDualForwardBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb, bool saveFRegs) {
+                Xbyak::Label fwdLoop, doneRet, failRetA, failRetB;
+                const int stackBytes = cb->needsOuter_ ? (LOOP_FWD_FLAG_OFF + 24) : (LOOP_FWD_FLAG_OFF + 8);
+                L(cb->dualFwdLabel_);
+                push(rbx);
+                push(rbp);
+                push(r12);
+                push(r13);
+                push(r14);
+                push(r15);
+                sub(rsp, stackBytes);
+                EmitLoopFRegPrologue(saveFRegs);
+                InitLoopForwardState(lb, *cb);
+                L(fwdLoop);
+                EmitLoopDualForwardStep(lb, bPlan, *cb, &failRetA, &failRetB);
+                if (cb->directStepIn_)
+                    dec(qword[rsp + LOOP_FWD_STEPIN_OFF]);
+                else
+                    dec(r15);
+                jnz(fwdLoop, T_NEAR);
+                xor_(eax, eax);
+
+                L(doneRet);
+                EmitLoopFRegEpilogue(saveFRegs);
+                add(rsp, stackBytes);
+                pop(r15);
+                pop(r14);
+                pop(r13);
+                pop(r12);
+                pop(rbp);
+                pop(rbx);
+                ret();
+
+                if (!cb->dualGuards_.Empty()) {
+                    L(failRetA);
+                    mov(eax, 1);
+                    jmp(doneRet, T_NEAR);
+                    L(failRetB);
+                    mov(eax, 2);
+                    jmp(doneRet, T_NEAR);
+                }
             }
 
             void EmitLoopForwardGather(size_t invariants, size_t stepInputs) {
@@ -4453,7 +5005,7 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitLoopForwardBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
+            void EmitLoopForwardBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb, bool saveFRegs) {
                 Xbyak::Label fwdLoop, doneRet, failRet;
                 const int stackBytes = cb->needsOuter_ ? (LOOP_FWD_FLAG_OFF + 24) : (LOOP_FWD_FLAG_OFF + 8);
                 L(cb->fwdLabel_);
@@ -4464,8 +5016,7 @@ namespace Dal::AAD::Jit {
                 push(r14);
                 push(r15);
                 sub(rsp, stackBytes);
-                for (int r = 6; r < NUM_VREGS; ++r)
-                    vmovupd(ptr[rsp + (r - 6) * PB], VReg(r));
+                EmitLoopFRegPrologue(saveFRegs);
                 InitLoopForwardState(lb, *cb);
 
                 L(fwdLoop);
@@ -4480,8 +5031,7 @@ namespace Dal::AAD::Jit {
                 xor_(eax, eax);
 
                 L(doneRet);
-                for (int r = 6; r < NUM_VREGS; ++r)
-                    vmovupd(VReg(r), ptr[rsp + (r - 6) * PB]);
+                EmitLoopFRegEpilogue(saveFRegs);
                 add(rsp, stackBytes);
                 pop(r15);
                 pop(r14);
@@ -4601,6 +5151,100 @@ namespace Dal::AAD::Jit {
                 InitLoopReverseState(lb, *cb);
                 L(revLoop);
                 EmitLoopReverseStep(lb, bPlan, cb);
+                if (cb->directStepIn_)
+                    dec(qword[rsp + LOOP_REV_STEPIN_OFF]);
+                else
+                    dec(r15);
+                jnz(revLoop, T_NEAR);
+                for (int r = 3; r < NUM_VREGS; ++r)
+                    vmovupd(VReg(r), ptr[rsp + (r - 3) * PB]);
+                add(rsp, stackBytes);
+                pop(r15);
+                pop(r14);
+                pop(r13);
+                pop(r12);
+                pop(rbp);
+                pop(rbx);
+                ret();
+            }
+
+            void EmitDualMultiReverse(const Graph_& graph, const Primals_& plan, size_t* maxAdjPacks) {
+                const size_t first = graph.Inputs();
+                const size_t slots = graph.Slots();
+                const size_t outCount = graph.OutputCount();
+                std::vector<std::vector<size_t>> seedsAt(slots);
+                for (size_t k = 0; k < outCount; ++k) {
+                    const size_t s = graph.OutputAt(k);
+                    seedsAt[s].push_back(k);
+                    if (s < graph.active_) {
+                        dual_.SetPackA();
+                        const auto adjA = AdjointSlot(static_cast<Slot_>(Scratch_::REGISTERS + s));
+                        vmovapd(V(0), SeedAddress(k));
+                        vaddpd(V(0), V(0), adjA);
+                        vmovapd(adjA, V(0));
+                        dual_.SetPackB();
+                        const auto adjB = AdjointSlot(static_cast<Slot_>(Scratch_::REGISTERS + s));
+                        vmovapd(V(1), SeedAddress(k));
+                        vaddpd(V(1), V(1), adjB);
+                        vmovapd(adjB, V(1));
+                    }
+                }
+                Scratch_ scratchA = Scratch_::Multi(graph, &plan, DUAL_REV_REGS);
+                Scratch_ scratchB = Scratch_::Multi(graph, &plan, DUAL_REV_REGS);
+                for (size_t i = slots; i-- > first;) {
+                    if (!plan.use_[i].reverse_)
+                        continue;
+                    const auto& node = graph.nodes_[i - first];
+                    dual_.SetPackA();
+                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratchA);
+                    ReverseNode(i, node, graph, plan, true, &scratchA);
+                    dual_.SetPackB();
+                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratchB);
+                    ReverseNode(i, node, graph, plan, true, &scratchB);
+                }
+                *maxAdjPacks = std::max(*maxAdjPacks, static_cast<size_t>(scratchA.count_));
+            }
+
+            void EmitLoopDualReverseStep(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                const size_t seedBase = carryBase + lb.carries_;
+                vxorpd(V(0), V(0), V(0));
+                for (size_t k = 0; k < lb.carries_; ++k) {
+                    vmovapd(ptr[rbp + (carryBase + k) * PACK_BYTES], V(0));
+                    vmovapd(ptr[rbp + (loopAdjStride_ + carryBase + k) * PACK_BYTES], V(0));
+                }
+                EmitDualMultiReverse(lb.body_, bPlan, &cb->dualAdjPacks_);
+                for (size_t k = 0; k < lb.carries_; ++k) {
+                    vmovapd(V(0), ptr[rbp + (carryBase + k) * PACK_BYTES]);
+                    vmovapd(ptr[rbp + (seedBase + k) * PACK_BYTES], V(0));
+                    vmovapd(V(1), ptr[rbp + (loopAdjStride_ + carryBase + k) * PACK_BYTES]);
+                    vmovapd(ptr[rbp + (loopAdjStride_ + seedBase + k) * PACK_BYTES], V(1));
+                }
+                sub(rbx, static_cast<std::int32_t>(2 * cb->dualFramePacks_ * PACK_BYTES));
+                if (lb.stepNormals_)
+                    sub(r12, static_cast<std::int32_t>(lb.stepNormals_ * PACK_BYTES));
+                if (lb.stepParams_)
+                    sub(r14, static_cast<std::int32_t>(lb.stepParams_ * sizeof(double)));
+                if (cb->directStepIn_)
+                    sub(r15, static_cast<std::int32_t>(lb.stepInputs_ * PACK_BYTES));
+            }
+
+            void EmitLoopDualReverseBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
+                Xbyak::Label revLoop;
+                const int stackBytes = cb->needsOuter_ ? (LOOP_REV_OUTER_OFF + 24) : (LOOP_REV_OUTER_OFF + 8);
+                L(cb->dualRevLabel_);
+                push(rbx);
+                push(rbp);
+                push(r12);
+                push(r13);
+                push(r14);
+                push(r15);
+                sub(rsp, stackBytes);
+                for (int r = 3; r < NUM_VREGS; ++r)
+                    vmovupd(ptr[rsp + (r - 3) * PB], VReg(r));
+                InitLoopReverseState(lb, *cb);
+                L(revLoop);
+                EmitLoopDualReverseStep(lb, bPlan, cb);
                 if (cb->directStepIn_)
                     dec(qword[rsp + LOOP_REV_STEPIN_OFF]);
                 else
@@ -5210,7 +5854,28 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitLoopBodies(const Graph_& graph, const std::vector<Primals_>& bodyPlans) {
+            void EmitOneDualLoopBody(const Graph_& graph, const LoopBody_& lb, const Primals_& dualPlan, CompiledBody_* cb, bool saveDualFRegs) {
+                const size_t reservedDualAdj = cb->dualAdjPacks_;
+                cb->dualAdjPacks_ = forwardOnly_ ? 0 : (lb.body_.active_ + lb.carries_);
+                dual_.active_ = true;
+                dual_.normBytes_ = graph.normals_ * PACK_BYTES;
+                dual_.loopFramePacks_ = cb->dualFramePacks_;
+                dual_.loopInvStride_ = loopInvStride_;
+                dual_.loopAdjStride_ = loopAdjStride_;
+                EmitLoopDualForwardBody(lb, dualPlan, cb, saveDualFRegs);
+                if (!forwardOnly_) {
+                    EmitLoopDualReverseBody(lb, dualPlan, cb);
+                    Admit(cb->dualAdjPacks_ <= reservedDualAdj, "JIT dual loop adjoint budget exceeded");
+                }
+                dual_ = DualLane_{};
+            }
+
+            void EmitLoopBodies(const Graph_& graph,
+                                const Primals_& outerPlan,
+                                const std::vector<Primals_>& bodyPlans,
+                                const std::vector<Primals_>& dualBodyPlans) {
+                const bool saveSingleFRegs = HasPathFRegBeforeLoop(graph, outerPlan);
+                const bool saveDualFRegs = useDualLoop_ && HasPathFRegBeforeLoop(graph, *dualPlan_);
                 for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
                     const auto& lb = *graph.loopBodies_[b];
                     auto& cb = compiledBodies_[b];
@@ -5223,11 +5888,13 @@ namespace Dal::AAD::Jit {
                     }
                     loopMode_ = {true,          lb.invariants_,    lb.stepInputs_,    lb.carries_,        lb.stepParams_,
                                  lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_,  bodyTableOffset_[b], cb.directStepIn_};
-                    EmitLoopForwardBody(lb, bodyPlans[b], &cb);
+                    EmitLoopForwardBody(lb, bodyPlans[b], &cb, saveSingleFRegs);
                     if (!forwardOnly_) {
                         EmitLoopReverseBody(lb, bodyPlans[b], &cb);
                         Admit(cb.adjPacks_ <= reservedAdj, "JIT loop adjoint budget exceeded");
                     }
+                    if (useDualLoop_)
+                        EmitOneDualLoopBody(graph, lb, dualBodyPlans[b], &cb, saveDualFRegs);
                     loopMode_ = {};
                 }
             }
@@ -5247,19 +5914,39 @@ namespace Dal::AAD::Jit {
                 stepU32Pool_.emplace_back(std::move(offsets), Xbyak::Label{});
             }
 
+            size_t LoopCallTapePacks(const LoopCall_& call, const CompiledBody_& cb) const {
+                const size_t single = forwardOnly_ ? (cb.framePacks_ + cb.carries_) : (call.steps_ * cb.framePacks_ + cb.carries_);
+                if (!useDualLoop_)
+                    return single;
+                const size_t dual = forwardOnly_ ? (2 * cb.dualFramePacks_ + 2 * cb.carries_) : ((call.steps_ + 1) * 2 * cb.dualFramePacks_);
+                return std::max(single, dual);
+            }
+
+            void RegisterLoopCallAux(size_t callIdx, const LoopCall_& call, const CompiledBody_& cb, const Primals_& plan) {
+                if (!call.stepParams_.empty()) {
+                    callParamIndex_[callIdx] = stepParamPool_.size();
+                    stepParamPool_.emplace_back(call.stepParams_, Xbyak::Label{});
+                }
+                if (!cb.directStepIn_)
+                    RegisterLoopStepInputs(callIdx, call, plan);
+            }
+
             size_t PlanLoopWorkspace(const Graph_& graph, const Primals_& plan, size_t basePacks) {
                 if (graph.loopCalls_.empty())
                     return basePacks;
                 size_t maxInv = 0, maxAdj = 0;
                 for (const auto& cb : compiledBodies_) {
                     maxInv = std::max(maxInv, cb.invariants_ + cb.stepInputs_);
-                    maxAdj = std::max(maxAdj, cb.adjPacks_);
+                    maxAdj = std::max(maxAdj, std::max(cb.adjPacks_, cb.dualAdjPacks_));
                 }
+                loopInvStride_ = maxInv;
+                loopAdjStride_ = maxAdj;
+                const size_t mul = useDualLoop_ ? 2 : 1;
                 loopFailOffset_ = basePacks;
                 loopDiscardOffset_ = loopFailOffset_ + 3;
                 loopInvOffset_ = loopDiscardOffset_ + 1;
-                loopAdjOffset_ = loopInvOffset_ + maxInv;
-                size_t cursor = loopAdjOffset_ + maxAdj;
+                loopAdjOffset_ = loopInvOffset_ + mul * maxInv;
+                size_t cursor = loopAdjOffset_ + mul * maxAdj;
                 const size_t nCalls = graph.loopCalls_.size();
                 loopCarrySeedOffset_.resize(nCalls);
                 loopTapeOffset_.resize(nCalls);
@@ -5270,17 +5957,12 @@ namespace Dal::AAD::Jit {
                     const auto& cb = compiledBodies_[call.bodyId_];
                     loopCarrySeedOffset_[c] = cursor;
                     if (!forwardOnly_)
-                        cursor += cb.carries_;
+                        cursor += mul * cb.carries_;
                     loopTapeOffset_[c] = cursor;
-                    const size_t tapePacks = forwardOnly_ ? (cb.framePacks_ + cb.carries_) : (call.steps_ * cb.framePacks_ + cb.carries_);
+                    const size_t tapePacks = LoopCallTapePacks(call, cb);
                     Admit(cursor + tapePacks <= (size_t{1} << 25), "JIT workspace offset limit");
                     cursor += tapePacks;
-                    if (!call.stepParams_.empty()) {
-                        callParamIndex_[c] = stepParamPool_.size();
-                        stepParamPool_.emplace_back(call.stepParams_, Xbyak::Label{});
-                    }
-                    if (!cb.directStepIn_)
-                        RegisterLoopStepInputs(c, call, plan);
+                    RegisterLoopCallAux(c, call, cb, plan);
                 }
                 return cursor;
             }
@@ -5532,10 +6214,52 @@ namespace Dal::AAD::Jit {
                     vmovapd(NodePrimalAddress(plan.address_[output]), V(1));
             }
 
-            void EmitDualBatchForward(const Graph_& graph, const Primals_& plan) {
+            void ForwardDualLoop(
+                const Node_& node, const Graph_& graph, const Primals_& plan, Xbyak::Label* dualFailA, Xbyak::Label* dualFailB) {
+                const size_t bodyId = node.left_;
+                const size_t callId = node.right_;
+                const auto& loopCall = graph.loopCalls_[callId];
+                const auto& cb = compiledBodies_[bodyId];
+                const size_t tapeOffset = loopTapeOffset_[callId];
+                for (size_t j = 0; j < loopCall.invariants_.size(); ++j) {
+                    const Slot_ inv = static_cast<Slot_>(loopCall.invariants_[j]);
+                    dual_.SetPackA();
+                    LoadOperandInto(V(0), inv, graph, plan, NO_OPERAND, true);
+                    vmovapd(Address(loopInvOffset_ + j), V(0));
+                    dual_.SetPackB();
+                    LoadOperandInto(V(1), inv, graph, plan, NO_OPERAND, true);
+                    vmovapd(Address(loopInvOffset_ + loopInvStride_ + j), V(1));
+                }
+                for (size_t k = 0; k < loopCall.initCarries_.size(); ++k) {
+                    const Slot_ init = static_cast<Slot_>(loopCall.initCarries_[k]);
+                    dual_.SetPackA();
+                    LoadOperandInto(V(0), init, graph, plan, NO_OPERAND, true);
+                    vmovapd(Address(tapeOffset + k), V(0));
+                    dual_.SetPackB();
+                    LoadOperandInto(V(1), init, graph, plan, NO_OPERAND, true);
+                    vmovapd(Address(tapeOffset + cb.dualFramePacks_ + k), V(1));
+                }
+                BindLoopForwardArgs(callId, loopCall, cb, graph, true, dualFailA, r15);
+                call(cb.dualFwdLabel_);
+                if (dualFailA) {
+                    cmp(eax, 1);
+                    je(*dualFailA, T_NEAR);
+                    cmp(eax, 2);
+                    je(*dualFailB, T_NEAR);
+                }
+            }
+
+            void EmitDualBatchForward(
+                const Graph_& graph, const Primals_& plan, Xbyak::Label* dualFailA = nullptr, Xbyak::Label* dualFailB = nullptr) {
+                if (useDualLoop_)
+                    ZeroLoopFailMasks();
                 const auto first = graph.Inputs();
                 for (const auto i : plan.path_) {
                     const auto& node = graph.nodes_[i - first];
+                    if (node.op_ == Op_::LOOP) {
+                        ForwardDualLoop(node, graph, plan, dualFailA, dualFailB);
+                        continue;
+                    }
                     if (fma_ && (node.op_ == Op_::EXP || node.op_ == Op_::LOG) && plan.fusedMul_[i] == NO_SLOT) {
                         EmitDualMathStub(i, node, graph, plan);
                         continue;
@@ -5582,18 +6306,87 @@ namespace Dal::AAD::Jit {
                 }
             }
 
+            void PrepareDualLoopReverseSeeds(
+                size_t callId, const LoopCall_& loopCall, const CompiledBody_& cb, const Graph_& graph, const Primals_& plan) {
+                vxorpd(V(1), V(1), V(1));
+                for (size_t j = 0; j < loopCall.invariants_.size(); ++j) {
+                    const Slot_ inv = static_cast<Slot_>(loopCall.invariants_[j]);
+                    dual_.SetPackA();
+                    LoadPrimal(V(0), inv, graph, plan, true);
+                    vmovapd(Address(loopInvOffset_ + j), V(0));
+                    vmovapd(Address(loopAdjOffset_ + j), V(1));
+                    dual_.SetPackB();
+                    LoadPrimal(V(0), inv, graph, plan, true);
+                    vmovapd(Address(loopInvOffset_ + loopInvStride_ + j), V(0));
+                    vmovapd(Address(loopAdjOffset_ + loopAdjStride_ + j), V(1));
+                }
+                for (size_t k = 0; k < cb.carries_; ++k) {
+                    const size_t outSlot = loopCall.outSlots_[k];
+                    const bool live = outSlot != NO_OPERAND && plan.use_[outSlot].reverse_;
+                    if (live)
+                        vmovapd(V(0), Address(loopCarrySeedOffset_[callId] + k));
+                    vmovapd(Address(loopAdjOffset_ + cb.bodyActive_ + k), live ? V(0) : V(1));
+                    if (live)
+                        vmovapd(V(0), Address(loopCarrySeedOffset_[callId] + cb.carries_ + k));
+                    vmovapd(Address(loopAdjOffset_ + loopAdjStride_ + cb.bodyActive_ + k), live ? V(0) : V(1));
+                }
+            }
+
+            void AccumulateDualLoopOutputs(const std::vector<size_t>& slots,
+                                           size_t adjBase,
+                                           const Graph_& graph,
+                                           const Primals_& plan,
+                                           Scratch_* scratchA,
+                                           Scratch_* scratchB) {
+                for (size_t k = 0; k < slots.size(); ++k) {
+                    const Slot_ target = static_cast<Slot_>(slots[k]);
+                    dual_.SetPackA();
+                    AccumulateFromSlot(target, adjBase + k, graph, plan, scratchA);
+                    dual_.SetPackB();
+                    AccumulateFromSlot(target, adjBase + loopAdjStride_ + k, graph, plan, scratchB);
+                }
+            }
+
+            void ReverseDualLoop(const Node_& node,
+                                 const Graph_& graph,
+                                 const Primals_& plan,
+                                 Scratch_* scratchA,
+                                 Scratch_* scratchB) {
+                const size_t bodyId = node.left_;
+                const size_t callId = node.right_;
+                const auto& loopCall = graph.loopCalls_[callId];
+                const auto& cb = compiledBodies_[bodyId];
+                PrepareDualLoopReverseSeeds(callId, loopCall, cb, graph, plan);
+                const size_t last = loopCall.steps_ - 1;
+                const size_t lastTape = loopTapeOffset_[callId] + last * 2 * cb.dualFramePacks_;
+                lea(rdi, ptr[rbx + lastTape * PACK_BYTES]);
+                lea(rdx, ptr[rbx + loopInvOffset_ * PACK_BYTES]);
+                mov(r8, loopCall.steps_);
+                lea(r9, ptr[rbx + loopAdjOffset_ * PACK_BYTES]);
+                BindLoopReverseStepArgs(callId, NO_OPERAND, last, loopCall, cb, graph, true);
+                call(cb.dualRevLabel_);
+                AccumulateDualLoopOutputs(loopCall.initCarries_, loopAdjOffset_ + cb.bodyActive_, graph, plan, scratchA, scratchB);
+                AccumulateDualLoopOutputs(loopCall.invariants_, loopAdjOffset_, graph, plan, scratchA, scratchB);
+            }
+
             void EmitDualReverse(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
                 const auto first = graph.Inputs();
-                Scratch_ scratchA(graph, raw.Seed(), true, &plan, DUAL_REV_REGS);
-                Scratch_ scratchB(graph, raw.Seed(), true, &plan, DUAL_REV_REGS);
+                Scratch_ scratchA(graph, raw.Seed(), true, &plan, DUAL_REV_REGS, true);
+                Scratch_ scratchB(graph, raw.Seed(), true, &plan, DUAL_REV_REGS, true);
                 for (size_t i = graph.Slots(); i-- > first;) {
                     if (!plan.use_[i].reverse_)
                         continue;
+                    const auto& node = graph.nodes_[i - first];
+                    if (node.op_ == Op_::LOOP) {
+                        ReverseDualLoop(node, graph, plan, &scratchA, &scratchB);
+                        continue;
+                    }
                     dual_.SetPackA();
-                    ReverseSingle(i, graph.nodes_[i - first], graph, plan, &scratchA);
+                    ReverseSingle(i, node, graph, plan, &scratchA);
                     dual_.SetPackB();
-                    ReverseSingle(i, graph.nodes_[i - first], graph, plan, &scratchB);
+                    ReverseSingle(i, node, graph, plan, &scratchB);
                 }
+                Admit(scratchB.count_ <= dualFramePacks_ - dualAdjOff_, "JIT dual reverse frame overflow");
                 workspacePacks_ = std::max(workspacePacks_, primalPacks_ + scratchA.count_);
             }
 
@@ -5609,7 +6402,7 @@ namespace Dal::AAD::Jit {
                 dual_.packBAdjOff_ = 0;
                 dual_.rootSeed_ = NO_OPERAND;
                 L(dualLoop);
-                EmitDualBatchForward(graph, *dualPlan_);
+                EmitDualBatchForward(graph, *dualPlan_, &dualFailA, &dualFailB);
                 EmitDualGuardsAndPayoff(graph, *dualPlan_, &dualFailA, &dualFailB);
                 if (graph.normals_)
                     add(r12, static_cast<std::int32_t>(2 * graph.normals_ * PACK_BYTES));
@@ -5753,7 +6546,7 @@ namespace Dal::AAD::Jit {
                 dual_.packBAdjOff_ = dualAdjOff_;
                 dual_.rootSeed_ = raw.Seed();
                 L(dualLoop);
-                EmitDualBatchForward(graph, *dualPlan_);
+                EmitDualBatchForward(graph, *dualPlan_, &dualFailA, &dualFailB);
                 test(r15, r15);
                 jz(dualSkipGuards, T_NEAR);
                 EmitDualGuardsAndPayoff(graph, *dualPlan_, &dualFailA, &dualFailB);
@@ -5830,29 +6623,116 @@ namespace Dal::AAD::Jit {
                 return !plan.path_.empty() && plan.path_.size() <= MAX_DUAL_PATH_NODES && CountDualMathStubs(graph, plan) >= 3;
             }
 
-            void InitDualPackPlan(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
-                if (!EligibleForDualPack(raw, graph, plan))
-                    return;
+            [[nodiscard]] bool AllLoopBodiesDualEligible() const {
+                for (const auto& cb : compiledBodies_)
+                    if (cb.stepInputs_ > 0 && !cb.directStepIn_)
+                        return false;
+                return true;
+            }
+
+            [[nodiscard]] bool EligibleForDualLoopPack(const Graph_& raw, const Graph_& graph) const {
+                const bool okHeader = fma_ && !graph.loopCalls_.empty() && graph.tables_.empty();
+                if (!okHeader || raw.IsMultiOutput() || graph.root_ < graph.active_ || !AllLoopBodiesDualEligible())
+                    return false;
+                size_t totalSteps = 0;
+                for (const auto& call : graph.loopCalls_)
+                    totalSteps += call.steps_;
+                return totalSteps >= 4;
+            }
+
+            [[nodiscard]] bool DualBodyMeetsBudget(const LoopBody_& lb,
+                                                   const CompiledBody_& cb,
+                                                   const Primals_& singlePlan,
+                                                   const Primals_& dualPlan) const {
+                const size_t maxNodes = AVX512_ ? 96U : 40U;
+                if (lb.body_.nodes_.size() > maxNodes || dualPlan.spills_ > singlePlan.spills_)
+                    return false;
+                if (forwardOnly_ || AVX512_)
+                    return true;
+                if (!cb.dualGuards_.degrees_.empty())
+                    return false;
+                const Scratch_ singleRev = Scratch_::Multi(lb.body_, &singlePlan, REV_REGS);
+                const Scratch_ dualRev = Scratch_::Multi(lb.body_, &dualPlan, DUAL_REV_REGS);
+                return dualRev.plannedSpills_ <= singleRev.plannedSpills_;
+            }
+
+            bool PlanDualLoopBodies(const Graph_& graph,
+                                    const std::vector<Primals_>& bodyPlans,
+                                    std::vector<Primals_>* dualBodyPlans) {
+                dualBodyPlans->reserve(graph.loopBodies_.size());
+                size_t totalMath = 0;
+                for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
+                    const auto& lb = *graph.loopBodies_[b];
+                    auto& cb = compiledBodies_[b];
+                    cb.dualGuards_ = lb.body_.guards_;
+                    dualBodyPlans->emplace_back(lb.body_, &cb.dualGuards_, true, forwardOnly_, fma_, DUAL_FREG_COUNT, false, false);
+                    if (!DualBodyMeetsBudget(lb, cb, bodyPlans[b], dualBodyPlans->back()))
+                        return false;
+                    totalMath += CountDualMathStubs(lb.body_, dualBodyPlans->back());
+                    cb.dualFramePacks_ = lb.carries_ + (dualBodyPlans->back().count_ - lb.body_.Inputs());
+                    cb.dualAdjPacks_ = forwardOnly_ ? 0 : (lb.body_.Slots() + lb.carries_);
+                }
+                if (totalMath == 0)
+                    return false;
+                size_t estTape = 0;
+                for (const auto& call : graph.loopCalls_) {
+                    const auto& cb = compiledBodies_[call.bodyId_];
+                    estTape += forwardOnly_ ? (2 * cb.dualFramePacks_ + 2 * cb.carries_) : ((call.steps_ + 1) * 2 * cb.dualFramePacks_);
+                }
+                const size_t maxTapeBytes = AVX512_ ? (1024U * 1024U) : (192U * 1024U);
+                return estTape * PACK_BYTES <= maxTapeBytes;
+            }
+
+            bool CheckDualReverseBudget(const Graph_& raw, const Graph_& graph, const Primals_& plan, const Primals_& dp, size_t* adjPacks) const {
+                if (forwardOnly_)
+                    return true;
+                const Scratch_ singleChk(graph, raw.Seed(), true, &plan, REV_REGS, true);
+                const Scratch_ dualChk(graph, raw.Seed(), true, &dp, DUAL_REV_REGS, true);
+                if (dualChk.plannedSpills_ > singleChk.plannedSpills_ + 2)
+                    return false;
+                *adjPacks = dualChk.peakCount_;
+                return true;
+            }
+
+            bool CommitDualPackPlan(const Graph_& raw,
+                                    const Graph_& graph,
+                                    const Primals_& plan,
+                                    bool loopOk,
+                                    std::vector<Primals_>* dualBodyPlans) {
                 Guards_ dg = graph.guards_;
                 auto dp = std::make_unique<Primals_>(graph, &dg, false, forwardOnly_, fma_, DUAL_FREG_COUNT, false, true);
-                if (dp->spills_ > plan.spills_)
-                    return;
-                const size_t pathPrimals = dp->count_ - dp->marketEnd_;
                 size_t adjPacks = 0;
-                if (!forwardOnly_) {
-                    const Scratch_ singleChk(graph, raw.Seed(), true, &plan);
-                    const Scratch_ dualChk(graph, raw.Seed(), true, dp.get(), DUAL_REV_REGS);
-                    if (dualChk.plannedSpills_ > singleChk.plannedSpills_ + 2)
-                        return;
-                    adjPacks = dualChk.peakCount_;
-                }
+                const size_t pathPrimals = dp->count_ - dp->marketEnd_;
+                const size_t maxExtraSpills = loopOk ? 2U : 0U;
+                if (dp->spills_ > plan.spills_ + maxExtraSpills || !CheckDualReverseBudget(raw, graph, plan, *dp, &adjPacks))
+                    return false;
                 if ((pathPrimals + adjPacks + 2) * PACK_BYTES > MAX_DUAL_FRAME_BYTES)
-                    return;
+                    return false;
                 dualGuards_ = std::move(dg);
                 dualPlan_ = std::move(dp);
                 dualAdjOff_ = pathPrimals;
                 dualFramePacks_ = pathPrimals + adjPacks;
                 useDualPack_ = true;
+                useDualLoop_ = loopOk;
+                (void)dualBodyPlans;
+                return true;
+            }
+
+            void InitDualPackPlan(const Graph_& raw,
+                                  const Graph_& graph,
+                                  const Primals_& plan,
+                                  const std::vector<Primals_>& bodyPlans,
+                                  std::vector<Primals_>* dualBodyPlans) {
+                const bool flatOk = EligibleForDualPack(raw, graph, plan);
+                const bool loopOk = !flatOk && EligibleForDualLoopPack(raw, graph);
+                if (!flatOk && !loopOk)
+                    return;
+                if (loopOk && !PlanDualLoopBodies(graph, bodyPlans, dualBodyPlans)) {
+                    dualBodyPlans->clear();
+                    return;
+                }
+                if (!CommitDualPackPlan(raw, graph, plan, loopOk, dualBodyPlans))
+                    dualBodyPlans->clear();
             }
 
             template <class E_, class B_, class FB_>
@@ -5876,17 +6756,18 @@ namespace Dal::AAD::Jit {
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
                 const Primals_ plan(graph, &guards_, false, forwardOnly_, fma_, FREG_COUNT);
-                InitDualPackPlan(raw, graph, plan);
+                std::vector<Primals_> bodyPlans;
+                std::vector<Primals_> dualBodyPlans;
+                PlanLoopBodies(graph, &bodyPlans);
+                InitDualPackPlan(raw, graph, plan, bodyPlans, &dualBodyPlans);
                 forwardSpills_ += plan.spills_;
                 activeInputs_ = graph.active_;
                 passiveParams_ = graph.passiveParams_;
                 passiveOffset_ = useDualPack_ ? std::max(plan.count_, dualPlan_->count_) : plan.count_;
                 InitLookupTables(graph);
                 EmitPrepareEntry(graph, plan);
-                std::vector<Primals_> bodyPlans;
-                PlanLoopBodies(graph, &bodyPlans);
                 primalPacks_ = PlanLoopWorkspace(graph, plan, passiveOffset_ + passiveParams_);
-                EmitLoopBodies(graph, bodyPlans);
+                EmitLoopBodies(graph, plan, bodyPlans, dualBodyPlans);
                 for (auto& rt : lookupTables_)
                     rt.adjBaseSlot_ = primalPacks_ + rt.baseSlot_;
                 const size_t outCount = graph.OutputCount();
