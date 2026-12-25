@@ -15,6 +15,7 @@
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/ycimp.hpp>
 #include <dal/curve/ycpwlf.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/storage/_repository.hpp>
@@ -1057,4 +1058,28 @@ TEST(XccyBasisJacobianTest, TestInstrumentConstructionRejectsNonFiniteMarketRate
             ASSERT_NE(std::string(exception.what()).find("requires a finite market rate"), std::string::npos) << exception.what();
         }
     }
+}
+
+TEST(XccyBasisJacobianTest, TestCompiledJitMatchesAadetAndUsesJitSweeps) {
+    const auto fixture = MakeFixture();
+    CrossCurrencyCalibrationOptions_ options;
+    options.computeForwardJacobian_ = true;
+
+    const auto aadetResult = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return CalibrateCrossCurrencyMarket(fixture.spec_, options);
+    }();
+
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jitResult = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return CalibrateCrossCurrencyMarket(fixture.spec_, options);
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_EQ(jitResult.diagnostics_.jacobian_.Rows(), aadetResult.diagnostics_.jacobian_.Rows());
+    ASSERT_EQ(jitResult.diagnostics_.jacobian_.Cols(), aadetResult.diagnostics_.jacobian_.Cols());
+    for (int r = 0; r < jitResult.diagnostics_.jacobian_.Rows(); ++r)
+        for (int c = 0; c < jitResult.diagnostics_.jacobian_.Cols(); ++c)
+            ASSERT_NEAR(jitResult.diagnostics_.jacobian_(r, c), aadetResult.diagnostics_.jacobian_(r, c), 1.0e-10);
 }

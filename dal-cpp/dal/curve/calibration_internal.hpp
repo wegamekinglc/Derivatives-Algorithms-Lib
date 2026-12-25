@@ -1,10 +1,15 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <dal/curve/aadjacobian.hpp>
 #include <dal/curve/calibration.hpp>
@@ -12,6 +17,8 @@
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/tapeguard.hpp>
 #include <dal/curve/ycinstrument.hpp>
+#include <dal/math/aad/detail/tapejit.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/matrix/banded.hpp>
 #include <dal/math/matrix/matrixs.hpp>
 #include <dal/math/optimization/underdetermined.hpp>
@@ -417,6 +424,182 @@ namespace Dal {
         guard.Close();
         return result;
     }
+
+    // Recording-only memoizing wrapper for Tape::DiscountCurve_<RecordNumber_>.
+    // Deduplicates repeated (from, to) discount queries across instruments during a single
+    // RecordScope_ pass so the recorded JIT graph and emitted code stay compact.
+    class MemoizedRecordDiscountCurve_ final : public Tape::DiscountCurve_<AAD::Jit::RecordNumber_> {
+        std::unique_ptr<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>> inner_;
+        std::unique_ptr<std::unordered_map<uint64_t, AAD::Jit::RecordNumber_>> cache_;
+        Date_ anchor_;
+
+        static uint64_t Key(const Date_& from, const Date_& to) noexcept {
+            return (static_cast<uint64_t>(static_cast<uint32_t>(Date::ToExcel(from))) << 32) | static_cast<uint32_t>(Date::ToExcel(to));
+        }
+
+        std::optional<AAD::Jit::RecordNumber_> TryCachedRatio(const Date_& from, const Date_& to) const {
+            if (!anchor_.IsValid() || from == anchor_)
+                return std::nullopt;
+            const auto itFrom = cache_->find(Key(anchor_, from));
+            const auto itTo = cache_->find(Key(anchor_, to));
+            if (itFrom == cache_->end() || itTo == cache_->end())
+                return std::nullopt;
+            return itTo->second / itFrom->second;
+        }
+
+    public:
+        MemoizedRecordDiscountCurve_(std::unique_ptr<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>> inner, const Date_& anchor)
+            : Tape::DiscountCurve_<AAD::Jit::RecordNumber_>(inner->name_, inner->ccy_.String()), inner_(std::move(inner)),
+              cache_(std::make_unique<std::unordered_map<uint64_t, AAD::Jit::RecordNumber_>>()), anchor_(anchor) {}
+
+        AAD::Jit::RecordNumber_ operator()(const Date_& from, const Date_& to) const override {
+            if (from == to)
+                return AAD::Jit::RecordNumber_(1.0);
+            const uint64_t key = Key(from, to);
+            if (const auto it = cache_->find(key); it != cache_->end())
+                return it->second;
+            const auto ratio = TryCachedRatio(from, to);
+            const AAD::Jit::RecordNumber_ value = ratio ? *ratio : (*inner_)(from, to);
+            cache_->emplace(key, value);
+            return value;
+        }
+
+        void Poll(Vector_<const YCComponent_*>* all) const override { inner_->Poll(all); }
+        void Poll(std::map<const YCComponent_*, Handle_<YCComponent_>>* all) const override { inner_->Poll(all); }
+        [[nodiscard]] std::unique_ptr<YCComponent_> Clone(const String_& newName, const substitutions_t& baseChanges) const override {
+            return inner_->Clone(newName, baseChanges);
+        }
+        void Write(Archive::Store_& dst) const override { inner_->Write(dst); }
+    };
+
+    // Reusable compiled multi-output SIMD kernel for iterative curve calibrators.
+    class CompiledResidualKernel_ {
+        AAD::Jit::Kernel_ kernel_;
+        size_t nParams_ = 0;
+        size_t nResiduals_ = 0;
+
+        CompiledResidualKernel_(AAD::Jit::Kernel_ kernel, size_t nParams, size_t nResiduals)
+            : kernel_(std::move(kernel)), nParams_(nParams), nResiduals_(nResiduals) {}
+
+        template <class PackT_> static std::vector<PackT_>& Workspace(size_t packs) {
+            thread_local std::vector<PackT_> ws;
+            if (ws.size() < packs)
+                ws.resize(packs);
+            return ws;
+        }
+
+        static bool AllFiniteInput(const Vector_<>& x) {
+            return std::all_of(x.begin(), x.end(), [](double v) { return std::isfinite(v); });
+        }
+
+        template <class PackT_> bool RunForward(const Vector_<>& x, std::vector<PackT_>* ws) const {
+            if (x.size() != nParams_ || !AllFiniteInput(x))
+                return false;
+            for (size_t i = 0; i < nParams_; ++i)
+                (*ws)[i].fill(x[i]);
+            kernel_.Prepare(ws->data());
+            kernel_.Forward(ws->data());
+            for (size_t r = 0; r < nResiduals_; ++r)
+                if (!std::isfinite((*ws)[kernel_.outputs_[r]][0]))
+                    return false;
+            return true;
+        }
+
+        template <class PackT_> bool EvalResidualsTyped(const Vector_<>& x, Vector_<>* out) const {
+            auto& ws = Workspace<PackT_>(kernel_.workspacePacks_);
+            if (!RunForward(x, &ws))
+                return false;
+            out->Resize(nResiduals_);
+            for (size_t r = 0; r < nResiduals_; ++r)
+                (*out)[r] = ws[kernel_.outputs_[r]][0];
+            return true;
+        }
+
+        template <class PackT_>
+        bool CopyBatchRows(const std::vector<PackT_>& ws, size_t row, size_t lanes, Matrix_<>* jac) const {
+            for (size_t col = 0; col < nParams_; ++col) {
+                const auto& grad = ws[kernel_.primalPacks_ + col];
+                for (size_t lane = 0; lane < lanes; ++lane) {
+                    const double v = grad[lane];
+                    if (!std::isfinite(v))
+                        return false;
+                    (*jac)(static_cast<int>(row + lane), static_cast<int>(col)) = v;
+                }
+            }
+            return true;
+        }
+
+        template <class PackT_> bool EvalJacobianTyped(const Vector_<>& x, Matrix_<>* jac) const {
+            auto& ws = Workspace<PackT_>(kernel_.workspacePacks_);
+            if (!RunForward(x, &ws))
+                return false;
+            jac->Resize(static_cast<int>(nResiduals_), static_cast<int>(nParams_));
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            for (size_t row = 0; row < nResiduals_; row += LANES) {
+                const size_t lanes = std::min(LANES, nResiduals_ - row);
+                kernel_.ClearSeeds(ws.data());
+                for (size_t lane = 0; lane < lanes; ++lane)
+                    ws[kernel_.outputSeeds_[row + lane]][lane] = 1.0;
+                kernel_.ClearAdjoints(ws.data());
+                kernel_.Reverse(ws.data());
+                AAD::Jit::CountSweep(true);
+                if (!CopyBatchRows(ws, row, lanes, jac))
+                    return false;
+            }
+            return true;
+        }
+
+        template <class ComputeResiduals_>
+        static std::optional<CompiledResidualKernel_> CompileRecordedScope(const Vector_<>& probe, ComputeResiduals_&& computeResiduals) {
+            const auto start = std::chrono::steady_clock::now();
+            AAD::Jit::RecordScope_ scope;
+            Vector_<AAD::Jit::RecordNumber_> active(probe.size());
+            for (size_t i = 0; i < probe.size(); ++i)
+                active[i] = scope.MarkInput(probe[i]);
+            const Vector_<AAD::Jit::RecordNumber_> residuals = computeResiduals(active);
+            if (residuals.empty())
+                return std::nullopt;
+            for (const auto& r : residuals)
+                scope.MarkOutput(r);
+            auto kernel = scope.CompileWide();
+            if (!kernel.cacheHit_)
+                AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+            return CompiledResidualKernel_(std::move(kernel), probe.size(), residuals.size());
+        }
+
+    public:
+        template <class ComputeResiduals_>
+        static std::optional<CompiledResidualKernel_> TryCompile(const Vector_<>& probe, ComputeResiduals_&& computeResiduals) {
+            if (!AAD::CaptureEngine().jit_ || !AAD::Jit::Available() || probe.empty())
+                return std::nullopt;
+            try {
+                return CompileRecordedScope(probe, std::forward<ComputeResiduals_>(computeResiduals));
+            } catch (const AAD::Jit::Unsupported_&) {
+                return std::nullopt;
+            } catch (const Exception_&) {
+                return std::nullopt;
+            }
+        }
+
+        [[nodiscard]] bool TryEvalResiduals(const Vector_<>& x, Vector_<>* out) const {
+            if (!AAD::CaptureEngine().jit_)
+                return false;
+            return kernel_.lanes_ == 8 ? EvalResidualsTyped<AAD::Jit::Pack512_>(x, out) : EvalResidualsTyped<AAD::Jit::Pack_>(x, out);
+        }
+
+        [[nodiscard]] bool TryEvalJacobianMatrix(const Vector_<>& x, Matrix_<>* jac) const {
+            if (!AAD::CaptureEngine().jit_)
+                return false;
+            return kernel_.lanes_ == 8 ? EvalJacobianTyped<AAD::Jit::Pack512_>(x, jac) : EvalJacobianTyped<AAD::Jit::Pack_>(x, jac);
+        }
+
+        [[nodiscard]] std::unique_ptr<XCurveJacobian_> TryEvalJacobian(const Vector_<>& x) const {
+            Matrix_<> jac;
+            if (!TryEvalJacobianMatrix(x, &jac))
+                return nullptr;
+            return std::make_unique<XCurveJacobian_>(std::move(jac));
+        }
+    };
 
     // Resolve the coupon-months count for a single-period instrument's day-count context.
     // Forecasts off a projection curve use the curve's tenor; everything else uses CouponMonths.
