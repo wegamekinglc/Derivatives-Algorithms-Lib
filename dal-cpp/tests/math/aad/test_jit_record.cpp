@@ -1785,3 +1785,199 @@ TEST(JitRecordTest, TestRecordScopeCompileWideAndAvx512TangentJacobianCodegen) {
     if (Jit::Avx512Available())
         ASSERT_NO_FATAL_FAILURE(VerifyAvx512EightRowJacobian(wide));
 }
+
+namespace {
+    size_t CountEvexBroadcast512(const std::uint8_t* code, size_t size) {
+        size_t count = 0;
+        for (size_t i = 0; code && i + 3 < size; ++i)
+            if (code[i] == 0x62 && (code[i + 2] & 0x84) == 0x84 && (code[i + 3] & 0x70) == 0x50)
+                ++count;
+        return count;
+    }
+
+    Jit::Graph_ BuildRedundantActivePathGraph(bool shared) {
+        Jit::Graph_ g{2, 1};
+        const auto x = g.Input(0), y = g.Input(1), z = g.Input(2);
+        const auto makeU = [&] { return Jit::Exp(x * z + y); };
+        const auto u0 = makeU();
+        const auto u1 = shared ? u0 : makeU();
+        const auto u2 = shared ? u0 : makeU();
+        const auto u3 = shared ? u0 : makeU();
+        g.root_ = (u0 * u1 + u2 / (u3 + 1.0) + Jit::Max(u1, g.Literal(0.5)) + (shared ? u0 : makeU())).slot_;
+        return g;
+    }
+
+    Jit::Graph_ BuildRepeatedLookup2DGraph(const std::vector<double>& xs, const std::vector<double>& ts, bool duplicate) {
+        const size_t nVals = xs.size() * ts.size();
+        Jit::Graph_ g{1 + nVals, 1};
+        const size_t tid = Jit::AddTable2D(&g, {1, xs.size(), ts.size(), xs, ts});
+        const auto arg = g.Input(0) + g.Input(1 + nVals) * 0.2;
+        const auto lu1 = Jit::Lookup2D(arg, g.Literal(0.65), tid);
+        const auto lu2 = duplicate ? Jit::Lookup2D(g.Input(0) + g.Input(1 + nVals) * 0.2, g.Literal(0.65), tid) : lu1;
+        g.root_ = (lu1 + lu2).slot_;
+        return g;
+    }
+
+    Jit::Graph_ BuildPowSimplifyGraph(bool dynamicExp) {
+        Jit::Graph_ g{2, 1};
+        const auto x = g.Input(0), y = g.Input(1), z = g.Input(2);
+        const auto a = Jit::Exp(x * 0.1 + z * 0.05) + 0.5;
+        const auto powTerm = [&](double p) {
+            return dynamicExp ? Jit::Pow(a, y * 0.0 + p) : Jit::Pow(a, g.Literal(p));
+        };
+        const auto pTerms = powTerm(0.5) + powTerm(1.0) + powTerm(2.0) + powTerm(3.0) + powTerm(4.0) +
+                            powTerm(-0.5) + powTerm(-1.0) + powTerm(-2.0) + Jit::Pow(Jit::Abs(x) + 1.0, g.Literal(0.0));
+        const auto algTerms = (g.Literal(0.0) - x) + (g.Literal(-1.0) * y) + (y * g.Literal(-1.0)) +
+                              (-(-x)) + Jit::Abs(Jit::Abs(x - 1.0)) + Jit::Abs(-(y - 0.5));
+        g.root_ = (pTerms + algTerms).slot_;
+        return g;
+    }
+
+    void VerifyPowSimplifyLane(size_t lane, double x, double y, double z, double actualVal, const Jit::Pack_* adjoints) {
+        const auto ref = EvalWithAad({x, y}, [&](const std::vector<AAD::Number_>& in) -> AAD::Number_ {
+            const auto a = Dal::exp(in[0] * 0.1 + z * 0.05) + 0.5;
+            const auto pTerms = Dal::pow(a, 0.5) + Dal::pow(a, 1.0) + Dal::pow(a, 2.0) + Dal::pow(a, 3.0) + Dal::pow(a, 4.0) +
+                                Dal::pow(a, -0.5) + Dal::pow(a, -1.0) + Dal::pow(a, -2.0) + AAD::Number_(1.0);
+            const auto algTerms = (0.0 - in[0]) + (-1.0 * in[1]) + (in[1] * -1.0) + (-(-in[0])) +
+                                  Dal::abs(Dal::abs(in[0] - 1.0)) + Dal::abs(-(in[1] - 0.5));
+            return pTerms + algTerms;
+        });
+        ASSERT_NEAR(actualVal, ref.value_, 1e-10) << lane;
+        ASSERT_NEAR(adjoints[0][lane], ref.grad_[0], 1e-10) << lane;
+        ASSERT_NEAR(adjoints[1][lane], ref.grad_[1], 1e-10) << lane;
+    }
+
+    void VerifyAvx512BroadcastEightLaneParity(const Jit::Kernel_& k512) {
+        std::vector<Jit::Pack512_> space(k512.workspacePacks_);
+        const std::vector<double> params{1.75};
+        for (size_t l = 0; l < 8; ++l) {
+            space[0][l] = 0.4 + 0.15 * static_cast<double>(l);
+            space[1][l] = -0.5 + 0.2 * static_cast<double>(l);
+            space[2][l] = -0.8 + 0.25 * static_cast<double>(l);
+        }
+        k512.BindPassiveParams(space.data(), params);
+        k512.Prepare(space.data());
+        k512.ClearAdjoints(space.data());
+        space[k512.primalPacks_ + 2].fill(1.0);
+        k512.Run(space.data());
+        for (size_t l = 0; l < 8; ++l) {
+            const double z = space[2][l];
+            const auto ref = EvalWithAad({space[0][l], space[1][l]}, [&](const std::vector<AAD::Number_>& in) -> AAD::Number_ {
+                const auto u = params[0] * 2.0 + 1.0;
+                const auto a = in[0] * 1.5 - (-params[0] + u) + in[1] * z;
+                return Dal::max(a, AAD::Number_(0.0)) + Dal::abs(-in[0]) + (-in[1]) * 0.25;
+            });
+            ASSERT_NEAR(space[k512.payoff_][l], ref.value_, 1e-12) << l;
+            ASSERT_NEAR(space[k512.primalPacks_][l], ref.grad_[0], 1e-12) << l;
+            ASSERT_NEAR(space[k512.primalPacks_ + 1][l], ref.grad_[1], 1e-12) << l;
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestActivePathCseForwardCseLookup2DCseAndParamDedup) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    // 1. Path-varying Active CSE collapses redundant active subgraphs to identical code and exact AAD parity.
+    const auto kRed = Jit::Compile(BuildRedundantActivePathGraph(false));
+    const auto kShr = Jit::Compile(BuildRedundantActivePathGraph(true));
+    ASSERT_EQ(kRed.codeBytes_, kShr.codeBytes_);
+    ASSERT_EQ(kRed.workspacePacks_, kShr.workspacePacks_);
+    std::vector<Jit::Pack_> space(kRed.workspacePacks_);
+    space[0] = {0.5, 0.8, 1.1, -0.3};
+    space[1] = {0.2, -0.4, 0.7, 0.9};
+    space[2] = {-0.6, 0.1, 0.5, 1.2};
+    kRed.Prepare(space.data());
+    kRed.ClearAdjoints(space.data());
+    space[kRed.primalPacks_ + 2].fill(1.0);
+    kRed.run_(space.data());
+    for (size_t l = 0; l < 4; ++l) {
+        const auto ref = EvalWithAad({space[0][l], space[1][l]}, [&](const std::vector<AAD::Number_>& in) -> AAD::Number_ {
+            const auto u = Dal::exp(in[0] * space[2][l] + in[1]);
+            return u * u + u / (u + 1.0) + Dal::max(u, AAD::Number_(0.5)) + u;
+        });
+        ASSERT_NEAR(space[kRed.payoff_][l], ref.value_, 1e-11) << l;
+        ASSERT_NEAR(space[kRed.primalPacks_][l], ref.grad_[0], 1e-11) << l;
+        ASSERT_NEAR(space[kRed.primalPacks_ + 1][l], ref.grad_[1], 1e-11) << l;
+    }
+
+    // 2. Forward-only compilation also deduplicates market-only active expressions.
+    Jit::Graph_ mRed{2, 0}, mShr{2, 0};
+    mRed.root_ = ((mRed.Input(0) * mRed.Input(1)) + (mRed.Input(0) * mRed.Input(1)) + (mRed.Input(0) * mRed.Input(1))).slot_;
+    const auto mt = mShr.Input(0) * mShr.Input(1);
+    mShr.root_ = (mt + mt + mt).slot_;
+    ASSERT_EQ(Jit::CompileForward(mRed).codeBytes_, Jit::CompileForward(mShr).codeBytes_);
+
+    // 3. Lookup2D CSE deduplicates identical path-varying table lookups.
+    const std::vector<double> xs{-0.6, -0.1, 0.35, 1.2};
+    const std::vector<double> ts{0.0, 0.4, 1.0, 2.0};
+    const auto kLuDup = Jit::Compile(BuildRepeatedLookup2DGraph(xs, ts, true));
+    const auto kLuShr = Jit::Compile(BuildRepeatedLookup2DGraph(xs, ts, false));
+    ASSERT_EQ(kLuDup.codeBytes_, kLuShr.codeBytes_);
+
+    // 4. Duplicate Op_::PARAM nodes for the same passive parameter index deduplicate cleanly.
+    Jit::Graph_ pDup{1, 1}, pShr{1, 1};
+    const auto p0 = pDup.Param();
+    const auto p0Copy = pDup.Push({Jit::Op_::PARAM, 0, Jit::NO_OPERAND, 0.0});
+    pDup.root_ = (p0 * pDup.Input(0) + p0Copy * pDup.Input(1)).slot_;
+    const auto q0 = pShr.Param();
+    pShr.root_ = (q0 * pShr.Input(0) + q0 * pShr.Input(1)).slot_;
+    ASSERT_EQ(Jit::Compile(pDup).codeBytes_, Jit::Compile(pShr).codeBytes_);
+}
+
+TEST(JitRecordTest, TestPowAndAlgebraicSimplificationsMatchAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto kSimp = Jit::Compile(BuildPowSimplifyGraph(false));
+    const auto kDyn = Jit::Compile(BuildPowSimplifyGraph(true));
+    // Replacing 8 constant-exponent Pow calls with sqrt/mul/div reduces code size significantly.
+    ASSERT_LT(kSimp.codeBytes_, kDyn.codeBytes_);
+
+    std::vector<Jit::Pack_> space(kSimp.workspacePacks_);
+    space[0] = {0.3, 1.4, -0.6, 2.1};
+    space[1] = {0.2, 0.9, -0.4, 1.3};
+    space[2] = {-0.7, 0.25, 0.8, -0.15};
+    kSimp.Prepare(space.data());
+    kSimp.ClearAdjoints(space.data());
+    space[kSimp.primalPacks_ + 2].fill(1.0);
+    kSimp.run_(space.data());
+    for (size_t l = 0; l < 4; ++l)
+        ASSERT_NO_FATAL_FAILURE(
+            VerifyPowSimplifyLane(l, space[0][l], space[1][l], space[2][l], space[kSimp.payoff_][l], space.data() + kSimp.primalPacks_));
+
+    // Forward-only pow(x, 0.0) simplifies directly to constant 1.0 even for unbounded active x.
+    Jit::Graph_ gZero{1, 0};
+    gZero.root_ = Jit::Pow(gZero.Input(0), gZero.Literal(0.0)).slot_;
+    const auto kFwdZero = Jit::CompileForward(gZero);
+    std::vector<Jit::Pack_> zSpace(kFwdZero.workspacePacks_);
+    zSpace[0] = {0.0, -3.5, 2.0, 10.0};
+    kFwdZero.Prepare(zSpace.data());
+    kFwdZero.Forward(zSpace.data());
+    for (size_t l = 0; l < 4; ++l)
+        ASSERT_DOUBLE_EQ(zSpace[kFwdZero.payoff_][l], 1.0);
+}
+
+TEST(JitRecordTest, TestAvx512EmbeddedBroadcastCodegenAndParity) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::Graph_ g{2, 1};
+    const auto x = g.Input(0), y = g.Input(1), z = g.Input(2);
+    const auto p = g.Param();
+    const auto u = p * 2.0 + 1.0;
+    const auto a = x * 1.5 - (-p + u) + y * z;
+    g.root_ = (Jit::Max(a, g.Literal(0.0)) + Jit::Abs(-x) + (-y) * 0.25).slot_;
+    const auto k512 = Jit::Compile(g, Jit::Isa_::AVX512, false);
+    ASSERT_GE(CountEvexBroadcast512(k512.codeBegin_, k512.codeBytes_), 4U);
+
+    // LoopBlock with stepParams also emits EVEX {1to8} broadcasts directly from r14.
+    Jit::Graph_ gl{4, 8};
+    const auto s0 = gl.Input(0), v = gl.Input(1), r = gl.Input(2), b = gl.Input(3);
+    const size_t bodyId = Jit::AddLoopBody(&gl, BuildGbmBarrierStepBody());
+    const auto lo = Jit::AddLoop(&gl, {bodyId, 8, 0, {(r - v * v * 0.5).slot_, v.slot_, b.slot_},
+                                       {Jit::Log(s0).slot_, gl.Literal(0.0).slot_, gl.Literal(1.0).slot_}, MakeStepSchedule(8), {}});
+    gl.root_ = (lo[2] * lo[1]).slot_;
+    const auto kl512 = Jit::Compile(gl, Jit::Isa_::AVX512, false);
+    ASSERT_GE(CountEvexBroadcast512(kl512.codeBegin_, kl512.codeBytes_), 4U);
+
+    if (Jit::Avx512Available())
+        ASSERT_NO_FATAL_FAILURE(VerifyAvx512BroadcastEightLaneParity(k512));
+}

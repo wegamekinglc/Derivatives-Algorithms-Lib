@@ -1001,12 +1001,30 @@ namespace Dal::AAD::Jit {
         }
 
         class Simplifier_;
-        Graph_ Simplify(const Graph_& raw, size_t marketInputs = NO_OPERAND, bool hoistMarketDiv = true);
+        Graph_ Simplify(const Graph_& raw, size_t marketInputs = NO_OPERAND, bool hoistMarketDiv = true, bool forwardOnly = false);
 
         class Simplifier_ {
+            struct CseKey_ {
+                Op_ op_;
+                size_t l_, r_, t_;
+                bool operator==(const CseKey_& other) const noexcept {
+                    return op_ == other.op_ && l_ == other.l_ && r_ == other.r_ && t_ == other.t_;
+                }
+            };
+
+            struct CseKeyHash_ {
+                size_t operator()(const CseKey_& k) const noexcept {
+                    size_t h = static_cast<size_t>(k.op_);
+                    h = h * 1315423911ULL ^ (k.l_ + 0x9e3779b97f4a7c15ULL);
+                    h = h * 1315423911ULL ^ (k.r_ + 0x9e3779b97f4a7c15ULL);
+                    return h * 1315423911ULL ^ (k.t_ + 0x9e3779b97f4a7c15ULL);
+                }
+            };
+
             const Graph_& raw_;
             size_t marketInputs_;
             bool hoistMarketDiv_;
+            bool forwardOnly_;
             Graph_ out_;
             std::vector<size_t> remap_;
             std::vector<size_t> bodyRemap_;
@@ -1017,15 +1035,13 @@ namespace Dal::AAD::Jit {
             std::vector<bool> isBoundedFinite_;
             std::vector<bool> degreeGuarded_;
             std::unordered_map<std::uint64_t, size_t> constMap_;
-            std::unordered_map<std::uint64_t, size_t> passiveCse_;
+            std::unordered_map<size_t, size_t> paramMap_;
+            std::unordered_map<CseKey_, size_t, CseKeyHash_> cse_;
 
-            static std::uint64_t PassiveKey(Op_ op, size_t l, size_t r, size_t t) {
+            static CseKey_ MakeCseKey(Op_ op, size_t l, size_t r, size_t t) {
                 if (IsCommutativeOp(op) && l > r)
                     std::swap(l, r);
-                const std::uint64_t lhs = static_cast<std::uint64_t>(l);
-                const std::uint64_t rhs = r == NO_OPERAND ? 0xFFFFULL : static_cast<std::uint64_t>(r);
-                const std::uint64_t thd = t == NO_OPERAND ? 0xFFFFULL : static_cast<std::uint64_t>(t);
-                return (static_cast<std::uint64_t>(op) << 48) | (lhs << 32) | (rhs << 16) | thd;
+                return {op, l, r, t};
             }
 
             void ValidateOutputs(size_t rawSlots) const {
@@ -1073,35 +1089,43 @@ namespace Dal::AAD::Jit {
                 return slot;
             }
 
+            [[nodiscard]] bool IsMarketOperands(size_t l, size_t r, size_t t) const {
+                return isMarket_[l] && (r == NO_OPERAND || isMarket_[r]) && (t == NO_OPERAND || isMarket_[t]);
+            }
+
             size_t AppendNode(Op_ op, size_t l, size_t r, size_t t, bool active, bool bounded) {
                 const size_t slot = out_.Push({op, l, r, 0.0, t}).slot_;
                 isConst_.push_back(false);
                 constVal_.push_back(0.0);
                 isActive_.push_back(active);
-                const bool market = isMarket_[l] && (r == NO_OPERAND || isMarket_[r]) && (t == NO_OPERAND || isMarket_[t]);
-                isMarket_.push_back(market);
+                isMarket_.push_back(IsMarketOperands(l, r, t));
                 isBoundedFinite_.push_back(bounded);
                 return slot;
             }
 
             size_t EmitNode(Op_ op, size_t l, size_t r, size_t t, bool active, bool bounded) {
-                if (active)
+                // Keep separate pullbacks for market-only active nodes in reverse mode to preserve ordered rounding
+                // while deduplicating all passive, forward-only, and path-varying active subexpressions.
+                if (active && !forwardOnly_ && IsMarketOperands(l, r, t))
                     return AppendNode(op, l, r, t, true, bounded);
-                const std::uint64_t key = PassiveKey(op, l, r, t);
-                const auto it = passiveCse_.find(key);
-                if (it != passiveCse_.end()) {
+                const CseKey_ key = MakeCseKey(op, l, r, t);
+                const auto it = cse_.find(key);
+                if (it != cse_.end()) {
                     if (bounded)
                         isBoundedFinite_[it->second] = true;
                     return it->second;
                 }
-                const size_t slot = AppendNode(op, l, r, t, false, bounded);
-                passiveCse_.emplace(key, slot);
+                const size_t slot = AppendNode(op, l, r, t, active, bounded);
+                cse_.emplace(key, slot);
                 return slot;
             }
 
             [[nodiscard]] bool IsZero(size_t s) const { return isConst_[s] && constVal_[s] == 0.0 && !std::signbit(constVal_[s]); }
             [[nodiscard]] bool IsOne(size_t s) const { return isConst_[s] && constVal_[s] == 1.0; }
+            [[nodiscard]] bool IsNegOne(size_t s) const { return isConst_[s] && constVal_[s] == -1.0; }
             [[nodiscard]] bool IsBoundedZeroPair(size_t a, size_t b) const { return IsZero(a) && isBoundedFinite_[b]; }
+
+            size_t EmitNeg(size_t s) { return EmitNode(Op_::NEG, s, NO_OPERAND, NO_OPERAND, isActive_[s], isBoundedFinite_[s]); }
 
             size_t TryFold(Op_ op, size_t l, size_t r, bool unary) {
                 if (IsMaskOp(op) || !isConst_[l] || (!unary && !isConst_[r]))
@@ -1110,11 +1134,13 @@ namespace Dal::AAD::Jit {
                 return std::isfinite(folded) ? PushConst(folded) : NO_OPERAND;
             }
 
-            size_t TrySimplifyAddSub(Op_ op, size_t l, size_t r) const {
+            size_t TrySimplifyAddSub(Op_ op, size_t l, size_t r) {
                 if (op == Op_::ADD && IsZero(l))
                     return r;
                 if ((op == Op_::ADD || op == Op_::SUB) && IsZero(r))
                     return l;
+                if (op == Op_::SUB && IsZero(l))
+                    return EmitNeg(r);
                 return NO_OPERAND;
             }
 
@@ -1123,6 +1149,10 @@ namespace Dal::AAD::Jit {
                     return r;
                 if (IsOne(r))
                     return l;
+                if (IsNegOne(l))
+                    return EmitNeg(r);
+                if (IsNegOne(r))
+                    return EmitNeg(l);
                 if (IsBoundedZeroPair(l, r) || IsBoundedZeroPair(r, l))
                     return PushConst(0.0);
                 return NO_OPERAND;
@@ -1153,11 +1183,62 @@ namespace Dal::AAD::Jit {
                 return NO_OPERAND;
             }
 
+            size_t EmitReciprocal(size_t denom) {
+                const size_t one = PushConst(1.0);
+                if (const size_t simplified = TrySimplifyDiv(one, denom); simplified != NO_OPERAND)
+                    return simplified;
+                return EmitNode(Op_::DIV, one, denom, NO_OPERAND, isActive_[denom], false);
+            }
+
+            size_t TrySimplifyPowSquareChain(size_t l, double p) {
+                if (p == 2.0)
+                    return EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false);
+                if (p == 3.0) {
+                    const size_t sq = EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false);
+                    return EmitNode(Op_::MUL, sq, l, NO_OPERAND, isActive_[l], false);
+                }
+                if (p == 4.0) {
+                    const size_t sq = EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false);
+                    return EmitNode(Op_::MUL, sq, sq, NO_OPERAND, isActive_[l], false);
+                }
+                return NO_OPERAND;
+            }
+
+            size_t TrySimplifyPowPos(size_t l, double p) {
+                if (p == 0.0 && (forwardOnly_ || !isActive_[l] || isBoundedFinite_[l]))
+                    return PushConst(1.0);
+                if (p == 0.5)
+                    return EmitNode(Op_::SQRT, l, NO_OPERAND, NO_OPERAND, isActive_[l], false);
+                return TrySimplifyPowSquareChain(l, p);
+            }
+
             size_t TrySimplifyPow(size_t l, size_t r) {
                 if (IsOne(r))
                     return l;
-                if (isConst_[r] && constVal_[r] == 2.0)
-                    return EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false);
+                if (!isConst_[r])
+                    return NO_OPERAND;
+                const double p = constVal_[r];
+                if (const size_t pos = TrySimplifyPowPos(l, p); pos != NO_OPERAND)
+                    return pos;
+                if (p == -1.0)
+                    return EmitReciprocal(l);
+                if (p == -0.5)
+                    return EmitReciprocal(EmitNode(Op_::SQRT, l, NO_OPERAND, NO_OPERAND, isActive_[l], false));
+                if (p == -2.0)
+                    return EmitReciprocal(EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false));
+                return NO_OPERAND;
+            }
+
+            size_t TrySimplifyUnary(Op_ op, size_t l) {
+                if (l < out_.Inputs())
+                    return NO_OPERAND;
+                const auto& inner = out_.nodes_[l - out_.Inputs()];
+                if (op == Op_::NEG && inner.op_ == Op_::NEG)
+                    return inner.left_;
+                if (op == Op_::ABS && inner.op_ == Op_::ABS)
+                    return l;
+                if (op == Op_::ABS && inner.op_ == Op_::NEG)
+                    return EmitNode(Op_::ABS, inner.left_, NO_OPERAND, NO_OPERAND, isActive_[inner.left_], isBoundedFinite_[inner.left_]);
                 return NO_OPERAND;
             }
 
@@ -1210,6 +1291,8 @@ namespace Dal::AAD::Jit {
                 MarkBoundedInput(node.left_, l);
                 if (const size_t folded = TryFold(node.op_, l, NO_OPERAND, true); folded != NO_OPERAND)
                     return folded;
+                if (const size_t reduced = TrySimplifyUnary(node.op_, l); reduced != NO_OPERAND)
+                    return reduced;
                 const bool active = !IsMaskOp(node.op_) && isActive_[l];
                 return EmitNode(node.op_, l, NO_OPERAND, NO_OPERAND, active, false);
             }
@@ -1243,7 +1326,7 @@ namespace Dal::AAD::Jit {
                     return bodyRemap_[rawBodyId];
                 const auto& rawBody = *raw_.loopBodies_[rawBodyId];
                 LoopBody_ simplified{rawBody.invariants_, rawBody.carries_, rawBody.stepParams_, rawBody.stepNormals_,
-                                     Simplify(rawBody.body_, rawBody.invariants_, false), rawBody.stepInputs_};
+                                     Simplify(rawBody.body_, rawBody.invariants_, false, forwardOnly_), rawBody.stepInputs_};
                 const size_t outId = out_.loopBodies_.size();
                 out_.loopBodies_.push_back(std::make_shared<const LoopBody_>(std::move(simplified)));
                 bodyRemap_[rawBodyId] = outId;
@@ -1308,12 +1391,16 @@ namespace Dal::AAD::Jit {
 
             size_t SimplifyParam(const Node_& node) {
                 Admit(node.left_ < raw_.passiveParams_ && node.right_ == NO_SLOT && node.third_ == NO_SLOT, "Invalid JIT passive param");
+                const auto it = paramMap_.find(node.left_);
+                if (it != paramMap_.end())
+                    return it->second;
                 const size_t slot = out_.Push({Op_::PARAM, node.left_, NO_OPERAND, 0.0}).slot_;
                 isConst_.push_back(false);
                 constVal_.push_back(0.0);
                 isActive_.push_back(false);
                 isMarket_.push_back(true);
                 isBoundedFinite_.push_back(false);
+                paramMap_.emplace(node.left_, slot);
                 return slot;
             }
 
@@ -1321,12 +1408,17 @@ namespace Dal::AAD::Jit {
                 Admit(node.left_ < i && node.right_ < i && node.third_ < raw_.tables_.size(), "Invalid JIT table lookup");
                 const size_t x = remap_[node.left_];
                 const size_t t = remap_[node.right_];
+                const CseKey_ key = MakeCseKey(Op_::LOOKUP2D, x, t, node.third_);
+                const auto it = cse_.find(key);
+                if (it != cse_.end())
+                    return it->second;
                 const size_t slot = out_.Push({Op_::LOOKUP2D, x, t, 0.0, node.third_}).slot_;
                 isConst_.push_back(false);
                 constVal_.push_back(0.0);
                 isActive_.push_back(true);
                 isMarket_.push_back(false);
                 isBoundedFinite_.push_back(false);
+                cse_.emplace(key, slot);
                 return slot;
             }
 
@@ -1360,9 +1452,9 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            explicit Simplifier_(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv)
+            explicit Simplifier_(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv, bool forwardOnly)
                 : raw_(raw), marketInputs_(marketInputs == NO_OPERAND ? raw.active_ : marketInputs), hoistMarketDiv_(hoistMarketDiv),
-                  out_{raw.active_, raw.normals_, raw.passiveParams_}, remap_(raw.Slots(), NO_OPERAND),
+                  forwardOnly_(forwardOnly), out_{raw.active_, raw.normals_, raw.passiveParams_}, remap_(raw.Slots(), NO_OPERAND),
                   bodyRemap_(raw.loopBodies_.size(), NO_OPERAND), isConst_(raw.Inputs(), false), constVal_(raw.Inputs(), 0.0),
                   isActive_(raw.Inputs(), false), isMarket_(raw.Inputs(), false), isBoundedFinite_(raw.Inputs(), false),
                   degreeGuarded_(raw.Slots(), false) {
@@ -1372,7 +1464,7 @@ namespace Dal::AAD::Jit {
                 out_.tables_ = raw_.tables_;
                 out_.nodes_.reserve(raw_.nodes_.size());
                 constMap_.reserve(64);
-                passiveCse_.reserve(raw_.nodes_.size() + 16);
+                cse_.reserve(raw_.nodes_.size() + 16);
                 ValidateGuards(rawSlots);
                 InitInputs(raw_.Inputs());
             }
@@ -1397,8 +1489,8 @@ namespace Dal::AAD::Jit {
             }
         };
 
-        Graph_ Simplify(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv) {
-            return Simplifier_(raw, marketInputs, hoistMarketDiv).Run();
+        Graph_ Simplify(const Graph_& raw, size_t marketInputs, bool hoistMarketDiv, bool forwardOnly) {
+            return Simplifier_(raw, marketInputs, hoistMarketDiv, forwardOnly).Run();
         }
 
         // Logical slots are stable cache keys. Only values read by reverse or by the caller survive the forward sweep.
@@ -1408,7 +1500,7 @@ namespace Dal::AAD::Jit {
             static constexpr std::uint8_t FREG_COUNT = 10;
 
             struct Use_ {
-                bool active_ = false, varies_ = false, reverse_ = false, callerPinned_ = false;
+                bool active_ = false, varies_ = false, reverse_ = false, callerPinned_ = false, uniform_ = false;
             };
             std::vector<Use_> use_;
             std::vector<Slot_> address_, market_, path_, fusedMul_;
@@ -1475,11 +1567,18 @@ namespace Dal::AAD::Jit {
                 return !IsMaskOp(node.op_) && (Active(node.left_) || Active(node.right_));
             }
 
+            [[nodiscard]] bool Uniform(Slot_ slot) const { return slot == NO_SLOT || use_[slot].uniform_; }
+
             void Bind(const Graph_& g, const Node_& node, size_t i) {
-                if (node.op_ == Op_::CONSTANT || node.op_ == Op_::PARAM || BindLoopNode(g, node, i))
+                if (node.op_ == Op_::CONSTANT || node.op_ == Op_::PARAM) {
+                    use_[i].uniform_ = true;
+                    return;
+                }
+                if (BindLoopNode(g, node, i))
                     return;
                 use_[i].varies_ = Varies(node.left_) || Varies(node.right_) || Varies(node.third_);
                 use_[i].active_ = NodeActive(node);
+                use_[i].uniform_ = Uniform(node.left_) && Uniform(node.right_) && Uniform(node.third_);
             }
 
             template <class F_> void PinNonConst(const Graph_& g, Slot_ slot, const F_& pin) const {
@@ -2078,7 +2177,21 @@ namespace Dal::AAD::Jit {
             [[nodiscard]] bool IsBroadcastParam(Slot_ slot) const {
                 return loopMode_.active_ && slot >= loopMode_.bodyActive_ && slot < loopMode_.bodyActive_ + loopMode_.stepParams_;
             }
+            [[nodiscard]] bool IsUniformSpaceSlot(Slot_ slot, const Graph_& g, const Primals_& plan) const {
+                return !loopMode_.active_ && slot >= g.Inputs() && plan.use_[slot].uniform_ && plan.address_[slot] != NO_SLOT;
+            }
+            [[nodiscard]] bool IsScalarBroadcast(const Graph_& g, const Primals_& plan, Slot_ slot) const {
+                if constexpr (!AVX512_)
+                    return false;
+                if (plan.IsInlineConst(g, slot) || IsBroadcastParam(slot))
+                    return true;
+                if (loopMode_.active_)
+                    return false;
+                return plan.IsDirectParam(g, slot) || IsUniformSpaceSlot(slot, g, plan);
+            }
             [[nodiscard]] bool IsNonMemPrimal(const Graph_& g, const Primals_& plan, Slot_ slot) const {
+                if constexpr (AVX512_)
+                    return false;
                 return plan.IsInlineConst(g, slot) || IsBroadcastParam(slot);
             }
             [[nodiscard]] Xbyak::Address Address(size_t index) const { return ptr[rbx + index * PACK_BYTES]; }
@@ -2142,6 +2255,24 @@ namespace Dal::AAD::Jit {
                     L(label);
                     dq(bits);
                 }
+            }
+
+            [[nodiscard]] Xbyak::Address BroadcastOperandAddress(Slot_ slot, const Graph_& g, const Primals_& plan) {
+                if (plan.IsInlineConst(g, slot))
+                    return ptr_b[rip + ConstLabel(g.nodes_[slot - g.Inputs()].literal_)];
+                if (IsBroadcastParam(slot))
+                    return ptr_b[r14 + (slot - loopMode_.bodyActive_) * sizeof(double)];
+                if (!loopMode_.active_ && plan.IsDirectParam(g, slot))
+                    return ptr_b[rbx + (passiveOffset_ + g.nodes_[slot - g.Inputs()].left_) * PACK_BYTES];
+                return ptr_b[rbx + plan.address_[slot] * PACK_BYTES];
+            }
+
+            [[nodiscard]] Xbyak::Address OperandAddress(Slot_ slot, const Graph_& g, const Primals_& plan, bool streamNormals) {
+                if constexpr (AVX512_) {
+                    if (IsScalarBroadcast(g, plan, slot))
+                        return BroadcastOperandAddress(slot, g, plan);
+                }
+                return PrimalAddress(slot, g, plan, streamNormals);
             }
 
             [[nodiscard]] bool InReg(Slot_ s, const Primals_& plan, size_t ymm0Node) const {
@@ -2246,7 +2377,7 @@ namespace Dal::AAD::Jit {
                 if (InReg(secondArg, plan, ymm0Node)) {
                     EmitBinaryMemOrReg(op, dst, reg1, RegOf(secondArg, plan));
                 } else if (!IsNonMemPrimal(g, plan, secondArg)) {
-                    EmitBinaryMemOrReg(op, dst, reg1, PrimalAddress(secondArg, g, plan, streamNormals));
+                    EmitBinaryMemOrReg(op, dst, reg1, OperandAddress(secondArg, g, plan, streamNormals));
                 } else {
                     const VReg fb2 = (reg1 == V(0)) ? V(1) : V(0);
                     LoadOperandInto(fb2, secondArg, g, plan, ymm0Node, streamNormals);
@@ -2283,7 +2414,7 @@ namespace Dal::AAD::Jit {
                 if (InReg(arg, plan, ymm0Node)) {
                     vsqrtpd(dst, RegOf(arg, plan));
                 } else if (!IsNonMemPrimal(g, plan, arg)) {
-                    vsqrtpd(dst, PrimalAddress(arg, g, plan, streamNormals));
+                    vsqrtpd(dst, OperandAddress(arg, g, plan, streamNormals));
                 } else {
                     LoadOperandInto(V(0), arg, g, plan, ymm0Node, streamNormals);
                     vsqrtpd(dst, V(0));
@@ -2299,11 +2430,19 @@ namespace Dal::AAD::Jit {
                 const VReg reg = EnsureReg(node.left_, V(0), g, plan, ymm0Node, streamNormals);
                 const VReg tmp = reg == V(1) ? V(2) : V(1);
                 if (node.op_ == Op_::NEG) {
-                    vbroadcastsd(tmp, ptr[rip + ConstLabelBits(0x8000000000000000ULL)]);
-                    vxorpd(dst, reg, tmp);
+                    if constexpr (AVX512_) {
+                        vxorpd(dst, reg, ptr_b[rip + ConstLabelBits(0x8000000000000000ULL)]);
+                    } else {
+                        vbroadcastsd(tmp, ptr[rip + ConstLabelBits(0x8000000000000000ULL)]);
+                        vxorpd(dst, reg, tmp);
+                    }
                 } else if (node.op_ == Op_::ABS) {
-                    vbroadcastsd(tmp, ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
-                    vandpd(dst, reg, tmp);
+                    if constexpr (AVX512_) {
+                        vandpd(dst, reg, ptr_b[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
+                    } else {
+                        vbroadcastsd(tmp, ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
+                        vandpd(dst, reg, tmp);
+                    }
                 } else {
                     EmitAllOnes(tmp);
                     vxorpd(dst, reg, tmp);
@@ -2345,8 +2484,12 @@ namespace Dal::AAD::Jit {
                 const Node_& node, const VReg& dst, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals) {
                 Slot_ l = node.left_;
                 Slot_ r = node.right_;
-                if (IsCommutativeOp(node.op_) && !InReg(l, plan, ymm0Node) && InReg(r, plan, ymm0Node))
-                    std::swap(l, r);
+                if (IsCommutativeOp(node.op_)) {
+                    const bool swapForReg = !InReg(l, plan, ymm0Node) && InReg(r, plan, ymm0Node);
+                    const bool swapForBcst = IsScalarBroadcast(g, plan, l) && !IsScalarBroadcast(g, plan, r);
+                    if (swapForReg || swapForBcst)
+                        std::swap(l, r);
+                }
                 ForwardBinaryPair(node.op_, l, r, dst, g, plan, ymm0Node, streamNormals);
             }
 
@@ -2389,7 +2532,7 @@ namespace Dal::AAD::Jit {
                                 bool streamNormals) {
                 const VReg regMul = LoadFmaReg(otherMul, V(1), g, plan, ymm0Node, streamNormals);
                 if (!InReg(addend, plan, ymm0Node) && !IsNonMemPrimal(g, plan, addend)) {
-                    EmitFma213(kind, dst, regMul, PrimalAddress(addend, g, plan, streamNormals));
+                    EmitFma213(kind, dst, regMul, OperandAddress(addend, g, plan, streamNormals));
                     return;
                 }
                 const VReg regC = LoadFmaReg(addend, V(2), g, plan, ymm0Node, streamNormals);
@@ -2415,12 +2558,14 @@ namespace Dal::AAD::Jit {
                                   const Primals_& plan,
                                   size_t ymm0Node,
                                   bool streamNormals) {
+                if (IsScalarBroadcast(g, plan, a) && !IsScalarBroadcast(g, plan, b))
+                    std::swap(a, b);
                 const VReg regC = LoadFmaReg(c, dst, g, plan, ymm0Node, streamNormals);
                 if (regC != dst)
                     vmovapd(dst, regC);
                 const VReg regA = LoadFmaReg(a, V(1), g, plan, ymm0Node, streamNormals);
                 if (!InReg(b, plan, ymm0Node) && !IsNonMemPrimal(g, plan, b)) {
-                    EmitFma231(kind, dst, regA, PrimalAddress(b, g, plan, streamNormals));
+                    EmitFma231(kind, dst, regA, OperandAddress(b, g, plan, streamNormals));
                     return;
                 }
                 const VReg regB = LoadFmaReg(b, V(2), g, plan, ymm0Node, streamNormals);
@@ -2842,7 +2987,7 @@ namespace Dal::AAD::Jit {
                     LoadPrimal(V(1), node.right_, graph, plan, streamNormals);
                     vdivpd(V(2), V(0), V(1));
                 } else {
-                    vdivpd(V(2), V(0), PrimalAddress(node.right_, graph, plan, streamNormals));
+                    vdivpd(V(2), V(0), OperandAddress(node.right_, graph, plan, streamNormals));
                 }
                 StoreDualDivLeft(node.left_, graph, scratch);
                 auto& addr = scratch->addresses_[node.right_];
@@ -2876,11 +3021,7 @@ namespace Dal::AAD::Jit {
 
             void EmitExtremumMask(const Node_& node, int cmp, const Graph_& graph, const Primals_& plan, bool streamNormals) {
                 if constexpr (AVX512_) {
-                    if (IsNonMemPrimal(graph, plan, node.right_)) {
-                        LoadPrimal(V(1), node.right_, graph, plan, streamNormals);
-                        vcmppd(k1, V(2), V(1), cmp);
-                    } else
-                        vcmppd(k1, V(2), PrimalAddress(node.right_, graph, plan, streamNormals), cmp);
+                    vcmppd(k1, V(2), OperandAddress(node.right_, graph, plan, streamNormals), cmp);
                     knotb(k2, k1);
                 } else if (IsNonMemPrimal(graph, plan, node.right_)) {
                     LoadPrimal(V(1), node.right_, graph, plan, streamNormals);
@@ -2913,7 +3054,7 @@ namespace Dal::AAD::Jit {
                     LoadPrimal(V(2), other, g, plan, streamNormals);
                     vmulpd(part, V(0), V(2));
                 } else {
-                    vmulpd(part, V(0), PrimalAddress(other, g, plan, streamNormals));
+                    vmulpd(part, V(0), OperandAddress(other, g, plan, streamNormals));
                 }
             }
 
@@ -2922,7 +3063,7 @@ namespace Dal::AAD::Jit {
                     LoadPrimal(V(2), denom, g, plan, streamNormals);
                     vdivpd(part, V(0), V(2));
                 } else {
-                    vdivpd(part, V(0), PrimalAddress(denom, g, plan, streamNormals));
+                    vdivpd(part, V(0), OperandAddress(denom, g, plan, streamNormals));
                 }
             }
 
@@ -2953,12 +3094,7 @@ namespace Dal::AAD::Jit {
                 LoadPrimal(part, node.left_, g, plan, streamNormals);
                 const int cmp = ExtremumCompareCode(node.op_, right);
                 if constexpr (AVX512_) {
-                    if (IsNonMemPrimal(g, plan, node.right_)) {
-                        LoadPrimal(V(2), node.right_, g, plan, streamNormals);
-                        vcmppd(k1, part, V(2), cmp);
-                    } else {
-                        vcmppd(k1, part, PrimalAddress(node.right_, g, plan, streamNormals), cmp);
-                    }
+                    vcmppd(k1, part, OperandAddress(node.right_, g, plan, streamNormals), cmp);
                     vmovapd(part | k1 | T_z, V(0));
                 } else {
                     if (IsNonMemPrimal(g, plan, node.right_)) {
@@ -3001,11 +3137,20 @@ namespace Dal::AAD::Jit {
                 L(done);
             }
 
+            void EmitMulConst(const VReg& dst, const VReg& src, double c) {
+                if constexpr (AVX512_) {
+                    vmulpd(dst, src, ptr_b[rip + ConstLabel(c)]);
+                } else {
+                    const VReg tmp = (dst == src) ? V(1) : dst;
+                    vbroadcastsd(tmp, ptr[rip + ConstLabel(c)]);
+                    vmulpd(dst, src, tmp);
+                }
+            }
+
             void
             PartialSpecialUnary(size_t output, const Node_& node, const Graph_& g, const Primals_& plan, bool streamNormals, const VReg& part) {
                 if (node.op_ == Op_::SQRT) {
-                    vbroadcastsd(V(2), ptr[rip + ConstLabel(0.5)]);
-                    vmulpd(V(2), V(0), V(2));
+                    EmitMulConst(V(2), V(0), 0.5);
                     vdivpd(part, V(2), NodePrimalAddress(plan.address_[output]));
                     return;
                 }
@@ -3043,8 +3188,7 @@ namespace Dal::AAD::Jit {
                     vxorpd(part, part, part);
                     vsubpd(V(2), part, V(2));
                     CallReverseUnaryStub(Op_::EXP, V(2), V(2));
-                    vbroadcastsd(part, ptr[rip + ConstLabel(NEG_TWO_OVER_SQRT_PI)]);
-                    vmulpd(V(2), V(2), part);
+                    EmitMulConst(V(2), V(2), NEG_TWO_OVER_SQRT_PI);
                     vmulpd(part, V(0), V(2));
                     return;
                 }
@@ -3124,8 +3268,7 @@ namespace Dal::AAD::Jit {
                     vxorpd(V(1), V(1), V(1));
                     vsubpd(V(2), V(1), V(2));
                     CallReverseUnaryStub(Op_::EXP, V(2), V(2));
-                    vbroadcastsd(V(1), ptr[rip + ConstLabel(NEG_TWO_OVER_SQRT_PI)]);
-                    vmulpd(V(2), V(2), V(1));
+                    EmitMulConst(V(2), V(2), NEG_TWO_OVER_SQRT_PI);
                     EmitFmaAccumulate(address, V(0), V(2), false);
                     return true;
                 }
@@ -3148,7 +3291,7 @@ namespace Dal::AAD::Jit {
                         LoadPrimal(V(2), other, graph, plan, streamNormals);
                         EmitFmaAccumulate(address, V(0), V(2), false);
                     } else {
-                        EmitFmaAccumulate(address, V(0), PrimalAddress(other, graph, plan, streamNormals), false);
+                        EmitFmaAccumulate(address, V(0), OperandAddress(other, graph, plan, streamNormals), false);
                     }
                     return true;
                 }
@@ -4534,7 +4677,7 @@ namespace Dal::AAD::Jit {
         public:
             explicit Code_(const Graph_& raw, bool forwardOnly = false)
                 : CodeGenerator(4096, Xbyak::AutoGrow), forwardOnly_(forwardOnly), fma_(AVX512_ || HasFma()) {
-                const Graph_ graph = Simplify(raw);
+                const Graph_ graph = Simplify(raw, NO_OPERAND, true, forwardOnly);
                 guards_ = graph.guards_;
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
