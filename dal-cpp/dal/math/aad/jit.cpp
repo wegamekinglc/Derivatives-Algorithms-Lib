@@ -247,6 +247,8 @@ namespace Dal::AAD::Jit {
             static VReg V(int r) { return VReg(r); }
             size_t expOffset_ = 0;
             size_t logOffset_ = 0;
+            size_t exp2Offset_ = 0;
+            size_t log2Offset_ = 0;
             size_t ncdfOffset_ = 0;
             size_t npdfOffset_ = 0;
             size_t erfcOffset_ = 0;
@@ -744,8 +746,265 @@ namespace Dal::AAD::Jit {
                 EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
             }
 
+            void EmitDualSlowFallback(Op_ op) {
+                const Xbyak::Label& target = op == Op_::EXP ? expLabel_ : logLabel_;
+                constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
+                sub(rsp, frameBytes);
+                vmovupd(ptr[rsp], V(1));
+                call(target);
+                vmovupd(V(1), ptr[rsp]);
+                vmovupd(ptr[rsp], V(0));
+                vmovapd(V(0), V(1));
+                call(target);
+                vmovapd(V(1), V(0));
+                vmovupd(V(0), ptr[rsp]);
+                add(rsp, frameBytes);
+                ret();
+            }
+
+            void EmitDualExpRangeCheck(const Xbyak::Label& cAbsMask, const Xbyak::Label& cMax, const Xbyak::Label& slow) {
+                vandpd(V(2), V(0), ptr[rip + cAbsMask]);
+                vandpd(V(3), V(1), ptr[rip + cAbsMask]);
+                if constexpr (AVX512_) {
+                    vcmppd(k1, V(2), ptr[rip + cMax], _CMP_LE_OQ);
+                    vcmppd(k2, V(3), ptr[rip + cMax], _CMP_LE_OQ);
+                    kandb(k1, k1, k2);
+                    kmovb(eax, k1);
+                } else {
+                    vcmppd(V(2), V(2), ptr[rip + cMax], _CMP_LE_OQ);
+                    vcmppd(V(3), V(3), ptr[rip + cMax], _CMP_LE_OQ);
+                    vandpd(V(2), V(2), V(3));
+                    vmovmskpd(eax, V(2));
+                }
+                cmp(eax, FULL_MASK);
+                jne(slow, T_NEAR);
+            }
+
+            void EmitExp2(bool fma) {
+                // Dual-pack exp: inputs/outputs (V(0), V(1)), clobbers V(0..9) + RAX, preserves V(10..N-1).
+                align(32);
+                exp2Offset_ = getSize();
+                endbr64();
+                if (!fma) {
+                    EmitDualSlowFallback(Op_::EXP);
+                    return;
+                }
+                Xbyak::Label slow;
+                Xbyak::Label cAbsMask, cMax, cInvLn2, cShift, cLn2Hi, cLn2Lo, cOne;
+                Xbyak::Label c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13;
+                EmitDualExpRangeCheck(cAbsMask, cMax, slow);
+
+                vmovapd(V(2), ptr[rip + cShift]);
+                vmovapd(V(3), ptr[rip + cShift]);
+                vfmadd231pd(V(2), V(0), ptr[rip + cInvLn2]);
+                vfmadd231pd(V(3), V(1), ptr[rip + cInvLn2]);
+                vpsllq(V(8), V(2), 52);
+                vpsllq(V(9), V(3), 52);
+                vsubpd(V(2), V(2), ptr[rip + cShift]);
+                vsubpd(V(3), V(3), ptr[rip + cShift]);
+                vfnmadd231pd(V(0), V(2), ptr[rip + cLn2Hi]);
+                vfnmadd231pd(V(1), V(3), ptr[rip + cLn2Hi]);
+                vfnmadd231pd(V(0), V(2), ptr[rip + cLn2Lo]);
+                vfnmadd231pd(V(1), V(3), ptr[rip + cLn2Lo]);
+
+                vmulpd(V(2), V(0), V(0));
+                vmulpd(V(3), V(1), V(1));
+                vmovapd(V(4), ptr[rip + c12]);
+                vmovapd(V(5), ptr[rip + c13]);
+                vmovapd(V(6), ptr[rip + c12]);
+                vmovapd(V(7), ptr[rip + c13]);
+                const std::array<std::pair<const Xbyak::Label*, const Xbyak::Label*>, 5> coefs{{
+                    {&c10, &c11},
+                    {&c8, &c9},
+                    {&c6, &c7},
+                    {&c4, &c5},
+                    {&c2, &c3},
+                }};
+                for (const auto& [ce, co] : coefs) {
+                    vfmadd213pd(V(4), V(2), ptr[rip + *ce]);
+                    vfmadd213pd(V(5), V(2), ptr[rip + *co]);
+                    vfmadd213pd(V(6), V(3), ptr[rip + *ce]);
+                    vfmadd213pd(V(7), V(3), ptr[rip + *co]);
+                }
+                vfmadd231pd(V(4), V(5), V(0));
+                vfmadd231pd(V(6), V(7), V(1));
+                vfmadd213pd(V(4), V(2), V(0));
+                vfmadd213pd(V(6), V(3), V(1));
+                vaddpd(V(0), V(4), ptr[rip + cOne]);
+                vaddpd(V(1), V(6), ptr[rip + cOne]);
+                vmulpd(V(0), V(0), V(8));
+                vmulpd(V(1), V(1), V(9));
+                ret();
+
+                L(slow);
+                EmitDualSlowFallback(Op_::EXP);
+
+                EmitVec(&cAbsMask, 0x7fffffffffffffffULL);
+                EmitVecDouble(&cMax, 700.0);
+                EmitVecDouble(&cInvLn2, 1.44269504088896340736);
+                EmitVecDouble(&cShift, 6755399441056767.0);
+                EmitVecDouble(&cLn2Hi, 0x1.62e42fefa39efp-1);
+                EmitVecDouble(&cLn2Lo, 0x1.abc9e3b39803fp-56);
+                EmitVecDouble(&cOne, 1.0);
+                EmitVecDouble(&c2, 1.0 / 2.0);
+                EmitVecDouble(&c3, 1.0 / 6.0);
+                EmitVecDouble(&c4, 1.0 / 24.0);
+                EmitVecDouble(&c5, 1.0 / 120.0);
+                EmitVecDouble(&c6, 1.0 / 720.0);
+                EmitVecDouble(&c7, 1.0 / 5040.0);
+                EmitVecDouble(&c8, 1.0 / 40320.0);
+                EmitVecDouble(&c9, 1.0 / 362880.0);
+                EmitVecDouble(&c10, 1.0 / 3628800.0);
+                EmitVecDouble(&c11, 1.0 / 39916800.0);
+                EmitVecDouble(&c12, 1.0 / 479001600.0);
+                EmitVecDouble(&c13, 1.0 / 6227020800.0);
+            }
+
+            void EmitDualLogRangeCheck(const Xbyak::Label& cDblMin, const Xbyak::Label& cDblMax, const Xbyak::Label& slow) {
+                if constexpr (AVX512_) {
+                    vcmppd(k1, V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
+                    vcmppd(k2, V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
+                    kandb(k1, k1, k2);
+                    vcmppd(k2, V(1), ptr[rip + cDblMin], _CMP_GE_OQ);
+                    kandb(k1, k1, k2);
+                    vcmppd(k2, V(1), ptr[rip + cDblMax], _CMP_LE_OQ);
+                    kandb(k1, k1, k2);
+                    kmovb(eax, k1);
+                } else {
+                    vcmppd(V(2), V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
+                    vcmppd(V(3), V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
+                    vandpd(V(2), V(2), V(3));
+                    vcmppd(V(3), V(1), ptr[rip + cDblMin], _CMP_GE_OQ);
+                    vandpd(V(2), V(2), V(3));
+                    vcmppd(V(3), V(1), ptr[rip + cDblMax], _CMP_LE_OQ);
+                    vandpd(V(2), V(2), V(3));
+                    vmovmskpd(eax, V(2));
+                }
+                cmp(eax, FULL_MASK);
+                jne(slow, T_NEAR);
+            }
+
+            void EmitDualBitwiseOrAnd(const VReg& dst, const VReg& src, const Xbyak::Label& mask, bool isOr) {
+                if constexpr (AVX512_) {
+                    if (isOr)
+                        vporq(dst, src, ptr[rip + mask]);
+                    else
+                        vpandq(dst, src, ptr[rip + mask]);
+                } else {
+                    if (isOr)
+                        vpor(dst, src, ptr[rip + mask]);
+                    else
+                        vpand(dst, src, ptr[rip + mask]);
+                }
+            }
+
+            void EmitLog2(bool fma) {
+                // Dual-pack log: inputs/outputs (V(0), V(1)), clobbers V(0..9) + RAX, preserves V(10..N-1).
+                align(32);
+                log2Offset_ = getSize();
+                endbr64();
+                if (!fma) {
+                    EmitDualSlowFallback(Op_::LOG);
+                    return;
+                }
+                Xbyak::Label slow;
+                Xbyak::Label cDblMin, cDblMax, cAdd, cTwo52, cBiasF, cMantMask, cOffset, cOne, cLn2Hi, cLn2Lo;
+                Xbyak::Label c3, c5, c7, c9, c11, c13, c15, c17, c19;
+                EmitDualLogRangeCheck(cDblMin, cDblMax, slow);
+
+                constexpr int pb = static_cast<int>(PACK_BYTES);
+                constexpr int frameBytes = 2 * pb + 8;
+                sub(rsp, frameBytes);
+
+                vpaddq(V(2), V(0), ptr[rip + cAdd]);
+                vpaddq(V(3), V(1), ptr[rip + cAdd]);
+                vpsrlq(V(8), V(2), 52);
+                vpsrlq(V(9), V(3), 52);
+                EmitDualBitwiseOrAnd(V(8), V(8), cTwo52, true);
+                EmitDualBitwiseOrAnd(V(9), V(9), cTwo52, true);
+                vsubpd(V(8), V(8), ptr[rip + cBiasF]);
+                vsubpd(V(9), V(9), ptr[rip + cBiasF]);
+                vmovupd(ptr[rsp], V(8));
+                vmovupd(ptr[rsp + pb], V(9));
+
+                EmitDualBitwiseOrAnd(V(2), V(2), cMantMask, false);
+                EmitDualBitwiseOrAnd(V(3), V(3), cMantMask, false);
+                vpaddq(V(2), V(2), ptr[rip + cOffset]);
+                vpaddq(V(3), V(3), ptr[rip + cOffset]);
+                vsubpd(V(4), V(2), ptr[rip + cOne]);
+                vsubpd(V(5), V(3), ptr[rip + cOne]);
+                vaddpd(V(2), V(2), ptr[rip + cOne]);
+                vaddpd(V(3), V(3), ptr[rip + cOne]);
+                vdivpd(V(0), V(4), V(2));
+                vdivpd(V(1), V(5), V(3));
+                vmulpd(V(2), V(0), V(0));
+                vmulpd(V(3), V(1), V(1));
+                vmulpd(V(8), V(2), V(2));
+                vmulpd(V(9), V(3), V(3));
+
+                vmovapd(V(4), ptr[rip + c19]);
+                vmovapd(V(5), ptr[rip + c17]);
+                vmovapd(V(6), ptr[rip + c19]);
+                vmovapd(V(7), ptr[rip + c17]);
+                const std::array<std::pair<const Xbyak::Label*, const Xbyak::Label*>, 3> pairs{{
+                    {&c15, &c13},
+                    {&c11, &c9},
+                    {&c7, &c5},
+                }};
+                for (const auto& [ce, co] : pairs) {
+                    vfmadd213pd(V(4), V(8), ptr[rip + *ce]);
+                    vfmadd213pd(V(5), V(8), ptr[rip + *co]);
+                    vfmadd213pd(V(6), V(9), ptr[rip + *ce]);
+                    vfmadd213pd(V(7), V(9), ptr[rip + *co]);
+                }
+                vfmadd213pd(V(4), V(8), ptr[rip + c3]);
+                vfmadd213pd(V(6), V(9), ptr[rip + c3]);
+                vfmadd231pd(V(4), V(5), V(2));
+                vfmadd231pd(V(6), V(7), V(3));
+
+                vmovupd(V(8), ptr[rsp]);
+                vmovupd(V(9), ptr[rsp + pb]);
+                vmulpd(V(2), V(0), V(2));
+                vmulpd(V(3), V(1), V(3));
+                vmulpd(V(4), V(2), V(4));
+                vmulpd(V(6), V(3), V(6));
+                vfmadd231pd(V(4), V(8), ptr[rip + cLn2Lo]);
+                vfmadd231pd(V(6), V(9), ptr[rip + cLn2Lo]);
+                vaddpd(V(0), V(0), V(0));
+                vaddpd(V(1), V(1), V(1));
+                vaddpd(V(0), V(0), V(4));
+                vaddpd(V(1), V(1), V(6));
+                vfmadd231pd(V(0), V(8), ptr[rip + cLn2Hi]);
+                vfmadd231pd(V(1), V(9), ptr[rip + cLn2Hi]);
+                add(rsp, frameBytes);
+                ret();
+
+                L(slow);
+                EmitDualSlowFallback(Op_::LOG);
+
+                EmitVecDouble(&cDblMin, std::numeric_limits<double>::min());
+                EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
+                EmitVec(&cAdd, 0x00095f619980c433ULL);
+                EmitVec(&cTwo52, 0x4330000000000000ULL);
+                EmitVecDouble(&cBiasF, 4503599627371519.0);
+                EmitVec(&cMantMask, 0x000fffffffffffffULL);
+                EmitVec(&cOffset, 0x3fe6a09e667f3bcdULL);
+                EmitVecDouble(&cOne, 1.0);
+                EmitVecDouble(&cLn2Hi, 0x1.62e42fefa39efp-1);
+                EmitVecDouble(&cLn2Lo, 0x1.abc9e3b39803fp-56);
+                EmitVecDouble(&c3, 2.0 / 3.0);
+                EmitVecDouble(&c5, 2.0 / 5.0);
+                EmitVecDouble(&c7, 2.0 / 7.0);
+                EmitVecDouble(&c9, 2.0 / 9.0);
+                EmitVecDouble(&c11, 2.0 / 11.0);
+                EmitVecDouble(&c13, 2.0 / 13.0);
+                EmitVecDouble(&c15, 2.0 / 15.0);
+                EmitVecDouble(&c17, 2.0 / 17.0);
+                EmitVecDouble(&c19, 2.0 / 19.0);
+            }
+
         public:
-            VectorMathStubs_() : CodeGenerator(AVX512_ ? 32768 : 16384, Xbyak::DontSetProtectRWE) {
+            VectorMathStubs_() : CodeGenerator(AVX512_ ? 49152 : 24576, Xbyak::DontSetProtectRWE) {
                 const bool fma = AVX512_ ? true : HasFma();
                 EmitExp(fma);
                 EmitLog(fma);
@@ -753,6 +1012,8 @@ namespace Dal::AAD::Jit {
                 EmitNpdf(fma);
                 EmitErfc(fma);
                 EmitPow(fma);
+                EmitExp2(fma);
+                EmitLog2(fma);
                 ready();
                 setProtectModeRE();
             }
@@ -776,11 +1037,25 @@ namespace Dal::AAD::Jit {
                     throw Unsupported_{"Unsupported JIT math stub"};
                 }
             }
+
+            [[nodiscard]] std::uintptr_t DualAddress(Op_ op) const {
+                const auto base = reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>());
+                if (op == Op_::EXP)
+                    return base + exp2Offset_;
+                if (op == Op_::LOG)
+                    return base + log2Offset_;
+                throw Unsupported_{"Unsupported dual JIT math stub"};
+            }
         };
 
         template <bool AVX512_> std::uintptr_t FastMathAddress(Op_ op) {
             static const VectorMathStubs_<AVX512_> stubs;
             return stubs.Address(op);
+        }
+
+        template <bool AVX512_> std::uintptr_t FastMathDualAddress(Op_ op) {
+            static const VectorMathStubs_<AVX512_> stubs;
+            return stubs.DualAddress(op);
         }
 
         double FoldArithmetic(Op_ op, double lv, double rv) {
@@ -1347,6 +1622,7 @@ namespace Dal::AAD::Jit {
             std::vector<bool> fusedSkipped_;
             std::vector<std::uint8_t> freg_;
             size_t count_;
+            size_t marketEnd_ = 0;
             std::uint8_t fregCount_ = FREG_COUNT;
             size_t spills_ = 0;
 
@@ -1585,10 +1861,12 @@ namespace Dal::AAD::Jit {
             void ReleaseSlot(Slot_ arg, Slot_ i, size_t first, const Slots_& last, Slots_* available, std::vector<std::uint8_t>* freeRegs) const {
                 if (arg == NO_SLOT || arg < first || last[arg] != i)
                     return;
-                if (freg_[arg] != NO_REG)
-                    freeRegs->push_back(freg_[arg]);
-                else if (address_[arg] != NO_SLOT)
+                if (freg_[arg] != NO_REG) {
+                    if (freeRegs)
+                        freeRegs->push_back(freg_[arg]);
+                } else if (address_[arg] != NO_SLOT) {
                     available->push_back(address_[arg]);
+                }
             }
 
             void ReleaseLoop(const LoopCall_& call,
@@ -1698,35 +1976,100 @@ namespace Dal::AAD::Jit {
                 return g.nodes_[path_[pos + 1] - g.Inputs()].op_ != Op_::LOOP;
             }
 
-            void AssignPath(const Graph_& g, const Slots_& last, Slots_* available, std::vector<std::uint8_t>* freeRegs) {
+            void ExpirePathRegs(Slot_ i, const Slots_& last, Slots_* activeRegs, std::vector<std::uint8_t>* freeRegs) const {
+                size_t keep = 0;
+                for (size_t k = 0; k < activeRegs->size(); ++k) {
+                    const Slot_ v = (*activeRegs)[k];
+                    if (last[v] <= i)
+                        freeRegs->push_back(freg_[v]);
+                    else
+                        (*activeRegs)[keep++] = v;
+                }
+                activeRegs->resize(keep);
+            }
+
+            static bool BetterEvictVictim(Slot_ cur, Slot_ prev, const Slots_& last, const std::vector<std::uint16_t>& useCount) {
+                return last[cur] > last[prev] || (last[cur] == last[prev] && useCount[cur] < useCount[prev]);
+            }
+
+            static size_t PickEvictVictim(const Slots_& activeRegs, const Slots_& last, const std::vector<std::uint16_t>& useCount) {
+                size_t best = 0;
+                for (size_t k = 1; k < activeRegs.size(); ++k)
+                    if (BetterEvictVictim(activeRegs[k], activeRegs[best], last, useCount))
+                        best = k;
+                return best;
+            }
+
+            void AllocatePathReg(Slot_ i,
+                                 const Slots_& last,
+                                 const std::vector<std::uint16_t>& useCount,
+                                 Slots_* activeRegs,
+                                 std::vector<std::uint8_t>* freeRegs) {
+                if (!freeRegs->empty()) {
+                    freg_[i] = freeRegs->back();
+                    freeRegs->pop_back();
+                    activeRegs->push_back(i);
+                    return;
+                }
+                ++spills_;
+                if (activeRegs->empty())
+                    return;
+                const size_t idx = PickEvictVictim(*activeRegs, last, useCount);
+                const Slot_ victim = (*activeRegs)[idx];
+                if (!BetterEvictVictim(victim, i, last, useCount))
+                    return;
+                freg_[i] = freg_[victim];
+                freg_[victim] = NO_REG;
+                (*activeRegs)[idx] = i;
+            }
+
+            void SelectPathRegs(const Graph_& g,
+                                const Slots_& last,
+                                const std::vector<std::uint16_t>& useCount,
+                                bool allowYmm0,
+                                std::vector<std::uint8_t>* freeRegs) {
                 const auto first = g.Inputs();
                 const auto end = g.Slots();
+                Slots_ activeRegs;
+                activeRegs.reserve(fregCount_);
                 for (size_t pos = 0; pos < path_.size(); ++pos) {
                     const auto i = path_[pos];
                     const auto& node = g.nodes_[i - first];
-                    Release(g, node, i, first, last, available, freeRegs);
-                    if (node.op_ == Op_::LOOP || PassesInYmm0(g, pos, i, last))
+                    ExpirePathRegs(i, last, &activeRegs, freeRegs);
+                    if (node.op_ == Op_::LOOP || (allowYmm0 && PassesInYmm0(g, pos, i, last)) || last[i] >= end)
                         continue;
-                    if (last[i] < end) {
-                        if (!freeRegs->empty()) {
-                            freg_[i] = freeRegs->back();
-                            freeRegs->pop_back();
-                            continue;
-                        }
-                        ++spills_;
-                    }
+                    AllocatePathReg(i, last, useCount, &activeRegs, freeRegs);
+                }
+            }
+
+            void AssignPathMemory(const Graph_& g, const Slots_& last, bool allowYmm0, Slots_* available) {
+                const auto first = g.Inputs();
+                for (size_t pos = 0; pos < path_.size(); ++pos) {
+                    const auto i = path_[pos];
+                    const auto& node = g.nodes_[i - first];
+                    Release(g, node, i, first, last, available, nullptr);
+                    if (node.op_ == Op_::LOOP || (allowYmm0 && PassesInYmm0(g, pos, i, last)) || freg_[i] != NO_REG)
+                        continue;
                     address_[i] = Allocate(available);
                 }
             }
 
-            void Assign(const Graph_& g, const Slots_& last) {
+            void Assign(const Graph_& g,
+                        const Slots_& last,
+                        const std::vector<std::uint16_t>& useCount,
+                        bool allowYmm0,
+                        bool separatePathSlots) {
                 Slots_ available;
                 std::vector<std::uint8_t> freeRegs;
                 freeRegs.reserve(fregCount_);
                 for (std::uint8_t r = fregCount_; r > 0; --r)
                     freeRegs.push_back(r - 1);
                 AssignMarket(g, last, &available, &freeRegs);
-                AssignPath(g, last, &available, &freeRegs);
+                marketEnd_ = count_;
+                if (separatePathSlots)
+                    available.clear();
+                SelectPathRegs(g, last, useCount, allowYmm0, &freeRegs);
+                AssignPathMemory(g, last, allowYmm0, &available);
             }
 
             void MarkSingleOperand(Slot_ arg, size_t i, Slots_* last, std::vector<std::uint16_t>* useCount) {
@@ -1846,7 +2189,9 @@ namespace Dal::AAD::Jit {
                      bool forceAllPath = false,
                      bool forwardOnly = false,
                      bool enableFma = false,
-                     std::uint8_t fregCount = FREG_COUNT)
+                     std::uint8_t fregCount = FREG_COUNT,
+                     bool allowYmm0 = true,
+                     bool separatePathSlots = false)
                 : use_(g.Slots()), address_(g.Slots(), NO_SLOT), fusedMul_(g.Slots(), NO_SLOT), fusedSkipped_(g.Slots(), false),
                   freg_(g.Slots(), NO_REG), count_(g.Inputs()), fregCount_(fregCount) {
                 const auto end = static_cast<Slot_>(g.Slots());
@@ -1873,7 +2218,7 @@ namespace Dal::AAD::Jit {
                 if (enableFma)
                     PlanFmaFusion(g, useCount, forceAllPath, &last);
                 Partition(g, last, forceAllPath, pin);
-                Assign(g, last);
+                Assign(g, last, useCount, allowYmm0, separatePathSlots);
                 guards->Visit([&](size_t& slot) { slot = address_[slot]; });
             }
         };
@@ -1891,7 +2236,12 @@ namespace Dal::AAD::Jit {
             static constexpr int PB = static_cast<int>(PACK_BYTES);
             static constexpr int NUM_VREGS = AVX512_ ? 32 : 16;
             static constexpr std::uint8_t FREG_COUNT = AVX512_ ? 26 : 10;
+            static constexpr std::uint8_t DUAL_FREG_BASE = 10;
+            static constexpr std::uint8_t DUAL_FREG_COUNT = static_cast<std::uint8_t>((NUM_VREGS - DUAL_FREG_BASE) / 2);
             static constexpr Slot_ REV_REGS = AVX512_ ? 29 : 13;
+            static constexpr Slot_ DUAL_REV_REGS = AVX512_ ? 14 : 6;
+            static constexpr size_t MAX_DUAL_PATH_NODES = 240;
+            static constexpr size_t MAX_DUAL_FRAME_BYTES = 3584;
             static constexpr int LOOP_FWD_FLAG_OFF = (NUM_VREGS - 6) * PB;
             static constexpr int LOOP_FWD_OUTER_OFF = LOOP_FWD_FLAG_OFF + 8;
             static constexpr int LOOP_FWD_STEPIN_OFF = LOOP_FWD_FLAG_OFF + 16;
@@ -1967,7 +2317,35 @@ namespace Dal::AAD::Jit {
             std::vector<std::pair<std::vector<std::uint32_t>, Xbyak::Label>> stepU32Pool_;
             std::vector<size_t> callParamIndex_;
             std::vector<size_t> callStepInIndex_;
+            struct DualLane_ {
+                bool active_ = false;
+                bool packB_ = false;
+                std::uint8_t fregBase_ = Primals_::FREG_BASE;
+                std::uint8_t revRegBase_ = 3;
+                size_t marketEnd_ = 0;
+                size_t normBytes_ = 0;
+                size_t packBAdjOff_ = 0;
+                size_t rootSeed_ = NO_OPERAND;
+
+                void SetPackA() {
+                    packB_ = false;
+                    fregBase_ = DUAL_FREG_BASE;
+                    revRegBase_ = 3;
+                }
+                void SetPackB() {
+                    packB_ = true;
+                    fregBase_ = static_cast<std::uint8_t>(DUAL_FREG_BASE + DUAL_FREG_COUNT);
+                    revRegBase_ = static_cast<std::uint8_t>(3 + DUAL_REV_REGS);
+                }
+            };
+
             LoopMode_ loopMode_;
+            DualLane_ dual_;
+            Guards_ dualGuards_;
+            std::unique_ptr<Primals_> dualPlan_;
+            bool useDualPack_ = false;
+            size_t dualFramePacks_ = 0;
+            size_t dualAdjOff_ = 0;
             const std::vector<size_t>* loadedFwdInvs_ = nullptr;
             const std::vector<size_t>* activeRevInvs_ = nullptr;
             Xbyak::Label forwardSubLabel_;
@@ -1985,48 +2363,215 @@ namespace Dal::AAD::Jit {
             struct Scratch_ {
                 // Regs 0..2 hold source and temporaries; regs 3..NUM_VREGS-1 hold live adjoints (preserved across math stubs).
                 static constexpr Slot_ REGISTERS = REV_REGS;
-                std::vector<Slot_> addresses_, free_;
-                Slot_ count_;
+                std::vector<Slot_> addresses_, freeRegs_, freeMem_, plannedReg_;
+                std::array<bool, REGISTERS> inUse_{};
+                Slot_ count_ = 0;
+                Slot_ fixedSlots_ = 0;
+                Slot_ peakCount_ = 0;
+                Slot_ regLimit_ = REGISTERS;
+                bool usePlanned_ = false;
                 size_t spills_ = 0;
+                size_t plannedSpills_ = 0;
 
-                Scratch_(const Graph_& g, size_t seed, bool accumulateInputs)
-                    : addresses_(g.Slots(), NO_SLOT), count_(static_cast<Slot_>(g.active_ + 1)) {
+                Scratch_(const Graph_& g, size_t seed, bool accumulateInputs, const Primals_* plan = nullptr, Slot_ regLimit = REGISTERS)
+                    : addresses_(g.Slots(), NO_SLOT), count_(static_cast<Slot_>(g.active_ + 1)), fixedSlots_(static_cast<Slot_>(g.active_ + 1)),
+                      peakCount_(static_cast<Slot_>(g.active_ + 1)), regLimit_(regLimit) {
                     if (accumulateInputs)
                         for (size_t i = 0; i < g.active_; ++i)
                             addresses_[i] = static_cast<Slot_>(REGISTERS + i);
                     addresses_[g.root_] = static_cast<Slot_>(REGISTERS + seed);
                     InitFree();
+                    if (plan && g.loopCalls_.empty())
+                        PlanReverseRegs(g, *plan, true);
                 }
 
-                static Scratch_ Multi(const Graph_& g) {
+                static Scratch_ Multi(const Graph_& g, const Primals_* plan = nullptr, Slot_ regLimit = REGISTERS) {
                     Scratch_ s;
                     s.addresses_.assign(g.Slots(), NO_SLOT);
                     s.count_ = static_cast<Slot_>(g.active_ + g.OutputCount());
+                    s.fixedSlots_ = s.count_;
+                    s.peakCount_ = s.count_;
+                    s.regLimit_ = regLimit;
                     for (size_t i = 0; i < g.active_; ++i)
                         s.addresses_[i] = static_cast<Slot_>(REGISTERS + i);
                     s.InitFree();
+                    if (plan && g.loopCalls_.empty())
+                        s.PlanReverseRegs(g, *plan, false);
                     return s;
                 }
 
                 Slot_ Allocate(Slot_ slot, size_t active) {
                     if (slot < active)
                         return REGISTERS + slot;
-                    if (free_.empty()) {
-                        ++spills_;
-                        return REGISTERS + count_++;
+                    if (usePlanned_) {
+                        if (const Slot_ reg = plannedReg_[slot]; reg != NO_SLOT) {
+                            inUse_[reg] = true;
+                            return reg;
+                        }
+                        return AllocSpill();
                     }
-                    const auto location = free_.back();
-                    free_.pop_back();
-                    return location;
+                    if (!freeRegs_.empty()) {
+                        const Slot_ location = freeRegs_.back();
+                        freeRegs_.pop_back();
+                        inUse_[location] = true;
+                        return location;
+                    }
+                    return AllocSpill();
+                }
+
+                void Release(Slot_ loc) {
+                    if (loc < REGISTERS) {
+                        inUse_[loc] = false;
+                        if (!usePlanned_)
+                            freeRegs_.push_back(loc);
+                    } else if (loc >= REGISTERS + fixedSlots_) {
+                        freeMem_.push_back(loc);
+                    }
                 }
 
             private:
                 Scratch_() = default;
 
                 void InitFree() {
-                    free_.reserve(REGISTERS);
-                    for (Slot_ i = REGISTERS; i; --i)
-                        free_.push_back(i - 1);
+                    freeRegs_.reserve(regLimit_);
+                    for (Slot_ i = regLimit_; i; --i)
+                        freeRegs_.push_back(i - 1);
+                }
+
+                Slot_ AllocSpill() {
+                    ++spills_;
+                    if (!freeMem_.empty()) {
+                        const Slot_ location = freeMem_.back();
+                        freeMem_.pop_back();
+                        return location;
+                    }
+                    return REGISTERS + count_++;
+                }
+
+                template <class F_> static void VisitBinaryRevOperands(const Node_& node, const Primals_& plan, const F_& fn) {
+                    if (plan.Active(node.left_))
+                        fn(node.left_);
+                    if (node.right_ != NO_OPERAND && node.right_ != node.left_ && plan.Active(node.right_))
+                        fn(node.right_);
+                }
+
+                template <class F_> static void VisitReverseOperands(const Node_& node, const Primals_& plan, const F_& fn) {
+                    if (node.op_ == Op_::SELECT) {
+                        if (plan.Active(node.right_))
+                            fn(node.right_);
+                        if (node.third_ != node.right_ && plan.Active(node.third_))
+                            fn(node.third_);
+                        return;
+                    }
+                    if (node.op_ == Op_::LOOKUP2D) {
+                        if (plan.Active(node.left_))
+                            fn(node.left_);
+                        return;
+                    }
+                    VisitBinaryRevOperands(node, plan, fn);
+                }
+
+                static void ExpireRevReg(Slot_ i,
+                                         const std::vector<Slot_>& plannedReg,
+                                         std::vector<Slot_>* activeRegs,
+                                         std::vector<Slot_>* freeRegs) {
+                    for (size_t k = 0; k < activeRegs->size(); ++k) {
+                        if ((*activeRegs)[k] == i) {
+                            freeRegs->push_back(plannedReg[i]);
+                            (*activeRegs)[k] = activeRegs->back();
+                            activeRegs->pop_back();
+                            return;
+                        }
+                    }
+                }
+
+                static size_t PickFarthestRevVictim(const std::vector<Slot_>& activeRegs) {
+                    size_t best = 0;
+                    for (size_t k = 1; k < activeRegs.size(); ++k)
+                        if (activeRegs[k] < activeRegs[best])
+                            best = k;
+                    return best;
+                }
+
+                void AssignPlannedRevReg(Slot_ s, std::vector<Slot_>* activeRegs, std::vector<Slot_>* freeRegs) {
+                    if (!freeRegs->empty()) {
+                        plannedReg_[s] = freeRegs->back();
+                        freeRegs->pop_back();
+                        activeRegs->push_back(s);
+                        return;
+                    }
+                    ++plannedSpills_;
+                    if (activeRegs->empty())
+                        return;
+                    const size_t idx = PickFarthestRevVictim(*activeRegs);
+                    const Slot_ victim = (*activeRegs)[idx];
+                    if (victim >= s)
+                        return;
+                    plannedReg_[s] = plannedReg_[victim];
+                    plannedReg_[victim] = NO_SLOT;
+                    (*activeRegs)[idx] = s;
+                }
+
+                static Slot_ AllocSimSpill(Slot_* simCount, std::vector<Slot_>* simFree) {
+                    if (simFree->empty())
+                        return (*simCount)++;
+                    const Slot_ s = simFree->back();
+                    simFree->pop_back();
+                    return s;
+                }
+
+                void SimulateSpillPeak(const Graph_& g, const Primals_& plan, const std::vector<Slot_>& birth) {
+                    const size_t first = g.Inputs();
+                    Slot_ simCount = fixedSlots_;
+                    std::vector<Slot_> simFree;
+                    std::vector<Slot_> simSlot(g.Slots(), NO_SLOT);
+                    for (size_t i = g.Slots(); i-- > first;) {
+                        if (!plan.use_[i].reverse_)
+                            continue;
+                        if (simSlot[i] != NO_SLOT)
+                            simFree.push_back(simSlot[i]);
+                        VisitReverseOperands(g.nodes_[i - first], plan, [&](Slot_ s) {
+                            if (s >= first && birth[s] == i && plannedReg_[s] == NO_SLOT && simSlot[s] == NO_SLOT)
+                                simSlot[s] = AllocSimSpill(&simCount, &simFree);
+                        });
+                    }
+                    peakCount_ = simCount;
+                }
+
+                static std::vector<Slot_> ComputeReverseBirths(const Graph_& g, const Primals_& plan, bool singleRoot) {
+                    const size_t first = g.Inputs();
+                    const size_t slots = g.Slots();
+                    std::vector<Slot_> birth(slots, 0);
+                    for (size_t i = slots; i-- > first;) {
+                        if (!plan.use_[i].reverse_)
+                            continue;
+                        VisitReverseOperands(g.nodes_[i - first], plan, [&](Slot_ s) {
+                            if (s >= first && (!singleRoot || s != g.root_) && birth[s] == 0)
+                                birth[s] = static_cast<Slot_>(i);
+                        });
+                    }
+                    return birth;
+                }
+
+                void PlanReverseRegs(const Graph_& g, const Primals_& plan, bool singleRoot) {
+                    const size_t first = g.Inputs();
+                    const size_t slots = g.Slots();
+                    const auto birth = ComputeReverseBirths(g, plan, singleRoot);
+                    plannedReg_.assign(slots, NO_SLOT);
+                    std::vector<Slot_> activeRegs;
+                    activeRegs.reserve(regLimit_);
+                    std::vector<Slot_> freeRegs = freeRegs_;
+                    for (size_t i = slots; i-- > first;) {
+                        if (!plan.use_[i].reverse_)
+                            continue;
+                        ExpireRevReg(static_cast<Slot_>(i), plannedReg_, &activeRegs, &freeRegs);
+                        VisitReverseOperands(g.nodes_[i - first], plan, [&](Slot_ s) {
+                            if (s >= first && birth[s] == i)
+                                AssignPlannedRevReg(s, &activeRegs, &freeRegs);
+                        });
+                    }
+                    usePlanned_ = true;
+                    SimulateSpillPeak(g, plan, birth);
                 }
             };
 
@@ -2054,11 +2599,15 @@ namespace Dal::AAD::Jit {
             [[nodiscard]] Xbyak::Address NodePrimalAddress(size_t addr) const {
                 if (loopMode_.active_)
                     return ptr[rbx + (loopMode_.carries_ + (addr - loopMode_.bodyInputs_)) * PACK_BYTES];
+                if (dual_.packB_ && addr >= dual_.marketEnd_)
+                    return ptr[rbp + (addr - dual_.marketEnd_) * PACK_BYTES];
                 return Address(addr);
             }
             [[nodiscard]] Xbyak::Address SlotAddress(size_t slot, const Graph_& g) const {
                 if (slot >= g.active_ && slot < g.Inputs())
-                    return ptr[r12 + (slot - g.active_) * PACK_BYTES];
+                    return ptr[r12 + (dual_.packB_ ? dual_.normBytes_ : 0U) + (slot - g.active_) * PACK_BYTES];
+                if (dual_.packB_ && slot >= dual_.marketEnd_)
+                    return ptr[rbp + (slot - dual_.marketEnd_) * PACK_BYTES];
                 return Address(slot);
             }
             [[nodiscard]] Xbyak::Address LoopPrimalAddress(Slot_ slot, const Primals_& plan) const {
@@ -2077,15 +2626,15 @@ namespace Dal::AAD::Jit {
                 if (plan.IsDirectParam(g, slot))
                     return Address(passiveOffset_ + g.nodes_[slot - g.Inputs()].left_);
                 if (streamNormals && slot >= g.active_ && slot < g.Inputs())
-                    return ptr[r12 + (slot - g.active_) * PACK_BYTES];
-                return Address(plan.address_[slot]);
+                    return ptr[r12 + (dual_.packB_ ? dual_.normBytes_ : 0U) + (slot - g.active_) * PACK_BYTES];
+                return NodePrimalAddress(plan.address_[slot]);
             }
             [[nodiscard]] Xbyak::Address SeedAddress(size_t k) const {
                 if (loopMode_.active_)
                     return ptr[rbp + (loopMode_.bodyActive_ + k) * PACK_BYTES];
                 return Address(primalPacks_ + activeInputs_ + k);
             }
-            static VReg FReg(std::uint8_t idx) { return VReg(Primals_::FREG_BASE + idx); }
+            [[nodiscard]] VReg FReg(std::uint8_t idx) const { return VReg(dual_.fregBase_ + idx); }
 
             Xbyak::Label& ConstLabelBits(std::uint64_t bits) {
                 const auto it = constIndex_.find(bits);
@@ -2669,11 +3218,14 @@ namespace Dal::AAD::Jit {
             }
 
             Xbyak::Address AdjointSlot(Slot_ slot) const {
+                const size_t idx = slot - Scratch_::REGISTERS;
                 if (loopMode_.active_)
-                    return ptr[rbp + (slot - Scratch_::REGISTERS) * PACK_BYTES];
-                return Address(primalPacks_ + slot - Scratch_::REGISTERS);
+                    return ptr[rbp + idx * PACK_BYTES];
+                if (dual_.packB_ && idx != dual_.rootSeed_)
+                    return ptr[rbp + (dual_.packBAdjOff_ + idx) * PACK_BYTES];
+                return Address(primalPacks_ + idx);
             }
-            static VReg Register(Slot_ slot) { return VReg(3 + slot); }
+            [[nodiscard]] VReg Register(Slot_ slot) const { return VReg(dual_.revRegBase_ + slot); }
             VReg PartialRegister(bool accumulate, Slot_ address) const {
                 return !accumulate && address < Scratch_::REGISTERS ? Register(address) : V(1);
             }
@@ -3250,7 +3802,7 @@ namespace Dal::AAD::Jit {
                         const Slot_ reg = addr;
                         addr = Scratch_::REGISTERS + scratch->count_++;
                         vmovapd(AdjointSlot(addr), Register(reg));
-                        scratch->free_.push_back(reg);
+                        scratch->Release(reg);
                     }
                     const size_t packIdx = primalPacks_ + (addr - Scratch_::REGISTERS);
                     Admit(packIdx * PACK_BYTES <= std::numeric_limits<std::uint32_t>::max(), "JIT step adjoint offset limit");
@@ -3394,7 +3946,7 @@ namespace Dal::AAD::Jit {
                 else
                     vmovapd(V(0), AdjointSlot(source));
                 if (output != graph.root_)
-                    scratch->free_.push_back(source);
+                    scratch->Release(source);
                 ReverseNode(output, node, graph, plan, true, scratch);
             }
 
@@ -3405,7 +3957,7 @@ namespace Dal::AAD::Jit {
                         vmovapd(V(0), Register(source));
                     else
                         vmovapd(V(0), AdjointSlot(source));
-                    scratch->free_.push_back(source);
+                    scratch->Release(source);
                     for (const size_t k : seeds)
                         vaddpd(V(0), V(0), SeedAddress(k));
                     return;
@@ -3432,7 +3984,7 @@ namespace Dal::AAD::Jit {
                     }
                 }
                 activeRevInvs_ = nullptr;
-                Scratch_ scratch = Scratch_::Multi(graph);
+                Scratch_ scratch = Scratch_::Multi(graph, &plan);
                 for (size_t i = slots; i-- > first;) {
                     if (!plan.use_[i].reverse_)
                         continue;
@@ -3453,13 +4005,13 @@ namespace Dal::AAD::Jit {
                     workspacePacks_ = std::max(workspacePacks_, primalPacks_ + scratch.count_);
             }
 
-            void EmitBatchGuardsAvx512(const Graph_& graph, const Primals_& plan, Xbyak::Label* batchFail) {
+            void EmitBatchGuardsAvx512(const Graph_& graph, const Primals_& plan, const Guards_& guards, Xbyak::Label* batchFail) {
                 kxorb(k5, k5, k5);
                 vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
                 vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
-                if (!guards_.denominators_.empty() || !guards_.degrees_.empty())
+                if (!guards.denominators_.empty() || !guards.degrees_.empty())
                     vxorpd(V(8), V(8), V(8));
-                if (!guards_.degrees_.empty()) {
+                if (!guards.degrees_.empty()) {
                     vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
                     vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
                     vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
@@ -3469,12 +4021,12 @@ namespace Dal::AAD::Jit {
                     vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
                     korb(k5, k5, k1);
                 }
-                for (const auto slot : guards_.spots_) {
+                for (const auto slot : guards.spots_) {
                     vandpd(V(0), V(6), SlotAddress(slot, graph));
                     vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
                     korb(k5, k5, k1);
                 }
-                for (const auto slot : guards_.denominators_) {
+                for (const auto slot : guards.denominators_) {
                     vmovapd(V(0), SlotAddress(slot, graph));
                     vandpd(V(1), V(6), V(0));
                     vcmppd(k1, V(1), V(7), _CMP_NLT_UQ);
@@ -3482,7 +4034,7 @@ namespace Dal::AAD::Jit {
                     korb(k1, k1, k2);
                     korb(k5, k5, k1);
                 }
-                for (const auto slot : guards_.degrees_) {
+                for (const auto slot : guards.degrees_) {
                     vmovapd(V(0), SlotAddress(slot, graph));
                     vcmppd(k1, V(0), V(9), _CMP_GE_OQ);
                     vcmppd(k2, V(0), V(10), _CMP_LE_OQ);
@@ -3499,18 +4051,18 @@ namespace Dal::AAD::Jit {
                 jnz(*batchFail, T_NEAR);
             }
 
-            void EmitBatchGuardsAvx2Checks(const Graph_& graph, const Primals_& plan) {
+            void EmitBatchGuardsAvx2Checks(const Graph_& graph, const Primals_& plan, const Guards_& guards) {
                 for (size_t k = 0; k < graph.OutputCount(); ++k) {
                     vandpd(V(0), V(6), PrimalAddress(static_cast<Slot_>(graph.OutputAt(k)), graph, plan, true));
                     vcmppd(V(0), V(0), V(7), _CMP_NLT_UQ);
                     vorpd(V(5), V(5), V(0));
                 }
-                for (const auto slot : guards_.spots_) {
+                for (const auto slot : guards.spots_) {
                     vandpd(V(0), V(6), SlotAddress(slot, graph));
                     vcmppd(V(0), V(0), V(7), _CMP_NLT_UQ);
                     vorpd(V(5), V(5), V(0));
                 }
-                for (const auto slot : guards_.denominators_) {
+                for (const auto slot : guards.denominators_) {
                     vmovapd(V(0), SlotAddress(slot, graph));
                     vandpd(V(1), V(6), V(0));
                     vcmppd(V(1), V(1), V(7), _CMP_NLT_UQ);
@@ -3518,7 +4070,7 @@ namespace Dal::AAD::Jit {
                     vorpd(V(1), V(1), V(2));
                     vorpd(V(5), V(5), V(1));
                 }
-                for (const auto slot : guards_.degrees_) {
+                for (const auto slot : guards.degrees_) {
                     vmovapd(V(0), SlotAddress(slot, graph));
                     vcmppd(V(1), V(0), V(9), _CMP_GE_OQ);
                     vcmppd(V(2), V(0), V(10), _CMP_LE_OQ);
@@ -3532,23 +4084,23 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitBatchGuards(const Graph_& graph, const Primals_& plan, Xbyak::Label* batchFail) {
+            void EmitBatchGuards(const Graph_& graph, const Primals_& plan, const Guards_& guards, Xbyak::Label* batchFail) {
                 if constexpr (AVX512_) {
-                    EmitBatchGuardsAvx512(graph, plan, batchFail);
+                    EmitBatchGuardsAvx512(graph, plan, guards, batchFail);
                     return;
                 }
                 vxorpd(V(5), V(5), V(5));
                 vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
                 vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
-                if (!guards_.denominators_.empty() || !guards_.degrees_.empty())
+                if (!guards.denominators_.empty() || !guards.degrees_.empty())
                     vxorpd(V(8), V(8), V(8));
-                if (!guards_.degrees_.empty()) {
+                if (!guards.degrees_.empty()) {
                     vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
                     vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
                     vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
                     EmitAllOnes(V(12));
                 }
-                EmitBatchGuardsAvx2Checks(graph, plan);
+                EmitBatchGuardsAvx2Checks(graph, plan, guards);
                 vmovmskpd(eax, V(5));
                 test(eax, eax);
                 jnz(*batchFail, T_NEAR);
@@ -4824,18 +5376,175 @@ namespace Dal::AAD::Jit {
                 EmitEpilogue();
             }
 
-            void EmitForwardBatchSumEntry(const Graph_& graph, const Primals_& plan) {
+            void EmitDualStackSetup(size_t framePacks) {
+                const int frameBytes = static_cast<int>(framePacks * PACK_BYTES);
+                push(rbp);
+                mov(rax, rsp);
+                sub(rsp, frameBytes + PB);
+                and_(rsp, -PB);
+                mov(rbp, rsp);
+                mov(ptr[rbp + frameBytes], rax);
+            }
+
+            void EmitDualStackRestore(size_t framePacks) {
+                const int frameBytes = static_cast<int>(framePacks * PACK_BYTES);
+                mov(rsp, ptr[rbp + frameBytes]);
+                pop(rbp);
+            }
+
+            void EmitDualFailRecompute(Xbyak::Label* forwardBatchBody, Xbyak::Label* batchFail) {
+#ifdef _WIN32
+                sub(rsp, 32);
+                mov(rcx, rbx);
+                mov(rdx, r12);
+                mov(r8d, 1);
+                xor_(r9d, r9d);
+                call(*forwardBatchBody);
+                add(rsp, 32);
+#else
+                mov(rdi, rbx);
+                mov(rsi, r12);
+                mov(edx, 1);
+                xor_(ecx, ecx);
+                call(*forwardBatchBody);
+#endif
+                jmp(*batchFail, T_NEAR);
+            }
+
+            void EmitDualMathStub(size_t output, const Node_& node, const Graph_& graph, const Primals_& plan) {
+                dual_.SetPackA();
+                LoadOperandInto(V(0), node.left_, graph, plan, NO_OPERAND, true);
+                dual_.SetPackB();
+                LoadOperandInto(V(1), node.left_, graph, plan, NO_OPERAND, true);
+                mov(rax, FastMathDualAddress<AVX512_>(node.op_));
+                call(rax);
+                dual_.SetPackA();
+                if (plan.freg_[output] != Primals_::NO_REG)
+                    vmovapd(FReg(plan.freg_[output]), V(0));
+                if (plan.address_[output] != NO_SLOT)
+                    vmovapd(NodePrimalAddress(plan.address_[output]), V(0));
+                dual_.SetPackB();
+                if (plan.freg_[output] != Primals_::NO_REG)
+                    vmovapd(FReg(plan.freg_[output]), V(1));
+                if (plan.address_[output] != NO_SLOT)
+                    vmovapd(NodePrimalAddress(plan.address_[output]), V(1));
+            }
+
+            void EmitDualBatchForward(const Graph_& graph, const Primals_& plan) {
+                const auto first = graph.Inputs();
+                for (const auto i : plan.path_) {
+                    const auto& node = graph.nodes_[i - first];
+                    if (fma_ && (node.op_ == Op_::EXP || node.op_ == Op_::LOG) && plan.fusedMul_[i] == NO_SLOT) {
+                        EmitDualMathStub(i, node, graph, plan);
+                        continue;
+                    }
+                    size_t noYmmA = NO_OPERAND;
+                    size_t noYmmB = NO_OPERAND;
+                    dual_.SetPackA();
+                    Forward(i, node, graph, plan, &noYmmA, true);
+                    dual_.SetPackB();
+                    Forward(i, node, graph, plan, &noYmmB, true);
+                }
+            }
+
+            void EmitDualGuardsAndPayoff(
+                const Graph_& graph, const Primals_& plan, Xbyak::Label* dualFailA, Xbyak::Label* dualFailB) {
+                dual_.SetPackA();
+                EmitBatchGuards(graph, plan, dualGuards_, dualFailA);
+                dual_.SetPackB();
+                EmitBatchGuards(graph, plan, dualGuards_, dualFailB);
+                for (size_t k = 0; k < graph.OutputCount(); ++k) {
+                    const Slot_ outSlot = static_cast<Slot_>(graph.OutputAt(k));
+                    vmovapd(V(0), ptr[r15 + k * PACK_BYTES]);
+                    dual_.SetPackA();
+                    vaddpd(V(0), V(0), PrimalAddress(outSlot, graph, plan, true));
+                    dual_.SetPackB();
+                    vaddpd(V(0), V(0), PrimalAddress(outSlot, graph, plan, true));
+                    vmovapd(ptr[r15 + k * PACK_BYTES], V(0));
+                }
+            }
+
+            void EmitDualAdjointInit(size_t active) {
+                if (active == 0)
+                    return;
+                vxorpd(V(0), V(0), V(0));
+                for (size_t i = 0; i < active; ++i)
+                    vmovapd(ptr[rbp + (dualAdjOff_ + i) * PACK_BYTES], V(0));
+            }
+
+            void EmitDualAdjointFold(size_t active) {
+                for (size_t i = 0; i < active; ++i) {
+                    vmovapd(V(0), Address(primalPacks_ + i));
+                    vaddpd(V(0), V(0), ptr[rbp + (dualAdjOff_ + i) * PACK_BYTES]);
+                    vmovapd(Address(primalPacks_ + i), V(0));
+                }
+            }
+
+            void EmitDualReverse(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
+                const auto first = graph.Inputs();
+                Scratch_ scratchA(graph, raw.Seed(), true, &plan, DUAL_REV_REGS);
+                Scratch_ scratchB(graph, raw.Seed(), true, &plan, DUAL_REV_REGS);
+                for (size_t i = graph.Slots(); i-- > first;) {
+                    if (!plan.use_[i].reverse_)
+                        continue;
+                    dual_.SetPackA();
+                    ReverseSingle(i, graph.nodes_[i - first], graph, plan, &scratchA);
+                    dual_.SetPackB();
+                    ReverseSingle(i, graph.nodes_[i - first], graph, plan, &scratchB);
+                }
+                workspacePacks_ = std::max(workspacePacks_, primalPacks_ + scratchA.count_);
+            }
+
+            void EmitDualForwardSumLoop(const Graph_& graph, Xbyak::Label* forwardBatchBody, Xbyak::Label* tailStart, Xbyak::Label* batchFail) {
+                const size_t fwdFramePacks = dualPlan_->count_ - dualPlan_->marketEnd_;
+                Xbyak::Label dualLoop, dualFailA, dualFailB;
+                cmp(r13, 2);
+                jb(*tailStart, T_NEAR);
+                EmitDualStackSetup(fwdFramePacks);
+                dual_.active_ = true;
+                dual_.marketEnd_ = dualPlan_->marketEnd_;
+                dual_.normBytes_ = graph.normals_ * PACK_BYTES;
+                dual_.packBAdjOff_ = 0;
+                dual_.rootSeed_ = NO_OPERAND;
+                L(dualLoop);
+                EmitDualBatchForward(graph, *dualPlan_);
+                EmitDualGuardsAndPayoff(graph, *dualPlan_, &dualFailA, &dualFailB);
+                if (graph.normals_)
+                    add(r12, static_cast<std::int32_t>(2 * graph.normals_ * PACK_BYTES));
+                add(r14, 2);
+                lea(rax, ptr[r14 + 2]);
+                cmp(rax, r13);
+                jbe(dualLoop, T_NEAR);
+                dual_ = DualLane_{};
+                EmitDualStackRestore(fwdFramePacks);
+                jmp(*tailStart, T_NEAR);
+
+                L(dualFailB);
+                if (graph.normals_)
+                    add(r12, static_cast<std::int32_t>(graph.normals_ * PACK_BYTES));
+                inc(r14);
+                L(dualFailA);
+                EmitDualStackRestore(fwdFramePacks);
+                EmitDualFailRecompute(forwardBatchBody, batchFail);
+            }
+
+            void EmitForwardBatchSumEntry(const Graph_& graph, const Primals_& plan, Xbyak::Label* forwardBatchBody) {
                 forwardBatchSumOffset_ = getSize();
                 endbr64();
                 EmitBatchPrologue();
-                Xbyak::Label loop, done, fail;
+                Xbyak::Label tailStart, loop, done, fail;
                 xor_(r14d, r14d);
                 test(r13, r13);
                 jz(done, T_NEAR);
+                if (useDualPack_)
+                    EmitDualForwardSumLoop(graph, forwardBatchBody, &tailStart, &fail);
 
+                L(tailStart);
+                cmp(r14, r13);
+                jae(done, T_NEAR);
                 L(loop);
                 EmitBatchForward(graph, plan, &fail);
-                EmitBatchGuards(graph, plan, &fail);
+                EmitBatchGuards(graph, plan, guards_, &fail);
                 for (size_t k = 0; k < graph.OutputCount(); ++k) {
                     vmovapd(V(0), ptr[r15 + k * PACK_BYTES]);
                     vaddpd(V(0), V(0), PrimalAddress(static_cast<Slot_>(graph.OutputAt(k)), graph, plan, true));
@@ -4900,7 +5609,7 @@ namespace Dal::AAD::Jit {
                 }
                 const auto first = graph.Inputs();
                 activeRevInvs_ = nullptr;
-                Scratch_ scratch(graph, raw.Seed(), true);
+                Scratch_ scratch(graph, raw.Seed(), true, &plan);
                 EmitTrivialRootSeed(raw, graph);
                 for (size_t i = graph.Slots(); i-- > first;) {
                     if (!plan.use_[i].reverse_)
@@ -4919,7 +5628,7 @@ namespace Dal::AAD::Jit {
                 Xbyak::Label skipGuards;
                 test(r15, r15);
                 jz(skipGuards, T_NEAR);
-                EmitBatchGuards(graph, plan, batchFail);
+                EmitBatchGuards(graph, plan, guards_, batchFail);
                 for (size_t k = 0; k < graph.OutputCount(); ++k) {
                     vmovapd(V(0), ptr[r15 + k * PACK_BYTES]);
                     vaddpd(V(0), V(0), PrimalAddress(static_cast<Slot_>(graph.OutputAt(k)), graph, plan, true));
@@ -4929,10 +5638,49 @@ namespace Dal::AAD::Jit {
                 EmitBatchReverse(raw, graph, plan);
             }
 
-            void EmitFullAadEntries(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
+            void EmitDualAadLoop(
+                const Graph_& raw, const Graph_& graph, Xbyak::Label* forwardBatchBody, Xbyak::Label* tailStart, Xbyak::Label* batchFail) {
+                Xbyak::Label dualLoop, dualSkipGuards, dualFailA, dualFailB;
+                cmp(r13, 2);
+                jb(*tailStart, T_NEAR);
+                EmitDualStackSetup(dualFramePacks_);
+                EmitDualAdjointInit(graph.active_);
+                dual_.active_ = true;
+                dual_.marketEnd_ = dualPlan_->marketEnd_;
+                dual_.normBytes_ = graph.normals_ * PACK_BYTES;
+                dual_.packBAdjOff_ = dualAdjOff_;
+                dual_.rootSeed_ = raw.Seed();
+                L(dualLoop);
+                EmitDualBatchForward(graph, *dualPlan_);
+                test(r15, r15);
+                jz(dualSkipGuards, T_NEAR);
+                EmitDualGuardsAndPayoff(graph, *dualPlan_, &dualFailA, &dualFailB);
+                L(dualSkipGuards);
+                EmitDualReverse(raw, graph, *dualPlan_);
+                if (graph.normals_)
+                    add(r12, static_cast<std::int32_t>(2 * graph.normals_ * PACK_BYTES));
+                add(r14, 2);
+                lea(rax, ptr[r14 + 2]);
+                cmp(rax, r13);
+                jbe(dualLoop, T_NEAR);
+                dual_ = DualLane_{};
+                EmitDualAdjointFold(graph.active_);
+                EmitDualStackRestore(dualFramePacks_);
+                jmp(*tailStart, T_NEAR);
+
+                L(dualFailB);
+                if (graph.normals_)
+                    add(r12, static_cast<std::int32_t>(graph.normals_ * PACK_BYTES));
+                inc(r14);
+                L(dualFailA);
+                EmitDualStackRestore(dualFramePacks_);
+                EmitDualFailRecompute(forwardBatchBody, batchFail);
+            }
+
+            void EmitFullAadEntries(const Graph_& raw, const Graph_& graph, const Primals_& plan, Xbyak::Label* forwardBatchBody) {
                 EmitReversePathSub(raw, graph, plan);
                 runOffset_ = getSize();
-                Xbyak::Label batchBody, batchLoop, batchDone, batchFail;
+                Xbyak::Label batchBody, tailStart, batchLoop, batchDone, batchFail;
                 EmitSinglePackEntry(raw, graph, &batchBody);
                 batchOffset_ = getSize();
                 endbr64();
@@ -4941,6 +5689,11 @@ namespace Dal::AAD::Jit {
                 xor_(r14d, r14d);
                 test(r13, r13);
                 jz(batchDone, T_NEAR);
+                if (useDualPack_)
+                    EmitDualAadLoop(raw, graph, forwardBatchBody, &tailStart, &batchFail);
+                L(tailStart);
+                cmp(r14, r13);
+                jae(batchDone, T_NEAR);
                 L(batchLoop);
                 EmitPathAndReverse(raw, graph, plan, &batchFail);
                 if (graph.normals_)
@@ -4954,6 +5707,50 @@ namespace Dal::AAD::Jit {
                 L(batchFail);
                 EmitBatchFailure(graph);
                 EmitReverseEntry(raw, graph, plan);
+            }
+
+            [[nodiscard]] size_t CountDualMathStubs(const Graph_& graph, const Primals_& plan) const {
+                const size_t first = graph.Inputs();
+                size_t count = 0;
+                for (const auto i : plan.path_) {
+                    const Op_ op = graph.nodes_[i - first].op_;
+                    if (op == Op_::EXP || op == Op_::LOG)
+                        ++count;
+                }
+                return count;
+            }
+
+            [[nodiscard]] bool EligibleForDualPack(const Graph_& raw, const Graph_& graph, const Primals_& plan) const {
+                if (!fma_ || !graph.loopCalls_.empty() || !graph.tables_.empty())
+                    return false;
+                if (raw.IsMultiOutput() || graph.root_ < graph.active_)
+                    return false;
+                return !plan.path_.empty() && plan.path_.size() <= MAX_DUAL_PATH_NODES && CountDualMathStubs(graph, plan) >= 3;
+            }
+
+            void InitDualPackPlan(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
+                if (!EligibleForDualPack(raw, graph, plan))
+                    return;
+                Guards_ dg = graph.guards_;
+                auto dp = std::make_unique<Primals_>(graph, &dg, false, forwardOnly_, fma_, DUAL_FREG_COUNT, false, true);
+                if (dp->spills_ > plan.spills_)
+                    return;
+                const size_t pathPrimals = dp->count_ - dp->marketEnd_;
+                size_t adjPacks = 0;
+                if (!forwardOnly_) {
+                    const Scratch_ singleChk(graph, raw.Seed(), true, &plan);
+                    const Scratch_ dualChk(graph, raw.Seed(), true, dp.get(), DUAL_REV_REGS);
+                    if (dualChk.plannedSpills_ > singleChk.plannedSpills_ + 2)
+                        return;
+                    adjPacks = dualChk.peakCount_;
+                }
+                if ((pathPrimals + adjPacks + 2) * PACK_BYTES > MAX_DUAL_FRAME_BYTES)
+                    return;
+                dualGuards_ = std::move(dg);
+                dualPlan_ = std::move(dp);
+                dualAdjOff_ = pathPrimals;
+                dualFramePacks_ = pathPrimals + adjPacks;
+                useDualPack_ = true;
             }
 
             template <class E_, class B_, class FB_>
@@ -4977,14 +5774,15 @@ namespace Dal::AAD::Jit {
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
                 const Primals_ plan(graph, &guards_, false, forwardOnly_, fma_, FREG_COUNT);
+                InitDualPackPlan(raw, graph, plan);
                 forwardSpills_ += plan.spills_;
                 activeInputs_ = graph.active_;
                 passiveParams_ = graph.passiveParams_;
-                passiveOffset_ = plan.count_;
+                passiveOffset_ = useDualPack_ ? std::max(plan.count_, dualPlan_->count_) : plan.count_;
                 InitLookupTables(graph);
                 EmitPrepareEntry(graph, plan);
                 EmitLoopBodies(graph);
-                primalPacks_ = PlanLoopWorkspace(graph, plan, plan.count_ + passiveParams_);
+                primalPacks_ = PlanLoopWorkspace(graph, plan, passiveOffset_ + passiveParams_);
                 for (auto& rt : lookupTables_)
                     rt.adjBaseSlot_ = primalPacks_ + rt.baseSlot_;
                 const size_t outCount = graph.OutputCount();
@@ -4997,14 +5795,14 @@ namespace Dal::AAD::Jit {
                 payoff_ = outputs_.front();
                 workspacePacks_ = forwardOnly_ ? primalPacks_ : (primalPacks_ + activeInputs_ + outCount);
 
+                Xbyak::Label forwardBatchBody;
                 EmitForwardPathSub(graph, plan);
                 if (!forwardOnly_)
-                    EmitFullAadEntries(raw, graph, plan);
+                    EmitFullAadEntries(raw, graph, plan, &forwardBatchBody);
 
-                Xbyak::Label forwardBatchBody;
                 EmitForwardEntry(graph, &forwardBatchBody);
                 EmitForwardBatchEntry(graph, plan, &forwardBatchBody);
-                EmitForwardBatchSumEntry(graph, plan);
+                EmitForwardBatchSumEntry(graph, plan, &forwardBatchBody);
 
                 EmitLookup2DSubroutines();
                 EmitConstPool();

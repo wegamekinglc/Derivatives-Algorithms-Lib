@@ -2032,6 +2032,172 @@ TEST(JitRecordTest, TestRecordScopeCompileWideAndAvx512TangentJacobianCodegen) {
 }
 
 namespace {
+    Jit::Graph_ BuildForwardSpillPressureGraph() {
+        Jit::Graph_ g{2, 4};
+        const auto x = g.Input(0), y = g.Input(1);
+        const auto z0 = g.Input(2), z1 = g.Input(3), z2 = g.Input(4), z3 = g.Input(5);
+        std::vector<Jit::Scalar_> cold;
+        for (size_t k = 0; k < 12; ++k) {
+            const double c = 0.05 * static_cast<double>(k + 1);
+            cold.push_back((z0 + c) * (z1 + 0.2 * c) + (z2 - 0.1 * c) * z3);
+        }
+        auto hot = z0 * 0.5 + z1 * 0.3 + z2 * 0.2;
+        for (size_t r = 0; r < 16; ++r) {
+            const auto a = hot * 0.7 + z0 * 0.15 + 0.1;
+            const auto b = hot * 0.4 + z1 * 0.25 + 0.2;
+            const auto c = a * b + z2 * 0.1;
+            hot = (a + b + c) * 0.25 + z3 * 0.05;
+        }
+        auto acc = x * y + hot;
+        for (size_t k = 0; k < cold.size(); ++k)
+            acc = acc + cold[k] * (0.1 + 0.01 * static_cast<double>(k));
+        g.root_ = acc.slot_;
+        return g;
+    }
+
+    Jit::Graph_ BuildReverseSpillPressureGraph() {
+        Jit::Graph_ g{4, 4};
+        const auto x0 = g.Input(0), x1 = g.Input(1), x2 = g.Input(2), x3 = g.Input(3);
+        const auto z0 = g.Input(4), z1 = g.Input(5), z2 = g.Input(6), z3 = g.Input(7);
+        std::vector<Jit::Scalar_> cold;
+        for (size_t k = 0; k < 16; ++k) {
+            const double c = 0.04 * static_cast<double>(k + 1);
+            cold.push_back((x0 + c * z0) * (x1 + c * z1) + (x2 * c + z2));
+        }
+        auto hot = x0 * z0 + x1 * z1 + x2 * z2 + x3 * z3;
+        for (size_t r = 0; r < 16; ++r) {
+            const auto a = hot * x0 + z0 * 0.1;
+            const auto b = hot * x1 + z1 * 0.1;
+            const auto c = a * b + x2 * z2;
+            hot = (a + b + c) * 0.3 + x3 * 0.05;
+        }
+        auto acc = hot;
+        for (size_t k = 0; k < cold.size(); ++k)
+            acc = acc + cold[k] * (0.1 + 0.01 * static_cast<double>(k));
+        g.root_ = acc.slot_;
+        return g;
+    }
+
+    AAD::Number_ EvalReverseSpillAad(const std::vector<AAD::Number_>& in, const std::array<double, 4>& z) {
+        std::vector<AAD::Number_> cold;
+        for (size_t k = 0; k < 16; ++k) {
+            const double c = 0.04 * static_cast<double>(k + 1);
+            cold.push_back((in[0] + c * z[0]) * (in[1] + c * z[1]) + (in[2] * c + z[2]));
+        }
+        AAD::Number_ hot = in[0] * z[0] + in[1] * z[1] + in[2] * z[2] + in[3] * z[3];
+        for (size_t r = 0; r < 16; ++r) {
+            const AAD::Number_ a = hot * in[0] + z[0] * 0.1;
+            const AAD::Number_ b = hot * in[1] + z[1] * 0.1;
+            const AAD::Number_ c = a * b + in[2] * z[2];
+            hot = (a + b + c) * 0.3 + in[3] * 0.05;
+        }
+        AAD::Number_ acc = hot;
+        for (size_t k = 0; k < cold.size(); ++k)
+            acc = acc + cold[k] * (0.1 + 0.01 * static_cast<double>(k));
+        return acc;
+    }
+
+    Jit::Graph_ BuildDualPackExpLogGraph(size_t steps) {
+        Jit::Graph_ g{3, steps};
+        const auto x0 = g.Input(0), x1 = g.Input(1), x2 = g.Input(2);
+        auto st = x0 + 1.0;
+        for (size_t t = 0; t < steps; ++t) {
+            const auto z = g.Input(3 + t);
+            const auto e = Jit::Exp(st * 0.12 + x1 * z);
+            g.guards_.spots_.push_back(e.slot_);
+            st = Jit::Log(e + 0.5) + x2 * 0.04;
+        }
+        const auto denom = st + 1.5;
+        g.guards_.denominators_.push_back(denom.slot_);
+        g.root_ = (st * st / denom).slot_;
+        return g;
+    }
+
+    AAD::Number_ EvalDualPackExpLogAad(const std::vector<AAD::Number_>& in, const std::vector<double>& z) {
+        AAD::Number_ st = in[0] + 1.0;
+        for (const double zv : z)
+            st = Dal::log(Dal::exp(st * 0.12 + in[1] * zv) + 0.5) + in[2] * 0.04;
+        return st * st / (st + 1.5);
+    }
+
+    void FillDualTestNormals(size_t nPacks, size_t steps, std::vector<Jit::Pack_>* normals) {
+        normals->assign(nPacks * steps, Jit::Pack_{});
+        for (size_t p = 0; p < nPacks; ++p)
+            for (size_t t = 0; t < steps; ++t)
+                for (size_t l = 0; l < 4; ++l)
+                    (*normals)[p * steps + t][l] = 0.08 * std::sin(0.41 * static_cast<double>(p * 5 + t * 3 + l + 1));
+    }
+
+    void CheckDualBatchMatchesAad(const Jit::Kernel_& kFull,
+                                  const Jit::Kernel_& kFwd,
+                                  const std::vector<double>& x,
+                                  size_t steps,
+                                  size_t nPacks) {
+        std::vector<Jit::Pack_> normals;
+        FillDualTestNormals(nPacks, steps, &normals);
+        std::vector<Jit::Pack_> space(kFull.workspacePacks_);
+        std::vector<Jit::Pack_> fSpace(kFwd.workspacePacks_);
+        for (size_t i = 0; i < x.size(); ++i) {
+            space[i].fill(x[i]);
+            fSpace[i].fill(x[i]);
+        }
+        kFull.Prepare(space.data());
+        kFull.ClearAdjoints(space.data());
+        space[kFull.primalPacks_ + x.size()].fill(1.0);
+        Jit::Pack_ acc{};
+        acc.fill(0.0);
+        ASSERT_EQ(kFull.runBatch_(space.data(), normals.data(), nPacks, &acc), 0U);
+
+        kFwd.Prepare(fSpace.data());
+        Jit::Pack_ fAcc{};
+        fAcc.fill(0.0);
+        ASSERT_EQ(kFwd.forwardBatchSum_(fSpace.data(), normals.data(), nPacks, &fAcc), 0U);
+
+        double refVal = 0.0;
+        std::vector<double> refGrad(x.size(), 0.0);
+        for (size_t p = 0; p < nPacks; ++p) {
+            for (size_t l = 0; l < 4; ++l) {
+                std::vector<double> z(steps);
+                for (size_t t = 0; t < steps; ++t)
+                    z[t] = normals[p * steps + t][l];
+                const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) { return EvalDualPackExpLogAad(in, z); });
+                refVal += ref.value_;
+                for (size_t i = 0; i < x.size(); ++i)
+                    refGrad[i] += ref.grad_[i];
+            }
+        }
+        const double actualVal = acc[0] + acc[1] + acc[2] + acc[3];
+        const double actualFwd = fAcc[0] + fAcc[1] + fAcc[2] + fAcc[3];
+        ASSERT_NEAR(actualVal, refVal, 1e-10) << "nPacks=" << nPacks;
+        ASSERT_NEAR(actualFwd, refVal, 1e-10) << "nPacks=" << nPacks;
+        for (size_t i = 0; i < x.size(); ++i) {
+            const auto& gPack = space[kFull.primalPacks_ + i];
+            const double actualG = gPack[0] + gPack[1] + gPack[2] + gPack[3];
+            ASSERT_NEAR(actualG, refGrad[i], 1e-10) << "nPacks=" << nPacks << " i=" << i;
+        }
+    }
+
+    void CheckDualPackGuardFailure(const Jit::Kernel_& kernel, const std::vector<double>& x, size_t steps, size_t failPack) {
+        std::vector<Jit::Pack_> normals;
+        FillDualTestNormals(6, steps, &normals);
+        normals[failPack * steps + 2][1] = std::numeric_limits<double>::quiet_NaN();
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (size_t i = 0; i < x.size(); ++i)
+            space[i].fill(x[i]);
+        kernel.Prepare(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.primalPacks_ + x.size()].fill(1.0);
+        Jit::Pack_ acc{};
+        acc.fill(0.0);
+        ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 6, &acc), failPack + 1);
+        try {
+            kernel.Validate(space.data(), 4);
+            FAIL() << "Expected guard failure on pack " << failPack;
+        } catch (const Jit::Unsupported_& err) {
+            ASSERT_STREQ(err.reason_, "Non-finite model path");
+        }
+    }
+
     size_t CountEvexBroadcast512(const std::uint8_t* code, size_t size) {
         size_t count = 0;
         for (size_t i = 0; code && i + 3 < size; ++i)
@@ -2118,6 +2284,80 @@ namespace {
         }
     }
 } // namespace
+
+TEST(JitRecordTest, TestLinearScanRegAllocReducesSpillsAndMatchesAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto gFwd = BuildForwardSpillPressureGraph();
+    const auto kf2 = Jit::CompileForward(gFwd);
+    const auto kf512 = Jit::Compile(gFwd, Jit::Isa_::AVX512, false);
+    // Offline linear-scan evicts only the cold long-lived slots instead of spilling all hot intermediates.
+    ASSERT_LE(kf2.forwardSpills_, 14U);
+    ASSERT_EQ(kf512.forwardSpills_, 0U);
+
+    const auto gRev = BuildReverseSpillPressureGraph();
+    const auto kr2 = Jit::Compile(gRev);
+    const auto kr512 = Jit::Compile(gRev, Jit::Isa_::AVX512, false);
+    ASSERT_EQ(kr512.reverseSpills_, 0U);
+
+    std::vector<Jit::Pack_> space(kr2.workspacePacks_);
+    const std::vector<double> x{0.6, 0.9, 1.1, 0.7};
+    for (size_t i = 0; i < 4; ++i)
+        space[i].fill(x[i]);
+    for (size_t k = 0; k < 4; ++k)
+        space[4 + k] = {0.1 * static_cast<double>(k + 1), -0.2 + 0.05 * static_cast<double>(k), 0.35, -0.15};
+    kr2.Prepare(space.data());
+    kr2.ClearAdjoints(space.data());
+    space[kr2.primalPacks_ + 4].fill(1.0);
+    kr2.run_(space.data());
+    for (size_t l = 0; l < 4; ++l) {
+        const std::array<double, 4> z{space[4][l], space[5][l], space[6][l], space[7][l]};
+        const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) { return EvalReverseSpillAad(in, z); });
+        ASSERT_NEAR(space[kr2.payoff_][l], ref.value_, 1e-11) << l;
+        for (size_t i = 0; i < 4; ++i)
+            ASSERT_NEAR(space[kr2.primalPacks_ + i][l], ref.grad_[i], 1e-11) << l << "/" << i;
+    }
+}
+
+TEST(JitRecordTest, TestDualPackIlpBatchAndMathStubsMatchAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 6;
+    const auto g = BuildDualPackExpLogGraph(STEPS);
+    const auto kFull = Jit::Compile(g);
+    const auto kFwd = Jit::CompileForward(g);
+    const auto k512 = Jit::Compile(g, Jit::Isa_::AVX512, false);
+    ASSERT_TRUE(ContainsEvexPrefix(k512.codeBegin_, k512.codeBytes_));
+
+    const std::vector<double> x{0.8, 0.4, 0.6};
+    for (const size_t nPacks : {1U, 2U, 5U, 6U, 7U})
+        ASSERT_NO_FATAL_FAILURE(CheckDualBatchMatchesAad(kFull, kFwd, x, STEPS, nPacks));
+
+    // Verify exact failing pack index and Validate reason for both Pack A (even) and Pack B (odd) inside the dual loop.
+    ASSERT_NO_FATAL_FAILURE(CheckDualPackGuardFailure(kFull, x, STEPS, 2));
+    ASSERT_NO_FATAL_FAILURE(CheckDualPackGuardFailure(kFull, x, STEPS, 3));
+
+    // Exercise cold slow fallback inside EmitExp2 and EmitLog2 (|x| > 700 on Pack B lane while Pack A stays fast).
+    Jit::Graph_ gCold{1, 1};
+    const auto e0 = Jit::Exp(gCold.Input(0) + gCold.Input(1));
+    const auto e1 = Jit::Exp(gCold.Input(0) * 0.5 + gCold.Input(1));
+    const auto l0 = Jit::Log(Jit::Exp(gCold.Input(0) * 0.25 + gCold.Input(1) * 0.001) + 1.0);
+    gCold.root_ = (e0 + e1 + l0).slot_;
+    const auto kCold = Jit::CompileForward(gCold);
+    std::vector<Jit::Pack_> cSpace(kCold.workspacePacks_);
+    cSpace[0].fill(1.0);
+    std::vector<Jit::Pack_> cNorm(2);
+    cNorm[0] = {0.2, -0.3, 0.5, 0.1};
+    cNorm[1] = {0.2, -800.0, 0.5, -900.0};
+    kCold.Prepare(cSpace.data());
+    Jit::Pack_ cAcc{};
+    cAcc.fill(0.0);
+    ASSERT_EQ(kCold.forwardBatchSum_(cSpace.data(), cNorm.data(), 2, &cAcc), 0U);
+    for (size_t l = 0; l < 4; ++l) {
+        const auto evalOne = [](double z) { return std::exp(1.0 + z) + std::exp(0.5 + z) + std::log(std::exp(0.25 + 0.001 * z) + 1.0); };
+        ASSERT_NEAR(cAcc[l], evalOne(cNorm[0][l]) + evalOne(cNorm[1][l]), 1e-12) << l;
+    }
+}
 
 TEST(JitRecordTest, TestActivePathCseForwardCseLookup2DCseAndParamDedup) {
     if (!Jit::Available())
