@@ -85,9 +85,17 @@ that exchange settings or simulation results across binary boundaries.
   policy modes. Retrained risk adds its policy bumps separately. Training
   still runs on the original disjoint paths. Before emission, the compiler
   simplifies the recorded graph by folding finite constants, eliminating
-  algebraic identities, hoisting market-only divisors into reciprocals
-  computed once during preparation, and sharing identical passive
-  subexpressions. The compiler tracks dependence on market inputs separately
+  algebraic identities, precomputing reciprocals of eligible market-only
+  divisors during preparation, and sharing identical passive subexpressions.
+
+  Rounding can change which branch a hard `IF` selects. For arithmetic
+  that feeds the comparison, the forward-only JIT preserves division and
+  rounds products before addition or subtraction. It traces comparison
+  inputs through nested calls such as `LOG(EXP(x))` and across event dates.
+  For each use of a shared loop body, this includes initial values, state
+  carried between iterations and loop outputs.
+
+  The compiler tracks dependence on market inputs separately
   from dependence on random draws. A correlated shock with fixed loadings
   needs a forward value but no adjoint. Values used in reverse or checked
   after execution keep their 32-byte aligned four-lane slots, while short-lived
