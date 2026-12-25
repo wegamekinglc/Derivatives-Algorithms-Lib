@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -156,6 +157,7 @@ namespace Dal::Script {
                 std::vector<Sample_> samples_;
                 std::vector<double> passiveValues_;
                 std::unordered_map<std::uint64_t, Scalar_> passiveMap_;
+                const Vector_<>* forwardConsts_ = nullptr;
 
                 static bool IsStructuralConstant(double x) { return x == 0.0 && !std::signbit(x); }
 
@@ -784,6 +786,51 @@ namespace Dal::Script {
                     return false;
                 }
 
+                // Find the first true (>=) or last false (>) log spot for the rounded scalar exp.
+                // Close to one, many adjacent inputs can map to the same price. Bound the search
+                // and keep the original comparison unless two adjacent doubles bracket the change.
+                static std::optional<double> LogBarrier(double level, bool inclusive) {
+                    if (!(level > 0.0) || !std::isnormal(level))
+                        return std::nullopt;
+                    const auto hit = [&](double x) { return inclusive ? std::exp(x) >= level : std::exp(x) > level; };
+                    double x = std::log(level);
+                    const bool above = hit(x);
+                    const double infinity = std::numeric_limits<double>::infinity();
+                    for (int i = 0; i < 8; ++i) {
+                        const double next = std::nextafter(x, above ? -infinity : infinity);
+                        if (hit(next) != above)
+                            return above == inclusive ? x : next;
+                        x = next;
+                    }
+                    return std::nullopt;
+                }
+
+                void LowerSpotBarrier(int op, const Cursor_& cursor, Scalar_* left, Scalar_* right) {
+                    auto& graph = path_->graph_;
+                    const auto* consts = path_->forwardConsts_;
+                    const int cmp = ops_[cursor.pc_];
+                    if (!consts || cmp == Equal || sample_.spots_.empty() || left->slot_ != sample_.spots_[0].slot_ || left->slot_ < graph.Inputs())
+                        return;
+                    const auto& spot = graph.nodes_[left->slot_ - graph.Inputs()];
+                    if (spot.op_ != Op_::EXP)
+                        return;
+                    double level;
+                    if (op == SubConst) {
+                        // A varying loop column can differ across steps and calls to a shared body.
+                        if (paramLiterals_ && right->slot_ >= graph.active_)
+                            return;
+                        level = constants_[ops_[cursor.pc_ - 1]];
+                    } else if (op == Sub && right->slot_ >= constBase_ && right->slot_ - constBase_ < consts->size()) {
+                        level = (*consts)[right->slot_ - constBase_];
+                    } else {
+                        return;
+                    }
+                    if (const auto barrier = LogBarrier(level, cmp == SupEqual)) {
+                        *left = {&graph, spot.left_};
+                        *right = paramLiterals_ ? graph.Literal(*barrier) : path_->PassiveLiteral(*barrier);
+                    }
+                }
+
                 bool Arithmetic(int op, Cursor_* cursor, State_* state) {
                     auto& stack = state->stack_;
                     switch (op) {
@@ -800,9 +847,14 @@ namespace Dal::Script {
                     case ConstSub: {
                         const auto other = op == Sub ? state->Pop() : cursor->Literal();
                         auto& value = stack.back();
-                        const auto left = op == ConstSub ? other : value;
-                        const auto right = op == ConstSub ? value : other;
-                        value = branchValues_ && cursor->BeforeHardCompare() ? BranchValue(Op_::SUB, left, right) : left - right;
+                        auto left = op == ConstSub ? other : value;
+                        auto right = op == ConstSub ? value : other;
+                        if (cursor->BeforeHardCompare()) {
+                            LowerSpotBarrier(op, *cursor, &left, &right);
+                            value = BranchValue(Op_::SUB, left, right);
+                        } else {
+                            value = left - right;
+                        }
                         return true;
                     }
                     case MultiConst:
@@ -1872,6 +1924,7 @@ namespace Dal::Script {
                 size_t constBase_;
                 Scalar_ rate_;
                 bool secondOrder_ = false;
+                const Vector_<>* forwardConsts_ = nullptr;
             };
 
             State_ InitLoopBodyState(Graph_* bg, size_t nInv, size_t nVars, Scalar_ zero, const EquityLoopCtx_& ctx) {
@@ -1905,6 +1958,7 @@ namespace Dal::Script {
                 const size_t nCarry = ctx.assets_ + nVars + ctx.scalarVecIds_.size();
                 const size_t nParam = layout.paramCount_;
                 Path_ bodyPath(Graph_{nInv + nCarry, nParam + ctx.assets_});
+                bodyPath.forwardConsts_ = ctx.forwardConsts_;
                 auto& bg = bodyPath.graph_;
                 const auto zero = bg.Literal(0.0), one = bg.Literal(1.0);
                 const auto rate = bg.Input(0);
@@ -2159,7 +2213,8 @@ namespace Dal::Script {
                                                         const ModelData_& data,
                                                         const ScriptCompiled_& program,
                                                         const AADBatchSettings_& settings,
-                                                        bool secondOrder = false) {
+                                                        bool secondOrder = false,
+                                                        const Vector_<>* forwardConsts = nullptr) {
                 const auto* correlated = dynamic_cast<const CorrelatedBSModelData_*>(&data);
                 bool single = false;
                 if (!IsSupportedEquityLoopModel(model, correlated, &single) || !CheckOneToOneEventTimeline(prepared, program))
@@ -2172,6 +2227,7 @@ namespace Dal::Script {
                 Admit(settings.nParams_ == 3 * assets + 1 && settings.nParams_ + settings.nConstVars_ + model.SimDim() <= MAX_SLOTS,
                       "Unsupported JIT dimensions");
                 Path_ path(Graph_{settings.nParams_ + settings.nConstVars_, model.SimDim()});
+                path.forwardConsts_ = forwardConsts;
                 path.samples_.resize(infos.size());
                 const auto rate = path.graph_.Input(single ? 2 : 3 * assets);
                 auto equity = path.EquityInputs(assets, single, rate);
@@ -2180,7 +2236,7 @@ namespace Dal::Script {
                 auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
                 const EquityLoopCtx_ ctx{&prepared,    correlated, &program, settings, vecModes,
                                          scalarVecIds, lower,      single,   assets,   path.graph_.active_ - settings.nConstVars_,
-                                         rate,         secondOrder};
+                                         rate,         secondOrder, forwardConsts};
                 LowerEquityLoopSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &equity, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
@@ -3504,9 +3560,10 @@ namespace Dal::Script {
                 auto inputs = BindCoefficients(rates, times.size());
                 std::optional<Path_> path;
                 if (!rates && prepared && data)
-                    path = TryBuildEquityLoopPath(product, *prepared, model, *data, *program, settings);
+                    path = TryBuildEquityLoopPath(product, *prepared, model, *data, *program, settings, false, &product.ConstVarValues());
                 if (!path) {
                     path.emplace(prepared, times, settings, model, data, rates, inputs, product.ConstVarValues());
+                    path->forwardConsts_ = &product.ConstVarValues();
                     Record(product, prepared, data, *program, settings, nullptr, &*path);
                 }
                 const auto& graph = path->graph_;
