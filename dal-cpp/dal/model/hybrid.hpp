@@ -204,6 +204,7 @@ namespace Dal {
         };
 
         template <class T_> class HybridBSEquity_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_;
             String_ currency_;
             Vector_<String_> factors_;
@@ -307,6 +308,7 @@ namespace Dal {
         };
 
         template <class T_> class HybridFxBasket_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_, currency_;
             Vector_<String_> factors_, observables_, labels_;
             Vector_<T_> levels_, drifts_, stds_;
@@ -409,6 +411,7 @@ namespace Dal {
         extern template class HybridFxBasket_<Number_>;
 
         template <class T_> class HybridLocalVolEquity_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_;
             String_ currency_;
             Vector_<String_> factors_;
@@ -530,6 +533,7 @@ namespace Dal {
         };
 
         template <class T_> class HybridGSRRate_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_;
             String_ currency_;
             Vector_<String_> factors_;
@@ -895,6 +899,7 @@ namespace Dal {
         };
 
         template <class T_ = double> class HybridModel_ final : public Model_<T_> {
+            friend struct HybridJitAccess_;
             struct OutputSlot_ {
                 size_t component_;
                 size_t observable_;
