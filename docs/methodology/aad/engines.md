@@ -88,12 +88,25 @@ that exchange settings or simulation results across binary boundaries.
   algebraic identities, precomputing reciprocals of eligible market-only
   divisors during preparation, and sharing identical passive subexpressions.
 
-  Rounding can change which branch a hard `IF` selects. For arithmetic
-  that feeds the comparison, the forward-only JIT preserves division and
-  rounds products before addition or subtraction. It traces comparison
-  inputs through nested calls such as `LOG(EXP(x))` and across event dates.
-  For each use of a shared loop body, this includes initial values, state
-  carried between iterations and loop outputs.
+  Rounding can change which branch a hard `IF` selects. The forward-only
+  JIT traces comparison inputs through nested functions and across event
+  dates. For each use of a shared loop body, this includes initial values,
+  state carried between iterations and loop outputs.
+
+  In these expressions, the JIT preserves division and rounds products
+  before addition or subtraction. It evaluates `POW`, `EXP` and `LOG`
+  per lane with `std::pow`, `std::exp` and `std::log`.
+  Even `x ^ 3` can round differently from `x * x * x`. In `EXP(x ^ p)`,
+  both operations use scalar rounding whether `p` is fixed or varies by
+  path.
+
+  For an eligible [fixed spot barrier](../script_engine.md#tree-walk-and-compiled-evaluation)
+  `K`, the forward-only JIT can compare the model's log spot directly.
+  Starting at `std::log(K)`, it takes up to eight `std::nextafter` steps
+  to find adjacent `double` values whose rounded `std::exp` results give
+  different answers to the original comparison. The threshold for `>` is
+  the last log spot that fails the test. For `>=` it is the first that passes.
+  If the search fails, the JIT keeps the original test on `std::exp`.
 
   The compiler tracks dependence on market inputs separately
   from dependence on random draws. A correlated shock with fixed loadings
@@ -102,9 +115,10 @@ that exchange settings or simulation results across binary boundaries.
   forward intermediates stay in up to 10 AVX2 registers and inline literals
   load from a RIP-relative constant pool. Identical market calculations that
   stay live across batches can share a value while retaining their separate
-  gradient updates. Forward `exp` and `log` operations invoke shared AVX2+FMA
-  vector stubs that preserve live forward registers and fall back to scalar
-  `libm` evaluation for out-of-range or nonfinite lanes. The reverse sweep
+  gradient updates. Forward `exp` and `log` operations that do not feed a
+  hard comparison can use shared AVX2+FMA vector stubs. These preserve
+  live forward registers and fall back to scalar `libm` evaluation for
+  out-of-range or nonfinite lanes. The reverse sweep
   uses up to 13 AVX2 registers for intermediate adjoints, reuses workspace
   slots when more are live at once, and accumulates input gradients directly
   across packed iterations. Each instruction stores 16-bit operand indices

@@ -1417,6 +1417,16 @@ path. This requires both branches to append the same number of entries to
 each vector. If any vector's counts differ or the graph exceeds its slot
 limit, DAL evaluates the entire request with `EvalState_<double>`.
 
+The forward-only JIT can compare the model's log spot directly when a hard
+condition reduces to `SPOT() > K` or `SPOT() >= K`. The left operand must be
+the first asset's current spot, computed by exponentiating its log spot.
+`K` must be a fixed literal or a script constant variable whose value is
+a positive normal `double`. The JIT checks where the rounded spot price
+crosses `K`. If it cannot verify that boundary, or if a loop reads `K` from
+per-step data, the JIT keeps the original comparison and evaluates the spot
+exponential per lane. Tests such as `SPOT() = K` and `EXP(x ^ p) < K` also
+retain scalar rounding within the JIT.
+
 Choose the evaluator using complete requests representative of the product,
 path count, model, and double/AAD mode. Include preparation when measuring cold
 requests: lowering to streams adds setup work, while repeated evaluation can
