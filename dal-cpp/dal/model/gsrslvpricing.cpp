@@ -337,7 +337,6 @@ namespace Dal {
                                  PseudoRandom_* generator,
                                  Vector_<>* draw,
                                  PackT_* dst) {
-            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
             for (size_t d = 0; d < dim; ++d)
                 dst[d].fill(0.0);
             for (int k = 0; k < packPairs; ++k) {
@@ -354,9 +353,6 @@ namespace Dal {
                     dst[d][2 * k + 1] = -z;
                 }
             }
-            for (size_t lane = static_cast<size_t>(2 * packPairs); lane < LANES; ++lane)
-                for (size_t d = 0; d < dim; ++d)
-                    dst[d][lane] = 0.0;
         }
 
         template <class PackT_>
@@ -371,6 +367,10 @@ namespace Dal {
                 const size_t base = pack * PAIRS_PER_PACK;
                 const size_t count = std::min(PAIRS_PER_PACK, pairs - base);
                 PackT_* dst = out->data() + pack * dim;
+                // Zero partial tail packs from lane 0 so vector stores stay pack-aligned on GCC-14 -O3.
+                if (count < PAIRS_PER_PACK)
+                    for (size_t d = 0; d < dim; ++d)
+                        dst[d].fill(0.0);
                 for (size_t k = 0; k < count; ++k) {
                     generator->FillNormal(&draw);
                     for (size_t d = 0; d < dim; ++d) {
@@ -379,9 +379,6 @@ namespace Dal {
                         dst[d][2 * k + 1] = -z;
                     }
                 }
-                for (size_t lane = 2 * count; lane < LANES; ++lane)
-                    for (size_t d = 0; d < dim; ++d)
-                        dst[d][lane] = 0.0;
             }
         }
 
