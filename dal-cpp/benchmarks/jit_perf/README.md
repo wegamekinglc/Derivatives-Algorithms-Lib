@@ -12,7 +12,9 @@ python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/jit-perf --cpu
 
 Choose one available logical CPU per physical core on the measurement host.
 Use a fresh output directory. `--cases vector4 vector vector16` selects
-the four-, eight- and sixteen-lane reverse sweeps.
+the four-, eight- and sixteen-lane reverse sweeps. `--suite wave` runs the
+long-path `LoopBlock`, 2D local-vol lookup, hybrid GSR, GSR-SLV and
+second-order matrix (`--suite all` runs both core and wave plans).
 `--check` returns a failure status for a slowdown, higher peak RSS or
 inconclusive results on either measure.
 This experiment compares two engines in the same binary. The repository's
@@ -46,6 +48,12 @@ cases, the driver checks the final value and both partial derivatives in
 every lane against the geometric sum for `z = z*x + y` starting at `z = x`.
 These checks run outside the timed section.
 
+The extended wave cases (`--suite wave`) cover a 250-day daily barrier call
+(`upout250`), a 156-week 31x61 skewed LocalVol hybrid UOC (`lv_uoc`), a
+LocalVol + 1F GSR hybrid option (`hybrid_lv_gsr`), a fine-substep GSR-SLV
+quarterly cap (`gsr_slv`), and second-order BS call and 156-week UOC Greeks
+(`so_call`, `so_uoc`).
+
 The numeric command argument specifies paths for simulations, recurrence
 length for derivative kernels and a placeholder of 1 for the fixed curve.
 The paired plan uses 16,384 paths for all fourteen products on four workers,
@@ -74,6 +82,8 @@ unit tests use a tighter 1e-12 tolerance.
   paths or retained tape capacity for scalar, vector, second-order and calibration
   cases. Second-order requests can release their entire arena at cleanup.
   Zero denotes either no retained space or no separate workspace measurement.
+  `isa`, `lanes`, `forward_spills`, `reverse_spills`, `cache_hit` and `fallback`
+  mirror `Script::AadExecution_` structured JIT diagnostics for script workloads.
   Compare process peak RSS in `peak_kib` across all cases.
 - `metadata.json` records source, executable, shared library, build settings,
   CPU affinity and the selected workloads. The runner checks identity again
