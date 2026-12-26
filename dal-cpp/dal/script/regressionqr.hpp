@@ -5,6 +5,7 @@
 #include <cmath>
 #include <utility>
 
+#include <dal/math/simdkernels.hpp>
 #include <dal/math/vectors.hpp>
 
 namespace Dal::Script::RegressionQR {
@@ -55,9 +56,8 @@ namespace Dal::Script::RegressionQR {
         size_t pivot = step;
         double best = 0.0;
         for (size_t term = step; term < ws.basis_; ++term) {
-            double squared = 0.0;
-            for (double value : ws.columns_[term])
-                squared += value * value;
+            const double* col = ws.columns_[term].empty() ? nullptr : ws.columns_[term].data();
+            const double squared = Math::Dot(col, col, ws.rows_);
             if (squared > best) {
                 best = squared;
                 pivot = term;
@@ -77,15 +77,17 @@ namespace Dal::Script::RegressionQR {
     }
 
     template <size_t N_> void OrthogonalizeRemaining(Workspace_<N_>* ws, size_t step) {
-        for (size_t term = step + 1; term < ws->basis_; ++term)
+        if (ws->rows_ == 0)
+            return;
+        const double* basisCol = ws->columns_[step].data();
+        for (size_t term = step + 1; term < ws->basis_; ++term) {
+            double* targetCol = ws->columns_[term].data();
             for (int pass = 0; pass < 2; ++pass) {
-                double dot = 0.0;
-                for (size_t row = 0; row < ws->rows_; ++row)
-                    dot += ws->columns_[step][row] * ws->columns_[term][row];
+                const double dot = Math::Dot(basisCol, targetCol, ws->rows_);
                 ws->upper_[step][term] += dot;
-                for (size_t row = 0; row < ws->rows_; ++row)
-                    ws->columns_[term][row] -= dot * ws->columns_[step][row];
+                Math::Axpy(-dot, basisCol, targetCol, ws->rows_);
             }
+        }
     }
 
     template <size_t N_> size_t Factorize(Workspace_<N_>* ws, double rankTolerance) {
@@ -96,10 +98,11 @@ namespace Dal::Script::RegressionQR {
                 break;
             SwapPivot(ws, step, pivot);
             ws->upper_[step][step] = std::sqrt(best);
+            const double invNorm = 1.0 / ws->upper_[step][step];
             for (double& value : ws->columns_[step])
-                value /= ws->upper_[step][step];
-            for (size_t row = 0; row < ws->rows_; ++row)
-                ws->projection_[step] += ws->columns_[step][row] * ws->targets_[row];
+                value *= invNorm;
+            if (ws->rows_ > 0)
+                ws->projection_[step] += Math::Dot(ws->columns_[step].data(), ws->targets_.data(), ws->rows_);
             OrthogonalizeRemaining(ws, step);
             ++rank;
         }

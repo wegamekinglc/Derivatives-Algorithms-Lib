@@ -9,6 +9,7 @@
 #include <dal/platform/platform.hpp>
 #include <dal/script/amc.hpp>
 #include <dal/script/detail/fixingpolicy.hpp>
+#include <dal/script/detail/jitamc.hpp>
 #include <dal/script/detail/lsmcsecondorder.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/simulation.hpp>
@@ -272,6 +273,35 @@ namespace Dal::Script {
 
         using Training_ = Vector_<TrainingDay_>;
 
+        Vector_<Detail::JitAmcExerciseDay_> MakeJitAmcDays(const CashflowPlan_& plan) {
+            Vector_<Detail::JitAmcExerciseDay_> days;
+            days.reserve(plan.exercises_.size());
+            for (size_t k = 0; k < plan.exercises_.size(); ++k)
+                days.push_back({plan.stateSamples_[k], plan.exercises_[k].streamSlot_, plan.exercises_[k].knownSlots_});
+            return days;
+        }
+
+        bool TryJitRecordRows(const PreparedScript_& prepared,
+                              const CashflowPlan_& plan,
+                              const AAD::GSR_<double>& model,
+                              size_t nPaths,
+                              size_t offset,
+                              std::optional<uint64_t> key,
+                              const Vector_<>* constants,
+                              Training_* rows) {
+            const auto jitDays = MakeJitAmcDays(plan);
+            Vector_<Vector_<Vector_<double>>*> featuresOut;
+            Vector_<Vector_<double>*> takeOut, numOut;
+            for (auto& row : *rows) {
+                featuresOut.push_back(&row.features_);
+                takeOut.push_back(&row.take_);
+                numOut.push_back(&row.numeraire_);
+            }
+            const Detail::JitAmcRecordRequest_ jitReq{prepared, model,     jitDays,     plan.factors_, nPaths, offset,
+                                                      key,      constants, featuresOut, takeOut,       numOut};
+            return Detail::TryJitAmcRecord(jitReq);
+        }
+
         Training_ Record(const PreparedScript_& prepared,
                          const CashflowPlan_& plan,
                          const AAD::GSR_<double>& model,
@@ -284,6 +314,8 @@ namespace Dal::Script {
                 return rows;
             for (const auto& day : plan.exercises_)
                 rows.emplace_back(plan.factors_ + day.knownSlots_.size(), nPaths);
+            if (TryJitRecordRows(prepared, plan, model, nPaths, offset, key, constants, &rows))
+                return rows;
             Detail::RunSimulationBatches(ThreadPool_::GetInstance(), BatchPlan_(nPaths, 1), nullptr,
                                          [&](size_t, const PathBatch_& batch, std::unique_ptr<Random_>) {
                                              Paths_<double> paths(prepared, plan, model, key, offset + batch.firstPath_);
@@ -639,6 +671,14 @@ namespace Dal::Script {
                 result->curvatures_[row] = evaluated.HessianProducts()(static_cast<int>(row), static_cast<int>(curvature.axes_[row]));
         }
 
+        Vector_<Detail::JitAmcPolicyDay_> MakeJitAmcPolicy(const Vector_<Policy_>& policy) {
+            Vector_<Detail::JitAmcPolicyDay_> out;
+            out.reserve(policy.size());
+            for (const auto& day : policy)
+                out.push_back({day.columns_, &day.take_, &day.wait_});
+            return out;
+        }
+
         double PolicyValueDifference(const PreparedScript_& prepared,
                                      const CashflowPlan_& plan,
                                      const AAD::GSR_<double>& model,
@@ -648,6 +688,17 @@ namespace Dal::Script {
                                      size_t nPaths,
                                      const Vector_<>* constants) {
             const double smoothing = prepared.Simulation().smooth_;
+            double jitDiff = 0.0;
+            const auto jitDays = MakeJitAmcDays(plan);
+            const auto jitRetrained = MakeJitAmcPolicy(retrained);
+            const auto jitFrozen = MakeJitAmcPolicy(frozen);
+            const Detail::JitAmcPolicyDiffRequest_ jitReq{prepared,        model,     jitDays,
+                                                          jitRetrained,    jitFrozen, plan.selectedSlot_,
+                                                          plan.factors_,   nPaths,    counts.PricingOffset(),
+                                                          counts.replicates_, smoothing, constants,
+                                                          &jitDiff};
+            if (Detail::TryJitAmcPolicyDiff(jitReq))
+                return jitDiff;
             const BatchPlan_ batches(nPaths, 1);
             double sum = 0.0;
             for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
@@ -990,7 +1041,44 @@ namespace Dal::Script {
             return sum;
         }
 
+        bool TryRunPricingJit(const PricingRun_& run,
+                              const PathCounts_& counts,
+                              size_t nPaths,
+                              SimResults_* result,
+                              LsmcDiagnostics_* diagnostics) {
+            const auto& simulation = run.prepared_.Simulation();
+            if (run.curvature_)
+                return false;
+            const auto jitDays = MakeJitAmcDays(run.plan_);
+            const auto jitPolicy = MakeJitAmcPolicy(run.policy_);
+            if (simulation.enableAad_) {
+                const Detail::JitAmcAadRequest_ req{run.prepared_,    run.model_,          *run.data_,
+                                                    jitDays,          jitPolicy,           run.plan_.selectedSlot_,
+                                                    run.plan_.factors_, nPaths,            counts.PricingOffset(),
+                                                    counts.replicates_, simulation.smooth_, &result->aggregated_,
+                                                    &result->risks_};
+                if (!Detail::TryJitAmcPriceAad(req))
+                    return false;
+                result->aad_.engine_ = "JIT";
+                return true;
+            }
+            PricingBatch_ total(run.plan_.exercises_.size(), 0, 0);
+            Vector_<> replicateMeans;
+            const Detail::JitAmcPriceRequest_ req{run.prepared_,       run.model_,        jitDays,
+                                                  jitPolicy,           run.plan_.selectedSlot_, run.plan_.factors_,
+                                                  nPaths,              counts.PricingOffset(), counts.replicates_,
+                                                  &total.sum_,         &total.sumSq_,     &total.exerciseCounts_,
+                                                  &replicateMeans};
+            if (!Detail::TryJitAmcPrice(req))
+                return false;
+            result->aggregated_ = total.sum_ / static_cast<double>(counts.replicates_);
+            SetDiagnostics(run.prepared_, run.plan_, run.policy_, run.model_.FactorNames(), counts, nPaths, total, replicateMeans, diagnostics);
+            return true;
+        }
+
         void RunPricing(const PricingRun_& run, const PathCounts_& counts, size_t nPaths, SimResults_* result, LsmcDiagnostics_* diagnostics) {
+            if (TryRunPricingJit(run, counts, nPaths, result, diagnostics))
+                return;
             const auto& simulation = run.prepared_.Simulation();
             const size_t nRisks = simulation.enableAad_ ? result->names_.size() : 0;
             const size_t nCurvatures = result->secondOrderNames_.size();

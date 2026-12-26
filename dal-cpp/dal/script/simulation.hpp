@@ -917,11 +917,12 @@ namespace Dal::Script {
         }
 
         template <class P_, class O_>
-        typename O_::Result_ RunDoubleLsmc(const P_& product, AAD::Model_<double>* model, size_t nPaths, const String_& rsg, bool useBb) {
+        typename O_::Result_ RunDoubleLsmc(
+            const P_& product, AAD::Model_<double>* model, size_t nPaths, const String_& rsg, bool useBb, const ModelData_* modelData = nullptr) {
             if constexpr (std::is_base_of_v<PreparedScript_, P_> && std::is_same_v<O_, ScalarSimulationObjective_>) {
                 ASSERT(rsg == product.Simulation().rsg_ && useBb == product.Simulation().useBb_,
                        "LSMC diversion drops the caller's rsg/useBb; preparation is authoritative");
-                return MCLsmcSimulation(product, model, nPaths);
+                return MCLsmcSimulation(product, model, nPaths, nullptr, modelData);
             } else
                 THROW2("UnsupportedWeightedRisk: EXERCISE requires a separate weighted estimator", ScriptError_);
         }
@@ -1029,6 +1030,98 @@ namespace Dal::Script {
         THROW("not implemented");
     }
 
+    namespace Detail {
+        template <class P_, class O_>
+        auto MakeDoubleWorker(const P_& product,
+                              AAD::Model_<double>* mdl,
+                              const String_& rsg,
+                              bool useBb,
+                              bool useCompiled,
+                              const ScriptCompiled_* compiledProduct,
+                              const O_& objective,
+                              Vector_<std::unique_ptr<Detail::DoubleSimulationState_<P_>>>* threadStates,
+                              bool replayVectorBranches,
+                              std::atomic<size_t>* nextReplayState) {
+            const auto payoffIndex = product.PayOffIdx();
+            return [&product, mdl, &rsg, useBb, useCompiled, compiledProduct, &objective, threadStates, payoffIndex, replayVectorBranches,
+                    nextReplayState](const auto& run) {
+                AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
+                const size_t stateIndex =
+                    replayVectorBranches ? nextReplayState->fetch_add(1, std::memory_order_relaxed) : ThreadPool_::ThreadNum();
+                auto& state = (*threadStates)[stateIndex];
+                if (!state)
+                    state = std::make_unique<Detail::DoubleSimulationState_<P_>>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
+                initialize.Finish();
+                run([&](const PathBatch_& batch, auto* partial, std::unique_ptr<Random_> random) {
+                    if (random)
+                        state->random_ = std::move(random);
+                    auto collector = objective.DoubleCollector(partial);
+                    auto runPaths = [&](auto& evaluator, const auto& evaluate) {
+                        return Detail::EvaluateDoubleBatch(*mdl, state.get(), &evaluator, batch, payoffIndex, evaluate, collector);
+                    };
+                    if (useCompiled)
+                        objective.SetDoubleValue(partial,
+                                                 runPaths(state->compiledState_, [&](const auto& p, auto& e) { compiledProduct->Evaluate(p, e); }));
+                    else
+                        objective.SetDoubleValue(partial, runPaths(state->evaluator_, [&](const auto& p, auto& e) { product.Evaluate(p, e); }));
+                });
+            };
+        }
+
+        template <class P_, class O_>
+        void ExecuteDoubleSimulationWorkers(const P_& product,
+                                            AAD::Model_<double>* mdl,
+                                            size_t nPaths,
+                                            const String_& rsg,
+                                            bool useBb,
+                                            bool useCompiled,
+                                            const ScriptCompiled_* compiledProduct,
+                                            const O_& objective,
+                                            bool replayVectorBranches,
+                                            AAD::ProfilingSpan_* prepare,
+                                            typename O_::Result_* results) {
+            ThreadPool_* pool = ThreadPool_::GetInstance();
+            const size_t nThreads = pool->NumThreads();
+            Vector_<std::unique_ptr<Detail::DoubleSimulationState_<P_>>> threadStates(nThreads);
+            threadStates[0] = std::make_unique<Detail::DoubleSimulationState_<P_>>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
+            auto positioner = rsg == "irn" && nThreads > 1 && threadStates[0]->random_ ? threadStates[0]->random_->Clone() : nullptr;
+            // A branch merge can exhaust the graph. During replay several callers helping the pool can all report thread zero.
+            // RunChunkWorkers starts at most nThreads workers, each of which can claim one state for all its chunks.
+            std::atomic<size_t> nextReplayState{0};
+            const auto worker = MakeDoubleWorker(product, mdl, rsg, useBb, useCompiled, compiledProduct, objective, &threadStates,
+                                                 replayVectorBranches, &nextReplayState);
+            const auto captureResults = [&](const auto& partials) {
+#if defined(DAL_ENABLE_AAD_PROFILING)
+                AAD::CaptureMemoryForProfiling([&] {
+                    return AAD::ProfilingMemoryStatistics_{
+                        {}, {}, Detail::JoinProfileArrays(objective.ResultArrays(*results), objective.DoubleArrays(partials)), {}};
+                });
+#endif
+            };
+            if constexpr (Detail::HasNumericDoubleBatch_<O_>::value) {
+                const Detail::ChunkPlan_ chunks(nPaths);
+                Detail::OrderedChunkResults_<typename O_::DoubleBatch_> partials(Detail::MakeDoubleChunkResults(chunks.BatchCount(), objective));
+                prepare->Finish();
+                Detail::RunChunkWorkers(pool, chunks, &partials, std::move(positioner), worker, [&](const auto& partial) {
+                    AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
+                    objective.AccumulateDouble(results, partial);
+                });
+                captureResults(partials.Partials());
+            } else {
+                const BatchPlan_ batchPlan(nPaths, nThreads);
+                auto batches = Detail::MakeDoubleBatchResults(batchPlan.BatchCount(), objective);
+                prepare->Finish();
+                Detail::RunSimulationBatches(pool, batchPlan, std::move(positioner),
+                                             [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_> random) {
+                                                 worker([&](const auto& evaluate) { evaluate(batch, &batches[index], std::move(random)); });
+                                             });
+                AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
+                captureResults(batches);
+                objective.AggregateDouble(results, batches);
+            }
+        }
+    } // namespace Detail
+
     template <class P_, class O_ = Detail::ScalarSimulationObjective_>
     typename O_::Result_ MCDoubleSimulationWithObjective(const P_& product,
                                                          AAD::Model_<double>* mdl,
@@ -1054,11 +1147,12 @@ namespace Dal::Script {
             market->PrepareWorkers(ThreadPool_::GetInstance()->NumThreads());
         if (Detail::RequiresLsmc(product)) {
             prepare.Finish();
-            return Detail::RunDoubleLsmc<P_, O_>(product, mdl, nPaths, rsg, useBb);
+            return Detail::RunDoubleLsmc<P_, O_>(product, mdl, nPaths, rsg, useBb, modelData);
         }
 
         std::optional<ScriptCompiled_> compiledStorage;
         const ScriptCompiled_* compiledProduct = nullptr;
+        bool replayVectorBranches = false;
         if (useCompiled) {
             if constexpr (Detail::HasCompiledProgram_<P_>::value)
                 compiledProduct = &product.CompiledProgram(false);
@@ -1066,10 +1160,6 @@ namespace Dal::Script {
                 compiledStorage = product.Compile(false);
                 compiledProduct = &*compiledStorage;
             }
-        }
-
-        bool replayVectorBranches = false;
-        if (useCompiled) {
             auto jitResults = objective.MakeResult(Vector_<String_>{});
             if (Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &jitResults,
                                            &replayVectorBranches)) {
@@ -1078,73 +1168,9 @@ namespace Dal::Script {
             }
         }
 
-        ThreadPool_* pool = ThreadPool_::GetInstance();
-        const size_t nThreads = pool->NumThreads();
-
-        // Each worker constructs and reuses its own writable buffers. Keeping hot
-        // evaluator state in adjacent arrays made timing sensitive to allocation layout.
-        // Isolate snapshot metadata from another worker's adjacent writable sample.
-        using ThreadState_ = Detail::DoubleSimulationState_<P_>;
-        Vector_<std::unique_ptr<ThreadState_>> threadStates(nThreads);
-        // Preserve caller-side input validation, including the zero-path case.
-        threadStates[0] = std::make_unique<ThreadState_>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
-
         auto results = objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
-        auto payoffIndex = product.PayOffIdx();
-        auto positioner = rsg == "irn" && nThreads > 1 && threadStates[0]->random_ ? threadStates[0]->random_->Clone() : nullptr;
-        // A branch merge can exhaust the graph. During replay several callers helping the pool can all report thread zero.
-        // RunChunkWorkers starts at most nThreads workers, each of which can claim one state for all its chunks.
-        std::atomic<size_t> nextReplayState{0};
-        const auto worker = [&](const auto& run) {
-            AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
-            const size_t stateIndex = replayVectorBranches ? nextReplayState.fetch_add(1, std::memory_order_relaxed) : ThreadPool_::ThreadNum();
-            auto& state = threadStates[stateIndex];
-            if (!state)
-                state = std::make_unique<ThreadState_>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
-            initialize.Finish();
-            run([&](const PathBatch_& batch, auto* partial, std::unique_ptr<Random_> random) {
-                if (random)
-                    state->random_ = std::move(random);
-                auto collector = objective.DoubleCollector(partial);
-                auto runPaths = [&](auto& evaluator, const auto& evaluate) {
-                    return Detail::EvaluateDoubleBatch(*mdl, state.get(), &evaluator, batch, payoffIndex, evaluate, collector);
-                };
-                if (useCompiled)
-                    objective.SetDoubleValue(partial,
-                                             runPaths(state->compiledState_, [&](const auto& p, auto& e) { compiledProduct->Evaluate(p, e); }));
-                else
-                    objective.SetDoubleValue(partial, runPaths(state->evaluator_, [&](const auto& p, auto& e) { product.Evaluate(p, e); }));
-            });
-        };
-        const auto captureResults = [&](const auto& partials) {
-#if defined(DAL_ENABLE_AAD_PROFILING)
-            AAD::CaptureMemoryForProfiling([&] {
-                return AAD::ProfilingMemoryStatistics_{
-                    {}, {}, Detail::JoinProfileArrays(objective.ResultArrays(results), objective.DoubleArrays(partials)), {}};
-            });
-#endif
-        };
-        if constexpr (Detail::HasNumericDoubleBatch_<O_>::value) {
-            const Detail::ChunkPlan_ chunks(nPaths);
-            Detail::OrderedChunkResults_<typename O_::DoubleBatch_> partials(Detail::MakeDoubleChunkResults(chunks.BatchCount(), objective));
-            prepare.Finish();
-            Detail::RunChunkWorkers(pool, chunks, &partials, std::move(positioner), worker, [&](const auto& partial) {
-                AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
-                objective.AccumulateDouble(&results, partial);
-            });
-            captureResults(partials.Partials());
-        } else {
-            const BatchPlan_ batchPlan(nPaths, nThreads);
-            auto batches = Detail::MakeDoubleBatchResults(batchPlan.BatchCount(), objective);
-            prepare.Finish();
-            Detail::RunSimulationBatches(pool, batchPlan, std::move(positioner),
-                                         [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_> random) {
-                                             worker([&](const auto& evaluate) { evaluate(batch, &batches[index], std::move(random)); });
-                                         });
-            AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
-            captureResults(batches);
-            objective.AggregateDouble(&results, batches);
-        }
+        Detail::ExecuteDoubleSimulationWorkers(product, mdl, nPaths, rsg, useBb, useCompiled, compiledProduct, objective, replayVectorBranches,
+                                               &prepare, &results);
         return results;
     }
 
