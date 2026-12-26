@@ -6554,7 +6554,7 @@ namespace Dal::CalibrationMcInternal {
                                        "Precise",
                                        false};
             const auto& program = script.CompiledProgram();
-            auto looped = TryBuildGsrLoopPath(script.Product(), script, gsr, program, bs, coeffsOnly);
+            auto looped = TryBuildGsrLoopPath(script.Product(), script, gsr, *data, program, bs, coeffsOnly);
             if (!looped) {
                 looped.emplace(script, bs, gsr, data.get(), &gsr, coeffsOnly, constVals);
                 Record(script.Product(), &script, data.get(), program, bs, nullptr, &*looped);
