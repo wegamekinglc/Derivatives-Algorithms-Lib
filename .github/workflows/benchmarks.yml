@@ -6,22 +6,53 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Scheduled suite or the fixed DAL-469 diagnostic
+        description: Scheduled suite, fixed DAL-469 diagnostic or JIT ISA comparison
         type: choice
         required: true
         default: scheduled
         options:
           - scheduled
           - dal-469
+          - jit-isa
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'dal-469' && format('dal-469-diagnostic-{0}', github.ref) || 'scheduled-benchmarks' }}
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'scheduled' && format('{0}-diagnostic-{1}', inputs.mode, github.ref) || 'scheduled-benchmarks' }}
   cancel-in-progress: false
 
 jobs:
+  jit-isa:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'jit-isa' }}
+    name: JIT AVX2 and AVX-512
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify native SIMD support
+        run: |
+          lscpu
+          for flag in avx2 fma avx512f avx512dq avx512vl; do
+            grep -qw "$flag" /proc/cpuinfo || { echo "::error::Runner lacks $flag"; exit 1; }
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build JIT benchmark
+        run: |
+          python3 .github/scripts/checkout_dependencies.py
+          cmake -S . -B build/isa -DCMAKE_BUILD_TYPE=Release -DDAL_ENABLE_AAD_JIT=ON \
+            -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_CPP_BUILD_TESTS=OFF -DDAL_CPP_BUILD_EXAMPLES=OFF \
+            -DDAL_BUILD_PUBLIC=OFF -DDAL_BUILD_PYTHON=OFF -DDAL_BUILD_EXCEL_PORTABLE_TESTS=OFF
+          cmake --build build/isa --target jit_perf --parallel 3
+      - name: Compare four and eight lanes on one CPU
+        run: |
+          python3 dal-cpp/benchmarks/jit_perf/compare.py build/isa isa-results --suite isa
+          lscpu > isa-results/cpu.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: jit-isa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: isa-results
+          if-no-files-found: error
+          retention-days: 30
+
   # Paired Linux measurements run outside pull-request and push CI.
   linux:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'scheduled' }}

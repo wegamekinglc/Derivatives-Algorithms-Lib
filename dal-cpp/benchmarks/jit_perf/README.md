@@ -21,6 +21,21 @@ inconclusive results on either measure.
 This experiment compares two engines in the same binary. The repository's
 separate branch regression checks use `tape_perf` and `jacobian_perf`.
 
+On a machine with native AVX-512 support, compare the same Release binary
+on one physical core with the two JIT instruction sets.
+
+```bash
+python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/isa-results --suite isa --cpus 2
+```
+
+The ISA suite pairs AVX2 with AVX-512 for a call, a daily barrier, its
+second-order risk, a portfolio Jacobian and calibration. It checks the
+actual ISA and lane count for every sample. The speedup is the minimum
+warm time for four lanes divided by the minimum for eight lanes.
+The manual `jit-isa` mode of Scheduled Benchmarks uploads the CPU details,
+sample data and binary fingerprints. Hosts without the requested hardware
+fail the comparison.
+
 ## Coverage
 
 `jit_perf --list` prints the available cases. Without arguments the executable

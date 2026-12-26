@@ -12,6 +12,9 @@ import subprocess  # nosec B404
 import sys
 
 ENGINES = ("AADET", "JIT")
+ISAS = ("AVX2", "AVX512")
+ISA_PLAN = [("call", 1, 16384), ("upout250", 1, 4096), ("so_uoc", 1, 4096),
+            ("portfolio_jacobian", 1, 16384), ("calibration_mc", 1, 16384)]
 PRODUCTS = ("call", "digital", "asian", "lookback", "upout", "basket", "spread", "bermput", "bermcall", "bermstraddle")
 RATES = ("gsr", "cap", "swaption", "gsr3")
 WAVE_CASES = ("upout250", "lv_uoc", "hybrid_lv_gsr", "gsr_slv", "so_call", "so_uoc")
@@ -72,11 +75,20 @@ def check_jit_diagnostics(value, case, engine):
         raise ValueError(f"missing structured JIT ISA metadata for {case}")
 
 
-def sample(binary, case, engine, cpus):
+def check_isa(value, arm, case):
+    if arm in ISAS and (value["isa"], value["lanes"]) != (arm, 4 if arm == "AVX2" else 8):
+        raise RuntimeError(f"{arm} not available for {case}, got {value['isa']} x{value['lanes']}")
+
+
+def sample(binary, case, arm, cpus):
+    engine = "JIT" if arm in ISAS else arm
     name, threads, size = case
     command = ["/usr/bin/taskset", "-c", ",".join(map(str, cpus[:threads])), str(binary), name, engine, str(size)]
     env = dict(os.environ, DAL_NUM_THREADS=str(threads), DAL_AAD_ENGINE=engine)
+    if arm in ISAS:
+        env["DAL_JIT_ISA"] = arm
     value = json.loads(capture(command, env=env))
+    check_isa(value, arm, case)
     if (value["case"], value["threads"], value["paths"], value["engine"]) != (*case, engine):
         raise ValueError(f"wrong configuration for {case} {engine}")
     if value["warm_ms"] <= 0 or value["cold_ms"] <= 0 or value["peak_kib"] <= 0:
@@ -115,36 +127,39 @@ def verdict(ratios, failure):
 def collect_block(binary, cpus, case, stream, rows, block):
     wave = case[0] in WAVE_CASES
     for pair in range(10):
-        for arm in ENGINES[::1 if pair % 2 == 0 else -1]:
+        for arm in tuple(rows)[::1 if pair % 2 == 0 else -1]:
             row = sample(binary, case, arm, cpus)
             stream.write(json.dumps(dict(row, block=block, pair=pair)) + "\n")
             stream.flush()
             rows[arm].append(row)
-        verify(rows["AADET"][0]["result"], rows["AADET"][-1]["result"], wave)
-        verify(rows["AADET"][0]["result"], rows["JIT"][-1]["result"], wave)
+        reference = next(iter(rows.values()))[0]["result"]
+        for samples in rows.values():
+            verify(reference, samples[-1]["result"], wave)
 
 
 def summarize(case, rows, ratios, rss_ratios):
-    result = {"case": case, "round_jit_over_aadet": ratios,
-              "round_rss_jit_over_aadet": rss_ratios,
+    left, right = rows
+    label = f"{right.lower()}_over_{left.lower()}"
+    result = {"case": case, "round_" + label: ratios,
+              "round_rss_" + label: rss_ratios,
               "status": verdict(ratios, "slower"), "memory_status": verdict(rss_ratios, "higher_rss")}
-    for arm in ENGINES:
+    for arm in rows:
         result[arm] = {key: median(r[key] for r in rows[arm])
                        for key in ("cold_ms", "warm_ms", "compile_us", "peak_kib", "code_bytes", "worker_bytes",
                                    "lanes", "forward_spills", "reverse_spills")}
         result[arm]["isa"] = rows[arm][0].get("isa", "")
         result[arm]["min_ms"] = min(r["warm_ms"] for r in rows[arm])
-    result["speedup"] = result["AADET"]["min_ms"] / result["JIT"]["min_ms"]
+    result["speedup"] = result[left]["min_ms"] / result[right]["min_ms"]
     return result
 
 
 def block_ratio(rows, key, statistic):
-    a, b = (statistic(row[key] for row in rows[arm][-10:]) for arm in ENGINES)
+    a, b = (statistic(row[key] for row in rows[arm][-10:]) for arm in rows)
     return b / a
 
 
-def run(binary, cpus, case, stream):
-    rows = {arm: [] for arm in ENGINES}
+def run(binary, cpus, case, stream, arms=ENGINES):
+    rows = {arm: [] for arm in arms}
     ratios, rss_ratios = [], []
     for block in range(4):
         collect_block(binary, cpus, case, stream, rows, block)
@@ -165,7 +180,7 @@ def resolve_binary(parser, build):
 
 
 def select_cases(args):
-    suites = {"core": PLAN, "wave": WAVE_PLAN, "business": BUSINESS_PLAN, "all": PLAN + WAVE_PLAN + BUSINESS_PLAN}
+    suites = {"isa": ISA_PLAN, "core": PLAN, "wave": WAVE_PLAN, "business": BUSINESS_PLAN, "all": PLAN + WAVE_PLAN + BUSINESS_PLAN}
     base_plan = suites["all"] if args.cases and args.suite == "core" else suites[args.suite]
     return [c for c in base_plan if not args.cases or c[0] in args.cases]
 
@@ -174,7 +189,7 @@ def parse_plan():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--suite", choices=("core", "wave", "business", "all"), default="core",
+    parser.add_argument("--suite", choices=("core", "wave", "business", "all", "isa"), default="core",
                         help="benchmark matrix preset (default: core)")
     parser.add_argument("--cases", nargs="+", choices=PRODUCTS + TASKS + WAVE_CASES + BUSINESS_CASES)
     parser.add_argument("--cpus", type=int, nargs="+", help="one logical CPU per physical core")
@@ -201,14 +216,15 @@ def main():
     args, build, binary, cpus, cases = parse_plan()
     args.output.mkdir(parents=True, exist_ok=False)
     before = identity(build, binary)
-    info = {"host": platform.platform(), "cpus": cpus, "identity": before, "plan": cases}
+    arms = ISAS if args.suite == "isa" else ENGINES
+    info = {"host": platform.platform(), "arms": arms, "cpus": cpus, "identity": before, "plan": cases}
     (args.output / "metadata.json").write_text(json.dumps(info, indent=2))
     results = []
     with (args.output / "raw.jsonl").open("x") as stream:
         for case in cases:
-            row = run(binary, cpus, case, stream)
+            row = run(binary, cpus, case, stream, arms)
             results.append(row)
-            print(*case, f'{row["speedup"]:.3f}x', row["status"], f'RSS {row["JIT"]["peak_kib"]/row["AADET"]["peak_kib"]:.3f}x',
+            print(*case, f'{row["speedup"]:.3f}x', row["status"], f'RSS {row[arms[1]]["peak_kib"]/row[arms[0]]["peak_kib"]:.3f}x',
                   row["memory_status"], flush=True)
     if identity(build, binary) != before:
         raise RuntimeError("source, build configuration or executable changed during sampling")
