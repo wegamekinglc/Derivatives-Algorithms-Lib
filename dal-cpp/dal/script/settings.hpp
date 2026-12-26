@@ -67,6 +67,9 @@ namespace Dal {
             std::optional<size_t> lsmcSecondOrderRecordingCapacityBudgetBytes_;
             String_ aadEngine_ = DefaultAadEngine();
             bool autoSmoothing_ = false;
+            bool jitCheckpoint_ = false;
+            bool adaptiveJit_ = false;
+            bool fullHessian_ = false;
         };
 
         struct ScriptValuationSettings_ {

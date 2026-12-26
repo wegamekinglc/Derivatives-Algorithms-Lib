@@ -182,6 +182,28 @@ TEST(ScriptPastReplayTest, TestVectorHistoryAndAadRisk) {
     }
 }
 
+TEST(ScriptPastReplayTest, TestHistoricalJitRebindsFixingsAndPreservesActiveSeeds) {
+    const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2026, 9, 12));
+    const auto product =
+        HistoricalProduct("x = SCALE * FIX(EQ[DAL196_TEST]) APPEND(v, x) pay PAYS x", "APPEND(v, FIX(EQ[DAL196_TEST])) pay PAYS AVERAGE(v) + x");
+    MonteCarloSettings_ settings;
+    settings.compiled_ = true;
+    for (double fixing : {80.0, 90.0, 80.0}) {
+        settings.aadEngine_ = "AADET";
+        const auto reference = MCSimulation<AAD::Number_>(product, Model(), 257, {}, settings, History(fixing));
+        settings.aadEngine_ = "JIT";
+        const auto active = MCSimulation<AAD::Number_>(product, Model(), 257, {}, settings, History(fixing));
+        const auto passive = MCSimulation<double>(product, Model(), 257, {}, settings, History(fixing));
+        ASSERT_EQ(active.aad_.WholePath(), JitAvailable()) << active.aad_.fallback_.c_str();
+        ASSERT_EQ(passive.aad_.WholePath(), JitAvailable()) << passive.aad_.fallback_.c_str();
+        ASSERT_NEAR(active.aggregated_ / 257, reference.aggregated_ / 257, 1e-9);
+        ASSERT_NEAR(passive.aggregated_ / 257, reference.aggregated_ / 257, 1e-9);
+        ASSERT_NEAR(active["SCALE"], 1.5 * fixing * exp(-0.03 * 10.0 / DAYS_PER_YEAR), 1e-9);
+        for (size_t i = 0; i < active.risks_.size(); ++i)
+            ASSERT_NEAR(active.risks_[i], reference.risks_[i], 1e-9);
+    }
+}
+
 TEST(ScriptPastReplayTest, TestCompiledParameterRisk) {
     const auto date = XGLOBAL::SetEvaluationDateInScope(Date_(2026, 9, 12));
     MonteCarloSettings_ settings;

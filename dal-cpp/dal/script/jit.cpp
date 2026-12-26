@@ -683,6 +683,8 @@ namespace Dal::Script {
                     }
                     Admit(prepared_ != nullptr, "Unbound JIT observation");
                     const auto& request = prepared_->Plan().Request(id);
+                    if (request.historyValueId_)
+                        return path_->PassiveLiteral(prepared_->Plan().KnownValue(*request.historyValueId_));
                     Admit(request.modelSlot_.has_value(), "Historical JIT observation");
                     return SampleObservation(request.modelSlot_->sampleId_, request.modelSlot_->outputId_);
                 }
@@ -850,6 +852,7 @@ namespace Dal::Script {
                     auto& stack = state->stack_;
                     switch (op) {
                     case Spot:
+                        Admit(!sample_.spots_.empty(), "Unbound historical spot");
                         stack.push_back(sample_.spots_[0]);
                         return true;
                     case LoadObservation:
@@ -881,6 +884,10 @@ namespace Dal::Script {
                 static bool IsConstPay(int op) { return op == PaysConst || op == LsmcPaysConst || op == LsmcFuzzyPaysConst; }
 
                 bool Pay(int op, Cursor_* cursor, State_* state) {
+                    if (op == Discard) {
+                        state->Pop();
+                        return true;
+                    }
                     const bool pop = IsPopPay(op);
                     if (!pop && !IsConstPay(op))
                         return false;
@@ -1322,6 +1329,34 @@ namespace Dal::Script {
                 return value / numeraires.front();
             }
 
+            State_ InitialEventState(const ScriptProduct_& product,
+                                     const PreparedScript_* prepared,
+                                     const AADBatchSettings_& settings,
+                                     Path_* path,
+                                     size_t constBase,
+                                     Scalar_ zero,
+                                     Scalar_ one) {
+                State_ state;
+                state.vectors_.resize(product.VectorValues().size());
+                if (product.PastEvents().empty()) {
+                    for (const auto value : product.VarValues())
+                        state.vars_.push_back(path->graph_.Literal(value));
+                    return state;
+                }
+                Admit(prepared != nullptr, "Historical replay requires preparation");
+                // Hard historical bytecode keeps script constants active and discards settled payments.
+                state.vars_.assign(product.VarNames().size(), zero);
+                const auto& past = prepared->HistoricalCompiledProgram();
+                const Sample_ known{{}, one, {}, {}};
+                for (size_t i = 0; i < past.NodeStreams().size(); ++i) {
+                    EventProgram_ event{
+                        prepared, nullptr,   settings, past.NodeStreams()[i], past.ConstStreams()[i], path, 0, known, zero, one, zero, zero,
+                        {},       constBase, false};
+                    event.Lower(0, event.ops_.size(), &state);
+                }
+                return state;
+            }
+
             void Record(const ScriptProduct_& product,
                         const PreparedScript_* prepared,
                         const ModelData_* data,
@@ -1332,14 +1367,11 @@ namespace Dal::Script {
                         bool secondOrder = false) {
                 auto& graph = path->graph_;
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
-                State_ state;
-                for (const auto value : product.VarValues())
-                    state.vars_.push_back(graph.Literal(value));
-                state.vectors_.resize(product.VectorValues().size());
                 Values_ pays, intrinsics, numeraires;
                 std::vector<Values_> features;
                 const auto* pair = data ? dynamic_cast<const CorrelatedBSModelData_*>(data) : nullptr;
                 const size_t constBase = graph.active_ - settings.nConstVars_;
+                auto state = InitialEventState(product, prepared, settings, path, constBase, zero, one);
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = prepared ? prepared->Plan().EventToSample()[i] : i;
                     const auto& sample = path->samples_.at(sampleId);
@@ -1676,9 +1708,8 @@ namespace Dal::Script {
                 Admit(prepared != nullptr, "Raw script collector order");
                 Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
                 Admit(settings.rsg_ != "irn", "Unsupported JIT settings");
-                Admit(product.PastEvents().empty(), "Historical replay");
                 if (exercise)
-                    Admit(SupportsExercise(*prepared), "Unsupported LSMC policy");
+                    Admit(product.PastEvents().empty() && SupportsExercise(*prepared), "Unsupported LSMC policy");
             }
 
             constexpr size_t MIN_LOOP_RUN = 16;
@@ -5285,6 +5316,8 @@ namespace Dal::Script {
                                                     const AADBatchSettings_& settings,
                                                     const Vector_<>& inputs,
                                                     bool secondOrder = false) {
+                if (!product.PastEvents().empty())
+                    return std::nullopt;
                 if (rates)
                     return TryBuildGsrLoopPath(product, prepared, *rates, data, program, settings, inputs, secondOrder);
                 if (auto looped = TryBuildEquityLoopPath(product, prepared, model, data, program, settings, secondOrder))
@@ -5363,6 +5396,12 @@ namespace Dal::Script {
 
                 bool Finish(bool success) { return success ? Publish(true) : Fallback("JIT runtime guard"); }
             };
+
+            Kernel_ CompileScriptPath(const Graph_& graph, const PreparedScript_* prepared, size_t paths, bool forwardOnly) {
+                if (prepared && prepared->Simulation().adaptiveJit_)
+                    return AAD::Jit::CompileAdaptive(graph, paths, forwardOnly);
+                return forwardOnly ? AAD::Jit::CompileForwardWide(graph) : AAD::Jit::CompileWide(graph);
+            }
         } // namespace
 
         bool TryJit(const ScriptProduct_& product,
@@ -5386,12 +5425,13 @@ namespace Dal::Script {
                     Record(product, prepared, &data, *program, settings, exercise, &*looped);
                 }
                 auto& path = *looped;
+                path.graph_.checkpoint_ = prepared->Simulation().jitCheckpoint_ && !path.graph_.loopCalls_.empty();
                 const bool direct = path.pullback_ != PullbackKind_::NONE;
                 if (direct)
                     inputs = std::move(path.directInputs_);
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
-                const auto code = CompileWide(graph);
+                const auto code = CompileScriptPath(graph, prepared, settings.nPaths_, false);
                 const size_t packBytes = code.lanes_ * sizeof(double);
                 const auto bytes =
                     (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * packBytes + graph.active_ * sizeof(double);
@@ -5414,6 +5454,13 @@ namespace Dal::Script {
         }
 
         namespace {
+            struct SecondOrderAxes_ {
+                const std::vector<size_t>& inputs_;
+                size_t offset_, count_, width_;
+
+                size_t Input(size_t direction, size_t column) const { return inputs_[width_ == 1 ? offset_ + direction : column]; }
+            };
+
             struct SecondOrderChunk_ {
                 double aggregated_ = 0.0;
                 Vector_<> risks_;
@@ -5440,13 +5487,13 @@ namespace Dal::Script {
 
             template <class PackT_>
             void RunSecondOrderPack(const Kernel_& kernel,
-                                    const std::vector<size_t>& cols,
+                                    const SecondOrderAxes_& axes,
                                     size_t lanes,
                                     bool includePrimal,
                                     PackT_* space,
                                     double* total,
                                     Vector_<>* risks,
-                                    Vector_<>* hDiag) {
+                                    Vector_<>* curvatures) {
                 kernel.Forward(space);
                 kernel.Validate(space, lanes);
                 if (includePrimal) {
@@ -5459,16 +5506,17 @@ namespace Dal::Script {
                     kernel.Reverse(space);
                     SumLanes(kernel.activeInputs_, lanes, space + kernel.primalPacks_, risks);
                 }
-                for (size_t d = 0; d < cols.size(); ++d) {
+                for (size_t d = 0; d < axes.count_; ++d) {
                     kernel.ClearAdjoints(space);
                     kernel.ClearSeeds(space);
                     space[kernel.outputSeeds_[1 + d]].fill(1.0);
                     kernel.Reverse(space);
-                    const auto& adj = space[kernel.primalPacks_ + cols[d]];
-                    double sum = (*hDiag)[d];
-                    for (size_t l = 0; l < lanes; ++l)
-                        sum += adj[l];
-                    (*hDiag)[d] = sum;
+                    for (size_t c = 0; c < axes.width_; ++c) {
+                        const auto& adj = space[kernel.primalPacks_ + axes.Input(d, c)];
+                        auto& sum = (*curvatures)[d * axes.width_ + c];
+                        for (size_t lane = 0; lane < lanes; ++lane)
+                            sum += adj[lane];
+                    }
                 }
             }
 
@@ -5477,7 +5525,7 @@ namespace Dal::Script {
                                      size_t nNorm,
                                      size_t maxTilePacks,
                                      const Kernel_& kernel,
-                                     const std::vector<size_t>& cols,
+                                     const SecondOrderAxes_& axes,
                                      bool includePrimal,
                                      const PathBatch_& batch,
                                      Random_* random,
@@ -5499,14 +5547,14 @@ namespace Dal::Script {
                     for (size_t p = 0; p < tilePacks; ++p) {
                         if (nNorm > 0)
                             std::memcpy(space + nActive, normalsBuf + p * nNorm, nNorm * sizeof(PackT_));
-                        RunSecondOrderPack(kernel, cols, LANES, includePrimal, space, &total, &out->risks_, &out->secondOrderRisks_);
+                        RunSecondOrderPack(kernel, axes, LANES, includePrimal, space, &total, &out->risks_, &out->secondOrderRisks_);
                     }
                 }
                 if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
                     FillTailPack(nNorm, tail, random, draws, normalsBuf);
                     if (nNorm > 0)
                         std::memcpy(space + nActive, normalsBuf, nNorm * sizeof(PackT_));
-                    RunSecondOrderPack(kernel, cols, tail, includePrimal, space, &total, &out->risks_, &out->secondOrderRisks_);
+                    RunSecondOrderPack(kernel, axes, tail, includePrimal, space, &total, &out->risks_, &out->secondOrderRisks_);
                 }
                 out->aggregated_ = total;
             }
@@ -5531,15 +5579,14 @@ namespace Dal::Script {
                                           const AAD::Model_<double>& model,
                                           const Vector_<>& inputs,
                                           const AADBatchSettings_& settings,
-                                          const std::vector<size_t>& cols,
-                                          size_t colOffset,
+                                          const SecondOrderAxes_& axes,
                                           bool includePrimal,
                                           SimResults_* result) {
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
-                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_ + cols.size()) * sizeof(double));
-                OrderedChunkResults_<SecondOrderChunk_> partials(
-                    MakeSimulationPartials(capacity, [&] { return SecondOrderChunk_(includePrimal ? graph.active_ : 0U, cols.size()); }));
+                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_ + axes.count_ * axes.width_) * sizeof(double));
+                OrderedChunkResults_<SecondOrderChunk_> partials(MakeSimulationPartials(
+                    capacity, [&] { return SecondOrderChunk_(includePrimal ? graph.active_ : 0U, axes.count_ * axes.width_); }));
                 const double invPaths = 1.0 / static_cast<double>(settings.nPaths_);
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
@@ -5553,7 +5600,7 @@ namespace Dal::Script {
                     kernel.BindPassiveParams(tls.space_.data(), passiveValues);
                     kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
-                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, cols, includePrimal, batch, random.get(),
+                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, axes, includePrimal, batch, random.get(),
                                             &tls.draws_, tls.space_.data(), tls.normalsBuf_.data(), &tls.pack4Buf_, values);
                         NormalizeSecondOrderChunk(invPaths, includePrimal, values);
                     });
@@ -5564,8 +5611,8 @@ namespace Dal::Script {
                         for (size_t i = 0; i < graph.active_; ++i)
                             result->risks_[i] += partial.risks_[i];
                     }
-                    for (size_t d = 0; d < cols.size(); ++d)
-                        result->secondOrderRisks_[colOffset + d] += partial.secondOrderRisks_[d];
+                    for (size_t d = 0; d < axes.count_ * axes.width_; ++d)
+                        result->secondOrderRisks_[axes.offset_ * axes.width_ + d] += partial.secondOrderRisks_[d];
                 });
             }
 
@@ -5575,16 +5622,13 @@ namespace Dal::Script {
                                      const AAD::Model_<double>& model,
                                      const Vector_<>& inputs,
                                      const AADBatchSettings_& settings,
-                                     const std::vector<size_t>& cols,
-                                     size_t colOffset,
+                                     const SecondOrderAxes_& axes,
                                      bool includePrimal,
                                      SimResults_* result) {
                 if (kernel.lanes_ == 8)
-                    EvaluateSecondOrderTyped<AAD::Jit::Pack512_>(
-                        graph, passiveValues, kernel, model, inputs, settings, cols, colOffset, includePrimal, result);
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack512_>(graph, passiveValues, kernel, model, inputs, settings, axes, includePrimal, result);
                 else
-                    EvaluateSecondOrderTyped<AAD::Jit::Pack_>(
-                        graph, passiveValues, kernel, model, inputs, settings, cols, colOffset, includePrimal, result);
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack_>(graph, passiveValues, kernel, model, inputs, settings, axes, includePrimal, result);
             }
 
             struct CompiledTangentChunk_ {
@@ -5593,11 +5637,8 @@ namespace Dal::Script {
                 size_t workerBytes_ = 0;
             };
 
-            CompiledTangentChunk_ CompileSecondOrderChunk(const Graph_& primal,
-                                                          const std::vector<size_t>& cols,
-                                                          size_t offset,
-                                                          size_t* chunkSize,
-                                                          size_t workers) {
+            CompiledTangentChunk_ CompileSecondOrderChunk(
+                const Graph_& primal, const std::vector<size_t>& cols, size_t offset, size_t width, size_t* chunkSize, size_t workers) {
                 constexpr size_t WORKER_MEM_LIMIT = 64 * 1024 * 1024;
                 for (;;) {
                     const size_t len = std::min(*chunkSize, cols.size() - offset);
@@ -5608,7 +5649,7 @@ namespace Dal::Script {
                         const Kernel_ code = CompileWide(tanGraph);
                         const size_t packBytes = code.lanes_ * sizeof(double);
                         const size_t bytes = (code.workspacePacks_ + MaxTilePacks(tanGraph.normals_) * tanGraph.normals_) * packBytes +
-                                             (tanGraph.active_ + len) * sizeof(double);
+                                             (tanGraph.active_ + len * width) * sizeof(double);
                         Admit(bytes * workers <= WORKER_MEM_LIMIT, "JIT worker memory limit");
                         return {std::move(tanGraph), code, bytes};
                     } catch (const Unsupported_&) {
@@ -5658,20 +5699,18 @@ namespace Dal::Script {
                 AppendActiveInputs(model, false, product.ConstVarValues(), primal.graph_.active_, &inputs);
 
                 size_t chunkSize = std::min<size_t>(secondOrderCols.size(), 8U);
+                const size_t width = result->secondOrderRisks_.size() / secondOrderCols.size();
                 size_t totalCodeBytes = 0, maxWorkerBytes = 0, lanes = 0, forwardSpills = 0, reverseSpills = 0;
                 Isa_ isa = Isa_::AVX2;
                 bool allCacheHit = true;
                 double compileSeconds = 0.0;
                 for (size_t offset = 0; offset < secondOrderCols.size();) {
                     const auto c0 = std::chrono::steady_clock::now();
-                    auto chunk = CompileSecondOrderChunk(primal.graph_, secondOrderCols, offset, &chunkSize, workers);
+                    auto chunk = CompileSecondOrderChunk(primal.graph_, secondOrderCols, offset, width, &chunkSize, workers);
                     compileSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
                     const size_t len = chunk.graph_.OutputCount() - 1;
-                    const std::vector<size_t> subCols(
-                        secondOrderCols.begin() + static_cast<std::ptrdiff_t>(offset),
-                        secondOrderCols.begin() + static_cast<std::ptrdiff_t>(offset + len));
-                    EvaluateSecondOrder(
-                        chunk.graph_, primal.passiveValues_, chunk.code_, model, inputs, settings, subCols, offset, offset == 0, result);
+                    const SecondOrderAxes_ axes{secondOrderCols, offset, len, width};
+                    EvaluateSecondOrder(chunk.graph_, primal.passiveValues_, chunk.code_, model, inputs, settings, axes, offset == 0, result);
                     totalCodeBytes += chunk.code_.codeBytes_;
                     maxWorkerBytes = std::max(maxWorkerBytes, chunk.workerBytes_);
                     allCacheHit = allCacheHit && chunk.code_.cacheHit_;
@@ -6166,6 +6205,11 @@ namespace Dal::Script {
                     return EvaluateForwardSumTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, totalOut);
                 return EvaluateForwardSumTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, totalOut);
             }
+
+            void CheckForwardPath(const ScriptProduct_& product, const ScriptCompiled_* program, const AADBatchSettings_& settings) {
+                Admit(JitAvailable() && program != nullptr && settings.nPaths_ > 0, "Forward JIT unavailable");
+                Admit(!AAD::ProfilingActive() && settings.rsg_ != "irn" && !product.ContainsExercise(), "Unsupported forward JIT request");
+            }
         } // namespace
 
         bool TryJitDouble(const ScriptProduct_& product,
@@ -6179,14 +6223,12 @@ namespace Dal::Script {
             using namespace AAD::Jit;
             JitAttempt_ attempt(nullptr, execution);
             try {
-                Admit(JitAvailable() && program != nullptr && settings.nPaths_ > 0, "Forward JIT unavailable");
-                Admit(!AAD::ProfilingActive() && settings.rsg_ != "irn" && product.PastEvents().empty() && !product.ContainsExercise(),
-                      "Unsupported forward JIT request");
+                CheckForwardPath(product, program, settings);
                 const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 auto inputs = BindCoefficients(rates, times.size());
                 std::optional<Path_> path;
-                if (!rates && prepared && data)
+                if (!rates && prepared && data && product.PastEvents().empty())
                     path = TryBuildEquityLoopPath(product, *prepared, model, *data, *program, settings, false, &product.ConstVarValues());
                 if (!path) {
                     path.emplace(prepared, times, settings, model, data, rates, inputs, product.ConstVarValues());
@@ -6194,7 +6236,7 @@ namespace Dal::Script {
                     Record(product, prepared, data, *program, settings, nullptr, &*path);
                 }
                 const auto& graph = path->graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileScriptPath(graph, prepared, settings.nPaths_, true);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const size_t packBytes = kernel.lanes_ * sizeof(double);
                 const size_t bytes =
@@ -7159,6 +7201,27 @@ namespace Dal::Script {
         }
 
         namespace {
+            struct PortfolioRows_ {
+                std::vector<size_t> seeds_;
+                std::vector<size_t> row_;
+
+                explicit PortfolioRows_(const Kernel_& kernel, bool jacobian) {
+                    if (!jacobian)
+                        return;
+                    // Live outputs share a slot only when graph simplification proved them identical.
+                    const auto& outputs = kernel.outputs_;
+                    row_.reserve(outputs.size());
+                    seeds_.reserve(outputs.size());
+                    for (size_t k = 0; k < outputs.size(); ++k) {
+                        const auto it = std::find(outputs.begin(), outputs.begin() + k, outputs[k]);
+                        const size_t first = static_cast<size_t>(it - outputs.begin());
+                        if (first == k)
+                            seeds_.push_back(kernel.outputSeeds_[k]);
+                        row_.push_back(first == k ? seeds_.size() - 1 : row_[first]);
+                    }
+                }
+            };
+
             struct PortfolioPlan_ {
                 const PreparedScript_* rep_;
                 Handle_<ModelData_> modelData_;
@@ -7172,6 +7235,7 @@ namespace Dal::Script {
                 Path_ path_;
                 Kernel_ kernel_;
                 size_t maxTilePacks_ = 1;
+                PortfolioRows_ rows_;
             };
 
             void CheckPortfolioTrades(const JitPortfolioSelection_& sel) {
@@ -7183,8 +7247,9 @@ namespace Dal::Script {
                 Admit(sim.enableAad_ && sim.compiled_.value_or(DEFAULT_COMPILED) && sim.rsg_ != "irn", "Unsupported portfolio JIT settings");
                 for (const size_t pos : sel.tradePositions_) {
                     const auto& trade = sel.portfolio_.Trades()[pos];
-                    Admit(trade.Product().PastEvents().empty() && !trade.Product().ContainsExercise() &&
-                              trade.Simulation().compiled_.value_or(DEFAULT_COMPILED),
+                    Admit(trade.Product().PastEvents().empty() || trade.Product().VectorValues().empty(),
+                          "Portfolio vector history requires ordered reduction");
+                    Admit(!trade.Product().ContainsExercise() && trade.Simulation().compiled_.value_or(DEFAULT_COMPILED),
                           "Unsupported portfolio trade");
                 }
             }
@@ -7204,11 +7269,9 @@ namespace Dal::Script {
                     const auto& sim = trade.Simulation();
                     const auto& program = trade.CompiledProgram(true);
                     const AADBatchSettings_ ts{sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, 0, product.ConstVarNames().size(), product.PayOffIdx()};
-                    auto& st = states[t];
-                    for (const auto value : product.VarValues())
-                        st.vars_.push_back(graph.Literal(value));
-                    st.vectors_.resize(product.VectorValues().size());
                     const size_t cBase = modelActive + constOffsets[t];
+                    auto& st = states[t];
+                    st = InitialEventState(product, &trade, ts, path, cBase, zero, one);
                     for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                         const size_t sampleId = trade.Plan().EventToSample()[i];
                         const auto& sample = path->samples_.at(sampleId);
@@ -7254,6 +7317,7 @@ namespace Dal::Script {
                 Path_ path(rep, settings, *model, modelData.get(), rates, inputs, allConsts);
                 const size_t modelActive = path.graph_.active_ - totalConsts;
                 LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, &path);
+                path.graph_.portfolio_ = true;
                 const auto kernel = CompileWide(path.graph_);
                 const size_t maxTilePacks = MaxTilePacks(path.graph_.normals_);
                 const size_t workers = std::max<size_t>(1, ThreadPool_::GetInstance()->NumThreads());
@@ -7262,12 +7326,24 @@ namespace Dal::Script {
                     (kernel.workspacePacks_ + maxTilePacks * std::max<size_t>(1, path.graph_.normals_)) * packBytes;
                 Admit(bytes * workers <= 64 * 1024 * 1024, "Portfolio JIT worker memory limit");
                 const size_t rows = path.graph_.OutputCount();
-                const size_t riskBytes = path.graph_.active_ * (jacobian ? rows * (packBytes + sizeof(double)) : sizeof(double));
+                PortfolioRows_ unique(kernel, jacobian);
+                const size_t riskBytes = path.graph_.active_ * (jacobian ? unique.seeds_.size() * (packBytes + sizeof(double)) : sizeof(double));
                 *sel.execution_ = MakeJitExecution(kernel, bytes + rows * packBytes + riskBytes,
                                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
                 AppendActiveInputs(*model, rates, allConsts, path.graph_.active_, &inputs);
-                return {&rep,        modelData,   std::move(model), rates,  std::move(constOffsets), std::move(constCounts),
-                        modelActive, totalConsts, std::move(inputs), std::move(path), kernel,        maxTilePacks};
+                return {&rep,
+                        modelData,
+                        std::move(model),
+                        rates,
+                        std::move(constOffsets),
+                        std::move(constCounts),
+                        modelActive,
+                        totalConsts,
+                        std::move(inputs),
+                        std::move(path),
+                        kernel,
+                        maxTilePacks,
+                        std::move(unique)};
             }
 
             Vector_<> PullbackPortfolioModelRow(const PortfolioPlan_& plan, const Vector_<>& rawRisks) {
@@ -7400,18 +7476,19 @@ namespace Dal::Script {
                     for (size_t lane = 0; lane < lanes; ++lane)
                         (*outAcc)[k][lane] += (*space)[kernel.outputs_[k]][lane];
                 auto* adjoints = space->data() + kernel.primalPacks_;
-                for (size_t k = 0; k < nOut; ++k) {
+                const auto& seeds = plan.rows_.seeds_;
+                for (size_t k = 0; k < seeds.size(); ++k) {
                     kernel.ClearAdjoints(space->data());
                     if (k > 0)
-                        (*space)[kernel.outputSeeds_[k - 1]].fill(0.0);
-                    (*space)[kernel.outputSeeds_[k]].fill(1.0);
+                        (*space)[seeds[k - 1]].fill(0.0);
+                    (*space)[seeds[k]].fill(1.0);
                     kernel.Reverse(space->data());
                     auto* dst = rowAdjoints->data() + k * graph.active_;
                     for (size_t j = 0; j < graph.active_; ++j)
                         for (size_t lane = 0; lane < lanes; ++lane)
                             dst[j][lane] += adjoints[j][lane];
                 }
-                (*space)[kernel.outputSeeds_[nOut - 1]].fill(0.0);
+                (*space)[seeds.back()].fill(0.0);
             }
 
             template <class PackT_>
@@ -7436,7 +7513,7 @@ namespace Dal::Script {
                     for (size_t p = 0; p < tilePacks; ++p)
                         EvaluateJacobianPack(plan, normalsBuf->data() + p * graph.normals_, LANES, space, outAcc, rowAdjoints);
                 }
-                SumJacobianSlice(graph.OutputCount(), graph.active_, LANES, *outAcc, *rowAdjoints, componentSums, rowRisks);
+                SumJacobianSlice(rowRisks->size(), graph.active_, LANES, *outAcc, *rowAdjoints, componentSums, rowRisks);
             }
 
             template <class PackT_>
@@ -7456,7 +7533,7 @@ namespace Dal::Script {
                 std::fill(componentSums->begin(), componentSums->end(), 0.0);
                 for (auto& r : *rowRisks)
                     std::fill(r.begin(), r.end(), 0.0);
-                if (graph.OutputCount() == 1) {
+                if (rowRisks->size() == 1) {
                     (*space)[plan.kernel_.outputSeeds_[0]].fill(1.0);
                     RunWeightedPacks(plan, batch, random, draws, space, normalsBuf, outAcc, pack4Buf, componentSums, &(*rowRisks)[0]);
                     return;
@@ -7470,7 +7547,7 @@ namespace Dal::Script {
                     ZeroPackBuffer(rowAdjoints);
                     FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
                     EvaluateJacobianPack(plan, normalsBuf->data(), tail, space, outAcc, rowAdjoints);
-                    SumJacobianSlice(graph.OutputCount(), graph.active_, tail, *outAcc, *rowAdjoints, componentSums, rowRisks);
+                    SumJacobianSlice(rowRisks->size(), graph.active_, tail, *outAcc, *rowAdjoints, componentSums, rowRisks);
                 }
             }
 
@@ -7493,13 +7570,13 @@ namespace Dal::Script {
                     result->constantGradientSums_.emplace_back(static_cast<int>(width), static_cast<int>(nCols), 0.0);
                 }
                 for (size_t k = 0; k < sel.outputs_.size(); ++k) {
-                    ValidateFiniteRow(rowRisks[k]);
-                    const auto modelGrad = PullbackPortfolioModelRow(plan, rowRisks[k]);
+                    ValidateFiniteRow(rowRisks[plan.rows_.row_[k]]);
+                    const auto modelGrad = PullbackPortfolioModelRow(plan, rowRisks[plan.rows_.row_[k]]);
                     WritePortfolioMatrixRow(&result->modelGradientSums_, k, modelGrad, 0, modelGrad.size(), sel.modelInputs_);
                     for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
                         const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
-                        WritePortfolioMatrixRow(&result->constantGradientSums_[t], k, rowRisks[k], plan.modelActive_ + plan.constOffsets_[t],
-                                                plan.constCounts_[t], cols);
+                        WritePortfolioMatrixRow(&result->constantGradientSums_[t], k, rowRisks[plan.rows_.row_[k]],
+                                                plan.modelActive_ + plan.constOffsets_[t], plan.constCounts_[t], cols);
                     }
                 }
             }
@@ -7565,8 +7642,8 @@ namespace Dal::Script {
                 EnsureAtLeast(&tls.space_, plan.kernel_.workspacePacks_);
                 EnsureAtLeast(&tls.normalsBuf_, plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
                 tls.outBuf_.resize(graph.OutputCount());
-                tls.rowAdjoints_.resize(graph.OutputCount() * graph.active_);
-                std::vector<Vector_<double>> rowRisks(graph.OutputCount(), Vector_<double>(graph.active_, 0.0));
+                tls.rowAdjoints_.resize(plan.rows_.seeds_.size() * graph.active_);
+                std::vector<Vector_<double>> rowRisks(plan.rows_.seeds_.size(), Vector_<double>(graph.active_, 0.0));
                 for (size_t i = 0; i < graph.active_; ++i)
                     tls.space_[i].fill(plan.inputs_[i]);
                 plan.kernel_.BindPassiveParams(tls.space_.data(), plan.path_.passiveValues_);

@@ -155,6 +155,37 @@ compilation. Eligible [compiled scripts](../script_engine.md#tree-walk-and-compi
 can use a forward-only JIT kernel even when AAD is disabled. Finite differences
 and hand-written analytical formulas keep their original implementations.
 
+## Script path selection
+
+Prepared Script MC kernels can replay a compiled historical prefix before
+the live events. Known observations come from the valuation snapshot.
+Historical decisions stay hard, settled payments are discarded and script
+constants keep their derivatives through carried scalar and vector state.
+Historical exercise and second-order requests use general replay.
+
+Eligible portfolio trades share the market path and common discount
+expressions. The Jacobian evaluates one reverse seed per distinct compiled
+output slot, then restores the requested row order. Equal market values
+alone cannot merge two independent trade constants. Portfolios with
+historical vector state retain ordered general replay.
+
+Two optional `MonteCarloSettings_` fields control prepared Script MC kernels.
+Both default to false.
+
+* `adaptiveJit_` checks the compatible kernel cache first for forward-only
+  or first-order execution. On a miss, the minimum path count for compilation
+  is eight times the graph node count, clamped to 256 through 4096. Below
+  that heuristic threshold the request uses general evaluation and reports
+  the decision in `fallback_`. Explicit AADET selection takes precedence.
+* `jitCheckpoint_` reduces reverse storage in first-order loop kernels.
+  For a loop of at least 64 steps, each block spans at most the rounded-up
+  square root of the step count. The kernel saves the carried state at each
+  boundary and recomputes one block at a time during reverse execution.
+  This reduces the number of saved step frames from linear to square-root
+  growth at the cost of another forward traversal. Random input storage and
+  shared model data are separate. Short loops and unrolled paths retain
+  their ordinary storage.
+
 ## Observing execution
 
 `AAD::JitAvailable()` reports build and CPU support.

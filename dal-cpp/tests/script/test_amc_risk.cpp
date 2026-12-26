@@ -40,6 +40,12 @@ TEST(ScriptAmericanCashflowRiskTest, TestFrozenSwaptionReplaysCouponCurvature) {
     ASSERT_NEAR(risk["K"], 2.0 * fixed * discount, 1e-12);
     ASSERT_NEAR(risk.SecondOrder("K"), 2.0 * discount, 1e-12);
 
+    simulation.fullHessian_ = true;
+    const auto cross = MCSimulation<AAD::Number_>(option, model, paths, valuation, simulation);
+    ASSERT_NEAR(cross.Hessian("K", "K"), risk.SecondOrder("K"), 1e-12);
+    ASSERT_NEAR(cross.Hessian("K", "logdf:OIS:2028-10-01"), risk["K"], 1e-10);
+    ASSERT_NEAR(cross.Hessian("logdf:OIS:2028-10-01", "K"), risk["K"], 1e-10);
+    simulation.fullHessian_ = false;
     simulation.secondOrderInputs_.clear();
     const auto first = MCSimulation<AAD::Number_>(option, model, paths, valuation, simulation);
     ASSERT_NEAR(first.aggregated_, risk.aggregated_, 1e-12);

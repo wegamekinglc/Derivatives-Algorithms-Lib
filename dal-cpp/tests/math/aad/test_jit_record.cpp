@@ -940,24 +940,22 @@ TEST(JitRecordTest, TestLoopBlockLongPathMatchesAadetAndStaysCompact) {
         ASSERT_NO_FATAL_FAILURE(CheckLoopLaneMatchesAad(x, laneZ[lane], STEPS, payoffAcc[lane], space.data() + kernel.primalPacks_, lane));
 }
 
-TEST(JitRecordTest, TestLoopBlockChainedCallsAndMultiOutputJacobian) {
-    if (!Jit::Available())
-        GTEST_SKIP();
-    constexpr size_t HALF = 30;
-    constexpr size_t STEPS = 2 * HALF;
-    Jit::Graph_ g{4, STEPS};
+static void CheckChainedLoopJacobian(size_t half, bool checkpoint) {
+    const size_t steps = 2 * half;
+    Jit::Graph_ g{4, steps};
+    g.checkpoint_ = checkpoint;
     const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
     const auto drift = rate - vol * vol * 0.5;
     const auto initLog = Jit::Log(spot0);
     const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
     ASSERT_EQ(Jit::AddLoopBody(&g, BuildGbmBarrierStepBody()), bodyId);
-    const auto sched = MakeStepSchedule(HALF);
-    const auto mid = Jit::AddLoop(&g, {bodyId, HALF, 0, {drift.slot_, vol.slot_, barrier.slot_},
-                                       {initLog.slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, sched, {}});
+    const auto sched = MakeStepSchedule(half);
+    const auto mid = Jit::AddLoop(
+        &g, {bodyId, half, 0, {drift.slot_, vol.slot_, barrier.slot_}, {initLog.slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, sched, {}});
     const auto midBonus = mid[2] * Jit::Exp(mid[0]) * 0.1;
-    const auto end = Jit::AddLoop(&g, {bodyId, HALF, HALF, {drift.slot_, vol.slot_, barrier.slot_},
-                                       {mid[0].slot_, mid[1].slot_, mid[2].slot_}, sched, {}});
-    const auto y0 = midBonus + end[2] * (end[1] / static_cast<double>(STEPS));
+    const auto end =
+        Jit::AddLoop(&g, {bodyId, half, half, {drift.slot_, vol.slot_, barrier.slot_}, {mid[0].slot_, mid[1].slot_, mid[2].slot_}, sched, {}});
+    const auto y0 = midBonus + end[2] * (end[1] / static_cast<double>(steps));
     const auto y1 = Jit::Exp(end[0]) * end[2];
     g.AddOutput(y0.slot_);
     g.AddOutput(y1.slot_);
@@ -967,15 +965,22 @@ TEST(JitRecordTest, TestLoopBlockChainedCallsAndMultiOutputJacobian) {
     std::vector<Jit::Pack_> space(kernel.workspacePacks_);
     for (size_t i = 0; i < 4; ++i)
         space[i].fill(x[i]);
-    std::vector<double> z(STEPS);
-    for (size_t t = 0; t < STEPS; ++t) {
+    std::vector<double> z(steps);
+    for (size_t t = 0; t < steps; ++t) {
         z[t] = 0.05 * std::cos(0.31 * static_cast<double>(t + 1));
         space[4 + t].fill(z[t]);
     }
     kernel.Prepare(space.data());
     kernel.Forward(space.data());
     for (size_t row = 0; row < 2; ++row)
-        ASSERT_NO_FATAL_FAILURE(CheckMultiOutputRowMatchesAad(kernel, &space, row, EvalChainedLoopAad(x, sched, z, HALF, row == 1)));
+        ASSERT_NO_FATAL_FAILURE(CheckMultiOutputRowMatchesAad(kernel, &space, row, EvalChainedLoopAad(x, sched, z, half, row == 1)));
+}
+
+TEST(JitRecordTest, TestLoopBlockChainedCallsAndMultiOutputJacobian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    ASSERT_NO_FATAL_FAILURE(CheckChainedLoopJacobian(30, false));
+    ASSERT_NO_FATAL_FAILURE(CheckChainedLoopJacobian(101, true));
 }
 
 TEST(JitRecordTest, TestLoopBlockGuardsTriggerExactFailureReason) {
@@ -1589,11 +1594,9 @@ namespace {
     }
 } // namespace
 
-TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
-    if (!Jit::Available())
-        GTEST_SKIP();
-    constexpr size_t STEPS = 12;
-    Jit::Graph_ g{5, STEPS};
+static void CheckLoopStepInputs(size_t steps, bool checkpoint) {
+    Jit::Graph_ g{5, steps};
+    g.checkpoint_ = checkpoint;
     const auto x0 = g.Input(0), x1 = g.Input(1);
     const auto scale = x0 * x1 + 0.25;
 
@@ -1607,7 +1610,7 @@ TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
 
     std::vector<double> params;
     std::vector<size_t> stepInputs;
-    for (size_t k = 0; k < STEPS; ++k) {
+    for (size_t k = 0; k < steps; ++k) {
         params.push_back(0.1 * static_cast<double>(k + 1));
         const size_t i0 = 2 + (k % 3);
         const size_t i1 = 2 + ((k + 1) % 3);
@@ -1615,7 +1618,7 @@ TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
         stepInputs.push_back((k % 4 == 0) ? i0 : i1);
         stepInputs.push_back(scale.slot_);
     }
-    const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {}, {x0.slot_}, std::move(params), {}, std::move(stepInputs)});
+    const auto out = Jit::AddLoop(&g, {bodyId, steps, 0, {}, {x0.slot_}, std::move(params), {}, std::move(stepInputs)});
     g.root_ = (out[0] * out[0] + scale).slot_;
 
     const auto kernel = Jit::Compile(g);
@@ -1626,7 +1629,7 @@ TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
         space[i].fill(inputs[i]);
     std::vector<Jit::Pack_> normals;
     std::array<std::vector<double>, 4> laneZ;
-    FillSyntheticLoopNormals(STEPS, &normals, &laneZ);
+    FillSyntheticLoopNormals(steps, &normals, &laneZ);
 
     kernel.Prepare(space.data());
     kernel.ClearAdjoints(space.data());
@@ -1635,11 +1638,18 @@ TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
     acc.fill(0.0);
     ASSERT_EQ(kernel.runBatch_(space.data(), normals.data(), 1, &acc), 0U);
     for (size_t lane = 0; lane < 4; ++lane) {
-        const auto ref = EvalStepInputLoopAad(inputs, laneZ[lane], STEPS);
+        const auto ref = EvalStepInputLoopAad(inputs, laneZ[lane], steps);
         ASSERT_NEAR(acc[lane], ref.value_, 1e-12);
         for (size_t i = 0; i < inputs.size(); ++i)
             ASSERT_NEAR(space[kernel.primalPacks_ + i][lane], ref.grad_[i], 1e-11) << "lane=" << lane << " i=" << i;
     }
+}
+
+TEST(JitRecordTest, TestLoopBlockStepInputsMatchesAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    ASSERT_NO_FATAL_FAILURE(CheckLoopStepInputs(12, false));
+    ASSERT_NO_FATAL_FAILURE(CheckLoopStepInputs(69, true));
 }
 
 namespace {

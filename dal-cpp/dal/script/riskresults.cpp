@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -188,6 +189,30 @@ namespace Dal::Script {
         return reported;
     }
 
+    Matrix_<> RiskResult_::Hessian() const {
+        if (hessian_.empty())
+            return {};
+        const auto size = static_cast<int>(secondOrderNames_.size());
+        Matrix_<> result(size, size);
+        std::copy(hessian_.begin(), hessian_.end(), result.Data());
+        return result;
+    }
+
+    void Detail::AddCrossRisks(const Vector_<String_>& names, const Vector_<>& hessian, std::map<String_, double>* values) {
+        if (hessian.empty())
+            return;
+        REQUIRE2(hessian.size() == names.size() * names.size(), "InvalidRiskResult: inconsistent Hessian dimensions", ScriptError_);
+        for (size_t i = 0; i < names.size(); ++i)
+            for (size_t j = 0; j < names.size(); ++j) {
+                if (i == j)
+                    continue;
+                const String_ key = "d2[" + names[i] + "," + names[j] + "]";
+                const double risk = hessian[i * names.size() + j];
+                REQUIRE2(std::isfinite(risk), "InvalidRiskResult: non-finite cross risk; key=" + key, ScriptError_);
+                REQUIRE2(values->emplace(key, risk).second, "LegacyRiskCollision: duplicate display key; key=" + key, ScriptError_);
+            }
+    }
+
     std::map<String_, double> RiskResult_::LegacyValues() const {
         std::map<String_, double> values{{"PV", values_[0]}};
         for (size_t column = 0; column < inputAxis_.size(); ++column) {
@@ -199,6 +224,7 @@ namespace Dal::Script {
             const String_ key = "d2_" + secondOrderNames_[i];
             REQUIRE2(values.emplace(key, secondOrderValues_[i]).second, "LegacyRiskCollision: duplicate display key; key=" + key, ScriptError_);
         }
+        Detail::AddCrossRisks(secondOrderNames_, hessian_, &values);
         return values;
     }
 
@@ -233,6 +259,13 @@ namespace Dal::Script {
             jacobian(0, static_cast<int>(column)) = source.risks_[indices[column]];
         auto result = RiskResult_(value, std::move(jacobian), std::move(selected), completeAxis, provenance);
         result.secondOrderNames_ = source.SecondOrderNames();
+        if (!source.hessian_.empty()) {
+            const auto size = result.secondOrderNames_.size();
+            REQUIRE2(source.hessian_.size() == size * size, "InvalidRiskResult: inconsistent Hessian dimensions", ScriptError_);
+            for (const double cross : source.hessian_)
+                REQUIRE2(std::isfinite(cross), "InvalidRiskResult: non-finite Hessian entry", ScriptError_);
+            result.hessian_ = source.hessian_;
+        }
         result.secondOrderValues_.reserve(result.secondOrderNames_.size());
         for (const auto& name : result.secondOrderNames_) {
             const double risk = source.SecondOrder(name);

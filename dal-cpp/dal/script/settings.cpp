@@ -138,8 +138,28 @@ namespace Dal {
                      "InvalidSetting: InvalidLsmcPolicyBumpRelative; expected a finite number in (0, 0.1]", ScriptError_);
         }
 
+        static void ValidateLsmcSamplingSettings(const MonteCarloSettings_& settings) {
+            if (settings.lsmcTrainingPaths_)
+                ValidateLsmcTrainingPaths(*settings.lsmcTrainingPaths_);
+            if (settings.lsmcValidationPaths_)
+                ValidateLsmcValidationPaths(*settings.lsmcValidationPaths_);
+            if (settings.lsmcRqmcReplicates_) {
+                ValidateLsmcRqmcReplicates(*settings.lsmcRqmcReplicates_);
+                REQUIRE2(settings.rsg_ == "sobol", "InvalidSetting: lsmcRqmcReplicates_ requires simulation.rsg_=sobol", ScriptError_);
+            } else {
+                REQUIRE2(!settings.lsmcTrainingSeed_ && !settings.lsmcPricingSeed_,
+                         "InvalidSetting: lsmcTrainingSeed_ and lsmcPricingSeed_ require lsmcRqmcReplicates_", ScriptError_);
+            }
+            if (settings.lsmcTrainingSeed_)
+                ValidateLsmcSeed(*settings.lsmcTrainingSeed_, "lsmcTrainingSeed_");
+            if (settings.lsmcPricingSeed_)
+                ValidateLsmcSeed(*settings.lsmcPricingSeed_, "lsmcPricingSeed_");
+        }
+
         void ValidateSimulationSettings(const MonteCarloSettings_& settings) {
             ValidateAadEngine(settings.aadEngine_);
+            REQUIRE2(!settings.fullHessian_ || !settings.secondOrderInputs_.empty(), "InvalidSecondOrderInput: full Hessian requires selected inputs",
+                     ScriptError_);
             REQUIRE2(settings.secondOrderInputs_.empty() || (settings.compiled_.value_or(DEFAULT_COMPILED) && !settings.usePassiveConstants_),
                      "UnsupportedSecondOrder: requires compiled AAD without passive constants", ScriptError_);
             ValidatePassiveConstantSettings(settings);
@@ -157,21 +177,7 @@ namespace Dal {
             ValidateLsmcPolicyBumpRelative(settings.lsmcPolicyBumpRelative_);
             REQUIRE2(settings.lsmcPolicyRiskMode_ == "Frozen" || settings.enableAad_,
                      "InvalidSetting: lsmcPolicyRiskMode_=RetrainedBump requires enableAad_=true", ScriptError_);
-            if (settings.lsmcTrainingPaths_)
-                ValidateLsmcTrainingPaths(*settings.lsmcTrainingPaths_);
-            if (settings.lsmcValidationPaths_)
-                ValidateLsmcValidationPaths(*settings.lsmcValidationPaths_);
-            if (settings.lsmcRqmcReplicates_) {
-                ValidateLsmcRqmcReplicates(*settings.lsmcRqmcReplicates_);
-                REQUIRE2(settings.rsg_ == "sobol", "InvalidSetting: lsmcRqmcReplicates_ requires simulation.rsg_=sobol", ScriptError_);
-            } else {
-                REQUIRE2(!settings.lsmcTrainingSeed_ && !settings.lsmcPricingSeed_,
-                         "InvalidSetting: lsmcTrainingSeed_ and lsmcPricingSeed_ require lsmcRqmcReplicates_", ScriptError_);
-            }
-            if (settings.lsmcTrainingSeed_)
-                ValidateLsmcSeed(*settings.lsmcTrainingSeed_, "lsmcTrainingSeed_");
-            if (settings.lsmcPricingSeed_)
-                ValidateLsmcSeed(*settings.lsmcPricingSeed_, "lsmcPricingSeed_");
+            ValidateLsmcSamplingSettings(settings);
         }
     } // namespace Script
 } // namespace Dal

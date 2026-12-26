@@ -937,6 +937,32 @@ namespace {
     }
 } // namespace
 
+TEST(ScriptJitTest, TestPortfolioSharesIdenticalJacobianRows) {
+    const auto model = Cases::Model("call");
+    Dal::Vector_<Script::PortfolioTrade_> trades;
+    for (const auto* name : {"one", "two", "three"}) {
+        const Handle_<Script::ScriptProductData_> product(
+            new Script::ScriptProductData_(name, {Cell_(TODAY.AddDays(365))}, {"pay PAYS MAX(SPOT() - 100, 0)"}));
+        trades.push_back({name, product, model});
+    }
+    const Handle_<Script::ScriptPortfolioData_> data(new Script::ScriptPortfolioData_("identical", trades));
+    ASSERT_NO_FATAL_FAILURE(CheckPortfolioJitParity(data, {1., -1., 0.5}, 517, 3));
+    if (!Script::JitAvailable())
+        return;
+    const auto portfolio = Script::Detail::PrepareScriptPortfolio(data, 517, Cases::Valuation(), Cases::Settings("JIT"));
+    const Dal::Vector_<Script::Detail::PortfolioBatchOutput_> outputs{PortfolioPayoff(portfolio, 0, 1.), PortfolioPayoff(portfolio, 1, -1.),
+                                                                      PortfolioPayoff(portfolio, 2, 0.5)};
+    const auto weighted = Script::Detail::EvaluatePortfolioWeightedBatch(portfolio, 0, {0, 517}, outputs);
+    const auto jacobian = Script::Detail::EvaluatePortfolioJacobianBatch(portfolio, 0, {0, 517}, outputs, 3);
+    const size_t oneRow = weighted.modelGradientSums_.size() * sizeof(double) * jacobian.aad_.lanes_;
+    ASSERT_EQ(jacobian.aad_.workspaceBytesPerWorker_, weighted.aad_.workspaceBytesPerWorker_ + oneRow);
+
+    trades[1].product_ =
+        Handle_<Script::ScriptProductData_>(new Script::ScriptProductData_("put", {Cell_(TODAY.AddDays(365))}, {"pay PAYS MAX(100 - SPOT(), 0)"}));
+    const Handle_<Script::ScriptPortfolioData_> mixed(new Script::ScriptPortfolioData_("mixed", trades));
+    ASSERT_NO_FATAL_FAILURE(CheckPortfolioJitParity(mixed, {1., -1., 0.5}, 517, 3));
+}
+
 TEST(ScriptJitTest, TestPortfolioWeightedAndJacobianJitMatchAadet) {
     // 1. Multi-trade BS Asian/Call/Put portfolio.
     {
@@ -1610,11 +1636,13 @@ namespace {
                                          const Handle_<ModelData_>& model,
                                          const Dal::Vector_<String_>& secondOrderInputs,
                                          double smooth,
-                                         size_t nPaths) {
+                                         size_t nPaths,
+                                         bool full = false) {
         Script::MonteCarloSettings_ jitSettings;
         jitSettings.aadEngine_ = "JIT";
         jitSettings.smooth_ = smooth;
         jitSettings.secondOrderInputs_ = secondOrderInputs;
+        jitSettings.fullHessian_ = full;
 
         Script::MonteCarloSettings_ aadetSettings = jitSettings;
         aadetSettings.aadEngine_ = "AADET";
@@ -1633,8 +1661,87 @@ namespace {
             ASSERT_NEAR(jit.secondOrderRisks_[d], ref.secondOrderRisks_[d],
                         std::max(1e-8, 1e-9 * std::abs(ref.secondOrderRisks_[d])))
                 << secondOrderInputs[d];
+        if (full)
+            for (const auto& x : secondOrderInputs)
+                for (const auto& y : secondOrderInputs)
+                    ASSERT_NEAR(jit.Hessian(x, y), ref.Hessian(x, y), std::max(1e-8, 1e-9 * std::abs(ref.Hessian(x, y)))) << x << " " << y;
     }
 } // namespace
+
+TEST(ScriptJitTest, TestCheckpointedLoopReplaysUnevenBlocksAndTail) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto product = MakeDailyBarrierProduct(251);
+    auto settings = Cases::Settings("JIT");
+    const auto model = Cases::Model("call");
+    const auto dense = Script::MCSimulation<Number_>(product, model, 1027, Cases::Valuation(), settings);
+    settings.jitCheckpoint_ = true;
+    const auto sparse = Script::MCSimulation<Number_>(product, model, 1027, Cases::Valuation(), settings);
+    settings.aadEngine_ = "AADET";
+    const auto ref = Script::MCSimulation<Number_>(product, model, 1027, Cases::Valuation(), settings);
+    ASSERT_NO_FATAL_FAILURE(Check(sparse, ref, 1027));
+    ASSERT_TRUE(dense.aad_.WholePath());
+    ASSERT_LT(sparse.aad_.workspaceBytesPerWorker_, dense.aad_.workspaceBytesPerWorker_ / 2);
+}
+
+TEST(ScriptJitTest, TestFullHessianRespectsAxesAndCrossGreeks) {
+    const Script::ScriptProductData_ product("cross", {Cell_("K"), Cell_(TODAY.AddDays(365))}, {"3.0", "pay PAYS K * SPOT() * SPOT()"});
+    auto settings = Cases::Settings("AADET");
+    settings.secondOrderInputs_ = {"K", "spot", "vol"};
+    const auto model = Cases::Model("call");
+    const auto diagonal = Script::MCSimulation<Number_>(product, model, 515, Cases::Valuation(), settings);
+    ASSERT_THROW(static_cast<void>(diagonal.Hessian("K", "spot")), Dal::Exception_);
+    settings.fullHessian_ = true;
+    const auto reference = Script::MCSimulation<Number_>(product, model, 515, Cases::Valuation(), settings);
+    settings.aadEngine_ = "JIT";
+    const auto jit = Script::MCSimulation<Number_>(product, model, 515, Cases::Valuation(), settings);
+    ASSERT_EQ(jit.aad_.WholePath(), Script::JitAvailable()) << jit.aad_.fallback_;
+    ASSERT_NEAR(jit.Hessian("spot", "K"), jit["spot"] / 3.0, 1e-8);
+    ASSERT_THROW(static_cast<void>(jit.Hessian("spot", "unknown")), Dal::Exception_);
+    for (const auto& x : settings.secondOrderInputs_) {
+        ASSERT_NEAR(jit.Hessian(x, x), diagonal.SecondOrder(x), 1e-8);
+        for (const auto& y : settings.secondOrderInputs_) {
+            ASSERT_NEAR(jit.Hessian(x, y), reference.Hessian(x, y), 1e-8);
+            ASSERT_NEAR(jit.Hessian(x, y), jit.Hessian(y, x), 1e-8);
+        }
+    }
+}
+
+TEST(ScriptJitTest, TestFullHessianRequiresSelectedAxes) {
+    auto settings = Cases::Settings("JIT");
+    settings.fullHessian_ = true;
+    ASSERT_THROW(Script::ValidateSimulationSettings(settings), Dal::Exception_);
+}
+
+TEST(ScriptJitTest, TestAdaptiveJitReusesWarmKernelForSmallRequests) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const Script::ScriptProductData_ product("adaptive", {Cell_(TODAY.AddDays(123))}, {"pay PAYS SPOT() * SPOT() + LOG(SPOT())"});
+    const auto run = [&](size_t paths, bool adaptive) {
+        auto settings = Cases::Settings("JIT");
+        settings.adaptiveJit_ = adaptive;
+        return Script::MCSimulation<Number_>(product, Cases::Model("call"), paths, Cases::Valuation(), settings);
+    };
+    const auto cold = run(3, true);
+    ASSERT_FALSE(cold.aad_.WholePath());
+    ASSERT_FALSE(cold.aad_.fallback_.empty());
+    ASSERT_TRUE(run(8192, true).aad_.WholePath());
+    const auto warm = run(3, true);
+    ASSERT_TRUE(warm.aad_.WholePath());
+    ASSERT_TRUE(warm.aad_.cacheHit_);
+    ASSERT_NEAR(warm.aggregated_, cold.aggregated_, 1e-8);
+    auto settings = Cases::Settings("JIT");
+    settings.adaptiveJit_ = true;
+    settings.enableAad_ = false;
+    const auto passive = [&](size_t paths) {
+        return Script::MCSimulation<double>(product, Cases::Model("call"), paths, Cases::Valuation(), settings);
+    };
+    ASSERT_EQ(passive(3).aad_.fallback_, "Adaptive JIT: small uncached request");
+    ASSERT_TRUE(passive(8192).aad_.WholePath());
+    ASSERT_TRUE(passive(3).aad_.cacheHit_);
+    settings.aadEngine_ = "AADET";
+    ASSERT_EQ(passive(3).aad_.Backend(), "DOUBLE");
+}
 
 TEST(ScriptJitTest, TestSecondOrderJitMatchesAadetAcrossCallDigitalLoopedUocAndBasket) {
     if (!Script::JitAvailable())
@@ -2136,4 +2243,7 @@ TEST(ScriptJitTest, TestSecondOrderJitGsrGsrSlvHybridLoopBlockAndChunkedColumnsM
         {"spot:EQ[A]", "vol:EQ[A]", "div:EQ[A]", "spot:EQ[B]", "vol:EQ[B]", "div:EQ[B]", "spot:EQ[C]", "vol:EQ[C]", "div:EQ[C]", "spot:EQ[D]",
          "vol:EQ[D]", "K"},
         0.2, 515U));
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(
+        basket4, cbs4, {"K", "spot:EQ[A]", "vol:EQ[A]", "div:EQ[A]", "spot:EQ[B]", "vol:EQ[B]", "div:EQ[B]", "spot:EQ[C]", "vol:EQ[C]", "spot:EQ[D]"},
+        0.2, 515U, true));
 }
