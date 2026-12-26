@@ -15,12 +15,7 @@ namespace Dal {
         using SamplePoint_ = std::pair<double, double>;
         using BaseSamples_ = std::map<SamplePoint_, double>;
         using Band_ = std::pair<size_t, size_t>;
-
-        struct StencilBaseEntry_ {
-            size_t row_ = 0;
-            size_t col_ = 0;
-            std::array<double, 5> baseVols_{};
-        };
+        using StencilBaseEntry_ = AAD::Detail::DupireStencilEntry_;
 
         struct FrozenBase_ {
             double spot_;
@@ -122,7 +117,11 @@ namespace Dal {
             return base;
         }
 
-        using AxisBracket_ = AAD::Detail::DupireAxisBracket_;
+        struct AxisBracket_ {
+            int lo_ = 0;
+            int hi_ = 0;
+            double w_ = 0.0;
+        };
 
         AxisBracket_ TimeBracket(const Vector_<>& mats, double t) {
             const auto upper = LowerBound(mats, t);
@@ -301,41 +300,13 @@ namespace Dal {
                     space[slot][l] = space[slot][0];
         }
 
-        void FillDupireBandEdges(const FrozenBase_& base, size_t nSpots, Matrix_<>* lVols) {
-            for (size_t col = 0; col < base.bands_.size(); ++col) {
-                const auto band = base.bands_[col];
-                const double loVal = (*lVols)(static_cast<int>(band.first), static_cast<int>(col));
-                const double hiVal = (*lVols)(static_cast<int>(band.second - 1), static_cast<int>(col));
-                for (size_t row = 0; row < band.first; ++row)
-                    (*lVols)(static_cast<int>(row), static_cast<int>(col)) = loVal;
-                for (size_t row = band.second; row < nSpots; ++row)
-                    (*lVols)(static_cast<int>(row), static_cast<int>(col)) = hiVal;
-            }
-        }
-
-        double EvaluateAndValidateExactNode(
-            const StencilBaseEntry_& e, const StrikePrecomp_& sp, const MaturityPrecomp_& mp, const Matrix_<>& spreads, double rate, double div) {
-            const AAD::Detail::DupireExactStencil_ stencil{sp.k_,      sp.kMinus_,  sp.kPlus_, mp.t_,     rate,    div,     mp.f0_,
-                                                           mp.df0_,    mp.sqrtT0_,  mp.f1_,    mp.df1_,   mp.sqrtT1_, mp.f2_, mp.df2_,
-                                                           mp.sqrtT2_, e.baseVols_, sp.rb0_,   sp.rbM_,   sp.rbP_, mp.cb0_, mp.cb1_,
-                                                           mp.cb2_};
-            return AAD::Detail::EvaluateDupireExactNode(stencil, spreads);
-        }
-
         void ValidateAndCalibrateExact(const FrozenBase_& base,
                                        const Vector_<>& spots,
                                        const Vector_<>& times,
                                        const DupireRiskInputs_& inputs,
                                        Matrix_<>* lVols) {
-            const auto matPre = PrecomputeMaturities(base, times, inputs.quoteMaturities_);
-            const auto strPre = PrecomputeStrikes(spots, inputs.quoteStrikes_);
-            for (const auto& e : base.flatEntries_) {
-                const double lv = EvaluateAndValidateExactNode(e, strPre[e.row_], matPre[e.col_], inputs.quoteSpreads_, base.rate_, base.dividend_);
-                if (lVols)
-                    (*lVols)(static_cast<int>(e.row_), static_cast<int>(e.col_)) = lv;
-            }
-            if (lVols)
-                FillDupireBandEdges(base, spots.size(), lVols);
+            AAD::Detail::CalibrateDupireExact(base.spot_, base.rate_, base.dividend_, spots, times, base.bands_, base.flatEntries_,
+                                              inputs.quoteStrikes_, inputs.quoteMaturities_, inputs.quoteSpreads_, lVols);
         }
 
         Vector_<> FoldAliasedRowSeeds(const FrozenBase_& base, const Matrix_<>& paramSeeds) {

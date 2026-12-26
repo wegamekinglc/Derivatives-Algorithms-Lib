@@ -43,20 +43,10 @@ namespace Dal::AAD {
     }
 
     namespace Detail {
-        struct DupireAxisBracket_ {
-            int lo_ = 0;
-            int hi_ = 0;
-            double w_ = 0.0;
-        };
-
-        struct DupireExactStencil_ {
-            double k_, kMinus_, kPlus_, t_, rate_, div_;
-            double f0_, df0_, sqrtT0_;
-            double f1_, df1_, sqrtT1_;
-            double f2_, df2_, sqrtT2_;
-            std::array<double, 5> baseVols_;
-            DupireAxisBracket_ rb0_, rbM_, rbP_;
-            DupireAxisBracket_ cb0_, cb1_, cb2_;
+        struct DupireStencilEntry_ {
+            size_t row_ = 0;
+            size_t col_ = 0;
+            std::array<double, 5> baseVols_{};
         };
 
         template <class T_>
@@ -69,7 +59,17 @@ namespace Dal::AAD {
         // Keep the scalar finite differences identical across callers with different contraction settings.
         void CalibrateDupireRows(const IVS_& ivs, const Vector_<>& spots, const Vector_<>& times,
                                  const RiskView_<double>& riskView, Matrix_<>* rows);
-        double EvaluateDupireExactNode(const DupireExactStencil_& stencil, const Matrix_<>& spreads);
+        void CalibrateDupireExact(double spot,
+                                  double rate,
+                                  double dividend,
+                                  const Vector_<>& spots,
+                                  const Vector_<>& times,
+                                  const Vector_<std::pair<size_t, size_t>>& bands,
+                                  const Vector_<DupireStencilEntry_>& entries,
+                                  const Vector_<>& quoteStrikes,
+                                  const Vector_<>& quoteMaturities,
+                                  const Matrix_<>& quoteSpreads,
+                                  Matrix_<>* lVols);
     } // namespace Detail
 
     template <class T_ = double>
