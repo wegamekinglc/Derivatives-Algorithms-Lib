@@ -68,6 +68,12 @@ namespace Dal::AAD {
         input.ValidateOperands(slots.tape_, "RecordedOperation.Input");
 #endif
         REQUIRE(input.node_ != nullptr, "RecordedOperation.Input: requires a live slot on the recording tape");
+        if (slots.ranges_.size() == 1) {
+            const auto& single = slots.ranges_[0];
+            REQUIRE(!std::less<const TapNode_*>()(input.node_, single.first) && std::less<const TapNode_*>()(input.node_, single.second),
+                    "RecordedOperation.Input: requires a live slot on the recording tape");
+            return;
+        }
         const auto range = std::upper_bound(
             slots.ranges_.begin(), slots.ranges_.end(), input.node_,
             [](const TapNode_* node, const NativeInputSlots_::Range_& candidate) { return std::less<const TapNode_*>()(node, candidate.first); });

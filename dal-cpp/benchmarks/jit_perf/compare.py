@@ -14,6 +14,8 @@ import sys
 ENGINES = ("AADET", "JIT")
 PRODUCTS = ("call", "digital", "asian", "lookback", "upout", "basket", "spread", "bermput", "bermcall", "bermstraddle")
 RATES = ("gsr", "cap", "swaption", "gsr3")
+WAVE_CASES = ("upout250", "lv_uoc", "hybrid_lv_gsr", "gsr_slv", "so_call", "so_uoc")
+SCRIPT_CASES = PRODUCTS + RATES + WAVE_CASES
 GRADIENTS = ("scalar", "vector4", "vector", "vector16")
 TASKS = RATES + ("curve",) + GRADIENTS + ("second", "shared")
 PLAN = ([(name, 4, 16384) for name in PRODUCTS + RATES] +
@@ -21,6 +23,10 @@ PLAN = ([(name, 4, 16384) for name in PRODUCTS + RATES] +
         [("call", 1, 256), ("scalar", 1, 32), ("vector", 1, 32)] +
         [(name, 1, 1 if name == "curve" else 8192) for name in TASKS] +
         [(name, 1, 65536) for name in GRADIENTS + ("second",)])
+WAVE_PLAN = [("upout250", 1, 4096), ("upout250", 4, 16384),
+             ("lv_uoc", 1, 4096), ("lv_uoc", 4, 16384),
+             ("hybrid_lv_gsr", 1, 4096), ("gsr_slv", 1, 4096),
+             ("so_call", 1, 16384), ("so_uoc", 1, 4096)]
 
 
 def digest(path):
@@ -50,26 +56,42 @@ def identity(build, binary):
             "source_sha256": snapshot.hexdigest(), "files": {str(p): digest(p) for p in paths}}
 
 
+def check_jit_diagnostics(value, case, engine):
+    if engine != "JIT" or case[0] not in SCRIPT_CASES:
+        return
+    if value.get("isa") not in ("AVX2", "AVX512") or value.get("lanes") not in (4, 8):
+        raise ValueError(f"missing structured JIT ISA metadata for {case}")
+    if value.get("fallback"):
+        raise ValueError(f"unexpected JIT fallback for {case}: {value['fallback']}")
+
+
 def sample(binary, case, engine, cpus):
     name, threads, size = case
     command = ["/usr/bin/taskset", "-c", ",".join(map(str, cpus[:threads])), str(binary), name, engine, str(size)]
     env = dict(os.environ, DAL_NUM_THREADS=str(threads), DAL_AAD_ENGINE=engine)
-    raw = capture(command, env=env)
-    value = json.loads(raw)
+    value = json.loads(capture(command, env=env))
     if (value["case"], value["threads"], value["paths"], value["engine"]) != (*case, engine):
         raise ValueError(f"wrong configuration for {case} {engine}")
     if value["warm_ms"] <= 0 or value["cold_ms"] <= 0 or value["peak_kib"] <= 0:
         raise ValueError(f"missing timing or memory for {case}")
     if (value["code_bytes"] > 0) != (engine == "JIT"):
         raise ValueError(f"unconfirmed generated code for {case} {engine}")
+    check_jit_diagnostics(value, case, engine)
     return value
 
 
-def verify(left, right):
+def element_tolerance(index, a, wave):
+    scale = max(1.0, abs(a))
+    if index == 0:
+        return 1e-9 * scale
+    return (1e-7 if wave else 1e-8) * scale
+
+
+def verify(left, right, wave=False):
     if len(left) != len(right) or not left:
         raise ValueError("inconsistent output dimension")
     for index, (a, b) in enumerate(zip(left, right)):
-        if not math.isfinite(a) or not math.isfinite(b) or abs(a - b) > (1e-8 if index else 1e-9):
+        if not math.isfinite(a) or not math.isfinite(b) or abs(a - b) > element_tolerance(index, a, wave):
             raise ValueError(f"mismatch at {index}, {a} vs {b}")
 
 
@@ -84,14 +106,15 @@ def verdict(ratios, failure):
 
 
 def collect_block(binary, cpus, case, stream, rows, block):
+    wave = case[0] in WAVE_CASES
     for pair in range(10):
         for arm in ENGINES[::1 if pair % 2 == 0 else -1]:
             row = sample(binary, case, arm, cpus)
             stream.write(json.dumps(dict(row, block=block, pair=pair)) + "\n")
             stream.flush()
             rows[arm].append(row)
-        verify(rows["AADET"][0]["result"], rows["AADET"][-1]["result"])
-        verify(rows["AADET"][0]["result"], rows["JIT"][-1]["result"])
+        verify(rows["AADET"][0]["result"], rows["AADET"][-1]["result"], wave)
+        verify(rows["AADET"][0]["result"], rows["JIT"][-1]["result"], wave)
 
 
 def summarize(case, rows, ratios, rss_ratios):
@@ -100,7 +123,9 @@ def summarize(case, rows, ratios, rss_ratios):
               "status": verdict(ratios, "slower"), "memory_status": verdict(rss_ratios, "higher_rss")}
     for arm in ENGINES:
         result[arm] = {key: median(r[key] for r in rows[arm])
-                       for key in ("cold_ms", "warm_ms", "compile_us", "peak_kib", "code_bytes", "worker_bytes")}
+                       for key in ("cold_ms", "warm_ms", "compile_us", "peak_kib", "code_bytes", "worker_bytes",
+                                   "lanes", "forward_spills", "reverse_spills")}
+        result[arm]["isa"] = rows[arm][0].get("isa", "")
         result[arm]["min_ms"] = min(r["warm_ms"] for r in rows[arm])
     result["speedup"] = result["AADET"]["min_ms"] / result["JIT"]["min_ms"]
     return result
@@ -123,21 +148,36 @@ def run(binary, cpus, case, stream):
     return summarize(case, rows, ratios, rss_ratios)
 
 
-def parse_plan():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("build", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--cases", nargs="+", choices=PRODUCTS + TASKS)
-    parser.add_argument("--cpus", type=int, nargs="+", help="one logical CPU per physical core")
-    parser.add_argument("--check", action="store_true", help="return nonzero on increased warm time, peak RSS or inconclusive comparisons")
-    args = parser.parse_args()
-    build = args.build.resolve()
+def resolve_binary(parser, build):
     binary = (build / "dal-cpp/benchmarks/jit_perf/jit_perf").resolve(strict=True)
     if binary.name != "jit_perf" or build not in binary.parents or not binary.is_file():
         parser.error("expected jit_perf inside the selected build tree")
     if "CMAKE_BUILD_TYPE:STRING=Release" not in (build / "CMakeCache.txt").read_text():
         parser.error("a Release build is required")
-    cases = [c for c in PLAN if not args.cases or c[0] in args.cases]
+    return binary
+
+
+def select_cases(args):
+    suites = {"core": PLAN, "wave": WAVE_PLAN, "all": PLAN + WAVE_PLAN}
+    base_plan = suites[args.suite]
+    if args.cases and args.suite == "core" and any(name in WAVE_CASES for name in args.cases):
+        base_plan = PLAN + WAVE_PLAN
+    return [c for c in base_plan if not args.cases or c[0] in args.cases]
+
+
+def parse_plan():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--suite", choices=("core", "wave", "all"), default="core",
+                        help="benchmark matrix preset (default: core)")
+    parser.add_argument("--cases", nargs="+", choices=PRODUCTS + TASKS + WAVE_CASES)
+    parser.add_argument("--cpus", type=int, nargs="+", help="one logical CPU per physical core")
+    parser.add_argument("--check", action="store_true", help="return nonzero on increased warm time, peak RSS or inconclusive comparisons")
+    args = parser.parse_args()
+    build = args.build.resolve()
+    binary = resolve_binary(parser, build)
+    cases = select_cases(args)
     cpus = choose_cpus(parser, args.cpus, cases)
     return args, build, binary, cpus, cases
 
