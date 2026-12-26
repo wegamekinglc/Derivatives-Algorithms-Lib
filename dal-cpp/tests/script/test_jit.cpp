@@ -1725,7 +1725,10 @@ TEST(ScriptJitTest, TestAdaptiveJitReusesWarmKernelForSmallRequests) {
     const auto cold = run(3, true);
     ASSERT_FALSE(cold.aad_.WholePath());
     ASSERT_FALSE(cold.aad_.fallback_.empty());
-    ASSERT_TRUE(run(8192, true).aad_.WholePath());
+    bool promoted = false;
+    for (size_t i = 0; i < 32 && !promoted; ++i)
+        promoted = run(128, true).aad_.WholePath();
+    ASSERT_TRUE(promoted);
     const auto warm = run(3, true);
     ASSERT_TRUE(warm.aad_.WholePath());
     ASSERT_TRUE(warm.aad_.cacheHit_);

@@ -1615,8 +1615,6 @@ namespace Dal::Script {
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
-                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_) * sizeof(double));
-                OrderedChunkResults_<AADBatchValues_> partials(MakeSimulationPartials(capacity, [&] { return AADBatchValues_(graph.active_); }));
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
@@ -1646,11 +1644,26 @@ namespace Dal::Script {
                         }
                     });
                 };
-                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](const auto& partial) {
+                const auto reduce = [&](const AADBatchValues_& partial) {
                     result->aggregated_ += partial.aggregated_;
                     for (size_t i = 0; i < graph.active_; ++i)
                         result->risks_[i] += partial.risks_[i];
-                });
+                };
+                auto* pool = ThreadPool_::GetInstance();
+                if (pool->NumThreads() == 1 || chunks.BatchCount() == 1) {
+                    // A single worker already produces complete chunks in reduction order.
+                    AADBatchValues_ partial(graph.active_);
+                    worker([&](const auto& evaluate) {
+                        for (size_t i = 0; i < chunks.BatchCount(); ++i) {
+                            evaluate(chunks.BatchAt(i), &partial, nullptr);
+                            reduce(partial);
+                        }
+                    });
+                    return;
+                }
+                const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_) * sizeof(double));
+                OrderedChunkResults_<AADBatchValues_> partials(MakeSimulationPartials(capacity, [&] { return AADBatchValues_(graph.active_); }));
+                RunChunkWorkers(pool, chunks, &partials, nullptr, worker, reduce);
             }
 
             void Evaluate(const Path_& path,
@@ -2402,9 +2415,9 @@ namespace Dal::Script {
                 UnpackLoopCarries(ctx, outs, len, info, equity, state);
             }
 
-            bool CheckOneToOneEventTimeline(const PreparedScript_& prepared, const ScriptCompiled_& program) {
+            bool CheckOneToOneEventTimeline(const PreparedScript_& prepared, const ScriptCompiled_& program, size_t minEvents = 0) {
                 const size_t nEvents = program.NodeStreams().size();
-                if (prepared.TimeLine().size() != nEvents)
+                if (nEvents < minEvents || prepared.TimeLine().size() != nEvents)
                     return false;
                 const auto& eventToSample = prepared.Plan().EventToSample();
                 for (size_t i = 0; i < nEvents; ++i)
@@ -2432,7 +2445,7 @@ namespace Dal::Script {
                     infos->push_back(InspectLoopStep(i, dt, pinned[i], prepared, correlated, program, settings, vecModes));
                     prev = times[i];
                 }
-                return times.size() > 64 && HasEquityLoopRun(program, *infos);
+                return HasEquityLoopRun(program, *infos);
             }
 
             State_ InitEquityLoopState(const ScriptProduct_& product,
@@ -2509,7 +2522,7 @@ namespace Dal::Script {
                                                         const Vector_<>* forwardConsts = nullptr) {
                 const auto* correlated = dynamic_cast<const CorrelatedBSModelData_*>(&data);
                 bool single = false;
-                if (!IsSupportedEquityLoopModel(model, correlated, &single) || !CheckOneToOneEventTimeline(prepared, program))
+                if (!IsSupportedEquityLoopModel(model, correlated, &single) || !CheckOneToOneEventTimeline(prepared, program, 65))
                     return std::nullopt;
                 const auto vecModes = AnalyzeVectorModes(product, program);
                 std::vector<LoopStepInfo_> infos;
@@ -3630,8 +3643,7 @@ namespace Dal::Script {
                                                      const AADBatchSettings_& settings,
                                                      const Vector_<>& coeffs,
                                                      bool secondOrder = false) {
-                const size_t nEvents = program.NodeStreams().size();
-                if (nEvents < 16 || !CheckOneToOneEventTimeline(prepared, program))
+                if (!CheckOneToOneEventTimeline(prepared, program, MIN_LOOP_RUN))
                     return std::nullopt;
                 if (!secondOrder && coeffs.size() + settings.nConstVars_ + model.SimDim() > MAX_SLOTS)
                     return std::nullopt;

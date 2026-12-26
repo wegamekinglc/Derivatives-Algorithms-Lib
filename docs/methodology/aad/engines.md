@@ -173,10 +173,12 @@ Two optional `MonteCarloSettings_` fields control prepared Script MC kernels.
 Both default to false.
 
 * `adaptiveJit_` checks the compatible kernel cache first for forward-only
-  or first-order execution. On a miss, the minimum path count for compilation
-  is eight times the graph node count, clamped to 256 through 4096. Below
-  that heuristic threshold the request uses general evaluation and reports
-  the decision in `fallback_`. Explicit AADET selection takes precedence.
+  or first-order execution. On a miss, a bounded table tracks cumulative
+  path requests by graph, ISA and execution mode. A large request or
+  repeated small requests trigger compilation once demand reaches eight
+  times the graph node count, clamped to 256 through 4096. A table collision
+  resets that estimate. Until then the request uses general evaluation and
+  reports the decision in `fallback_`. Explicit AADET selection takes precedence.
 * `jitCheckpoint_` reduces reverse storage in first-order loop kernels.
   For a loop of at least 64 steps, each block spans at most the rounded-up
   square root of the step count. The kernel saves the carried state at each

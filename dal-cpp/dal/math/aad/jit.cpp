@@ -1,3 +1,4 @@
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -7693,6 +7694,25 @@ namespace Dal::AAD::Jit {
             std::mutex mutex_;
             std::list<Entry_> lru_;
             std::unordered_multimap<std::uint64_t, std::list<Entry_>::iterator> index_;
+            struct Demand_ {
+                std::uint64_t hash_ = 0;
+                size_t paths_ = 0;
+            };
+            std::array<Demand_, CAPACITY> demand_{};
+
+            bool ReadyToCompileLocked(std::uint64_t hash, size_t nodes, size_t paths) {
+                // A collision can reset the estimate. Kernel reuse always checks graph equality.
+                auto& request = demand_[hash % CAPACITY];
+                if (request.hash_ != hash)
+                    request = {hash, 0};
+                const size_t threshold = std::clamp<size_t>(nodes * 8, 256, 4096);
+                if (paths >= threshold || request.paths_ + paths >= threshold) {
+                    request.paths_ = 0;
+                    return true;
+                }
+                request.paths_ += paths;
+                return false;
+            }
 
             std::shared_ptr<const CompiledCode_> FindLocked(std::uint64_t hash, Isa_ isa, bool forwardOnly, const Graph_& graph) {
                 const auto range = index_.equal_range(hash);
@@ -7735,10 +7755,8 @@ namespace Dal::AAD::Jit {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (auto existing = FindLocked(hash, isa, forwardOnly, graph))
                         return existing->Kernel(existing, true);
-                }
-                if (adaptivePaths) {
-                    const size_t threshold = std::clamp<size_t>(graph.nodes_.size() * 8, 256, 4096);
-                    Admit(adaptivePaths >= threshold, "Adaptive JIT: small uncached request");
+                    if (adaptivePaths)
+                        Admit(ReadyToCompileLocked(hash, graph.nodes_.size(), adaptivePaths), "Adaptive JIT: small uncached request");
                 }
                 auto compiled = BuildCode(graph, isa, forwardOnly);
                 {
