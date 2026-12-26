@@ -1209,6 +1209,39 @@ TEST(JitRecordTest, TestPassiveParamsShareKernelAndHoistMarketDivToPrepare) {
     }
 }
 
+TEST(JitRecordTest, TestCompileForwardSharedLoopComparisonRounding) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::Graph_ g{2, 0};
+    Jit::Graph_ body{6, 0};
+    const auto invariant = body.Input(0), step = body.Input(1);
+    body.AddOutput((invariant / 10.0).slot_);
+    body.AddOutput((step * 0.1 + 0.0 - 10.0).slot_);
+    body.AddOutput(invariant.slot_);
+    body.AddOutput(step.slot_);
+    const size_t id = Jit::AddLoopBody(&g, {1, 4, 0, 0, std::move(body), 1});
+    const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+    const auto run = [&](Jit::Scalar_ inv, Jit::Scalar_ input) {
+        return Jit::AddLoop(&g, {id, 2, 0, {inv.slot_}, std::vector<size_t>(4, zero.slot_), {}, {}, {zero.slot_, input.slot_}});
+    };
+    // The first call computes the compared values inside the body. The second imports them from the caller.
+    const auto first = run(g.Input(0), g.Input(1));
+    const auto second = run(g.Input(0) / 10.0, g.Input(1) * 0.1 - 10.0);
+    for (const auto value : {first[0], second[2]})
+        g.AddOutput(Jit::Select(Jit::CmpEq(value, g.Literal(0.3)), one, zero).slot_);
+    for (const auto value : {first[1], second[3]})
+        g.AddOutput(Jit::Select(Jit::CmpEq(value, zero), one, zero).slot_);
+
+    const auto kernel = Jit::CompileForward(g);
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    space[0].fill(3.0);
+    space[1].fill(100.0);
+    kernel.Prepare(space.data());
+    kernel.Forward(space.data());
+    for (size_t k = 0; k < 4; ++k)
+        ASSERT_EQ(space[kernel.outputs_[k]][0], 1.0) << k;
+}
+
 TEST(JitRecordTest, TestCompileForwardOmitsReverseAndUsesConstantLoopWorkspace) {
     if (!Jit::Available())
         GTEST_SKIP();
