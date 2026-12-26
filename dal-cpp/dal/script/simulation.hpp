@@ -974,7 +974,8 @@ namespace Dal::Script {
                                 const String_& rsg,
                                 bool useBb,
                                 const O_& objective,
-                                typename O_::Result_* resultsOut) {
+                                typename O_::Result_* resultsOut,
+                                bool* replayVectorBranches = nullptr) {
             if constexpr (!std::is_same_v<O_, ScalarSimulationObjective_>) {
                 return false;
             } else {
@@ -1003,8 +1004,12 @@ namespace Dal::Script {
                                                     rawProduct.PayOffIdx(),
                                                     NormalPrecision(product)};
                 double jitTotal = 0.0;
-                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal))
+                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal)) {
+                    // Legacy preprocessing can skip the branch depth pass.
+                    if (replayVectorBranches)
+                        *replayVectorBranches = !rawProduct.VectorNames().empty() && (!preparedPtr || preparedPtr->MaxNestedIfs() > 0);
                     return false;
+                }
                 *resultsOut = objective.MakeResult(Vector::Join(mdl.ParameterLabels(), product.ConstVarNames()));
                 resultsOut->aggregated_ = jitTotal;
                 return true;
@@ -1063,9 +1068,11 @@ namespace Dal::Script {
             }
         }
 
+        bool replayVectorBranches = false;
         if (useCompiled) {
             auto jitResults = objective.MakeResult(Vector_<String_>{});
-            if (Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &jitResults)) {
+            if (Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &jitResults,
+                                           &replayVectorBranches)) {
                 prepare.Finish();
                 return jitResults;
             }
@@ -1085,10 +1092,13 @@ namespace Dal::Script {
         auto results = objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
         auto payoffIndex = product.PayOffIdx();
         auto positioner = rsg == "irn" && nThreads > 1 && threadStates[0]->random_ ? threadStates[0]->random_->Clone() : nullptr;
+        // A branch merge can exhaust the graph. During replay several callers helping the pool can all report thread zero.
+        // RunChunkWorkers starts at most nThreads workers, each of which can claim one state for all its chunks.
+        std::atomic<size_t> nextReplayState{0};
         const auto worker = [&](const auto& run) {
             AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
-            const size_t threadNum = ThreadPool_::ThreadNum();
-            auto& state = threadStates[threadNum];
+            const size_t stateIndex = replayVectorBranches ? nextReplayState.fetch_add(1, std::memory_order_relaxed) : ThreadPool_::ThreadNum();
+            auto& state = threadStates[stateIndex];
             if (!state)
                 state = std::make_unique<ThreadState_>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
             initialize.Finish();

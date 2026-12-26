@@ -2,7 +2,17 @@
 
 #include <dal/platform/platform.hpp>
 
+#include <dal/math/aad/detail/jit.hpp>
 #include <dal/math/aad/engine.hpp>
+#if defined(__linux__) && defined(__x86_64__)
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <ucontext.h>
+#include <unistd.h>
+#endif
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/specialfunctions.hpp>
 #include <dal/model/gsrmarketcalibration.hpp>
@@ -556,33 +566,96 @@ TEST(GSRSLVCalibrationTest, TestCompiledJitMatchesAadetPricesAndJacobian) {
 }
 
 namespace {
+#if defined(__linux__) && defined(__x86_64__)
+    std::atomic<int> gParityStep{0};
+
+    void ParityCrashHandler(int sig, siginfo_t* si, void* uctx) {
+        const auto* uc = static_cast<const ucontext_t*>(uctx);
+        const auto& g = uc->uc_mcontext.gregs;
+        const auto rip = static_cast<unsigned long long>(g[REG_RIP]);
+        Dl_info dli{};
+        const bool hasSym = dladdr(reinterpret_cast<void*>(rip), &dli) != 0;
+        const char* sym = hasSym && dli.dli_sname ? dli.dli_sname : "(none)";
+        const unsigned long long symOff = hasSym && dli.dli_saddr ? (rip - reinterpret_cast<unsigned long long>(dli.dli_saddr)) : 0ULL;
+        char buf[1024];
+        const int n = std::snprintf(
+            buf, sizeof(buf),
+            "\n[PARITY_CRASH] sig=%d step=%d avx512=%d si_code=%d addr=%p rip=0x%llx sym=%s+0x%llx rsp=0x%llx rbp=0x%llx rbx=0x%llx rax=0x%llx "
+            "rdi=0x%llx rsi=0x%llx r12=0x%llx r15=0x%llx\n",
+            sig, gParityStep.load(std::memory_order_relaxed), AAD::Jit::Avx512Available() ? 1 : 0, si ? si->si_code : -1,
+            si ? si->si_addr : nullptr, rip, sym, symOff, static_cast<unsigned long long>(g[REG_RSP]), static_cast<unsigned long long>(g[REG_RBP]),
+            static_cast<unsigned long long>(g[REG_RBX]), static_cast<unsigned long long>(g[REG_RAX]), static_cast<unsigned long long>(g[REG_RDI]),
+            static_cast<unsigned long long>(g[REG_RSI]), static_cast<unsigned long long>(g[REG_R12]), static_cast<unsigned long long>(g[REG_R15]));
+        if (n > 0)
+            static_cast<void>(::write(STDERR_FILENO, buf, static_cast<size_t>(n)));
+        if (rip >= 0x10000ULL) {
+            const auto* code = reinterpret_cast<const unsigned char*>(rip);
+            char bytes[128];
+            int pos = std::snprintf(bytes, sizeof(bytes), "[PARITY_INSN]");
+            for (int i = 0; i < 16 && pos < static_cast<int>(sizeof(bytes)) - 4; ++i)
+                pos += std::snprintf(bytes + pos, sizeof(bytes) - static_cast<size_t>(pos), " %02x", static_cast<unsigned>(code[i]));
+            pos += std::snprintf(bytes + pos, sizeof(bytes) - static_cast<size_t>(pos), "\n");
+            static_cast<void>(::write(STDERR_FILENO, bytes, static_cast<size_t>(pos)));
+        }
+        void* frames[24];
+        const int depth = ::backtrace(frames, 24);
+        ::backtrace_symbols_fd(frames, depth, STDERR_FILENO);
+        std::signal(sig, SIG_DFL);
+        ::raise(sig);
+    }
+
+    struct ParityCrashGuard_ {
+        struct sigaction prev_ {};
+        ParityCrashGuard_() {
+            struct sigaction sa {};
+            sa.sa_sigaction = &ParityCrashHandler;
+            sa.sa_flags = SA_SIGINFO;
+            ::sigaction(SIGSEGV, &sa, &prev_);
+        }
+        ~ParityCrashGuard_() { ::sigaction(SIGSEGV, &prev_, nullptr); }
+    };
+
+    void SetParityStep(int step) { gParityStep.store(step, std::memory_order_relaxed); }
+#else
+    struct ParityCrashGuard_ {};
+    void SetParityStep(int) {}
+#endif
+
     void VerifyCompiledJitAndAadetParity(const GSRSLVModelData_& model,
                                          const Vector_<EuropeanRateOption_>& opts,
                                          const Vector_<String_>& labels,
                                          const GSRMonteCarloSettings_& settings) {
+        const ParityCrashGuard_ crashGuard;
+        SetParityStep(1);
         const GSRSLVPricingInternal::PreparedPricer_ pricer(model, opts, settings);
+        SetParityStep(2);
         const auto aadetP = [&] {
             const AAD::EngineScope_ scope("AADET");
             return pricer.Price(model);
         }();
+        SetParityStep(3);
         const auto jitP = [&] {
             const AAD::EngineScope_ scope("JIT");
             return pricer.Price(model);
         }();
+        SetParityStep(4);
         const auto aadetJ = [&] {
             const AAD::EngineScope_ scope("AADET");
             return pricer.Jacobian(model, labels);
         }();
+        SetParityStep(5);
         const auto jitJ = [&] {
             const AAD::EngineScope_ scope("JIT");
             return pricer.Jacobian(model, labels);
         }();
+        SetParityStep(6);
         for (size_t i = 0; i < opts.size(); ++i) {
             ASSERT_NEAR(jitP[i].price_, aadetP[i].price_, 1e-12);
             ASSERT_NEAR(jitP[i].standardError_, aadetP[i].standardError_, 1e-12);
             for (int c = 0; c < jitJ.Cols(); ++c)
                 ASSERT_NEAR(jitJ(static_cast<int>(i), c), aadetJ(static_cast<int>(i), c), 1e-11);
         }
+        SetParityStep(7);
     }
 } // namespace
 

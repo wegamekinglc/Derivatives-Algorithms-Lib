@@ -364,6 +364,18 @@ if(DAL_CPP_BUILD_TESTS)
         endif()
     endif()
 
+    # Count libm calls without intercepting exp in the ordinary test executable.
+    if(DAL_ENABLE_AAD_JIT AND NOT BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+       AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        add_executable(dal_cpp_jit_barrier_tests
+            "${PROJECT_SOURCE_DIR}/test-support/test_jit_barrier.cpp"
+            "${PROJECT_SOURCE_DIR}/tests/test_main.cpp")
+        target_link_libraries(dal_cpp_jit_barrier_tests PRIVATE dal_cpp gtest)
+        target_link_options(dal_cpp_jit_barrier_tests PRIVATE "LINKER:--wrap=exp")
+        dal_apply_platform_options(dal_cpp_jit_barrier_tests)
+        gtest_discover_tests(dal_cpp_jit_barrier_tests)
+    endif()
+
     # Keep the global allocation probe out of the ordinary test executable.
     add_executable(dal_cpp_forward_over_reverse_allocation_tests
         "${PROJECT_SOURCE_DIR}/test-support/test_forward_over_reverse_allocations.cpp"
