@@ -36,6 +36,17 @@ The manual `jit-isa` mode of Scheduled Benchmarks uploads the CPU details,
 sample data and binary fingerprints. Hosts without the requested hardware
 fail the comparison.
 
+To compare revisions on the same host, supply a full commit SHA as the
+optional `jit_isa_base` workflow input. It adds separate `AVX2` and
+`AVX512` results with 40 fresh process pairs per round for each build.
+Both revisions must provide the selected cases and structured JIT output.
+For a local comparison, use two Release builds in separate checkouts.
+
+```bash
+python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/paired --suite isa \
+  --baseline-build ../base/build/jit --fixed-isa AVX512 --cpus 2
+```
+
 ## Coverage
 
 `jit_perf --list` prints the available cases. Without arguments the executable

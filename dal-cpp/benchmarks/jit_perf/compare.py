@@ -48,7 +48,9 @@ def capture(command, *, cwd=None, env=None):
 def identity(build, binary):
     paths = [binary, build / "CMakeCache.txt", Path(__file__)]
     paths.extend((build / "dal-cpp").glob("libdal_cpp.so"))
-    source = Path(__file__).resolve().parents[3]
+    cache = (build / "CMakeCache.txt").read_text().splitlines()
+    source = Path(next(line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL=")))
+    source = Path(capture(["/usr/bin/git", "rev-parse", "--show-toplevel"], cwd=source).strip())
     files = capture(
         ["/usr/bin/git", "ls-files", "-co", "--exclude-standard", "-z", "--", "CMakeLists.txt", "dal-cpp/CMakeLists.txt",
          "dal-cpp/dal", "dal-cpp/benchmarks/jit_perf", "dal-cpp/externals/xbyak", "dal-cpp/test-support"],
@@ -124,12 +126,13 @@ def verdict(ratios, failure):
     return "inconclusive" if max(ratios) > 1.04 else "within_limit"
 
 
-def collect_block(binary, cpus, case, stream, rows, block):
+def collect_block(executions, cpus, case, stream, rows, block, pairs):
     wave = case[0] in WAVE_CASES
-    for pair in range(10):
+    for pair in range(pairs):
         for arm in tuple(rows)[::1 if pair % 2 == 0 else -1]:
-            row = sample(binary, case, arm, cpus)
-            stream.write(json.dumps(dict(row, block=block, pair=pair)) + "\n")
+            binary, mode = executions[arm]
+            row = sample(binary, case, mode, cpus)
+            stream.write(json.dumps(dict(row, arm=arm, block=block, pair=pair)) + "\n")
             stream.flush()
             rows[arm].append(row)
         reference = next(iter(rows.values()))[0]["result"]
@@ -153,18 +156,18 @@ def summarize(case, rows, ratios, rss_ratios):
     return result
 
 
-def block_ratio(rows, key, statistic):
-    a, b = (statistic(row[key] for row in rows[arm][-10:]) for arm in rows)
+def block_ratio(rows, key, statistic, pairs):
+    a, b = (statistic(row[key] for row in rows[arm][-pairs:]) for arm in rows)
     return b / a
 
 
-def run(binary, cpus, case, stream, arms=ENGINES):
-    rows = {arm: [] for arm in arms}
+def run(executions, cpus, case, stream, pairs):
+    rows = {arm: [] for arm in executions}
     ratios, rss_ratios = [], []
     for block in range(4):
-        collect_block(binary, cpus, case, stream, rows, block)
-        ratios.append(block_ratio(rows, "warm_ms", min))
-        rss_ratios.append(block_ratio(rows, "peak_kib", median))
+        collect_block(executions, cpus, case, stream, rows, block, pairs)
+        ratios.append(block_ratio(rows, "warm_ms", min, pairs))
+        rss_ratios.append(block_ratio(rows, "peak_kib", median, pairs))
         if block == 1 and not (borderline(ratios) or borderline(rss_ratios)):
             break
     return summarize(case, rows, ratios, rss_ratios)
@@ -185,6 +188,20 @@ def select_cases(args):
     return [c for c in base_plan if not args.cases or c[0] in args.cases]
 
 
+def select_executions(parser, args):
+    binary = resolve_binary(parser, args.build.resolve())
+    supplied = (args.baseline_build is not None, args.fixed_isa is not None)
+    if not any(supplied):
+        arms = ISAS if args.suite == "isa" else ENGINES
+        return {arm: (binary, arm) for arm in arms}
+    if args.suite != "isa" or not all(supplied):
+        parser.error("a fixed ISA comparison requires --suite isa, --baseline-build and --fixed-isa")
+    baseline = resolve_binary(parser, args.baseline_build.resolve())
+    if binary.samefile(baseline):
+        parser.error("the baseline must be a separate build")
+    return {"baseline": (baseline, args.fixed_isa), "candidate": (binary, args.fixed_isa)}
+
+
 def parse_plan():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
@@ -193,15 +210,16 @@ def parse_plan():
                         help="benchmark matrix preset (default: core)")
     parser.add_argument("--cases", nargs="+", choices=PRODUCTS + TASKS + WAVE_CASES + BUSINESS_CASES)
     parser.add_argument("--cpus", type=int, nargs="+", help="one logical CPU per physical core")
+    parser.add_argument("--baseline-build", type=Path, help="compare two Release builds on one ISA")
+    parser.add_argument("--fixed-isa", choices=ISAS, help="required instruction set for both builds")
     parser.add_argument("--check", action="store_true", help="return nonzero on increased warm time, peak RSS or inconclusive comparisons")
     args = parser.parse_args()
-    build = args.build.resolve()
-    binary = resolve_binary(parser, build)
+    executions = select_executions(parser, args)
     cases = select_cases(args)
     if not cases:
         parser.error("no selected cases in this suite")
     cpus = choose_cpus(parser, args.cpus, cases)
-    return args, build, binary, cpus, cases
+    return args, executions, cpus, cases
 
 
 def choose_cpus(parser, requested, cases):
@@ -212,21 +230,30 @@ def choose_cpus(parser, requested, cases):
     return cpus
 
 
+def fingerprints(args, executions):
+    if not args.baseline_build:
+        return identity(args.build.resolve(), next(iter(executions.values()))[0])
+    return {"baseline": identity(args.baseline_build.resolve(), executions["baseline"][0]),
+            "candidate": identity(args.build.resolve(), executions["candidate"][0])}
+
+
 def main():
-    args, build, binary, cpus, cases = parse_plan()
+    args, executions, cpus, cases = parse_plan()
     args.output.mkdir(parents=True, exist_ok=False)
-    before = identity(build, binary)
-    arms = ISAS if args.suite == "isa" else ENGINES
-    info = {"host": platform.platform(), "arms": arms, "cpus": cpus, "identity": before, "plan": cases}
+    before = fingerprints(args, executions)
+    arms = tuple(executions)
+    pairs = 40 if args.baseline_build else 10
+    info = {"host": platform.platform(), "arms": arms, "cpus": cpus, "identity": before, "plan": cases,
+            "pairs_per_block": pairs, "fixed_isa": args.fixed_isa}
     (args.output / "metadata.json").write_text(json.dumps(info, indent=2))
     results = []
     with (args.output / "raw.jsonl").open("x") as stream:
         for case in cases:
-            row = run(binary, cpus, case, stream, arms)
+            row = run(executions, cpus, case, stream, pairs)
             results.append(row)
             print(*case, f'{row["speedup"]:.3f}x', row["status"], f'RSS {row[arms[1]]["peak_kib"]/row[arms[0]]["peak_kib"]:.3f}x',
                   row["memory_status"], flush=True)
-    if identity(build, binary) != before:
+    if fingerprints(args, executions) != before:
         raise RuntimeError("source, build configuration or executable changed during sampling")
     (args.output / "summary.json").write_text(json.dumps(results, indent=2))
     return int(args.check and any(r[k] != "within_limit" for r in results for k in ("status", "memory_status")))
