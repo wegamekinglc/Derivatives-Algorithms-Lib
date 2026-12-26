@@ -243,13 +243,17 @@ class PythonBenchmarkRegressionTest(unittest.TestCase):
                 self.assertIn(reason, summary)
                 self.assertNotIn("::warning::", stdout)
 
-    @unittest.skipIf(sys.platform == "win32", "Linux workflow requires bash")
-    def test_historical_suite_failure_is_retained_without_bypassing_required_workloads(self):
+    @staticmethod
+    def workload_script():
         workflow = (SCRIPTS.parent / "workflows/benchmarks.yml").read_text()
         step = workflow.split(
             "- name: Verify Python workloads on both native builds", 1
         )[1].split("      - name:", 1)[0]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+    @unittest.skipIf(sys.platform == "win32", "Linux workflow requires bash")
+    def test_historical_suite_failure_is_retained_without_bypassing_required_workloads(self):
+        script = self.workload_script()
         python_stub = """
 python3() {
   local side=head
@@ -287,12 +291,45 @@ python3() {
                     self.assertIn("base-full", (evidence / "output.txt").read_text())
 
     @unittest.skipIf(sys.platform == "win32", "Linux workflow requires bash")
+    def test_static_tls_reserve_is_limited_to_a_failing_baseline_and_paired_timings(self):
+        python_stub = """
+python3() {
+  if [[ "$3" == "$GITHUB_WORKSPACE/benchmark-base/dal-python/tests" ]]; then
+    echo "E   ImportError: $PWD/dal/$MODULE: cannot allocate memory in static TLS block"
+    return 4
+  fi
+  echo "workload=${GLIBC_TUNABLES:-default}"
+}
+"""
+        native = "_dal.cpython-313-x86_64-linux-gnu.so"
+        reserve = "glibc.rtld.optional_static_tls=8192"
+        for module in (native, "other.so"):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                base = root / "benchmark-base/build/benchmark-base/dal-python/dal"
+                base.mkdir(parents=True)
+                (base / native).touch()
+                (root / "build/benchmark-head/dal-python").mkdir(parents=True)
+                output = root / "output"
+                output.touch()
+                result = subprocess.run(
+                    ["bash", "-e", "-c", python_stub + self.workload_script()],
+                    cwd=root,
+                    env={**os.environ, "GITHUB_WORKSPACE": str(root), "GITHUB_OUTPUT": str(output),
+                         "MODULE": module, "GLIBC_TUNABLES": ""},
+                    capture_output=True, text=True, check=True,
+                )
+                calls = [line for line in result.stdout.splitlines() if line.startswith("workload=")]
+                expected = reserve if module == native else "default"
+                self.assertEqual(calls, [f"workload={expected}", "workload=default", "workload=default"])
+                self.assertEqual(output.read_text().strip(), f"timing_tunables={reserve}" if module == native else "")
+                evidence = root / "benchmark-results/python-baseline-tests"
+                self.assertEqual((evidence / "status.txt").read_text().strip(), "4")
+                self.assertIn(module, (evidence / "output.txt").read_text())
+
+    @unittest.skipIf(sys.platform == "win32", "Linux workflow requires bash")
     def test_workload_verification_matches_regressions_to_each_native_revision(self):
-        workflow = (SCRIPTS.parent / "workflows/benchmarks.yml").read_text()
-        step = workflow.split(
-            "- name: Verify Python workloads on both native builds", 1
-        )[1].split("      - name:", 1)[0]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        script = self.workload_script()
         # Model a new regression that must fail on the old native library.
         python_stub = """
 python3() {
@@ -751,6 +788,7 @@ python3() {
             self.assertIn(flag, gate)
         self.assertNotIn("continue-on-error", gate)
         self.assertNotIn("--aa-diagnostic", gate)
+        self.assertIn("steps.python-workloads.outputs.timing_tunables", gate)
         for step in (
             "Compare base and head performance",
             "Diagnose Python regression with baseline A/A",
@@ -759,6 +797,7 @@ python3() {
             with self.subTest(step=step):
                 comparison = job.split(f"- name: {step}\n", 1)[1].split("- name:", 1)[0]
                 self.assertNotIn("continue-on-error: true", comparison)
+                self.assertEqual("steps.python-workloads.outputs.timing_tunables" in comparison, "A/A" in step)
         self.assertNotIn("pull_request:", workflow)
         self.assertEqual(job.count("steps.python-performance.outcome == 'failure'"), 3)
         self.assertIn(

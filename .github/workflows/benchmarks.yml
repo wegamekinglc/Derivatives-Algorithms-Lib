@@ -172,6 +172,15 @@ jobs:
                 if [ "$status" -ne 0 ]; then
                   echo "::warning::Historical baseline Python suite failed (exit $status); see retained evidence. Shared benchmark tests remain required."
                 fi
+                # Old extensions can require static TLS at dlopen. Keep the original failure
+                # and scope the extra reserve to this baseline subshell and paired timings.
+                local native=("$PWD"/dal/_dal.*.so)
+                if [[ "$status" == 4 && ${#native[@]} == 1 ]] &&
+                   grep -Fq "ImportError: ${native[0]}: cannot allocate memory in static TLS block" "$evidence/output.txt"; then
+                  export GLIBC_TUNABLES="${GLIBC_TUNABLES:+$GLIBC_TUNABLES:}glibc.rtld.optional_static_tls=8192"
+                  sha256sum "${native[0]}" > "$evidence/static-tls.txt"
+                  echo "timing_tunables=$GLIBC_TUNABLES" | tee -a "$GITHUB_OUTPUT" "$evidence/static-tls.txt"
+                fi
               else
                 PYTHONPATH="$build_root/dal-python" python3 -m pytest "$source_root/dal-python/tests" -q
               fi
@@ -199,6 +208,7 @@ jobs:
         if: ${{ !cancelled() && steps.python-workloads.outcome == 'success' }}
         env:
           DAL_NUM_THREADS: 4
+          GLIBC_TUNABLES: ${{ steps.python-workloads.outputs.timing_tunables || env.GLIBC_TUNABLES }}
         run: |
           # The full inventory includes 32/256-IRS native AAD node-DV01 workloads.
           python3 .github/scripts/check_python_benchmark_regressions.py \
@@ -347,6 +357,7 @@ jobs:
         if: ${{ !cancelled() && steps.python-performance.outcome == 'failure' }}
         env:
           DAL_NUM_THREADS: 4
+          GLIBC_TUNABLES: ${{ steps.python-workloads.outputs.timing_tunables || env.GLIBC_TUNABLES }}
         run: |
           # Diagnostics never replace the original base/head verdict. Run them
           # after all comparisons so their workloads do not precede gated timings.
@@ -368,6 +379,7 @@ jobs:
         if: ${{ !cancelled() && steps.python-performance.outcome == 'failure' }}
         env:
           DAL_NUM_THREADS: 4
+          GLIBC_TUNABLES: ${{ steps.python-workloads.outputs.timing_tunables || env.GLIBC_TUNABLES }}
         run: |
           mkdir -p benchmark-head-aa/dal-python
           cp build/benchmark-head/CMakeCache.txt benchmark-head-aa/
