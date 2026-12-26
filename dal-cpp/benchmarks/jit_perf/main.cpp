@@ -118,22 +118,26 @@ namespace {
         return {JitCases::Settings(engine, name), JitCases::Model(name), JitCases::Product(name)};
     }
 
+    void CheckBackend(std::string_view name, const String_& engine, const Script::AadExecution_& execution) {
+        const bool passive = name == "forward_call" || name == "lsmc_hard";
+        const String_ expected = engine == "JIT" ? "JIT" : (passive ? "DOUBLE" : "AADET");
+        REQUIRE(execution.Backend() == expected && execution.fallback_.empty(),
+                "Unexpected backend for " + String_(std::string(name)) + " " + execution.fallback_);
+        REQUIRE(engine != "JIT" || (execution.lanes_ && execution.workspaceBytesPerWorker_), "Missing JIT diagnostics");
+    }
+
     template <class F_> Measurement_ Measure(std::string_view name, const String_& engine, size_t paths, const F_& run) {
         const auto start = Clock_::now();
         auto first = run();
         const auto ready = Clock_::now();
-        const bool passive = name == "forward_call" || name == "lsmc_hard";
-        const String_ expected = engine == "JIT" ? "JIT" : (passive ? "DOUBLE" : "AADET");
-        REQUIRE(first.aad_.Backend() == expected && first.aad_.fallback_.empty(),
-                "Unexpected backend for " + String_(std::string(name)) + " " + first.aad_.fallback_);
-        REQUIRE(engine != "JIT" || (first.aad_.lanes_ && first.aad_.workspaceBytesPerWorker_), "Missing JIT diagnostics");
+        CheckBackend(name, engine, first.aad_);
         const size_t repeats = std::max<size_t>(2, 8192 / paths);
         double warm = 0.0;
         for (size_t i = 0; i < repeats; ++i) {
             const auto before = Clock_::now();
             const auto next = run();
             warm += std::chrono::duration<double>(Clock_::now() - before).count();
-            REQUIRE(next.aad_.Backend() == expected && next.aad_.fallback_.empty(), "Unexpected warm backend");
+            CheckBackend(name, engine, next.aad_);
             REQUIRE(engine != "JIT" || next.aad_.cacheHit_ || next.aad_.planReused_, "Expected reuse by selected engine");
             Compare(first, next, paths);
         }

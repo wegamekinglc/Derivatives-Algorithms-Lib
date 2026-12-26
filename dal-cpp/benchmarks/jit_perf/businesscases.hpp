@@ -103,6 +103,23 @@ namespace Dal::BusinessCases {
         };
     }
 
+    template <class G_> Script::SimResults_ PortfolioResult(const Script::Detail::PortfolioBatchResult_<G_>& value, double total, size_t paths) {
+        Script::SimResults_ result({});
+        result.aggregated_ = total;
+        result.aad_ = value.aad_;
+        const auto append = [&](const auto& sums) {
+            for (double sum : sums) {
+                result.names_.push_back(String_(std::to_string(result.risks_.size())));
+                result.risks_.push_back(sum / paths);
+            }
+        };
+        append(value.componentSums_);
+        append(value.modelGradientSums_);
+        for (const auto& sums : value.constantGradientSums_)
+            append(sums);
+        return result;
+    }
+
     inline Runner_ Portfolio(const String_& engine, size_t paths, bool jacobian) {
         const auto model = JitCases::Model("call");
         Vector_<Script::PortfolioTrade_> trades;
@@ -123,38 +140,12 @@ namespace Dal::BusinessCases {
         }
         return [=] {
             const Script::PathBatch_ batch{0, paths};
-            Script::SimResults_ result({});
-            const auto append = [&](double value) {
-                result.names_.push_back(String_(std::to_string(result.risks_.size())));
-                result.risks_.push_back(value / paths);
-            };
             if (jacobian) {
                 const auto value = Script::Detail::EvaluatePortfolioJacobianBatch(*portfolio, 0, batch, outputs, outputs.size());
-                result.aggregated_ = value.componentSums_[0];
-                result.aad_ = value.aad_;
-                const auto rows = [&](const Matrix_<>& matrix) {
-                    for (int i = 0; i < matrix.Rows(); ++i)
-                        for (int j = 0; j < matrix.Cols(); ++j)
-                            append(matrix(i, j));
-                };
-                for (double component : value.componentSums_)
-                    append(component);
-                rows(value.modelGradientSums_);
-                for (const auto& matrix : value.constantGradientSums_)
-                    rows(matrix);
-            } else {
-                const auto value = Script::Detail::EvaluatePortfolioWeightedBatch(*portfolio, 0, batch, outputs);
-                result.aggregated_ = value.weightedSum_;
-                result.aad_ = value.aad_;
-                for (double component : value.componentSums_)
-                    append(component);
-                for (double gradient : value.modelGradientSums_)
-                    append(gradient);
-                for (const auto& row : value.constantGradientSums_)
-                    for (double gradient : row)
-                        append(gradient);
+                return PortfolioResult(value, value.componentSums_[0], paths);
             }
-            return result;
+            const auto value = Script::Detail::EvaluatePortfolioWeightedBatch(*portfolio, 0, batch, outputs);
+            return PortfolioResult(value, value.weightedSum_, paths);
         };
     }
 
