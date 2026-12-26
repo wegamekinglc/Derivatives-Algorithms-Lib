@@ -20,6 +20,7 @@
 #include <dal/model/gsr.hpp>
 #include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/calibrationmc_internal.hpp>
 #include <dal/script/detail/jitamc.hpp>
 #include <dal/script/detail/jitportfolio.hpp>
 #include <dal/script/detail/jittraining.hpp>
@@ -7448,3 +7449,462 @@ namespace Dal::Script {
         }
     } // namespace Detail
 } // namespace Dal::Script
+
+namespace Dal::CalibrationMcInternal {
+    struct CalibrationMcJitPlan_ {
+        std::vector<double> passiveValues_;
+        AAD::Jit::Kernel_ kernel_;
+        size_t nActive_ = 0;
+        size_t nCoeffs_ = 0;
+        size_t nConstVars_ = 0;
+        size_t nNormals_ = 0;
+        size_t nParams_ = 0;
+        bool aad_ = false;
+    };
+
+    namespace {
+        using namespace Dal::Script;
+        using namespace Dal::Script::Detail;
+        using namespace Dal::AAD::Jit;
+
+        std::unique_ptr<AAD::GSR_<double>> BuildCalibrationGsrDouble(const Script::PreparedScript_& script, const Handle_<ModelData_>& data) {
+            auto model = CreateModel<double>(data);
+            auto* gsr = dynamic_cast<AAD::GSR_<double>*>(model.get());
+            Admit(gsr != nullptr, "Unsupported CalibrationMC JIT model");
+            model->Allocate(script.TimeLine(), script.DefLine());
+            model->Init(script.TimeLine(), script.DefLine());
+            model.release();
+            return std::unique_ptr<AAD::GSR_<double>>(gsr);
+        }
+
+        Vector_<> ExtractCalibrationInputs(const Script::PreparedScript_& script, const AAD::GSR_<double>& gsr) {
+            Vector_<> inputs;
+            AAD::GsrJitAccess_::Visit(gsr, [&](double value) {
+                Admit(inputs.size() < MAX_SLOTS, "GSR coefficient limit");
+                inputs.push_back(value);
+            });
+            const auto& constVals = script.Product().ConstVarValues();
+            for (const double value : constVals)
+                inputs.push_back(value);
+            return inputs;
+        }
+
+        bool CalibrationMcJitModeEligible(const CalibrationMcSettings_& settings) {
+            // Retained path arrays require bit-exact parity with scalar tree/compiled evaluation.
+            if (settings.retainPaths_ || !settings.compiled_ || AAD::ProfilingActive())
+                return false;
+            if (!settings.aad_)
+                return true;
+            return !AAD::HasCallerRecording() && !AAD::Tape()->multi_ && AAD::Tape()->numAdj_ == 1;
+        }
+
+        bool CalibrationMcJitEligible(const Script::PreparedScript_& script, const CalibrationMcSettings_& settings) {
+            if (!AAD::CaptureEngine().jit_ || !AAD::Jit::Available())
+                return false;
+            if (!script.Product().PastEvents().empty() || script.Product().ContainsExercise())
+                return false;
+            return CalibrationMcJitModeEligible(settings);
+        }
+
+        std::shared_ptr<const CalibrationMcJitPlan_> BuildCalibrationMcPlan(const Script::PreparedScript_& script,
+                                                                            const Handle_<ModelData_>& data,
+                                                                            const CalibrationMcSettings_& settings,
+                                                                            const AAD::GSR_<double>& gsr,
+                                                                            const Vector_<>& coeffsOnly) {
+            const auto start = std::chrono::steady_clock::now();
+            const String_ rsg("mrg32");
+            const auto& constVals = script.Product().ConstVarValues();
+            const AADBatchSettings_ bs{rsg,
+                                       false,
+                                       static_cast<int>(script.MaxNestedIfs()),
+                                       script.Simulation().smooth_,
+                                       1,
+                                       gsr.Parameters().size(),
+                                       constVals.size(),
+                                       script.PayOffIdx(),
+                                       "Precise",
+                                       false};
+            const auto& program = script.CompiledProgram();
+            auto looped = TryBuildGsrLoopPath(script.Product(), script, gsr, *data, program, bs, coeffsOnly);
+            if (!looped) {
+                looped.emplace(script, bs, gsr, data.get(), &gsr, coeffsOnly, constVals);
+                Record(script.Product(), &script, data.get(), program, bs, nullptr, &*looped);
+            }
+            const auto& graph = looped->graph_;
+            auto kernel = settings.aad_ ? CompileWide(graph) : CompileForwardWide(graph);
+            if (!kernel.cacheHit_)
+                AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+            auto plan = std::make_shared<CalibrationMcJitPlan_>();
+            plan->passiveValues_ = std::move(looped->passiveValues_);
+            plan->kernel_ = std::move(kernel);
+            plan->nActive_ = graph.active_;
+            plan->nCoeffs_ = coeffsOnly.size();
+            plan->nConstVars_ = constVals.size();
+            plan->nNormals_ = graph.normals_;
+            plan->nParams_ = gsr.Parameters().size();
+            plan->aad_ = settings.aad_;
+            return plan;
+        }
+
+        template <class PackT_>
+        void RunCalibForwardRange(const CalibrationMcJitPlan_& plan,
+                                  const CalibrationMcBatch_& range,
+                                  size_t maxTilePacks,
+                                  PseudoRandom_* rng,
+                                  Vector_<>* draws,
+                                  PackT_* space,
+                                  PackT_* normalsBuf,
+                                  std::vector<AAD::Jit::Pack_>* pack4Buf,
+                                  double* meanOut) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            const auto& kernel = plan.kernel_;
+            rng->SkipNormalTo(range.firstPath_);
+            double total = 0.0;
+            const size_t fullPacks = range.pathCount_ / LANES;
+            if (fullPacks > 0) {
+                PackT_ acc{};
+                acc.fill(0.0);
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    FillNormalTile(plan.nNormals_, tilePacks, rng, draws, normalsBuf, pack4Buf);
+                    Admit(kernel.ForwardBatchSum(space, normalsBuf, tilePacks, &acc) == 0, "Invalid CalibrationMC JIT batch");
+                }
+                for (size_t l = 0; l < LANES; ++l)
+                    total += acc[l];
+            }
+            if (const size_t tail = range.pathCount_ % LANES; tail > 0) {
+                PackT_ tailAcc{};
+                tailAcc.fill(0.0);
+                FillTailPack(plan.nNormals_, tail, rng, draws, normalsBuf);
+                Admit(kernel.ForwardBatchSum(space, normalsBuf, 1, &tailAcc) == 0, "Invalid CalibrationMC JIT tail");
+                for (size_t l = 0; l < tail; ++l)
+                    total += tailAcc[l];
+            }
+            Admit(std::isfinite(total), "Non-finite CalibrationMC JIT mean");
+            *meanOut = total / static_cast<double>(range.pathCount_);
+        }
+
+        template <class PackT_>
+        double RunCalibAadFullPacks(const CalibrationMcJitPlan_& plan,
+                                    size_t fullPacks,
+                                    size_t maxTilePacks,
+                                    PseudoRandom_* rng,
+                                    Vector_<>* draws,
+                                    PackT_* space,
+                                    PackT_* adjoints,
+                                    PackT_* normalsBuf,
+                                    std::vector<AAD::Jit::Pack_>* pack4Buf,
+                                    Vector_<>* rawRisksOut) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            if (fullPacks == 0)
+                return 0.0;
+            const auto& kernel = plan.kernel_;
+            for (size_t i = 0; i < plan.nActive_; ++i)
+                adjoints[i].fill(0.0);
+            PackT_ acc{};
+            acc.fill(0.0);
+            for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                FillNormalTile(plan.nNormals_, tilePacks, rng, draws, normalsBuf, pack4Buf);
+                if (kernel.RunBatch(space, normalsBuf, tilePacks, &acc) != 0) {
+                    kernel.Validate(space, LANES);
+                    throw Unsupported_{"Invalid CalibrationMC JIT AAD batch"};
+                }
+            }
+            SumLanes(plan.nActive_, LANES, adjoints, rawRisksOut);
+            return SumPackLanes(acc, LANES);
+        }
+
+        template <class PackT_>
+        double RunCalibAadTailPack(const CalibrationMcJitPlan_& plan,
+                                   size_t tail,
+                                   PseudoRandom_* rng,
+                                   Vector_<>* draws,
+                                   PackT_* space,
+                                   PackT_* adjoints,
+                                   PackT_* normalsBuf,
+                                   Vector_<>* rawRisksOut) {
+            if (tail == 0)
+                return 0.0;
+            const auto& kernel = plan.kernel_;
+            for (size_t i = 0; i < plan.nActive_; ++i)
+                adjoints[i].fill(0.0);
+            PackT_ tailAcc{};
+            tailAcc.fill(0.0);
+            FillTailPack(plan.nNormals_, tail, rng, draws, normalsBuf);
+            if (kernel.RunBatch(space, normalsBuf, 1, &tailAcc) != 0) {
+                kernel.Validate(space, tail);
+                throw Unsupported_{"Invalid CalibrationMC JIT AAD tail"};
+            }
+            SumLanes(plan.nActive_, tail, adjoints, rawRisksOut);
+            return SumPackLanes(tailAcc, tail);
+        }
+
+        template <class PackT_>
+        void RunCalibAadRange(const CalibrationMcJitPlan_& plan,
+                              const CalibrationMcBatch_& range,
+                              size_t maxTilePacks,
+                              PseudoRandom_* rng,
+                              Vector_<>* draws,
+                              PackT_* space,
+                              PackT_* adjoints,
+                              PackT_* normalsBuf,
+                              std::vector<AAD::Jit::Pack_>* pack4Buf,
+                              double* meanOut,
+                              Vector_<>* rawRisksOut) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            rng->SkipNormalTo(range.firstPath_);
+            rawRisksOut->Resize(plan.nActive_);
+            std::fill(rawRisksOut->begin(), rawRisksOut->end(), 0.0);
+            double total = RunCalibAadFullPacks(plan, range.pathCount_ / LANES, maxTilePacks, rng, draws, space, adjoints, normalsBuf, pack4Buf,
+                                                rawRisksOut);
+            total += RunCalibAadTailPack(plan, range.pathCount_ % LANES, rng, draws, space, adjoints, normalsBuf, rawRisksOut);
+            const double invCount = 1.0 / static_cast<double>(range.pathCount_);
+            Admit(std::isfinite(total), "Non-finite CalibrationMC JIT AAD mean");
+            *meanOut = total * invCount;
+            for (size_t i = 0; i < plan.nActive_; ++i) {
+                (*rawRisksOut)[i] *= invCount;
+                Admit(std::isfinite((*rawRisksOut)[i]), "Non-finite CalibrationMC JIT AAD risk");
+            }
+            AAD::Jit::CountSweep(true);
+        }
+
+        template <class PackT_>
+        void RunSingleCalibRange(const CalibrationMcJitPlan_& plan,
+                                 const CalibrationMcSettings_& settings,
+                                 const CalibrationMcBatch_& range,
+                                 size_t maxTilePacks,
+                                 PseudoRandom_* rng,
+                                 TlsJitBuffers_<PackT_>* tls,
+                                 PackT_* adjoints,
+                                 double* meanOut,
+                                 Vector_<>* rawRisksOut) {
+            if (settings.aad_)
+                RunCalibAadRange(plan, range, maxTilePacks, rng, &tls->draws_, tls->space_.data(), adjoints, tls->normalsBuf_.data(),
+                                 &tls->pack4Buf_, meanOut, rawRisksOut);
+            else
+                RunCalibForwardRange(plan, range, maxTilePacks, rng, &tls->draws_, tls->space_.data(), tls->normalsBuf_.data(), &tls->pack4Buf_,
+                                     meanOut);
+        }
+
+        template <class PackT_>
+        void PrepareCalibTls(const CalibrationMcJitPlan_& plan,
+                             const CalibrationMcSettings_& settings,
+                             const Vector_<>& inputs,
+                             size_t maxTilePacks,
+                             TlsJitBuffers_<PackT_>* tls,
+                             PackT_** adjointsOut) {
+            const auto& kernel = plan.kernel_;
+            tls->draws_.Resize(plan.nNormals_);
+            EnsureAtLeast(&tls->space_, kernel.workspacePacks_);
+            EnsureAtLeast(&tls->normalsBuf_, maxTilePacks * std::max<size_t>(1, plan.nNormals_));
+            for (size_t i = 0; i < plan.nActive_; ++i)
+                tls->space_[i].fill(inputs[i]);
+            kernel.BindPassiveParams(tls->space_.data(), plan.passiveValues_);
+            kernel.Prepare(tls->space_.data());
+            *adjointsOut = settings.aad_ ? tls->space_.data() + kernel.primalPacks_ : nullptr;
+            if (*adjointsOut)
+                tls->space_[kernel.outputSeeds_[0]].fill(1.0);
+        }
+
+        template <class PackT_>
+        void RunCalibWorkerLoop(const CalibrationMcJitPlan_& plan,
+                                const CalibrationMcSettings_& settings,
+                                const Vector_<>& inputs,
+                                const Vector_<CalibrationMcBatch_>& ranges,
+                                size_t maxTilePacks,
+                                std::atomic<size_t>* nextRange,
+                                std::atomic<bool>* failed,
+                                Vector_<>* means,
+                                std::vector<Vector_<>>* rawRisks) {
+            auto rng = New(RNGType_("MRG32"), settings.seed_, plan.nNormals_, true);
+            TlsJitLease_<PackT_> lease;
+            PackT_* adjoints = nullptr;
+            PrepareCalibTls(plan, settings, inputs, maxTilePacks, &lease.Get(), &adjoints);
+            try {
+                while (!failed->load(std::memory_order_relaxed)) {
+                    const size_t r = nextRange->fetch_add(1, std::memory_order_relaxed);
+                    if (r >= ranges.size())
+                        break;
+                    Vector_<>* riskDst = settings.aad_ ? &(*rawRisks)[r] : nullptr;
+                    RunSingleCalibRange(plan, settings, ranges[r], maxTilePacks, rng.get(), &lease.Get(), adjoints, &(*means)[r], riskDst);
+                }
+            } catch (const Unsupported_&) {
+                failed->store(true, std::memory_order_relaxed);
+            } catch (const Exception_&) {
+                failed->store(true, std::memory_order_relaxed);
+            }
+        }
+
+        template <class F_> void DispatchCalibWorkers(ThreadPool_* pool, size_t nThreads, const F_& worker) {
+            if (nThreads <= 1) {
+                worker();
+                return;
+            }
+            std::vector<TaskHandle_> tasks;
+            tasks.reserve(nThreads - 1);
+            for (size_t t = 1; t < nThreads; ++t)
+                tasks.push_back(pool->SpawnTask([&] {
+                    worker();
+                    return true;
+                }));
+            worker();
+            for (auto& task : tasks)
+                pool->ActiveWait(task);
+        }
+
+        template <class PackT_>
+        void ExecuteCalibRangesTyped(const CalibrationMcJitPlan_& plan,
+                                     const CalibrationMcSettings_& settings,
+                                     const Vector_<>& inputs,
+                                     const Vector_<CalibrationMcBatch_>& ranges,
+                                     Vector_<>* means,
+                                     std::vector<Vector_<>>* rawRisks) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            const size_t maxTilePacks = MaxTilePacks(plan.nNormals_);
+            const size_t workerBytes =
+                (plan.kernel_.workspacePacks_ + maxTilePacks * std::max<size_t>(1, plan.nNormals_)) * (LANES * sizeof(double)) +
+                plan.nActive_ * sizeof(double);
+            auto* pool = ThreadPool_::GetInstance();
+            const size_t nThreads = std::min(pool->NumThreads(), ranges.size());
+            Admit(workerBytes * std::max<size_t>(1, nThreads) <= 64U * 1024U * 1024U, "CalibrationMC JIT worker memory limit");
+            means->Resize(ranges.size());
+            if (settings.aad_)
+                rawRisks->resize(ranges.size());
+            std::atomic<size_t> nextRange{0};
+            std::atomic<bool> failed{false};
+            DispatchCalibWorkers(pool, nThreads, [&] {
+                RunCalibWorkerLoop<PackT_>(plan, settings, inputs, ranges, maxTilePacks, &nextRange, &failed, means, rawRisks);
+            });
+            Admit(!failed.load(std::memory_order_relaxed), "CalibrationMC JIT batch failed");
+        }
+
+        std::unique_ptr<AAD::GSR_<AAD::Number_>> BuildCalibrationGsrActive(const ModelData_& data) {
+            if (const auto* basis = dynamic_cast<const GSRBasisModelData_*>(&data))
+                return std::make_unique<AAD::GSR_<AAD::Number_>>(*basis);
+            if (const auto* multi = dynamic_cast<const MultiFactorGSRModelData_*>(&data))
+                return std::make_unique<AAD::GSR_<AAD::Number_>>(*multi);
+            if (const auto* single = dynamic_cast<const GSRModelData_*>(&data))
+                return std::make_unique<AAD::GSR_<AAD::Number_>>(*single);
+            throw Unsupported_{"Unsupported GSR data"};
+        }
+
+        void PullbackCalibrationMcBatches(const Script::PreparedScript_& script,
+                                          const ModelData_& data,
+                                          const Vector_<size_t>& columns,
+                                          size_t nCoeffs,
+                                          const std::vector<Vector_<>>& batchRawRisks,
+                                          CalibrationMcResult_* result) {
+            AAD::RecordingScope_ recording;
+            auto model = BuildCalibrationGsrActive(data);
+            model->Allocate(script.TimeLine(), script.DefLine());
+            AAD::Rewind(*AAD::Tape());
+            for (auto* p : model->Parameters())
+                AAD::PutOnTape(*p);
+            recording.StartRecording();
+            model->Init(script.TimeLine(), script.DefLine());
+            recording.FinishRecording();
+            const size_t nodes = AAD::Tape()->nodes_.Size();
+            if (nodes > result->peakTapeNodes_) {
+                result->peakTapeNodes_ = nodes;
+                result->peakTapeBytes_ = std::max(result->peakTapeBytes_, AAD::MeasureTape(*AAD::Tape()).capacityBytes_);
+            }
+            std::vector<AAD::Number_> coeffs;
+            coeffs.reserve(nCoeffs);
+            AAD::GsrJitAccess_::Visit(*model, [&](AAD::Number_ coefficient) { coeffs.push_back(coefficient); });
+            Admit(coeffs.size() == nCoeffs, "Inconsistent CalibrationMC GSR coefficients");
+            for (size_t b = 0; b < batchRawRisks.size(); ++b) {
+                recording.ClearAdjoints();
+                for (size_t i = 0; i < nCoeffs; ++i)
+                    if (!coeffs[i].IsPassive())
+                        AAD::NativeOperations_::AddSeed(coeffs[i], batchRawRisks[b][i]);
+                recording.Reverse();
+                auto& derivs = result->batches_[b].derivatives_;
+                derivs.Resize(columns.size());
+                for (size_t j = 0; j < columns.size(); ++j) {
+                    const double d = AAD::NativeOperations_::ReadAdjoint(*model->Parameters()[columns[j]]);
+                    Admit(std::isfinite(d), "Non-finite CalibrationMC GSR sensitivity");
+                    derivs[j] = d;
+                }
+            }
+            recording.Close();
+        }
+        bool PlanMatchesCalibrationRun(const std::shared_ptr<const CalibrationMcJitPlan_>& plan,
+                                       const CalibrationMcSettings_& settings,
+                                       size_t nActive,
+                                       size_t nCoeffs,
+                                       const AAD::GSR_<double>& gsr) {
+            return plan && plan->aad_ == settings.aad_ && plan->nActive_ == nActive && plan->nCoeffs_ == nCoeffs &&
+                   plan->nNormals_ == gsr.SimDim() && plan->nParams_ == gsr.Parameters().size();
+        }
+
+        void ExecuteCalibPlan(const CalibrationMcJitPlan_& plan,
+                              const CalibrationMcSettings_& settings,
+                              const Vector_<>& inputs,
+                              const Vector_<CalibrationMcBatch_>& ranges,
+                              Vector_<>* means,
+                              std::vector<Vector_<>>* rawRisks) {
+            if (plan.kernel_.lanes_ == 8)
+                ExecuteCalibRangesTyped<AAD::Jit::Pack512_>(plan, settings, inputs, ranges, means, rawRisks);
+            else
+                ExecuteCalibRangesTyped<AAD::Jit::Pack_>(plan, settings, inputs, ranges, means, rawRisks);
+        }
+        void StoreCalibMeans(const Vector_<>& means, size_t nCols, CalibrationMcResult_* result) {
+            result->batches_.clear();
+            result->batches_.reserve(means.size());
+            for (const double m : means)
+                result->batches_.push_back({m, Vector_<>(nCols, 0.0)});
+        }
+    } // namespace
+
+    std::shared_ptr<const CalibrationMcJitPlan_>
+    PrepareCalibrationMcJitPlan(const Script::PreparedScript_& script, const Handle_<ModelData_>& data, const CalibrationMcSettings_& settings) {
+        if (!CalibrationMcJitEligible(script, settings))
+            return nullptr;
+        try {
+            const auto gsr = BuildCalibrationGsrDouble(script, data);
+            Vector_<> coeffsOnly;
+            AAD::GsrJitAccess_::Visit(*gsr, [&](double value) {
+                Admit(coeffsOnly.size() < MAX_SLOTS, "GSR coefficient limit");
+                coeffsOnly.push_back(value);
+            });
+            return BuildCalibrationMcPlan(script, data, settings, *gsr, coeffsOnly);
+        } catch (const Unsupported_&) {
+            return nullptr;
+        } catch (const Exception_&) {
+            return nullptr;
+        }
+    }
+
+    bool TryJitCalibrationMc(const Script::PreparedScript_& script,
+                             const Handle_<ModelData_>& data,
+                             const CalibrationMcSettings_& settings,
+                             const std::shared_ptr<const CalibrationMcJitPlan_>& cachedPlan,
+                             CalibrationMcResult_* result) {
+        if (!CalibrationMcJitEligible(script, settings) || result->ranges_.empty())
+            return false;
+        try {
+            const auto gsr = BuildCalibrationGsrDouble(script, data);
+            const auto columns = CalibrationMcParameterColumns(gsr->ParameterLabels(), settings.parameterLabels_);
+            const auto inputs = ExtractCalibrationInputs(script, *gsr);
+            const size_t nCoeffs = inputs.size() - script.Product().ConstVarValues().size();
+            auto plan = PlanMatchesCalibrationRun(cachedPlan, settings, inputs.size(), nCoeffs, *gsr)
+                            ? cachedPlan
+                            : BuildCalibrationMcPlan(script, data, settings, *gsr,
+                                                     Vector_<>(inputs.begin(), inputs.begin() + static_cast<std::ptrdiff_t>(nCoeffs)));
+            Vector_<> means;
+            std::vector<Vector_<>> rawRisks;
+            ExecuteCalibPlan(*plan, settings, inputs, result->ranges_, &means, &rawRisks);
+            StoreCalibMeans(means, columns.size(), result);
+            if (settings.aad_)
+                PullbackCalibrationMcBatches(script, *data, columns, nCoeffs, rawRisks, result);
+            return true;
+        } catch (const Unsupported_&) {
+            result->batches_.clear();
+            return false;
+        } catch (const Exception_&) {
+            result->batches_.clear();
+            return false;
+        }
+    }
+} // namespace Dal::CalibrationMcInternal
