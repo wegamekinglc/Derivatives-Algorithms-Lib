@@ -121,6 +121,9 @@ namespace Dal {
             fields.Field("aad", s.enableAad_);
             fields.Field("smoothing", s.smooth_);
             fields.OptionalFlag("autoSmoothing", s.autoSmoothing_);
+            fields.OptionalFlag("adaptiveJit", s.adaptiveJit_);
+            fields.OptionalFlag("jitCheckpoint", s.jitCheckpoint_);
+            fields.OptionalFlag("fullHessian", s.fullHessian_);
             fields.Field("compiled", s.compiled_);
             fields.Field("basisDegree", s.lsmcBasisDegree_);
             fields.Field("trainingPaths", s.lsmcTrainingPaths_);

@@ -490,7 +490,7 @@ it neither binds a model nor changes model spot/volatility inputs. Explicit
 
 For physical stream contracts, `valuation.amcExerciseHistoryThrough_` records
 the election cutoff and `valuation.amcExercisedStream_` names the elected stream.
-They default to an unset date and an empty name. For selected diagonal risks,
+They default to an unset date and an empty name. For selected second-order risks,
 `simulation.secondOrderInputs_` names the inputs and defaults to an empty vector.
 The optional `lsmcSecondOrderRecordingCapacityBudgetBytes_` bounds recording
 capacity per worker for frozen-policy second-order replay.
@@ -542,7 +542,8 @@ plan and scenario; historical AAD state is rebuilt on the worker's own recording
 The returned map contains the mean `PV` and, with AAD, first derivatives
 under `d_<name>` for model parameters and script constants. A nonempty
 `secondOrderInputs_` also enables AAD and adds a normalized `d2_<name>`
-for each selected diagonal second derivative.
+for each selected diagonal second derivative. Set `fullHessian_ = true`
+to include [cross derivatives](aad/monte-carlo-second-order.md) between the selected inputs.
 See [selected second-order risk](aad/monte-carlo-second-order.md).
 
 The example in [`dal-cpp/examples/products/script_settings/`](../../dal-cpp/examples/products/script_settings/)
