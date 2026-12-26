@@ -48,13 +48,6 @@ namespace Dal::PDE {
             Vector_<> src_, rhs_, dst_;
         };
 
-        StepBuffers_& ThreadStepBuffers() {
-            static thread_local std::unique_ptr<StepBuffers_> buffers;
-            if (!buffers)
-                buffers = std::make_unique<StepBuffers_>();
-            return *buffers;
-        }
-
         void SampleAt(const ScalarCoeff_& discounting,
                       const VectorCoeff_& advection,
                       const MatrixCoeff_& diffusion,
@@ -152,11 +145,12 @@ namespace Dal::PDE {
             explicitOp.MultiplyLeft(buf->src_, &buf->rhs_);
             buf->rhs_[0] = leftBoundary;
             buf->rhs_[n - 1] = rightBoundary;
-            if (theta > 0.0)
+            if (theta > 0.0) {
                 implicitSolve->SolveLeft(buf->rhs_, &buf->dst_);
-            else
-                buf->rhs_.Swap(&buf->dst_);
-            std::copy(buf->dst_.begin(), buf->dst_.end(), target->SliceBegin(0, 0));
+                std::copy(buf->dst_.begin(), buf->dst_.end(), target->SliceBegin(0, 0));
+            } else {
+                std::copy(buf->rhs_.begin(), buf->rhs_.end(), target->SliceBegin(0, 0));
+            }
         }
     } // namespace
 
@@ -249,7 +243,7 @@ namespace Dal::PDE {
         if (!vectorAlias && newVals->size() != oldVals.size())
             newVals->Resize(oldVals.size());
 
-        auto& buf = ThreadStepBuffers();
+        StepBuffers_ buf;
         for (size_t layer = 0; layer < oldVals.size(); ++layer) {
             double leftBoundary = 0.0, rightBoundary = 0.0;
             TargetBoundaries(oldVals, *newVals, layer, n, &leftBoundary, &rightBoundary);
