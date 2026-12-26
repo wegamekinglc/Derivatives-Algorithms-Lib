@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 
@@ -42,6 +43,12 @@ namespace Dal::AAD {
     }
 
     namespace Detail {
+        struct DupireStencilEntry_ {
+            size_t row_ = 0;
+            size_t col_ = 0;
+            std::array<double, 5> baseVols_{};
+        };
+
         template <class T_>
         void CalibrateDupireRows(const IVS_& ivs, const Vector_<>& spots, const Vector_<>& times,
                                  const RiskView_<T_>& riskView, Matrix_<T_>* rows) {
@@ -52,6 +59,17 @@ namespace Dal::AAD {
         // Keep the scalar finite differences identical across callers with different contraction settings.
         void CalibrateDupireRows(const IVS_& ivs, const Vector_<>& spots, const Vector_<>& times,
                                  const RiskView_<double>& riskView, Matrix_<>* rows);
+        void CalibrateDupireExact(double spot,
+                                  double rate,
+                                  double dividend,
+                                  const Vector_<>& spots,
+                                  const Vector_<>& times,
+                                  const Vector_<std::pair<size_t, size_t>>& bands,
+                                  const Vector_<DupireStencilEntry_>& entries,
+                                  const Vector_<>& quoteStrikes,
+                                  const Vector_<>& quoteMaturities,
+                                  const Matrix_<>& quoteSpreads,
+                                  Matrix_<>* lVols);
     } // namespace Detail
 
     template <class T_ = double>

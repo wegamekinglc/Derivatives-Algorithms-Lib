@@ -321,16 +321,24 @@ namespace Dal::PDE {
         struct Scratch_ {
             Vector_<> minus_, plus_, rhs_, payoff_, correction_;
             Vector_<> current_, iterate_, previous_, pivots_, solveRhs_;
+            Vector_<> cachedExpMinus_, cachedExpPlus_, cachedExpDiag_, cachedFactors_, cachedPivots_;
             Vector_<int> iterateExponents_, previousExponents_, rhsExponents_;
             double scale_ = 1.0;
+            double cachedTheta_ = -1.0;
+            double cachedDt_ = -1.0;
+            int cachedCarry_ = -1;
+            bool cachedOperatorValid_ = false;
+            bool cachedFactorsValid_ = false;
             bool extendedRange_ = false;
-            explicit Scratch_(size_t n)
+            explicit Scratch_(size_t n, bool cacheFactors)
                 : minus_(n), plus_(n), rhs_(n), payoff_(n), correction_(n), current_(n), iterate_(n), previous_(n), pivots_(n), solveRhs_(n),
-                  iterateExponents_(n, 0), previousExponents_(n, 0), rhsExponents_(n, 0) {}
+                  cachedExpMinus_(n), cachedExpPlus_(n), cachedExpDiag_(n), cachedFactors_(cacheFactors ? n : 0),
+                  cachedPivots_(cacheFactors ? n : 0), iterateExponents_(n, 0), previousExponents_(n, 0), rhsExponents_(n, 0) {}
             [[nodiscard]] size_t Bytes() const {
-                return sizeof(double) * (minus_.capacity() + plus_.capacity() + rhs_.capacity() + payoff_.capacity() + correction_.capacity()) +
-                       sizeof(double) *
-                           (current_.capacity() + iterate_.capacity() + previous_.capacity() + pivots_.capacity() + solveRhs_.capacity()) +
+                return sizeof(double) * (minus_.capacity() + plus_.capacity() + rhs_.capacity() + payoff_.capacity() + correction_.capacity() +
+                                         current_.capacity() + iterate_.capacity() + previous_.capacity() + pivots_.capacity() +
+                                         solveRhs_.capacity() + cachedExpMinus_.capacity() + cachedExpPlus_.capacity() +
+                                         cachedExpDiag_.capacity() + cachedFactors_.capacity() + cachedPivots_.capacity()) +
                        sizeof(int) * (iterateExponents_.capacity() + previousExponents_.capacity() + rhsExponents_.capacity());
             }
         };
@@ -367,16 +375,25 @@ namespace Dal::PDE {
 
         template <bool EXTENDED> FORCE_INLINE void BackSubstitute(Scratch_* a, bool shifted) {
             const int n = static_cast<int>(a->current_.size());
+            const double invScale = 1.0 / a->scale_;
+            double* iterate = a->iterate_.data();
+            double* current = a->current_.data();
+            const double* solveRhs = a->solveRhs_.data();
+            const double* plus = a->plus_.data();
+            const double* pivots = a->pivots_.data();
+            const double* payoff = a->payoff_.data();
             for (int i = n - 2; i > 0; --i) {
                 if constexpr (EXTENDED) {
-                    const auto right = i < n - 2 ? RangeValue_(a->iterate_[i + 1], a->iterateExponents_[i + 1]).Times(a->plus_[i]) : RangeValue_(0.0);
-                    const auto value = RangeValue_(a->solveRhs_[i], a->rhsExponents_[i]).Minus(right).DividedBy(a->pivots_[i]);
-                    a->iterate_[i] = value.fraction_;
+                    const auto right = i < n - 2 ? RangeValue_(iterate[i + 1], a->iterateExponents_[i + 1]).Times(plus[i]) : RangeValue_(0.0);
+                    const auto value = RangeValue_(solveRhs[i], a->rhsExponents_[i]).Minus(right).DividedBy(pivots[i]);
+                    iterate[i] = value.fraction_;
                     a->iterateExponents_[i] = value.exponent_;
-                    a->current_[i] = (shifted ? a->payoff_[i] : 0.0) + value.DividedBy(a->scale_).Value();
+                    current[i] = (shifted ? payoff[i] : 0.0) + value.DividedBy(a->scale_).Value();
                 } else {
-                    a->iterate_[i] = (a->solveRhs_[i] - (i < n - 2 ? a->plus_[i] * a->iterate_[i + 1] : 0.0)) / a->pivots_[i];
-                    a->current_[i] = (shifted ? a->payoff_[i] : 0.0) + a->iterate_[i] / a->scale_;
+                    const double next = i < n - 2 ? plus[i] * iterate[i + 1] : 0.0;
+                    const double iterVal = (solveRhs[i] - next) / pivots[i];
+                    iterate[i] = iterVal;
+                    current[i] = (shifted ? payoff[i] : 0.0) + iterVal * invScale;
                 }
             }
         }
@@ -396,25 +413,80 @@ namespace Dal::PDE {
             a->extendedRange_ = true;
             BackSubstitute<true>(a, shifted);
         }
-        // The exercise style fixes penalty/shift constants across both triangular sweeps.
-        template <bool EXTENDED> FORCE_INLINE std::optional<int> Solve(Scratch_* a, double penalty, bool shifted) {
+        FORCE_INLINE void SolveCachedBermudan(Scratch_* a) {
             const int n = static_cast<int>(a->current_.size());
+            const double scale = a->scale_;
+            const double invScale = 1.0 / scale;
+            const double* corr = a->correction_.data();
+            const double* factors = a->cachedFactors_.data();
+            const double* pivots = a->cachedPivots_.data();
+            const double* plus = a->plus_.data();
+            double* solveRhs = a->solveRhs_.data();
+            double* iterate = a->iterate_.data();
+            double* current = a->current_.data();
+            solveRhs[1] = corr[1] * scale;
+            for (int i = 2; i < n - 1; ++i)
+                solveRhs[i] = corr[i] * scale - factors[i] * solveRhs[i - 1];
+            double next = 0.0;
+            for (int i = n - 2; i > 0; --i) {
+                const double iterVal = (solveRhs[i] - plus[i] * next) / pivots[i];
+                iterate[i] = iterVal;
+                current[i] = iterVal * invScale;
+                next = iterVal;
+            }
+        }
+        FORCE_INLINE bool CanUseCachedBermudan(const Scratch_& a, double penalty, bool shifted) noexcept {
+            return penalty == 0.0 && !shifted && a.cachedFactorsValid_;
+        }
+        FORCE_INLINE bool ShouldCacheBermudan(const Scratch_& a, double penalty, bool shifted) noexcept {
+            return penalty == 0.0 && !shifted && a.cachedOperatorValid_ && !a.cachedFactors_.empty();
+        }
+        template <bool EXTENDED>
+        FORCE_INLINE void EliminateRow(Scratch_* a, int i, double factor, bool cacheFactors, double* pivot, double* rhsVal) {
+            *pivot -= factor * a->plus_[i - 1];
+            if (cacheFactors)
+                a->cachedFactors_[i] = factor;
+            if constexpr (EXTENDED) {
+                a->solveRhs_[i] = *rhsVal;
+                ExtendedForwardRow(a, i, factor);
+                *rhsVal = a->solveRhs_[i];
+            } else {
+                *rhsVal -= factor * a->solveRhs_[i - 1];
+            }
+        }
+        template <bool EXTENDED> FORCE_INLINE std::optional<int> SolveForwardSweep(Scratch_* a, double penalty, bool cacheFactors) {
+            const int n = static_cast<int>(a->current_.size());
+            const double scale = a->scale_;
             for (int i = 1; i < n - 1; ++i) {
-                const double diagonal = 1.0 + (a->previous_[i] < 0.0 ? penalty : 0.0);
-                a->pivots_[i] = diagonal;
-                a->solveRhs_[i] = a->correction_[i] * a->scale_;
+                double pivot = 1.0 + (a->previous_[i] < 0.0 ? penalty : 0.0);
+                double rhsVal = a->correction_[i] * scale;
                 if constexpr (EXTENDED)
                     a->rhsExponents_[i] = 0;
-                if (i > 1) {
-                    const double factor = a->minus_[i] / a->pivots_[i - 1];
-                    a->pivots_[i] -= factor * a->plus_[i - 1];
-                    if constexpr (EXTENDED)
-                        ExtendedForwardRow(a, i, factor);
-                    else
-                        a->solveRhs_[i] -= factor * a->solveRhs_[i - 1];
-                }
-                if (!std::isfinite(a->pivots_[i]) || a->pivots_[i] <= 0.0)
+                if (i > 1)
+                    EliminateRow<EXTENDED>(a, i, a->minus_[i] / a->pivots_[i - 1], cacheFactors, &pivot, &rhsVal);
+                a->pivots_[i] = pivot;
+                a->solveRhs_[i] = rhsVal;
+                if (!std::isfinite(pivot) || pivot <= 0.0)
                     return i;
+            }
+            return std::nullopt;
+        }
+        // The exercise style fixes penalty/shift constants across both triangular sweeps.
+        template <bool EXTENDED> FORCE_INLINE std::optional<int> Solve(Scratch_* a, double penalty, bool shifted) {
+            if constexpr (!EXTENDED) {
+                if (CanUseCachedBermudan(*a, penalty, shifted)) {
+                    SolveCachedBermudan(a);
+                    return std::nullopt;
+                }
+            }
+            const bool cacheFactors = !EXTENDED && ShouldCacheBermudan(*a, penalty, shifted);
+            const auto failed = SolveForwardSweep<EXTENDED>(a, penalty, cacheFactors);
+            if (failed)
+                return failed;
+            if (cacheFactors) {
+                const int n = static_cast<int>(a->current_.size());
+                std::copy(a->pivots_.data() + 1, a->pivots_.data() + (n - 1), a->cachedPivots_.data() + 1);
+                a->cachedFactorsValid_ = true;
             }
             BackSubstitute<EXTENDED>(a, shifted);
             return std::nullopt;
@@ -445,13 +517,62 @@ namespace Dal::PDE {
             }
             return RelativeBackwardError(std::abs(residual), denominator);
         }
-        template <bool EXTENDED> FORCE_INLINE std::pair<double, bool> BackwardError(const Scratch_& a, double penalty, bool shifted) {
+        FORCE_INLINE void UpdateBackwardRow(double numerator, double denominator, double* maximum, bool* needsExtended) noexcept {
+            if (denominator > 0.0 && denominator < 0x1p-500)
+                *needsExtended = true;
+            if (numerator <= (*maximum * (1.0 - 4e-16)) * denominator && std::isfinite(denominator) && denominator > 0.0)
+                return;
+            *maximum = std::max(*maximum, RelativeBackwardError(numerator, denominator));
+        }
+        FORCE_INLINE std::pair<double, bool> BackwardErrorBermudan(const Scratch_& a) {
+            const int n = static_cast<int>(a.current_.size());
+            const double scale = a.scale_;
+            const double *rhsArr = a.rhs_.data(), *iter = a.iterate_.data(), *minus = a.minus_.data(), *plus = a.plus_.data();
             double maximum = 0.0;
             bool needsExtendedRange = false;
-            for (int i = 1; i + 1 < static_cast<int>(a.current_.size()); ++i) {
+            for (int i = 1; i < n - 1; ++i) {
+                const double rhs = rhsArr[i] * scale, center = iter[i];
+                const double left = i > 1 ? minus[i] * iter[i - 1] : 0.0;
+                const double right = i + 2 < n ? plus[i] * iter[i + 1] : 0.0;
+                const double num = std::abs(((center + left) + right) - rhs);
+                const double den = std::abs(rhs) + std::abs(center) + std::abs(left) + std::abs(right);
+                UpdateBackwardRow(num, den, &maximum, &needsExtendedRange);
+            }
+            return {maximum, needsExtendedRange};
+        }
+        FORCE_INLINE std::pair<double, bool> BackwardErrorFast(const Scratch_& a, double penalty, bool shifted) {
+            if (!shifted && penalty == 0.0)
+                return BackwardErrorBermudan(a);
+            const int n = static_cast<int>(a.current_.size());
+            const double scale = a.scale_;
+            const double *prev = a.previous_.data(), *rhsArr = a.rhs_.data(), *payoff = a.payoff_.data();
+            const double *iter = a.iterate_.data(), *minus = a.minus_.data(), *plus = a.plus_.data();
+            const auto value = [&](int j) { return (shifted ? payoff[j] * scale : 0.0) + iter[j]; };
+            double maximum = 0.0;
+            bool needsExtendedRange = false;
+            for (int i = 1; i < n - 1; ++i) {
+                const double lambda = prev[i] < 0.0 ? penalty : 0.0;
+                const double rhs = rhsArr[i] * scale + lambda * (payoff[i] * scale);
+                const double center = (1.0 + lambda) * value(i);
+                const double left = i > 1 ? minus[i] * value(i - 1) : 0.0;
+                const double right = i + 2 < n ? plus[i] * value(i + 1) : 0.0;
+                const double num = std::abs(((center + left) + right) - rhs);
+                const double den = std::abs(rhs) + std::abs(center) + std::abs(left) + std::abs(right);
+                UpdateBackwardRow(num, den, &maximum, &needsExtendedRange);
+            }
+            return {maximum, needsExtendedRange};
+        }
+        bool RowHasExtendedExponent(const Scratch_& a, int i, int n) noexcept {
+            return a.iterateExponents_[i] != 0 || (i > 1 && a.iterateExponents_[i - 1] != 0) || (i + 2 < n && a.iterateExponents_[i + 1] != 0);
+        }
+        template <bool EXTENDED> FORCE_INLINE std::pair<double, bool> BackwardError(const Scratch_& a, double penalty, bool shifted) {
+            if constexpr (!EXTENDED)
+                return BackwardErrorFast(a, penalty, shifted);
+            const int n = static_cast<int>(a.current_.size());
+            double maximum = 0.0;
+            for (int i = 1; i + 1 < n; ++i) {
                 const double lambda = a.previous_[i] < 0.0 ? penalty : 0.0;
-                if (EXTENDED && (a.iterateExponents_[i] != 0 || (i > 1 && a.iterateExponents_[i - 1] != 0) ||
-                                 (i + 2 < static_cast<int>(a.current_.size()) && a.iterateExponents_[i + 1] != 0))) {
+                if (RowHasExtendedExponent(a, i, n)) {
                     maximum = std::max(maximum, TailBackwardError(a, i, lambda, shifted));
                     continue;
                 }
@@ -459,16 +580,12 @@ namespace Dal::PDE {
                 const double rhs = a.rhs_[i] * a.scale_ + lambda * (a.payoff_[i] * a.scale_);
                 const double center = (1.0 + lambda) * value(i);
                 const double left = i > 1 ? a.minus_[i] * value(i - 1) : 0.0;
-                const double right = i + 2 < static_cast<int>(a.current_.size()) ? a.plus_[i] * value(i + 1) : 0.0;
+                const double right = i + 2 < n ? a.plus_[i] * value(i + 1) : 0.0;
                 const double numerator = std::abs(((center + left) + right) - rhs);
                 const double denominator = std::abs(rhs) + std::abs(center) + std::abs(left) + std::abs(right);
-                // Tiny rows can round both residual and denominator to zero before their ratio fails.
-                if constexpr (!EXTENDED)
-                    needsExtendedRange = needsExtendedRange || (denominator > 0.0 && denominator < 0x1p-500);
-                const double error = RelativeBackwardError(numerator, denominator);
-                maximum = std::max(maximum, error);
+                maximum = std::max(maximum, RelativeBackwardError(numerator, denominator));
             }
-            return {maximum, needsExtendedRange};
+            return {maximum, false};
         }
         template <class T_> size_t CapacityBytes(const Vector_<T_>& x) { return Multiply(x.capacity(), sizeof(T_)); }
 
@@ -852,7 +969,8 @@ namespace Dal::PDE {
                       const EarlyExercisePdeInternal::RollbackControl_* control,
                       MarketOperator_* market)
                 : ControlState_<TEST_SEAM>(control), MarketState_<MARKET>(market), r_(r), carry_(carry), out_(output),
-                  regionCapacity_(regionCapacity), scale_(std::max(r.market_.spot_, r.contract_.strike_)), a_(r.settings_.gridPoints_) {}
+                  regionCapacity_(regionCapacity), scale_(std::max(r.market_.spot_, r.contract_.strike_)),
+                  a_(r.settings_.gridPoints_, !AMERICAN && !MARKET) {}
             bool IsSuccess() const { return *out_.status_ == Status_::SUCCESS; }
             void Fail(Status_ status,
                       const EarlyExercisePdeStepDiagnostic_* step,
@@ -945,6 +1063,61 @@ namespace Dal::PDE {
                 auto& upwind = out_.execution_->upwindRows_;
                 upwind = std::max(upwind, std::max(upwindTarget, upwindSource));
             }
+            bool OperatorCacheMatches(const PlanStep_& p, const StepOperator_& op) const noexcept {
+                return a_.cachedOperatorValid_ && a_.cachedCarry_ == p.carry_ && a_.cachedTheta_ == op.theta_ && a_.cachedDt_ == op.dt_;
+            }
+            void AssembleCachedConstant(const StepOperator_& op, const AssemblyArrays_* rows, EarlyExercisePdeStepDiagnostic_* step) {
+                const int n = op.nodes_;
+                const double* expMinus = a_.cachedExpMinus_.data();
+                const double* expPlus = a_.cachedExpPlus_.data();
+                const double* expDiag = a_.cachedExpDiag_.data();
+                const double* vals = rows->values_;
+                double* rhsArr = rows->rhs_;
+                for (int i = 1; i < n - 1; ++i) {
+                    double rhs = expDiag[i] * vals[i] + expMinus[i] * vals[i - 1] + expPlus[i] * vals[i + 1];
+                    if (i == 1)
+                        rhs -= rows->minus_[i] * rows->current_[0];
+                    if (i == n - 2)
+                        rhs -= rows->plus_[i] * rows->current_[n - 1];
+                    InitializeRow(i, rhs, n, rows);
+                    if (!std::isfinite(rhs) || !std::isfinite(rows->correction_[i])) {
+                        Fail(Status_::NONFINITE, step, "nonfinite assembled row", i);
+                        return;
+                    }
+                }
+            }
+            void BuildConstantOperatorCache(
+                const PlanStep_& p, const StepOperator_& op, const AssemblyArrays_* rows, EarlyExercisePdeStepDiagnostic_* step) {
+                const int n = op.nodes_;
+                const double oneMinusThetaDt = (1.0 - op.theta_) * op.dt_;
+                const double thetaDt = op.theta_ * op.dt_;
+                const double discDiag = 1.0 + thetaDt * op.rate_;
+                for (int i = 1; i < n - 1; ++i) {
+                    const auto coeff = Coefficients(op.volatility_, op.rate_, op.yield_, i);
+                    const double diagonal = 1.0 + thetaDt * (coeff.minus_ + coeff.plus_ + op.rate_);
+                    const double explicitDiagonal = 1.0 - oneMinusThetaDt * (coeff.minus_ + coeff.plus_ + op.rate_);
+                    if (!Monotone(diagonal, explicitDiagonal, discDiag)) {
+                        Fail(Status_::NON_MONOTONE_OPERATOR, step, "matrix sufficient monotonicity conditions failed", i);
+                        return;
+                    }
+                    rows->minus_[i] = -thetaDt * coeff.minus_ / diagonal;
+                    rows->plus_[i] = -thetaDt * coeff.plus_ / diagonal;
+                    a_.cachedExpDiag_[i] = explicitDiagonal / diagonal;
+                    a_.cachedExpMinus_[i] = oneMinusThetaDt * coeff.minus_ / diagonal;
+                    a_.cachedExpPlus_[i] = oneMinusThetaDt * coeff.plus_ / diagonal;
+                    const double rhs = RowRhs(i, coeff, op, diagonal, explicitDiagonal, *rows);
+                    InitializeRow(i, rhs, n, rows);
+                    if (!FiniteRow(diagonal, rhs, rows->correction_[i])) {
+                        Fail(Status_::NONFINITE, step, "nonfinite assembled row", i);
+                        return;
+                    }
+                }
+                a_.cachedCarry_ = p.carry_;
+                a_.cachedTheta_ = op.theta_;
+                a_.cachedDt_ = op.dt_;
+                a_.cachedOperatorValid_ = true;
+                a_.cachedFactorsValid_ = false;
+            }
             // Keep allocation/alias information visible across the row assembly loop.
             FORCE_INLINE void Assemble(const PlanStep_& p, EarlyExercisePdeStepDiagnostic_* step) {
                 PrepareBoundaries(p, step);
@@ -957,12 +1130,10 @@ namespace Dal::PDE {
                                            &a_.rhs_[0],         &a_.correction_[0], &a_.current_[0], &a_.iterate_[0]};
                 if constexpr (MARKET)
                     AssembleMarketRows(p, op, &rows, step);
+                else if (OperatorCacheMatches(p, op))
+                    AssembleCachedConstant(op, &rows, step);
                 else
-                    for (int i = 1; i < n - 1; ++i) {
-                        const auto coeff = Coefficients(op.volatility_, op.rate_, op.yield_, i);
-                        if (!AssembleRow(i, op, &rows, coeff, coeff, step))
-                            break;
-                    }
+                    BuildConstantOperatorCache(p, op, &rows, step);
                 if (AMERICAN && IsSuccess() && !Residuals(a_, scale_, step))
                     Fail(Status_::NONFINITE, step, "nonfinite original LCP residual");
             }
@@ -985,6 +1156,7 @@ namespace Dal::PDE {
             }
             template <bool EXTENDED> void UpdateIterationChange(EarlyExercisePdeStepDiagnostic_* step) {
                 const int n = r_.settings_.gridPoints_;
+                const double invScale = 1.0 / a_.scale_;
                 step->iterationChange_ = 0.0;
                 for (int i = 1; i < static_cast<int>(n) - 1; ++i) {
                     if (!std::isfinite(a_.current_[i]) || std::abs(a_.current_[i]) > (std::numeric_limits<double>::max)()) {
@@ -998,7 +1170,7 @@ namespace Dal::PDE {
                                      .DividedBy(a_.scale_)
                                      .Value();
                     else
-                        change = (a_.iterate_[i] - a_.previous_[i]) / a_.scale_;
+                        change = (a_.iterate_[i] - a_.previous_[i]) * invScale;
                     step->iterationChange_ = std::max(step->iterationChange_, std::abs(change));
                 }
             }

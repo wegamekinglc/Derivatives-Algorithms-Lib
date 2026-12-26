@@ -149,23 +149,32 @@ namespace Dal::AAD::Jit {
             std::vector<double> ts_;
             std::vector<double> invDt_;
             bool uniformX_ = false;
+            bool exactUniformX_ = false;
             bool uniformT_ = false;
             double x0_ = 0.0;
             double invUniformDx_ = 0.0;
             double t0_ = 0.0;
             double invUniformDt_ = 0.0;
 
-            static void DetectUniform(const std::vector<double>& grid, bool* uniform, double* g0, double* invStep) {
+            static void DetectUniform(const std::vector<double>& grid, bool* uniform, double* g0, double* invStep, bool* exact = nullptr) {
                 if (grid.size() < 2)
                     return;
                 const double step = (grid.back() - grid.front()) / static_cast<double>(grid.size() - 1);
                 bool ok = step > 0.0;
-                for (size_t i = 1; ok && i < grid.size(); ++i)
-                    ok = std::abs((grid[i] - grid[i - 1]) - step) <= 1e-11 * std::max(1.0, std::abs(step));
+                bool strict = ok;
+                const double tol = 1e-11 * std::max(1.0, std::abs(step));
+                const double strictTol = 1e-13 * std::max(1.0, std::abs(step));
+                for (size_t i = 1; ok && i < grid.size(); ++i) {
+                    ok = std::abs((grid[i] - grid[i - 1]) - step) <= tol;
+                    if (strict)
+                        strict = std::abs((grid[i] - grid.front()) - static_cast<double>(i) * step) <= strictTol;
+                }
                 if (ok) {
                     *uniform = true;
                     *g0 = grid.front();
                     *invStep = 1.0 / step;
+                    if (exact)
+                        *exact = strict;
                 }
             }
 
@@ -183,7 +192,7 @@ namespace Dal::AAD::Jit {
                 rt.invDt_.resize(t.cols_ > 1 ? t.cols_ - 1 : 0);
                 for (size_t j = 0; j + 1 < t.cols_; ++j)
                     rt.invDt_[j] = 1.0 / (t.ts_[j + 1] - t.ts_[j]);
-                DetectUniform(t.xs_, &rt.uniformX_, &rt.x0_, &rt.invUniformDx_);
+                DetectUniform(t.xs_, &rt.uniformX_, &rt.x0_, &rt.invUniformDx_, &rt.exactUniformX_);
                 DetectUniform(t.ts_, &rt.uniformT_, &rt.t0_, &rt.invUniformDt_);
                 return rt;
             }
@@ -2361,6 +2370,7 @@ namespace Dal::AAD::Jit {
 
         template <bool AVX512_> class Code_ final : public CompiledCode_, private Xbyak::CodeGenerator {
             using VReg = std::conditional_t<AVX512_, Xbyak::Zmm, Xbyak::Ymm>;
+            using I32Reg = std::conditional_t<AVX512_, Xbyak::Ymm, Xbyak::Xmm>;
             using PackType_ = std::conditional_t<AVX512_, Pack512_, Pack_>;
             static constexpr size_t LANES = AVX512_ ? 8 : 4;
             static constexpr size_t PACK_BYTES = LANES * sizeof(double);
@@ -2380,8 +2390,12 @@ namespace Dal::AAD::Jit {
             static constexpr int LOOP_REV_STEPOUT_OFF = LOOP_REV_OUTER_OFF + 8;
             static constexpr int LOOP_REV_STEPIN_OFF = LOOP_REV_OUTER_OFF + 16;
             static VReg V(int r) { return VReg(r); }
+            static I32Reg I32(int r) { return I32Reg(r); }
+
+            enum class LookupColMode_ { SameOnly, DiffOnly, Runtime };
 
             struct TableSub_ {
+                Xbyak::Label findLowerLabel_;
                 Xbyak::Label fwdSameLabel_;
                 Xbyak::Label fwdDiffLabel_;
                 Xbyak::Label fwdDynTLabel_;
@@ -2394,6 +2408,9 @@ namespace Dal::AAD::Jit {
                 bool usedRevSame_ = false;
                 bool usedRevDiff_ = false;
                 bool usedRevDynT_ = false;
+
+                bool UsedFwd() const { return usedFwdSame_ || usedFwdDiff_ || usedFwdDynT_; }
+                bool UsedRev() const { return usedRevSame_ || usedRevDiff_ || usedRevDynT_; }
             };
 
             struct LoopMode_ {
@@ -2405,7 +2422,7 @@ namespace Dal::AAD::Jit {
                 size_t stepNormals_ = 0;
                 size_t bodyInputs_ = 0;
                 size_t bodyActive_ = 0;
-                size_t tableOffset_ = 0;
+                const std::vector<size_t>* tableMap_ = nullptr;
                 bool directStepIn_ = false;
             };
 
@@ -2436,8 +2453,8 @@ namespace Dal::AAD::Jit {
             Guards_ guards_;
             std::vector<Lookup2DRuntime_> lookupTables_;
             std::vector<TableSub_> tableSubs_;
-            size_t outerTableOffset_ = 0;
-            std::vector<size_t> bodyTableOffset_;
+            std::vector<size_t> outerTableMap_;
+            std::vector<std::vector<size_t>> bodyTableMap_;
             size_t workspacePacks_ = 0;
             size_t loopFailOffset_ = NO_OPERAND;
             size_t loopDiscardOffset_ = NO_OPERAND;
@@ -2492,6 +2509,8 @@ namespace Dal::AAD::Jit {
             size_t forwardBatchSumOffset_ = 0;
             std::unordered_map<std::uint64_t, size_t> constIndex_;
             std::vector<std::pair<std::uint64_t, Xbyak::Label>> constPool_;
+            bool usedLaneOffsets_ = false;
+            Xbyak::Label laneOffsetsLabel_;
 
             struct Scratch_ {
                 // Regs 0..2 hold source and temporaries; regs 3..NUM_VREGS-1 hold live adjoints (preserved across math stubs).
@@ -2789,13 +2808,24 @@ namespace Dal::AAD::Jit {
 
             Xbyak::Label& ConstLabel(double value) { return ConstLabelBits(DoubleBits(value)); }
 
+            Xbyak::Label& LaneOffsetsLabel() {
+                usedLaneOffsets_ = true;
+                return laneOffsetsLabel_;
+            }
+
             void EmitConstPool() {
-                if (constPool_.empty())
-                    return;
-                align(8);
-                for (auto& [bits, label] : constPool_) {
-                    L(label);
-                    dq(bits);
+                if (!constPool_.empty()) {
+                    align(8);
+                    for (auto& [bits, label] : constPool_) {
+                        L(label);
+                        dq(bits);
+                    }
+                }
+                if (usedLaneOffsets_) {
+                    align(32);
+                    L(laneOffsetsLabel_);
+                    for (std::uint32_t lane = 0; lane < LANES; ++lane)
+                        dd(lane * static_cast<std::uint32_t>(sizeof(double)));
                 }
             }
 
@@ -3173,7 +3203,7 @@ namespace Dal::AAD::Jit {
 
             void ForwardLookup2D(
                 const Node_& node, const VReg& dst, const Graph_& g, const Primals_& plan, size_t ymm0Node, bool streamNormals) {
-                const size_t rtIdx = (loopMode_.active_ ? loopMode_.tableOffset_ : outerTableOffset_) + node.third_;
+                const size_t rtIdx = loopMode_.active_ ? (*loopMode_.tableMap_)[node.third_] : outerTableMap_[node.third_];
                 auto& tableSub = tableSubs_[rtIdx];
                 LoadOuterSpaceReg(r8, LOOP_FWD_OUTER_OFF);
                 if (IsConstNode(g, node.right_)) {
@@ -4019,7 +4049,7 @@ namespace Dal::AAD::Jit {
             }
 
             void ReverseLookup2D(const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Scratch_* scratch) {
-                const size_t rtIdx = (loopMode_.active_ ? loopMode_.tableOffset_ : outerTableOffset_) + node.third_;
+                const size_t rtIdx = loopMode_.active_ ? (*loopMode_.tableMap_)[node.third_] : outerTableMap_[node.third_];
                 auto& tableSub = tableSubs_[rtIdx];
                 LoadPrimal(V(1), node.left_, graph, plan, streamNormals);
                 LoadOuterSpaceReg(r8, LOOP_REV_OUTER_OFF);
@@ -4746,24 +4776,32 @@ namespace Dal::AAD::Jit {
                 ret();
             }
 
-            void InitLookupTables(const Graph_& graph) {
-                size_t total = graph.tables_.size();
-                for (const auto& lb : graph.loopBodies_)
-                    total += lb->body_.tables_.size();
-                lookupTables_.reserve(total);
-                const auto pushTables = [&](const std::vector<Table2D_>& tables) {
-                    for (const auto& t : tables) {
-                        Admit(t.baseSlot_ + t.rows_ * t.cols_ <= graph.active_, "JIT table outside active inputs");
-                        lookupTables_.push_back(Lookup2DRuntime_::Build(t));
-                    }
-                };
-                outerTableOffset_ = 0;
-                pushTables(graph.tables_);
-                bodyTableOffset_.resize(graph.loopBodies_.size());
-                for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
-                    bodyTableOffset_[b] = lookupTables_.size();
-                    pushTables(graph.loopBodies_[b]->body_.tables_);
+            static bool SameLookupTable(const Lookup2DRuntime_& rt, const Table2D_& t) {
+                if (rt.baseSlot_ != t.baseSlot_ || rt.rows_ != t.rows_ || rt.cols_ != t.cols_ || rt.ts_ != t.ts_)
+                    return false;
+                return std::equal(t.xs_.begin(), t.xs_.end(), rt.xs_.begin());
+            }
+
+            size_t InternLookupTable(const Table2D_& t, size_t activeLimit) {
+                Admit(t.baseSlot_ + t.rows_ * t.cols_ <= activeLimit, "JIT table outside active inputs");
+                for (size_t i = 0; i < lookupTables_.size(); ++i) {
+                    if (SameLookupTable(lookupTables_[i], t))
+                        return i;
                 }
+                lookupTables_.push_back(Lookup2DRuntime_::Build(t));
+                return lookupTables_.size() - 1;
+            }
+
+            void InitLookupTables(const Graph_& graph) {
+                const auto mapTables = [&](const std::vector<Table2D_>& tables, std::vector<size_t>* map) {
+                    map->reserve(tables.size());
+                    for (const auto& t : tables)
+                        map->push_back(InternLookupTable(t, graph.active_));
+                };
+                mapTables(graph.tables_, &outerTableMap_);
+                bodyTableMap_.resize(graph.loopBodies_.size());
+                for (size_t b = 0; b < graph.loopBodies_.size(); ++b)
+                    mapTables(graph.loopBodies_[b]->body_.tables_, &bodyTableMap_[b]);
                 tableSubs_.resize(lookupTables_.size());
             }
 
@@ -4776,12 +4814,166 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitFmaOrMulAddSd(const Xbyak::Xmm& acc, const Xbyak::Xmm& factor1, const Xbyak::Xmm& factor2) {
-                if (fma_) {
-                    vfmadd231sd(acc, factor1, factor2);
+            void EmitBroadcastI32(const I32Reg& dst, std::uint32_t val) {
+                mov(eax, val);
+                if constexpr (AVX512_) {
+                    vpbroadcastd(dst, eax);
                 } else {
-                    vmulsd(factor2, factor1, factor2);
-                    vaddsd(acc, acc, factor2);
+                    const Xbyak::Xmm x(dst.getIdx());
+                    vmovd(x, eax);
+                    vpbroadcastd(dst, x);
+                }
+            }
+
+            void EmitUnpackI32ToRegsAvx2(const I32Reg& idx) {
+                if constexpr (!AVX512_) {
+                    vmovq(rcx, idx);
+                    mov(eax, ecx);
+                    shr(rcx, 32);
+                    vpextrq(r9, idx, 1);
+                    mov(edx, r9d);
+                    shr(r9, 32);
+                }
+            }
+
+            void EmitLoad4ByRegsAvx2(const VReg& dst, const Xbyak::Reg64& base, int scale, const VReg& tmp) {
+                if constexpr (!AVX512_) {
+                    const Xbyak::Xmm lo(dst.getIdx());
+                    const Xbyak::Xmm hi(tmp.getIdx());
+                    if (scale == 8) {
+                        vmovsd(lo, ptr[base + rax * 8]);
+                        vmovhpd(lo, lo, ptr[base + rcx * 8]);
+                        vmovsd(hi, ptr[base + rdx * 8]);
+                        vmovhpd(hi, hi, ptr[base + r9 * 8]);
+                    } else {
+                        vmovsd(lo, ptr[base + rax]);
+                        vmovhpd(lo, lo, ptr[base + rcx]);
+                        vmovsd(hi, ptr[base + rdx]);
+                        vmovhpd(hi, hi, ptr[base + r9]);
+                    }
+                    vinsertf128(dst, dst, hi, 1);
+                }
+            }
+
+            void EmitScatter4VecRegAvx2(const Xbyak::Reg64& base, const VReg& vecReg, const Xbyak::Xmm& tmp) {
+                if constexpr (!AVX512_) {
+                    const Xbyak::Xmm lo(vecReg.getIdx());
+                    vaddsd(tmp, lo, ptr[base + rax]);
+                    vmovsd(ptr[base + rax], tmp);
+                    vunpckhpd(tmp, lo, lo);
+                    vaddsd(tmp, tmp, ptr[base + rcx]);
+                    vmovsd(ptr[base + rcx], tmp);
+                    vextractf128(lo, vecReg, 1);
+                    vaddsd(tmp, lo, ptr[base + rdx]);
+                    vmovsd(ptr[base + rdx], tmp);
+                    vunpckhpd(tmp, lo, lo);
+                    vaddsd(tmp, tmp, ptr[base + r9]);
+                    vmovsd(ptr[base + r9], tmp);
+                }
+            }
+
+            void EmitFindLowerLaneAvx2(const Lookup2DRuntime_& rt, const Xbyak::Xmm& xLane) {
+                if constexpr (!AVX512_) {
+                    if (rt.rows_ <= 65) {
+                        const size_t chunks = (rt.rows_ - 2 + LANES - 1) / LANES;
+                        vbroadcastsd(V(2), xLane);
+                        for (size_t c = 0; c < chunks; ++c) {
+                            const auto disp = static_cast<std::int32_t>((1 + c * LANES) * sizeof(double));
+                            vcmppd(V(3), V(2), ptr[rsi + disp], _CMP_GE_OQ);
+                            vmovmskpd(edx, V(3));
+                            if (c == 0) {
+                                mov(eax, edx);
+                            } else {
+                                shl(rdx, static_cast<int>(c * LANES));
+                                or_(rax, rdx);
+                            }
+                        }
+                        not_(rax);
+                        bsf(rax, rax);
+                        mov(edx, static_cast<std::uint32_t>(rt.rows_ - 2));
+                        cmp(eax, edx);
+                        cmova(eax, edx);
+                        return;
+                    }
+                    xor_(eax, eax);
+                    mov(ecx, static_cast<std::uint32_t>(rt.rows_ - 1));
+                    Xbyak::Label bLoop, bDone;
+                    L(bLoop);
+                    lea(rdx, ptr[rax + 1]);
+                    cmp(rdx, rcx);
+                    jae(bDone);
+                    lea(rdx, ptr[rax + rcx]);
+                    shr(rdx, 1);
+                    vucomisd(xLane, ptr[rsi + rdx * 8]);
+                    cmovae(rax, rdx);
+                    cmovb(rcx, rdx);
+                    jmp(bLoop);
+                    L(bDone);
+                    mov(edx, static_cast<std::uint32_t>(rt.rows_ - 2));
+                    cmp(eax, edx);
+                    cmova(eax, edx);
+                }
+            }
+
+            void EmitFindLowerNonUniformAvx2(const Lookup2DRuntime_& rt, int scratchOff) {
+                if constexpr (!AVX512_) {
+                    vmovapd(V(1), V(0));
+                    EmitFindLowerLaneAvx2(rt, xmm1);
+                    mov(dword[rsp + scratchOff], eax);
+                    vpermilpd(xmm1, xmm1, 1);
+                    EmitFindLowerLaneAvx2(rt, xmm1);
+                    mov(dword[rsp + scratchOff + 4], eax);
+                    vextractf128(xmm1, V(0), 1);
+                    EmitFindLowerLaneAvx2(rt, xmm1);
+                    mov(dword[rsp + scratchOff + 8], eax);
+                    vpermilpd(xmm1, xmm1, 1);
+                    EmitFindLowerLaneAvx2(rt, xmm1);
+                    mov(r9d, eax);
+                    mov(eax, dword[rsp + scratchOff]);
+                    mov(ecx, dword[rsp + scratchOff + 4]);
+                    mov(edx, dword[rsp + scratchOff + 8]);
+                    EmitLoad4ByRegsAvx2(V(2), rsi, 8, V(4));
+                    EmitLoad4ByRegsAvx2(V(3), rdi, 8, V(4));
+                }
+            }
+
+            void EmitScaleRegsToByteOffsetsAvx2(std::int32_t rowStride) {
+                if constexpr (!AVX512_) {
+                    imul(rax, rax, rowStride);
+                    imul(rcx, rcx, rowStride);
+                    add(rcx, 8);
+                    imul(rdx, rdx, rowStride);
+                    add(rdx, 16);
+                    imul(r9, r9, rowStride);
+                    add(r9, 24);
+                }
+            }
+
+            void EmitGatherPd(const VReg& dst, const Xbyak::Reg64& base, const I32Reg& idx, int scale, const VReg& avx2Tmp) {
+                if constexpr (AVX512_) {
+                    kxnorw(k1, k1, k1);
+                    if (scale == 8)
+                        vgatherdpd(dst | k1, ptr[base + idx * 8]);
+                    else
+                        vgatherdpd(dst | k1, ptr[base + idx]);
+                } else {
+                    EmitUnpackI32ToRegsAvx2(idx);
+                    EmitLoad4ByRegsAvx2(dst, base, scale, avx2Tmp);
+                }
+            }
+
+            void EmitMask64To32Avx2(const Xbyak::Xmm& dst, const Xbyak::Ymm& src, const Xbyak::Xmm& tmp) {
+                vextracti128(tmp, src, 1);
+                vshufps(dst, Xbyak::Xmm(src.getIdx()), tmp, 0x88);
+            }
+
+            void EmitScatterAdd512(const Xbyak::Reg64& base, const I32Reg& idx, const VReg& addend, const VReg& tmp) {
+                if constexpr (AVX512_) {
+                    kxnorw(k1, k1, k1);
+                    vgatherdpd(tmp | k1, ptr[base + idx]);
+                    vaddpd(tmp, tmp, addend);
+                    kxnorw(k1, k1, k1);
+                    vscatterdpd(ptr[base + idx] | k1, tmp);
                 }
             }
 
@@ -4828,212 +5020,411 @@ namespace Dal::AAD::Jit {
                 L(doneT);
             }
 
-            void EmitFindLowerUniformScalar(const Lookup2DRuntime_& rt, const Xbyak::Xmm& xReg, const Xbyak::Xmm& tmpReg) {
-                if (rt.rows_ == 2) {
-                    xor_(eax, eax);
-                    return;
+            void EmitFindLowerUniformFixup512(const Lookup2DRuntime_& rt) {
+                if constexpr (AVX512_) {
+                    Xbyak::Label doneFix;
+                    vcmppd(k2, V(0), V(2), _CMP_LT_OQ);
+                    vcmppd(k3, V(0), V(3), _CMP_GE_OQ);
+                    vcmppd(k1, V(0), ptr_b[rsi + static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double))], _CMP_LT_OQ);
+                    kandw(k3, k3, k1);
+                    korw(k1, k2, k3);
+                    kmovb(eax, k1);
+                    test(eax, eax);
+                    jz(doneFix, T_NEAR);
+                    EmitBroadcastI32(I32(4), 1);
+                    vpsubd(I32(1) | k2, I32(1), I32(4));
+                    vpaddd(I32(1) | k3, I32(1), I32(4));
+                    vpxor(I32(4), I32(4), I32(4));
+                    vpmaxsd(I32(1), I32(1), I32(4));
+                    vpminsd(I32(1), I32(1), I32(5));
+                    EmitGatherPd(V(2), rsi, I32(1), 8, V(4));
+                    L(doneFix);
                 }
-                vsubsd(tmpReg, xReg, ptr[rip + ConstLabel(rt.x0_)]);
-                vmulsd(tmpReg, tmpReg, ptr[rip + ConstLabel(rt.invUniformDx_)]);
-                vcvttsd2si(rax, tmpReg);
-                xor_(edx, edx);
+            }
+
+            void EmitFindLowerUniformFixupAvx2(const Lookup2DRuntime_& rt) {
+                if constexpr (!AVX512_) {
+                    Xbyak::Label doneFix;
+                    vcmppd(V(4), V(0), V(2), _CMP_LT_OQ);
+                    vcmppd(V(3), V(0), V(3), _CMP_GE_OQ);
+                    vbroadcastsd(V(5), ptr[rsi + static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double))]);
+                    vcmppd(V(5), V(0), V(5), _CMP_LT_OQ);
+                    vandpd(V(3), V(3), V(5));
+                    vorpd(V(5), V(4), V(3));
+                    vmovmskpd(eax, V(5));
+                    test(eax, eax);
+                    jz(doneFix, T_NEAR);
+                    EmitMask64To32Avx2(xmm4, ymm4, xmm5);
+                    EmitMask64To32Avx2(xmm3, ymm3, xmm5);
+                    vpaddd(xmm1, xmm1, xmm4);
+                    vpsubd(xmm1, xmm1, xmm3);
+                    vpxor(xmm4, xmm4, xmm4);
+                    vpmaxsd(xmm1, xmm1, xmm4);
+                    EmitBroadcastI32(xmm5, static_cast<std::uint32_t>(rt.rows_ - 2));
+                    vpminsd(xmm1, xmm1, xmm5);
+                    EmitGatherPd(V(2), rsi, I32(1), 8, V(4));
+                    L(doneFix);
+                }
+            }
+
+            void EmitFindLowerUniformVec(const Lookup2DRuntime_& rt) {
+                vbroadcastsd(V(2), ptr[rip + ConstLabel(rt.x0_)]);
+                vsubpd(V(2), V(0), V(2));
+                vbroadcastsd(V(3), ptr[rip + ConstLabel(rt.invUniformDx_)]);
+                vmulpd(V(2), V(2), V(3));
+                vcvttpd2dq(I32(1), V(2));
+                vpxor(I32(2), I32(2), I32(2));
+                vpmaxsd(I32(1), I32(1), I32(2));
+                EmitBroadcastI32(I32(5), static_cast<std::uint32_t>(rt.rows_ - 2));
+                vpminsd(I32(1), I32(1), I32(5));
+                if constexpr (AVX512_) {
+                    EmitGatherPd(V(2), rsi, I32(1), 8, V(4));
+                    lea(rax, ptr[rsi + static_cast<std::int32_t>(sizeof(double))]);
+                    EmitGatherPd(V(3), rax, I32(1), 8, V(4));
+                    EmitFindLowerUniformFixup512(rt);
+                } else {
+                    EmitUnpackI32ToRegsAvx2(I32(1));
+                    EmitLoad4ByRegsAvx2(V(2), rsi, 8, V(4));
+                    add(rsi, static_cast<std::int32_t>(sizeof(double)));
+                    EmitLoad4ByRegsAvx2(V(3), rsi, 8, V(4));
+                    sub(rsi, static_cast<std::int32_t>(sizeof(double)));
+                    EmitFindLowerUniformFixupAvx2(rt);
+                }
+            }
+
+            void EmitExactUniformNearKnotTest(const Lookup2DRuntime_& rt, const Xbyak::Label& slowFix) {
+                const double hiBound = static_cast<double>(rt.rows_) - 1.5;
+                vbroadcastsd(V(5), ptr[rip + ConstLabel(0.5)]);
+                vsubpd(V(3), V(2), V(5));
+                if constexpr (AVX512_) {
+                    vandpd(V(3), V(3), ptr_b[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
+                    vcmppd(k1, V(3), ptr_b[rip + ConstLabel(0.5 - 1e-9)], _CMP_GT_OQ);
+                    vcmppd(k2, V(4), V(5), _CMP_GT_OQ);
+                    kandw(k1, k1, k2);
+                    vcmppd(k2, V(4), ptr_b[rip + ConstLabel(hiBound)], _CMP_LT_OQ);
+                    kandw(k1, k1, k2);
+                    kmovb(eax, k1);
+                } else {
+                    vbroadcastsd(V(5), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
+                    vandpd(V(3), V(3), V(5));
+                    vbroadcastsd(V(5), ptr[rip + ConstLabel(0.5 - 1e-9)]);
+                    vcmppd(V(3), V(3), V(5), _CMP_GT_OQ);
+                    vbroadcastsd(V(5), ptr[rip + ConstLabel(0.5)]);
+                    vcmppd(V(5), V(4), V(5), _CMP_GT_OQ);
+                    vandpd(V(3), V(3), V(5));
+                    vbroadcastsd(V(5), ptr[rip + ConstLabel(hiBound)]);
+                    vcmppd(V(5), V(4), V(5), _CMP_LT_OQ);
+                    vandpd(V(3), V(3), V(5));
+                    vmovmskpd(eax, V(3));
+                }
                 test(eax, eax);
-                cmovs(eax, edx);
-                mov(ecx, static_cast<std::uint32_t>(rt.rows_ - 2));
-                cmp(eax, ecx);
-                cmova(eax, ecx);
-                Xbyak::Label noStepUp, noStepDn;
-                cmp(eax, ecx);
-                jae(noStepUp);
-                vucomisd(xReg, ptr[rsi + rax * 8 + static_cast<std::int32_t>(sizeof(double))]);
-                jb(noStepUp);
-                inc(eax);
-                L(noStepUp);
-                test(eax, eax);
-                jz(noStepDn);
-                vucomisd(xReg, ptr[rsi + rax * 8]);
-                jae(noStepDn);
-                dec(eax);
-                L(noStepDn);
+                jnz(slowFix, T_NEAR);
             }
 
-            void EmitFindLowerSimdScan(const Lookup2DRuntime_& rt, const Xbyak::Xmm& xReg) {
-                const size_t chunks = (rt.rows_ - 2 + LANES - 1) / LANES;
-                vbroadcastsd(V(2), xReg);
-                for (size_t c = 0; c < chunks; ++c) {
-                    const auto disp = static_cast<std::int32_t>((1 + c * LANES) * sizeof(double));
-                    if constexpr (AVX512_) {
-                        vcmppd(k1, V(2), ptr[rsi + disp], _CMP_GE_OQ);
-                        kmovb(edx, k1);
-                    } else {
-                        vcmppd(V(3), V(2), ptr[rsi + disp], _CMP_GE_OQ);
-                        vmovmskpd(edx, V(3));
+            void EmitExactUniformFastClampW(const Lookup2DRuntime_& rt) {
+                const auto xMaxDisp = static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double));
+                vxorpd(V(4), V(4), V(4));
+                vmaxpd(V(2), V(2), V(4));
+                vbroadcastsd(V(4), ptr[rip + ConstLabel(1.0)]);
+                vminpd(V(2), V(2), V(4));
+                if constexpr (AVX512_) {
+                    vcmppd(k2, V(0), ptr_b[rsi + xMaxDisp], _CMP_GE_OQ);
+                    vmovapd(V(2) | k2, V(4));
+                } else {
+                    vbroadcastsd(V(5), ptr[rsi + xMaxDisp]);
+                    vcmppd(V(5), V(0), V(5), _CMP_GE_OQ);
+                    vblendvpd(V(2), V(2), V(4), V(5));
+                }
+                vmovapd(V(0), V(2));
+                vbroadcastsd(V(3), ptr[rip + ConstLabel(rt.invUniformDx_)]);
+            }
+
+            void EmitFindLowerAndWeightExactUniformVec(const Lookup2DRuntime_& rt) {
+                Xbyak::Label slowFix, doneW;
+                vbroadcastsd(V(2), ptr[rip + ConstLabel(rt.x0_)]);
+                vbroadcastsd(V(3), ptr[rip + ConstLabel(rt.invUniformDx_)]);
+                vsubpd(V(4), V(0), V(2));
+                vmulpd(V(4), V(4), V(3));
+                vcvttpd2dq(I32(1), V(4));
+                vpxor(I32(2), I32(2), I32(2));
+                vpmaxsd(I32(1), I32(1), I32(2));
+                EmitBroadcastI32(I32(5), static_cast<std::uint32_t>(rt.rows_ - 2));
+                vpminsd(I32(1), I32(1), I32(5));
+                vcvtdq2pd(V(2), I32(1));
+                vsubpd(V(2), V(4), V(2));
+                EmitExactUniformNearKnotTest(rt, slowFix);
+                EmitExactUniformFastClampW(rt);
+                jmp(doneW, T_NEAR);
+
+                L(slowFix);
+                EmitFindLowerUniformVec(rt);
+                EmitComputeBracketWeight(rt, true);
+                L(doneW);
+            }
+
+            void EmitFindLowerScanVec(const Lookup2DRuntime_& rt) {
+                if constexpr (AVX512_) {
+                    vpxor(I32(1), I32(1), I32(1));
+                    EmitBroadcastI32(I32(3), 1);
+                    for (size_t k = 1; k + 1 < rt.rows_; ++k) {
+                        vcmppd(k1, V(0), ptr_b[rsi + static_cast<std::int32_t>(k * sizeof(double))], _CMP_GE_OQ);
+                        vpaddd(I32(1) | k1, I32(1), I32(3));
                     }
-                    if (c == 0) {
-                        mov(eax, edx);
-                    } else {
-                        shl(rdx, static_cast<int>(c * LANES));
-                        or_(rax, rdx);
+                    EmitGatherPd(V(2), rsi, I32(1), 8, V(4));
+                } else {
+                    vpxor(V(1), V(1), V(1));
+                    vpxor(V(5), V(5), V(5));
+                    for (size_t k = 1; k + 1 < rt.rows_; ++k) {
+                        vbroadcastsd(V(2), ptr[rsi + static_cast<std::int32_t>(k * sizeof(double))]);
+                        vcmppd(V(2), V(0), V(2), _CMP_GE_OQ);
+                        if (k & 1U)
+                            vpsubq(V(1), V(1), V(2));
+                        else
+                            vpsubq(V(5), V(5), V(2));
                     }
+                    vpaddq(V(1), V(1), V(5));
+                    EmitMask64To32Avx2(xmm1, ymm1, xmm2);
+                    EmitUnpackI32ToRegsAvx2(I32(1));
+                    EmitLoad4ByRegsAvx2(V(2), rsi, 8, V(4));
+                    EmitLoad4ByRegsAvx2(V(3), rdi, 8, V(4));
                 }
-                not_(rax);
-                bsf(rax, rax);
             }
 
-            void EmitFindLowerBinaryScalar(const Lookup2DRuntime_& rt, const Xbyak::Xmm& xReg) {
-                xor_(eax, eax);
-                mov(ecx, static_cast<std::uint32_t>(rt.rows_ - 1));
-                Xbyak::Label bLoop, bDone;
-                L(bLoop);
-                lea(rdx, ptr[rax + 1]);
-                cmp(rdx, rcx);
-                jae(bDone);
-                lea(rdx, ptr[rax + rcx]);
-                shr(rdx, 1);
-                vucomisd(xReg, ptr[rsi + rdx * 8]);
-                cmovae(rax, rdx);
-                cmovb(rcx, rdx);
-                jmp(bLoop);
-                L(bDone);
+            void EmitFindLowerBinaryVec(const Lookup2DRuntime_& rt, int cntOff) {
+                size_t iters = 0;
+                for (size_t span = 1; span < rt.rows_ - 1; span <<= 1)
+                    ++iters;
+                vpxor(I32(1), I32(1), I32(1));
+                EmitBroadcastI32(I32(5), static_cast<std::uint32_t>(rt.rows_ - 1));
+                mov(dword[rsp + cntOff], static_cast<std::uint32_t>(iters));
+                Xbyak::Label binLoop;
+                L(binLoop);
+                vpaddd(I32(3), I32(1), I32(5));
+                vpsrld(I32(3), I32(3), 1);
+                EmitGatherPd(V(2), rsi, I32(3), 8, V(4));
+                if constexpr (AVX512_) {
+                    vcmppd(k1, V(0), V(2), _CMP_GE_OQ);
+                    vmovdqu32(I32(1) | k1, I32(3));
+                    knotw(k1, k1);
+                    vmovdqu32(I32(5) | k1, I32(3));
+                } else {
+                    vcmppd(V(2), V(0), V(2), _CMP_GE_OQ);
+                    EmitMask64To32Avx2(xmm2, ymm2, xmm4);
+                    vpblendvb(xmm1, xmm1, xmm3, xmm2);
+                    vpblendvb(xmm5, xmm3, xmm5, xmm2);
+                }
+                dec(dword[rsp + cntOff]);
+                jnz(binLoop);
+                EmitGatherPd(V(2), rsi, I32(1), 8, V(4));
             }
 
-            void EmitFindLowerScalar(const Lookup2DRuntime_& rt, const Xbyak::Xmm& xReg, const Xbyak::Xmm& tmpReg) {
-                if (rt.rows_ == 2) {
-                    xor_(eax, eax);
-                    return;
-                }
-                const size_t simdLimit = rt.uniformX_ ? (2 * LANES + 2) : 65;
-                if (rt.rows_ <= simdLimit) {
-                    EmitFindLowerSimdScan(rt, xReg);
-                    return;
-                }
+            void EmitFindLowerFallbackVec(const Lookup2DRuntime_& rt, int scratchOff) {
                 if (rt.uniformX_)
-                    EmitFindLowerUniformScalar(rt, xReg, tmpReg);
+                    EmitFindLowerUniformVec(rt);
+                else if (rt.rows_ <= 24)
+                    EmitFindLowerScanVec(rt);
                 else
-                    EmitFindLowerBinaryScalar(rt, xReg);
+                    EmitFindLowerBinaryVec(rt, scratchOff);
+                EmitComputeBracketWeight(rt, true);
             }
 
-            template <bool SameCol_> void EmitLookup2DFwdRow1(const Lookup2DRuntime_& rt) {
+            void EmitFindLowerAndWeightVec(const Lookup2DRuntime_& rt, int scratchOff, std::int32_t rowStride) {
+                if (rt.rows_ == 2) {
+                    vpxor(I32(1), I32(1), I32(1));
+                    vbroadcastsd(V(2), ptr[rsi]);
+                    EmitComputeBracketWeight(rt, true);
+                    return;
+                }
+                if (rt.exactUniformX_) {
+                    EmitFindLowerAndWeightExactUniformVec(rt);
+                } else if (!AVX512_ && !rt.uniformX_) {
+                    if (rt.rows_ <= 24)
+                        EmitFindLowerScanVec(rt);
+                    else
+                        EmitFindLowerNonUniformAvx2(rt, scratchOff);
+                    EmitComputeBracketWeight(rt, false);
+                    EmitScaleRegsToByteOffsetsAvx2(rowStride);
+                    return;
+                } else {
+                    EmitFindLowerFallbackVec(rt, scratchOff);
+                }
+                EmitRowByteOffsets(rowStride);
+                if constexpr (!AVX512_)
+                    EmitUnpackI32ToRegsAvx2(I32(1));
+            }
+
+            void EmitRowByteOffsets(std::int32_t rowStride) {
+                EmitBroadcastI32(I32(2), static_cast<std::uint32_t>(rowStride));
+                vpmulld(I32(1), I32(1), I32(2));
+                vmovdqu(I32(2), ptr[rip + LaneOffsetsLabel()]);
+                vpaddd(I32(1), I32(1), I32(2));
+            }
+
+            void EmitComputeBracketWeight(const Lookup2DRuntime_& rt, bool loadInvDx) {
+                const auto xMaxDisp = static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double));
+                if constexpr (AVX512_) {
+                    vcmppd(k2, V(0), ptr_b[rsi + xMaxDisp], _CMP_GE_OQ);
+                    if (loadInvDx) {
+                        if (rt.rows_ == 2)
+                            vbroadcastsd(V(3), ptr[rdi]);
+                        else
+                            EmitGatherPd(V(3), rdi, I32(1), 8, V(4));
+                    }
+                    vsubpd(V(0), V(0), V(2));
+                    vmulpd(V(0), V(0), V(3));
+                    vbroadcastsd(V(0) | k2, ptr[rip + ConstLabel(1.0)]);
+                } else {
+                    vbroadcastsd(V(5), ptr[rsi + xMaxDisp]);
+                    vcmppd(V(5), V(0), V(5), _CMP_GE_OQ);
+                    if (loadInvDx) {
+                        if (rt.rows_ == 2)
+                            vbroadcastsd(V(3), ptr[rdi]);
+                        else
+                            EmitGatherPd(V(3), rdi, I32(1), 8, V(4));
+                    }
+                    vsubpd(V(0), V(0), V(2));
+                    vmulpd(V(0), V(0), V(3));
+                    vbroadcastsd(V(2), ptr[rip + ConstLabel(1.0)]);
+                    vblendvpd(V(0), V(0), V(2), V(5));
+                }
+            }
+
+            void EmitLookup2DFindLowerCall(
+                const Lookup2DRuntime_& rt, const TableSub_& tableSub, bool useFindSub, int scratchOff, std::int32_t rowStride) {
+                if (useFindSub)
+                    call(tableSub.findLowerLabel_);
+                else
+                    EmitFindLowerAndWeightVec(rt, scratchOff, rowStride);
+            }
+
+            template <LookupColMode_ Mode_> void EmitLookup2DFwdRow1(const Lookup2DRuntime_& rt) {
                 add(r9, static_cast<std::int32_t>(rt.baseSlot_));
                 shl(r9, AVX512_ ? 6 : 5);
                 add(r8, r9);
                 vmovapd(V(3), ptr[r8]);
-                if constexpr (!SameCol_) {
+                if constexpr (Mode_ != LookupColMode_::SameOnly) {
+                    Xbyak::Label doneCol;
+                    if constexpr (Mode_ == LookupColMode_::Runtime) {
+                        test(r10d, r10d);
+                        jnz(doneCol, T_NEAR);
+                    }
                     vmovapd(V(5), ptr[r8 + PB]);
                     vmovq(Xbyak::Xmm(1), r11);
                     vbroadcastsd(V(1), Xbyak::Xmm(1));
                     vsubpd(V(5), V(5), V(3));
                     EmitFmaOrMulAdd(V(3), V(1), V(5));
+                    if constexpr (Mode_ == LookupColMode_::Runtime)
+                        L(doneCol);
                 }
                 vsubpd(V(4), V(0), V(0));
                 vaddpd(V(0), V(3), V(4));
                 ret();
             }
 
-            template <bool SameCol_>
-            void EmitLookup2DFwdClampStore(const Xbyak::Label& nonFiniteLbl, const Xbyak::Label& nextLaneLbl) {
-                vsubsd(xmm1, xmm0, xmm0);
-                vucomisd(xmm1, xmm1);
-                jp(nonFiniteLbl, T_NEAR);
-                vmovsd(xmm2, ptr[r8 + rax]);
-                if constexpr (!SameCol_) {
-                    vmovsd(xmm3, ptr[r8 + rax + PB]);
-                    vsubsd(xmm3, xmm3, xmm2);
-                    EmitFmaOrMulAddSd(xmm2, xmm5, xmm3);
+            void EmitLookup2DLoadColPair(const Lookup2DRuntime_& rt, const Xbyak::Reg64& loBase, const Xbyak::Reg64& hiBase,
+                                         const VReg& loDst, const VReg& hiDst, const VReg& maskTmp) {
+                if (rt.rows_ == 2) {
+                    vmovapd(loDst, ptr[loBase]);
+                    vmovapd(hiDst, ptr[hiBase]);
+                } else if constexpr (AVX512_) {
+                    EmitGatherPd(loDst, loBase, I32(1), 1, maskTmp);
+                    EmitGatherPd(hiDst, hiBase, I32(1), 1, maskTmp);
+                } else {
+                    EmitLoad4ByRegsAvx2(loDst, loBase, 1, maskTmp);
+                    EmitLoad4ByRegsAvx2(hiDst, hiBase, 1, maskTmp);
                 }
-                vmovsd(ptr[rsp + r9 * 8], xmm2);
-                jmp(nextLaneLbl, T_NEAR);
             }
 
-            template <bool SameCol_> void EmitLookup2DFwdMulti(const Lookup2DRuntime_& rt) {
+            template <LookupColMode_ Mode_>
+            void EmitLookup2DFwdMulti(const Lookup2DRuntime_& rt, const TableSub_& tableSub, bool useFindSub) {
                 constexpr int fwdFrame = PB + 16;
                 const auto rowStride = static_cast<std::int32_t>(rt.cols_ * PACK_BYTES);
-                Xbyak::Label laneLoop, leftClamp, rightClamp, nonFinite, nextLane;
                 sub(rsp, fwdFrame);
-                vmovupd(ptr[rsp], V(0));
+                vsubpd(V(1), V(0), V(0));
+                vmovupd(ptr[rsp], V(1));
                 add(r9, static_cast<std::int32_t>(rt.baseSlot_));
                 shl(r9, AVX512_ ? 6 : 5);
                 add(r8, r9);
                 mov(rsi, reinterpret_cast<std::uintptr_t>(rt.xs_.data()));
                 mov(rdi, reinterpret_cast<std::uintptr_t>(rt.invDx_.data()));
-                if constexpr (!SameCol_)
-                    vmovq(xmm5, r11);
-                xor_(r9d, r9d);
-
-                L(laneLoop);
-                vmovsd(xmm0, ptr[rsp + r9 * 8]);
-                vucomisd(xmm0, ptr[rsi]);
-                jp(nonFinite, T_NEAR);
-                jbe(leftClamp, T_NEAR);
-                vucomisd(xmm0, ptr[rsi + static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double))]);
-                jae(rightClamp, T_NEAR);
-                EmitFindLowerScalar(rt, xmm0, xmm1);
-                vsubsd(xmm1, xmm0, ptr[rsi + rax * 8]);
-                vmulsd(xmm1, xmm1, ptr[rdi + rax * 8]);
-                imul(rax, rax, rowStride);
-                lea(rax, ptr[rax + r9 * 8]);
-                lea(rdx, ptr[rax + rowStride]);
-                vmovsd(xmm2, ptr[r8 + rax]);
-                vmovsd(xmm3, ptr[r8 + rdx]);
-                vsubsd(xmm3, xmm3, xmm2);
-                EmitFmaOrMulAddSd(xmm2, xmm1, xmm3);
-                if constexpr (!SameCol_) {
-                    vmovsd(xmm3, ptr[r8 + rax + PB]);
-                    vmovsd(xmm4, ptr[r8 + rdx + PB]);
-                    vsubsd(xmm4, xmm4, xmm3);
-                    EmitFmaOrMulAddSd(xmm3, xmm1, xmm4);
-                    vsubsd(xmm3, xmm3, xmm2);
-                    EmitFmaOrMulAddSd(xmm2, xmm5, xmm3);
+                vbroadcastsd(V(2), ptr[rsi]);
+                vbroadcastsd(V(3), ptr[rsi + static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double))]);
+                vmaxpd(V(0), V(0), V(2));
+                vminpd(V(0), V(0), V(3));
+                EmitLookup2DFindLowerCall(rt, tableSub, useFindSub, PB, rowStride);
+                lea(rsi, ptr[r8 + rowStride]);
+                EmitLookup2DLoadColPair(rt, r8, rsi, V(2), V(3), V(4));
+                vsubpd(V(3), V(3), V(2));
+                EmitFmaOrMulAdd(V(2), V(0), V(3));
+                if constexpr (Mode_ != LookupColMode_::SameOnly) {
+                    Xbyak::Label doneCol;
+                    if constexpr (Mode_ == LookupColMode_::Runtime) {
+                        test(r10d, r10d);
+                        jnz(doneCol, T_NEAR);
+                    }
+                    add(r8, PB);
+                    add(rsi, PB);
+                    EmitLookup2DLoadColPair(rt, r8, rsi, V(3), V(5), V(4));
+                    vsubpd(V(5), V(5), V(3));
+                    EmitFmaOrMulAdd(V(3), V(0), V(5));
+                    vmovq(Xbyak::Xmm(5), r11);
+                    vbroadcastsd(V(5), Xbyak::Xmm(5));
+                    vsubpd(V(3), V(3), V(2));
+                    EmitFmaOrMulAdd(V(2), V(5), V(3));
+                    if constexpr (Mode_ == LookupColMode_::Runtime)
+                        L(doneCol);
                 }
-                vmovsd(ptr[rsp + r9 * 8], xmm2);
-                jmp(nextLane, T_NEAR);
-
-                L(leftClamp);
-                lea(rax, ptr[r9 * 8]);
-                EmitLookup2DFwdClampStore<SameCol_>(nonFinite, nextLane);
-
-                L(rightClamp);
-                mov(eax, static_cast<std::uint32_t>((rt.rows_ - 1) * rt.cols_ * PACK_BYTES));
-                lea(rax, ptr[rax + r9 * 8]);
-                EmitLookup2DFwdClampStore<SameCol_>(nonFinite, nextLane);
-
-                L(nonFinite);
-                vsubsd(xmm0, xmm0, xmm0);
-                vmovsd(ptr[rsp + r9 * 8], xmm0);
-
-                L(nextLane);
-                inc(r9);
-                cmp(r9, static_cast<std::int32_t>(LANES));
-                jb(laneLoop, T_NEAR);
-                vmovupd(V(0), ptr[rsp]);
+                vaddpd(V(0), V(2), ptr[rsp]);
                 add(rsp, fwdFrame);
                 ret();
             }
 
-            template <bool SameCol_> void EmitLookup2DFwdCore(const Lookup2DRuntime_& rt) {
+            template <LookupColMode_ Mode_>
+            void EmitLookup2DFwdCore(const Lookup2DRuntime_& rt, const TableSub_& tableSub, bool useFindSub) {
                 if (rt.rows_ == 1)
-                    EmitLookup2DFwdRow1<SameCol_>(rt);
+                    EmitLookup2DFwdRow1<Mode_>(rt);
                 else
-                    EmitLookup2DFwdMulti<SameCol_>(rt);
+                    EmitLookup2DFwdMulti<Mode_>(rt, tableSub, useFindSub);
             }
 
-            void EmitLookup2DFwdSub(const Lookup2DRuntime_& rt, TableSub_* tableSub) {
+            void EmitLookup2DFwdRuntimeSub(const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub) {
+                Xbyak::Label fwdBody;
+                if (tableSub->usedFwdSame_) {
+                    L(tableSub->fwdSameLabel_);
+                    mov(r10d, 1);
+                    jmp(fwdBody, T_NEAR);
+                }
+                if (tableSub->usedFwdDiff_) {
+                    L(tableSub->fwdDiffLabel_);
+                    xor_(r10d, r10d);
+                    if (tableSub->usedFwdDynT_)
+                        jmp(fwdBody, T_NEAR);
+                }
                 if (tableSub->usedFwdDynT_) {
                     L(tableSub->fwdDynTLabel_);
                     EmitResolveTimeBracketInline(rt, Xbyak::Xmm(1));
-                    if (rt.cols_ > 1) {
-                        test(r10d, r10d);
-                        jnz(tableSub->fwdSameLabel_, T_NEAR);
-                        jmp(tableSub->fwdDiffLabel_, T_NEAR);
-                    }
                 }
-                if (tableSub->usedFwdSame_ || tableSub->usedFwdDynT_) {
+                L(fwdBody);
+                EmitLookup2DFwdCore<LookupColMode_::Runtime>(rt, *tableSub, useFindSub);
+            }
+
+            void EmitLookup2DFwdSub(const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub) {
+                const bool needSame = tableSub->usedFwdSame_ || tableSub->usedFwdDynT_;
+                const bool needDiff = rt.cols_ > 1 && (tableSub->usedFwdDiff_ || tableSub->usedFwdDynT_);
+                if (needSame && needDiff) {
+                    EmitLookup2DFwdRuntimeSub(rt, tableSub, useFindSub);
+                    return;
+                }
+                if (tableSub->usedFwdDynT_) {
+                    L(tableSub->fwdDynTLabel_);
+                    EmitResolveTimeBracketInline(rt, Xbyak::Xmm(1));
+                }
+                if (needSame) {
                     L(tableSub->fwdSameLabel_);
-                    EmitLookup2DFwdCore<true>(rt);
-                }
-                if (rt.cols_ > 1 && (tableSub->usedFwdDiff_ || tableSub->usedFwdDynT_)) {
+                    EmitLookup2DFwdCore<LookupColMode_::SameOnly>(rt, *tableSub, useFindSub);
+                } else {
                     L(tableSub->fwdDiffLabel_);
-                    EmitLookup2DFwdCore<false>(rt);
+                    EmitLookup2DFwdCore<LookupColMode_::DiffOnly>(rt, *tableSub, useFindSub);
                 }
             }
 
@@ -5067,19 +5458,7 @@ namespace Dal::AAD::Jit {
                 ret();
             }
 
-            template <bool SameCol_> void EmitLookup2DRevRow1(const Lookup2DRuntime_& rt, int revFrame) {
-                vmovupd(V(0), ptr[rsp + 4 * PB]);
-                vsubpd(V(4), V(0), V(0));
-                if constexpr (AVX512_) {
-                    vcmppd(k1, V(4), V(4), _CMP_EQ_OQ);
-                    vmovupd(V(4) | k1 | T_z, ptr[rsp + 3 * PB]);
-                } else {
-                    vcmppd(V(4), V(4), V(4), _CMP_EQ_OQ);
-                    vandpd(V(4), V(4), ptr[rsp + 3 * PB]);
-                }
-                add(r9, static_cast<std::int32_t>(rt.adjBaseSlot_));
-                shl(r9, AVX512_ ? 6 : 5);
-                add(r8, r9);
+            template <bool SameCol_> void EmitLookup2DRevRow1Scatter() {
                 if constexpr (SameCol_) {
                     vaddpd(V(4), V(4), ptr[r8]);
                     vmovapd(ptr[r8], V(4));
@@ -5095,80 +5474,203 @@ namespace Dal::AAD::Jit {
                     vaddpd(V(5), V(5), ptr[r8 + PB]);
                     vmovapd(ptr[r8 + PB], V(5));
                 }
+            }
+
+            template <LookupColMode_ Mode_> void EmitLookup2DRevRow1(const Lookup2DRuntime_& rt, int revFrame) {
+                vmovupd(V(0), ptr[rsp + 4 * PB]);
+                vsubpd(V(4), V(0), V(0));
+                if constexpr (AVX512_) {
+                    vcmppd(k1, V(4), V(4), _CMP_EQ_OQ);
+                    vmovupd(V(4) | k1 | T_z, ptr[rsp + 3 * PB]);
+                } else {
+                    vcmppd(V(4), V(4), V(4), _CMP_EQ_OQ);
+                    vandpd(V(4), V(4), ptr[rsp + 3 * PB]);
+                }
+                add(r9, static_cast<std::int32_t>(rt.adjBaseSlot_));
+                shl(r9, AVX512_ ? 6 : 5);
+                add(r8, r9);
+                if constexpr (Mode_ == LookupColMode_::SameOnly) {
+                    EmitLookup2DRevRow1Scatter<true>();
+                } else if constexpr (Mode_ == LookupColMode_::DiffOnly) {
+                    EmitLookup2DRevRow1Scatter<false>();
+                } else {
+                    Xbyak::Label diffLbl, doneLbl;
+                    test(r10d, r10d);
+                    jz(diffLbl, T_NEAR);
+                    EmitLookup2DRevRow1Scatter<true>();
+                    jmp(doneLbl, T_NEAR);
+                    L(diffLbl);
+                    EmitLookup2DRevRow1Scatter<false>();
+                    L(doneLbl);
+                }
                 vxorpd(V(1), V(1), V(1));
                 EmitLookup2DRevRestoreFrame(revFrame);
             }
 
-            template <bool SameCol_>
-            void EmitLookup2DRevClampStore(const Xbyak::Label& zeroLaneLbl, const Xbyak::Label& nextLaneLbl) {
-                vsubsd(xmm2, xmm1, xmm1);
-                vucomisd(xmm2, xmm2);
-                jp(zeroLaneLbl, T_NEAR);
-                vxorpd(xmm2, xmm2, xmm2);
-                vmovsd(ptr[rsp + 4 * PB + r9 * 8], xmm2);
-                if constexpr (SameCol_) {
-                    vaddsd(xmm0, xmm0, ptr[r10 + rax]);
-                    vmovsd(ptr[r10 + rax], xmm0);
+            void EmitLookup2DRevPrepareMasks(const Lookup2DRuntime_& rt) {
+                vmovupd(V(0), ptr[rsp + 4 * PB]);
+                vsubpd(V(1), V(0), V(0));
+                if constexpr (AVX512_) {
+                    vcmppd(k1, V(1), V(1), _CMP_EQ_OQ);
+                    vmovupd(V(2) | k1 | T_z, ptr[rsp + 3 * PB]);
                 } else {
-                    vmulsd(xmm2, xmm0, xmm5);
-                    vaddsd(xmm2, xmm2, ptr[r10 + rax]);
-                    vmovsd(ptr[r10 + rax], xmm2);
-                    vmulsd(xmm2, xmm0, xmm4);
-                    vaddsd(xmm2, xmm2, ptr[r10 + rax + PB]);
-                    vmovsd(ptr[r10 + rax + PB], xmm2);
+                    vcmppd(V(1), V(1), V(1), _CMP_EQ_OQ);
+                    vandpd(V(2), V(1), ptr[rsp + 3 * PB]);
                 }
-                jmp(nextLaneLbl, T_NEAR);
+                vmovupd(ptr[rsp + 3 * PB], V(2));
+                vbroadcastsd(V(3), ptr[rsi]);
+                vbroadcastsd(V(4), ptr[rsi + static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double))]);
+                vxorpd(V(5), V(5), V(5));
+                if constexpr (AVX512_) {
+                    vcmppd(k4, V(0), V(3), _CMP_GT_OQ);
+                    vcmppd(k2, V(0), V(4), _CMP_LT_OQ);
+                    kandw(k4, k4, k2);
+                    vcmppd(k2, V(2), V(5), _CMP_NEQ_UQ);
+                    kandw(k4, k4, k2);
+                } else {
+                    vcmppd(V(1), V(0), V(3), _CMP_GT_OQ);
+                    vcmppd(V(5), V(0), V(4), _CMP_LT_OQ);
+                    vandpd(V(1), V(1), V(5));
+                    vxorpd(V(5), V(5), V(5));
+                    vcmppd(V(5), V(2), V(5), _CMP_NEQ_UQ);
+                    vandpd(V(1), V(1), V(5));
+                    vmovupd(ptr[rsp + 4 * PB], V(1));
+                }
+                vmaxpd(V(0), V(0), V(3));
+                vminpd(V(0), V(0), V(4));
             }
 
-            template <bool SameCol_> void EmitLookup2DRevInterior(const Lookup2DRuntime_& rt, std::int32_t rowStride) {
-                EmitFindLowerScalar(rt, xmm1, xmm2);
-                mov(ecx, eax);
-                vsubsd(xmm1, xmm1, ptr[rsi + rax * 8]);
-                vmulsd(xmm1, xmm1, ptr[rdi + rax * 8]);
-                imul(rax, rax, rowStride);
-                lea(rax, ptr[rax + r9 * 8]);
-                lea(rdx, ptr[rax + rowStride]);
-                vmovsd(xmm3, ptr[r8 + rdx]);
-                vsubsd(xmm3, xmm3, ptr[r8 + rax]);
-                if constexpr (!SameCol_) {
-                    vmulsd(xmm3, xmm3, xmm5);
-                    vmovsd(xmm2, ptr[r8 + rdx + PB]);
-                    vsubsd(xmm2, xmm2, ptr[r8 + rax + PB]);
-                    EmitFmaOrMulAddSd(xmm3, xmm4, xmm2);
+            template <LookupColMode_ Mode_> void EmitLookup2DRevComputeDx(const Lookup2DRuntime_& rt, std::int32_t rowStride) {
+                lea(rsi, ptr[r8 + rowStride]);
+                EmitLookup2DLoadColPair(rt, r8, rsi, V(2), V(5), V(4));
+                vsubpd(V(5), V(5), V(2));
+                if constexpr (Mode_ != LookupColMode_::SameOnly) {
+                    Xbyak::Label skipDiffDx;
+                    if constexpr (Mode_ == LookupColMode_::Runtime) {
+                        cmp(dword[rsp + 7 * PB], 0);
+                        jnz(skipDiffDx, T_NEAR);
+                    }
+                    vmovq(Xbyak::Xmm(2), r11);
+                    vbroadcastsd(V(2), Xbyak::Xmm(2));
+                    vbroadcastsd(V(4), ptr[rip + ConstLabel(1.0)]);
+                    vsubpd(V(4), V(4), V(2));
+                    vmulpd(V(5), V(5), V(4));
+                    vmovupd(ptr[rsp + 6 * PB], V(5));
+                    add(r8, PB);
+                    add(rsi, PB);
+                    EmitLookup2DLoadColPair(rt, r8, rsi, V(2), V(4), V(5));
+                    vsubpd(V(4), V(4), V(2));
+                    vmovq(Xbyak::Xmm(2), r11);
+                    vbroadcastsd(V(2), Xbyak::Xmm(2));
+                    vmovupd(V(5), ptr[rsp + 6 * PB]);
+                    EmitFmaOrMulAdd(V(5), V(2), V(4));
+                    if constexpr (Mode_ == LookupColMode_::Runtime)
+                        L(skipDiffDx);
                 }
-                vmulsd(xmm3, xmm3, ptr[rdi + rcx * 8]);
-                vmulsd(xmm3, xmm3, xmm0);
-                vmovsd(ptr[rsp + 4 * PB + r9 * 8], xmm3);
-                vmulsd(xmm2, xmm0, xmm1);
-                vsubsd(xmm3, xmm0, xmm2);
-                if constexpr (SameCol_) {
-                    vaddsd(xmm3, xmm3, ptr[r10 + rax]);
-                    vmovsd(ptr[r10 + rax], xmm3);
-                    vaddsd(xmm2, xmm2, ptr[r10 + rdx]);
-                    vmovsd(ptr[r10 + rdx], xmm2);
+                vmulpd(V(5), V(5), V(3));
+                vmulpd(V(5), V(5), ptr[rsp + 3 * PB]);
+                if constexpr (AVX512_) {
+                    vmovapd(V(2) | k4 | T_z, V(5));
+                    vmovupd(ptr[rsp + 4 * PB], V(2));
                 } else {
-                    vmulsd(xmm0, xmm3, xmm5);
-                    vaddsd(xmm0, xmm0, ptr[r10 + rax]);
-                    vmovsd(ptr[r10 + rax], xmm0);
-                    vmulsd(xmm0, xmm3, xmm4);
-                    vaddsd(xmm0, xmm0, ptr[r10 + rax + PB]);
-                    vmovsd(ptr[r10 + rax + PB], xmm0);
-                    vmulsd(xmm0, xmm2, xmm5);
-                    vaddsd(xmm0, xmm0, ptr[r10 + rdx]);
-                    vmovsd(ptr[r10 + rdx], xmm0);
-                    vmulsd(xmm0, xmm2, xmm4);
-                    vaddsd(xmm0, xmm0, ptr[r10 + rdx + PB]);
-                    vmovsd(ptr[r10 + rdx + PB], xmm0);
+                    vandpd(V(5), V(5), ptr[rsp + 4 * PB]);
+                    vmovupd(ptr[rsp + 4 * PB], V(5));
                 }
             }
 
-            template <bool SameCol_> void EmitLookup2DRevCore(const Lookup2DRuntime_& rt, int revFrame) {
+            template <bool SameCol_> void EmitLookup2DRevScatterRow2(std::int32_t rowStride) {
+                lea(rdx, ptr[r10 + rowStride]);
+                if constexpr (SameCol_) {
+                    vaddpd(V(2), V(2), ptr[r10]);
+                    vmovapd(ptr[r10], V(2));
+                    vaddpd(V(3), V(3), ptr[rdx]);
+                    vmovapd(ptr[rdx], V(3));
+                } else {
+                    vmovq(Xbyak::Xmm(5), r11);
+                    vbroadcastsd(V(5), Xbyak::Xmm(5));
+                    vbroadcastsd(V(0), ptr[rip + ConstLabel(1.0)]);
+                    vsubpd(V(0), V(0), V(5));
+                    vmulpd(V(4), V(2), V(0));
+                    vaddpd(V(4), V(4), ptr[r10]);
+                    vmovapd(ptr[r10], V(4));
+                    vmulpd(V(4), V(2), V(5));
+                    vaddpd(V(4), V(4), ptr[r10 + PB]);
+                    vmovapd(ptr[r10 + PB], V(4));
+                    vmulpd(V(4), V(3), V(0));
+                    vaddpd(V(4), V(4), ptr[rdx]);
+                    vmovapd(ptr[rdx], V(4));
+                    vmulpd(V(4), V(3), V(5));
+                    vaddpd(V(4), V(4), ptr[rdx + PB]);
+                    vmovapd(ptr[rdx + PB], V(4));
+                }
+            }
+
+            template <bool SameCol_> void EmitLookup2DRevScatter512(std::int32_t rowStride) {
+                lea(rdx, ptr[r10 + rowStride]);
+                if constexpr (SameCol_) {
+                    EmitScatterAdd512(r10, I32(1), V(2), V(4));
+                    EmitScatterAdd512(rdx, I32(1), V(3), V(4));
+                } else {
+                    vmovq(Xbyak::Xmm(5), r11);
+                    vbroadcastsd(V(5), Xbyak::Xmm(5));
+                    vbroadcastsd(V(0), ptr[rip + ConstLabel(1.0)]);
+                    vsubpd(V(0), V(0), V(5));
+                    lea(rcx, ptr[r10 + PB]);
+                    lea(rax, ptr[rdx + PB]);
+                    vmovupd(ptr[rsp + 6 * PB], V(3));
+                    vmulpd(V(3), V(2), V(0));
+                    EmitScatterAdd512(r10, I32(1), V(3), V(4));
+                    vmulpd(V(3), V(2), V(5));
+                    EmitScatterAdd512(rcx, I32(1), V(3), V(4));
+                    vmovupd(V(2), ptr[rsp + 6 * PB]);
+                    vmulpd(V(3), V(2), V(0));
+                    EmitScatterAdd512(rdx, I32(1), V(3), V(4));
+                    vmulpd(V(3), V(2), V(5));
+                    EmitScatterAdd512(rax, I32(1), V(3), V(4));
+                }
+            }
+
+            template <bool SameCol_> void EmitLookup2DRevScatterAvx2(std::int32_t rowStride) {
+                lea(rdi, ptr[r10 + rowStride]);
+                if constexpr (SameCol_) {
+                    EmitScatter4VecRegAvx2(r10, V(2), xmm1);
+                    EmitScatter4VecRegAvx2(rdi, V(3), xmm1);
+                } else {
+                    vmovq(Xbyak::Xmm(5), r11);
+                    vbroadcastsd(V(5), Xbyak::Xmm(5));
+                    vbroadcastsd(V(0), ptr[rip + ConstLabel(1.0)]);
+                    vsubpd(V(0), V(0), V(5));
+                    vmulpd(V(4), V(2), V(0));
+                    EmitScatter4VecRegAvx2(r10, V(4), xmm1);
+                    add(r10, PB);
+                    vmulpd(V(4), V(2), V(5));
+                    EmitScatter4VecRegAvx2(r10, V(4), xmm1);
+                    vmulpd(V(4), V(3), V(0));
+                    EmitScatter4VecRegAvx2(rdi, V(4), xmm1);
+                    add(rdi, PB);
+                    vmulpd(V(4), V(3), V(5));
+                    EmitScatter4VecRegAvx2(rdi, V(4), xmm1);
+                }
+            }
+
+            template <bool SameCol_> void EmitLookup2DRevScatterMode(const Lookup2DRuntime_& rt, std::int32_t rowStride) {
+                if (rt.rows_ == 2)
+                    EmitLookup2DRevScatterRow2<SameCol_>(rowStride);
+                else if constexpr (AVX512_)
+                    EmitLookup2DRevScatter512<SameCol_>(rowStride);
+                else
+                    EmitLookup2DRevScatterAvx2<SameCol_>(rowStride);
+            }
+
+            template <LookupColMode_ Mode_>
+            void EmitLookup2DRevCore(const Lookup2DRuntime_& rt, int revFrame, const TableSub_& tableSub, bool useFindSub) {
                 if (rt.rows_ == 1) {
-                    EmitLookup2DRevRow1<SameCol_>(rt, revFrame);
+                    EmitLookup2DRevRow1<Mode_>(rt, revFrame);
                     return;
                 }
                 const auto rowStride = static_cast<std::int32_t>(rt.cols_ * PACK_BYTES);
-                Xbyak::Label laneLoop, notZero, leftClamp, rightClamp, zeroLane, nextLane;
+                if constexpr (Mode_ == LookupColMode_::Runtime)
+                    mov(dword[rsp + 7 * PB], r10d);
                 mov(r10, r9);
                 add(r10, static_cast<std::int32_t>(rt.adjBaseSlot_));
                 shl(r10, AVX512_ ? 6 : 5);
@@ -5178,104 +5680,111 @@ namespace Dal::AAD::Jit {
                 add(r8, r9);
                 mov(rsi, reinterpret_cast<std::uintptr_t>(rt.xs_.data()));
                 mov(rdi, reinterpret_cast<std::uintptr_t>(rt.invDx_.data()));
-                if constexpr (!SameCol_) {
-                    vmovq(xmm4, r11);
-                    vmovsd(xmm5, ptr[rip + ConstLabel(1.0)]);
-                    vsubsd(xmm5, xmm5, xmm4);
+                EmitLookup2DRevPrepareMasks(rt);
+                EmitLookup2DFindLowerCall(rt, tableSub, useFindSub, 5 * PB, rowStride);
+                EmitLookup2DRevComputeDx<Mode_>(rt, rowStride);
+                vmovupd(V(2), ptr[rsp + 3 * PB]);
+                vmulpd(V(3), V(2), V(0));
+                vsubpd(V(2), V(2), V(3));
+                if constexpr (Mode_ == LookupColMode_::SameOnly) {
+                    EmitLookup2DRevScatterMode<true>(rt, rowStride);
+                } else if constexpr (Mode_ == LookupColMode_::DiffOnly) {
+                    EmitLookup2DRevScatterMode<false>(rt, rowStride);
+                } else {
+                    Xbyak::Label diffScatter, doneScatter;
+                    cmp(dword[rsp + 7 * PB], 0);
+                    jz(diffScatter, T_NEAR);
+                    EmitLookup2DRevScatterMode<true>(rt, rowStride);
+                    jmp(doneScatter, T_NEAR);
+                    L(diffScatter);
+                    EmitLookup2DRevScatterMode<false>(rt, rowStride);
+                    L(doneScatter);
                 }
-                xor_(r9d, r9d);
-
-                L(laneLoop);
-                vmovsd(xmm0, ptr[rsp + 3 * PB + r9 * 8]);
-                vxorpd(xmm2, xmm2, xmm2);
-                vucomisd(xmm0, xmm2);
-                jp(notZero);
-                je(zeroLane, T_NEAR);
-                L(notZero);
-                vmovsd(xmm1, ptr[rsp + 4 * PB + r9 * 8]);
-                vucomisd(xmm1, ptr[rsi]);
-                jp(zeroLane, T_NEAR);
-                jbe(leftClamp, T_NEAR);
-                vucomisd(xmm1, ptr[rsi + static_cast<std::int32_t>((rt.rows_ - 1) * sizeof(double))]);
-                jae(rightClamp, T_NEAR);
-                EmitLookup2DRevInterior<SameCol_>(rt, rowStride);
-                jmp(nextLane, T_NEAR);
-
-                L(leftClamp);
-                lea(rax, ptr[r9 * 8]);
-                EmitLookup2DRevClampStore<SameCol_>(zeroLane, nextLane);
-
-                L(rightClamp);
-                mov(eax, static_cast<std::uint32_t>((rt.rows_ - 1) * rt.cols_ * PACK_BYTES));
-                lea(rax, ptr[rax + r9 * 8]);
-                EmitLookup2DRevClampStore<SameCol_>(zeroLane, nextLane);
-
-                L(zeroLane);
-                vxorpd(xmm2, xmm2, xmm2);
-                vmovsd(ptr[rsp + 4 * PB + r9 * 8], xmm2);
-
-                L(nextLane);
-                inc(r9);
-                cmp(r9, static_cast<std::int32_t>(LANES));
-                jb(laneLoop, T_NEAR);
                 vmovupd(V(1), ptr[rsp + 4 * PB]);
                 EmitLookup2DRevRestoreFrame(revFrame);
             }
 
-            template <bool SameCol_>
-            void EmitLookup2DRevEntry(const Lookup2DRuntime_& rt,
-                                      bool directUsed,
-                                      bool dynUsed,
-                                      Xbyak::Label* entryLbl,
-                                      Xbyak::Label* bodyLbl,
-                                      Xbyak::Label* zeroRet,
-                                      int revFrame) {
-                if (!directUsed && !dynUsed)
-                    return;
-                if (directUsed) {
-                    L(*entryLbl);
+            void EmitLookup2DRevRuntimeSub(
+                const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub, Xbyak::Label* zeroRet, int revFrame) {
+                Xbyak::Label revBody;
+                if (tableSub->usedRevSame_) {
+                    L(tableSub->revSameLabel_);
                     EmitZeroAdjFastExit(zeroRet);
                     EmitLookup2DRevSaveFrame(revFrame);
+                    mov(r10d, 1);
+                    jmp(revBody, T_NEAR);
                 }
-                L(*bodyLbl);
-                EmitLookup2DRevCore<SameCol_>(rt, revFrame);
+                if (tableSub->usedRevDiff_) {
+                    L(tableSub->revDiffLabel_);
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    xor_(r10d, r10d);
+                    if (tableSub->usedRevDynT_)
+                        jmp(revBody, T_NEAR);
+                }
+                if (tableSub->usedRevDynT_) {
+                    L(tableSub->revDynTLabel_);
+                    vmovq(rdx, Xbyak::Xmm(2));
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    vmovq(Xbyak::Xmm(2), rdx);
+                    EmitResolveTimeBracketInline(rt, Xbyak::Xmm(2));
+                }
+                L(revBody);
+                EmitLookup2DRevCore<LookupColMode_::Runtime>(rt, revFrame, *tableSub, useFindSub);
             }
 
-            void EmitLookup2DRevDynT(const Lookup2DRuntime_& rt,
-                                     TableSub_* tableSub,
-                                     Xbyak::Label* sameBody,
-                                     Xbyak::Label* diffBody,
-                                     Xbyak::Label* zeroRet,
-                                     int revFrame) {
-                L(tableSub->revDynTLabel_);
-                vmovq(rdx, Xbyak::Xmm(2));
-                EmitZeroAdjFastExit(zeroRet);
-                EmitLookup2DRevSaveFrame(revFrame);
-                vmovq(Xbyak::Xmm(2), rdx);
-                EmitResolveTimeBracketInline(rt, Xbyak::Xmm(2));
-                if (rt.cols_ > 1) {
-                    test(r10d, r10d);
-                    jnz(*sameBody, T_NEAR);
-                    jmp(*diffBody, T_NEAR);
+            void EmitLookup2DRevSingleSub(
+                const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub, bool needSame, Xbyak::Label* zeroRet, int revFrame) {
+                Xbyak::Label bodyLbl;
+                if (tableSub->usedRevDynT_) {
+                    L(tableSub->revDynTLabel_);
+                    vmovq(rdx, Xbyak::Xmm(2));
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    vmovq(Xbyak::Xmm(2), rdx);
+                    EmitResolveTimeBracketInline(rt, Xbyak::Xmm(2));
+                    if (tableSub->usedRevSame_)
+                        jmp(bodyLbl, T_NEAR);
+                }
+                if (needSame) {
+                    if (tableSub->usedRevSame_) {
+                        L(tableSub->revSameLabel_);
+                        EmitZeroAdjFastExit(zeroRet);
+                        EmitLookup2DRevSaveFrame(revFrame);
+                    }
+                    L(bodyLbl);
+                    EmitLookup2DRevCore<LookupColMode_::SameOnly>(rt, revFrame, *tableSub, useFindSub);
                 } else {
-                    jmp(*sameBody, T_NEAR);
+                    L(tableSub->revDiffLabel_);
+                    EmitZeroAdjFastExit(zeroRet);
+                    EmitLookup2DRevSaveFrame(revFrame);
+                    EmitLookup2DRevCore<LookupColMode_::DiffOnly>(rt, revFrame, *tableSub, useFindSub);
                 }
             }
 
-            void EmitLookup2DRevSub(const Lookup2DRuntime_& rt, TableSub_* tableSub) {
-                if (!tableSub->usedRevSame_ && !tableSub->usedRevDiff_ && !tableSub->usedRevDynT_)
-                    return;
-                constexpr int revFrame = 5 * PB + 16;
-                Xbyak::Label sameBody, diffBody, zeroRet;
-                if (tableSub->usedRevDynT_)
-                    EmitLookup2DRevDynT(rt, tableSub, &sameBody, &diffBody, &zeroRet, revFrame);
-                EmitLookup2DRevEntry<true>(
-                    rt, tableSub->usedRevSame_, tableSub->usedRevDynT_, &tableSub->revSameLabel_, &sameBody, &zeroRet, revFrame);
-                if (rt.cols_ > 1)
-                    EmitLookup2DRevEntry<false>(
-                        rt, tableSub->usedRevDiff_, tableSub->usedRevDynT_, &tableSub->revDiffLabel_, &diffBody, &zeroRet, revFrame);
+            void EmitLookup2DRevSub(const Lookup2DRuntime_& rt, TableSub_* tableSub, bool useFindSub) {
+                constexpr int revFrame = 7 * PB + 16;
+                const bool needSame = tableSub->usedRevSame_ || tableSub->usedRevDynT_;
+                const bool needDiff = rt.cols_ > 1 && (tableSub->usedRevDiff_ || tableSub->usedRevDynT_);
+                Xbyak::Label zeroRet;
+                if (needSame && needDiff)
+                    EmitLookup2DRevRuntimeSub(rt, tableSub, useFindSub, &zeroRet, revFrame);
+                else
+                    EmitLookup2DRevSingleSub(rt, tableSub, useFindSub, needSame, &zeroRet, revFrame);
                 L(zeroRet);
                 vxorpd(V(1), V(1), V(1));
+                ret();
+            }
+
+            void EmitLookup2DFindLowerSub(const Lookup2DRuntime_& rt, TableSub_* tableSub) {
+                L(tableSub->findLowerLabel_);
+                const bool needsScratch = !rt.uniformX_ && rt.rows_ > 24;
+                if (needsScratch)
+                    sub(rsp, 16);
+                EmitFindLowerAndWeightVec(rt, 0, static_cast<std::int32_t>(rt.cols_ * PACK_BYTES));
+                if (needsScratch)
+                    add(rsp, 16);
                 ret();
             }
 
@@ -5283,9 +5792,15 @@ namespace Dal::AAD::Jit {
                 for (size_t i = 0; i < lookupTables_.size(); ++i) {
                     const auto& rt = lookupTables_[i];
                     auto& tableSub = tableSubs_[i];
-                    EmitLookup2DFwdSub(rt, &tableSub);
-                    if (!forwardOnly_)
-                        EmitLookup2DRevSub(rt, &tableSub);
+                    const bool usedFwd = tableSub.UsedFwd();
+                    const bool usedRev = !forwardOnly_ && tableSub.UsedRev();
+                    const bool useFindSub = rt.rows_ > 2 && usedFwd && usedRev;
+                    if (useFindSub)
+                        EmitLookup2DFindLowerSub(rt, &tableSub);
+                    if (usedFwd)
+                        EmitLookup2DFwdSub(rt, &tableSub, useFindSub);
+                    if (usedRev)
+                        EmitLookup2DRevSub(rt, &tableSub, useFindSub);
                 }
             }
 
@@ -5350,7 +5865,7 @@ namespace Dal::AAD::Jit {
                               "JIT direct step input offset limit");
                     }
                     loopMode_ = {true,          lb.invariants_,    lb.stepInputs_,    lb.carries_,        lb.stepParams_,
-                                 lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_,  bodyTableOffset_[b], cb.directStepIn_};
+                                 lb.stepNormals_, lb.body_.Inputs(), lb.body_.active_,  &bodyTableMap_[b], cb.directStepIn_};
                     EmitLoopForwardBody(lb, bodyPlans[b], &cb);
                     if (!forwardOnly_) {
                         EmitLoopReverseBody(lb, bodyPlans[b], &cb);

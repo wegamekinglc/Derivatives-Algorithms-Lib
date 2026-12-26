@@ -2499,3 +2499,153 @@ TEST(JitRecordTest, TestAvx512EmbeddedBroadcastCodegenAndParity) {
     if (Jit::Avx512Available())
         ASSERT_NO_FATAL_FAILURE(VerifyAvx512BroadcastEightLaneParity(k512));
 }
+
+namespace {
+    bool ContainsEvexOpcode(const std::uint8_t* code, size_t size, std::uint8_t opcode) {
+        for (size_t i = 0; code && i + 4 < size; ++i)
+            if (code[i] == 0x62 && (code[i + 1] & 0x03) == 0x02 && code[i + 4] == opcode)
+                return true;
+        return false;
+    }
+
+    std::vector<double> MakeGridValues(const std::vector<double>& xs, const std::vector<double>& ts) {
+        std::vector<double> vals(xs.size() * ts.size());
+        const double invScale = 1.0 / std::max(1.0, std::abs(xs.back() - xs.front()));
+        for (size_t r = 0; r < xs.size(); ++r) {
+            const double u = (xs[r] - xs.front()) * invScale;
+            for (size_t c = 0; c < ts.size(); ++c)
+                vals[r * ts.size() + c] = 0.3 + 0.25 * u + 0.15 * u * u + 0.1 * ts[c];
+        }
+        return vals;
+    }
+
+    void CheckLookup2DRegimeParity(const std::vector<double>& xs,
+                                   const std::vector<double>& ts,
+                                   const std::array<double, 4>& probes,
+                                   double tVal) {
+        const auto vals = MakeGridValues(xs, ts);
+        ASSERT_NO_FATAL_FAILURE(VerifyLookup2DProbe(xs, ts, vals, probes, tVal));
+    }
+} // namespace
+
+TEST(JitRecordTest, TestVectorizedLookup2DAllRegimesAndAvx512GatherScatter) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> ts{0.0, 0.5, 1.5};
+
+    // 1. Exact uniform grid hitting exact interior knots, +/-1e-13 near-knot boundaries, and clamps.
+    std::vector<double> u15(15);
+    for (size_t i = 0; i < 15; ++i)
+        u15[i] = 50.0 + (130.0 * static_cast<double>(i)) / 14.0;
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(u15, ts, {u15[0] - 5.0, u15[3], u15[7] - 1e-13, u15[14] + 5.0}, 0.25));
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(u15, ts, {u15[3] + 1e-13, u15[10], u15[14], u15[0]}, 0.5));
+
+    // 2. Near-uniform grid (within 1e-11, outside 1e-13 strict tolerance -> EmitFindLowerUniformVec path).
+    auto nearU = u15;
+    nearU[5] += 1e-12;
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(nearU, ts, {nearU[0], nearU[5], nearU[5] - 1e-13, nearU[14]}, 0.8));
+
+    // 3. Non-uniform medium (rows=15 <= 24 -> ScanVec) and large (rows=40 > 24 -> Binary) grids.
+    std::vector<double> nu15(15), nu40(40);
+    for (size_t i = 0; i < 15; ++i) {
+        const double u = static_cast<double>(i) / 14.0;
+        nu15[i] = -1.0 + 2.0 * (0.5 * u + 0.5 * u * u);
+    }
+    for (size_t i = 0; i < 40; ++i) {
+        const double u = static_cast<double>(i) / 39.0;
+        nu40[i] = -2.0 + 4.0 * (0.45 * u + 0.55 * u * u);
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(nu15, ts, {-1.5, nu15[4], 0.15, 1.5}, 0.75));
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(nu40, ts, {-2.5, nu40[12], 0.37, 2.5}, 0.75));
+
+    // 4. Two-row aligned fast path and AVX-512 EVEX vgatherdpd (0x92) / vscatterdpd (0xA2) codegen.
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity({-0.5, 0.5}, ts, {-1.0, -0.1, 0.4, 1.2}, 0.9));
+    Jit::Graph_ g512{1 + u15.size() * ts.size(), 1};
+    const size_t tid = Jit::AddTable2D(&g512, {1, u15.size(), ts.size(), u15, ts});
+    g512.root_ = Jit::Lookup2D(g512.Input(0) + g512.Input(1 + u15.size() * ts.size()), g512.Literal(0.25), tid).slot_;
+    const auto k512 = Jit::Compile(g512, Jit::Isa_::AVX512, false);
+    ASSERT_TRUE(ContainsEvexOpcode(k512.codeBegin_, k512.codeBytes_, 0x92));
+    ASSERT_TRUE(ContainsEvexOpcode(k512.codeBegin_, k512.codeBytes_, 0xA2));
+}
+
+namespace {
+    Jit::Graph_ BuildStepInputAndLookupLoopForTangent(size_t steps) {
+        const std::vector<double> xs{-1.0, 0.0, 1.0};
+        const std::vector<double> ts{0.0, 1.0};
+        // Active inputs: 0=x0, 1=scale, 2..7 = 3x2 Lookup2D knots.
+        Jit::Graph_ g{8, steps};
+        const auto x0 = g.Input(0), scale = g.Input(1);
+        const Jit::Table2D_ tbl{2U, 3U, 2U, xs, ts};
+        Jit::Graph_ bg{3, 2};
+        const size_t bTid = Jit::AddTable2D(&bg, tbl);
+        const auto bScale = bg.Input(0), bCoeff = bg.Input(1), bState = bg.Input(2);
+        const auto bT = bg.Input(3), bZ = bg.Input(4);
+        const auto lu = Jit::Lookup2D(bState, bT, bTid);
+        const auto next = bState * (bg.Literal(1.0) + bCoeff * bg.Literal(0.05)) + lu * bScale * (bg.Literal(0.08) + bg.Literal(0.03) * bZ);
+        bg.AddOutput(next.slot_);
+        const size_t bodyId = Jit::AddLoopBody(&g, {1U, 1U, 1U, 1U, std::move(bg), 1U});
+        std::vector<double> stepT;
+        std::vector<size_t> stepIns;
+        for (size_t s = 0; s < steps; ++s) {
+            stepT.push_back(static_cast<double>(s) / static_cast<double>(steps));
+            stepIns.push_back((scale * scale * g.Literal(1.0 + 0.1 * static_cast<double>(s)) + x0 * g.Literal(0.2)).slot_);
+        }
+        const auto outs = Jit::AddLoop(&g, {bodyId, steps, 0U, {scale.slot_}, {x0.slot_}, std::move(stepT), {}, std::move(stepIns)});
+        g.root_ = (outs[0] * outs[0]).slot_;
+        return g;
+    }
+
+    double EvalStepLookupPrimal(const Jit::Kernel_& k, const std::vector<double>& in, const std::vector<double>& zs) {
+        std::vector<Jit::Pack_> sp(k.workspacePacks_);
+        for (size_t i = 0; i < in.size(); ++i)
+            sp[i].fill(in[i]);
+        for (size_t s = 0; s < zs.size(); ++s)
+            sp[in.size() + s].fill(zs[s]);
+        k.Prepare(sp.data());
+        k.Forward(sp.data());
+        return sp[k.payoff_][0];
+    }
+} // namespace
+
+TEST(JitRecordTest, TestBuildTangentGraphLoopStepInputsAndLookup2DMatchesFiniteDiffHessian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 8;
+    const auto primal = BuildStepInputAndLookupLoopForTangent(STEPS);
+    const std::vector<size_t> cols{0U, 1U, 4U, 5U};
+    const auto tanGraph = Jit::BuildTangentGraph(primal, cols);
+    const auto kPrimal = Jit::CompileForward(primal);
+    const auto kTan = Jit::Compile(tanGraph);
+
+    const std::vector<double> in{0.18, 0.75, 0.9, 1.0, 1.15, 1.25, 1.35, 1.5};
+    std::vector<double> zs(STEPS);
+    for (size_t s = 0; s < STEPS; ++s)
+        zs[s] = 0.4 * std::sin(0.5 * static_cast<double>(s + 1));
+
+    std::vector<Jit::Pack_> sp(kTan.workspacePacks_);
+    for (size_t i = 0; i < in.size(); ++i)
+        sp[i].fill(in[i]);
+    for (size_t s = 0; s < STEPS; ++s)
+        sp[in.size() + s].fill(zs[s]);
+    kTan.Prepare(sp.data());
+    kTan.Forward(sp.data());
+
+    const double h = 1e-5;
+    for (size_t d = 0; d < cols.size(); ++d) {
+        const size_t col = cols[d];
+        kTan.ClearAdjoints(sp.data());
+        kTan.ClearSeeds(sp.data());
+        sp[kTan.outputSeeds_[1 + d]].fill(1.0);
+        kTan.Reverse(sp.data());
+        const double jitDiag = sp[kTan.primalPacks_ + col][0];
+
+        auto inP = in, inM = in;
+        inP[col] += h;
+        inM[col] -= h;
+        const double f0 = EvalStepLookupPrimal(kPrimal, in, zs);
+        const double fP = EvalStepLookupPrimal(kPrimal, inP, zs);
+        const double fM = EvalStepLookupPrimal(kPrimal, inM, zs);
+        const double fdDiag = (fP - 2.0 * f0 + fM) / (h * h);
+        ASSERT_NEAR(jitDiag, fdDiag, std::max(1e-5, 1e-4 * std::abs(fdDiag))) << "col=" << col;
+    }
+}
