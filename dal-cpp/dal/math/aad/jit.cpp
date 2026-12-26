@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -267,9 +268,21 @@ namespace Dal::AAD::Jit {
             size_t libmExpOffset_ = 0;
             size_t libmLogOffset_ = 0;
             size_t libmPowOffset_ = 0;
-            Xbyak::Label expLabel_;
-            Xbyak::Label logLabel_;
             Xbyak::Label ncdfLabel_;
+
+            [[nodiscard]] std::uintptr_t Base() const { return reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>()); }
+
+            static std::uintptr_t ElementaryAddress(Op_ op, bool compared) {
+                static const VectorMathStubs_ stubs{&VectorMathStubs_::EmitExp, &VectorMathStubs_::EmitLog};
+                if (op == Op_::EXP)
+                    return stubs.Base() + (compared ? stubs.libmExpOffset_ : stubs.expOffset_);
+                return stubs.Base() + (compared ? stubs.libmLogOffset_ : stubs.logOffset_);
+            }
+
+            void CallElementary(Op_ op) {
+                mov(rax, ElementaryAddress(op, false));
+                call(rax);
+            }
 
             void EmitVec(Xbyak::Label* label, std::uint64_t bits) {
                 align(static_cast<int>(PACK_BYTES));
@@ -418,7 +431,6 @@ namespace Dal::AAD::Jit {
             void EmitExp(bool fma) {
                 align(32);
                 expOffset_ = getSize();
-                L(expLabel_);
                 endbr64();
                 if (!fma) {
                     libmExpOffset_ = expOffset_;
@@ -486,7 +498,6 @@ namespace Dal::AAD::Jit {
             void EmitLog(bool fma) {
                 align(32);
                 logOffset_ = getSize();
-                L(logLabel_);
                 endbr64();
                 if (!fma) {
                     libmLogOffset_ = logOffset_;
@@ -589,14 +600,14 @@ namespace Dal::AAD::Jit {
                 vandpd(V(1), V(0), ptr[rip + cAbsMask]);
                 EmitJumpIfNotAllCmp(V(1), ptr[rip + cMax], _CMP_LE_OQ, V(2), slow);
 
-                // On entry rsp % 16 == 8; reserve 2*PACK_BYTES + 8B (16B aligned) for x and z across call(expLabel_).
+                // Save x and z in a 16-byte aligned frame across the exponential call.
                 constexpr int frameBytes = static_cast<int>(2 * PACK_BYTES + 8);
                 sub(rsp, frameBytes);
                 vmovupd(ptr[rsp], V(0));
                 vmovupd(ptr[rsp + static_cast<int>(PACK_BYTES)], V(1));
                 vmulpd(V(0), V(1), V(1));
                 vmulpd(V(0), V(0), ptr[rip + cNegHalf]);
-                call(expLabel_);
+                CallElementary(Op_::EXP);
 
                 vmovupd(V(4), ptr[rsp + static_cast<int>(PACK_BYTES)]);
                 vmovapd(V(1), ptr[rip + p6]);
@@ -681,7 +692,7 @@ namespace Dal::AAD::Jit {
                 vmovupd(ptr[rsp], V(2));
                 vmulpd(V(0), V(0), V(0));
                 vmulpd(V(0), V(0), ptr[rip + cNegHalf]);
-                call(expLabel_);
+                CallElementary(Op_::EXP);
                 vmulpd(V(0), V(0), ptr[rip + cInvSqrt2Pi]);
                 vmovupd(V(2), ptr[rsp]);
                 vandpd(V(0), V(0), V(2));
@@ -757,10 +768,10 @@ namespace Dal::AAD::Jit {
                 constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
                 sub(rsp, frameBytes);
                 vmovupd(ptr[rsp], V(1));
-                call(logLabel_);
+                CallElementary(Op_::LOG);
                 vmovupd(V(1), ptr[rsp]);
                 vmulpd(V(0), V(0), V(1));
-                call(expLabel_);
+                CallElementary(Op_::EXP);
                 add(rsp, frameBytes);
                 ret();
 
@@ -774,15 +785,14 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitDualSlowFallback(Op_ op) {
-                const Xbyak::Label& target = op == Op_::EXP ? expLabel_ : logLabel_;
                 constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
                 sub(rsp, frameBytes);
                 vmovupd(ptr[rsp], V(1));
-                call(target);
+                CallElementary(op);
                 vmovupd(V(1), ptr[rsp]);
                 vmovupd(ptr[rsp], V(0));
                 vmovapd(V(0), V(1));
-                call(target);
+                CallElementary(op);
                 vmovapd(V(1), V(0));
                 vmovupd(V(0), ptr[rsp]);
                 add(rsp, frameBytes);
@@ -1030,28 +1040,18 @@ namespace Dal::AAD::Jit {
                 EmitVecDouble(&c19, 2.0 / 19.0);
             }
 
-        public:
-            VectorMathStubs_() : CodeGenerator(AVX512_ ? 49152 : 24576, Xbyak::DontSetProtectRWE) {
-                const bool fma = AVX512_ ? true : HasFma();
-                EmitExp(fma);
-                EmitLog(fma);
-                EmitNcdf(fma);
-                EmitNpdf(fma);
-                EmitErfc(fma);
-                EmitPow(fma);
-                EmitExp2(fma);
-                EmitLog2(fma);
-                ready();
-                setProtectModeRE();
+            using Emitter_ = void (VectorMathStubs_::*)(bool);
+
+            explicit VectorMathStubs_(std::initializer_list<Emitter_> emitters) : CodeGenerator(4096, Xbyak::AutoGrow) {
+                const bool fma = AVX512_ || HasFma();
+                for (const auto emit : emitters)
+                    (this->*emit)(fma);
+                readyRE();
             }
 
-            [[nodiscard]] std::uintptr_t Address(Op_ op, bool compared) const {
-                const auto base = reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>());
+            [[nodiscard]] std::uintptr_t SpecialAddress(Op_ op, bool compared) const {
+                const auto base = Base();
                 switch (op) {
-                case Op_::EXP:
-                    return base + (compared ? libmExpOffset_ : expOffset_);
-                case Op_::LOG:
-                    return base + (compared ? libmLogOffset_ : logOffset_);
                 case Op_::NCDF:
                     return base + ncdfOffset_;
                 case Op_::NPDF:
@@ -1065,25 +1065,24 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            [[nodiscard]] std::uintptr_t DualAddress(Op_ op) const {
-                const auto base = reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>());
+        public:
+            static std::uintptr_t Address(Op_ op, bool compared) {
+                if (op == Op_::EXP || op == Op_::LOG)
+                    return ElementaryAddress(op, compared);
+                static const VectorMathStubs_ other{&VectorMathStubs_::EmitNcdf, &VectorMathStubs_::EmitNpdf, &VectorMathStubs_::EmitErfc,
+                                                    &VectorMathStubs_::EmitPow};
+                return other.SpecialAddress(op, compared);
+            }
+
+            static std::uintptr_t DualAddress(Op_ op) {
+                static const VectorMathStubs_ dual{&VectorMathStubs_::EmitExp2, &VectorMathStubs_::EmitLog2};
                 if (op == Op_::EXP)
-                    return base + exp2Offset_;
+                    return dual.Base() + dual.exp2Offset_;
                 if (op == Op_::LOG)
-                    return base + log2Offset_;
+                    return dual.Base() + dual.log2Offset_;
                 throw Unsupported_{"Unsupported dual JIT math stub"};
             }
         };
-
-        template <bool AVX512_> std::uintptr_t FastMathAddress(Op_ op, bool compared = false) {
-            static const VectorMathStubs_<AVX512_> stubs;
-            return stubs.Address(op, compared);
-        }
-
-        template <bool AVX512_> std::uintptr_t FastMathDualAddress(Op_ op) {
-            static const VectorMathStubs_<AVX512_> stubs;
-            return stubs.DualAddress(op);
-        }
 
         double FoldArithmetic(Op_ op, double lv, double rv) {
             switch (op) {
@@ -3252,7 +3251,7 @@ namespace Dal::AAD::Jit {
                     if (binary)
                         LoadOperandInto(V(1), node.right_, g, plan, NO_OPERAND, streamNormals);
                 }
-                mov(rax, FastMathAddress<AVX512_>(node.op_, plan.compared_.Contains(output)));
+                mov(rax, VectorMathStubs_<AVX512_>::Address(node.op_, plan.compared_.Contains(output)));
                 call(rax);
                 if (toFReg)
                     vmovapd(dst, V(0));
@@ -3713,7 +3712,7 @@ namespace Dal::AAD::Jit {
                 vmovupd(ptr[rsp + 3 * pb], V(5));
                 if (input != V(0))
                     vmovapd(V(0), input);
-                mov(rax, FastMathAddress<AVX512_>(op));
+                mov(rax, VectorMathStubs_<AVX512_>::Address(op, false));
                 call(rax);
                 if (result != V(0))
                     vmovapd(result, V(0));
@@ -6932,7 +6931,7 @@ namespace Dal::AAD::Jit {
                 LoadOperandInto(V(0), node.left_, graph, plan, NO_OPERAND, true);
                 dual_.SetPackB();
                 LoadOperandInto(V(1), node.left_, graph, plan, NO_OPERAND, true);
-                mov(rax, FastMathDualAddress<AVX512_>(node.op_));
+                mov(rax, VectorMathStubs_<AVX512_>::DualAddress(node.op_));
                 call(rax);
                 dual_.SetPackA();
                 if (plan.freg_[output] != Primals_::NO_REG)
