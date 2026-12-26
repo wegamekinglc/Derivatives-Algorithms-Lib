@@ -942,7 +942,7 @@ namespace Dal::Script {
 
         bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
             const auto& simulation = ctx.prepared_.Simulation();
-            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive())
+            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_)
                 return false;
             if (!simulation.enableAad_ && simulation.lsmcRqmcReplicates_)
                 return false;
