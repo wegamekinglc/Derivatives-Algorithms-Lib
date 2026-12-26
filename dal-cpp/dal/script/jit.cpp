@@ -4,6 +4,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <map>
+#include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -212,6 +216,7 @@ namespace Dal::Script {
                 std::vector<Sample_> samples_;
                 std::vector<double> passiveValues_;
                 std::unordered_map<std::uint64_t, Scalar_> passiveMap_;
+                const Vector_<>* forwardConsts_ = nullptr;
                 PullbackKind_ pullback_ = PullbackKind_::NONE;
                 Vector_<> directInputs_;
 
@@ -637,6 +642,8 @@ namespace Dal::Script {
                 const std::vector<VecReduceMode_>* vecModes_ = nullptr;
                 size_t obsCursor_ = 0;
                 bool secondOrder_ = false;
+                using BranchKey_ = std::tuple<Op_, size_t, size_t, size_t>;
+                std::optional<std::map<BranchKey_, Scalar_>> branchValues_ = std::nullopt;
 
                 Scalar_ SampleObservation(size_t sampleId, size_t outputId) const {
                     const auto& sample = path_->samples_.at(sampleId);
@@ -689,13 +696,22 @@ namespace Dal::Script {
                         features_.push_back(ResolveFeature(def, state));
                 }
 
-                void MergeHardBranchVars(Scalar_ cond, const State_& yes, State_* state) const {
-                    Admit(yes.vecCount_ == state->vecCount_ && yes.vectors_.size() == state->vectors_.size(), "Conditional JIT vector append");
-                    for (size_t v = 0; v < yes.vectors_.size(); ++v)
-                        Admit(yes.vectors_[v].size() == state->vectors_[v].size(), "Conditional JIT vector append");
-                    for (size_t k = 0; k < state->vars_.size(); ++k)
-                        if (yes.vars_[k].slot_ != state->vars_[k].slot_)
-                            state->vars_[k] = Select(cond, yes.vars_[k], state->vars_[k]);
+                Scalar_ BranchValue(Op_ op, Scalar_ left, Scalar_ right, Scalar_ third = {nullptr, NO_OPERAND}) {
+                    const auto emit = [&] { return op == Op_::SELECT ? Select(left, right, third) : Binary(op, left, right); };
+                    if (!branchValues_)
+                        return emit();
+                    const auto [it, inserted] = branchValues_->try_emplace({op, left.slot_, right.slot_, third.slot_});
+                    if (inserted)
+                        it->second = emit();
+                    return it->second;
+                }
+
+                void MergeHardBranchValues(Scalar_ cond, const Values_& yes, size_t first, Values_* values) {
+                    for (size_t k = first; k < values->size(); ++k) {
+                        auto& value = (*values)[k];
+                        if (yes[k].slot_ != value.slot_)
+                            value = BranchValue(Op_::SELECT, cond, yes[k], value);
+                    }
                 }
 
                 size_t HardBranch(size_t pc, bool hasElse, State_* state, size_t depth) {
@@ -705,32 +721,41 @@ namespace Dal::Script {
                     const size_t end = hasElse ? static_cast<size_t>(ops_[pc + 2]) : middle;
                     const size_t bodyStart = pc + (hasElse ? 3U : 2U);
                     Admit(bodyStart <= middle && middle <= end && end <= ops_.size(), "Unsupported branch layout");
+                    // Both arms share the incoming prefix. Only entries appended in this branch need selection.
+                    std::vector<size_t> prefixSizes(state->vectors_.size());
+                    for (size_t v = 0; v < prefixSizes.size(); ++v)
+                        prefixSizes[v] = state->vectors_[v].size();
                     auto yes = *state;
                     Lower(bodyStart, middle, &yes, depth + 1);
                     if (hasElse)
                         Lower(middle, end, state, depth + 1);
-                    MergeHardBranchVars(cond, yes, state);
+                    Admit(yes.vecCount_ == state->vecCount_ && yes.vectors_.size() == state->vectors_.size(), "Conditional JIT vector append");
+                    for (size_t v = 0; v < yes.vectors_.size(); ++v) {
+                        Admit(yes.vectors_[v].size() == state->vectors_[v].size(), "Conditional JIT vector append");
+                        MergeHardBranchValues(cond, yes.vectors_[v], prefixSizes[v], &state->vectors_[v]);
+                    }
+                    MergeHardBranchValues(cond, yes.vars_, 0, &state->vars_);
                     return end;
                 }
 
-                bool HardCompare(int op, State_* state) const {
+                bool HardCompare(int op, State_* state) {
                     auto& bstack = state->boolStack_;
                     if (op == Equal)
-                        bstack.push_back(CmpEq(state->Pop(), zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_EQ, state->Pop(), zero_));
                     else if (op == Sup)
-                        bstack.push_back(CmpGt(state->Pop(), zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_GT, state->Pop(), zero_));
                     else if (op == SupEqual)
-                        bstack.push_back(CmpGe(state->Pop(), zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_GE, state->Pop(), zero_));
                     else if (op == True)
-                        bstack.push_back(CmpEq(zero_, zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_EQ, zero_, zero_));
                     else if (op == False)
-                        bstack.push_back(CmpNe(zero_, zero_));
+                        bstack.push_back(BranchValue(Op_::CMP_NE, zero_, zero_));
                     else
                         return false;
                     return true;
                 }
 
-                bool HardCondition(int op, State_* state) const {
+                bool HardCondition(int op, State_* state) {
                     if (HardCompare(op, state))
                         return true;
                     auto& bstack = state->boolStack_;
@@ -779,6 +804,12 @@ namespace Dal::Script {
                     int Next() {
                         Admit(pc_ < end_, "Truncated JIT instruction");
                         return event_.ops_[pc_++];
+                    }
+                    bool BeforeHardCompare() const {
+                        if (pc_ >= end_)
+                            return false;
+                        const int next = event_.ops_[pc_];
+                        return next == Equal || next == Sup || next == SupEqual;
                     }
                     double Scalar() { return event_.constants_[Next()]; }
                     Scalar_ LiteralAt(int idx) {
@@ -881,6 +912,51 @@ namespace Dal::Script {
                     return false;
                 }
 
+                // Find the first true (>=) or last false (>) log spot for the rounded scalar exp.
+                // Close to one, many adjacent inputs can map to the same price. Bound the search
+                // and keep the original comparison unless two adjacent doubles bracket the change.
+                static std::optional<double> LogBarrier(double level, bool inclusive) {
+                    if (!(level > 0.0) || !std::isnormal(level))
+                        return std::nullopt;
+                    const auto hit = [&](double x) { return inclusive ? std::exp(x) >= level : std::exp(x) > level; };
+                    double x = std::log(level);
+                    const bool above = hit(x);
+                    const double infinity = std::numeric_limits<double>::infinity();
+                    for (int i = 0; i < 8; ++i) {
+                        const double next = std::nextafter(x, above ? -infinity : infinity);
+                        if (hit(next) != above)
+                            return above == inclusive ? x : next;
+                        x = next;
+                    }
+                    return std::nullopt;
+                }
+
+                void LowerSpotBarrier(int op, const Cursor_& cursor, Scalar_* left, Scalar_* right) {
+                    auto& graph = path_->graph_;
+                    const auto* consts = path_->forwardConsts_;
+                    const int cmp = ops_[cursor.pc_];
+                    if (!consts || cmp == Equal || sample_.spots_.empty() || left->slot_ != sample_.spots_[0].slot_ || left->slot_ < graph.Inputs())
+                        return;
+                    const auto& spot = graph.nodes_[left->slot_ - graph.Inputs()];
+                    if (spot.op_ != Op_::EXP)
+                        return;
+                    double level;
+                    if (op == SubConst) {
+                        // A varying loop column can differ across steps and calls to a shared body.
+                        if (paramLiterals_ && right->slot_ >= graph.active_)
+                            return;
+                        level = constants_[ops_[cursor.pc_ - 1]];
+                    } else if (op == Sub && right->slot_ >= constBase_ && right->slot_ - constBase_ < consts->size()) {
+                        level = (*consts)[right->slot_ - constBase_];
+                    } else {
+                        return;
+                    }
+                    if (const auto barrier = LogBarrier(level, cmp == SupEqual)) {
+                        *left = {&graph, spot.left_};
+                        *right = paramLiterals_ ? graph.Literal(*barrier) : path_->PassiveLiteral(*barrier);
+                    }
+                }
+
                 bool Arithmetic(int op, Cursor_* cursor, State_* state) {
                     auto& stack = state->stack_;
                     switch (op) {
@@ -892,12 +968,21 @@ namespace Dal::Script {
                     case AddConst:
                         stack.back() = stack.back() + cursor->Literal();
                         return true;
+                    case Sub:
                     case SubConst:
-                        stack.back() = stack.back() - cursor->Literal();
+                    case ConstSub: {
+                        const auto other = op == Sub ? state->Pop() : cursor->Literal();
+                        auto& value = stack.back();
+                        auto left = op == ConstSub ? other : value;
+                        auto right = op == ConstSub ? value : other;
+                        if (cursor->BeforeHardCompare()) {
+                            LowerSpotBarrier(op, *cursor, &left, &right);
+                            value = BranchValue(Op_::SUB, left, right);
+                        } else {
+                            value = left - right;
+                        }
                         return true;
-                    case ConstSub:
-                        stack.back() = cursor->Literal() - stack.back();
-                        return true;
+                    }
                     case MultiConst:
                         stack.back() = stack.back() * cursor->Literal();
                         return true;
@@ -986,8 +1071,6 @@ namespace Dal::Script {
                     switch (op) {
                     case Add:
                         return Op_::ADD;
-                    case Sub:
-                        return Op_::SUB;
                     case Div:
                         return Op_::DIV;
                     case Min2:
@@ -1012,7 +1095,8 @@ namespace Dal::Script {
                         a = ApplyExtremum(a, b, kind == Op_::MAX);
                         return;
                     }
-                    a = Binary(kind, a, b);
+                    // Repeated branch operands must share a slot before their appends are merged and the graph is simplified.
+                    a = BranchValue(kind, a, b);
                     if (kind == Op_::POW)
                         path_->graph_.guards_.spots_.push_back(a.slot_);
                 }
@@ -1106,6 +1190,9 @@ namespace Dal::Script {
                 }
 
                 void Lower(size_t pc, size_t end, State_* state, size_t depth = 0) {
+                    // Reuse branch expressions only within one forward event. Reverse recordings need their original active nodes.
+                    if (depth == 0 && !state->vectors_.empty() && !exercise_ && !secondOrder_ && (!prepared_ || !prepared_->Simulation().enableAad_))
+                        branchValues_.emplace();
                     Cursor_ cursor{*this, pc, end};
                     while (cursor.pc_ < end) {
                         const int op = cursor.Next();
@@ -2050,6 +2137,7 @@ namespace Dal::Script {
                 size_t constBase_;
                 Scalar_ rate_;
                 bool secondOrder_ = false;
+                const Vector_<>* forwardConsts_ = nullptr;
             };
 
             State_ InitLoopBodyState(Graph_* bg, size_t nInv, size_t nVars, Scalar_ zero, const EquityLoopCtx_& ctx) {
@@ -2083,6 +2171,7 @@ namespace Dal::Script {
                 const size_t nCarry = ctx.assets_ + nVars + ctx.scalarVecIds_.size();
                 const size_t nParam = layout.paramCount_;
                 Path_ bodyPath(Graph_{nInv + nCarry, nParam + ctx.assets_});
+                bodyPath.forwardConsts_ = ctx.forwardConsts_;
                 auto& bg = bodyPath.graph_;
                 const auto zero = bg.Literal(0.0), one = bg.Literal(1.0);
                 const auto rate = bg.Input(0);
@@ -2337,7 +2426,8 @@ namespace Dal::Script {
                                                         const ModelData_& data,
                                                         const ScriptCompiled_& program,
                                                         const AADBatchSettings_& settings,
-                                                        bool secondOrder = false) {
+                                                        bool secondOrder = false,
+                                                        const Vector_<>* forwardConsts = nullptr) {
                 const auto* correlated = dynamic_cast<const CorrelatedBSModelData_*>(&data);
                 bool single = false;
                 if (!IsSupportedEquityLoopModel(model, correlated, &single) || !CheckOneToOneEventTimeline(prepared, program))
@@ -2350,6 +2440,7 @@ namespace Dal::Script {
                 Admit(settings.nParams_ == 3 * assets + 1 && settings.nParams_ + settings.nConstVars_ + model.SimDim() <= MAX_SLOTS,
                       "Unsupported JIT dimensions");
                 Path_ path(Graph_{settings.nParams_ + settings.nConstVars_, model.SimDim()});
+                path.forwardConsts_ = forwardConsts;
                 path.samples_.resize(infos.size());
                 const auto rate = path.graph_.Input(single ? 2 : 3 * assets);
                 auto equity = path.EquityInputs(assets, single, rate);
@@ -2358,7 +2449,7 @@ namespace Dal::Script {
                 auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
                 const EquityLoopCtx_ ctx{&prepared,    correlated, &program, settings, vecModes,
                                          scalarVecIds, lower,      single,   assets,   path.graph_.active_ - settings.nConstVars_,
-                                         rate,         secondOrder};
+                                         rate,         secondOrder, forwardConsts};
                 LowerEquityLoopSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &equity, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                 return path;
@@ -5949,9 +6040,10 @@ namespace Dal::Script {
                 auto inputs = BindCoefficients(rates, times.size());
                 std::optional<Path_> path;
                 if (!rates && prepared && data)
-                    path = TryBuildEquityLoopPath(product, *prepared, model, *data, *program, settings);
+                    path = TryBuildEquityLoopPath(product, *prepared, model, *data, *program, settings, false, &product.ConstVarValues());
                 if (!path) {
                     path.emplace(prepared, times, settings, model, data, rates, inputs, product.ConstVarValues());
+                    path->forwardConsts_ = &product.ConstVarValues();
                     Record(product, prepared, data, *program, settings, nullptr, &*path);
                 }
                 const auto& graph = path->graph_;
