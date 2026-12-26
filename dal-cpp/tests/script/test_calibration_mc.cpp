@@ -820,6 +820,14 @@ TEST(CalibrationMcTest, TestJitMatchesAadetAcrossPrimalAadRetainAffineAndRefresh
         return PrepareCalibrationMc(option, "Price", ctx, retainSettings).Evaluate(option, ctx, false);
     }();
     ASSERT_EQ(jitRetain.pathValues_, aadetRetain.pathValues_);
+    ASSERT_TRUE(aadetRetain.aad_.fallback_.empty());
+    ASSERT_FALSE(jitRetain.aad_.fallback_.empty());
+    ASSERT_FALSE(jitRetain.aad_.WholePath());
+    ASSERT_EQ(jitRetain.aad_.codeBytes_, 0U);
+    if (AAD::JitAvailable()) {
+        ASSERT_TRUE(jitFwd.aad_.WholePath());
+        ASSERT_TRUE(jitFwd.aad_.planReused_);
+    }
 
     auto aadSettings = fwdSettings;
     aadSettings.aad_ = true;
@@ -844,6 +852,14 @@ TEST(CalibrationMcTest, TestJitMatchesAadetAcrossPrimalAadRetainAffineAndRefresh
     }();
     if (AAD::JitAvailable())
         ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_EQ(aadetOpt.aad_.Backend(), "AADET");
+    if (AAD::JitAvailable()) {
+        ASSERT_TRUE(jitOpt.aad_.WholePath());
+        ASSERT_TRUE(jitOpt.aad_.planReused_);
+        ASSERT_EQ(jitOpt.aad_.compileSeconds_, 0.0);
+        ASSERT_GT(jitOpt.aad_.workspaceBytesPerWorker_, 0U);
+        ASSERT_FALSE(jitOpt.aad_.isa_.empty());
+    }
     ASSERT_NEAR(jitOpt.mean_, aadetOpt.mean_, 1e-12);
     ASSERT_NEAR(jitOpt.standardError_, aadetOpt.standardError_, 1e-12);
     ASSERT_GT(jitOpt.peakTapeNodes_, 0U);
@@ -858,10 +874,22 @@ TEST(CalibrationMcTest, TestJitMatchesAadetAcrossPrimalAadRetainAffineAndRefresh
         const AAD::EngineScope_ scope("AADET");
         return PrepareCalibrationMc(deposit, "ParRate", ctx, aadSettings).Evaluate(deposit, ctx, false);
     }();
+    Script::JitDiagnostics_ phases;
+    const Script::ScopedJitDiagnostics_ observe(&phases);
     const auto jitPar = [&] {
         const AAD::EngineScope_ scope("JIT");
         return PrepareCalibrationMc(deposit, "ParRate", ctx, aadSettings).Evaluate(deposit, ctx, false);
     }();
+    if (AAD::JitAvailable()) {
+        ASSERT_EQ(phases.size(), 4U);
+        ASSERT_EQ(phases[0].phase_, "CalibrationMC.Prepare");
+        ASSERT_EQ(phases[2].phase_, "CalibrationMC.Evaluate");
+        ASSERT_EQ(phases[3].phase_, "CalibrationMC.Evaluate");
+        ASSERT_TRUE(jitPar.aad_.planReused_);
+        ASSERT_EQ(jitPar.aad_.codeBytes_, phases[2].execution_.codeBytes_ + phases[3].execution_.codeBytes_);
+        ASSERT_EQ(jitPar.aad_.workspaceBytesPerWorker_,
+                  std::max(phases[2].execution_.workspaceBytesPerWorker_, phases[3].execution_.workspaceBytesPerWorker_));
+    }
     ASSERT_NEAR(jitPar.mean_, aadetPar.mean_, 1e-12);
     for (size_t j = 0; j < jitPar.gradient_.size(); ++j)
         ASSERT_NEAR(jitPar.gradient_[j], aadetPar.gradient_[j], 1e-11);

@@ -1047,28 +1047,37 @@ namespace Dal::Script {
                               SimResults_* result,
                               LsmcDiagnostics_* diagnostics) {
             const auto& simulation = run.prepared_.Simulation();
-            if (run.curvature_)
+            if (run.curvature_) {
+                result->aad_.engine_ = Detail::SweepEngine();
+                if (simulation.aadEngine_ == "JIT")
+                    result->aad_.fallback_ = "AMC second-order replay";
+                Detail::ReportJit("AMC.SecondOrder", result->aad_);
                 return false;
+            }
             const auto jitDays = MakeJitAmcDays(run.plan_);
             const auto jitPolicy = MakeJitAmcPolicy(run.policy_);
             if (simulation.enableAad_) {
-                const Detail::JitAmcAadRequest_ req{run.prepared_,    run.model_,          *run.data_,
-                                                    jitDays,          jitPolicy,           run.plan_.selectedSlot_,
-                                                    run.plan_.factors_, nPaths,            counts.PricingOffset(),
-                                                    counts.replicates_, simulation.smooth_, &result->aggregated_,
-                                                    &result->risks_};
-                if (!Detail::TryJitAmcPriceAad(req))
-                    return false;
-                result->aad_.engine_ = "JIT";
-                return true;
+                const Detail::JitAmcAadRequest_ req{run.prepared_,
+                                                    run.model_,
+                                                    *run.data_,
+                                                    jitDays,
+                                                    jitPolicy,
+                                                    run.plan_.selectedSlot_,
+                                                    run.plan_.factors_,
+                                                    nPaths,
+                                                    counts.PricingOffset(),
+                                                    counts.replicates_,
+                                                    simulation.smooth_,
+                                                    &result->aggregated_,
+                                                    &result->risks_,
+                                                    &result->aad_};
+                return Detail::TryJitAmcPriceAad(req);
             }
             PricingBatch_ total(run.plan_.exercises_.size(), 0, 0);
             Vector_<> replicateMeans;
-            const Detail::JitAmcPriceRequest_ req{run.prepared_,       run.model_,        jitDays,
-                                                  jitPolicy,           run.plan_.selectedSlot_, run.plan_.factors_,
-                                                  nPaths,              counts.PricingOffset(), counts.replicates_,
-                                                  &total.sum_,         &total.sumSq_,     &total.exerciseCounts_,
-                                                  &replicateMeans};
+            const Detail::JitAmcPriceRequest_ req{
+                run.prepared_,          run.model_,         jitDays,     jitPolicy,     run.plan_.selectedSlot_, run.plan_.factors_, nPaths,
+                counts.PricingOffset(), counts.replicates_, &total.sum_, &total.sumSq_, &total.exerciseCounts_,  &replicateMeans,    &result->aad_};
             if (!Detail::TryJitAmcPrice(req))
                 return false;
             result->aggregated_ = total.sum_ / static_cast<double>(counts.replicates_);

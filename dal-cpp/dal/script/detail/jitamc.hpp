@@ -6,6 +6,7 @@
 
 #include <dal/math/vectors.hpp>
 #include <dal/model/gsr.hpp>
+#include <dal/script/jitdiagnostics.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/preparation.hpp>
 
@@ -50,6 +51,7 @@ namespace Dal::Script::Detail {
         double* sumSqOut_ = nullptr;
         Vector_<size_t>* exerciseCountsOut_ = nullptr;
         Vector_<double>* replicateMeansOut_ = nullptr;
+        AadExecution_* execution_ = nullptr;
     };
 
     struct JitAmcAadRequest_ {
@@ -66,6 +68,7 @@ namespace Dal::Script::Detail {
         double smoothing_ = 0.0;
         double* aggregatedOut_ = nullptr;
         Vector_<double>* risksOut_ = nullptr;
+        AadExecution_* execution_ = nullptr;
     };
 
     struct JitAmcPolicyDiffRequest_ {

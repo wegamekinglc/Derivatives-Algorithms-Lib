@@ -16,6 +16,7 @@ namespace Dal::Script::Detail {
         const Vector_<double>& weights_;
         const PortfolioInputColumns_* modelInputs_;
         const PortfolioGradientSelection_* gradients_;
+        AadExecution_* execution_;
     };
 
     bool TryJitPortfolioWeightedBatches(

@@ -15,7 +15,8 @@ ENGINES = ("AADET", "JIT")
 PRODUCTS = ("call", "digital", "asian", "lookback", "upout", "basket", "spread", "bermput", "bermcall", "bermstraddle")
 RATES = ("gsr", "cap", "swaption", "gsr3")
 WAVE_CASES = ("upout250", "lv_uoc", "hybrid_lv_gsr", "gsr_slv", "so_call", "so_uoc")
-SCRIPT_CASES = PRODUCTS + RATES + WAVE_CASES
+BUSINESS_CASES = ("forward_call", "lsmc_hard", "amc", "calibration_mc", "portfolio_weighted", "portfolio_jacobian")
+SCRIPT_CASES = PRODUCTS + RATES + WAVE_CASES + BUSINESS_CASES
 GRADIENTS = ("scalar", "vector4", "vector", "vector16")
 TASKS = RATES + ("curve",) + GRADIENTS + ("second", "shared")
 PLAN = ([(name, 4, 16384) for name in PRODUCTS + RATES] +
@@ -27,6 +28,7 @@ WAVE_PLAN = [("upout250", 1, 4096), ("upout250", 4, 16384),
              ("lv_uoc", 1, 4096), ("lv_uoc", 4, 16384),
              ("hybrid_lv_gsr", 1, 4096), ("gsr_slv", 1, 4096),
              ("so_call", 1, 16384), ("so_uoc", 1, 4096)]
+BUSINESS_PLAN = [(name, 1 if name.startswith("portfolio_") else 4, 16384) for name in BUSINESS_CASES]
 
 
 def digest(path):
@@ -57,12 +59,17 @@ def identity(build, binary):
 
 
 def check_jit_diagnostics(value, case, engine):
-    if engine != "JIT" or case[0] not in SCRIPT_CASES:
+    if case[0] not in SCRIPT_CASES:
         return
+    expected = "DOUBLE" if engine == "AADET" and case[0] in ("forward_call", "lsmc_hard") else engine
+    if value.get("backend") != expected or value.get("fallback"):
+        raise ValueError(f"unexpected backend for {case} {engine}: {value.get('backend')} {value.get('fallback')}")
+    if engine != "JIT":
+        return
+    if value["worker_bytes"] <= 0 or (case[0] == "calibration_mc" and not value.get("plan_reused")):
+        raise ValueError(f"missing workspace or plan reuse for {case}")
     if value.get("isa") not in ("AVX2", "AVX512") or value.get("lanes") not in (4, 8):
         raise ValueError(f"missing structured JIT ISA metadata for {case}")
-    if value.get("fallback"):
-        raise ValueError(f"unexpected JIT fallback for {case}: {value['fallback']}")
 
 
 def sample(binary, case, engine, cpus):
@@ -158,10 +165,8 @@ def resolve_binary(parser, build):
 
 
 def select_cases(args):
-    suites = {"core": PLAN, "wave": WAVE_PLAN, "all": PLAN + WAVE_PLAN}
-    base_plan = suites[args.suite]
-    if args.cases and args.suite == "core" and any(name in WAVE_CASES for name in args.cases):
-        base_plan = PLAN + WAVE_PLAN
+    suites = {"core": PLAN, "wave": WAVE_PLAN, "business": BUSINESS_PLAN, "all": PLAN + WAVE_PLAN + BUSINESS_PLAN}
+    base_plan = suites["all"] if args.cases and args.suite == "core" else suites[args.suite]
     return [c for c in base_plan if not args.cases or c[0] in args.cases]
 
 
@@ -169,15 +174,17 @@ def parse_plan():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--suite", choices=("core", "wave", "all"), default="core",
+    parser.add_argument("--suite", choices=("core", "wave", "business", "all"), default="core",
                         help="benchmark matrix preset (default: core)")
-    parser.add_argument("--cases", nargs="+", choices=PRODUCTS + TASKS + WAVE_CASES)
+    parser.add_argument("--cases", nargs="+", choices=PRODUCTS + TASKS + WAVE_CASES + BUSINESS_CASES)
     parser.add_argument("--cpus", type=int, nargs="+", help="one logical CPU per physical core")
     parser.add_argument("--check", action="store_true", help="return nonzero on increased warm time, peak RSS or inconclusive comparisons")
     args = parser.parse_args()
     build = args.build.resolve()
     binary = resolve_binary(parser, build)
     cases = select_cases(args)
+    if not cases:
+        parser.error("no selected cases in this suite")
     cpus = choose_cpus(parser, args.cpus, cases)
     return args, build, binary, cpus, cases
 

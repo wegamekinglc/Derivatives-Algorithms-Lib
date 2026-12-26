@@ -59,6 +59,7 @@ namespace Dal::Script::Detail {
         double* sumOut_;
         double* sumSqOut_;
         Vector_<size_t>* exerciseCountsOut_;
+        AadExecution_* execution_ = nullptr;
     };
 
     bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& request);
