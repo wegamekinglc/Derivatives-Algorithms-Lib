@@ -361,8 +361,14 @@ TEST(PortfolioReplayTest, TestSharedOwnershipScatterAndParallelReductionMatchOra
             simulation.enableAad_ = true;
             simulation.compiled_ = compiled;
             const auto prepared = Dal::Script::Detail::PrepareScriptPortfolio(data, 257, Valuation(), simulation);
+            JitDiagnostics_ diagnostics;
+            const ScopedJitDiagnostics_ observe(&diagnostics);
             const auto result =
                 Dal::Detail::EvaluatePortfolioWeightedReplay(prepared, {Payoff(prepared, 1, -1.0), Payoff(prepared, 0, 2.0)}, {5, 0, 4});
+            ASSERT_EQ(diagnostics.size(), 1U);
+            ASSERT_EQ(diagnostics.front().phase_, "Portfolio.Weighted");
+            ASSERT_FALSE(diagnostics.front().execution_.WholePath());
+            ASSERT_EQ(diagnostics.front().execution_.fallback_.empty(), simulation.aadEngine_ == "AADET");
             ASSERT_DOUBLE_EQ(result.weightedValue_, 103.0);
             ASSERT_DOUBLE_EQ(result.componentMeans_[0], 307.0);
             ASSERT_DOUBLE_EQ(result.componentMeans_[1], 205.0);

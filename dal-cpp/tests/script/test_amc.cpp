@@ -869,7 +869,16 @@ TEST(ScriptAmericanCashflowTest, TestJitMatchesAadetAcrossPrimalFrozenAadTwoFact
     sim.aadEngine_ = "AADET";
     const auto aadetFwd = MCSimulation<double>(product, model1f, 512, valuation, sim);
     sim.aadEngine_ = "JIT";
+    JitDiagnostics_ trace;
+    const ScopedJitDiagnostics_ observe(&trace);
     const auto jitFwd = MCSimulation<double>(product, model1f, 512, valuation, sim);
+    if (AAD::JitAvailable()) {
+        ASSERT_GE(trace.size(), 2U);
+        ASSERT_EQ(trace.front().phase_, "AMC.Training");
+        ASSERT_EQ(trace.back().phase_, "AMC.Price");
+        ASSERT_TRUE(trace.front().execution_.WholePath());
+        ASSERT_TRUE(jitFwd.aad_.WholePath());
+    }
     ASSERT_NEAR(jitFwd.aggregated_ / 512.0, aadetFwd.aggregated_ / 512.0, 1e-12);
 
     sim.enableAad_ = true;
@@ -881,6 +890,14 @@ TEST(ScriptAmericanCashflowTest, TestJitMatchesAadetAcrossPrimalFrozenAadTwoFact
     const auto jitAad = MCSimulation<AAD::Number_>(product, model1f, 512, valuation, sim);
     if (AAD::JitAvailable())
         ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_EQ(aadetAad.aad_.Backend(), "AADET");
+    ASSERT_TRUE(aadetAad.aad_.fallback_.empty());
+    if (AAD::JitAvailable()) {
+        ASSERT_TRUE(jitAad.aad_.WholePath()) << jitAad.aad_.fallback_.c_str();
+        ASSERT_GT(jitAad.aad_.workspaceBytesPerWorker_, 0U);
+        ASSERT_EQ(trace.back().phase_, "AMC.AAD");
+        ASSERT_EQ(jitAad.aad_.lanes_, trace.back().execution_.lanes_);
+    }
     ASSERT_NEAR(jitAad.aggregated_ / 512.0, aadetAad.aggregated_ / 512.0, 1e-12);
     for (size_t i = 0; i < aadetAad.risks_.size(); ++i)
         ASSERT_NEAR(jitAad.risks_[i], aadetAad.risks_[i], 1e-8);

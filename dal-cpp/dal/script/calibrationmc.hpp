@@ -1,6 +1,7 @@
 #pragma once
 
 #include <dal/script/calibrationpreparation.hpp>
+#include <dal/script/jitdiagnostics.hpp>
 #include <dal/script/settings.hpp>
 
 namespace Dal {
@@ -63,6 +64,7 @@ namespace Dal {
         size_t pathsPerView_ = 0, engineRuns_ = 0;
         size_t peakTapeNodes_ = 0, peakTapeBytes_ = 0;
         bool heldOut_ = false;
+        Script::AadExecution_ aad_;
     };
     struct CalibrationMcReference_ {
         double value_ = 0., standardError_ = 0., numericalError_ = 0.;

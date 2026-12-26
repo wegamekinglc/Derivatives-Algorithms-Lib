@@ -942,10 +942,13 @@ namespace Dal::Script {
 
         bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
             const auto& simulation = ctx.prepared_.Simulation();
-            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_)
+            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || (!simulation.enableAad_ && simulation.lsmcRqmcReplicates_)) {
+                AadExecution_ execution;
+                if (simulation.aadEngine_ == "JIT")
+                    execution.fallback_ = simulation.lsmcRqmcReplicates_ ? "LSMC RQMC training" : "JIT unavailable";
+                Detail::ReportJit("LSMC.Training", execution);
                 return false;
-            if (!simulation.enableAad_ && simulation.lsmcRqmcReplicates_)
-                return false;
+            }
             const Detail::JitLsmcTrainingRequest_ request{ctx.prepared_,
                                                           *ctx.model_,
                                                           ctx.modelData_,
@@ -1453,10 +1456,15 @@ namespace Dal::Script {
                                  const BatchPlan_& batchPlan,
                                  size_t pricingPathOffset,
                                  const Vector_<ExerciseRegression_>& regressions,
-                                 ReplayOutcome_* out) {
+                                 ReplayOutcome_* out,
+                                 AadExecution_* execution) {
             const auto& simulation = ctx.prepared_.Simulation();
-            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive() || simulation.lsmcRqmcReplicates_)
+            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive() || simulation.lsmcRqmcReplicates_) {
+                if (simulation.aadEngine_ == "JIT")
+                    execution->fallback_ = simulation.lsmcRqmcReplicates_ ? "LSMC RQMC replay" : "JIT unavailable or profiling";
+                Detail::ReportJit("LSMC.HardReplay", *execution);
                 return false;
+            }
             out->sum_ = 0.0;
             out->sumSq_ = 0.0;
             out->exerciseCounts_ = Vector_<size_t>(ctx.scan_.days_.size(), 0);
@@ -1472,7 +1480,8 @@ namespace Dal::Script {
                                                             ctx.scrambleKey_,
                                                             &out->sum_,
                                                             &out->sumSq_,
-                                                            &out->exerciseCounts_};
+                                                            &out->exerciseCounts_,
+                                                            execution};
             return Detail::TryJitLsmcHardReplay(request);
         }
 
@@ -1494,10 +1503,11 @@ namespace Dal::Script {
         ReplayOutcome_ RunReplayPhase(const LsmcContext_& ctx,
                                       const BatchPlan_& batchPlan,
                                       size_t pricingPathOffset,
-                                      const Vector_<ExerciseRegression_>& regressions) {
+                                      const Vector_<ExerciseRegression_>& regressions,
+                                      AadExecution_* execution) {
             AAD::ProfilingSpan_ replay(AAD::AADProfilingPhase_::Value_::LSM_REPLAY);
             ReplayOutcome_ jitOutcome;
-            if (TryRunJitHardReplay(ctx, batchPlan, pricingPathOffset, regressions, &jitOutcome))
+            if (TryRunJitHardReplay(ctx, batchPlan, pricingPathOffset, regressions, &jitOutcome, execution))
                 return jitOutcome;
             const Detail::ChunkPlan_ chunks(batchPlan.PathCount());
             REQUIRE(batchPlan.BatchCount() <= 1 || batchPlan.BatchSize() % chunks.BatchSize() == 0,
@@ -1953,8 +1963,13 @@ namespace Dal::Script {
                                     const Vector_<>* constants,
                                     double* meanOut) {
             const auto& simulation = prepared.Simulation();
-            if (counts.replicates_ != 1 || !simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_)
+            if (counts.replicates_ != 1 || !simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_) {
+                AadExecution_ execution;
+                if (simulation.aadEngine_ == "JIT")
+                    execution.fallback_ = counts.replicates_ != 1 ? "LSMC RQMC policy value" : "LSMC JIT unavailable";
+                Detail::ReportJit("LSMC.PolicyValue", execution);
                 return false;
+            }
             Detail::JitExercise_ exercise{regressions, scan.eventToExercise_, {}, counts.pricingOffset_};
             for (const auto& day : scan.days_)
                 exercise.widths_.push_back(day.eps_);
@@ -2341,6 +2356,7 @@ namespace Dal::Script {
                                  size_t nPaths,
                                  LsmcDiagnostics_* diagnostics,
                                  const ModelData_* modelData) {
+        const AAD::EngineScope_ selected(prepared.Simulation().aadEngine_);
         if (diagnostics)
             *diagnostics = {};
         AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
@@ -2363,16 +2379,18 @@ namespace Dal::Script {
         prepare.Finish();
         const auto trained = TrainFrozenPolicy(ctx, counts);
         storage = LsmcStorage_();
+        SimResults_ results(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
         ReplayOutcome_ reduction;
         Vector_<> replicateMeans;
         if (counts.replicates_ == 1) {
-            reduction = RunReplayPhase(ctx, batchPlan, counts.pricingOffset_, trained.regressions_);
+            reduction = RunReplayPhase(ctx, batchPlan, counts.pricingOffset_, trained.regressions_, &results.aad_);
         } else {
             reduction.exerciseCounts_ = Vector_<size_t>(scan.days_.size(), 0);
             for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
                 auto pricingCtx = ctx;
                 pricingCtx.scrambleKey_ = LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate);
-                const auto one = RunReplayPhase(pricingCtx, batchPlan, counts.pricingOffset_ + replicate * nPaths, trained.regressions_);
+                const auto one =
+                    RunReplayPhase(pricingCtx, batchPlan, counts.pricingOffset_ + replicate * nPaths, trained.regressions_, &results.aad_);
                 replicateMeans.push_back(one.sum_ / static_cast<double>(nPaths));
                 reduction.sum_ += one.sum_;
                 reduction.sumSq_ += one.sumSq_;
@@ -2381,7 +2399,6 @@ namespace Dal::Script {
             }
         }
 
-        SimResults_ results(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
         results.aggregated_ = reduction.sum_ / static_cast<double>(counts.replicates_);
         if (diagnostics)
             FillDiagnostics(diagnostics, prepared, scan, trained.regressions_, reduction.exerciseCounts_, reduction, counts, nPaths, replicateMeans);
@@ -2431,6 +2448,7 @@ namespace Dal::Script {
                 exercise.widths_.push_back(day.eps_);
             replayed = Detail::TryJit(product, &prepared, *doubleModel, *modelData, fuzzyCompiled, settings, &results, &exercise);
         }
+        Detail::ReportJit("LSMC.AAD", results.aad_);
         if (!replayed) {
             Vector_<> riskTotals(results.risks_.size(), 0.0);
             for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
@@ -2479,6 +2497,10 @@ namespace Dal::Script {
             return TrainFrozenPolicy(ctx, counts);
         }();
         auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+        result.aad_.engine_ = Detail::SweepEngine();
+        if (simulation.aadEngine_ == "JIT")
+            result.aad_.fallback_ = "LSMC second-order replay";
+        Detail::ReportJit("LSMC.SecondOrder", result.aad_);
         for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
             const auto pricingKey = counts.replicates_ > 1
                                         ? std::optional<uint64_t>(LsmcScrambleKey(true, simulation.lsmcPricingSeed_.value_or(0), replicate))

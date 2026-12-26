@@ -6,6 +6,7 @@
 #include <list>
 #include <mutex>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
 #ifdef DAL_AAD_JIT_X64
@@ -2686,7 +2687,7 @@ namespace Dal::AAD::Jit {
             std::vector<size_t> loopCarrySeedOffset_;
             std::vector<size_t> loopTapeOffset_;
             std::vector<CompiledBody_> compiledBodies_;
-            std::vector<std::pair<std::vector<double>, Xbyak::Label>> stepParamPool_;
+            std::vector<std::pair<const std::vector<double>*, Xbyak::Label>> stepParamPool_;
             std::vector<std::pair<std::vector<std::uint32_t>, Xbyak::Label>> stepU32Pool_;
             std::vector<size_t> callParamIndex_;
             std::vector<size_t> callStepInIndex_;
@@ -4627,13 +4628,32 @@ namespace Dal::AAD::Jit {
                 ret();
             }
 
+            void ReleaseBuildState() {
+                // Generated instructions retain lookupTables_ and guards_, but all pools have been emitted.
+                const auto release = [](auto& buffer) { std::decay_t<decltype(buffer)>().swap(buffer); };
+                release(stepParamPool_);
+                release(stepU32Pool_);
+                release(constPool_);
+                release(constIndex_);
+                release(compiledBodies_);
+                release(tableSubs_);
+                release(outerTableMap_);
+                release(bodyTableMap_);
+                release(callStepInIndex_);
+                release(callParamIndex_);
+                release(loopCarrySeedOffset_);
+                release(loopTapeOffset_);
+                dualPlan_.reset();
+                dualGuards_ = {};
+            }
+
             void EmitStepParamPool() {
                 if (stepParamPool_.empty())
                     return;
                 align(8);
                 for (auto& [values, label] : stepParamPool_) {
                     L(label);
-                    for (double v : values) {
+                    for (double v : *values) {
                         std::uint64_t bits;
                         std::memcpy(&bits, &v, sizeof(bits));
                         dq(bits);
@@ -6566,7 +6586,7 @@ namespace Dal::AAD::Jit {
             void RegisterLoopCallAux(size_t callIdx, const LoopCall_& call, const CompiledBody_& cb, const Primals_& plan) {
                 if (!call.stepParams_.empty()) {
                     callParamIndex_[callIdx] = stepParamPool_.size();
-                    stepParamPool_.emplace_back(call.stepParams_, Xbyak::Label{});
+                    stepParamPool_.emplace_back(&call.stepParams_, Xbyak::Label{});
                 }
                 if (!cb.directStepIn_)
                     RegisterLoopStepInputs(callIdx, call, plan);
@@ -7442,6 +7462,7 @@ namespace Dal::AAD::Jit {
                 EmitStepParamPool();
                 EmitStepU32Pool();
                 readyRE();
+                ReleaseBuildState();
             }
 
             [[nodiscard]] Kernel_ Kernel(const std::shared_ptr<const CompiledCode_>& owner, bool hit) const override {

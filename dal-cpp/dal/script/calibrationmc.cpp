@@ -297,7 +297,9 @@ namespace Dal {
                      const CalibrationMcSettings_& settings,
                      const std::shared_ptr<const CalibrationMcInternal::CalibrationMcJitPlan_>& plan,
                      CalibrationMcResult_* result) {
-            if (CalibrationMcInternal::TryJitCalibrationMc(script, data, settings, plan, result))
+            const bool jit = CalibrationMcInternal::TryJitCalibrationMc(script, data, settings, plan, result);
+            Script::Detail::ReportJit("CalibrationMC.Evaluate", result->aad_);
+            if (jit)
                 return;
             if (settings.aad_)
                 Run<AAD::Number_>(script, data, settings, result);
@@ -329,6 +331,18 @@ namespace Dal {
                            const CalibrationMeasureSpec_& measure,
                            double sigma,
                            const CalibrationDiagnostic_& d) {
+            auto& execution = b->aad_;
+            if (!a.aad_.WholePath()) {
+                execution = a.aad_;
+            } else if (execution.WholePath()) {
+                execution.codeBytes_ += a.aad_.codeBytes_;
+                execution.workspaceBytesPerWorker_ = std::max(execution.workspaceBytesPerWorker_, a.aad_.workspaceBytesPerWorker_);
+                execution.compileSeconds_ += a.aad_.compileSeconds_;
+                execution.forwardSpills_ += a.aad_.forwardSpills_;
+                execution.reverseSpills_ += a.aad_.reverseSpills_;
+                execution.cacheHit_ &= a.aad_.cacheHit_;
+                execution.planReused_ &= a.aad_.planReused_;
+            }
             Vector_<CalibrationAffineCoefficients_> coefficients;
             for (size_t i = 0; i < b->batches_.size(); ++i) {
                 const CalibrationAffineCoefficients_ c{a.batches_[i].value_, b->batches_[i].value_, a.batches_[i].derivatives_,

@@ -14,7 +14,8 @@ Choose one available logical CPU per physical core on the measurement host.
 Use a fresh output directory. `--cases vector4 vector vector16` selects
 the four-, eight- and sixteen-lane reverse sweeps. `--suite wave` runs the
 long-path `LoopBlock`, 2D local-vol lookup, hybrid GSR, GSR-SLV and
-second-order matrix (`--suite all` runs both core and wave plans).
+second-order matrix. `--suite business` selects the six execution cases
+below. `--suite all` combines all three plans.
 `--check` returns a failure status for a slowdown, higher peak RSS or
 inconclusive results on either measure.
 This experiment compares two engines in the same binary. The repository's
@@ -29,7 +30,25 @@ the JIT comparison. To inspect a single fresh-process sample, run
 ```bash
 DAL_NUM_THREADS=4 build/jit/dal-cpp/benchmarks/jit_perf/jit_perf asian JIT 16384
 DAL_NUM_THREADS=4 build/jit/dal-cpp/benchmarks/jit_perf/jit_perf asian AADET 16384
+python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/jit-business --suite business --cpus 0 2 4 6
 ```
+
+Each business case uses 16,384 pricing paths. The two portfolio cases
+measure an individual unbudgeted batch on one worker. The other cases
+use four workers.
+
+| Case | Measured work |
+| --- | --- |
+| `forward_call` | Passive Script MC with a forward-only kernel |
+| `lsmc_hard` | Bermudan put training and hard replay |
+| `amc` | Exercise into swap cashflows with frozen-policy AAD |
+| `calibration_mc` | GSR bond option, eight fitting batches and two gradient columns |
+| `portfolio_weighted` | Weighted call and digital, including model and contract derivatives |
+| `portfolio_jacobian` | Both output rows and their model and contract derivatives |
+
+CalibrationMC prepares its plan during the cold request and reuses it
+for warm requests. The portfolio is prepared before timing. The executable
+checks actual pricing backends and rejects fallback or missing reuse.
 
 The ten equity cases use an equity call, digital, arithmetic Asian,
 lookback, up-and-out, two-asset basket and spread, and Bermudan put, call
@@ -84,6 +103,10 @@ unit tests use a tighter 1e-12 tolerance.
   Zero denotes either no retained space or no separate workspace measurement.
   `isa`, `lanes`, `forward_spills`, `reverse_spills`, `cache_hit` and `fallback`
   mirror `Script::AadExecution_` structured JIT diagnostics for script workloads.
+  `engine` records the requested engine. `backend` reports the selected
+  execution path, including `DOUBLE` for passive AADET requests.
+  `plan_reused` identifies a prepared CalibrationMC plan. Its evaluation
+  has zero new compilation time.
   Compare process peak RSS in `peak_kib` across all cases.
 - `metadata.json` records source, executable, shared library, build settings,
   CPU affinity and the selected workloads. The runner checks identity again
