@@ -1,14 +1,19 @@
 #include <dal/platform/platform.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <numeric>
+#include <optional>
 
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/integral/quadrature.hpp>
 #include <dal/math/operators.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/gsreuropean.hpp>
+#include <dal/model/gsreuropeaninternal.hpp>
 
 namespace Dal {
     namespace {
@@ -24,15 +29,20 @@ namespace Dal {
         struct Exponential_ {
             double coefficient_;
             double exponent_;
+            double logAbs_ = 0.0;
         };
+
+        Exponential_ MakeTerm(double coefficient, double exponent) {
+            return {coefficient, exponent, coefficient == 0.0 ? -std::numeric_limits<double>::infinity() : std::log(std::abs(coefficient))};
+        }
 
         int SignAt(const Vector_<Exponential_>& terms, double x) {
             double largest = -std::numeric_limits<double>::infinity();
             for (const auto& term : terms)
-                largest = std::max(largest, std::log(std::abs(term.coefficient_)) + term.exponent_ * x);
+                largest = std::max(largest, term.logAbs_ + term.exponent_ * x);
             double value = 0.0;
             for (const auto& term : terms)
-                value += std::copysign(std::exp(std::log(std::abs(term.coefficient_)) + term.exponent_ * x - largest), term.coefficient_);
+                value += std::copysign(std::exp(term.logAbs_ + term.exponent_ * x - largest), term.coefficient_);
             return (value > 0.0) - (value < 0.0);
         }
 
@@ -52,20 +62,46 @@ namespace Dal {
             return 0.5 * (lo + hi);
         }
 
+        size_t SignChanges(const Vector_<Exponential_>& terms) {
+            size_t changes = 0;
+            for (size_t i = 1; i < terms.size(); ++i)
+                if ((terms[i].coefficient_ > 0.0) != (terms[i - 1].coefficient_ > 0.0))
+                    ++changes;
+            return changes;
+        }
+
+        Vector_<> MonotoneRoot(const Vector_<Exponential_>& terms, double lo, double hi) {
+            // Sorted exponents with one coefficient sign change yield a strictly monotone sum after dividing by exp(a_k x).
+            Vector_<> roots;
+            const int left = SignAt(terms, lo);
+            const int right = SignAt(terms, hi);
+            if (left == 0)
+                roots.push_back(lo);
+            else if (left * right < 0)
+                roots.push_back(Root(terms, lo, hi, left));
+            else if (right == 0)
+                roots.push_back(hi);
+            return roots;
+        }
+
+        Vector_<Exponential_> ExponentialDerivative(const Vector_<Exponential_>& terms) {
+            Vector_<Exponential_> derivative;
+            derivative.reserve(terms.size() - 1);
+            for (size_t i = 1; i < terms.size(); ++i)
+                derivative.push_back(MakeTerm(terms[i].coefficient_ * (terms[i].exponent_ - terms.front().exponent_),
+                                              terms[i].exponent_ - terms.front().exponent_));
+            return derivative;
+        }
+
         Vector_<> ExerciseRoots(const Vector_<Exponential_>& terms, double lo, double hi) {
             Vector_<> roots;
-            if (terms.size() < 2)
+            const size_t changes = terms.size() < 2 ? 0U : SignChanges(terms);
+            if (changes == 0)
                 return roots;
-            const bool sameSign = std::all_of(terms.begin(), terms.end(),
-                                              [&](const auto& term) { return (term.coefficient_ > 0.0) == (terms.front().coefficient_ > 0.0); });
-            if (sameSign)
-                return roots;
-            Vector_<Exponential_> derivative;
-            for (size_t i = 1; i < terms.size(); ++i)
-                derivative.push_back(
-                    {terms[i].coefficient_ * (terms[i].exponent_ - terms.front().exponent_), terms[i].exponent_ - terms.front().exponent_});
+            if (changes == 1)
+                return MonotoneRoot(terms, lo, hi);
             Vector_<> stationary{lo};
-            for (const auto root : ExerciseRoots(derivative, lo, hi))
+            for (const auto root : ExerciseRoots(ExponentialDerivative(terms), lo, hi))
                 stationary.push_back(root);
             stationary.push_back(hi);
             for (size_t i = 1; i < stationary.size(); ++i) {
@@ -90,6 +126,8 @@ namespace Dal {
             }
             combined.erase(std::remove_if(combined.begin(), combined.end(), [](const auto& term) { return term.coefficient_ == 0.0; }),
                            combined.end());
+            for (auto& term : combined)
+                term.logAbs_ = std::log(std::abs(term.coefficient_));
             return combined;
         }
 
@@ -192,8 +230,15 @@ namespace Dal {
                     "InvalidGSROption: accrual fractions must be finite and positive");
         }
 
+        const NormalExpectation_<>& CachedNormalExpectation(int order) {
+            static std::array<std::once_flag, 129> flags;
+            static std::array<std::optional<NormalExpectation_<>>, 129> cache;
+            std::call_once(flags[static_cast<size_t>(order)], [&] { cache[static_cast<size_t>(order)].emplace(order); });
+            return *cache[static_cast<size_t>(order)];
+        }
+
         class Pricer_ {
-            AAD::GSR_<double> model_;
+            const AAD::GSR_<double>& model_;
             Date_ today_, lastDate_;
             double expiry_, discount_;
             Matrix_<> variance_, lower_;
@@ -288,9 +333,8 @@ namespace Dal {
             }
 
         public:
-            template <class D_>
-            Pricer_(const D_& data, const Date_& expiry)
-                : model_(data), today_(data.curve_->evaluationDate_), lastDate_(data.curve_->nodeDates_.back()), expiry_(Time(expiry)) {
+            Pricer_(const AAD::GSR_<double>& model, const Date_& today, const Date_& lastDate, const Date_& expiry)
+                : model_(model), today_(today), lastDate_(lastDate), expiry_(Time(expiry)) {
                 variance_ = model_.GaussianVariance(expiry_);
                 lower_ = AAD::CovarianceFactor(variance_);
                 discount_ = std::exp(model_.InitialLogDiscount(expiry_));
@@ -336,9 +380,9 @@ namespace Dal {
                 REQUIRE(axes.size() <= 3, "InvalidGSROption: swaption pricing supports at most three effective Gaussian directions");
                 std::sort(axes.begin(), axes.end(), [&](size_t a, size_t b) { return importance[a] < importance[b]; });
                 Vector_<> normals(importance.size(), 0.0);
-                auto result = Integrate(cashflows, axes, NormalExpectation_<>(settings.quadratureOrder_), &normals, 0);
+                auto result = Integrate(cashflows, axes, CachedNormalExpectation(settings.quadratureOrder_), &normals, 0);
                 if (settings.estimateError_ && axes.size() > 1) {
-                    const auto refined = Integrate(cashflows, axes, NormalExpectation_<>(2 * settings.quadratureOrder_), &normals, 0);
+                    const auto refined = Integrate(cashflows, axes, CachedNormalExpectation(2 * settings.quadratureOrder_), &normals, 0);
                     result.numericalError_ = std::abs(refined.price_ - result.price_) + refined.numericalError_;
                     result.price_ = refined.price_;
                 }
@@ -348,19 +392,52 @@ namespace Dal {
             }
         };
 
-        template <class D_> GSRPriceResult_ Price(const D_& model, const EuropeanRateOption_& option, const GSRPricingSettings_& settings) {
-            REQUIRE(settings.quadratureOrder_ >= 2 && settings.quadratureOrder_ <= 64,
-                    "InvalidGSRPricing: quadrature order must be between 2 and 64");
+        GSRPriceResult_ PriceWithPricer(const Pricer_& pricer, const EuropeanRateOption_& option, const GSRPricingSettings_& settings) {
             return std::visit(
                 [&](const auto& input) {
                     REQUIRE(std::isfinite(input.strike_), "InvalidGSROption: strike must be finite");
-                    const auto result = Pricer_(model, input.expiry_).Price(input, settings);
+                    const auto result = pricer.Price(input, settings);
                     REQUIRE(std::isfinite(result.price_) && std::isfinite(result.numericalError_), "InvalidGSROption: nonfinite price");
                     return result;
                 },
                 option);
         }
+
+        Date_ OptionExpiry(const EuropeanRateOption_& option) {
+            return std::visit([](const auto& input) { return input.expiry_; }, option);
+        }
+
+        template <class D_> GSRPriceResult_ Price(const D_& model, const EuropeanRateOption_& option, const GSRPricingSettings_& settings) {
+            REQUIRE(settings.quadratureOrder_ >= 2 && settings.quadratureOrder_ <= 64,
+                    "InvalidGSRPricing: quadrature order must be between 2 and 64");
+            const AAD::GSR_<double> gsr(model);
+            const Pricer_ pricer(gsr, model.curve_->evaluationDate_, model.curve_->nodeDates_.back(), OptionExpiry(option));
+            return PriceWithPricer(pricer, option, settings);
+        }
     } // namespace
+
+    namespace GSRInternal {
+        Vector_<GSRPriceResult_> PriceEuropeanOptions(const MultiFactorGSRModelData_& model,
+                                                      const Vector_<EuropeanRateOption_>& options,
+                                                      const GSRPricingSettings_& settings) {
+            REQUIRE(settings.quadratureOrder_ >= 2 && settings.quadratureOrder_ <= 64,
+                    "InvalidGSRPricing: quadrature order must be between 2 and 64");
+            const AAD::GSR_<double> gsr(model);
+            const Date_ today = model.curve_->evaluationDate_;
+            const Date_ lastDate = model.curve_->nodeDates_.back();
+            std::map<Date_, Pricer_> pricers;
+            Vector_<GSRPriceResult_> results;
+            results.reserve(options.size());
+            for (const auto& option : options) {
+                const Date_ expiry = OptionExpiry(option);
+                auto it = pricers.find(expiry);
+                if (it == pricers.end())
+                    it = pricers.emplace(expiry, Pricer_(gsr, today, lastDate, expiry)).first;
+                results.push_back(PriceWithPricer(it->second, option, settings));
+            }
+            return results;
+        }
+    } // namespace GSRInternal
 
     GSRPriceResult_
     PriceGSREuropeanOption(const MultiFactorGSRModelData_& model, const EuropeanRateOption_& option, const GSRPricingSettings_& settings) {

@@ -554,3 +554,50 @@ TEST(GSRSLVCalibrationTest, TestCompiledJitMatchesAadetPricesAndJacobian) {
     for (size_t i = 0; i < jitFit.parameters_.size(); ++i)
         ASSERT_NEAR(jitFit.parameters_[i], aadetFit.parameters_[i], 1e-10);
 }
+
+namespace {
+    void VerifyCompiledJitAndAadetParity(const GSRSLVModelData_& model,
+                                         const Vector_<EuropeanRateOption_>& opts,
+                                         const Vector_<String_>& labels,
+                                         const GSRMonteCarloSettings_& settings) {
+        const GSRSLVPricingInternal::PreparedPricer_ pricer(model, opts, settings);
+        const auto aadetP = [&] {
+            const AAD::EngineScope_ scope("AADET");
+            return pricer.Price(model);
+        }();
+        const auto jitP = [&] {
+            const AAD::EngineScope_ scope("JIT");
+            return pricer.Price(model);
+        }();
+        const auto aadetJ = [&] {
+            const AAD::EngineScope_ scope("AADET");
+            return pricer.Jacobian(model, labels);
+        }();
+        const auto jitJ = [&] {
+            const AAD::EngineScope_ scope("JIT");
+            return pricer.Jacobian(model, labels);
+        }();
+        for (size_t i = 0; i < opts.size(); ++i) {
+            ASSERT_NEAR(jitP[i].price_, aadetP[i].price_, 1e-12);
+            ASSERT_NEAR(jitP[i].standardError_, aadetP[i].standardError_, 1e-12);
+            for (int c = 0; c < jitJ.Cols(); ++c)
+                ASSERT_NEAR(jitJ(static_cast<int>(i), c), aadetJ(static_cast<int>(i), c), 1e-11);
+        }
+    }
+} // namespace
+
+TEST(GSRSLVCalibrationTest, TestCompiledJitSinglePayoffRunBatchMatchesAadet) {
+    const auto model = Model(1.05, 0.35);
+    const Vector_<String_> labels{"leverage:0:0", "volOfVol"};
+    const GSRMonteCarloSettings_ oddPairs{18, 1729};
+    const Vector_<EuropeanRateOption_> single{Bond(0.96)};
+    VerifyCompiledJitAndAadetParity(model, single, labels, oddPairs);
+}
+
+TEST(GSRSLVCalibrationTest, TestCompiledJitMultiPayoffOtmSkipMatchesAadet) {
+    const auto model = Model(1.05, 0.35);
+    const Vector_<String_> labels{"leverage:0:0", "volOfVol"};
+    const GSRMonteCarloSettings_ oddPairs{18, 1729};
+    const Vector_<EuropeanRateOption_> basket{Bond(0.95), Bond(1.25), Bond(0.98)};
+    VerifyCompiledJitAndAadetParity(model, basket, labels, oddPairs);
+}

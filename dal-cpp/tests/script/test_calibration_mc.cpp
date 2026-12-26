@@ -5,6 +5,7 @@
 #include <functional>
 #include <limits>
 
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/random/pseudorandom.hpp>
 #include <dal/model/gsrcalibration.hpp>
@@ -782,4 +783,86 @@ TEST(CalibrationMcNumericalTest, TestFrozenPutUsesSameHardTargetAndBudget) {
     RecordProperty("price_se", val.standardError_);
     RecordProperty("g", val.gradient_[0]);
     RecordProperty("g_se", val.gradientStandardError_[0]);
+}
+
+TEST(CalibrationMcTest, TestJitMatchesAadetAcrossPrimalAadRetainAffineAndRefreshG) {
+    const auto option = McInstrument(true);
+    const auto deposit = McInstrument(false);
+    const auto ctx = McContext(0.02);
+    const auto refreshed = McContext(0.024);
+
+    auto fwdSettings = McSettings(false, true);
+    fwdSettings.fitBatches_ = 3;
+    fwdSettings.fitPathsPerBatch_ = 13;
+    fwdSettings.validationBatches_ = 3;
+    fwdSettings.validationPathsPerBatch_ = 17;
+    fwdSettings.maxPathsPerView_ = 128;
+    fwdSettings.retainPaths_ = false;
+    const auto aadetFwd = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PrepareCalibrationMc(option, "Price", ctx, fwdSettings).Evaluate(option, ctx, false);
+    }();
+    const auto jitFwd = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PrepareCalibrationMc(option, "Price", ctx, fwdSettings).Evaluate(option, ctx, false);
+    }();
+    ASSERT_NEAR(jitFwd.mean_, aadetFwd.mean_, 1e-12);
+    ASSERT_NEAR(jitFwd.standardError_, aadetFwd.standardError_, 1e-12);
+
+    auto retainSettings = fwdSettings;
+    retainSettings.retainPaths_ = true;
+    const auto aadetRetain = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PrepareCalibrationMc(option, "Price", ctx, retainSettings).Evaluate(option, ctx, false);
+    }();
+    const auto jitRetain = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PrepareCalibrationMc(option, "Price", ctx, retainSettings).Evaluate(option, ctx, false);
+    }();
+    ASSERT_EQ(jitRetain.pathValues_, aadetRetain.pathValues_);
+
+    auto aadSettings = fwdSettings;
+    aadSettings.aad_ = true;
+    aadSettings.retainPaths_ = false;
+    aadSettings.parameterLabels_ = {"g:level:2026-10-21", "logdf:OIS:2027-10-21"};
+    const auto aadetPlan = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PrepareCalibrationMc(option, "Price", ctx, aadSettings);
+    }();
+    const auto jitPlan = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PrepareCalibrationMc(option, "Price", ctx, aadSettings);
+    }();
+    const auto aadetOpt = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return aadetPlan.RefreshG(refreshed).Evaluate(option, refreshed, true);
+    }();
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jitOpt = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return jitPlan.RefreshG(refreshed).Evaluate(option, refreshed, true);
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_NEAR(jitOpt.mean_, aadetOpt.mean_, 1e-12);
+    ASSERT_NEAR(jitOpt.standardError_, aadetOpt.standardError_, 1e-12);
+    ASSERT_GT(jitOpt.peakTapeNodes_, 0U);
+    ASSERT_GT(jitOpt.peakTapeBytes_, 0U);
+    ASSERT_EQ(AAD::Tape()->nodes_.Size(), 0U);
+    for (size_t j = 0; j < jitOpt.gradient_.size(); ++j) {
+        ASSERT_NEAR(jitOpt.gradient_[j], aadetOpt.gradient_[j], 1e-11);
+        ASSERT_NEAR(jitOpt.gradientStandardError_[j], aadetOpt.gradientStandardError_[j], 1e-11);
+    }
+
+    const auto aadetPar = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PrepareCalibrationMc(deposit, "ParRate", ctx, aadSettings).Evaluate(deposit, ctx, false);
+    }();
+    const auto jitPar = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PrepareCalibrationMc(deposit, "ParRate", ctx, aadSettings).Evaluate(deposit, ctx, false);
+    }();
+    ASSERT_NEAR(jitPar.mean_, aadetPar.mean_, 1e-12);
+    for (size_t j = 0; j < jitPar.gradient_.size(); ++j)
+        ASSERT_NEAR(jitPar.gradient_[j], aadetPar.gradient_[j], 1e-11);
 }
