@@ -5109,6 +5109,25 @@ namespace Dal::Script {
                 else
                     *outRisks = std::move(*rawRisks);
             }
+            String_ IsaName(AAD::Jit::Isa_ isa) { return isa == AAD::Jit::Isa_::AVX512 ? String_("AVX512") : String_("AVX2"); }
+
+            AadExecution_ MakeJitExecution(const AAD::Jit::Kernel_& code, size_t workerBytes, double compileSeconds) {
+                return {"JIT",       "",          code.codeBytes_,    workerBytes,         compileSeconds,
+                        code.cacheHit_, IsaName(code.isa_), code.lanes_, code.forwardSpills_, code.reverseSpills_};
+            }
+
+            void SetFallbackExecution(const char* reason, AadExecution_* aad) {
+                aad->fallback_ = reason;
+                aad->engine_ = ResolveSweep(false, 1) ? "JIT" : "AADET";
+                aad->codeBytes_ = 0;
+                aad->workspaceBytesPerWorker_ = 0;
+                aad->compileSeconds_ = 0.0;
+                aad->cacheHit_ = false;
+                aad->isa_.clear();
+                aad->lanes_ = 0;
+                aad->forwardSpills_ = 0;
+                aad->reverseSpills_ = 0;
+            }
         } // namespace
 
         bool TryJit(const ScriptProduct_& product,
@@ -5148,14 +5167,13 @@ namespace Dal::Script {
                 Evaluate(path, code, model, inputs, settings, exercise ? exercise->offset_ : 0, &totals);
                 result->aggregated_ = totals.aggregated_;
                 FinalizeJitRisks(*prepared, data, rates, path.pullback_, settings, &totals.risks_, &result->risks_);
-                result->aad_ = {"JIT", "", code.codeBytes_, bytes, elapsed, code.cacheHit_};
+                result->aad_ = MakeJitExecution(code, bytes, elapsed);
                 return true;
             } catch (const Unsupported_& unsupported) {
                 // A runtime guard can trip after earlier chunks have been reduced.
                 result->aggregated_ = 0.0;
                 std::fill(result->risks_.begin(), result->risks_.end(), 0.0);
-                result->aad_.fallback_ = unsupported.reason_;
-                result->aad_.engine_ = ResolveSweep(false, 1) ? "JIT" : "AADET";
+                SetFallbackExecution(unsupported.reason_, &result->aad_);
                 return false;
             }
         }
@@ -5405,7 +5423,8 @@ namespace Dal::Script {
                 AppendActiveInputs(model, false, product.ConstVarValues(), primal.graph_.active_, &inputs);
 
                 size_t chunkSize = std::min<size_t>(secondOrderCols.size(), 8U);
-                size_t totalCodeBytes = 0, maxWorkerBytes = 0;
+                size_t totalCodeBytes = 0, maxWorkerBytes = 0, lanes = 0, forwardSpills = 0, reverseSpills = 0;
+                Isa_ isa = Isa_::AVX2;
                 bool allCacheHit = true;
                 double compileSeconds = 0.0;
                 for (size_t offset = 0; offset < secondOrderCols.size();) {
@@ -5421,17 +5440,21 @@ namespace Dal::Script {
                     totalCodeBytes += chunk.code_.codeBytes_;
                     maxWorkerBytes = std::max(maxWorkerBytes, chunk.workerBytes_);
                     allCacheHit = allCacheHit && chunk.code_.cacheHit_;
+                    isa = chunk.code_.isa_;
+                    lanes = chunk.code_.lanes_;
+                    forwardSpills += chunk.code_.forwardSpills_;
+                    reverseSpills += chunk.code_.reverseSpills_;
                     offset += len;
                 }
                 const auto totalSetup = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                result->aad_ = {"JIT", "", totalCodeBytes, maxWorkerBytes, std::min(compileSeconds, totalSetup), allCacheHit};
+                result->aad_ = {"JIT",       "",          totalCodeBytes, maxWorkerBytes, std::min(compileSeconds, totalSetup),
+                                allCacheHit, IsaName(isa), lanes,         forwardSpills,  reverseSpills};
                 return true;
             } catch (const Unsupported_& unsupported) {
                 result->aggregated_ = 0.0;
                 std::fill(result->risks_.begin(), result->risks_.end(), 0.0);
                 std::fill(result->secondOrderRisks_.begin(), result->secondOrderRisks_.end(), 0.0);
-                result->aad_.fallback_ = unsupported.reason_;
-                result->aad_.engine_ = ResolveSweep(false, 1) ? "JIT" : "AADET";
+                SetFallbackExecution(unsupported.reason_, &result->aad_);
                 return false;
             }
         }

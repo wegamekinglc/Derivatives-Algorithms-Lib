@@ -555,14 +555,12 @@ TEST(GSRSLVCalibrationTest, TestCompiledJitMatchesAadetPricesAndJacobian) {
         ASSERT_NEAR(jitFit.parameters_[i], aadetFit.parameters_[i], 1e-10);
 }
 
-TEST(GSRSLVCalibrationTest, TestCompiledJitSinglePayoffRunBatchAndOtmSkipMatchAadet) {
-    const auto model = Model(1.05, 0.35);
-    const Vector_<String_> labels{"leverage:0:0", "volOfVol"};
-    const GSRMonteCarloSettings_ oddPairs{18, 1729};
-    const Vector_<EuropeanRateOption_> single{Bond(0.96)};
-    const Vector_<EuropeanRateOption_> basket{Bond(0.95), Bond(1.25), Bond(0.98)};
-    for (const auto& opts : {single, basket}) {
-        const GSRSLVPricingInternal::PreparedPricer_ pricer(model, opts, oddPairs);
+namespace {
+    void VerifyCompiledJitAndAadetParity(const GSRSLVModelData_& model,
+                                         const Vector_<EuropeanRateOption_>& opts,
+                                         const Vector_<String_>& labels,
+                                         const GSRMonteCarloSettings_& settings) {
+        const GSRSLVPricingInternal::PreparedPricer_ pricer(model, opts, settings);
         const auto aadetP = [&] {
             const AAD::EngineScope_ scope("AADET");
             return pricer.Price(model);
@@ -586,4 +584,20 @@ TEST(GSRSLVCalibrationTest, TestCompiledJitSinglePayoffRunBatchAndOtmSkipMatchAa
                 ASSERT_NEAR(jitJ(static_cast<int>(i), c), aadetJ(static_cast<int>(i), c), 1e-11);
         }
     }
+} // namespace
+
+TEST(GSRSLVCalibrationTest, TestCompiledJitSinglePayoffRunBatchMatchesAadet) {
+    const auto model = Model(1.05, 0.35);
+    const Vector_<String_> labels{"leverage:0:0", "volOfVol"};
+    const GSRMonteCarloSettings_ oddPairs{18, 1729};
+    const Vector_<EuropeanRateOption_> single{Bond(0.96)};
+    VerifyCompiledJitAndAadetParity(model, single, labels, oddPairs);
+}
+
+TEST(GSRSLVCalibrationTest, TestCompiledJitMultiPayoffOtmSkipMatchesAadet) {
+    const auto model = Model(1.05, 0.35);
+    const Vector_<String_> labels{"leverage:0:0", "volOfVol"};
+    const GSRMonteCarloSettings_ oddPairs{18, 1729};
+    const Vector_<EuropeanRateOption_> basket{Bond(0.95), Bond(1.25), Bond(0.98)};
+    VerifyCompiledJitAndAadetParity(model, basket, labels, oddPairs);
 }

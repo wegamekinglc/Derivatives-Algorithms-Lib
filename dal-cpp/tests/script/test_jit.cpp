@@ -1479,6 +1479,68 @@ TEST(ScriptJitTest, TestTlsWorkspaceReuseAcrossAlternatingSizesAndConcurrentWork
     ASSERT_TRUE(ok.load());
 }
 
+TEST(ScriptJitTest, TestAadExecutionReportsStructuredJitDiagnostics) {
+    const auto callProd = Cases::Product("call");
+    const auto callModel = Cases::Model("call");
+    const auto aadet = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), Cases::Settings("AADET"));
+    ASSERT_EQ(aadet.aad_.engine_, "AADET");
+    ASSERT_TRUE(aadet.aad_.fallback_.empty());
+    ASSERT_TRUE(aadet.aad_.isa_.empty());
+    ASSERT_EQ(aadet.aad_.lanes_, 0U);
+    ASSERT_EQ(aadet.aad_.codeBytes_, 0U);
+    ASSERT_EQ(aadet.aad_.forwardSpills_, 0U);
+    ASSERT_EQ(aadet.aad_.reverseSpills_, 0U);
+
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const bool is512 = Dal::AAD::Jit::ActiveIsa() == Dal::AAD::Jit::Isa_::AVX512;
+    const String_ expectedIsa = is512 ? "AVX512" : "AVX2";
+    const size_t expectedLanes = is512 ? 8U : 4U;
+
+    const auto jitFirst = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_EQ(jitFirst.aad_.engine_, "JIT");
+    ASSERT_TRUE(jitFirst.aad_.fallback_.empty());
+    ASSERT_EQ(jitFirst.aad_.isa_, expectedIsa);
+    ASSERT_EQ(jitFirst.aad_.lanes_, expectedLanes);
+    ASSERT_GT(jitFirst.aad_.codeBytes_, 0U);
+    ASSERT_GT(jitFirst.aad_.workspaceBytesPerWorker_, 0U);
+
+    const auto jitCached = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_TRUE(jitCached.aad_.cacheHit_);
+    ASSERT_EQ(jitCached.aad_.isa_, jitFirst.aad_.isa_);
+    ASSERT_EQ(jitCached.aad_.lanes_, jitFirst.aad_.lanes_);
+    ASSERT_EQ(jitCached.aad_.codeBytes_, jitFirst.aad_.codeBytes_);
+    ASSERT_EQ(jitCached.aad_.forwardSpills_, jitFirst.aad_.forwardSpills_);
+    ASSERT_EQ(jitCached.aad_.reverseSpills_, jitFirst.aad_.reverseSpills_);
+
+    auto soAadetSettings = Cases::Settings("AADET");
+    soAadetSettings.secondOrderInputs_ = {"spot", "vol"};
+    const auto soAadet = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), soAadetSettings);
+    ASSERT_EQ(soAadet.aad_.engine_, "AADET");
+    ASSERT_TRUE(soAadet.aad_.fallback_.empty());
+    ASSERT_TRUE(soAadet.aad_.isa_.empty());
+    ASSERT_EQ(soAadet.aad_.lanes_, 0U);
+
+    auto soSettings = Cases::Settings("JIT");
+    soSettings.secondOrderInputs_ = {"spot", "vol"};
+    const auto jitSo = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), soSettings);
+    ASSERT_EQ(jitSo.aad_.engine_, "JIT");
+    ASSERT_TRUE(jitSo.aad_.fallback_.empty());
+    ASSERT_EQ(jitSo.aad_.isa_, expectedIsa);
+    ASSERT_EQ(jitSo.aad_.lanes_, expectedLanes);
+    ASSERT_GT(jitSo.aad_.codeBytes_, 0U);
+
+    auto fallbackSettings = Cases::Settings("JIT");
+    fallbackSettings.rsg_ = "irn";
+    const auto fallback = Script::MCSimulation<Number_>(callProd, callModel, 128, Cases::Valuation(), fallbackSettings);
+    ASSERT_FALSE(fallback.aad_.fallback_.empty());
+    ASSERT_TRUE(fallback.aad_.isa_.empty());
+    ASSERT_EQ(fallback.aad_.lanes_, 0U);
+    ASSERT_EQ(fallback.aad_.codeBytes_, 0U);
+    ASSERT_EQ(fallback.aad_.forwardSpills_, 0U);
+    ASSERT_EQ(fallback.aad_.reverseSpills_, 0U);
+}
+
 namespace {
     Dal::Vector_<String_> ModelParamLabels(const Handle_<ModelData_>& model) {
         return Dal::CreateModel<double>(model)->ParameterLabels();

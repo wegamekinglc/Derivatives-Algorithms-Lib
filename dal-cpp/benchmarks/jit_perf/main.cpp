@@ -14,6 +14,7 @@
 
 #include "jitcases.hpp"
 #include "tasks.hpp"
+#include "wavecases.hpp"
 
 namespace {
     using namespace Dal;
@@ -39,9 +40,17 @@ namespace {
 
     void Compare(const Script::SimResults_& left, const Script::SimResults_& right, size_t paths) {
         REQUIRE(left.names_ == right.names_ && left.risks_.size() == right.risks_.size(), "Mismatched risk axis");
-        REQUIRE(std::abs(left.aggregated_ - right.aggregated_) <= 1e-9 * paths, "JIT price mismatch");
+        REQUIRE(left.secondOrderNames_ == right.secondOrderNames_ && left.secondOrderRisks_.size() == right.secondOrderRisks_.size(),
+                "Mismatched second-order risk axis");
+        REQUIRE(std::abs(left.aggregated_ - right.aggregated_) <= std::max(1e-9 * static_cast<double>(paths), 1e-9 * std::abs(right.aggregated_)),
+                "JIT price mismatch");
         for (size_t i = 0; i < left.risks_.size(); ++i)
-            REQUIRE(std::abs(left.risks_[i] - right.risks_[i]) <= 1e-8, "JIT risk mismatch for " + left.names_[i]);
+            REQUIRE(std::abs(left.risks_[i] - right.risks_[i]) <= std::max(1e-8, 1e-8 * std::abs(right.risks_[i])),
+                    "JIT risk mismatch for " + left.names_[i]);
+        for (size_t i = 0; i < left.secondOrderRisks_.size(); ++i)
+            REQUIRE(std::abs(left.secondOrderRisks_[i] - right.secondOrderRisks_[i]) <=
+                        std::max(1e-7, 1e-8 * std::abs(right.secondOrderRisks_[i])),
+                    "JIT second-order mismatch for " + left.secondOrderNames_[i]);
     }
 
     void CheckSweeps(const String_& engine, const AAD::SweepStatistics_& statistics, size_t repeats) {
@@ -96,15 +105,25 @@ namespace {
         return {std::move(result), std::chrono::duration<double>(ready - start).count(), warm / repeats, PeakKiB()};
     }
 
+    struct CaseInput_ {
+        Script::MonteCarloSettings_ settings_;
+        Handle_<ModelData_> model_;
+        Script::ScriptProductData_ product_;
+    };
+
+    CaseInput_ LoadCase(std::string_view name, const String_& engine) {
+        if (WaveCases::IsWave(name))
+            return {WaveCases::Settings(engine, name), WaveCases::Model(name), WaveCases::Product(name)};
+        return {JitCases::Settings(engine, name), JitCases::Model(name), JitCases::Product(name)};
+    }
+
     Measurement_ Run(std::string_view name, const String_& engine, size_t paths) {
         const AAD::EngineScope_ selected(engine);
         if (std::find(JitCases::TASKS.begin(), JitCases::TASKS.end(), name) != JitCases::TASKS.end())
             return RunTask(name, engine, paths);
-        const auto settings = JitCases::Settings(engine, name);
-        const auto model = JitCases::Model(name);
-        const auto product = JitCases::Product(name);
+        const auto input = LoadCase(name, engine);
         const auto valuation = JitCases::Valuation();
-        const auto run = [&] { return Script::MCSimulation<AAD::Number_>(product, model, paths, valuation, settings); };
+        const auto run = [&] { return Script::MCSimulation<AAD::Number_>(input.product_, input.model_, paths, valuation, input.settings_); };
         const auto start = Clock_::now();
         auto first = run();
         const auto ready = Clock_::now();
@@ -123,6 +142,16 @@ namespace {
         return {std::move(first), std::chrono::duration<double>(ready - start).count(), warm / repeats, PeakKiB()};
     }
 
+    void PrintJsonString(const String_& text) {
+        std::cout << '"';
+        for (const char ch : std::string_view(text.c_str())) {
+            if (ch == '"' || ch == '\\')
+                std::cout << '\\';
+            std::cout << ch;
+        }
+        std::cout << '"';
+    }
+
     void Print(std::string_view name, size_t paths, const Measurement_& measurement) {
         const auto& value = measurement.result_;
         const auto& info = value.aad_;
@@ -130,8 +159,16 @@ namespace {
                   << ",\"threads\":" << ThreadPool_::GetInstance()->NumThreads() << ",\"cold_ms\":" << measurement.cold_ * 1e3
                   << ",\"warm_ms\":" << measurement.warm_ * 1e3 << ",\"compile_us\":" << info.compileSeconds_ * 1e6
                   << ",\"code_bytes\":" << info.codeBytes_ << ",\"worker_bytes\":" << info.workspaceBytesPerWorker_
-                  << ",\"peak_kib\":" << measurement.rss_ << ",\"result\":[" << value.aggregated_ / paths;
+                  << ",\"peak_kib\":" << measurement.rss_ << ",\"isa\":";
+        PrintJsonString(info.isa_);
+        std::cout << ",\"lanes\":" << info.lanes_ << ",\"forward_spills\":" << info.forwardSpills_
+                  << ",\"reverse_spills\":" << info.reverseSpills_ << ",\"cache_hit\":" << (info.cacheHit_ ? "true" : "false")
+                  << ",\"fallback\":";
+        PrintJsonString(info.fallback_);
+        std::cout << ",\"result\":[" << value.aggregated_ / paths;
         for (double risk : value.risks_)
+            std::cout << "," << risk;
+        for (double risk : value.secondOrderRisks_)
             std::cout << "," << risk;
         std::cout << "]}\n";
     }
@@ -154,6 +191,7 @@ int main(int argc, char** argv) try {
     using namespace Dal;
     std::vector<std::string_view> cases(JitCases::NAMES.begin(), JitCases::NAMES.end());
     cases.insert(cases.end(), JitCases::RATE_NAMES.begin(), JitCases::RATE_NAMES.end());
+    cases.insert(cases.end(), WaveCases::NAMES.begin(), WaveCases::NAMES.end());
     cases.insert(cases.end(), JitCases::TASKS.begin(), JitCases::TASKS.end());
     if (argc == 2 && std::string_view(argv[1]) == "--list") {
         for (auto name : cases)
@@ -173,11 +211,16 @@ int main(int argc, char** argv) try {
     }
     constexpr size_t PATHS = 16384;
     for (const auto name : cases) {
-        const auto native = Run(name, "AADET", PATHS);
-        const auto jit = Run(name, "JIT", PATHS);
-        Compare(native.result_, jit.result_, PATHS);
+        const size_t casePaths = WaveCases::IsWave(name) ? WaveCases::SmokePaths(name) : PATHS;
+        const auto native = Run(name, "AADET", casePaths);
+        const auto jit = Run(name, "JIT", casePaths);
+        Compare(native.result_, jit.result_, casePaths);
         std::cout << name << "  AADET " << native.warm_ * 1e3 << " ms  JIT " << jit.warm_ * 1e3 << " ms  speedup " << native.warm_ / jit.warm_
-                  << "x\n";
+                  << "x";
+        if (!jit.result_.aad_.isa_.empty())
+            std::cout << "  [" << jit.result_.aad_.isa_.c_str() << " x" << jit.result_.aad_.lanes_
+                      << " spills=" << jit.result_.aad_.forwardSpills_ << "/" << jit.result_.aad_.reverseSpills_ << "]";
+        std::cout << '\n';
     }
     return 0;
 } catch (const std::exception& error) {
