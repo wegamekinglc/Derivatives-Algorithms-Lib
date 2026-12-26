@@ -894,14 +894,27 @@ TEST(ScriptAmericanCashflowTest, TestJitMatchesAadetAcrossPrimalFrozenAadTwoFact
     for (size_t i = 0; i < aadetRetrain.risks_.size(); ++i)
         ASSERT_NEAR(jitRetrain.risks_[i], aadetRetrain.risks_[i], 1e-7);
 
-    const auto model2f = NamedGsr(TODAY, TwoFactorSettings(TODAY));
+    // Use an earlier fixing date so the known coupon is genuinely independent of the 2F state at FIRST_EXERCISE.
+    const Date_ earlyFixing = TODAY.AddDays(180);
+    const ScriptProductData_ product2f(
+        "exercise-into-2f-swap",
+        {Cell_("K"), Cell_("STREAM Swap2Y"), Cell_("STREAM Swap1Y"), Cell_(earlyFixing), Cell_(FIRST_EXERCISE), Cell_(SECOND_EXERCISE),
+         Cell_(SECOND_EXERCISE), Cell_(FINAL_PAYMENT), Cell_(FINAL_PAYMENT), Cell_(FINAL_PAYMENT)},
+        {"0.03", "USD", "USD", FloatCoupon("Swap2Y", earlyFixing, SECOND_EXERCISE), "EXERCISE INTO Swap2Y", "EXERCISE INTO Swap1Y",
+         FixedCoupon("Swap2Y"), FixedCoupon("Swap2Y"), "Swap1Y PAYS 0.017", FixedCoupon("Swap1Y")});
+    auto vol2f = TwoFactorSettings(TODAY);
+    vol2f.hKnotDates_.push_back(SECOND_EXERCISE);
+    vol2f.hValues_ = Matrix_<>(2, 2, 1.0);
+    vol2f.hValues_(1, 0) = -0.4;
+    vol2f.hValues_(1, 1) = 0.65;
+    const auto model2f = NamedGsr(TODAY, vol2f);
     sim.lsmcPolicyRiskMode_ = "Frozen";
     sim.lsmcBasisDegree_ = 2;
     sim.aadEngine_ = "AADET";
-    const auto aadet2f = MCSimulation<AAD::Number_>(product, model2f, 512, valuation, sim);
+    const auto aadet2f = MCSimulation<AAD::Number_>(product2f, model2f, 512, valuation, sim);
     sim.aadEngine_ = "JIT";
-    const auto jit2f = MCSimulation<AAD::Number_>(product, model2f, 512, valuation, sim);
+    const auto jit2f = MCSimulation<AAD::Number_>(product2f, model2f, 512, valuation, sim);
     ASSERT_NEAR(jit2f.aggregated_ / 512.0, aadet2f.aggregated_ / 512.0, 1e-11);
     for (size_t i = 0; i < aadet2f.risks_.size(); ++i)
-        ASSERT_NEAR(jit2f.risks_[i], aadet2f.risks_[i], 1e-6 * (1.0 + std::abs(aadet2f.risks_[i])));
+        ASSERT_NEAR(jit2f.risks_[i], aadet2f.risks_[i], 1e-8 * (1.0 + std::abs(aadet2f.risks_[i])));
 }
