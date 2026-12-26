@@ -2208,7 +2208,7 @@ namespace Dal::Script {
         }
 
         void ValidatePreparedReplaySettings(const MonteCarloSettings_& prepared, const MonteCarloSettings_& requested) {
-            REQUIRE2(prepared.secondOrderInputs_ == requested.secondOrderInputs_,
+            REQUIRE2(prepared.secondOrderInputs_ == requested.secondOrderInputs_ && prepared.fullHessian_ == requested.fullHessian_,
                      "InvalidSecondOrderInput: second_order_inputs differ from the preparation snapshot", ScriptError_);
             REQUIRE2(prepared.lsmcSecondOrderRecordingCapacityBudgetBytes_ == requested.lsmcSecondOrderRecordingCapacityBudgetBytes_,
                      "UnsupportedSecondOrder: lsmcSecondOrderRecordingCapacityBudgetBytes_ differs from the preparation snapshot", ScriptError_);
@@ -2312,8 +2312,7 @@ namespace Dal::Script {
                 request);
             partial->aggregated_ = result.Value();
             partial->risks_ = result.Gradient();
-            for (size_t row = 0; row < input.diagonals_.size(); ++row)
-                partial->componentSums_[row] = result.HessianProducts()(static_cast<int>(row), static_cast<int>(input.diagonals_[row]));
+            Detail::CollectCurvatures(result.HessianProducts(), input.diagonals_, &partial->componentSums_);
         }
 
         void
@@ -2496,7 +2495,7 @@ namespace Dal::Script {
             ctx.modelData_ = modelData.get();
             return TrainFrozenPolicy(ctx, counts);
         }();
-        auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+        auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_, simulation.fullHessian_);
         result.aad_.engine_ = Detail::SweepEngine();
         if (simulation.aadEngine_ == "JIT")
             result.aad_.fallback_ = "LSMC second-order replay";
@@ -2515,6 +2514,7 @@ namespace Dal::Script {
             gradient /= divisor;
         for (double& diagonal : result.secondOrderRisks_)
             diagonal /= divisor;
+        Detail::FinishHessian(simulation.fullHessian_, &result);
         return result;
     }
 

@@ -49,6 +49,7 @@ namespace Dal::Script {
         Vector_<> risks_;
         Vector_<String_> names_;
         Vector_<> secondOrderRisks_;
+        Vector_<> hessian_;
         Vector_<String_> secondOrderNames_;
         std::map<String_, size_t> results_;
         std::map<String_, size_t> secondOrderResults_;
@@ -64,6 +65,13 @@ namespace Dal::Script {
             const auto it = secondOrderResults_.find(name);
             REQUIRE2(it != secondOrderResults_.end(), "second-order simulation result '" + name + "' is not available", ScriptError_);
             return secondOrderRisks_[it->second];
+        }
+
+        [[nodiscard]] double Hessian(const String_& first, const String_& second) const {
+            const auto i = secondOrderResults_.find(first), j = secondOrderResults_.find(second);
+            REQUIRE2(!hessian_.empty() && i != secondOrderResults_.end() && j != secondOrderResults_.end(),
+                     "InvalidSecondOrderInput: Hessian entry is unavailable", ScriptError_);
+            return hessian_[i->second * secondOrderNames_.size() + j->second];
         }
     };
 
@@ -1547,13 +1555,32 @@ namespace Dal::Script {
     }
 
     namespace Detail {
-        inline SimResults_ MakeSecondOrderResult(const Vector_<String_>& names, const Vector_<String_>& secondOrderNames) {
+        inline SimResults_ MakeSecondOrderResult(const Vector_<String_>& names, const Vector_<String_>& secondOrderNames, bool full = false) {
             SimResults_ result(names);
             result.secondOrderNames_ = secondOrderNames;
-            result.secondOrderRisks_.Resize(secondOrderNames.size());
+            const auto size = secondOrderNames.size();
+            REQUIRE2(!full || size > 0, "InvalidSecondOrderInput: full Hessian requires selected inputs", ScriptError_);
+            result.secondOrderRisks_.Resize(full ? size * size : size);
             for (size_t i = 0; i < secondOrderNames.size(); ++i)
                 result.secondOrderResults_[secondOrderNames[i]] = i;
             return result;
+        }
+
+        inline void FinishHessian(bool full, SimResults_* result) {
+            if (!full)
+                return;
+            const auto size = result->secondOrderNames_.size();
+            result->hessian_ = std::move(result->secondOrderRisks_);
+            result->secondOrderRisks_.Resize(size);
+            for (size_t i = 0; i < size; ++i)
+                result->secondOrderRisks_[i] = result->hessian_[i * size + i];
+        }
+
+        template <class C_> void CollectCurvatures(const Matrix_<>& products, const C_& axes, Vector_<>* values) {
+            const size_t width = values->size() == axes.size() ? 1 : axes.size();
+            for (size_t row = 0; row < axes.size(); ++row)
+                for (size_t col = 0; col < width; ++col)
+                    (*values)[row * width + col] = products(static_cast<int>(row), static_cast<int>(axes[width == 1 ? row : col]));
         }
 
         inline Matrix_<> SecondOrderDirections(const Vector_<String_>& names, const Vector_<String_>& selected) {
@@ -1645,15 +1672,6 @@ namespace Dal::Script {
             return cols;
         }
 
-        template <class E_> void CopySecondOrderBatch(const E_& evaluated, const Matrix_<>& directions, SimResults_* batch) {
-            batch->aggregated_ = evaluated.Value();
-            batch->risks_ = evaluated.Gradient();
-            for (int row = 0; row < directions.Rows(); ++row)
-                for (int column = 0; column < directions.Cols(); ++column)
-                    if (directions(row, column) == 1.0)
-                        batch->secondOrderRisks_[row] = evaluated.HessianProducts()(row, column);
-        }
-
         template <class P_>
         bool TrySecondOrderJitSimulation(const P_& product,
                                          const AAD::Model_<double>& metadata,
@@ -1703,16 +1721,20 @@ namespace Dal::Script {
         const auto metadata = CreateModel<double>(modelData);
         const auto names = Vector::Join(metadata->ParameterLabels(), product.ConstVarNames());
         const auto directions = Detail::SecondOrderDirections(names, settings.secondOrderInputs_);
-        auto values = Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_);
-        if (product.EventDates().empty())
+        auto values = Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_, settings.fullHessian_);
+        if (product.EventDates().empty()) {
+            Detail::FinishHessian(settings.fullHessian_, &values);
             return values;
+        }
         metadata->Allocate(product.TimeLine(), product.DefLine());
         metadata->Init(product.TimeLine(), product.DefLine());
         values.aad_.engine_ = "AADET";
         const bool jit = Detail::TrySecondOrderJitSimulation(product, *metadata, modelData, nPaths, settings, directions, &values);
         Detail::ReportJit("ScriptMC.SecondOrder", values.aad_);
-        if (jit)
+        if (jit) {
+            Detail::FinishHessian(settings.fullHessian_, &values);
             return values;
+        }
         Vector_<> point;
         point.reserve(names.size());
         for (const auto* parameter : metadata->Parameters())
@@ -1720,26 +1742,33 @@ namespace Dal::Script {
         const auto initial = product.template BuildEvalState<double>();
         point.Append(initial.ConstVarVals());
         const size_t modelParameters = metadata->Parameters().size();
+        const auto axes = Detail::SecondOrderColumns(directions);
         const BatchPlan_ plan(nPaths, 1);
-        Vector_<SimResults_> batches;
-        batches.reserve(plan.BatchCount());
-        for (size_t i = 0; i < plan.BatchCount(); ++i)
-            batches.push_back(Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_));
-        Detail::RunSimulationBatches(ThreadPool_::GetInstance(), plan, nullptr,
-                                     [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_>) {
-                                         const auto evaluated = Detail::EvaluateSecondOrderBatch(
-                                             product, modelData, settings, batch, point, directions, modelParameters);
-                                         Detail::CopySecondOrderBatch(evaluated, directions, &batches[index]);
-                                     });
-        for (const auto& batch : batches) {
-            values.aggregated_ += batch.aggregated_;
-            values.risks_ += batch.risks_;
-            values.secondOrderRisks_ += batch.secondOrderRisks_;
-        }
+        using Partial = Detail::WeightedAADBatchValues_;
+        const size_t capacity = Detail::ChunkPartialCapacity(
+            plan.BatchCount(), Detail::NumericPartialBytes(Detail::ProfileArrays(values.risks_, values.secondOrderRisks_), sizeof(double)));
+        Detail::OrderedChunkResults_<Partial> partials(
+            Detail::MakeSimulationPartials(capacity, [&] { return Partial(values.risks_.size(), values.secondOrderRisks_.size()); }));
+        Detail::RunChunkWorkers(
+            ThreadPool_::GetInstance(), plan, &partials, nullptr,
+            [&](const auto& run) {
+                run([&](const PathBatch_& batch, Partial* partial, std::unique_ptr<Random_>) {
+                    const auto evaluated = Detail::EvaluateSecondOrderBatch(product, modelData, settings, batch, point, directions, modelParameters);
+                    partial->aggregated_ = evaluated.Value();
+                    partial->risks_ = evaluated.Gradient();
+                    Detail::CollectCurvatures(evaluated.HessianProducts(), axes, &partial->componentSums_);
+                });
+            },
+            [&](const Partial& partial) {
+                values.aggregated_ += partial.aggregated_;
+                values.risks_ += partial.risks_;
+                values.secondOrderRisks_ += partial.componentSums_;
+            });
         const double divisor = static_cast<double>(nPaths);
         const auto normalize = [divisor](double value) { return value / divisor; };
         std::transform(values.risks_.begin(), values.risks_.end(), values.risks_.begin(), normalize);
         std::transform(values.secondOrderRisks_.begin(), values.secondOrderRisks_.end(), values.secondOrderRisks_.begin(), normalize);
+        Detail::FinishHessian(settings.fullHessian_, &values);
         return values;
     }
 
@@ -1763,6 +1792,8 @@ namespace Dal::Script {
                              size_t nPaths,
                              const MonteCarloSettings_& settings) {
         ValidateAadEngine(settings.aadEngine_);
+        REQUIRE2(!settings.fullHessian_ || !settings.secondOrderInputs_.empty(), "InvalidSecondOrderInput: full Hessian requires selected inputs",
+                 ScriptError_);
         if (!settings.secondOrderInputs_.empty()) {
             REQUIRE2((!std::is_same_v<T_, double>), "UnsupportedExecutionMode: second-order risk requires AAD evaluation", ScriptError_);
             return MCSecondOrderSimulation(product, modelData, nPaths, settings);

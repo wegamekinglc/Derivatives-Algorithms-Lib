@@ -469,6 +469,10 @@ TEST(LsmcSecondOrderTest, TestGsrDiscountsDelayedSameDayCashFlowWithActiveNumera
     ASSERT_NEAR(result.SecondOrder("g:2025-09-28"), expected * (slope * slope - 9.0 / 4.0), 1e-12);
     ASSERT_NEAR(result["logdf:OIS:2027-09-28"], expected, 1e-13);
     ASSERT_NEAR(result.SecondOrder("logdf:OIS:2027-09-28"), expected, 1e-13);
+    fixture.settings_.fullHessian_ = true;
+    const auto full = Evaluate(fixture, 1);
+    ASSERT_NEAR(full.Hessian("g:2025-09-28", "logdf:OIS:2027-09-28"), expected * slope, 1e-12);
+    ASSERT_NEAR(full.Hessian("logdf:OIS:2027-09-28", "g:2025-09-28"), expected * slope, 1e-12);
 }
 
 TEST(LsmcSecondOrderTest, TestReplicatesAndTailBatchesReduceInFixedOrder) {

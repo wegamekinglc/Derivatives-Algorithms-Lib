@@ -18,6 +18,10 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-27
 
+- Request [full Monte Carlo Hessians](docs/methodology/aad/monte-carlo-second-order.md)
+  for selected risk factors in C++ and Python.
+- Compile [historical script state and shared portfolio outputs](docs/methodology/aad/engines.md#script-path-selection)
+  with optional reverse checkpointing and cache-aware execution.
 - Inspect [JIT execution by phase](docs/methodology/aad/engines.md#observing-execution)
   across Script MC, LSMC, AMC, CalibrationMC and portfolio replay, including
   forward-only kernels, fallback reasons and prepared-plan reuse.

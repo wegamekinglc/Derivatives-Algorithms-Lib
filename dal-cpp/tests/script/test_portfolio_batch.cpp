@@ -366,6 +366,7 @@ TEST(PortfolioBatchTest, TestAbsolutePathsAndPrivateVectorHistoryMatchIndependen
                     Dal::Script::Detail::EvaluatePortfolioWeightedBatch(portfolio, 0, batch, {Payoff(portfolio, 0, 3.0), Payoff(portfolio, 1, -2.0)});
                 const auto first = IndependentBatch(portfolio, 0, batch);
                 const auto second = IndependentBatch(portfolio, 1, batch);
+                ASSERT_FALSE(result.aad_.WholePath());
                 ASSERT_EQ(result.componentSums_, Vector_<>({first.aggregated_, second.aggregated_}));
                 ASSERT_NEAR(result.weightedSum_ / 257, (3 * first.aggregated_ - 2 * second.aggregated_) / 257, 1e-10);
                 ASSERT_EQ(result.modelGradientSums_.size(), 4);
@@ -440,6 +441,8 @@ TEST(PortfolioBatchTest, TestHistoricalPrefixAndDirectConstantAliasesReverseOnce
             Dal::Script::Detail::EvaluatePortfolioWeightedBatch(portfolio, 0, {0, 19},
                                                                 {Payoff(portfolio, 1, -1.0), NamedOutput(portfolio, 0, "alias2", 1.0),
                                                                  NamedOutput(portfolio, 0, "prefix", 1.0), NamedOutput(portfolio, 0, "alias", 1.0)});
+        if (compiled && simulation.aadEngine_ == "JIT" && JitAvailable())
+            ASSERT_TRUE(result.aad_.WholePath()) << result.aad_.fallback_;
         ASSERT_DOUBLE_EQ(result.weightedSum_ / 19, -250.0);
         ASSERT_DOUBLE_EQ(result.componentSums_[0] / 19, 660.0);
         ASSERT_DOUBLE_EQ(result.componentSums_[1] / 19, 5.0);

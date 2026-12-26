@@ -453,6 +453,26 @@ def test_mc_second_order_rejects_unknown_and_duplicate_inputs():
             )
 
 
+def test_mc_full_hessian_and_optional_jit_modes():
+    today = dal.Date_(2026, 10, 1)
+    product = dal.Product_New(["SCALE", today], ["2", "pay PAYS SCALE * spot() ^ 2"])
+    model = dal.BSModelData_New(spot=100.0, vol=0.2, rate=0.03, div=0.01)
+    settings = dal.MonteCarloSettings_(
+        second_order_inputs=["SCALE", "spot"], full_hessian=True, adaptive_jit=True, jit_checkpoint=True
+    )
+    assert settings.full_hessian and settings.adaptive_jit and settings.jit_checkpoint
+    result = dal.MonteCarlo_ValueWithRisk(
+        product, model, 16, request=dal.RiskRequest_(inputs=["model:0"]),
+        valuation=dal.ScriptValuationSettings_(evaluation_date=today), simulation=settings,
+    )
+    assert result.second_order_names == ["SCALE", "spot"]
+    assert result.hessian[0, 1] == pytest.approx(200.0)
+    assert result.hessian[1, 1] == pytest.approx(4.0)
+    assert result.legacy_values["d2[spot,SCALE]"] == pytest.approx(200.0)
+    settings.full_hessian = False
+    assert not settings.full_hessian
+
+
 def test_mc_structured_risk_retains_second_order_results():
     product = dal.Product_New([dal.Date_(2026, 10, 1)], ["pay PAYS spot() ^ 2"])
     model = dal.BSModelData_New(spot=100.0, vol=0.2, rate=0.03, div=0.01)

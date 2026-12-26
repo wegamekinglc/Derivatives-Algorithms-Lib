@@ -667,8 +667,7 @@ namespace Dal::Script {
             const auto evaluated = AAD::EvaluateForwardOverReverse(value, curvature.point_, curvature.request_);
             result->sum_ = evaluated.Value();
             result->risks_ = evaluated.Gradient();
-            for (size_t row = 0; row < curvature.axes_.size(); ++row)
-                result->curvatures_[row] = evaluated.HessianProducts()(static_cast<int>(row), static_cast<int>(curvature.axes_[row]));
+            Detail::CollectCurvatures(evaluated.HessianProducts(), curvature.axes_, &result->curvatures_);
         }
 
         Vector_<Detail::JitAmcPolicyDay_> MakeJitAmcPolicy(const Vector_<Policy_>& policy) {
@@ -989,7 +988,9 @@ namespace Dal::Script {
             const auto names = Vector::Join(model.ParameterLabels(), product.ConstVarNames());
             if (!simulation.secondOrderInputs_.empty())
                 static_cast<void>(Detail::SecondOrderDirections(names, simulation.secondOrderInputs_));
-            return Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+            auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_, simulation.fullHessian_);
+            Detail::FinishHessian(simulation.fullHessian_, &result);
+            return result;
         }
 
         std::optional<PreparedScript_> PrepareHard(const ScriptProductData_& lowered,
@@ -1004,6 +1005,7 @@ namespace Dal::Script {
             execution.enableAad_ = false;
             execution.lsmcPolicyRiskMode_ = "Frozen";
             execution.secondOrderInputs_.clear();
+            execution.fullHessian_ = false;
             execution.lsmcSecondOrderRecordingCapacityBudgetBytes_.reset();
             return PrepareScript(lowered, model, settings, execution, {}, contract);
         }
@@ -1090,7 +1092,7 @@ namespace Dal::Script {
                 return;
             const auto& simulation = run.prepared_.Simulation();
             const size_t nRisks = simulation.enableAad_ ? result->names_.size() : 0;
-            const size_t nCurvatures = result->secondOrderNames_.size();
+            const size_t nCurvatures = result->secondOrderRisks_.size();
             PricingBatch_ total(run.plan_.exercises_.size(), nRisks, nCurvatures);
             const BatchPlan_ batches(nPaths, 1, run.curvature_ ? 64 : BATCH_SIZE);
             Vector_<> replicateMeans;
@@ -1112,6 +1114,7 @@ namespace Dal::Script {
                 result->risks_[j] = total.risks_[j] / denominator;
             for (size_t j = 0; j < nCurvatures; ++j)
                 result->secondOrderRisks_[j] = total.curvatures_[j] / denominator;
+            Detail::FinishHessian(simulation.fullHessian_, result);
             SetDiagnostics(run.prepared_, run.plan_, run.policy_, run.model_.FactorNames(), counts, nPaths, total, replicateMeans, diagnostics);
         }
 
@@ -1152,7 +1155,7 @@ namespace Dal::Script {
                                    const std::function<void(const PreparedScript_&)>& onPrepared) {
             const auto prepared = PrepareScript(lowered, model, settings, simulation, {}, contract);
             const auto names = Vector::Join(model->ParameterLabels(), prepared.ConstVarNames());
-            auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_);
+            auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_, simulation.fullHessian_);
             if (simulation.enableAad_ && model->NumFactors() == 2)
                 ValidateTwoFactorFrozenStepRisk(*model);
             const auto plan = Plan(prepared, source, position, model->NumFactors());

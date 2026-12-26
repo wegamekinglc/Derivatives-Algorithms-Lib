@@ -194,6 +194,8 @@ namespace Dal::AAD::Jit {
         // Repeated event dates often use the same strike, smoothing width and step.
         std::array<Slot_, 8> recent_{};
         size_t literals_ = 0;
+        bool portfolio_ = false;
+        bool checkpoint_ = false;
         Scalar_ Literal(double x) {
             if (x == 1.0 || (x == 0.0 && !std::signbit(x))) {
                 auto& slot = x == 1.0 ? one_ : zero_;
@@ -212,7 +214,8 @@ namespace Dal::AAD::Jit {
             return result;
         }
         bool operator==(const Graph_& other) const {
-            return std::tie(active_, normals_, passiveParams_, root_, outputs_, nodes_, guards_, tables_, loopCalls_) ==
+            return portfolio_ == other.portfolio_ && checkpoint_ == other.checkpoint_ &&
+                   std::tie(active_, normals_, passiveParams_, root_, outputs_, nodes_, guards_, tables_, loopCalls_) ==
                        std::tie(other.active_, other.normals_, other.passiveParams_, other.root_, other.outputs_, other.nodes_, other.guards_,
                                 other.tables_, other.loopCalls_) &&
                    SameLoopBodies(loopBodies_, other.loopBodies_);
@@ -442,6 +445,7 @@ namespace Dal::AAD::Jit {
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport = true);
     [[nodiscard]] Kernel_ CompileWide(const Graph_& graph);
+    [[nodiscard]] Kernel_ CompileAdaptive(const Graph_& graph, size_t paths, bool forwardOnly);
     [[nodiscard]] Kernel_ CompileForward(const Graph_& graph);
     [[nodiscard]] Kernel_ CompileForwardWide(const Graph_& graph);
     [[nodiscard]] Graph_ BuildTangentGraph(const Graph_& primal, const std::vector<size_t>& tangentInputs);

@@ -1,7 +1,9 @@
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -266,9 +268,21 @@ namespace Dal::AAD::Jit {
             size_t libmExpOffset_ = 0;
             size_t libmLogOffset_ = 0;
             size_t libmPowOffset_ = 0;
-            Xbyak::Label expLabel_;
-            Xbyak::Label logLabel_;
             Xbyak::Label ncdfLabel_;
+
+            [[nodiscard]] std::uintptr_t Base() const { return reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>()); }
+
+            static std::uintptr_t ElementaryAddress(Op_ op, bool compared) {
+                static const VectorMathStubs_ stubs{&VectorMathStubs_::EmitExp, &VectorMathStubs_::EmitLog};
+                if (op == Op_::EXP)
+                    return stubs.Base() + (compared ? stubs.libmExpOffset_ : stubs.expOffset_);
+                return stubs.Base() + (compared ? stubs.libmLogOffset_ : stubs.logOffset_);
+            }
+
+            void CallElementary(Op_ op) {
+                mov(rax, ElementaryAddress(op, false));
+                call(rax);
+            }
 
             void EmitVec(Xbyak::Label* label, std::uint64_t bits) {
                 align(static_cast<int>(PACK_BYTES));
@@ -417,7 +431,6 @@ namespace Dal::AAD::Jit {
             void EmitExp(bool fma) {
                 align(32);
                 expOffset_ = getSize();
-                L(expLabel_);
                 endbr64();
                 if (!fma) {
                     libmExpOffset_ = expOffset_;
@@ -485,7 +498,6 @@ namespace Dal::AAD::Jit {
             void EmitLog(bool fma) {
                 align(32);
                 logOffset_ = getSize();
-                L(logLabel_);
                 endbr64();
                 if (!fma) {
                     libmLogOffset_ = logOffset_;
@@ -588,14 +600,14 @@ namespace Dal::AAD::Jit {
                 vandpd(V(1), V(0), ptr[rip + cAbsMask]);
                 EmitJumpIfNotAllCmp(V(1), ptr[rip + cMax], _CMP_LE_OQ, V(2), slow);
 
-                // On entry rsp % 16 == 8; reserve 2*PACK_BYTES + 8B (16B aligned) for x and z across call(expLabel_).
+                // Save x and z in a 16-byte aligned frame across the exponential call.
                 constexpr int frameBytes = static_cast<int>(2 * PACK_BYTES + 8);
                 sub(rsp, frameBytes);
                 vmovupd(ptr[rsp], V(0));
                 vmovupd(ptr[rsp + static_cast<int>(PACK_BYTES)], V(1));
                 vmulpd(V(0), V(1), V(1));
                 vmulpd(V(0), V(0), ptr[rip + cNegHalf]);
-                call(expLabel_);
+                CallElementary(Op_::EXP);
 
                 vmovupd(V(4), ptr[rsp + static_cast<int>(PACK_BYTES)]);
                 vmovapd(V(1), ptr[rip + p6]);
@@ -680,7 +692,7 @@ namespace Dal::AAD::Jit {
                 vmovupd(ptr[rsp], V(2));
                 vmulpd(V(0), V(0), V(0));
                 vmulpd(V(0), V(0), ptr[rip + cNegHalf]);
-                call(expLabel_);
+                CallElementary(Op_::EXP);
                 vmulpd(V(0), V(0), ptr[rip + cInvSqrt2Pi]);
                 vmovupd(V(2), ptr[rsp]);
                 vandpd(V(0), V(0), V(2));
@@ -756,10 +768,10 @@ namespace Dal::AAD::Jit {
                 constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
                 sub(rsp, frameBytes);
                 vmovupd(ptr[rsp], V(1));
-                call(logLabel_);
+                CallElementary(Op_::LOG);
                 vmovupd(V(1), ptr[rsp]);
                 vmulpd(V(0), V(0), V(1));
-                call(expLabel_);
+                CallElementary(Op_::EXP);
                 add(rsp, frameBytes);
                 ret();
 
@@ -773,15 +785,14 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitDualSlowFallback(Op_ op) {
-                const Xbyak::Label& target = op == Op_::EXP ? expLabel_ : logLabel_;
                 constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
                 sub(rsp, frameBytes);
                 vmovupd(ptr[rsp], V(1));
-                call(target);
+                CallElementary(op);
                 vmovupd(V(1), ptr[rsp]);
                 vmovupd(ptr[rsp], V(0));
                 vmovapd(V(0), V(1));
-                call(target);
+                CallElementary(op);
                 vmovapd(V(1), V(0));
                 vmovupd(V(0), ptr[rsp]);
                 add(rsp, frameBytes);
@@ -1029,28 +1040,18 @@ namespace Dal::AAD::Jit {
                 EmitVecDouble(&c19, 2.0 / 19.0);
             }
 
-        public:
-            VectorMathStubs_() : CodeGenerator(AVX512_ ? 49152 : 24576, Xbyak::DontSetProtectRWE) {
-                const bool fma = AVX512_ ? true : HasFma();
-                EmitExp(fma);
-                EmitLog(fma);
-                EmitNcdf(fma);
-                EmitNpdf(fma);
-                EmitErfc(fma);
-                EmitPow(fma);
-                EmitExp2(fma);
-                EmitLog2(fma);
-                ready();
-                setProtectModeRE();
+            using Emitter_ = void (VectorMathStubs_::*)(bool);
+
+            explicit VectorMathStubs_(std::initializer_list<Emitter_> emitters) : CodeGenerator(4096, Xbyak::AutoGrow) {
+                const bool fma = AVX512_ || HasFma();
+                for (const auto emit : emitters)
+                    (this->*emit)(fma);
+                readyRE();
             }
 
-            [[nodiscard]] std::uintptr_t Address(Op_ op, bool compared) const {
-                const auto base = reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>());
+            [[nodiscard]] std::uintptr_t SpecialAddress(Op_ op, bool compared) const {
+                const auto base = Base();
                 switch (op) {
-                case Op_::EXP:
-                    return base + (compared ? libmExpOffset_ : expOffset_);
-                case Op_::LOG:
-                    return base + (compared ? libmLogOffset_ : logOffset_);
                 case Op_::NCDF:
                     return base + ncdfOffset_;
                 case Op_::NPDF:
@@ -1064,25 +1065,24 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            [[nodiscard]] std::uintptr_t DualAddress(Op_ op) const {
-                const auto base = reinterpret_cast<std::uintptr_t>(getCode<const std::uint8_t*>());
+        public:
+            static std::uintptr_t Address(Op_ op, bool compared) {
+                if (op == Op_::EXP || op == Op_::LOG)
+                    return ElementaryAddress(op, compared);
+                static const VectorMathStubs_ other{&VectorMathStubs_::EmitNcdf, &VectorMathStubs_::EmitNpdf, &VectorMathStubs_::EmitErfc,
+                                                    &VectorMathStubs_::EmitPow};
+                return other.SpecialAddress(op, compared);
+            }
+
+            static std::uintptr_t DualAddress(Op_ op) {
+                static const VectorMathStubs_ dual{&VectorMathStubs_::EmitExp2, &VectorMathStubs_::EmitLog2};
                 if (op == Op_::EXP)
-                    return base + exp2Offset_;
+                    return dual.Base() + dual.exp2Offset_;
                 if (op == Op_::LOG)
-                    return base + log2Offset_;
+                    return dual.Base() + dual.log2Offset_;
                 throw Unsupported_{"Unsupported dual JIT math stub"};
             }
         };
-
-        template <bool AVX512_> std::uintptr_t FastMathAddress(Op_ op, bool compared = false) {
-            static const VectorMathStubs_<AVX512_> stubs;
-            return stubs.Address(op, compared);
-        }
-
-        template <bool AVX512_> std::uintptr_t FastMathDualAddress(Op_ op) {
-            static const VectorMathStubs_<AVX512_> stubs;
-            return stubs.DualAddress(op);
-        }
 
         double FoldArithmetic(Op_ op, double lv, double rv) {
             switch (op) {
@@ -1356,10 +1356,14 @@ namespace Dal::AAD::Jit {
                 return slot;
             }
 
+            bool SeparatePullback(Op_ op, size_t l, size_t r, size_t t) const {
+                // Keep the rounding order of market-only pullbacks except for common portfolio discounts.
+                const bool sharedDiscount = raw_.portfolio_ && op == Op_::DIV && IsOne(l);
+                return !forwardOnly_ && !sharedDiscount && IsMarketOperands(l, r, t);
+            }
+
             size_t EmitNode(Op_ op, size_t l, size_t r, size_t t, bool active, bool bounded) {
-                // Keep separate pullbacks for market-only active nodes in reverse mode to preserve ordered rounding
-                // while deduplicating all passive, forward-only, and path-varying active subexpressions.
-                if (active && !forwardOnly_ && IsMarketOperands(l, r, t))
+                if (active && SeparatePullback(op, l, r, t))
                     return AppendNode(op, l, r, t, true, bounded);
                 const CseKey_ key = MakeCseKey(op, l, r, t);
                 const auto it = cse_.find(key);
@@ -2722,6 +2726,19 @@ namespace Dal::AAD::Jit {
             std::unique_ptr<Primals_> dualPlan_;
             bool useDualPack_ = false;
             bool useDualLoop_ = false;
+            bool checkpoint_ = false;
+
+            struct LoopBlocks_ {
+                static constexpr size_t MIN_STEPS = 64;
+                size_t steps_, stride_, count_;
+                LoopBlocks_(size_t steps, bool enabled)
+                    : steps_(steps),
+                      stride_(enabled && steps >= MIN_STEPS ? static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(steps)))) : steps),
+                      count_(1 + (steps - 1) / stride_) {}
+
+                size_t Length(size_t block) const { return std::min(stride_, steps_ - block * stride_); }
+                size_t Saved(size_t block, const CompiledBody_& cb) const { return stride_ * cb.framePacks_ + (block + 1) * cb.carries_; }
+            };
             size_t dualFramePacks_ = 0;
             size_t dualAdjOff_ = 0;
             const std::vector<size_t>* loadedFwdInvs_ = nullptr;
@@ -3234,7 +3251,7 @@ namespace Dal::AAD::Jit {
                     if (binary)
                         LoadOperandInto(V(1), node.right_, g, plan, NO_OPERAND, streamNormals);
                 }
-                mov(rax, FastMathAddress<AVX512_>(node.op_, plan.compared_.Contains(output)));
+                mov(rax, VectorMathStubs_<AVX512_>::Address(node.op_, plan.compared_.Contains(output)));
                 call(rax);
                 if (toFReg)
                     vmovapd(dst, V(0));
@@ -3567,6 +3584,23 @@ namespace Dal::AAD::Jit {
                     lea(r11, ptr[rip + stepU32Pool_[callStepInIndex_[callId]].second]);
             }
 
+            void CopyCarries(size_t from, size_t to, size_t count) {
+                for (size_t k = 0; k < count; ++k) {
+                    vmovapd(V(0), Address(from + k));
+                    vmovapd(Address(to + k), V(0));
+                }
+            }
+
+            void OffsetLoopArgs(const CompiledBody_& cb, size_t start, size_t length) {
+                if (cb.stepNormals_)
+                    add(rsi, static_cast<std::int32_t>(start * cb.stepNormals_ * PACK_BYTES));
+                if (cb.stepParams_)
+                    add(rcx, static_cast<std::int32_t>(start * cb.stepParams_ * sizeof(double)));
+                if (cb.stepInputs_)
+                    add(r11, static_cast<std::int32_t>(start * cb.stepInputs_ * (cb.directStepIn_ ? PACK_BYTES : sizeof(std::uint32_t))));
+                mov(r8, length);
+            }
+
             void ForwardLoop(const Node_& node,
                              const Graph_& g,
                              const Primals_& plan,
@@ -3583,11 +3617,20 @@ namespace Dal::AAD::Jit {
                     LoadOperandInto(V(0), static_cast<Slot_>(loopCall.initCarries_[k]), g, plan, NO_OPERAND, streamNormals);
                     vmovapd(Address(tapeOffset + k), V(0));
                 }
-                BindLoopForwardArgs(callId, loopCall, cb, g, streamNormals, batchFail, guardFlag);
-                call(cb.fwdLabel_);
-                if (batchFail) {
-                    test(eax, eax);
-                    jnz(*batchFail, T_NEAR);
+                const LoopBlocks_ blocks(loopCall.steps_, checkpoint_);
+                for (size_t b = 0; b < blocks.count_; ++b) {
+                    BindLoopForwardArgs(callId, loopCall, cb, g, streamNormals, batchFail, guardFlag);
+                    if (blocks.count_ > 1) {
+                        if (b)
+                            CopyCarries(tapeOffset + blocks.stride_ * cb.framePacks_, tapeOffset, cb.carries_);
+                        CopyCarries(tapeOffset, tapeOffset + blocks.Saved(b, cb), cb.carries_);
+                        OffsetLoopArgs(cb, b * blocks.stride_, blocks.Length(b));
+                    }
+                    call(cb.fwdLabel_);
+                    if (batchFail) {
+                        test(eax, eax);
+                        jnz(*batchFail, T_NEAR);
+                    }
                 }
             }
 
@@ -3597,8 +3640,9 @@ namespace Dal::AAD::Jit {
                 const auto& cb = compiledBodies_[call.bodyId_];
                 const size_t stepPacks = dual_.active_ ? (2 * cb.dualFramePacks_) : cb.framePacks_;
                 const size_t packOff = dual_.packB_ ? cb.dualFramePacks_ : 0U;
-                const size_t finalOffset = forwardOnly_ ? (loopTapeOffset_[callId] + packOff + node.right_)
-                                                        : (loopTapeOffset_[callId] + call.steps_ * stepPacks + packOff + node.right_);
+                const LoopBlocks_ blocks(call.steps_, checkpoint_);
+                const size_t finalStep = forwardOnly_ ? 0 : blocks.Length(blocks.count_ - 1);
+                const size_t finalOffset = loopTapeOffset_[callId] + finalStep * stepPacks + packOff + node.right_;
                 const bool toFReg = plan.freg_[output] != Primals_::NO_REG;
                 const VReg dst = toFReg ? FReg(plan.freg_[output]) : V(0);
                 vmovapd(dst, Address(finalOffset));
@@ -3668,7 +3712,7 @@ namespace Dal::AAD::Jit {
                 vmovupd(ptr[rsp + 3 * pb], V(5));
                 if (input != V(0))
                     vmovapd(V(0), input);
-                mov(rax, FastMathAddress<AVX512_>(op));
+                mov(rax, VectorMathStubs_<AVX512_>::Address(op, false));
                 call(rax);
                 if (result != V(0))
                     vmovapd(result, V(0));
@@ -4285,6 +4329,23 @@ namespace Dal::AAD::Jit {
                 BindLoopReverseStepInArgs(callId, stepOutIdx, last, loopCall, cb);
             }
 
+            void ReplayLoopBlock(size_t callId, const Graph_& graph, const LoopBlocks_& blocks, size_t b, bool streamNormals) {
+                const auto& loopCall = graph.loopCalls_[callId];
+                const auto& cb = compiledBodies_[loopCall.bodyId_];
+                const size_t tape = loopTapeOffset_[callId];
+                CopyCarries(tape + blocks.Saved(b, cb), tape, cb.carries_);
+                // Reverse adjoints also occupy registers 3–5, outside the forward save set.
+                sub(rsp, 3 * PB);
+                for (int i = 0; i < 3; ++i)
+                    vmovupd(ptr[rsp + i * PB], VReg(3 + i));
+                BindLoopForwardArgs(callId, loopCall, cb, graph, streamNormals, nullptr, r15);
+                OffsetLoopArgs(cb, b * blocks.stride_, blocks.Length(b));
+                call(cb.fwdLabel_);
+                for (int i = 0; i < 3; ++i)
+                    vmovupd(VReg(3 + i), ptr[rsp + i * PB]);
+                add(rsp, 3 * PB);
+            }
+
             void ReverseLoop(const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Scratch_* scratch) {
                 const size_t bodyId = node.left_;
                 const size_t callId = node.right_;
@@ -4292,14 +4353,20 @@ namespace Dal::AAD::Jit {
                 const auto& cb = compiledBodies_[bodyId];
                 const size_t stepOutIdx = (cb.stepInputs_ && !cb.directStepIn_) ? EmitStepOutAdjTable(loopCall, graph, plan, scratch) : NO_OPERAND;
                 PrepareLoopReverseInputs(callId, loopCall, cb, graph, plan, streamNormals, scratch);
-                const size_t last = loopCall.steps_ - 1;
-                const size_t lastTape = loopTapeOffset_[callId] + last * cb.framePacks_;
-                lea(rdi, ptr[rbx + lastTape * PACK_BYTES]);
-                lea(rdx, ptr[rbx + loopInvOffset_ * PACK_BYTES]);
-                mov(r8, loopCall.steps_);
-                lea(r9, ptr[rbx + loopAdjOffset_ * PACK_BYTES]);
-                BindLoopReverseStepArgs(callId, stepOutIdx, last, loopCall, cb, graph, streamNormals);
-                call(cb.revLabel_);
+                const LoopBlocks_ blocks(loopCall.steps_, checkpoint_);
+                for (size_t b = blocks.count_; b-- > 0;) {
+                    if (blocks.count_ > 1)
+                        ReplayLoopBlock(callId, graph, blocks, b, streamNormals);
+                    const size_t length = blocks.Length(b);
+                    const size_t last = b * blocks.stride_ + length - 1;
+                    const size_t lastTape = loopTapeOffset_[callId] + (length - 1) * cb.framePacks_;
+                    lea(rdi, ptr[rbx + lastTape * PACK_BYTES]);
+                    lea(rdx, ptr[rbx + loopInvOffset_ * PACK_BYTES]);
+                    mov(r8, length);
+                    lea(r9, ptr[rbx + loopAdjOffset_ * PACK_BYTES]);
+                    BindLoopReverseStepArgs(callId, stepOutIdx, last, loopCall, cb, graph, streamNormals);
+                    call(cb.revLabel_);
+                }
                 for (size_t k = 0; k < loopCall.initCarries_.size(); ++k)
                     AccumulateFromSlot(static_cast<Slot_>(loopCall.initCarries_[k]), loopAdjOffset_ + cb.bodyActive_ + k, graph, plan, scratch);
             }
@@ -6535,7 +6602,7 @@ namespace Dal::AAD::Jit {
                                 const Primals_& outerPlan,
                                 const std::vector<Primals_>& bodyPlans,
                                 const std::vector<Primals_>& dualBodyPlans) {
-                const bool saveSingleFRegs = HasPathFRegBeforeLoop(graph, outerPlan);
+                const bool saveSingleFRegs = checkpoint_ || HasPathFRegBeforeLoop(graph, outerPlan);
                 const bool saveDualFRegs = useDualLoop_ && HasPathFRegBeforeLoop(graph, *dualPlan_);
                 for (size_t b = 0; b < graph.loopBodies_.size(); ++b) {
                     const auto& lb = *graph.loopBodies_[b];
@@ -6576,6 +6643,9 @@ namespace Dal::AAD::Jit {
             }
 
             size_t LoopCallTapePacks(const LoopCall_& call, const CompiledBody_& cb) const {
+                const LoopBlocks_ blocks(call.steps_, checkpoint_);
+                if (blocks.count_ > 1)
+                    return blocks.Saved(blocks.count_, cb);
                 const size_t single = forwardOnly_ ? (cb.framePacks_ + cb.carries_) : (call.steps_ * cb.framePacks_ + cb.carries_);
                 if (!useDualLoop_)
                     return single;
@@ -6861,7 +6931,7 @@ namespace Dal::AAD::Jit {
                 LoadOperandInto(V(0), node.left_, graph, plan, NO_OPERAND, true);
                 dual_.SetPackB();
                 LoadOperandInto(V(1), node.left_, graph, plan, NO_OPERAND, true);
-                mov(rax, FastMathDualAddress<AVX512_>(node.op_));
+                mov(rax, VectorMathStubs_<AVX512_>::DualAddress(node.op_));
                 call(rax);
                 dual_.SetPackA();
                 if (plan.freg_[output] != Primals_::NO_REG)
@@ -7383,12 +7453,15 @@ namespace Dal::AAD::Jit {
                 return true;
             }
 
-            void InitDualPackPlan(const Graph_& raw,
-                                  const Graph_& graph,
-                                  const ComparisonInputs_& compared,
-                                  const Primals_& plan,
-                                  const std::vector<Primals_>& bodyPlans,
-                                  std::vector<Primals_>* dualBodyPlans) {
+            void InitPackPlan(const Graph_& raw,
+                              const Graph_& graph,
+                              const ComparisonInputs_& compared,
+                              const Primals_& plan,
+                              const std::vector<Primals_>& bodyPlans,
+                              std::vector<Primals_>* dualBodyPlans) {
+                checkpoint_ = ShouldCheckpoint(raw, graph);
+                if (checkpoint_)
+                    return;
                 const bool flatOk = EligibleForDualPack(raw, graph, plan);
                 const bool loopOk = !flatOk && EligibleForDualLoopPack(raw, graph);
                 if (!flatOk && !loopOk)
@@ -7414,6 +7487,12 @@ namespace Dal::AAD::Jit {
                 }
             }
 
+            bool ShouldCheckpoint(const Graph_& raw, const Graph_& graph) const {
+                return raw.checkpoint_ && !forwardOnly_ && std::any_of(graph.loopCalls_.begin(), graph.loopCalls_.end(), [](const auto& call) {
+                           return call.steps_ >= LoopBlocks_::MIN_STEPS;
+                       });
+            }
+
         public:
             explicit Code_(const Graph_& raw, bool forwardOnly = false)
                 : CodeGenerator(4096, Xbyak::AutoGrow), forwardOnly_(forwardOnly), fma_(AVX512_ || HasFma()) {
@@ -7427,7 +7506,7 @@ namespace Dal::AAD::Jit {
                 std::vector<Primals_> bodyPlans;
                 std::vector<Primals_> dualBodyPlans;
                 PlanLoopBodies(graph, compared, &bodyPlans);
-                InitDualPackPlan(raw, graph, compared, plan, bodyPlans, &dualBodyPlans);
+                InitPackPlan(raw, graph, compared, plan, bodyPlans, &dualBodyPlans);
                 forwardSpills_ += plan.spills_;
                 activeInputs_ = graph.active_;
                 passiveParams_ = graph.passiveParams_;
@@ -7578,6 +7657,7 @@ namespace Dal::AAD::Jit {
             h = Mix64(h, g.normals_);
             h = Mix64(h, g.passiveParams_);
             h = Mix64(h, g.root_);
+            h = Mix64(h, g.portfolio_ | (static_cast<unsigned>(g.checkpoint_) << 1));
             h = Mix64(h, g.outputs_.size());
             for (const size_t s : g.outputs_)
                 h = Mix64(h, s);
@@ -7613,6 +7693,25 @@ namespace Dal::AAD::Jit {
             std::mutex mutex_;
             std::list<Entry_> lru_;
             std::unordered_multimap<std::uint64_t, std::list<Entry_>::iterator> index_;
+            struct Demand_ {
+                std::uint64_t hash_ = 0;
+                size_t paths_ = 0;
+            };
+            std::array<Demand_, CAPACITY> demand_{};
+
+            bool ReadyToCompileLocked(std::uint64_t hash, size_t nodes, size_t paths) {
+                // A collision can reset the estimate. Kernel reuse always checks graph equality.
+                auto& request = demand_[hash % CAPACITY];
+                if (request.hash_ != hash)
+                    request = {hash, 0};
+                const size_t threshold = std::clamp<size_t>(nodes * 8, 256, 4096);
+                if (paths >= threshold || request.paths_ + paths >= threshold) {
+                    request.paths_ = 0;
+                    return true;
+                }
+                request.paths_ += paths;
+                return false;
+            }
 
             std::shared_ptr<const CompiledCode_> FindLocked(std::uint64_t hash, Isa_ isa, bool forwardOnly, const Graph_& graph) {
                 const auto range = index_.equal_range(hash);
@@ -7648,13 +7747,15 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            Kernel_ GetOrCompile(const Graph_& graph, Isa_ isa, bool forwardOnly = false) {
+            Kernel_ GetOrCompile(const Graph_& graph, Isa_ isa, bool forwardOnly, size_t adaptivePaths) {
                 const std::uint64_t hash =
                     Mix64(Mix64(HashGraph(graph), static_cast<std::uint64_t>(isa)), static_cast<std::uint64_t>(forwardOnly));
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (auto existing = FindLocked(hash, isa, forwardOnly, graph))
                         return existing->Kernel(existing, true);
+                    if (adaptivePaths)
+                        Admit(ReadyToCompileLocked(hash, graph.nodes_.size(), adaptivePaths), "Adaptive JIT: small uncached request");
                 }
                 auto compiled = BuildCode(graph, isa, forwardOnly);
                 {
@@ -7710,7 +7811,7 @@ namespace Dal::AAD::Jit {
             }
             return mask;
         }
-        Kernel_ CompileImpl(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport, bool forwardOnly) {
+        Kernel_ CompileImpl(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport, bool forwardOnly, size_t adaptivePaths = 0) {
             const Isa_ resolved = isa == Isa_::AUTO ? ActiveIsa() : isa;
             if (requireRuntimeSupport) {
                 Admit(resolved == Isa_::AVX512 ? HasAvx512() : HasAvx2(),
@@ -7719,7 +7820,7 @@ namespace Dal::AAD::Jit {
                 Admit(resolved == Isa_::AVX2 || resolved == Isa_::AVX512, "Unsupported JIT ISA");
             }
             static KernelCache_ cache;
-            return cache.GetOrCompile(graph, resolved, forwardOnly);
+            return cache.GetOrCompile(graph, resolved, forwardOnly, adaptivePaths);
         }
     } // namespace
 
@@ -7793,6 +7894,7 @@ namespace Dal::AAD::Jit {
     Kernel_ Compile(const Graph_& graph) { return CompileImpl(graph, Isa_::AVX2, true, false); }
 
     Kernel_ CompileWide(const Graph_& graph) { return CompileImpl(graph, Isa_::AUTO, true, false); }
+    Kernel_ CompileAdaptive(const Graph_& graph, size_t paths, bool forwardOnly) { return CompileImpl(graph, Isa_::AUTO, true, forwardOnly, paths); }
 
     Kernel_ CompileForward(const Graph_& graph) { return CompileImpl(graph, Isa_::AVX2, true, true); }
 
@@ -7806,6 +7908,7 @@ namespace Dal::AAD::Jit {
     Kernel_ Compile(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ Compile(const Graph_&, Isa_, bool) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ CompileWide(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
+    Kernel_ CompileAdaptive(const Graph_&, size_t, bool) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ CompileForward(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ CompileForwardWide(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
 #endif

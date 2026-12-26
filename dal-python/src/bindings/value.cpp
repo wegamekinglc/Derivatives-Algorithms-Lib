@@ -289,7 +289,8 @@ void init_bindings_value(py::module_& m) {
                          const py::object& lsmcValidationPaths, const py::object& lsmcRqmcReplicates, const py::object& lsmcTrainingSeed,
                          const py::object& lsmcPricingSeed, const py::object& lsmcPolicyRiskMode, const py::object& lsmcPolicyBumpRelative,
                          const py::object& normalPrecision, const py::object& checkpointBlock, const py::object& trainingMemory,
-                         const py::object& secondOrderInputs, const py::object& lsmcSecondOrderRecordingBudget) {
+                         const py::object& secondOrderInputs, const py::object& lsmcSecondOrderRecordingBudget, const py::object& fullHessian,
+                         const py::object& adaptiveJit, const py::object& jitCheckpoint) {
                  MonteCarloSettings_ settings{Method(method),
                                             Boolean(useBb, "use_bb / simulation.useBb_"),
                                             Boolean(enableAad, "enable_aad / simulation.enableAad_"),
@@ -307,6 +308,9 @@ void init_bindings_value(py::module_& m) {
                                             CheckpointCount(checkpointBlock, "lsmc_checkpoint_block_events", "lsmcCheckpointBlockEvents_"),
                                             CheckpointCount(trainingMemory, "lsmc_training_memory_mb", "lsmcTrainingMemoryMb_")};
                  settings.secondOrderInputs_ = SecondOrderInputs(secondOrderInputs);
+                 settings.fullHessian_ = Boolean(fullHessian, "full_hessian / simulation.fullHessian_");
+                 settings.adaptiveJit_ = Boolean(adaptiveJit, "adaptive_jit / simulation.adaptiveJit_");
+                 settings.jitCheckpoint_ = Boolean(jitCheckpoint, "jit_checkpoint / simulation.jitCheckpoint_");
                  settings.lsmcSecondOrderRecordingCapacityBudgetBytes_ = LsmcSecondOrderRecordingBudget(lsmcSecondOrderRecordingBudget);
                  return settings;
              }),
@@ -317,7 +321,23 @@ void init_bindings_value(py::module_& m) {
              py::arg("lsmc_pricing_seed") = py::none(), py::arg("lsmc_policy_risk_mode") = "Frozen",
              py::arg("lsmc_policy_bump_relative") = Script::DEFAULT_LSMC_POLICY_BUMP_RELATIVE, py::arg("normal_precision") = "Default",
              py::arg("lsmc_checkpoint_block_events") = py::none(), py::arg("lsmc_training_memory_mb") = py::none(),
-             py::arg("second_order_inputs") = py::list(), py::arg("lsmc_second_order_recording_capacity_budget_bytes") = py::none())
+             py::arg("second_order_inputs") = py::list(), py::arg("lsmc_second_order_recording_capacity_budget_bytes") = py::none(),
+             py::arg("full_hessian") = false, py::arg("adaptive_jit") = false, py::arg("jit_checkpoint") = false)
+        .def_property(
+            "full_hessian", [](const MonteCarloSettings_& settings) { return settings.fullHessian_; },
+            [](MonteCarloSettings_* settings, const py::object& value) {
+                settings->fullHessian_ = Boolean(value, "full_hessian / simulation.fullHessian_");
+            })
+        .def_property(
+            "adaptive_jit", [](const MonteCarloSettings_& settings) { return settings.adaptiveJit_; },
+            [](MonteCarloSettings_* settings, const py::object& value) {
+                settings->adaptiveJit_ = Boolean(value, "adaptive_jit / simulation.adaptiveJit_");
+            })
+        .def_property(
+            "jit_checkpoint", [](const MonteCarloSettings_& settings) { return settings.jitCheckpoint_; },
+            [](MonteCarloSettings_* settings, const py::object& value) {
+                settings->jitCheckpoint_ = Boolean(value, "jit_checkpoint / simulation.jitCheckpoint_");
+            })
         .def_property(
             "lsmc_checkpoint_block_events", [](const MonteCarloSettings_& settings) { return settings.lsmcCheckpointBlockEvents_; },
             [](MonteCarloSettings_* settings, const py::object& value) {

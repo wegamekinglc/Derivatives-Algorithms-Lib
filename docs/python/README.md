@@ -820,6 +820,13 @@ gamma = result["d2_spot"]
 volga = result["d2_vol"]
 ```
 
+Set `full_hessian=True` with a nonempty selection for all cross derivatives.
+For the example above, `result["d2[spot,vol]"]` then gives vanna. With
+`MonteCarlo_ValueWithRisk`, read `result.hessian[row, column]` in
+`result.second_order_names` order. The matrix is empty in the default
+diagonal mode. The optional `adaptive_jit` and `jit_checkpoint` flags control
+[forward and first-order path selection](../methodology/aad/engines.md#script-path-selection).
+
 The field accepts a list or tuple of strings and returns a detached list from
 its property. Unknown or duplicate names raise `RuntimeError` before pricing.
 Selecting any second-order input automatically uses AAD; `enable_aad=True` is
