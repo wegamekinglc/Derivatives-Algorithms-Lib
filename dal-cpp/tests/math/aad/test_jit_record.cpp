@@ -2745,6 +2745,74 @@ TEST(JitRecordTest, TestLoopBlockDualPackIlpParityOddTailGuardsAndAvx512) {
 }
 
 namespace {
+    bool ContainsEvexOpcode(const std::uint8_t* code, size_t size, std::uint8_t opcode) {
+        for (size_t i = 0; code && i + 4 < size; ++i)
+            if (code[i] == 0x62 && (code[i + 1] & 0x03) == 0x02 && code[i + 4] == opcode)
+                return true;
+        return false;
+    }
+
+    std::vector<double> MakeGridValues(const std::vector<double>& xs, const std::vector<double>& ts) {
+        std::vector<double> vals(xs.size() * ts.size());
+        const double invScale = 1.0 / std::max(1.0, std::abs(xs.back() - xs.front()));
+        for (size_t r = 0; r < xs.size(); ++r) {
+            const double u = (xs[r] - xs.front()) * invScale;
+            for (size_t c = 0; c < ts.size(); ++c)
+                vals[r * ts.size() + c] = 0.3 + 0.25 * u + 0.15 * u * u + 0.1 * ts[c];
+        }
+        return vals;
+    }
+
+    void CheckLookup2DRegimeParity(const std::vector<double>& xs,
+                                   const std::vector<double>& ts,
+                                   const std::array<double, 4>& probes,
+                                   double tVal) {
+        const auto vals = MakeGridValues(xs, ts);
+        ASSERT_NO_FATAL_FAILURE(VerifyLookup2DProbe(xs, ts, vals, probes, tVal));
+    }
+} // namespace
+
+TEST(JitRecordTest, TestVectorizedLookup2DAllRegimesAndAvx512GatherScatter) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const std::vector<double> ts{0.0, 0.5, 1.5};
+
+    // 1. Exact uniform grid hitting exact interior knots, +/-1e-13 near-knot boundaries, and clamps.
+    std::vector<double> u15(15);
+    for (size_t i = 0; i < 15; ++i)
+        u15[i] = 50.0 + (130.0 * static_cast<double>(i)) / 14.0;
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(u15, ts, {u15[0] - 5.0, u15[3], u15[7] - 1e-13, u15[14] + 5.0}, 0.25));
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(u15, ts, {u15[3] + 1e-13, u15[10], u15[14], u15[0]}, 0.5));
+
+    // 2. Near-uniform grid (within 1e-11, outside 1e-13 strict tolerance -> EmitFindLowerUniformVec path).
+    auto nearU = u15;
+    nearU[5] += 1e-12;
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(nearU, ts, {nearU[0], nearU[5], nearU[5] - 1e-13, nearU[14]}, 0.8));
+
+    // 3. Non-uniform medium (rows=15 <= 24 -> ScanVec) and large (rows=40 > 24 -> Binary) grids.
+    std::vector<double> nu15(15), nu40(40);
+    for (size_t i = 0; i < 15; ++i) {
+        const double u = static_cast<double>(i) / 14.0;
+        nu15[i] = -1.0 + 2.0 * (0.5 * u + 0.5 * u * u);
+    }
+    for (size_t i = 0; i < 40; ++i) {
+        const double u = static_cast<double>(i) / 39.0;
+        nu40[i] = -2.0 + 4.0 * (0.45 * u + 0.55 * u * u);
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(nu15, ts, {-1.5, nu15[4], 0.15, 1.5}, 0.75));
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity(nu40, ts, {-2.5, nu40[12], 0.37, 2.5}, 0.75));
+
+    // 4. Two-row aligned fast path and AVX-512 EVEX vgatherdpd (0x92) / vscatterdpd (0xA2) codegen.
+    ASSERT_NO_FATAL_FAILURE(CheckLookup2DRegimeParity({-0.5, 0.5}, ts, {-1.0, -0.1, 0.4, 1.2}, 0.9));
+    Jit::Graph_ g512{1 + u15.size() * ts.size(), 1};
+    const size_t tid = Jit::AddTable2D(&g512, {1, u15.size(), ts.size(), u15, ts});
+    g512.root_ = Jit::Lookup2D(g512.Input(0) + g512.Input(1 + u15.size() * ts.size()), g512.Literal(0.25), tid).slot_;
+    const auto k512 = Jit::Compile(g512, Jit::Isa_::AVX512, false);
+    ASSERT_TRUE(ContainsEvexOpcode(k512.codeBegin_, k512.codeBytes_, 0x92));
+    ASSERT_TRUE(ContainsEvexOpcode(k512.codeBegin_, k512.codeBytes_, 0xA2));
+}
+
+namespace {
     Jit::Graph_ BuildStepInputAndLookupLoopForTangent(size_t steps) {
         const std::vector<double> xs{-1.0, 0.0, 1.0};
         const std::vector<double> ts{0.0, 1.0};
