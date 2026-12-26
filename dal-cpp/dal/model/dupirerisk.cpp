@@ -122,10 +122,7 @@ namespace Dal {
             return base;
         }
 
-        struct AxisBracket_ {
-            int lo_ = 0, hi_ = 0;
-            double w_ = 0.0;
-        };
+        using AxisBracket_ = AAD::Detail::DupireAxisBracket_;
 
         AxisBracket_ TimeBracket(const Vector_<>& mats, double t) {
             const auto upper = LowerBound(mats, t);
@@ -304,11 +301,6 @@ namespace Dal {
                     space[slot][l] = space[slot][0];
         }
 
-        double ExactCallAt(double forward, double discount, double strike, double sigma, double sqrtT) {
-            const double stdDev = sigma * sqrtT;
-            return discount * Distribution::BlackOpt<double>(forward, stdDev, strike, OptionType_("CALL"));
-        }
-
         void FillDupireBandEdges(const FrozenBase_& base, size_t nSpots, Matrix_<>* lVols) {
             for (size_t col = 0; col < base.bands_.size(); ++col) {
                 const auto band = base.bands_[col];
@@ -323,32 +315,11 @@ namespace Dal {
 
         double EvaluateAndValidateExactNode(
             const StencilBaseEntry_& e, const StrikePrecomp_& sp, const MaturityPrecomp_& mp, const Matrix_<>& spreads, double rate, double div) {
-            const std::array<double, 5> sigmas{e.baseVols_[0] + EvalBilinear(spreads, sp.rb0_, mp.cb0_),
-                                               e.baseVols_[1] + EvalBilinear(spreads, sp.rb0_, mp.cb1_),
-                                               e.baseVols_[2] + EvalBilinear(spreads, sp.rb0_, mp.cb2_),
-                                               e.baseVols_[3] + EvalBilinear(spreads, sp.rbM_, mp.cb0_),
-                                               e.baseVols_[4] + EvalBilinear(spreads, sp.rbP_, mp.cb0_)};
-            for (double s : sigmas)
-                REQUIRE(std::isfinite(s) && s > 0.0, "InvalidDupireQuote: bumped implied volatility must be finite and positive");
-            const std::array<double, 5> calls{ExactCallAt(mp.f0_, mp.df0_, sp.k_, sigmas[0], mp.sqrtT0_),
-                                              ExactCallAt(mp.f1_, mp.df1_, sp.k_, sigmas[1], mp.sqrtT1_),
-                                              ExactCallAt(mp.f2_, mp.df2_, sp.k_, sigmas[2], mp.sqrtT2_),
-                                              ExactCallAt(mp.f0_, mp.df0_, sp.kMinus_, sigmas[3], mp.sqrtT0_),
-                                              ExactCallAt(mp.f0_, mp.df0_, sp.kPlus_, sigmas[4], mp.sqrtT0_)};
-            for (double c : calls)
-                REQUIRE(std::isfinite(c), "InvalidDupireCalibration: non-finite stencil call");
-            const double dt = 1e-4 * mp.t_, ds = 1e-4 * sp.k_;
-            const double centered = calls[3] + calls[4] - 2.0 * calls[0];
-            const double scale = std::abs(calls[3]) + std::abs(calls[4]) + 2.0 * std::abs(calls[0]);
-            REQUIRE(centered > 8.0 * std::numeric_limits<double>::epsilon() * scale,
-                    "InvalidDupireCalibration: discrete call curvature is nonpositive or numerically unresolved");
-            const double curvature = centered / ds / ds;
-            const double ct = (calls[2] - calls[1]) * 0.5 / dt;
-            const double ck = (calls[4] - calls[3]) * 0.5 / ds;
-            const double variance = 2.0 * (ct + div * calls[0] + (rate - div) * sp.k_ * ck) / curvature;
-            REQUIRE(std::isfinite(curvature) && std::isfinite(ct) && std::isfinite(ck) && std::isfinite(variance) && variance > 0.0,
-                    "InvalidDupireCalibration: local variance is nonpositive or non-finite");
-            return std::sqrt(variance) / sp.k_;
+            const AAD::Detail::DupireExactStencil_ stencil{sp.k_,      sp.kMinus_,  sp.kPlus_, mp.t_,     rate,    div,     mp.f0_,
+                                                           mp.df0_,    mp.sqrtT0_,  mp.f1_,    mp.df1_,   mp.sqrtT1_, mp.f2_, mp.df2_,
+                                                           mp.sqrtT2_, e.baseVols_, sp.rb0_,   sp.rbM_,   sp.rbP_, mp.cb0_, mp.cb1_,
+                                                           mp.cb2_};
+            return AAD::Detail::EvaluateDupireExactNode(stencil, spreads);
         }
 
         void ValidateAndCalibrateExact(const FrozenBase_& base,
