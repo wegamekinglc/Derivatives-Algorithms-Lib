@@ -686,7 +686,7 @@ namespace Dal {
                 constexpr int PAIRS_PER_PACK = static_cast<int>(LANES / 2);
                 const size_t tilePacks = 32;
                 kernel.ClearAdjoints(ws->space_.data());
-                PackT_ payoffAcc{};
+                auto& payoffAcc = ws->outBuf_[0];
                 payoffAcc.fill(0.0);
                 for (int done = 0; done < fullPacks; done += static_cast<int>(tilePacks)) {
                     const size_t packs = static_cast<size_t>(std::min<int>(static_cast<int>(tilePacks), fullPacks - done));
@@ -694,7 +694,7 @@ namespace Dal {
                     if (!prepacked)
                         FillPriceTileNormals(dim_, done * PAIRS_PER_PACK, fullPacks * PAIRS_PER_PACK, packs, flatNormals, generator, &ws->draw_,
                                              ws->normalsBuf_.data());
-                    if (kernel.RunBatch(ws->space_.data(), normalsPtr, packs, &payoffAcc) != 0)
+                    if (kernel.RunBatch(ws->space_.data(), normalsPtr, packs, ws->outBuf_.data()) != 0)
                         return false;
                 }
                 return AccumulateJacobianTileGrads(ws->space_.data() + kernel.primalPacks_, payoffAcc, LANES, cols, acc);
