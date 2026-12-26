@@ -7,6 +7,7 @@
 
 #include <dal/math/aad/tapecapacity.hpp>
 #include <dal/math/buffercapacity.hpp>
+#include <dal/script/jitdiagnostics.hpp>
 #include <dal/script/portfoliopreparation.hpp>
 #include <dal/script/weightedrisk.hpp>
 
@@ -85,6 +86,7 @@ namespace Dal::Script {
             size_t evaluatorCalls_ = 0;
             size_t suffixReversals_ = 0;
             size_t prefixReversals_ = 0;
+            AadExecution_ aad_;
 
             explicit PortfolioBatchResult_(size_t components) : componentSums_(components, 0.0) {}
         };

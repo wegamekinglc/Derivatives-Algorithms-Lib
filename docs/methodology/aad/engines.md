@@ -124,7 +124,10 @@ that exchange settings or simulation results across binary boundaries.
   across packed iterations. Each instruction stores 16-bit operand indices
   and a double-precision literal. A process-shared 64-entry LRU cache keys
   compiled kernels on the full graph, including literals and the locations
-  of model, division and branch checks.
+  of model, division and branch checks. Once the kernel is executable,
+  the compiler releases its temporary constant pools, labels and register
+  plans. Looped paths keep a date-indexed sample array only when an
+  inline event requires it, including cross-date observations.
   Each worker binds market inputs once and evaluates the part of the graph
   independent of the random draws. The path kernel reuses these values and
   still differentiates through the market calculations. Workers generate
@@ -132,7 +135,8 @@ that exchange settings or simulation results across binary boundaries.
   layout (allowing batched SIMD inverse-normal conversion across small path
   dimensions) and invoke a unified batched kernel that loops over all packs
   in the tile while checking model, denominator, branch and payoff guards
-  inline on all four lanes. Only live lanes in the final tail pack can
+  inline on all four lanes. Long paths can use tiles as small as two packs.
+  Only live lanes in the final tail pack can
   trigger fallback. Workers accumulate results locally in chunk order and
   publish completed chunks for ordered reduction. The limits are 32,768
   graph slots and 64 MiB of aggregate lane, tile and risk storage.
@@ -160,12 +164,55 @@ creating sweep kernels. Count deltas around a request for a local measurement.
 Worker counters stay on their own threads. Shared kernels are charged only to
 the thread that creates them.
 
-Scalar Script MC exposes `SimResults_::aad_`. A complete path kernel reports
-`engine_ = "JIT"`, a nonzero `codeBytes_`, lane and risk storage per worker,
-graph construction and compilation time, and `cacheHit_`. A nonempty
-`fallback_` explains why whole-path compilation was bypassed. In that case
-`engine_` identifies the reverse sweep backend. AADET selected explicitly
-leaves the reason empty. Passive results have no engine label.
+Read `aad_` on `Script::SimResults_` for Script MC, LSMC and AMC, on
+`CalibrationMcResult_` for calibration, and on each weighted or Jacobian
+portfolio batch. The shared `Script::AadExecution_` describes pricing or
+replay. `WholePath()` confirms execution of a generated path kernel.
+
+| `Backend()` | Execution |
+| --- | --- |
+| `JIT` | Generated path kernel, including forward-only pricing |
+| `JIT_SWEEP` | Recorded paths with a generated reverse sweep |
+| `AADET` | General AAD execution with the native tape interpreter |
+| `DOUBLE` | General passive execution |
+
+`engine_` retains the AAD engine label and stays empty for passive pricing.
+Explicit AADET selection leaves `fallback_` empty. A rejected JIT attempt
+reports the reason and clears kernel metadata, including after a runtime
+guard fails. Budgeted portfolio replay uses the general recording path.
+
+For generated paths, `isa_` and `lanes_` identify the SIMD target.
+`codeBytes_` counts emitted code. `workspaceBytesPerWorker_` estimates
+kernel scratch, tiles and private accumulation storage. It excludes shared
+models, training data and allocator overhead. `forwardSpills_` and
+`reverseSpills_` count register spills. `compileSeconds_` covers graph
+setup and compilation or cache lookup. `cacheHit_` describes the kernel
+lookup. CalibrationMC reports `planReused_` and zero new compile time when
+evaluation uses a previously prepared plan. For two generated affine
+views, code sizes and spills add, worker storage takes the larger value,
+and the reuse flags require both views.
+
+To inspect individual phases, include `<dal/script/jitdiagnostics.hpp>`
+and collect events around one or more calls.
+
+```cpp
+Dal::Script::JitDiagnostics_ trace;
+{
+    const Dal::Script::ScopedJitDiagnostics_ observe(&trace);
+    const auto result = Dal::Script::MCSimulation<Dal::AAD::Number_>(
+        product, model, paths, valuation, settings);
+}
+for (const auto& event : trace)
+    std::cout << event.phase_ << " " << event.execution_.Backend()
+              << " " << event.execution_.fallback_ << '\n';
+```
+
+The scope is local to the calling thread. Nested scopes temporarily replace
+the outer collector. LSMC and AMC emit separate training, replay and
+policy valuation decisions. CalibrationMC separates plan creation and
+evaluation. Public portfolio replay reports each group or Jacobian block
+on its coordinator after the workers finish. Collection adds no per-path
+events.
 
 See the [paired experiment](../../../dal-cpp/benchmarks/jit_perf/README.md)
 for the numerical checks, measurements and hardware-dependent comparison.

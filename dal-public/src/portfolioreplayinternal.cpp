@@ -255,7 +255,8 @@ namespace Dal::Detail {
         }
 
         template <class R_, class F_, class G_>
-        Vector_<R_> RunBatches(const Script::BatchPlan_& batches, size_t outputs, BufferCapacityBudget_* scratch, const F_& run, const G_& single) {
+        Vector_<R_> RunBatches(
+            const char* phase, const Script::BatchPlan_& batches, size_t outputs, BufferCapacityBudget_* scratch, const F_& run, const G_& single) {
             Vector_<R_> slots;
             slots.reserve(batches.BatchCount());
             for (size_t batch = 0; batch < batches.BatchCount(); ++batch)
@@ -267,6 +268,7 @@ namespace Dal::Detail {
                 Script::SimulationTaskGroup_ tasks(ThreadPool_::GetInstance(), workers);
                 for (size_t worker = 0; worker < workers; ++worker)
                     tasks.Spawn([&, worker] {
+                        const Script::ScopedJitDiagnostics_ suppress(nullptr);
                         auto capacity = BufferCapacityScope_::ForWorker(scratch);
                         if (workers == batches.BatchCount())
                             slots[worker] = single(batches.BatchAt(worker));
@@ -276,6 +278,9 @@ namespace Dal::Detail {
                     });
                 tasks.Complete();
             }
+            // All workers in this group or adjoint block share the same replay budget and backend.
+            if (!slots.empty())
+                Script::Detail::ReportJit(phase, slots.front().aad_);
             return slots;
         }
 
@@ -289,7 +294,7 @@ namespace Dal::Detail {
                       AAD::TapeCapacityBudget_* tape) {
             try {
                 const auto slots = RunBatches<PortfolioWeightedBatchResult_>(
-                    batches, selection.groupOutputs_[group].size(), scratch,
+                    "Portfolio.Weighted", batches, selection.groupOutputs_[group].size(), scratch,
                     [&](size_t worker, size_t workers, auto* results) {
                         Script::Detail::EvaluatePortfolioWeightedWorker(portfolio, group, batches, worker, workers, selection.groupOutputs_[group],
                                                                         results, {scratch, tape, selection.Gradients()});
@@ -366,7 +371,7 @@ namespace Dal::Detail {
                 const auto begin = selection.groupOutputs_[group].begin() + static_cast<ptrdiff_t>(block.firstOutput_);
                 const Vector_<PortfolioBatchOutput_> outputs(begin, begin + static_cast<ptrdiff_t>(block.outputs_));
                 const auto slots = RunBatches<PortfolioJacobianBatchResult_>(
-                    batches, outputs.size(), scratch,
+                    "Portfolio.Jacobian", batches, outputs.size(), scratch,
                     [&](size_t worker, size_t workers, auto* results) {
                         Script::Detail::EvaluatePortfolioJacobianWorker(portfolio, group, batches, worker, workers, outputs, block.width_, results,
                                                                         {scratch, tape, selection.Gradients()});
@@ -419,7 +424,7 @@ namespace Dal::Detail {
                 for (auto& output : outputs)
                     output.weight_ = 0.0;
                 const auto slots = RunBatches<PortfolioWeightedBatchResult_>(
-                    batches, outputs.size(), scratch,
+                    "Portfolio.Jacobian", batches, outputs.size(), scratch,
                     [&](size_t worker, size_t workers, auto* results) {
                         Script::Detail::EvaluatePortfolioWeightedWorker(portfolio, group, batches, worker, workers, outputs, results, {scratch});
                     },

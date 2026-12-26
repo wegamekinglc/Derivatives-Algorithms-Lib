@@ -31,6 +31,7 @@
 #include <dal/script/detail/profiling.hpp>
 #include <dal/script/detail/simulationobserver.hpp>
 #include <dal/script/event.hpp>
+#include <dal/script/jitdiagnostics.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/preparation.hpp>
 #include <dal/script/weightedrisk.hpp>
@@ -38,19 +39,6 @@
 #include <dal/utilities/numerics.hpp>
 
 namespace Dal::Script {
-
-    struct AadExecution_ {
-        String_ engine_;
-        String_ fallback_;
-        size_t codeBytes_ = 0;
-        size_t workspaceBytesPerWorker_ = 0;
-        double compileSeconds_ = 0.0;
-        bool cacheHit_ = false;
-        String_ isa_;
-        size_t lanes_ = 0;
-        size_t forwardSpills_ = 0;
-        size_t reverseSpills_ = 0;
-    };
 
     struct SimResults_ {
         explicit SimResults_(const Vector_<String_>& names) : aggregated_(0.0), risks_(names.size(), 0.0), names_(names) {
@@ -958,9 +946,14 @@ namespace Dal::Script {
                     const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
                     SimResults_* result, const JitExercise_* exercise = nullptr);
 
-        bool TryJitDouble(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
-                          const ModelData_* data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
-                          double* aggregated);
+        bool TryJitDouble(const ScriptProduct_& product,
+                          const PreparedScript_* prepared,
+                          const AAD::Model_<double>& model,
+                          const ModelData_* data,
+                          const ScriptCompiled_* program,
+                          const AADBatchSettings_& settings,
+                          double* aggregated,
+                          AadExecution_* execution = nullptr);
 
         bool TryJitSecondOrder(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
                                const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
@@ -980,7 +973,7 @@ namespace Dal::Script {
             if constexpr (!std::is_same_v<O_, ScalarSimulationObjective_>) {
                 return false;
             } else {
-                if (nPaths == 0 || compiledProduct == nullptr)
+                if (nPaths == 0)
                     return false;
                 const PreparedScript_* preparedPtr = nullptr;
                 const ScriptProduct_* rawProductPtr = nullptr;
@@ -994,6 +987,10 @@ namespace Dal::Script {
                         return false;
                     rawProductPtr = &product;
                 }
+                if (!compiledProduct) {
+                    resultsOut->aad_.fallback_ = "Compiled script disabled";
+                    return false;
+                }
                 const ScriptProduct_& rawProduct = *rawProductPtr;
                 const AADBatchSettings_ jitSettings{rsg,
                                                     useBb,
@@ -1005,13 +1002,17 @@ namespace Dal::Script {
                                                     rawProduct.PayOffIdx(),
                                                     NormalPrecision(product)};
                 double jitTotal = 0.0;
-                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal)) {
+                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal, &resultsOut->aad_)) {
                     // Legacy preprocessing can skip the branch depth pass.
                     if (replayVectorBranches)
                         *replayVectorBranches = !rawProduct.VectorNames().empty() && (!preparedPtr || preparedPtr->MaxNestedIfs() > 0);
                     return false;
                 }
-                *resultsOut = objective.MakeResult(Vector::Join(mdl.ParameterLabels(), product.ConstVarNames()));
+                if (resultsOut->names_.empty()) {
+                    auto initialized = objective.MakeResult(Vector::Join(mdl.ParameterLabels(), product.ConstVarNames()));
+                    initialized.aad_ = std::move(resultsOut->aad_);
+                    *resultsOut = std::move(initialized);
+                }
                 resultsOut->aggregated_ = jitTotal;
                 return true;
             }
@@ -1160,15 +1161,18 @@ namespace Dal::Script {
                 compiledStorage = product.Compile(false);
                 compiledProduct = &*compiledStorage;
             }
-            auto jitResults = objective.MakeResult(Vector_<String_>{});
-            if (Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &jitResults,
-                                           &replayVectorBranches)) {
-                prepare.Finish();
-                return jitResults;
-            }
         }
 
         auto results = objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
+        if constexpr (std::is_same_v<O_, Detail::ScalarSimulationObjective_>) {
+            const bool jit =
+                Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &results, &replayVectorBranches);
+            Detail::ReportJit("ScriptMC.Forward", results.aad_);
+            if (jit) {
+                prepare.Finish();
+                return results;
+            }
+        }
         Detail::ExecuteDoubleSimulationWorkers(product, mdl, nPaths, rsg, useBb, useCompiled, compiledProduct, objective, replayVectorBranches,
                                                &prepare, &results);
         return results;
@@ -1465,6 +1469,7 @@ namespace Dal::Script {
             if constexpr (std::is_same_v<P_, PreparedScript_>)
                 prepared = &product;
             values.aad_.engine_ = "AADET";
+            bool replayed = false;
             if (engine == "JIT") {
                 const auto& raw = [&]() -> const ScriptProduct_& {
                     if constexpr (std::is_same_v<P_, PreparedScript_>)
@@ -1472,9 +1477,11 @@ namespace Dal::Script {
                     else
                         return product;
                 }();
-                if (Detail::TryJit(raw, prepared, *metadataModel, *modelData, compiledProduct, settings, &values))
-                    return values;
+                replayed = Detail::TryJit(raw, prepared, *metadataModel, *modelData, compiledProduct, settings, &values);
             }
+            Detail::ReportJit("ScriptMC.AAD", values.aad_);
+            if (replayed)
+                return values;
         }
         auto positioner = rsg == "irn" ? CreateRNG(rsg, *metadataModel, useBb, std::nullopt, settings.normalPrecision_) : nullptr;
         const auto captureResults = [&](const auto& partials) {
@@ -1702,7 +1709,9 @@ namespace Dal::Script {
         metadata->Allocate(product.TimeLine(), product.DefLine());
         metadata->Init(product.TimeLine(), product.DefLine());
         values.aad_.engine_ = "AADET";
-        if (Detail::TrySecondOrderJitSimulation(product, *metadata, modelData, nPaths, settings, directions, &values))
+        const bool jit = Detail::TrySecondOrderJitSimulation(product, *metadata, modelData, nPaths, settings, directions, &values);
+        Detail::ReportJit("ScriptMC.SecondOrder", values.aad_);
+        if (jit)
             return values;
         Vector_<> point;
         point.reserve(names.size());
@@ -1762,6 +1771,7 @@ namespace Dal::Script {
             return MCAADSimulationWithObjective(product, modelData, nPaths, settings.rsg_, settings.useBb_, settings.compiled_,
                                                 static_cast<int>(product.MaxNestedIfs()), settings.smooth_, Detail::ScalarSimulationObjective_{},
                                                 settings.aadEngine_);
+        const AAD::EngineScope_ selected(settings.aadEngine_);
         return MCSimulation<T_>(product, modelData, nPaths, settings.rsg_, settings.useBb_, settings.compiled_,
                                 static_cast<int>(product.MaxNestedIfs()), settings.smooth_);
     }

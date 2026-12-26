@@ -169,7 +169,69 @@ TEST(ScriptJitTest, TestRawPreparedAndPassiveCalls) {
     Check(Script::MCSimulation<Number_>(prepared, model, 259, settings.rsg_, false, true, -1, settings.smooth_), reference, 259);
     const auto passive = Script::MCSimulation<double>(product, model, 259, Cases::Valuation());
     ASSERT_TRUE(passive.aad_.engine_.empty());
+    auto forwardSettings = settings;
+    forwardSettings.enableAad_ = false;
+    const auto forward = Script::MCSimulation<double>(product, model, 259, Cases::Valuation(), forwardSettings);
+    if (Script::JitAvailable()) {
+        ASSERT_GT(forward.aad_.codeBytes_, 0U);
+        ASSERT_GT(forward.aad_.workspaceBytesPerWorker_, 0U);
+    }
+    ASSERT_NEAR(forward.aggregated_, passive.aggregated_, 1e-8);
     ASSERT_NEAR(passive.aggregated_, reference.aggregated_, 1e-8);
+    const Dal::AAD::EngineScope_ outer("JIT");
+    forwardSettings.aadEngine_ = "AADET";
+    const auto interpreted = Script::MCSimulation<double>(raw, model, 259, forwardSettings);
+    ASSERT_EQ(interpreted.aad_.Backend(), "DOUBLE");
+    ASSERT_TRUE(interpreted.aad_.fallback_.empty());
+    ASSERT_EQ(Dal::AAD::CurrentEngine(), "JIT");
+}
+
+TEST(ScriptJitTest, TestJitDiagnosticsSeparateTrainingReplayAndFallback) {
+    Script::JitDiagnostics_ trace;
+    const Script::ScopedJitDiagnostics_ observe(&trace);
+    auto settings = Cases::Settings("JIT", "bermput");
+    settings.enableAad_ = false;
+    const Dal::AAD::EngineScope_ selected("AADET");
+    const auto hard = Script::MCSimulation<double>(Cases::Product("bermput"), Cases::Model("bermput"), 513, Cases::Valuation(), settings);
+    ASSERT_GE(trace.size(), 2U);
+    ASSERT_EQ(trace.front().phase_, "LSMC.Training");
+    ASSERT_EQ(trace.back().phase_, "LSMC.HardReplay");
+    ASSERT_EQ(trace.back().execution_.Backend(), hard.aad_.Backend());
+    if (Script::JitAvailable()) {
+        ASSERT_TRUE(trace.front().execution_.WholePath()) << trace.front().execution_.fallback_.c_str();
+        ASSERT_TRUE(hard.aad_.WholePath()) << hard.aad_.fallback_.c_str();
+        ASSERT_TRUE(hard.aad_.engine_.empty());
+    }
+
+    Script::JitDiagnostics_ nested;
+    const auto count = trace.size();
+    {
+        const Script::ScopedJitDiagnostics_ inner(&nested);
+        settings.compiled_ = false;
+        const auto tree = Script::MCSimulation<double>(Cases::Product("call"), Cases::Model("call"), 513, Cases::Valuation(), settings);
+        ASSERT_EQ(tree.aad_.Backend(), "DOUBLE");
+        ASSERT_FALSE(tree.aad_.fallback_.empty());
+        ASSERT_EQ(tree.aad_.codeBytes_, 0U);
+        ASSERT_EQ(nested.size(), 1U);
+        ASSERT_EQ(nested.front().execution_.fallback_, tree.aad_.fallback_);
+    }
+    ASSERT_EQ(trace.size(), count);
+    const auto native = Price("call", "AADET", 513);
+    ASSERT_EQ(native.aad_.Backend(), "AADET");
+    ASSERT_EQ(trace.size(), count + 1);
+    ASSERT_TRUE(trace.back().execution_.fallback_.empty());
+    const auto fuzzy = Price("bermput", "JIT", 513);
+    ASSERT_EQ(trace.back().phase_, "LSMC.AAD");
+    ASSERT_EQ(trace.back().execution_.codeBytes_, fuzzy.aad_.codeBytes_);
+    const auto foreign = std::async(std::launch::async, [] {
+                             Script::JitDiagnostics_ local;
+                             const Script::ScopedJitDiagnostics_ record(&local);
+                             Price("call", "AADET", 257);
+                             return local;
+                         }).get();
+    ASSERT_EQ(foreign.size(), 1U);
+    ASSERT_EQ(foreign.front().phase_, "ScriptMC.AAD");
+    ASSERT_EQ(trace.back().phase_, "LSMC.AAD");
 }
 
 TEST(ScriptJitTest, TestModelAndStrikeCentralDifferences) {
@@ -863,6 +925,15 @@ namespace {
         const auto refJ = Script::Detail::EvaluatePortfolioJacobianBatch(refPort, 0, batch, refOut, width);
         const auto jitJ = Script::Detail::EvaluatePortfolioJacobianBatch(jitPort, 0, batch, jitOut, width);
         ASSERT_NO_FATAL_FAILURE(CheckJacobianPortfolioParity(jitJ, refJ, jitW.componentSums_, paths, width));
+        ASSERT_EQ(refW.aad_.Backend(), "AADET");
+        ASSERT_TRUE(refJ.aad_.fallback_.empty());
+        if (Script::JitAvailable()) {
+            ASSERT_TRUE(jitW.aad_.WholePath()) << jitW.aad_.fallback_.c_str();
+            ASSERT_TRUE(jitJ.aad_.WholePath()) << jitJ.aad_.fallback_.c_str();
+            ASSERT_GT(jitJ.aad_.workspaceBytesPerWorker_, jitW.aad_.workspaceBytesPerWorker_);
+            ASSERT_EQ(jitJ.aad_.isa_, jitW.aad_.isa_);
+            ASSERT_TRUE(jitJ.aad_.cacheHit_);
+        }
     }
 } // namespace
 
@@ -1855,6 +1926,13 @@ TEST(ScriptJitTest, TestTlsWorkspaceReuseAcrossAlternatingSizesAndConcurrentWork
     auto fwdRefCfg = Cases::Settings("AADET");
     fwdRefCfg.enableAad_ = false;
 
+    const auto shortPath = Script::MCSimulation<double>(MakeDailyBarrierProduct(128), callModel, 257, Cases::Valuation(), fwdCfg);
+    const auto longPath = Script::MCSimulation<double>(uocProd, callModel, 257, Cases::Valuation(), fwdCfg);
+    ASSERT_TRUE(shortPath.aad_.WholePath());
+    ASSERT_TRUE(longPath.aad_.WholePath());
+    const size_t extraPackBytes = (250 - 128) * sizeof(double) * longPath.aad_.lanes_;
+    ASSERT_LT(longPath.aad_.workspaceBytesPerWorker_, shortPath.aad_.workspaceBytesPerWorker_ + 4 * extraPackBytes);
+
     const std::array<double, 5> refs{
         Script::MCSimulation<Number_>(uocProd, callModel, 2048, Cases::Valuation(), Cases::Settings("AADET")).aggregated_,
         Script::MCSimulation<Number_>(callProd, callModel, 4096, Cases::Valuation(), Cases::Settings("AADET")).aggregated_,
@@ -1984,6 +2062,8 @@ TEST(ScriptJitTest, TestAadExecutionReportsStructuredJitDiagnostics) {
     auto fallbackSettings = Cases::Settings("JIT");
     fallbackSettings.rsg_ = "irn";
     const auto fallback = Script::MCSimulation<Number_>(callProd, callModel, 128, Cases::Valuation(), fallbackSettings);
+    ASSERT_EQ(fallback.aad_.Backend(), "JIT_SWEEP");
+    ASSERT_FALSE(fallback.aad_.WholePath());
     ASSERT_FALSE(fallback.aad_.fallback_.empty());
     ASSERT_TRUE(fallback.aad_.isa_.empty());
     ASSERT_EQ(fallback.aad_.lanes_, 0U);

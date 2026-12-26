@@ -16,6 +16,12 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-27
+
+- Inspect [JIT execution by phase](docs/methodology/aad/engines.md#observing-execution)
+  across Script MC, LSMC, AMC, CalibrationMC and portfolio replay, including
+  forward-only kernels, fallback reasons and prepared-plan reuse.
+
 ## 2026-12-24
 
 - Set [script payment lags](docs/methodology/script_engine.md#payment-lag)

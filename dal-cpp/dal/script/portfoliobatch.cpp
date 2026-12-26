@@ -315,12 +315,17 @@ namespace Dal::Script::Detail {
                                const C_& consume) {
             const auto& representative = portfolio.Trades()[selection.tradePositions_.front()];
             using E_ = decltype(build(representative));
+            AadExecution_ execution;
+            if (representative.Simulation().aadEngine_ == "JIT")
+                execution.fallback_ = "Passive batch";
+            ReportJit("Portfolio.Weighted", execution);
             PassiveBatchBuffers_<E_> buffers(portfolio, group, selection, build);
             auto& model = buffers.model_;
             auto& pathState = buffers.path_;
             auto& states = buffers.states_;
             return consume([&](const PathBatch_& batch) {
                 PortfolioWeightedBatchResult_ result(outputs.size());
+                result.aad_ = execution;
                 result.tradePositions_ = selection.tradePositions_;
                 const PassiveWeightedCollector_ collector(outputs, selection, states, &result);
                 result.weightedSum_ = EvaluateDoubleBatch(
@@ -359,29 +364,29 @@ namespace Dal::Script::Detail {
                 random->SkipNormalTo(batch.firstPath_);
             const auto checkpoint = InitializeRecording(portfolio, selection, model.get(), &path, &states, recording, objective);
             recording->FinishRecording();
+            const String_ weighted("weighted");
             WithPathGenerator(*model, [&](const auto& generate) {
                 for (size_t i = 0; i < batch.pathCount_; ++i) {
                     recording->Restore(checkpoint);
                     if (random)
                         random->FillNormal(&gauss);
                     generate(gauss, &path);
-                    ++result.generatedScenarios_;
-                    for (size_t state = 0; state < states.size(); ++state) {
+                    for (size_t state = 0; state < states.size(); ++state)
                         EvaluateTrade(portfolio, selection.tradePositions_[state], path, states[state].get(), evaluate);
-                        ++result.evaluatorCalls_;
-                    }
                     CollectOutputs(outputs, selection, states, &values, &result);
                     auto root = objective->Root(values, selection.weights_);
                     if constexpr (!O_::BLOCKED)
-                        AddValue(Value(root), &result.weightedSum_, "weighted");
+                        AddValue(Value(root), &result.weightedSum_, weighted);
                     recording->FinishRecording();
                     objective->Seed(&root);
                     recording->ReverseSuffix(checkpoint);
-                    ++result.suffixReversals_;
                 }
             });
             recording->ReversePrefix(checkpoint);
-            ++result.prefixReversals_;
+            result.generatedScenarios_ = batch.pathCount_;
+            result.evaluatorCalls_ = batch.pathCount_ * states.size();
+            result.suffixReversals_ = batch.pathCount_;
+            result.prefixReversals_ = 1;
             ExtractGradients(*model, states, selection, objective->Width(), &result);
             recording->Close();
             return result;
@@ -453,6 +458,15 @@ namespace Dal::Script::Detail {
                                const C_& consume) {
             const auto& representative = portfolio.Trades()[selection.tradePositions_.front()];
             REQUIRE2(representative.Simulation().enableAad_, "UnsupportedPortfolioJacobianBatch: native preparation is required", ScriptError_);
+            AadExecution_ execution;
+            const char* phase = O_::BLOCKED ? "Portfolio.Jacobian" : "Portfolio.Weighted";
+            const auto collect = [&](const auto& run) {
+                return consume([&](const PathBatch_& batch) {
+                    auto result = run(batch);
+                    result.aad_ = execution;
+                    return result;
+                });
+            };
             if (ShouldUsePortfolioJit(representative, tape)) {
                 const JitPortfolioSelection_ jitSelection{portfolio,
                                                           group,
@@ -461,22 +475,31 @@ namespace Dal::Script::Detail {
                                                           selection.outputEvaluators_,
                                                           selection.weights_,
                                                           selection.modelInputs_,
-                                                          selection.gradients_};
+                                                          selection.gradients_,
+                                                          &execution};
                 using RunFn_ = std::function<typename O_::Result_(const PathBatch_&)>;
                 using Ret_ = decltype(consume(std::declval<const RunFn_&>()));
                 if constexpr (std::is_void_v<Ret_>) {
-                    if (DispatchPortfolioJit<O_>(jitSelection, width, [&](const RunFn_& run) { consume(run); }))
+                    if (DispatchPortfolioJit<O_>(jitSelection, width, [&](const RunFn_& run) { collect(run); })) {
+                        ReportJit(phase, execution);
                         return;
+                    }
                 } else {
                     std::optional<Ret_> result;
-                    if (DispatchPortfolioJit<O_>(jitSelection, width, [&](const RunFn_& run) { result.emplace(consume(run)); }))
+                    if (DispatchPortfolioJit<O_>(jitSelection, width, [&](const RunFn_& run) { result.emplace(collect(run)); })) {
+                        ReportJit(phase, execution);
                         return std::move(*result);
+                    }
                 }
+            } else if (representative.Simulation().aadEngine_ == "JIT") {
+                execution.fallback_ = tape ? "Tape budget" : "Compiled portfolio or JIT disabled";
             }
+            execution.engine_ = SweepEngine(width);
+            ReportJit(phase, execution);
             if (representative.Simulation().compiled_.value_or(DEFAULT_COMPILED))
                 return RunNativeBatches<O_>(portfolio, group, outputs, selection, BuildCompiledState<AAD::Number_>(),
-                                            EvaluateCompiled<AAD::Number_>(), tape, width, consume);
-            return RunNativeBatches<O_>(portfolio, group, outputs, selection, BuildTreeState<AAD::Number_>(), EVALUATE_TREE, tape, width, consume);
+                                            EvaluateCompiled<AAD::Number_>(), tape, width, collect);
+            return RunNativeBatches<O_>(portfolio, group, outputs, selection, BuildTreeState<AAD::Number_>(), EVALUATE_TREE, tape, width, collect);
         }
 
         template <class C_>
