@@ -2466,3 +2466,85 @@ TEST(JitRecordTest, TestAvx512EmbeddedBroadcastCodegenAndParity) {
     if (Jit::Avx512Available())
         ASSERT_NO_FATAL_FAILURE(VerifyAvx512BroadcastEightLaneParity(k512));
 }
+
+namespace {
+    Jit::Graph_ BuildStepInputAndLookupLoopForTangent(size_t steps) {
+        const std::vector<double> xs{-1.0, 0.0, 1.0};
+        const std::vector<double> ts{0.0, 1.0};
+        // Active inputs: 0=x0, 1=scale, 2..7 = 3x2 Lookup2D knots.
+        Jit::Graph_ g{8, steps};
+        const auto x0 = g.Input(0), scale = g.Input(1);
+        const Jit::Table2D_ tbl{2U, 3U, 2U, xs, ts};
+        Jit::Graph_ bg{3, 2};
+        const size_t bTid = Jit::AddTable2D(&bg, tbl);
+        const auto bScale = bg.Input(0), bCoeff = bg.Input(1), bState = bg.Input(2);
+        const auto bT = bg.Input(3), bZ = bg.Input(4);
+        const auto lu = Jit::Lookup2D(bState, bT, bTid);
+        const auto next = bState * (bg.Literal(1.0) + bCoeff * bg.Literal(0.05)) + lu * bScale * (bg.Literal(0.08) + bg.Literal(0.03) * bZ);
+        bg.AddOutput(next.slot_);
+        const size_t bodyId = Jit::AddLoopBody(&g, {1U, 1U, 1U, 1U, std::move(bg), 1U});
+        std::vector<double> stepT;
+        std::vector<size_t> stepIns;
+        for (size_t s = 0; s < steps; ++s) {
+            stepT.push_back(static_cast<double>(s) / static_cast<double>(steps));
+            stepIns.push_back((scale * scale * g.Literal(1.0 + 0.1 * static_cast<double>(s)) + x0 * g.Literal(0.2)).slot_);
+        }
+        const auto outs = Jit::AddLoop(&g, {bodyId, steps, 0U, {scale.slot_}, {x0.slot_}, std::move(stepT), {}, std::move(stepIns)});
+        g.root_ = (outs[0] * outs[0]).slot_;
+        return g;
+    }
+
+    double EvalStepLookupPrimal(const Jit::Kernel_& k, const std::vector<double>& in, const std::vector<double>& zs) {
+        std::vector<Jit::Pack_> sp(k.workspacePacks_);
+        for (size_t i = 0; i < in.size(); ++i)
+            sp[i].fill(in[i]);
+        for (size_t s = 0; s < zs.size(); ++s)
+            sp[in.size() + s].fill(zs[s]);
+        k.Prepare(sp.data());
+        k.Forward(sp.data());
+        return sp[k.payoff_][0];
+    }
+} // namespace
+
+TEST(JitRecordTest, TestBuildTangentGraphLoopStepInputsAndLookup2DMatchesFiniteDiffHessian) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 8;
+    const auto primal = BuildStepInputAndLookupLoopForTangent(STEPS);
+    const std::vector<size_t> cols{0U, 1U, 4U, 5U};
+    const auto tanGraph = Jit::BuildTangentGraph(primal, cols);
+    const auto kPrimal = Jit::CompileForward(primal);
+    const auto kTan = Jit::Compile(tanGraph);
+
+    const std::vector<double> in{0.18, 0.75, 0.9, 1.0, 1.15, 1.25, 1.35, 1.5};
+    std::vector<double> zs(STEPS);
+    for (size_t s = 0; s < STEPS; ++s)
+        zs[s] = 0.4 * std::sin(0.5 * static_cast<double>(s + 1));
+
+    std::vector<Jit::Pack_> sp(kTan.workspacePacks_);
+    for (size_t i = 0; i < in.size(); ++i)
+        sp[i].fill(in[i]);
+    for (size_t s = 0; s < STEPS; ++s)
+        sp[in.size() + s].fill(zs[s]);
+    kTan.Prepare(sp.data());
+    kTan.Forward(sp.data());
+
+    const double h = 1e-5;
+    for (size_t d = 0; d < cols.size(); ++d) {
+        const size_t col = cols[d];
+        kTan.ClearAdjoints(sp.data());
+        kTan.ClearSeeds(sp.data());
+        sp[kTan.outputSeeds_[1 + d]].fill(1.0);
+        kTan.Reverse(sp.data());
+        const double jitDiag = sp[kTan.primalPacks_ + col][0];
+
+        auto inP = in, inM = in;
+        inP[col] += h;
+        inM[col] -= h;
+        const double f0 = EvalStepLookupPrimal(kPrimal, in, zs);
+        const double fP = EvalStepLookupPrimal(kPrimal, inP, zs);
+        const double fM = EvalStepLookupPrimal(kPrimal, inM, zs);
+        const double fdDiag = (fP - 2.0 * f0 + fM) / (h * h);
+        ASSERT_NEAR(jitDiag, fdDiag, std::max(1e-5, 1e-4 * std::abs(fdDiag))) << "col=" << col;
+    }
+}

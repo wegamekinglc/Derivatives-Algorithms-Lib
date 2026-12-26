@@ -1540,3 +1540,69 @@ TEST(ScriptJitTest, TestAadExecutionReportsStructuredJitDiagnostics) {
     ASSERT_EQ(fallback.aad_.forwardSpills_, 0U);
     ASSERT_EQ(fallback.aad_.reverseSpills_, 0U);
 }
+
+namespace {
+    Dal::Vector_<String_> ModelParamLabels(const Handle_<ModelData_>& model) {
+        return Dal::CreateModel<double>(model)->ParameterLabels();
+    }
+
+    Script::ScriptProductData_ MakeDailyRateRangeAccrual(int days) {
+        Dal::Vector_<Cell_> dates{Cell_("LO"), Cell_("HI"), Cell_(TODAY)};
+        Dal::Vector_<String_> events{"0.01", "0.06", "acc = 0"};
+        for (int d = 1; d <= days; ++d) {
+            dates.push_back(Cell_(TODAY.AddDays(d)));
+            events.push_back("IF FIX(IR[USD,LIBOR_3M_LCH]) >= LO:0.002 THEN IF FIX(IR[USD,LIBOR_3M_LCH]) <= HI:0.002 THEN acc = acc + 1 END END");
+        }
+        events.back() += " pay PAYS 100.0 * acc / " + String_(std::to_string(days)) + ".0";
+        return {"ir_ra_so", dates, events};
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestSecondOrderJitGsrGsrSlvHybridLoopBlockAndChunkedColumnsMatchAadet) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    // 1. Flat 1F GSR quarterly cap (second-order via recorded GSR coefficients).
+    const Handle_<ModelData_> gsr1 = MakeLongGsr1FModel();
+    const auto gsr1L = ModelParamLabels(gsr1);
+    const Script::ScriptProductData_ qcap(
+        "qcap_so", {Cell_("K"), Cell_(TODAY.AddDays(91)), Cell_(TODAY.AddDays(182)), Cell_(TODAY.AddDays(273)), Cell_(TODAY.AddDays(364))},
+        {"0.03", "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)", "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)",
+         "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)", "pay PAYS 25.0 * MAX(FIX(IR[USD,LIBOR_3M_LCH]) - K, 0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(qcap, gsr1, {gsr1L[0], gsr1L[1], "K"}, 0.002, 515U));
+
+    // 2. Long-path 1F GSR LoopBlock (60d range accrual).
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(MakeDailyRateRangeAccrual(60), gsr1, {gsr1L[0], gsr1L[1], "LO", "HI"}, 0.002, 259U));
+
+    // 3. Long-path 2F GSR LoopBlock (40d range accrual).
+    const Handle_<ModelData_> gsr2 = MakeLongGsr2FModel();
+    const auto gsr2L = ModelParamLabels(gsr2);
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(MakeDailyRateRangeAccrual(40), gsr2, {gsr2L[0], gsr2L[2], "LO", "HI"}, 0.002, 259U));
+
+    // 4. GSR-SLV LoopBlock with Lookup2D leverage surface.
+    const Handle_<ModelData_> slv = MakeLongGsrSlvModel(1.0 / 32.0);
+    const auto slvL = ModelParamLabels(slv);
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(qcap, slv, {slvL[0], slvL[1], "K"}, 0.002, 259U));
+
+    // 5. General Hybrid BS + GSR LoopBlock (150d daily barrier, > 128 steps triggers LoopBlock).
+    const Handle_<ModelData_> hyb = MakeHybridGsrEqModel(1);
+    const auto hybL = ModelParamLabels(hyb);
+    ASSERT_NO_FATAL_FAILURE(
+        CheckSecondOrderJitMatchesAadet(MakeDailyHybridIdxBarrierProduct(150, "EQ[A]"), hyb, {hybL[0], hybL[1], "B", "K"}, 0.2, 129U));
+
+    // 6. Chunked-column tangent (> 8 columns: 12 second-order inputs on 4-asset CorrelatedBS basket).
+    Dal::Matrix_<> corr4(4, 4, 0.30);
+    for (int i = 0; i < 4; ++i)
+        corr4(i, i) = 1.0;
+    const Handle_<ModelData_> cbs4(new Dal::CorrelatedBSModelData_(
+        "cbs4_so", {"EQ[A]", "EQ[B]", "EQ[C]", "EQ[D]"}, {100.0, 98.0, 105.0, 92.0}, {0.20, 0.24, 0.22, 0.26}, {0.01, 0.015, 0.01, 0.02}, 0.03,
+        corr4));
+    const Script::ScriptProductData_ basket4(
+        "basket4_so", {Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"98.0", "avg = 0.25 * (FIX(EQ[A]) + FIX(EQ[B]) + FIX(EQ[C]) + FIX(EQ[D]))",
+         "avg = 0.5 * avg + 0.125 * (FIX(EQ[A]) + FIX(EQ[B]) + FIX(EQ[C]) + FIX(EQ[D])) pay PAYS MAX(avg - K, 0)"});
+    ASSERT_NO_FATAL_FAILURE(CheckSecondOrderJitMatchesAadet(
+        basket4, cbs4,
+        {"spot:EQ[A]", "vol:EQ[A]", "div:EQ[A]", "spot:EQ[B]", "vol:EQ[B]", "div:EQ[B]", "spot:EQ[C]", "vol:EQ[C]", "div:EQ[C]", "spot:EQ[D]",
+         "vol:EQ[D]", "K"},
+        0.2, 515U));
+}
