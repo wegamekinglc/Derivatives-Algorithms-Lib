@@ -1877,6 +1877,59 @@ TEST(ScriptJitTest, TestTlsWorkspaceReuseAcrossAlternatingSizesAndConcurrentWork
     ASSERT_TRUE(ok.load());
 }
 
+TEST(ScriptJitTest, TestPrimalLsmcTrainingAndHardReplayJitMatchScalarAcrossBsCbsAndGsr) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto valuation = Cases::Valuation();
+    auto checkModel = [&](const Script::ScriptProductData_& product, const Handle_<ModelData_>& model, int degree) {
+        Script::MonteCarloSettings_ refCfg;
+        refCfg.compiled_ = true;
+        refCfg.lsmcBasisDegree_ = degree;
+        refCfg.lsmcTrainingPaths_ = 1024;
+        refCfg.aadEngine_ = "AADET";
+        auto jitCfg = refCfg;
+        jitCfg.aadEngine_ = "JIT";
+        const auto ref = Script::MCSimulation<double>(product, model, 1024, valuation, refCfg);
+        const auto jit = Script::MCSimulation<double>(product, model, 1024, valuation, jitCfg);
+        ASSERT_NEAR(jit.aggregated_ / 1024.0, ref.aggregated_ / 1024.0, 1e-11);
+    };
+
+    Dal::Vector_<Cell_> bsDates{Cell_("K")};
+    Dal::Vector_<String_> bsEvents{"100.0"};
+    for (int i = 1; i <= 6; ++i) {
+        bsDates.push_back(Cell_(TODAY.AddDays(45 * i)));
+        bsEvents.push_back("EXERCISE MAX(K - SPOT(), 0)");
+    }
+    checkModel({"bs_berm_jit", bsDates, bsEvents}, Cases::Model("call"), 3);
+
+    Dal::Vector_<Cell_> cbsDates{Cell_("K")};
+    Dal::Vector_<String_> cbsEvents{"100.0"};
+    for (int i = 1; i <= 4; ++i) {
+        cbsDates.push_back(Cell_(TODAY.AddDays(60 * i)));
+        cbsEvents.push_back("EXERCISE MAX(K - MIN(FIX(EQ[A]), FIX(EQ[B])), 0)");
+    }
+    Script::ScriptProductSettings_ cbsSettings;
+    cbsSettings.regressionFeatures_ = {"EQ[A]", "EQ[B]"};
+    Dal::Matrix_<> corr(2, 2, 0.35);
+    corr(0, 0) = corr(1, 1) = 1.0;
+    const Handle_<ModelData_> cbsModel(
+        new Dal::CorrelatedBSModelData_("cbs_lsmc", {"EQ[A]", "EQ[B]"}, {100.0, 100.0}, {0.25, 0.28}, {0.01, 0.01}, 0.03, corr));
+    checkModel({"cbs_berm_jit", cbsDates, cbsEvents, cbsSettings}, cbsModel, 2);
+
+    Dal::Vector_<Cell_> gsrDates{Cell_("K")};
+    Dal::Vector_<String_> gsrEvents{"0.03"};
+    for (int i = 1; i <= 4; ++i) {
+        gsrDates.push_back(Cell_(TODAY.AddDays(180 * i)));
+        gsrEvents.push_back("EXERCISE MAX(FIX(IR[USD,LIBOR_6M_LCH]) - K, 0)");
+    }
+    Script::ScriptProductSettings_ gsrSettings;
+    gsrSettings.regressionFeatures_ = {"IR[USD,LIBOR_6M_LCH]"};
+    const Handle_<Dal::GSRCurveData_> curve(
+        new Dal::GSRCurveData_("gsr_lsmc_c", TODAY, "USD", {TODAY, TODAY.AddDays(1825)}, {0.0, -0.15}, {}, Dal::Matrix_<>(0, 0)));
+    const Handle_<Dal::GSRVolData_> vol(new Dal::GSRVolData_("gsr_lsmc_v", {TODAY}, {0.02}, {TODAY}, {1.0}));
+    checkModel({"gsr_berm_jit", gsrDates, gsrEvents, gsrSettings}, Handle_<ModelData_>(new Dal::GSRModelData_("gsr_lsmc", curve, vol)), 3);
+}
+
 TEST(ScriptJitTest, TestAadExecutionReportsStructuredJitDiagnostics) {
     const auto callProd = Cases::Product("call");
     const auto callModel = Cases::Model("call");

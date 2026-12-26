@@ -21,6 +21,7 @@
 #include <dal/model/hybrid.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/calibrationmc_internal.hpp>
+#include <dal/script/detail/jitamc.hpp>
 #include <dal/script/detail/jitportfolio.hpp>
 #include <dal/script/detail/jittraining.hpp>
 #include <dal/script/simulation.hpp>
@@ -215,6 +216,7 @@ namespace Dal::Script {
             struct Path_ {
                 Graph_ graph_;
                 std::vector<Sample_> samples_;
+                std::vector<Values_> gsrStates_;
                 std::vector<double> passiveValues_;
                 std::unordered_map<std::uint64_t, Scalar_> passiveMap_;
                 const Vector_<>* forwardConsts_ = nullptr;
@@ -320,6 +322,7 @@ namespace Dal::Script {
                         const auto prices = BondPrices(model, i, state, bind);
                         Observe(model, i, prices, zero, bind, &sample);
                         samples_.push_back(std::move(sample));
+                        gsrStates_.push_back(state);
                     }
                     Admit(random == graph_.Inputs() && bound == coefficients.size(), "Inconsistent GSR path dimension");
                 }
@@ -6056,6 +6059,859 @@ namespace Dal::Script {
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT forward memory limit");
                 AppendActiveInputs(model, rates, product.ConstVarValues(), graph.active_, &inputs);
                 return EvaluateForwardSum(*path, kernel, model, inputs, settings, aggregated);
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        namespace {
+            void RecordLsmcHardReplay(const JitLsmcHardReplayRequest_& req, const AADBatchSettings_& settings, Path_* path) {
+                auto& graph = path->graph_;
+                const auto& product = req.prepared_.Product();
+                const auto& program = *req.compiled_;
+                const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
+                State_ state;
+                for (const auto value : product.VarValues())
+                    state.vars_.push_back(graph.Literal(value));
+                state.vectors_.resize(product.VectorValues().size());
+                const size_t nDays = req.regressions_.size();
+                Values_ fired(nDays, zero);
+                Scalar_ exercised = zero, pv = zero;
+                const auto* correlated = req.modelData_ ? dynamic_cast<const CorrelatedBSModelData_*>(req.modelData_) : nullptr;
+                const size_t constBase = graph.active_ - settings.nConstVars_;
+                const bool hasPays = product.HasPays();
+                for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
+                    const Scalar_ preEx = hasPays ? state.vars_[settings.payoffIndex_] : zero;
+                    const size_t sampleId = req.prepared_.Plan().EventToSample()[i];
+                    const auto& sample = path->samples_.at(sampleId);
+                    EventProgram_ event{&req.prepared_, correlated, settings, program.NodeStreams()[i], program.ConstStreams()[i],
+                                        path,           sampleId,   sample,   zero,                     one,
+                                        zero,           zero,       {},       constBase,                true};
+                    event.Lower(0, event.ops_.size(), &state);
+                    if (const size_t day = req.eventToExercise_[i]; day != NO_OPERAND) {
+                        const auto cont = EvaluateContinuation(event.features_, req.regressions_[day], zero, one);
+                        const auto want = Select(CmpGt(event.intrinsic_, zero), Select(CmpGt(event.intrinsic_, cont), one, zero), zero);
+                        const auto fire = Select(CmpEq(exercised, zero), want, zero);
+                        fired[day] = fire;
+                        const auto fireMask = CmpGt(fire, zero);
+                        pv = Select(fireMask, preEx + event.intrinsic_ / sample.numeraire_, pv);
+                        exercised = Select(fireMask, one, exercised);
+                    }
+                }
+                const Scalar_ finalPay = hasPays ? state.vars_[settings.payoffIndex_] : zero;
+                pv = Select(CmpEq(exercised, zero), finalPay, pv);
+                graph.AddOutput(pv.slot_);
+                AppendGraphOutputs(&graph, fired);
+            }
+
+            template <class PackT_>
+            bool ReduceHardReplayTile(const PackT_* outBuf,
+                                      size_t packs,
+                                      size_t lastLanes,
+                                      size_t nDays,
+                                      double* sum,
+                                      double* sumSq,
+                                      Vector_<size_t>* counts) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                const size_t outCount = 1 + nDays;
+                for (size_t p = 0; p < packs; ++p) {
+                    const size_t lanes = p + 1 == packs ? lastLanes : LANES;
+                    const PackT_* row = outBuf + p * outCount;
+                    for (size_t l = 0; l < lanes; ++l) {
+                        const double pv = row[0][l];
+                        if (!std::isfinite(pv))
+                            return false;
+                        *sum += pv;
+                        *sumSq += pv * pv;
+                        for (size_t d = 0; d < nDays; ++d)
+                            if (row[1 + d][l] > 0.5)
+                                ++(*counts)[d];
+                    }
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            bool RunHardReplayChunk(const Kernel_& kernel,
+                                    size_t normals,
+                                    size_t nDays,
+                                    size_t maxTilePacks,
+                                    size_t count,
+                                    Random_* random,
+                                    Vector_<>* draws,
+                                    PackT_* space,
+                                    PackT_* normalsBuf,
+                                    PackT_* outBuf,
+                                    std::vector<AAD::Jit::Pack_>* pack4Buf,
+                                    double* chunkSum,
+                                    double* sumSq,
+                                    Vector_<size_t>* counts) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                double sum = 0.0;
+                const size_t fullPacks = count / LANES;
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    FillNormalTile(normals, tilePacks, random, draws, normalsBuf, pack4Buf);
+                    kernel.ForwardBatch(space, normalsBuf, tilePacks, outBuf);
+                    if (!ReduceHardReplayTile(outBuf, tilePacks, LANES, nDays, &sum, sumSq, counts))
+                        return false;
+                }
+                if (const size_t tail = count % LANES; tail > 0) {
+                    FillTailPack(normals, tail, random, draws, normalsBuf);
+                    kernel.ForwardBatch(space, normalsBuf, 1, outBuf);
+                    if (!ReduceHardReplayTile(outBuf, 1, tail, nDays, &sum, sumSq, counts))
+                        return false;
+                }
+                *chunkSum = sum;
+                return std::isfinite(sum);
+            }
+
+            struct HardReplayBatchOut_ {
+                double sumSq_ = 0.0;
+                Vector_<size_t> counts_;
+            };
+
+            template <class PackT_>
+            bool RunHardReplayBatch(const JitLsmcHardReplayRequest_& req,
+                                    const Kernel_& kernel,
+                                    const Vector_<>& inputs,
+                                    const std::vector<double>& passiveValues,
+                                    size_t normals,
+                                    size_t maxTilePacks,
+                                    const PathBatch_& batch,
+                                    const ChunkPlan_& chunks,
+                                    Vector_<>* chunkSums,
+                                    HardReplayBatchOut_* out) {
+                const auto& sim = req.prepared_.Simulation();
+                auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, req.scrambleKey_, sim.normalPrecision_);
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                const size_t nDays = req.regressions_.size();
+                tls.draws_.Resize(normals);
+                EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, normals));
+                EnsureAtLeast(&tls.outBuf_, maxTilePacks * (1 + nDays));
+                for (size_t i = 0; i < inputs.size(); ++i)
+                    tls.space_[i].fill(inputs[i]);
+                kernel.BindPassiveParams(tls.space_.data(), passiveValues);
+                kernel.Prepare(tls.space_.data());
+                if (random)
+                    random->SkipTo(req.pricingOffset_ + batch.firstPath_);
+                for (size_t first = 0; first < batch.pathCount_; first += chunks.BatchSize()) {
+                    const size_t count = std::min(chunks.BatchSize(), batch.pathCount_ - first);
+                    double cSum = 0.0;
+                    if (!RunHardReplayChunk(kernel, normals, nDays, maxTilePacks, count, random.get(), &tls.draws_, tls.space_.data(),
+                                            tls.normalsBuf_.data(), tls.outBuf_.data(), &tls.pack4Buf_, &cSum, &out->sumSq_, &out->counts_))
+                        return false;
+                    (*chunkSums)[(batch.firstPath_ + first) / chunks.BatchSize()] = cSum;
+                }
+                return true;
+            }
+
+            bool ReduceHardReplayOuts(const Vector_<>& chunkSums,
+                                      const Vector_<HardReplayBatchOut_>& outs,
+                                      size_t nDays,
+                                      double* sumOut,
+                                      double* sumSqOut,
+                                      Vector_<size_t>* countsOut) {
+                double sum = 0.0, sumSq = 0.0;
+                for (const double c : chunkSums)
+                    sum += c;
+                for (const auto& o : outs) {
+                    sumSq += o.sumSq_;
+                    for (size_t d = 0; d < nDays; ++d)
+                        (*countsOut)[d] += o.counts_[d];
+                }
+                *sumOut = sum;
+                *sumSqOut = sumSq;
+                return std::isfinite(sum) && std::isfinite(sumSq);
+            }
+
+            template <class PackT_>
+            bool RunHardReplayWorkersTyped(const JitLsmcHardReplayRequest_& req,
+                                           const Kernel_& kernel,
+                                           const Vector_<>& inputs,
+                                           const std::vector<double>& passiveValues,
+                                           size_t normals,
+                                           size_t maxTilePacks) {
+                const ChunkPlan_ chunks(req.batchPlan_.PathCount());
+                const size_t nDays = req.regressions_.size();
+                Vector_<> chunkSums(chunks.BatchCount(), 0.0);
+                Vector_<HardReplayBatchOut_> outs(req.batchPlan_.BatchCount());
+                for (auto& o : outs)
+                    o.counts_ = Vector_<size_t>(nDays, 0);
+                std::atomic<bool> failed{false};
+                SimulationTaskGroup_ tasks(ThreadPool_::GetInstance(), req.batchPlan_.BatchCount());
+                for (size_t b = 0; b < req.batchPlan_.BatchCount(); ++b) {
+                    const PathBatch_ batch = req.batchPlan_.BatchAt(b);
+                    tasks.Spawn([&, b, batch]() {
+                        if (failed.load(std::memory_order_relaxed))
+                            return true;
+                        if (!RunHardReplayBatch<PackT_>(req, kernel, inputs, passiveValues, normals, maxTilePacks, batch, chunks, &chunkSums,
+                                                        &outs[b]))
+                            failed.store(true, std::memory_order_relaxed);
+                        return true;
+                    });
+                }
+                tasks.Complete();
+                if (failed.load(std::memory_order_relaxed))
+                    return false;
+                return ReduceHardReplayOuts(chunkSums, outs, nDays, req.sumOut_, req.sumSqOut_, req.exerciseCountsOut_);
+            }
+
+            // ---- AMC (EXERCISE INTO) SIMD JIT lowering & execution ----
+
+            bool AmcJitSettingsEligible(const MonteCarloSettings_& sim, bool aad) {
+                if (!sim.compiled_.value_or(DEFAULT_COMPILED) || sim.aadEngine_ == "AADET" || sim.rsg_ == "irn")
+                    return false;
+                return !aad || (!AAD::HasCallerRecording() && !AAD::Tape()->multi_);
+            }
+
+            bool AmcJitEligible(const PreparedScript_& prepared, bool aad) {
+                if (!JitAvailable() || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive())
+                    return false;
+                return prepared.Product().PastEvents().empty() && AmcJitSettingsEligible(prepared.Simulation(), aad);
+            }
+
+            std::optional<uint64_t> AmcScrambleKey(const MonteCarloSettings_& sim, bool pricing, size_t replicate) {
+                if (!sim.lsmcRqmcReplicates_)
+                    return std::nullopt;
+                const int seed = pricing ? sim.lsmcPricingSeed_.value_or(0) : sim.lsmcTrainingSeed_.value_or(0);
+                return (static_cast<uint64_t>(pricing) << 63) | (static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(replicate);
+            }
+
+            Scalar_ AddAmcPassiveParam(Path_* path, double value) {
+                path->passiveValues_.push_back(value);
+                return path->graph_.Param();
+            }
+
+            std::array<std::array<Scalar_, 4>, 3>
+            BuildAmcFeaturePowers(Path_* path, const Values_& features, const ExerciseRegression_& fit, Scalar_ one) {
+                const size_t nFeat = features.size();
+                Admit(fit.means_.size() == nFeat && fit.sigmas_.size() == nFeat && fit.powers_.size() == fit.coefficients_.size() &&
+                          fit.basisDegree_ >= 0 && fit.basisDegree_ <= 3 && nFeat <= 3,
+                      "Invalid AMC JIT multivariate regression");
+                std::array<std::array<Scalar_, 4>, 3> powers{};
+                for (size_t f = 0; f < nFeat; ++f) {
+                    Admit(fit.sigmas_[f] > 0.0, "Invalid AMC JIT regression scale");
+                    powers[f][0] = one;
+                    const auto z = (features[f] - AddAmcPassiveParam(path, fit.means_[f])) * AddAmcPassiveParam(path, 1.0 / fit.sigmas_[f]);
+                    for (int p = 1; p <= fit.basisDegree_; ++p)
+                        powers[f][p] = powers[f][p - 1] * z;
+                }
+                return powers;
+            }
+
+            Scalar_ EvaluateAmcMultivariate(Path_* path, const Values_& features, const ExerciseRegression_& fit, Scalar_ zero, Scalar_ one) {
+                const auto powers = BuildAmcFeaturePowers(path, features, fit, one);
+                const size_t nFeat = features.size();
+                auto acc = zero;
+                for (size_t term = 0; term < fit.coefficients_.size(); ++term) {
+                    auto value = AddAmcPassiveParam(path, fit.coefficients_[term]);
+                    for (size_t f = 0; f < nFeat; ++f)
+                        if (const size_t deg = fit.powers_[term][f]; deg > 0)
+                            value = value * powers[f][deg];
+                    acc = acc + value;
+                }
+                return acc;
+            }
+
+            Scalar_ EvaluateAmcRegression(Path_* path, const Values_& features, const ExerciseRegression_& fit, Scalar_ zero, Scalar_ one) {
+                if (!fit.powers_.empty())
+                    return EvaluateAmcMultivariate(path, features, fit, zero, one);
+                if (fit.coefficients_.empty())
+                    return zero;
+                if (fit.coefficients_.size() == 1)
+                    return AddAmcPassiveParam(path, fit.coefficients_[0]);
+                Admit(!features.empty() && fit.sigma_ > 0.0, "Invalid AMC JIT regression scale");
+                const auto z = (features[0] - AddAmcPassiveParam(path, fit.mean_)) * AddAmcPassiveParam(path, 1.0 / fit.sigma_);
+                auto acc = zero;
+                for (size_t j = fit.coefficients_.size(); j-- > 0;)
+                    acc = acc * z + AddAmcPassiveParam(path, fit.coefficients_[j]);
+                return acc;
+            }
+
+            Values_ CollectAmcDayFeatures(const Path_& path,
+                                          const State_& state,
+                                          const JitAmcExerciseDay_& day,
+                                          const JitAmcPolicyDay_& policy,
+                                          size_t factors) {
+                Values_ feats;
+                feats.reserve(policy.columns_.size());
+                const auto& gsrState = path.gsrStates_.at(day.stateSample_);
+                for (const size_t col : policy.columns_) {
+                    Admit(col < factors || col - factors < day.knownSlots_.size(), "Invalid AMC JIT feature column");
+                    feats.push_back(col < factors ? gsrState.at(col) : state.vars_.at(day.knownSlots_[col - factors]));
+                }
+                return feats;
+            }
+
+            Scalar_ C2ExerciseRampJit(Scalar_ value, double lower, double invWidth, Scalar_ zero, Scalar_ one) {
+                const auto t = Min(Max((value - lower) * invWidth, zero), one);
+                return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
+            }
+
+            Scalar_ LowerAmcSmoothValue(Path_* path,
+                                        const State_& state,
+                                        const Vector_<JitAmcExerciseDay_>& days,
+                                        const Vector_<JitAmcPolicyDay_>& policy,
+                                        std::optional<size_t> selectedSlot,
+                                        size_t factors,
+                                        double smoothing) {
+                auto& g = path->graph_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                if (selectedSlot)
+                    return state.vars_.at(*selectedSlot);
+                Admit(smoothing > 0.0 && days.size() == policy.size(), "Invalid AMC JIT smoothing");
+                const double half = 0.5 * smoothing, invW = 1.0 / smoothing;
+                Scalar_ value = zero;
+                for (size_t k = policy.size(); k-- > 0;) {
+                    const auto feats = CollectAmcDayFeatures(*path, state, days[k], policy[k], factors);
+                    const auto take = EvaluateAmcRegression(path, feats, *policy[k].take_, zero, one);
+                    const auto wait = EvaluateAmcRegression(path, feats, *policy[k].wait_, zero, one);
+                    const auto w = C2ExerciseRampJit(take, 0.0, invW, zero, one) * C2ExerciseRampJit(take - wait, -half, invW, zero, one);
+                    value = value + w * (state.vars_.at(days[k].streamSlot_) - value);
+                }
+                return value;
+            }
+
+            State_ LowerAmcEvents(const PreparedScript_& prepared,
+                                  const ScriptCompiled_& program,
+                                  const AADBatchSettings_& settings,
+                                  Path_* path) {
+                auto& g = path->graph_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                State_ state;
+                for (const auto value : prepared.Product().VarValues())
+                    state.vars_.push_back(g.Literal(value));
+                state.vectors_.resize(prepared.Product().VectorValues().size());
+                const size_t constBase = g.active_ - settings.nConstVars_;
+                for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
+                    const size_t sampleId = prepared.Plan().EventToSample()[i];
+                    const auto& sample = path->samples_.at(sampleId);
+                    EventProgram_ ev{&prepared, nullptr, settings, program.NodeStreams()[i], program.ConstStreams()[i],
+                                     path,      sampleId, sample,  zero,                     one,
+                                     zero,      zero,     {},      constBase,                false};
+                    ev.Lower(0, ev.ops_.size(), &state);
+                }
+                return state;
+            }
+
+            AADBatchSettings_ MakeAmcBatchSettings(const PreparedScript_& prepared, const AAD::GSR_<double>& model, size_t nPaths) {
+                const auto& sim = prepared.Simulation();
+                return {sim.rsg_,
+                        sim.useBb_,
+                        -1,
+                        sim.smooth_,
+                        nPaths,
+                        model.Parameters().size(),
+                        prepared.Product().ConstVarNames().size(),
+                        prepared.PayOffIdx(),
+                        sim.normalPrecision_,
+                        false};
+            }
+
+            Path_ BuildAmcBasePath(const PreparedScript_& prepared,
+                                   const AAD::GSR_<double>& model,
+                                   const AADBatchSettings_& settings,
+                                   const Vector_<>& consts,
+                                   Vector_<>* inputsOut) {
+                auto inputs = BindCoefficients(&model, prepared.TimeLine().size());
+                Path_ path(prepared, settings, model, nullptr, &model, inputs, consts);
+                AppendActiveInputs(model, true, consts, path.graph_.active_, &inputs);
+                *inputsOut = std::move(inputs);
+                return path;
+            }
+
+            template <class PackT_>
+            bool ScatterAmcRecordLane(const JitAmcRecordRequest_& req, const PackT_* row, size_t lane, size_t idx) {
+                size_t cursor = 0;
+                for (size_t k = 0; k < req.days_.size(); ++k) {
+                    auto& feats = *req.featuresOut_[k];
+                    for (size_t f = 0; f < feats.size(); ++f) {
+                        const double v = row[cursor++][lane];
+                        if (!std::isfinite(v))
+                            return false;
+                        feats[f][idx] = v;
+                    }
+                    const double take = row[cursor++][lane];
+                    const double num = row[cursor++][lane];
+                    if (!std::isfinite(take) || !std::isfinite(num))
+                        return false;
+                    (*req.takeOut_[k])[idx] = take;
+                    (*req.numeraireOut_[k])[idx] = num;
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            bool ScatterAmcRecordTile(
+                const JitAmcRecordRequest_& req, const PackT_* outBuf, size_t packs, size_t basePath, size_t lastLanes, size_t outCount) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                for (size_t p = 0; p < packs; ++p) {
+                    const size_t lanes = p + 1 == packs ? lastLanes : LANES;
+                    const PackT_* row = outBuf + p * outCount;
+                    for (size_t l = 0; l < lanes; ++l)
+                        if (!ScatterAmcRecordLane(req, row, l, basePath + p * LANES + l))
+                            return false;
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            bool RunAmcRecordBatch(const JitAmcRecordRequest_& req,
+                                   const Kernel_& kernel,
+                                   const Vector_<>& inputs,
+                                   const std::vector<double>& passiveValues,
+                                   size_t normals,
+                                   size_t maxTilePacks,
+                                   size_t outCount,
+                                   const PathBatch_& batch) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                const auto& sim = req.prepared_.Simulation();
+                auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, req.scrambleKey_, sim.normalPrecision_);
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                tls.draws_.Resize(normals);
+                EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, normals));
+                EnsureAtLeast(&tls.outBuf_, maxTilePacks * outCount);
+                for (size_t i = 0; i < inputs.size(); ++i)
+                    tls.space_[i].fill(inputs[i]);
+                kernel.BindPassiveParams(tls.space_.data(), passiveValues);
+                kernel.Prepare(tls.space_.data());
+                if (random)
+                    random->SkipTo(req.offset_ + batch.firstPath_);
+                const size_t fullPacks = batch.pathCount_ / LANES;
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    FillNormalTile(normals, tilePacks, random.get(), &tls.draws_, tls.normalsBuf_.data(), &tls.pack4Buf_);
+                    kernel.ForwardBatch(tls.space_.data(), tls.normalsBuf_.data(), tilePacks, tls.outBuf_.data());
+                    if (!ScatterAmcRecordTile(req, tls.outBuf_.data(), tilePacks, batch.firstPath_ + done * LANES, LANES, outCount))
+                        return false;
+                }
+                if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
+                    FillTailPack(normals, tail, random.get(), &tls.draws_, tls.normalsBuf_.data());
+                    kernel.ForwardBatch(tls.space_.data(), tls.normalsBuf_.data(), 1, tls.outBuf_.data());
+                    if (!ScatterAmcRecordTile(req, tls.outBuf_.data(), 1, batch.firstPath_ + fullPacks * LANES, tail, outCount))
+                        return false;
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            bool RunAmcRecordWorkersTyped(const JitAmcRecordRequest_& req,
+                                          const Kernel_& kernel,
+                                          const Vector_<>& inputs,
+                                          const std::vector<double>& passiveValues,
+                                          size_t normals,
+                                          size_t maxTilePacks,
+                                          size_t outCount) {
+                const BatchPlan_ batches(req.nPaths_, 1);
+                std::atomic<bool> failed{false};
+                RunSimulationBatches(ThreadPool_::GetInstance(), batches, nullptr, [&](size_t, const PathBatch_& batch, std::unique_ptr<Random_>) {
+                    if (failed.load(std::memory_order_relaxed))
+                        return;
+                    if (!RunAmcRecordBatch<PackT_>(req, kernel, inputs, passiveValues, normals, maxTilePacks, outCount, batch))
+                        failed.store(true, std::memory_order_relaxed);
+                });
+                return !failed.load(std::memory_order_relaxed);
+            }
+
+            template <class PackT_>
+            bool RunAmcHardPriceBatch(const JitAmcPriceRequest_& req,
+                                      const Kernel_& kernel,
+                                      const Vector_<>& inputs,
+                                      const std::vector<double>& passiveValues,
+                                      size_t normals,
+                                      size_t nDays,
+                                      size_t maxTilePacks,
+                                      std::optional<uint64_t> key,
+                                      size_t offset,
+                                      const PathBatch_& batch,
+                                      const ChunkPlan_& chunks,
+                                      Vector_<>* chunkSums,
+                                      HardReplayBatchOut_* out) {
+                const auto& sim = req.prepared_.Simulation();
+                auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, key, sim.normalPrecision_);
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                tls.draws_.Resize(normals);
+                EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, normals));
+                EnsureAtLeast(&tls.outBuf_, maxTilePacks * (1 + nDays));
+                for (size_t i = 0; i < inputs.size(); ++i)
+                    tls.space_[i].fill(inputs[i]);
+                kernel.BindPassiveParams(tls.space_.data(), passiveValues);
+                kernel.Prepare(tls.space_.data());
+                if (random)
+                    random->SkipTo(offset + batch.firstPath_);
+                for (size_t first = 0; first < batch.pathCount_; first += chunks.BatchSize()) {
+                    const size_t cnt = std::min(chunks.BatchSize(), batch.pathCount_ - first);
+                    double cSum = 0.0;
+                    if (!RunHardReplayChunk(kernel, normals, nDays, maxTilePacks, cnt, random.get(), &tls.draws_, tls.space_.data(),
+                                            tls.normalsBuf_.data(), tls.outBuf_.data(), &tls.pack4Buf_, &cSum, &out->sumSq_, &out->counts_))
+                        return false;
+                    (*chunkSums)[(batch.firstPath_ + first) / chunks.BatchSize()] = cSum;
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            bool RunAmcHardPriceReplicate(const JitAmcPriceRequest_& req,
+                                          const Kernel_& kernel,
+                                          const Vector_<>& inputs,
+                                          const std::vector<double>& passiveValues,
+                                          size_t normals,
+                                          size_t maxTilePacks,
+                                          size_t replicate,
+                                          double* repSum,
+                                          double* repSumSq,
+                                          Vector_<size_t>* counts) {
+                const size_t nDays = req.selectedSlot_ ? 0U : req.days_.size();
+                const auto key = AmcScrambleKey(req.prepared_.Simulation(), true, replicate);
+                const size_t offset = req.pricingOffset_ + replicate * req.nPaths_;
+                const BatchPlan_ batches(req.nPaths_, 1);
+                const ChunkPlan_ chunks(req.nPaths_);
+                Vector_<> chunkSums(chunks.BatchCount(), 0.0);
+                Vector_<HardReplayBatchOut_> outs(batches.BatchCount());
+                for (auto& o : outs)
+                    o.counts_ = Vector_<size_t>(nDays, 0);
+                std::atomic<bool> failed{false};
+                RunSimulationBatches(
+                    ThreadPool_::GetInstance(), batches, nullptr, [&](size_t idx, const PathBatch_& batch, std::unique_ptr<Random_>) {
+                        if (failed.load(std::memory_order_relaxed))
+                            return;
+                        if (!RunAmcHardPriceBatch<PackT_>(req, kernel, inputs, passiveValues, normals, nDays, maxTilePacks, key, offset, batch,
+                                                          chunks, &chunkSums, &outs[idx]))
+                            failed.store(true, std::memory_order_relaxed);
+                    });
+                if (failed.load(std::memory_order_relaxed))
+                    return false;
+                return ReduceHardReplayOuts(chunkSums, outs, nDays, repSum, repSumSq, counts);
+            }
+
+            template <class PackT_>
+            void RunAmcAadReplicate(const Path_& path,
+                                    const Kernel_& kernel,
+                                    const JitAmcAadRequest_& req,
+                                    const Vector_<>& inputs,
+                                    size_t replicate,
+                                    AADBatchValues_* accum) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                const auto& graph = path.graph_;
+                const auto& sim = req.prepared_.Simulation();
+                const auto key = AmcScrambleKey(sim, true, replicate);
+                const size_t offset = req.pricingOffset_ + replicate * req.nPaths_;
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
+                const ChunkPlan_ chunks(req.nPaths_);
+                const size_t cap = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_) * sizeof(double));
+                OrderedChunkResults_<AADBatchValues_> partials(MakeSimulationPartials(cap, [&] { return AADBatchValues_(graph.active_); }));
+                const auto worker = [&](const auto& run) {
+                    auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, key, sim.normalPrecision_);
+                    TlsJitLease_<PackT_> lease;
+                    auto& tls = lease.Get();
+                    tls.draws_.Resize(graph.normals_);
+                    tls.risks_.Resize(graph.active_);
+                    EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                    EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    auto* adjoints = tls.space_.data() + kernel.primalPacks_;
+                    tls.space_[kernel.outputSeeds_[0]].fill(1.0);
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        tls.space_[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.Prepare(tls.space_.data());
+                    run([&](const PathBatch_& batch, AADBatchValues_* values, std::unique_ptr<Random_>) {
+                        std::fill(tls.risks_.begin(), tls.risks_.end(), 0.0);
+                        if (random)
+                            random->SkipTo(offset + batch.firstPath_);
+                        double total = RunEvaluateFullPacks(graph, kernel, batch.pathCount_ / LANES, maxTilePacks, random.get(), &tls.draws_,
+                                                            tls.space_.data(), adjoints, tls.normalsBuf_.data(), &tls.pack4Buf_, &tls.risks_);
+                        total += RunEvaluateTailPack(graph, kernel, batch.pathCount_ % LANES, random.get(), &tls.draws_, tls.space_.data(), adjoints,
+                                                     tls.normalsBuf_.data(), &tls.risks_);
+                        values->aggregated_ = total;
+                        for (size_t i = 0; i < graph.active_; ++i) {
+                            Admit(std::isfinite(tls.risks_[i]), "Non-finite AMC JIT adjoint");
+                            values->risks_[i] = tls.risks_[i];
+                        }
+                    });
+                };
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](const auto& partial) {
+                    accum->aggregated_ += partial.aggregated_;
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        accum->risks_[i] += partial.risks_[i];
+                });
+            }
+
+            template <class PackT_>
+            bool RunAmcPolicyDiffReplicate(const Path_& path,
+                                           const Kernel_& kernel,
+                                           const JitAmcPolicyDiffRequest_& req,
+                                           const Vector_<>& inputs,
+                                           size_t replicate,
+                                           double* sumOut) {
+                const auto& graph = path.graph_;
+                const auto& sim = req.prepared_.Simulation();
+                const auto key = AmcScrambleKey(sim, true, replicate);
+                const size_t offset = req.pricingOffset_ + replicate * req.nPaths_;
+                const size_t maxTilePacks = MaxTilePacks(graph.normals_);
+                const ChunkPlan_ chunks(req.nPaths_);
+                const size_t cap = ChunkPartialCapacity(chunks.BatchCount(), sizeof(double));
+                OrderedChunkResults_<double> partials(MakeSimulationPartials(cap, [] { return 0.0; }));
+                std::atomic<bool> failed{false};
+                const auto worker = [&](const auto& run) {
+                    auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, key, sim.normalPrecision_);
+                    TlsJitLease_<PackT_> lease;
+                    auto& tls = lease.Get();
+                    tls.draws_.Resize(graph.normals_);
+                    EnsureAtLeast(&tls.space_, kernel.workspacePacks_);
+                    EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, graph.normals_));
+                    for (size_t i = 0; i < graph.active_; ++i)
+                        tls.space_[i].fill(inputs[i]);
+                    kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.Prepare(tls.space_.data());
+                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
+                        if (failed.load(std::memory_order_relaxed))
+                            return;
+                        const PathBatch_ shifted{offset + batch.firstPath_, batch.pathCount_};
+                        if (!RunForwardSumBatch(graph.normals_, kernel, maxTilePacks, shifted, random.get(), &tls.draws_, tls.space_.data(),
+                                                tls.normalsBuf_.data(), &tls.pack4Buf_, value))
+                            failed.store(true, std::memory_order_relaxed);
+                    });
+                };
+                double sum = 0.0;
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](double partial) { sum += partial; });
+                if (failed.load(std::memory_order_relaxed) || !std::isfinite(sum))
+                    return false;
+                *sumOut = sum;
+                return true;
+            }
+
+            void LowerAmcHardOutputs(const JitAmcPriceRequest_& req, const State_& state, Path_* path) {
+                auto& g = path->graph_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                if (req.selectedSlot_) {
+                    g.AddOutput(state.vars_.at(*req.selectedSlot_).slot_);
+                    return;
+                }
+                Values_ fired(req.days_.size(), zero);
+                Scalar_ exercised = zero, pv = zero;
+                for (size_t k = 0; k < req.days_.size(); ++k) {
+                    const auto feats = CollectAmcDayFeatures(*path, state, req.days_[k], req.policy_[k], req.factors_);
+                    const auto take = EvaluateAmcRegression(path, feats, *req.policy_[k].take_, zero, one);
+                    const auto wait = EvaluateAmcRegression(path, feats, *req.policy_[k].wait_, zero, one);
+                    const auto want = Select(CmpGt(take, zero), Select(CmpGt(take, wait), one, zero), zero);
+                    const auto fire = Select(CmpEq(exercised, zero), want, zero);
+                    fired[k] = fire;
+                    const auto fireMask = CmpGt(fire, zero);
+                    pv = Select(fireMask, state.vars_.at(req.days_[k].streamSlot_), pv);
+                    exercised = Select(fireMask, one, exercised);
+                }
+                g.AddOutput(pv.slot_);
+                AppendGraphOutputs(&g, fired);
+            }
+            void AppendAmcRecordOutputs(const JitAmcRecordRequest_& req, const State_& state, Path_* path) {
+                for (const auto& day : req.days_) {
+                    const auto& gs = path->gsrStates_.at(day.stateSample_);
+                    for (size_t f = 0; f < req.factors_; ++f)
+                        path->graph_.AddOutput(gs.at(f).slot_);
+                    for (const size_t slot : day.knownSlots_)
+                        path->graph_.AddOutput(state.vars_.at(slot).slot_);
+                    path->graph_.AddOutput(state.vars_.at(day.streamSlot_).slot_);
+                    path->graph_.AddOutput(path->samples_.at(day.stateSample_).numeraire_.slot_);
+                }
+            }
+        } // namespace
+
+        bool TryJitLsmcHardReplay(const JitLsmcHardReplayRequest_& req) {
+            using namespace AAD::Jit;
+            try {
+                Admit(JitAvailable() && req.compiled_ != nullptr && !req.anyConditional_ && !req.regressions_.empty(),
+                      "Unsupported hard LSMC JIT replay");
+                Admit(req.prepared_.Product().PastEvents().empty() && req.prepared_.Simulation().rsg_ != "irn", "Unsupported hard LSMC JIT replay");
+                const auto& sim = req.prepared_.Simulation();
+                const auto& product = req.prepared_.Product();
+                const auto& consts = product.ConstVarValues();
+                const AADBatchSettings_ settings{sim.rsg_,
+                                                 sim.useBb_,
+                                                 -1,
+                                                 sim.smooth_,
+                                                 req.batchPlan_.PathCount(),
+                                                 req.model_.Parameters().size(),
+                                                 product.ConstVarNames().size(),
+                                                 product.PayOffIdx(),
+                                                 sim.normalPrecision_,
+                                                 false};
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&req.model_);
+                auto inputs = BindCoefficients(rates, req.prepared_.TimeLine().size());
+                Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
+                RecordLsmcHardReplay(req, settings, &path);
+                const auto& graph = path.graph_;
+                const auto kernel = CompileForwardWide(graph);
+                const size_t outCount = graph.OutputCount();
+                const size_t maxTilePacks = MaxTilePacks(std::max(graph.normals_, outCount));
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), std::max<size_t>(1, req.batchPlan_.BatchCount()));
+                const size_t bytes =
+                    (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, graph.normals_) + outCount)) * kernel.lanes_ * sizeof(double);
+                Admit(bytes * workers <= 64U * 1024U * 1024U, "JIT hard replay memory limit");
+                AppendActiveInputs(req.model_, rates != nullptr, consts, graph.active_, &inputs);
+                if (kernel.lanes_ == 8)
+                    return RunHardReplayWorkersTyped<AAD::Jit::Pack512_>(req, kernel, inputs, path.passiveValues_, graph.normals_, maxTilePacks);
+                return RunHardReplayWorkersTyped<AAD::Jit::Pack_>(req, kernel, inputs, path.passiveValues_, graph.normals_, maxTilePacks);
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        bool TryJitAmcRecord(const JitAmcRecordRequest_& req) {
+            using namespace AAD::Jit;
+            try {
+                if (!AmcJitEligible(req.prepared_, false) || req.days_.empty() || req.nPaths_ == 0)
+                    return false;
+                const auto& consts = req.constants_ ? *req.constants_ : req.prepared_.Product().ConstVarValues();
+                const auto settings = MakeAmcBatchSettings(req.prepared_, req.model_, req.nPaths_);
+                Vector_<> inputs;
+                auto path = BuildAmcBasePath(req.prepared_, req.model_, settings, consts, &inputs);
+                const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(false), settings, &path);
+                AppendAmcRecordOutputs(req, state, &path);
+                const auto kernel = CompileForwardWide(path.graph_);
+                const size_t outCount = path.graph_.OutputCount();
+                const size_t maxTilePacks = MaxTilePacks(std::max(path.graph_.normals_, outCount));
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), BatchPlan_(req.nPaths_, 1).BatchCount());
+                const size_t bytes =
+                    (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, path.graph_.normals_) + outCount)) * kernel.lanes_ * sizeof(double);
+                Admit(bytes * std::max<size_t>(1, workers) <= 64U * 1024U * 1024U, "AMC JIT record memory limit");
+                if (kernel.lanes_ == 8)
+                    return RunAmcRecordWorkersTyped<AAD::Jit::Pack512_>(req, kernel, inputs, path.passiveValues_, path.graph_.normals_, maxTilePacks,
+                                                                        outCount);
+                return RunAmcRecordWorkersTyped<AAD::Jit::Pack_>(req, kernel, inputs, path.passiveValues_, path.graph_.normals_, maxTilePacks,
+                                                                 outCount);
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        bool TryJitAmcPrice(const JitAmcPriceRequest_& req) {
+            using namespace AAD::Jit;
+            try {
+                if (!AmcJitEligible(req.prepared_, false) || req.nPaths_ == 0)
+                    return false;
+                const auto& consts = req.prepared_.Product().ConstVarValues();
+                const auto settings = MakeAmcBatchSettings(req.prepared_, req.model_, req.nPaths_);
+                Vector_<> inputs;
+                auto path = BuildAmcBasePath(req.prepared_, req.model_, settings, consts, &inputs);
+                const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(false), settings, &path);
+                LowerAmcHardOutputs(req, state, &path);
+                const auto& g = path.graph_;
+                const auto kernel = CompileForwardWide(g);
+                const size_t outCount = g.OutputCount();
+                const size_t maxTilePacks = MaxTilePacks(std::max(g.normals_, outCount));
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), BatchPlan_(req.nPaths_, 1).BatchCount());
+                const size_t bytes =
+                    (kernel.workspacePacks_ + maxTilePacks * (std::max<size_t>(1, g.normals_) + outCount)) * kernel.lanes_ * sizeof(double);
+                Admit(bytes * std::max<size_t>(1, workers) <= 64U * 1024U * 1024U, "AMC JIT price memory limit");
+                double totalSum = 0.0, totalSumSq = 0.0;
+                Vector_<size_t> totalCounts(req.days_.size(), 0);
+                Vector_<> repMeans;
+                for (size_t r = 0; r < req.replicates_; ++r) {
+                    double repSum = 0.0, repSumSq = 0.0;
+                    const bool ok = kernel.lanes_ == 8
+                                        ? RunAmcHardPriceReplicate<AAD::Jit::Pack512_>(req, kernel, inputs, path.passiveValues_, g.normals_,
+                                                                                       maxTilePacks, r, &repSum, &repSumSq, &totalCounts)
+                                        : RunAmcHardPriceReplicate<AAD::Jit::Pack_>(req, kernel, inputs, path.passiveValues_, g.normals_,
+                                                                                    maxTilePacks, r, &repSum, &repSumSq, &totalCounts);
+                    if (!ok)
+                        return false;
+                    totalSum += repSum;
+                    totalSumSq += repSumSq;
+                    if (req.replicates_ > 1)
+                        repMeans.push_back(repSum / static_cast<double>(req.nPaths_));
+                }
+                *req.sumOut_ = totalSum;
+                *req.sumSqOut_ = totalSumSq;
+                *req.exerciseCountsOut_ = std::move(totalCounts);
+                *req.replicateMeansOut_ = std::move(repMeans);
+                return true;
+            } catch (const Unsupported_&) {
+                return false;
+            }
+        }
+
+        bool TryJitAmcPriceAad(const JitAmcAadRequest_& req) {
+            using namespace AAD::Jit;
+            try {
+                if (!AmcJitEligible(req.prepared_, true) || req.nPaths_ == 0)
+                    return false;
+                const auto start = std::chrono::steady_clock::now();
+                const auto& consts = req.prepared_.Product().ConstVarValues();
+                const auto settings = MakeAmcBatchSettings(req.prepared_, req.model_, req.nPaths_);
+                Vector_<> inputs;
+                auto path = BuildAmcBasePath(req.prepared_, req.model_, settings, consts, &inputs);
+                const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(true), settings, &path);
+                path.graph_.root_ =
+                    LowerAmcSmoothValue(&path, state, req.days_, req.policy_, req.selectedSlot_, req.factors_, req.smoothing_).slot_;
+                const auto& graph = path.graph_;
+                const auto kernel = CompileWide(graph);
+                if (!kernel.cacheHit_)
+                    AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(req.nPaths_).BatchCount());
+                const size_t bytes =
+                    (kernel.workspacePacks_ + MaxTilePacks(graph.normals_) * std::max<size_t>(1, graph.normals_)) * kernel.lanes_ * sizeof(double) +
+                    graph.active_ * sizeof(double);
+                Admit(bytes * std::max<size_t>(1, workers) <= 64U * 1024U * 1024U, "AMC JIT AAD memory limit");
+                AADBatchValues_ accum(graph.active_);
+                for (size_t r = 0; r < req.replicates_; ++r) {
+                    if (kernel.lanes_ == 8)
+                        RunAmcAadReplicate<AAD::Jit::Pack512_>(path, kernel, req, inputs, r, &accum);
+                    else
+                        RunAmcAadReplicate<AAD::Jit::Pack_>(path, kernel, req, inputs, r, &accum);
+                }
+                const double denom = static_cast<double>(req.nPaths_ * req.replicates_);
+                for (double& risk : accum.risks_)
+                    risk /= denom;
+                PullbackRates(req.prepared_, req.modelData_, settings, accum.risks_, req.risksOut_);
+                *req.aggregatedOut_ = accum.aggregated_ / static_cast<double>(req.replicates_);
+                AAD::Jit::CountSweep(true);
+                return true;
+            } catch (const Unsupported_&) {
+                *req.aggregatedOut_ = 0.0;
+                std::fill(req.risksOut_->begin(), req.risksOut_->end(), 0.0);
+                return false;
+            }
+        }
+
+        bool TryJitAmcPolicyDiff(const JitAmcPolicyDiffRequest_& req) {
+            using namespace AAD::Jit;
+            try {
+                if (!AmcJitEligible(req.prepared_, false) || req.nPaths_ == 0)
+                    return false;
+                const auto& consts = req.constants_ ? *req.constants_ : req.prepared_.Product().ConstVarValues();
+                const auto settings = MakeAmcBatchSettings(req.prepared_, req.model_, req.nPaths_);
+                Vector_<> inputs;
+                auto path = BuildAmcBasePath(req.prepared_, req.model_, settings, consts, &inputs);
+                const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(false), settings, &path);
+                const auto retrained =
+                    LowerAmcSmoothValue(&path, state, req.days_, req.retrained_, req.selectedSlot_, req.factors_, req.smoothing_);
+                const auto frozen = LowerAmcSmoothValue(&path, state, req.days_, req.frozen_, req.selectedSlot_, req.factors_, req.smoothing_);
+                path.graph_.root_ = (retrained - frozen).slot_;
+                const auto& graph = path.graph_;
+                const auto kernel = CompileForwardWide(graph);
+                const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(req.nPaths_).BatchCount());
+                const size_t bytes =
+                    (kernel.workspacePacks_ + MaxTilePacks(graph.normals_) * std::max<size_t>(1, graph.normals_)) * kernel.lanes_ * sizeof(double);
+                Admit(bytes * std::max<size_t>(1, workers) <= 64U * 1024U * 1024U, "AMC JIT policy diff memory limit");
+                double sum = 0.0;
+                for (size_t r = 0; r < req.replicates_; ++r) {
+                    double repSum = 0.0;
+                    const bool ok = kernel.lanes_ == 8
+                                        ? RunAmcPolicyDiffReplicate<AAD::Jit::Pack512_>(path, kernel, req, inputs, r, &repSum)
+                                        : RunAmcPolicyDiffReplicate<AAD::Jit::Pack_>(path, kernel, req, inputs, r, &repSum);
+                    if (!ok)
+                        return false;
+                    sum += repSum;
+                }
+                *req.diffOut_ = sum / static_cast<double>(req.replicates_ * req.nPaths_);
+                return std::isfinite(*req.diffOut_);
             } catch (const Unsupported_&) {
                 return false;
             }

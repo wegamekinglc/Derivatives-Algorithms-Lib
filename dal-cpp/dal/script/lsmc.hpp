@@ -156,7 +156,11 @@ namespace Dal::Script {
     //  degree on the following lsmcValidationPaths_ points, then price on nPaths
     //  further points. Release training and validation rows before pricing;
     //  batches and reductions are independent of the worker count.
-    SimResults_ MCLsmcSimulation(const PreparedScript_& prepared, AAD::Model_<double>* mdl, size_t nPaths, LsmcDiagnostics_* diagnostics = nullptr);
+    SimResults_ MCLsmcSimulation(const PreparedScript_& prepared,
+                                 AAD::Model_<double>* mdl,
+                                 size_t nPaths,
+                                 LsmcDiagnostics_* diagnostics = nullptr,
+                                 const ModelData_* modelData = nullptr);
 
     //  Fuzzy (AAD) LSMC: Phase A/B fit a thread-invariant hard policy, then workers
     //  replay disjoint pricing batches on their own tapes. Frozen mode returns the
