@@ -1137,6 +1137,404 @@ TEST(ScriptJitTest, TestPrimalDoubleSimulationMatchesTreeEvaluatorAcrossSharpBra
 }
 
 namespace {
+    Handle_<ModelData_> ConstantSpot(double spot = 100.0) { return Handle_<ModelData_>(new BSModelData_("bs", spot, 0.0)); }
+
+    void CheckHardAppend(const Script::ScriptProductData_& product,
+                         const Handle_<ModelData_>& model,
+                         size_t paths,
+                         double expected,
+                         bool supported = true,
+                         double absError = 0.0) {
+        SCOPED_TRACE(::testing::Message() << product.Name().c_str() << " paths=" << paths << " expected=" << expected);
+        const auto check = [&](const char* mode, const Script::SimResults_& result) {
+            SCOPED_TRACE(mode);
+            const double price = result.aggregated_ / paths;
+            ASSERT_TRUE(std::isfinite(price));
+            ASSERT_NEAR(price, expected, absError);
+        };
+        const auto valuation = Cases::Valuation();
+        Script::MonteCarloSettings_ tree, stream, jit;
+        tree.compiled_ = false;
+        stream.aadEngine_ = "AADET";
+        jit.aadEngine_ = "JIT";
+        auto metadata = Dal::CreateModel<double>(model);
+        const auto prepared = Script::PrepareScript(product, metadata.get(), valuation, jit);
+        Script::SimResults_ direct(Dal::Vector_<String_>{});
+        const bool usedJit = Script::Detail::TryDoubleScalarJit(prepared, *metadata, model.get(), &prepared.CompiledProgram(false), paths, jit.rsg_,
+                                                                jit.useBb_, Script::Detail::ScalarSimulationObjective_{}, &direct);
+        ASSERT_EQ(usedJit, supported && Script::JitAvailable());
+        if (usedJit)
+            check("direct", direct);
+        check("prepared", Script::MCSimulation<double>(prepared, model, paths));
+        check("default", Script::MCSimulation<double>(product, model, paths, valuation));
+        check("tree", Script::MCSimulation<double>(product, model, paths, valuation, tree));
+        check("AADET", Script::MCSimulation<double>(product, model, paths, valuation, stream));
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestHardBranchAppendMixedLanesAndTail) {
+    const Script::ScriptProductData_ product("mixed", {Cell_(TODAY.AddDays(365))},
+                                             {"IF SPOT() > 100 THEN APPEND(v, SPOT()) ELSE APPEND(v, 2 * SPOT()) END pay PAYS SUM(v)"});
+    auto rng = Script::CreateRNG("sobol", 1, false);
+    rng->SkipNormalTo(0);
+    Dal::Vector_<> normal(1);
+    double sum = 0.0;
+    for (size_t path = 1; path <= 257; ++path) {
+        rng->FillNormal(&normal);
+        const double spot = 100.0 * std::exp(0.04 - 0.055 - 0.5 * 0.24 * 0.24 + 0.24 * normal[0]);
+        if (path <= 4)
+            ASSERT_EQ(spot > 100.0, path == 2);
+        sum += spot > 100.0 ? spot : 2.0 * spot;
+        if (path == 4 || path == 257)
+            CheckHardAppend(product, Cases::Model("call"), path, std::exp(-0.04) * sum / path, true, 1e-10);
+    }
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendNestedVectors) {
+    const Script::ScriptProductData_ product("nested", {Cell_(TODAY.AddDays(1))},
+                                             {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 5) "
+                                              "IF SPOT() > 110 THEN APPEND(v, 7) ELSE APPEND(v, 2) END APPEND(w, SUM(v)) "
+                                              "ELSE APPEND(w, -1) APPEND(v, 0) APPEND(v, 1) END pay PAYS 100 * SUM(v) + SUM(w)"});
+    CheckHardAppend(product, ConstantSpot(120.0), 5, 1616.0);
+    CheckHardAppend(product, ConstantSpot(), 5, 1111.0);
+    CheckHardAppend(product, ConstantSpot(80.0), 5, 499.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPreservesOrder) {
+    // At 2^54, adding 1 or 2 before cancelling the prefix would round it away.
+    const Script::ScriptProductData_ product("order", {Cell_("K"), Cell_(TODAY.AddDays(1))},
+                                             {"18014398509481984", "APPEND(v, K) IF SPOT() > 90 THEN APPEND(v, -K) APPEND(v, 1) "
+                                                                   "ELSE APPEND(v, -K) APPEND(v, 2) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 1.0);
+    CheckHardAppend(product, ConstantSpot(80.0), 5, 2.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendAcrossEvents) {
+    const String_ branch = "IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END";
+    const auto model = ConstantSpot();
+    const Cell_ first(TODAY.AddDays(1));
+    CheckHardAppend({"single", {first}, {branch + " pay PAYS SUM(v)"}}, model, 5, 7.0);
+    const Script::ScriptProductData_ repeated("repeated", {first, Cell_(TODAY.AddDays(2)), Cell_(TODAY.AddDays(3)), Cell_(TODAY.AddDays(6))},
+                                              {branch, branch, branch, "pay PAYS SUM(v)"});
+    CheckHardAppend(repeated, model, 9, 21.0);
+    const auto aad = Script::MCSimulation<Number_>(repeated, model, 9, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_DOUBLE_EQ(aad.aggregated_ / 9, 21.0);
+    if (Script::JitAvailable())
+        ASSERT_EQ(aad.aad_.fallback_, "Unsupported JIT branch");
+    CheckRecordedReplay(aad, Script::MCSimulation<Number_>(repeated, model, 9, Cases::Valuation(), Cases::Settings("AADET")));
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendLoopFitsJitGraph) {
+    const Script::ScriptProductData_ product("loop", {Cell_(TODAY.AddDays(1))},
+                                             {"FOR(i, 0, 256) IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 1792.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendDistinctPredicates) {
+    const Script::ScriptProductData_ product("predicates", {Cell_(TODAY.AddDays(1))},
+                                             {"IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF 90 > SPOT() THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > 110 THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > SPOT() THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() >= SPOT() THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 7.0 + 2.0 + 2.0 + 2.0 + 7.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendDistinctValues) {
+    const Script::ScriptProductData_ product("values", {Cell_(TODAY.AddDays(1))},
+                                             {"IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > 90 THEN APPEND(v, 13) ELSE APPEND(v, 2) END "
+                                              "IF SPOT() > 90 THEN APPEND(v, 13) ELSE APPEND(v, 3) END "
+                                              "IF SPOT() > 90 THEN APPEND(v, 3) ELSE APPEND(v, 13) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 7.0 + 13.0 + 13.0 + 3.0);
+    CheckHardAppend(product, ConstantSpot(80.0), 5, 2.0 + 2.0 + 3.0 + 13.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRebindsRepeatedLiterals) {
+    const auto repeated = [](const String_& branch) {
+        return Script::ScriptProductData_("rebind", {Cell_(TODAY.AddDays(1))}, {"FOR(i, 0, 3) " + branch + " END pay PAYS SUM(v)"});
+    };
+    const auto first = repeated("IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END");
+    const auto second = repeated("IF SPOT() > 110 THEN APPEND(v, 13) ELSE APPEND(v, 3) END");
+    CheckHardAppend(first, ConstantSpot(), 5, 21.0);
+    CheckHardAppend(second, ConstantSpot(), 5, 9.0);
+    CheckHardAppend(second, ConstantSpot(120.0), 5, 39.0);
+    CheckHardAppend(first, ConstantSpot(), 5, 21.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundedSpotBarrier) {
+    const auto check = [](const String_& level, double barrier) {
+        const Script::ScriptProductData_ product("spot_barrier", {Cell_("K"), Cell_(TODAY.AddDays(1))},
+                                                 {level, "IF SPOT() >= K THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+                                                         "IF SPOT() > " + level + " THEN APPEND(v, 13) ELSE APPEND(v, 3) END pay PAYS SUM(v)"});
+        // A rounded exp(log(spot)) can land on either side of the original spot.
+        for (double spot : {std::nextafter(barrier, 0.0), barrier, std::nextafter(barrier, 2.0 * barrier)}) {
+            SCOPED_TRACE(::testing::Message() << "barrier=" << level.c_str() << " spot=" << spot);
+            const double price = std::exp(std::log(spot));
+            CheckHardAppend(product, ConstantSpot(spot), 5, (price >= barrier ? 7.0 : 2.0) + (price > barrier ? 13.0 : 3.0));
+        }
+    };
+    check("100", 100.0);
+    check("150", 150.0);
+    check("0.9", 0.9);
+    check("1", 1.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundingSingle) {
+    // 10 * 0.1 rounds to 1. Fusing the comparison subtraction leaves a positive residual.
+    const Script::ScriptProductData_ product("single_rounding", {Cell_(TODAY.AddDays(1))},
+                                             {"x = (SPOT() + 9) * 0.1 IF x > 1 THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(1.0), 5, 2.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerRounding) {
+    const auto model = ConstantSpot(1.0);
+    const auto check = [&](const String_& condition, double expected, bool twice = false) {
+        SCOPED_TRACE(::testing::Message() << condition.c_str() << " twice=" << twice);
+        String_ branch = "IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END";
+        if (twice)
+            branch = "FOR(i, 0, 2) " + branch + " END";
+        const String_ event = "x = SPOT() * 0.3 " + branch + " pay PAYS SUM(v)";
+        CheckHardAppend({"power", {Cell_(TODAY.AddDays(1))}, {event}}, model, 5, expected);
+    };
+    // pow(0.3, 3) rounds one double below 0.027. Repeated products and exp(3 * log(0.3)) straddle it.
+    check("x ^ 3 = 0.027", 2.0);
+    check("x ^ 3 = 0.027", 4.0, true);
+    check("x ^ 3 = x * x * x", 2.0);
+    for (const String_& power : {String_("x ^ 3"), String_("x ^ (SPOT() + 2)")}) {
+        check(power + " = 0.026999999999999996", 7.0);
+        check(power + " > 0.026999999999999996", 2.0);
+        check(power + " < 0.026999999999999996", 2.0);
+        check(power + " > 0.026999999999999993", 7.0);
+        check(power + " < 0.027", 7.0);
+    }
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerLoopRounding) {
+    const auto check = [](const String_& step, const String_& condition, double expected) {
+        SCOPED_TRACE(::testing::Message() << step.c_str() << " then " << condition.c_str());
+        Cases::ProductEvents_ events;
+        for (int d = 1; d <= 64; ++d)
+            events.Add(d, step);
+        events.Add(65, "IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+        CheckHardAppend({"power_loop", events.dates_, events.events_}, ConstantSpot(1.0), 5, expected);
+    };
+    check("x = (SPOT() * 0.3) ^ 3", "x = 0.027", 2.0);
+    check("x = (SPOT() * 0.3) ^ 3", "x = 0.026999999999999996", 7.0);
+    check("x = SPOT() * 0.3", "x ^ 3 = 0.027", 2.0);
+    check("x = SPOT() * 0.3 IF x ^ (SPOT() + 2) < 0.026999999999999996 THEN hit = 1 ELSE hit = 0 END", "hit > 0", 2.0);
+}
+
+namespace {
+    void CheckSharedPowerBody(const String_& step, const String_& first, const String_& second, double expected) {
+        SCOPED_TRACE(::testing::Message() << step.c_str() << " with " << first.c_str() << " then " << second.c_str());
+        Cases::ProductEvents_ events;
+        for (int d = 1; d <= 32; ++d)
+            events.Add(d, step);
+        events.Add(33, "IF " + first + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END");
+        for (int d = 34; d <= 65; ++d)
+            events.Add(d, step);
+        events.Add(66, "IF " + second + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+        CheckHardAppend({"power_shared", events.dates_, events.events_}, ConstantSpot(1.0), 5, expected);
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerSharedBody) {
+    const String_ step = "x = (SPOT() * 0.3) ^ 3 y = (SPOT() * 0.3) ^ (SPOT() + 2)";
+    CheckSharedPowerBody(step, "x = 0.027", "y < 0.026999999999999996", 4.0);
+    CheckSharedPowerBody(step, "x = 0.026999999999999996", "y = 0.026999999999999996", 14.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerOuterRounding) {
+    const auto model = ConstantSpot(1.0);
+    const auto check = [&](const String_& function, const String_& factor, const String_& ulp) {
+        const String_ reference = function + "(" + factor + " ^ 3)";
+        for (const String_& exponent : {String_("3"), String_("(SPOT() + 2)")}) {
+            const String_ prefix = "x = SPOT() * " + factor + " IF " + function + "(x ^ " + exponent + ")";
+            const auto price = [&](const String_& branch, double expected) {
+                const String_ event = prefix + branch;
+                SCOPED_TRACE(event.c_str());
+                CheckHardAppend({"power_outer", {Cell_(TODAY.AddDays(1))}, {event}}, model, 5, expected);
+            };
+            const String_ append = " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)";
+            price(" < " + reference + append, 2.0);
+            price(" < " + reference + " THEN a = 7 ELSE a = 2 END pay PAYS a", 2.0);
+            price(" = " + reference + append, 7.0);
+            price(" > " + reference + " - " + ulp + append, 7.0);
+            price(" < " + reference + " + " + ulp + append, 7.0);
+        }
+    };
+    // The magnitudes of the two references lie in [1, 2) and [1/16, 1/8), respectively.
+    check("EXP", "0.71", "2 ^ (-52)");
+    check("LOG", "0.96", "2 ^ (-56)");
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendDualPackRounding) {
+    // The model spot and the two outer functions make this path eligible for dual-pack execution.
+    const Script::ScriptProductData_ product(
+        "dual_pack", {Cell_(TODAY.AddDays(1))},
+        {"IF EXP((SPOT() * 0.71) ^ 3) < EXP(0.71 ^ 3) THEN APPEND(v, 7) ELSE APPEND(v, 2) END "
+         "IF LOG((SPOT() * 0.96) ^ (SPOT() + 2)) < LOG(0.96 ^ 3) THEN APPEND(v, 13) ELSE APPEND(v, 3) END pay PAYS SUM(v)"});
+    const auto model = ConstantSpot(1.0);
+    for (const size_t paths : {5U, 8U, 17U})
+        CheckHardAppend(product, model, paths, 5.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendPowerOuterSharedBody) {
+    CheckSharedPowerBody("x = EXP((SPOT() * 0.71) ^ 3) y = EXP((SPOT() * 0.71) ^ (SPOT() + 2))",
+                         "x < EXP(0.71 ^ 3)", "y < EXP(0.71 ^ 3)", 4.0);
+    CheckSharedPowerBody("x = LOG((SPOT() * 0.96) ^ 3) y = LOG((SPOT() * 0.96) ^ (SPOT() + 2))",
+                         "x < LOG(0.96 ^ 3)", "y < LOG(0.96 ^ 3)", 4.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundingThroughFunctions) {
+    // Two ulps at 100 keep the rounded product strictly below or above 10 on either side.
+    const double step = 2.0 * (std::nextafter(100.0, 101.0) - 100.0);
+    const auto check = [&](const String_& condition) {
+        SCOPED_TRACE(condition.c_str());
+        const Script::ScriptProductData_ product("function_rounding", {Cell_(TODAY.AddDays(1))},
+                                                 {"IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)"});
+        CheckHardAppend(product, ConstantSpot(1.0), 5, 2.0);
+        CheckHardAppend(product, ConstantSpot(1.0 - step), 5, 2.0);
+        CheckHardAppend(product, ConstantSpot(1.0 + step), 5, 7.0);
+    };
+    check("EXP((SPOT() + 99) * 0.1 - 10) > 1");
+    check("LOG((SPOT() + 99) * 0.1 - 9) > 0");
+    check("EXP((SPOT() + 99) / 10 - 10) > 1");
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundingRepeated) {
+    const auto model = ConstantSpot(1.0);
+    const auto check = [&](const String_& expression, const String_& condition, double expected) {
+        SCOPED_TRACE(::testing::Message() << expression.c_str() << " with " << condition.c_str());
+        const String_ event = "x = " + expression + " FOR(i, 0, 2) IF " + condition + " THEN APPEND(v, 7) ELSE APPEND(v, 2) END END pay PAYS SUM(v)";
+        CheckHardAppend({"repeated_rounding", {Cell_(TODAY.AddDays(1))}, {event}}, model, 5, expected);
+    };
+    check("(SPOT() + 9) * 0.1", "x > 1", 4.0);
+    check("(SPOT() + 9) * 0.1", "x = 1", 14.0);
+    check("(SPOT() + 9) * 0.1", "1 >= x", 14.0);
+    check("(SPOT() + 9) * 0.1 + 0", "x > 1", 4.0);
+    check("(SPOT() + 9) / 10", "x > 1", 4.0);
+    // Multiplying by a rounded reciprocal can already change the quotient by one ulp.
+    check("(SPOT() + 2) / 10", "x = 0.3", 14.0);
+    check("(SPOT() + 2) * 0.1", "x > 0.3", 14.0);
+    check("EXP((SPOT() + 99) * 0.1 - 10)", "x > 1", 4.0);
+    // Scale the difference so the one-ulp distinction survives both functions.
+    check("LOG(EXP(((SPOT() + 2) / 10 - 0.3) * 16))", "x > 0", 4.0);
+    check("LOG(EXP(((SPOT() + 2) * 0.1 - 0.3) * 16))", "x > 0", 14.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendLoopRoundingOutput) {
+    const auto model = ConstantSpot(1.0);
+    const String_ gap = "(SPOT() + 99) * 0.1 - 10";
+    const String_ nested = "LOG(EXP(" + gap + "))";
+    const String_ branch = "IF x > y THEN APPEND(v, 7) ELSE APPEND(v, 2) END";
+    const auto check = [&](int days, const String_& x, const String_& y, const String_& append, double expected) {
+        SCOPED_TRACE(::testing::Message() << days << " days, x=" << x.c_str() << ", y=" << y.c_str());
+        Cases::ProductEvents_ events;
+        for (int d = 1; d < days; ++d)
+            events.Add(d, "x = " + x);
+        events.Add(days, "y = " + y + " " + append + " pay PAYS SUM(v)");
+        CheckHardAppend({"loop_output", events.dates_, events.events_}, model, 5, expected);
+    };
+    // The same expression is evaluated inline on the final date and in a loop only above 64 dates.
+    check(64, gap, gap, branch, 2.0);
+    check(65, gap, gap, branch, 2.0);
+    check(65, "(SPOT() + 109) * 0.1 - 10", gap, branch, 7.0);
+    check(65, gap, gap, branch, 2.0);
+    check(65, nested, nested, branch, 2.0);
+    check(65, gap, gap, "FOR(i, 0, 2) " + branch + " END", 4.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendLoopRoundingInputs) {
+    const auto check = [](const String_& initial, const String_& step) {
+        SCOPED_TRACE(initial.c_str());
+        Cases::ProductEvents_ events;
+        events.Add(1, "hit = 0 " + initial);
+        for (int d = 2; d <= 65; ++d)
+            events.Add(d, step);
+        events.Add(66, "IF hit > 0 THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+        CheckHardAppend({"loop_inputs", events.dates_, events.events_}, ConstantSpot(1.0), 5, 2.0);
+    };
+    // Only the first iteration reads the initial x. Later iterations must also see rounded carry values.
+    check("x = (SPOT() + 99) * 0.1 - 10", "IF x > 0 THEN hit = 1 END x = SPOT() - 1");
+    check("x = (SPOT() + 2) / 10", "IF x > 0.3 THEN hit = 1 END x = SPOT() - 1");
+    check("x = SPOT() - 1", "IF x > 0 THEN hit = 1 END x = (SPOT() + 99) * 0.1 - 10");
+    check("x = SPOT() - 1 lag = x", "IF lag > 0 THEN hit = 1 END lag = x x = (SPOT() + 99) * 0.1 - 10");
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendLoopRoundingSharedBody) {
+    Cases::ProductEvents_ events;
+    const String_ step = "x = (SPOT() + 99) * 0.1 - 10 y = (SPOT() + 9) * 0.1 - 1";
+    for (int d = 1; d <= 32; ++d)
+        events.Add(d, step);
+    events.Add(33, "IF x > 0 THEN APPEND(v, 7) ELSE APPEND(v, 2) END");
+    for (int d = 34; d <= 65; ++d)
+        events.Add(d, step);
+    events.Add(66, "IF y > 0 THEN APPEND(v, 7) ELSE APPEND(v, 2) END pay PAYS SUM(v)");
+    CheckHardAppend({"shared_body", events.dates_, events.events_}, ConstantSpot(1.0), 5, 4.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRoundingScalarBranches) {
+    const Script::ScriptProductData_ product("scalar_rounding", {Cell_(TODAY.AddDays(1))},
+                                             {"APPEND(v, 1) x = (SPOT() + 9) * 0.1 IF x > 1 THEN a = 7 ELSE a = 2 END "
+                                              "IF x > 1 THEN b = 7 ELSE b = 2 END pay PAYS SUM(v) + a + b"});
+    CheckHardAppend(product, ConstantSpot(1.0), 5, 5.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRepeatedExpressionFitsJitGraph) {
+    // Four fresh slots per iteration (subtract, compare, select, add) would exhaust the graph.
+    const Script::ScriptProductData_ product("repeated_expression", {Cell_(TODAY.AddDays(1))},
+                                             {"FOR(i, 0, 8192) IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(v, 2) END END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(), 5, 8192.0 * 7.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendRepeatedOperandsAtGraphLimit) {
+    // A fresh add and select per entry used to exhaust the graph at 5,457 pairs.
+    for (const int pairs : {5456, 5457}) {
+        SCOPED_TRACE(pairs);
+        const String_ loop = "FOR(i, 0, " + String_(std::to_string(pairs)) + ") ";
+        const String_ event = "IF SPOT() > 1.5 THEN " + loop + "APPEND(v, SPOT()+SPOT()) APPEND(v, SPOT()+SPOT()) END ELSE " +
+                              loop + "APPEND(v, 2) APPEND(v, 2) END END pay PAYS SUM(v)";
+        const Script::ScriptProductData_ product("repeated_operands", {Cell_(TODAY.AddDays(1))}, {event});
+        CheckHardAppend(product, ConstantSpot(1.0), 257, 4.0 * pairs);
+        CheckHardAppend(product, ConstantSpot(2.0), 257, 8.0 * pairs);
+    }
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendDistinctOperandsExceedGraphLimit) {
+    // Each addition reads a different x. Its result, the branch selection and the ordered sum need distinct slots.
+    const Script::ScriptProductData_ product("distinct_operands", {Cell_(TODAY.AddDays(1))},
+                                             {"x = 0 IF SPOT() > 1.5 THEN FOR(i, 0, 6000) "
+                                              "x = x + SPOT() APPEND(v, x) x = x + SPOT() APPEND(v, x) END ELSE "
+                                              "FOR(i, 0, 6000) APPEND(v, 2) APPEND(v, 2) END END pay PAYS SUM(v)"});
+    CheckHardAppend(product, ConstantSpot(1.0), 257, 24000.0, false);
+    CheckHardAppend(product, ConstantSpot(2.0), 257, 12000.0 * 12001.0, false);
+
+    // Each caller can also execute another request's replay chunks while waiting for its own price.
+    Script::MonteCarloSettings_ jit;
+    jit.aadEngine_ = "JIT";
+    std::array<std::future<double>, 4> prices;
+    for (size_t i = 0; i < prices.size(); ++i)
+        prices[i] = std::async(std::launch::async, [&, i] {
+            return Script::MCSimulation<double>(product, ConstantSpot(i % 2 ? 2.0 : 1.0), 257, Cases::Valuation(), jit).aggregated_ / 257;
+        });
+    for (size_t i = 0; i < prices.size(); ++i)
+        ASSERT_EQ(prices[i].get(), i % 2 ? 12000.0 * 12001.0 : 24000.0);
+}
+
+TEST(ScriptJitTest, TestHardBranchAppendUnequalLengthsFallBack) {
+    const Cell_ date(TODAY.AddDays(1));
+    const Script::ScriptProductData_ oneSided("one_sided", {date}, {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 7) END pay PAYS AVERAGE(v)"});
+    CheckHardAppend(oneSided, ConstantSpot(), 5, 5.5, false);
+    CheckHardAppend(oneSided, ConstantSpot(80.0), 5, 4.0, false);
+    const Script::ScriptProductData_ different("different_vectors", {date},
+                                               {"IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(w, 2) END pay PAYS 100 * SUM(v) + SUM(w)"});
+    CheckHardAppend(different, ConstantSpot(), 5, 700.0, false);
+    CheckHardAppend(different, ConstantSpot(80.0), 5, 2.0, false);
+}
+
+namespace {
     void CheckSecondOrderJitMatchesAadet(const Script::ScriptProductData_& product,
                                          const Handle_<ModelData_>& model,
                                          const Dal::Vector_<String_>& secondOrderInputs,
@@ -1477,6 +1875,68 @@ TEST(ScriptJitTest, TestTlsWorkspaceReuseAcrossAlternatingSizesAndConcurrentWork
     for (auto& th : threads)
         th.join();
     ASSERT_TRUE(ok.load());
+}
+
+TEST(ScriptJitTest, TestAadExecutionReportsStructuredJitDiagnostics) {
+    const auto callProd = Cases::Product("call");
+    const auto callModel = Cases::Model("call");
+    const auto aadet = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), Cases::Settings("AADET"));
+    ASSERT_EQ(aadet.aad_.engine_, "AADET");
+    ASSERT_TRUE(aadet.aad_.fallback_.empty());
+    ASSERT_TRUE(aadet.aad_.isa_.empty());
+    ASSERT_EQ(aadet.aad_.lanes_, 0U);
+    ASSERT_EQ(aadet.aad_.codeBytes_, 0U);
+    ASSERT_EQ(aadet.aad_.forwardSpills_, 0U);
+    ASSERT_EQ(aadet.aad_.reverseSpills_, 0U);
+
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const bool is512 = Dal::AAD::Jit::ActiveIsa() == Dal::AAD::Jit::Isa_::AVX512;
+    const String_ expectedIsa = is512 ? "AVX512" : "AVX2";
+    const size_t expectedLanes = is512 ? 8U : 4U;
+
+    const auto jitFirst = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_EQ(jitFirst.aad_.engine_, "JIT");
+    ASSERT_TRUE(jitFirst.aad_.fallback_.empty());
+    ASSERT_EQ(jitFirst.aad_.isa_, expectedIsa);
+    ASSERT_EQ(jitFirst.aad_.lanes_, expectedLanes);
+    ASSERT_GT(jitFirst.aad_.codeBytes_, 0U);
+    ASSERT_GT(jitFirst.aad_.workspaceBytesPerWorker_, 0U);
+
+    const auto jitCached = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), Cases::Settings("JIT"));
+    ASSERT_TRUE(jitCached.aad_.cacheHit_);
+    ASSERT_EQ(jitCached.aad_.isa_, jitFirst.aad_.isa_);
+    ASSERT_EQ(jitCached.aad_.lanes_, jitFirst.aad_.lanes_);
+    ASSERT_EQ(jitCached.aad_.codeBytes_, jitFirst.aad_.codeBytes_);
+    ASSERT_EQ(jitCached.aad_.forwardSpills_, jitFirst.aad_.forwardSpills_);
+    ASSERT_EQ(jitCached.aad_.reverseSpills_, jitFirst.aad_.reverseSpills_);
+
+    auto soAadetSettings = Cases::Settings("AADET");
+    soAadetSettings.secondOrderInputs_ = {"spot", "vol"};
+    const auto soAadet = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), soAadetSettings);
+    ASSERT_EQ(soAadet.aad_.engine_, "AADET");
+    ASSERT_TRUE(soAadet.aad_.fallback_.empty());
+    ASSERT_TRUE(soAadet.aad_.isa_.empty());
+    ASSERT_EQ(soAadet.aad_.lanes_, 0U);
+
+    auto soSettings = Cases::Settings("JIT");
+    soSettings.secondOrderInputs_ = {"spot", "vol"};
+    const auto jitSo = Script::MCSimulation<Number_>(callProd, callModel, 256, Cases::Valuation(), soSettings);
+    ASSERT_EQ(jitSo.aad_.engine_, "JIT");
+    ASSERT_TRUE(jitSo.aad_.fallback_.empty());
+    ASSERT_EQ(jitSo.aad_.isa_, expectedIsa);
+    ASSERT_EQ(jitSo.aad_.lanes_, expectedLanes);
+    ASSERT_GT(jitSo.aad_.codeBytes_, 0U);
+
+    auto fallbackSettings = Cases::Settings("JIT");
+    fallbackSettings.rsg_ = "irn";
+    const auto fallback = Script::MCSimulation<Number_>(callProd, callModel, 128, Cases::Valuation(), fallbackSettings);
+    ASSERT_FALSE(fallback.aad_.fallback_.empty());
+    ASSERT_TRUE(fallback.aad_.isa_.empty());
+    ASSERT_EQ(fallback.aad_.lanes_, 0U);
+    ASSERT_EQ(fallback.aad_.codeBytes_, 0U);
+    ASSERT_EQ(fallback.aad_.forwardSpills_, 0U);
+    ASSERT_EQ(fallback.aad_.reverseSpills_, 0U);
 }
 
 namespace {

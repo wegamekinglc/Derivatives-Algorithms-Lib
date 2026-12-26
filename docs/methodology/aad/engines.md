@@ -85,18 +85,40 @@ that exchange settings or simulation results across binary boundaries.
   policy modes. Retrained risk adds its policy bumps separately. Training
   still runs on the original disjoint paths. Before emission, the compiler
   simplifies the recorded graph by folding finite constants, eliminating
-  algebraic identities, hoisting market-only divisors into reciprocals
-  computed once during preparation, and sharing identical passive
-  subexpressions. The compiler tracks dependence on market inputs separately
+  algebraic identities, precomputing reciprocals of eligible market-only
+  divisors during preparation, and sharing identical passive subexpressions.
+
+  Rounding can change which branch a hard `IF` selects. The forward-only
+  JIT traces comparison inputs through nested functions and across event
+  dates. For each use of a shared loop body, this includes initial values,
+  state carried between iterations and loop outputs.
+
+  In these expressions, the JIT preserves division and rounds products
+  before addition or subtraction. It evaluates `POW`, `EXP` and `LOG`
+  per lane with `std::pow`, `std::exp` and `std::log`.
+  Even `x ^ 3` can round differently from `x * x * x`. In `EXP(x ^ p)`,
+  both operations use scalar rounding whether `p` is fixed or varies by
+  path.
+
+  For an eligible [fixed spot barrier](../script_engine.md#tree-walk-and-compiled-evaluation)
+  `K`, the forward-only JIT can compare the model's log spot directly.
+  Starting at `std::log(K)`, it takes up to eight `std::nextafter` steps
+  to find adjacent `double` values whose rounded `std::exp` results give
+  different answers to the original comparison. The threshold for `>` is
+  the last log spot that fails the test. For `>=` it is the first that passes.
+  If the search fails, the JIT keeps the original test on `std::exp`.
+
+  The compiler tracks dependence on market inputs separately
   from dependence on random draws. A correlated shock with fixed loadings
   needs a forward value but no adjoint. Values used in reverse or checked
   after execution keep their 32-byte aligned four-lane slots, while short-lived
   forward intermediates stay in up to 10 AVX2 registers and inline literals
   load from a RIP-relative constant pool. Identical market calculations that
   stay live across batches can share a value while retaining their separate
-  gradient updates. Forward `exp` and `log` operations invoke shared AVX2+FMA
-  vector stubs that preserve live forward registers and fall back to scalar
-  `libm` evaluation for out-of-range or nonfinite lanes. The reverse sweep
+  gradient updates. Forward `exp` and `log` operations that do not feed a
+  hard comparison can use shared AVX2+FMA vector stubs. These preserve
+  live forward registers and fall back to scalar `libm` evaluation for
+  out-of-range or nonfinite lanes. The reverse sweep
   uses up to 13 AVX2 registers for intermediate adjoints, reuses workspace
   slots when more are live at once, and accumulates input gradients directly
   across packed iterations. Each instruction stores 16-bit operand indices
@@ -112,9 +134,9 @@ that exchange settings or simulation results across binary boundaries.
   in the tile while checking model, denominator, branch and payoff guards
   inline on all four lanes. Only live lanes in the final tail pack can
   trigger fallback. Workers accumulate results locally in chunk order and
-  publish completed chunks for ordered reduction. The limits are 512 time
-  samples, 8,192 graph slots and 64 MiB of aggregate lane, tile and risk
-  storage.
+  publish completed chunks for ordered reduction. The limits are 32,768
+  graph slots and 64 MiB of aggregate lane, tile and risk storage.
+  GSR and unrolled Black–Scholes paths allow up to 512 time samples.
   The raw script API uses general sweeps to preserve the exact
   summation order of direct batch collectors. Unsupported operations, other
   models, branch guard failures and explicit profiling also use the general
@@ -124,9 +146,10 @@ that exchange settings or simulation results across binary boundaries.
 Native emission requires a Linux or Windows x86-64 build (GCC, Clang or MSVC),
 AVX2 at runtime and permission to make generated code executable. Set
 `DAL_ENABLE_AAD_JIT=OFF` in CMake for a portable AADET build. If native code
-cannot be generated, AADET remains available. Explicit AADET skips compilation.
-Passive pricing, finite differences and hand-written analytical formulas keep
-their original implementations.
+cannot be generated, AADET remains available. Explicit AADET skips native
+compilation. Eligible [compiled scripts](../script_engine.md#tree-walk-and-compiled-evaluation)
+can use a forward-only JIT kernel even when AAD is disabled. Finite differences
+and hand-written analytical formulas keep their original implementations.
 
 ## Observing execution
 

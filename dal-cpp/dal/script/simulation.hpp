@@ -46,6 +46,10 @@ namespace Dal::Script {
         size_t workspaceBytesPerWorker_ = 0;
         double compileSeconds_ = 0.0;
         bool cacheHit_ = false;
+        String_ isa_;
+        size_t lanes_ = 0;
+        size_t forwardSpills_ = 0;
+        size_t reverseSpills_ = 0;
     };
 
     struct SimResults_ {
@@ -970,7 +974,8 @@ namespace Dal::Script {
                                 const String_& rsg,
                                 bool useBb,
                                 const O_& objective,
-                                typename O_::Result_* resultsOut) {
+                                typename O_::Result_* resultsOut,
+                                bool* replayVectorBranches = nullptr) {
             if constexpr (!std::is_same_v<O_, ScalarSimulationObjective_>) {
                 return false;
             } else {
@@ -999,8 +1004,12 @@ namespace Dal::Script {
                                                     rawProduct.PayOffIdx(),
                                                     NormalPrecision(product)};
                 double jitTotal = 0.0;
-                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal))
+                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal)) {
+                    // Legacy preprocessing can skip the branch depth pass.
+                    if (replayVectorBranches)
+                        *replayVectorBranches = !rawProduct.VectorNames().empty() && (!preparedPtr || preparedPtr->MaxNestedIfs() > 0);
                     return false;
+                }
                 *resultsOut = objective.MakeResult(Vector::Join(mdl.ParameterLabels(), product.ConstVarNames()));
                 resultsOut->aggregated_ = jitTotal;
                 return true;
@@ -1059,9 +1068,11 @@ namespace Dal::Script {
             }
         }
 
+        bool replayVectorBranches = false;
         if (useCompiled) {
             auto jitResults = objective.MakeResult(Vector_<String_>{});
-            if (Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &jitResults)) {
+            if (Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &jitResults,
+                                           &replayVectorBranches)) {
                 prepare.Finish();
                 return jitResults;
             }
@@ -1081,10 +1092,13 @@ namespace Dal::Script {
         auto results = objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
         auto payoffIndex = product.PayOffIdx();
         auto positioner = rsg == "irn" && nThreads > 1 && threadStates[0]->random_ ? threadStates[0]->random_->Clone() : nullptr;
+        // A branch merge can exhaust the graph. During replay several callers helping the pool can all report thread zero.
+        // RunChunkWorkers starts at most nThreads workers, each of which can claim one state for all its chunks.
+        std::atomic<size_t> nextReplayState{0};
         const auto worker = [&](const auto& run) {
             AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
-            const size_t threadNum = ThreadPool_::ThreadNum();
-            auto& state = threadStates[threadNum];
+            const size_t stateIndex = replayVectorBranches ? nextReplayState.fetch_add(1, std::memory_order_relaxed) : ThreadPool_::ThreadNum();
+            auto& state = threadStates[stateIndex];
             if (!state)
                 state = std::make_unique<ThreadState_>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
             initialize.Finish();
@@ -1589,6 +1603,24 @@ namespace Dal::Script {
             REQUIRE2(settings.compiled_.value_or(DEFAULT_COMPILED), "UnsupportedSecondOrder: compiled evaluation is required", ScriptError_);
             REQUIRE2(!settings.usePassiveConstants_, "UnsupportedSecondOrder: passive constants are not available", ScriptError_);
         }
+        inline std::vector<size_t> SecondOrderColumns(const Matrix_<>& directions) {
+            std::vector<size_t> cols(static_cast<size_t>(directions.Rows()), 0);
+            for (int row = 0; row < directions.Rows(); ++row)
+                for (int col = 0; col < directions.Cols(); ++col)
+                    if (directions(row, col) == 1.0)
+                        cols[static_cast<size_t>(row)] = static_cast<size_t>(col);
+            return cols;
+        }
+
+        template <class E_> void CopySecondOrderBatch(const E_& evaluated, const Matrix_<>& directions, SimResults_* batch) {
+            batch->aggregated_ = evaluated.Value();
+            batch->risks_ = evaluated.Gradient();
+            for (int row = 0; row < directions.Rows(); ++row)
+                for (int column = 0; column < directions.Cols(); ++column)
+                    if (directions(row, column) == 1.0)
+                        batch->secondOrderRisks_[row] = evaluated.HessianProducts()(row, column);
+        }
+
         template <class P_>
         bool TrySecondOrderJitSimulation(const P_& product,
                                          const AAD::Model_<double>& metadata,
@@ -1597,6 +1629,8 @@ namespace Dal::Script {
                                          const MonteCarloSettings_& settings,
                                          const Matrix_<>& directions,
                                          SimResults_* values) {
+            if (settings.aadEngine_ != "JIT" || !modelData)
+                return false;
             const PreparedScript_* preparedPtr = nullptr;
             const ScriptProduct_* rawPtr = nullptr;
             std::optional<ScriptCompiled_> compiledStorage;
@@ -1610,13 +1644,9 @@ namespace Dal::Script {
                 compiledStorage = product.Compile(true);
                 program = &*compiledStorage;
             }
-            if (!modelData || rawPtr->ContainsExercise())
+            if (rawPtr->ContainsExercise())
                 return false;
-            std::vector<size_t> cols(static_cast<size_t>(directions.Rows()), 0);
-            for (int row = 0; row < directions.Rows(); ++row)
-                for (int col = 0; col < directions.Cols(); ++col)
-                    if (directions(row, col) == 1.0)
-                        cols[static_cast<size_t>(row)] = static_cast<size_t>(col);
+            const auto cols = SecondOrderColumns(directions);
             const AADBatchSettings_ jitSettings{settings.rsg_,
                                                 settings.useBb_,
                                                 static_cast<int>(SecondOrderNestedIfs(product)),
@@ -1645,6 +1675,7 @@ namespace Dal::Script {
             return values;
         metadata->Allocate(product.TimeLine(), product.DefLine());
         metadata->Init(product.TimeLine(), product.DefLine());
+        values.aad_.engine_ = "AADET";
         if (Detail::TrySecondOrderJitSimulation(product, *metadata, modelData, nPaths, settings, directions, &values))
             return values;
         Vector_<> point;
@@ -1663,12 +1694,7 @@ namespace Dal::Script {
                                      [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_>) {
                                          const auto evaluated = Detail::EvaluateSecondOrderBatch(
                                              product, modelData, settings, batch, point, directions, modelParameters);
-                                         batches[index].aggregated_ = evaluated.Value();
-                                         batches[index].risks_ = evaluated.Gradient();
-                                         for (int row = 0; row < directions.Rows(); ++row)
-                                             for (int column = 0; column < directions.Cols(); ++column)
-                                                 if (directions(row, column) == 1.0)
-                                                     batches[index].secondOrderRisks_[row] = evaluated.HessianProducts()(row, column);
+                                         Detail::CopySecondOrderBatch(evaluated, directions, &batches[index]);
                                      });
         for (const auto& batch : batches) {
             values.aggregated_ += batch.aggregated_;
