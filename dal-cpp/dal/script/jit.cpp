@@ -109,6 +109,7 @@ namespace Dal::AAD {
         template <class T_> static size_t SpotSlot(const HybridModel_<T_>& m) { return m.spotSlot_; }
         template <class T_> static const Vector_<>& TimeLine(const HybridModel_<T_>& m) { return m.timeLine_; }
         template <class T_> static const Vector_<size_t>& ProductGrid(const HybridModel_<T_>& m) { return m.productGridIndices_; }
+        template <class T_> static const auto& Definitions(const HybridModel_<T_>& m) { return *m.defLine_; }
         template <class T_> static bool TodayOnTimeLine(const HybridModel_<T_>& m) { return m.todayOnTimeLine_; }
         template <class T_> static const auto& OutputSlots(const HybridModel_<T_>& m) { return m.outputSlots_; }
         template <class T_> static const Vector_<T_>& InitialCarry(const HybridModel_<T_>& m) { return m.initialCarry_; }
@@ -2673,7 +2674,8 @@ namespace Dal::Script {
                         state = AddLoop(&graph, std::move(call)).front();
                     }
                     const auto spot = grid[i] == 0 ? path->PassiveLiteral(initial) : AAD::Jit::Exp(state);
-                    path->samples_.push_back(MarketSample(model, prepared.DefLine()[i], i, spot, path));
+                    // A shared refit grid can require payment numeraires absent from the first trade.
+                    path->samples_.push_back(MarketSample(model, Access::Definitions(model)[i], i, spot, path));
                     previous = grid[i];
                 }
             }

@@ -203,6 +203,33 @@ TEST(MarketIvScriptRefitTest, TestCompiledBlocksUseSharedMarketPathAndKeepPaired
         ASSERT_EQ(event.execution_.WholePath(), JitAvailable()) << event.execution_.fallback_.c_str();
 }
 
+TEST(MarketIvScriptRefitTest, TestSharedPathUsesNumerairesRequiredByLaterTrades) {
+    auto single = FlatRefitRequest();
+    single.simulation_.compiled_ = true;
+    single.simulation_.aadEngine_ = "AADET";
+    auto portfolio = PortfolioRequest(single);
+    const Cell_ observation(Date_(2027, 5, 16)), expiry(Date_(2027, 11, 16));
+    const auto deferred = Handle_<ScriptProductData_>(new ScriptProductData_("deferred", {expiry}, {"pay PAYS FIX(EQ[A], 2027-05-16)"}));
+    const auto immediate =
+        Handle_<ScriptProductData_>(new ScriptProductData_("immediate", {observation, expiry}, {"pay PAYS FIX(EQ[A])", "pay PAYS 1"}));
+    portfolio.trades_ = {{"deferred", deferred, 1.}, {"immediate", immediate, 1.}};
+    single.product_ = deferred;
+    const auto first = EvaluateMarketIvScriptRefitRisk(single);
+    single.product_ = immediate;
+    const auto second = EvaluateMarketIvScriptRefitRisk(single);
+    portfolio.simulation_.aadEngine_ = "JIT";
+    JitDiagnostics_ trace;
+    const ScopedJitDiagnostics_ scope(&trace);
+    const auto result = EvaluateMarketIvScriptPortfolioRefitRisk(portfolio);
+    for (size_t b = 0; b < single.blocks_; ++b)
+        ASSERT_NEAR(result.baseBlockMeans_[b], first.baseBlockMeans_[b] + second.baseBlockMeans_[b], 1e-11);
+    ASSERT_TRUE(result.rows_[0].risk_.slope_ && first.rows_[0].slope_ && second.rows_[0].slope_);
+    ASSERT_NEAR(*result.rows_[0].risk_.slope_, *first.rows_[0].slope_ + *second.rows_[0].slope_, 1e-8);
+    ASSERT_EQ(trace.size(), 3U);
+    for (const auto& event : trace)
+        ASSERT_EQ(event.execution_.WholePath(), JitAvailable()) << event.execution_.fallback_.c_str();
+}
+
 TEST(MarketIvScriptRefitTest, TestPortfolioSingletonMatchesAndOffsetsOnOneSetOfPaths) {
     const auto single = FlatRefitRequest();
     auto portfolio = PortfolioRequest(single);
