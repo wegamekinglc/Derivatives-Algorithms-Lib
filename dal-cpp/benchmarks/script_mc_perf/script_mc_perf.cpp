@@ -133,7 +133,7 @@ namespace {
                 const auto result = EvaluateScriptCase<T_>(scriptCase, paths, simulation);
                 wholePath &= result.aad_.WholePath();
                 sink += result.aggregated_;
-                if constexpr (aad)
+                if constexpr (std::is_same_v<T_, Number_>)
                     sink += result.risks_[0];
             },
             1, repeats);
