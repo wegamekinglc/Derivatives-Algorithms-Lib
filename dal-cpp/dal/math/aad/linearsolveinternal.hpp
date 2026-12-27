@@ -27,21 +27,35 @@ namespace Dal::AAD {
                 }
         }
 
-        FORCE_INLINE void AddContribution(Number_* input, double contribution, size_t channel) {
-            const double total = NativeOperations_::ReadAdjoint(*input, channel) + contribution;
+        FORCE_INLINE void AddContribution(const NativeOperations_::AdjointChannel_& adj, Number_* input, double contribution) {
+            if (contribution == 0.0)
+                return;
+            double& slot = adj.At(*input);
+            const double total = slot + contribution;
             REQUIRE(std::isfinite(total), "RecordedOperation.Reverse: input adjoint accumulation overflow");
-            NativeOperations_::SetSeed(*input, total, channel);
+            slot = total;
+        }
+
+        FORCE_INLINE void AddContribution(Number_* input, double contribution, size_t channel) {
+            const auto adj = NativeOperations_::OpenChannel(channel, "NativeAAD.SetSeed");
+            AddContribution(adj, input, contribution);
         }
 
         template <class T_> void Scatter(T_* inputs, const Matrix_<>& contributions, size_t channel) {
+            if (inputs->Rows() == 0 || inputs->Cols() == 0)
+                return;
+            const auto adj = NativeOperations_::OpenChannel(channel, "NativeAAD.SetSeed");
             for (int row = 0; row < inputs->Rows(); ++row)
                 for (int column = 0; column < inputs->Cols(); ++column)
-                    AddContribution(&(*inputs)(row, column), contributions(row, column), channel);
+                    AddContribution(adj, &(*inputs)(row, column), contributions(row, column));
         }
 
         [[maybe_unused]] void Scatter(Vector_<Number_>* inputs, const Vector_<>& contributions, size_t channel) {
+            if (inputs->empty())
+                return;
+            const auto adj = NativeOperations_::OpenChannel(channel, "NativeAAD.SetSeed");
             for (size_t index = 0; index < inputs->size(); ++index)
-                AddContribution(&(*inputs)[index], contributions[index], channel);
+                AddContribution(adj, &(*inputs)[index], contributions[index]);
         }
 
         template <class E_> SquareMatrix_<> Snapshot(const NativeInputSlots_& slots, const SquareMatrix_<E_>& source) {
@@ -68,18 +82,30 @@ namespace Dal::AAD {
             return result;
         }
 
-        Matrix_<> CollectSeeds(const Matrix_<Number_>& outputs, size_t channel) {
+        Matrix_<> CollectSeeds(const Matrix_<Number_>& outputs, size_t channel, bool* anyNonZero = nullptr) {
             Matrix_<> seeds(outputs.Rows(), outputs.Cols());
-            for (int row = 0; row < seeds.Rows(); ++row)
-                for (int column = 0; column < seeds.Cols(); ++column)
-                    seeds(row, column) = NativeOperations_::ReadAdjoint(outputs(row, column), channel);
+            bool nonzero = false;
+            if (!outputs.Empty()) {
+                const auto adj = NativeOperations_::OpenChannel(channel, "NativeAAD.ReadAdjoint");
+                for (int row = 0; row < seeds.Rows(); ++row)
+                    for (int column = 0; column < seeds.Cols(); ++column) {
+                        const double v = adj.At(outputs(row, column));
+                        seeds(row, column) = v;
+                        nonzero = nonzero || v != 0.0;
+                    }
+            }
+            if (anyNonZero)
+                *anyNonZero = nonzero;
             return seeds;
         }
 
         void ClearOutputs(Matrix_<Number_>* outputs, size_t channel) {
+            if (outputs->Empty())
+                return;
+            const auto adj = NativeOperations_::OpenChannel(channel, "NativeAAD.SetSeed");
             for (int row = 0; row < outputs->Rows(); ++row)
                 for (int column = 0; column < outputs->Cols(); ++column)
-                    NativeOperations_::SetSeed((*outputs)(row, column), 0.0, channel);
+                    adj.At((*outputs)(row, column)) = 0.0;
         }
 
         [[maybe_unused]] Matrix_<Number_> MakeOutputs(const Matrix_<>& values, Matrix_<Number_>* bindings) {
@@ -135,15 +161,19 @@ namespace Dal::AAD {
             operation();
         }
 
-        template <class P_, bool Checked_ = false> class LinearSolveEvent_ final : public ReverseEvent_ {
+        template <class P_, bool Checked_ = false, bool NeedsSlots_ = true> class LinearSolveEvent_ final : public ReverseEvent_ {
             EventBufferAccount_ account_;
             std::optional<P_> payload_;
 
         public:
             template <class... A_> LinearSolveEvent_(Tape_* tape, const A_&... arguments) : account_(tape) {
                 WithOwnedPayload(&account_, [&] {
-                    const NativeInputSlots_ slots(tape);
-                    payload_.emplace(slots, arguments...);
+                    if constexpr (NeedsSlots_) {
+                        const NativeInputSlots_ slots(tape);
+                        payload_.emplace(slots, arguments...);
+                    } else {
+                        payload_.emplace(arguments...);
+                    }
                 });
             }
             ~LinearSolveEvent_() noexcept override {
