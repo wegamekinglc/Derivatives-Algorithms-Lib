@@ -80,7 +80,8 @@ All three blocks occupy distinct Sobol index ranges. With RQMC replicates,
   uninitialized; each batch zeroes its own path range before evaluating it, so
   page faults and zero fill run on the workers.
 - **Phase B** walks the events backward. The holding value is
-  $H_k = p_k + D_{k,k+1} W_{k+1}$ — the day's `PAYS` enter the hold side — and
+  $H_k = p_k + D_{k,k+1} W_{k+1}$. The day's `PAYS` enter $p_k$ at their
+  event-date value, including the discount factor for delayed settlement.
   `D` is the path's event-to-event numeraire ratio for stochastic-rate models;
   deterministic-rate models reuse one ratio per event interval. Thus the
   same LSM machinery handles rate-model exercise without a separate policy
@@ -142,7 +143,8 @@ All three blocks occupy distinct Sobol index ranges. With RQMC replicates,
   frozen coefficients pays $h_k$ discounted at that date's numeraire on top
   of the payments accumulated before it. A path that never exercises keeps
   its terminal payoff — zero for `EXERCISE`-only products — with
-  every payment discounted at its own event date. Script evaluation stops after
+  each payment valued at its event and divided by that event's numeraire.
+  Script evaluation stops after
   the first exercised event; model path generation still covers the full grid.
   PV is the mean over pricing paths only.
 
@@ -214,7 +216,9 @@ initialization before any future payment. Historical receiver assignments
 must also be literal zero: a parameter-dependent expression can have zero
 value while carrying nonzero risk. Other assignments raise
 `UnsupportedExercisePayoff`, since they invalidate the additive cashflow
-recursion. Historical `PAYS` remain expired and do not seed the receiver.
+recursion. Settled historical `PAYS` do not seed the receiver. Preparation
+carries [outstanding payments](../script_engine.md#retained-observations-and-payment-dates)
+from past events into settlement rows at time zero, before future exercise.
 
 ## Basis and Regression Choice
 

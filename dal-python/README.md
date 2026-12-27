@@ -12,7 +12,7 @@ Python bindings for the Derivatives Algorithms Library (DAL) — a high-performa
 - **Named FIX valuation** — explicit dates, immutable history snapshots, and contract/valuation diagnostics
 - **Curve calibration** — single-curve, multi-curve, staged XCCY, and joint domestic/foreign/basis calibration with resettable and MTM instruments plus AAD analytic Jacobians
 - **Rate cashflow pricing** — typed planning, batch PV, and AAD node sensitivities for deposit, FRA, future, OIS, IRS, basis-swap, and cross-currency trades
-- **Selected second-order Monte Carlo risk** — named Gamma/Volga-style diagonal risks through ordinary value and structured-risk interfaces; see [the interface](../docs/python/README.md#selected-monte-carlo-second-order-risk)
+- **Selected second-order Monte Carlo risk** — diagonal or full Hessian through the [value and structured-risk interfaces](../docs/python/README.md#selected-monte-carlo-second-order-risk)
 - **Type-safe wrappers** for `Date_`, `DoubleMatrix_`, `Cell_`, and vector types
 
 ## Prerequisites
@@ -268,7 +268,8 @@ use. Each worker warms up once per contract and measures four
 calls to `MonteCarlo_ValueWithSettings`, including preparation. The table
 shows the median times for **requested** engines, PV and the largest
 absolute first-derivative difference. The price map omits backend metadata.
-For example, the GSR exercise policy in 024 cannot use whole-path JIT.
+For example, the first-order comparison in 024 times the Bermudan put and
+GSR swaption separately. A timing alone cannot confirm whole-path execution.
 See the [core examples](../dal-cpp/examples/README.md#comparing-first-order-monte-carlo)
 for execution diagnostics. Run the individual scripts directly for their
 original results, including any selected second derivatives.
@@ -363,13 +364,16 @@ Wholly expired products still validate syntax, dates and settings, but skip
 history reads and return zero. Empty products and products containing neither
 `PAYS` nor `EXERCISE` fail valuation.
 
-Historical EQ, FX, and Libor observations can coexist. A model-sourced FIX, including today
+Historical equity, FX, Libor and [term-rate](../docs/yield-curves/term-projection-keys.md#run-the-same-payment-through-script-engine)
+observations can coexist. A model-sourced FIX, including today
 under `Model`, is always bound to the script's own future FIX index by name; the
 `model_bindings` settings argument was removed. Correlated BS and hybrid models
 accept several named future EQ indices; BS accepts one distinct index.
 Future IR discount-factor, Libor, and swap observations are supported by the
-single-currency GSR model. Future FX, composite, and delivery-suffixed EQ remain
-unsupported.
+single-currency GSR model. The Python model constructors do not expose
+the [C++ Hybrid FX basket](../docs/models/hybrid-model.md#fx-and-foreign-equities)
+for future FX observations. Composite and delivery-suffixed EQ observations
+are unsupported.
 `default_index` gives legacy `SPOT()` an identity; it does not affect `FIX`
 literals. Unbound future-only `SPOT()` remains supported for one-asset models.
 Multi-asset `SPOT()` always requires a default, which also selects the one LSM
@@ -499,6 +503,7 @@ local_vol_model = dal.BSLocalVolModelData_New(
 - `"d_<name>"` — AAD sensitivity to a named product constant, such as `"d_STRIKE"`
   when the product declares a `STRIKE` constant
 - `"d2_<name>"` — Diagonal second derivative for each input selected in `simulation.second_order_inputs` on `MonteCarlo_ValueWithSettings`. A nonempty selection also enables first-order AAD.
+- `"d2[first,second]"` — Cross derivative for each ordered pair of distinct selected inputs when `full_hessian=True`, for example `"d2[spot,vol]"`.
 
 Both Value entries return `dict[str, float]`. PV and the reported derivatives
 are already normalized by the path count. Historical fixing values
@@ -526,7 +531,8 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
                    lsmc_policy_bump_relative=0.001, normal_precision="Default",
                    lsmc_checkpoint_block_events=None, lsmc_training_memory_mb=None,
                    second_order_inputs=[],
-                   lsmc_second_order_recording_capacity_budget_bytes=None)
+                   lsmc_second_order_recording_capacity_budget_bytes=None,
+                   full_hessian=False, adaptive_jit=False, jit_checkpoint=False)
 ```
 
 | Field                                     | Accepted input / default                                                                                        | Property result                     |
@@ -541,6 +547,8 @@ MonteCarloSettings_(*, method="sobol", use_bb=False, enable_aad=False,
 | `method`                                  | `str` / `String_`: `sobol`, `mrg32`, `irn` (case-insensitive); default `sobol`                                  | `str`, preserving spelling          |
 | `normal_precision`                        | Exact `Default` (default), `Fast` or `Precise` as `str` or `String_`                                            | `str`                               |
 | `use_bb`, `enable_aad`                    | Python `bool` only; default `False`                                                                             | `bool`                              |
+| `full_hessian`                            | Python `bool`, default `False`. Enabling it requires a nonempty second-order selection.                         | `bool`                              |
+| `adaptive_jit`, `jit_checkpoint`          | Python `bool`, both default to `False`                                                                          | `bool`                              |
 | `smooth`                                  | Finite positive Python `int` / `float`, excluding bool and enums; default `0.01`                                | `float`                             |
 | `compiled`                                | Python `bool` or `None`; default `True` and unset `None` select compiled execution                              | `bool` or `None`                    |
 | `lsmc_basis_degree`                       | Integer or valid `__index__` in `1..8`, excluding bool, enums, floats; default `3`                              | `int`                               |
@@ -566,8 +574,14 @@ The block setting requires a memory budget in MiB. See
 [training checkpoints](../docs/methodology/monte-carlo/lsm.md#opt-in-training-checkpoints)
 for single-worker admission, deterministic recomputation and full-storage fallback.
 
-Second-order requests use compiled AAD and return one `d2_<name>` diagonal Hessian
-entry per selected input. Selecting the inputs enables the second-order path.
+For eligible compiled scripts, `adaptive_jit=True` can defer compilation of
+small requests on a cache miss. `jit_checkpoint=True` trades recomputation
+for less reverse storage in long first-order loops. See
+[JIT path selection](../docs/methodology/aad/engines.md#script-path-selection).
+
+Second-order requests use compiled AAD. With `full_hessian=True`,
+`MonteCarlo_ValueWithRisk` returns a `hessian` matrix with both axes in
+`second_order_names` order. The matrix is empty in diagonal mode.
 The [smooth Monte Carlo Volga example](examples/025.mc_volga.py) selects
 `["vol"]` and reads `d2_vol`. Qualified compiled Frozen-policy exercise uses the
 [Bermudan replay path](../docs/methodology/aad/examples.md#frozen-policy-bermudan-risk).

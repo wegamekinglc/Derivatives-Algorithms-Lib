@@ -53,11 +53,11 @@ mutex. The built-in registrations are installed once by
 `IndexParsers_::Init()` (`dal-cpp/dal/indice/parser/init.cpp`), which runs as
 part of `RegisterAll_::Init` at library initialization:
 
-| Prefix | Parser                                                         | Produces                                         |
-|--------|----------------------------------------------------------------|--------------------------------------------------|
-| `EQ`   | `Index::EquityParser` (`dal-cpp/dal/indice/parser/equity.cpp`) | `Index::Equity_`                                 |
-| `FX`   | `Index::FxParser` (`dal-cpp/dal/indice/parser/fx.cpp`)         | `Index::Fx_`                                     |
-| `IR`   | `Index::IRParser` (`dal-cpp/dal/indice/parser/ir.cpp`)         | `Index::DF_`, `Index::Libor_`, or `Index::Swap_` |
+| Prefix | Parser                                                         | Produces                               |
+|--------|----------------------------------------------------------------|----------------------------------------|
+| `EQ`   | `Index::EquityParser` (`dal-cpp/dal/indice/parser/equity.cpp`) | `Index::Equity_`                       |
+| `FX`   | `Index::FxParser` (`dal-cpp/dal/indice/parser/fx.cpp`)         | `Index::Fx_`                           |
+| `IR`   | `Index::IRParser` (`dal-cpp/dal/indice/parser/ir.cpp`)         | [Rate indices](#interest-rate-indices) |
 
 `Index::Clone` re-parses `src.Name()`, so round-tripping an index through its
 name works only for families with a registered parser.
@@ -94,14 +94,16 @@ The two FX directions retain distinct names.
 The script [named fixing syntax](script_engine.md#named-fixing-syntax) passes
 these complete index literals to `Index::Parse`. Successful parsing establishes
 index identity only. Core [historical preparation](script_engine.md#historical-fixing-preparation)
-admits the built-in EQ, FX, and Libor types and preserves their virtual `Fixing`
+admits equity, FX, Libor and term-rate indices and preserves their virtual `Fixing`
 behavior through a snapshot-backed environment. It does not admit arbitrary
 registered index types as historical adapters. Core
 [double/tree](script_engine.md#core-doubletree-fixing-valuation) and
 [AAD/tree FIX valuation](script_engine.md#core-aadtree-fixing-valuation)
-support model-aware preparation with equity or rate outputs bound by index
-name, according to the model's capabilities. Model-sourced FX and EQ delivery are
-unsupported; historical inverse-FX lookup supplies no future FX capability.
+bind observations by name according to the model's capabilities. A C++
+[Hybrid FX basket](../models/hybrid-model.md#fx-and-foreign-equities) supplies
+future FX observations in the configured direction only. Historical reciprocal
+lookup does not apply to model values. Equity delivery suffixes are unsupported
+for model observations.
 Raw unprepared FIX raises `PreparationRequired`, and preparation without a
 model cannot value a nonexpired product. Prepared AAD replay preserves
 parameter risk through historical expressions, with hard past and fuzzy future
@@ -136,6 +138,15 @@ The script-friendly aliases `IR[USD,DF,2028-09-28]`,
 objects. An optional start date or date increment follows the maturity or
 tenor. The [Gaussian Short Rate model](../models/gaussian-short-rate.md) supplies
 future values for these names in one currency.
+
+The bracketed IR parser also handles two families of curve observations.
+
+- `TERM` creates `Index::TermRate_`. The literal includes the accrual dates
+  and day basis. Historical lookup uses the currency, family and tenor,
+  for example `IR:USD,TERM,A,3M`. See [term projection keys](../yield-curves/term-projection-keys.md#run-the-same-payment-through-script-engine).
+- `ON` creates `Index::Overnight_` and `ON2` creates
+  `Index::OvernightObservation_`. The [compounded OIS](../ccy-curves/compounded-ois.md)
+  adapters use these forms. General script Monte Carlo rejects both.
 
 ## Composites and historical paths
 
