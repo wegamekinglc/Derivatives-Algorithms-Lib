@@ -35,9 +35,11 @@ event's payments and discounted continuation. Payments at earlier events are ret
 `lsmcSecondOrderRecordingCapacityBudgetBytes_` in C++ and
 `lsmc_second_order_recording_capacity_budget_bytes` in Python optionally cap
 the tape capacity and cleanup reserve for each replay batch per worker.
-Each batch contains at most 64 paths, independent of thread count and direction.
-An absent cap leaves that batch bound in effect. A cap of zero
-is enforced. The training memory budget is separate.
+An explicit cap, including zero, selects tape replay. Each tape batch
+contains at most 64 paths, independent of thread count and direction.
+With no cap, eligible policies use the whole-path JIT with the same
+exercise smoothing and frozen coefficients. The training memory budget
+is separate.
 
 The prepared C++ live-exercise entry uses the preparation's execution snapshot
 for admission, risk axis order and replay budget. Supply matching execution

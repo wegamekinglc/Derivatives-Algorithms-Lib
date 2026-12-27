@@ -66,9 +66,7 @@ namespace Dal::Script {
             return {training, validation, training + validation, replicates};
         }
 
-        uint64_t LsmcScrambleKey(bool pricing, int seed, size_t replicate = 0) {
-            return (static_cast<uint64_t>(pricing) << 63) | (static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(replicate);
-        }
+        using Detail::LsmcScrambleKey;
 
         template <class E_> const E_* RowData(const Vector_<E_>& row) { return row.empty() ? nullptr : &row[0]; }
 
@@ -942,10 +940,10 @@ namespace Dal::Script {
 
         bool TryRunJitForwardPhase(LsmcContext_& ctx, const BatchPlan_& batchPlan, size_t pathOffset) {
             const auto& simulation = ctx.prepared_.Simulation();
-            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || (!simulation.enableAad_ && simulation.lsmcRqmcReplicates_)) {
+            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_) {
                 AadExecution_ execution;
                 if (simulation.aadEngine_ == "JIT")
-                    execution.fallback_ = simulation.lsmcRqmcReplicates_ ? "LSMC RQMC training" : "JIT unavailable";
+                    execution.fallback_ = "JIT unavailable";
                 Detail::ReportJit("LSMC.Training", execution);
                 return false;
             }
@@ -1459,9 +1457,9 @@ namespace Dal::Script {
                                  ReplayOutcome_* out,
                                  AadExecution_* execution) {
             const auto& simulation = ctx.prepared_.Simulation();
-            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive() || simulation.lsmcRqmcReplicates_) {
+            if (simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive()) {
                 if (simulation.aadEngine_ == "JIT")
-                    execution->fallback_ = simulation.lsmcRqmcReplicates_ ? "LSMC RQMC replay" : "JIT unavailable or profiling";
+                    execution->fallback_ = "JIT unavailable or profiling";
                 Detail::ReportJit("LSMC.HardReplay", *execution);
                 return false;
             }
@@ -1963,10 +1961,10 @@ namespace Dal::Script {
                                     const Vector_<>* constants,
                                     double* meanOut) {
             const auto& simulation = prepared.Simulation();
-            if (counts.replicates_ != 1 || !simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_) {
+            if (!simulation.enableAad_ || simulation.aadEngine_ != "JIT" || !AAD::CaptureEngine().jit_) {
                 AadExecution_ execution;
                 if (simulation.aadEngine_ == "JIT")
-                    execution.fallback_ = counts.replicates_ != 1 ? "LSMC RQMC policy value" : "LSMC JIT unavailable";
+                    execution.fallback_ = "LSMC JIT unavailable";
                 Detail::ReportJit("LSMC.PolicyValue", execution);
                 return false;
             }
@@ -2497,8 +2495,28 @@ namespace Dal::Script {
         }();
         auto result = Detail::MakeSecondOrderResult(names, simulation.secondOrderInputs_, simulation.fullHessian_);
         result.aad_.engine_ = Detail::SweepEngine();
-        if (simulation.aadEngine_ == "JIT")
-            result.aad_.fallback_ = "LSMC second-order replay";
+        if (simulation.aadEngine_ == "JIT" && !simulation.lsmcSecondOrderRecordingCapacityBudgetBytes_) {
+            const Detail::AADBatchSettings_ settings{simulation.rsg_,
+                                                     simulation.useBb_,
+                                                     -1,
+                                                     simulation.smooth_,
+                                                     nPaths,
+                                                     model->Parameters().size(),
+                                                     product.ConstVarNames().size(),
+                                                     product.PayOffIdx(),
+                                                     simulation.normalPrecision_,
+                                                     simulation.usePassiveConstants_};
+            Detail::JitExercise_ exercise{trained.regressions_, scan.eventToExercise_, {}, counts.pricingOffset_};
+            for (const auto& day : scan.days_)
+                exercise.widths_.push_back(day.eps_);
+            const std::vector<size_t> columns(input.diagonals_.begin(), input.diagonals_.end());
+            if (Detail::TryJitSecondOrder(product, &prepared, *model, *modelData, &compiled, settings, columns, &result, &exercise)) {
+                Detail::ReportJit("LSMC.SecondOrder", result.aad_);
+                Detail::FinishHessian(simulation.fullHessian_, &result);
+                return result;
+            }
+        } else if (simulation.aadEngine_ == "JIT")
+            result.aad_.fallback_ = "LSMC recording capacity budget";
         Detail::ReportJit("LSMC.SecondOrder", result.aad_);
         for (size_t replicate = 0; replicate < counts.replicates_; ++replicate) {
             const auto pricingKey = counts.replicates_ > 1

@@ -432,6 +432,8 @@ TEST(LsmcCheckpointTest, TestScalarFitAcrossNativePathChunkWithoutValidation) {
     }
     const ScriptProductData_ product("chunk boundary", dates, scripts);
     auto simulation = CheckpointSettings();
+    // Compare native and checkpoint training bit for bit, independently of vector math rounding.
+    simulation.aadEngine_ = "AADET";
     simulation.lsmcTrainingPaths_ = 8193;
     simulation.lsmcValidationPaths_.reset();
     simulation.lsmcBasisDegree_ = 3;
@@ -439,6 +441,19 @@ TEST(LsmcCheckpointTest, TestScalarFitAcrossNativePathChunkWithoutValidation) {
     const auto full = CheckpointPrepare(product, &model, simulation);
     LsmcDiagnostics_ baseline;
     const auto expected = Dal::Script::MCLsmcSimulation(full, &model, 17, &baseline);
+    auto compiled = simulation;
+    compiled.aadEngine_ = "JIT";
+    LsmcDiagnostics_ jit;
+    const auto result = Dal::Script::MCLsmcSimulation(CheckpointPrepare(product, &model, compiled), &model, 17, &jit);
+    ASSERT_NEAR(result.aggregated_, expected.aggregated_, 1e-10);
+    ASSERT_EQ(jit.events_.size(), baseline.events_.size());
+    for (size_t day = 0; day < baseline.events_.size(); ++day) {
+        const auto& reference = baseline.events_[day];
+        ASSERT_EQ(jit.events_[day].coefficients_.size(), reference.coefficients_.size());
+        for (size_t i = 0; i < reference.coefficients_.size(); ++i)
+            ASSERT_NEAR(jit.events_[day].coefficients_[i], reference.coefficients_[i], 1e-10);
+        ASSERT_EQ(jit.events_[day].exerciseRate_, reference.exerciseRate_);
+    }
     simulation.lsmcCheckpointBlockEvents_ = 8;
     simulation.lsmcTrainingMemoryMb_ = 64;
     const auto prepared = CheckpointPrepare(product, &model, simulation);

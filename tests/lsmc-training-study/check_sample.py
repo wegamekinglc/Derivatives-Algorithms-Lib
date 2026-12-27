@@ -27,6 +27,18 @@ OPTIONS = None
 
 
 class NativeSampleTest(unittest.TestCase):
+    def test_local_vol_replay_accepts_dead_fixing_and_retrained_policy(self):
+        result = subprocess.run(  # nosemgrep  # nosec B603
+            [str(OPTIONS.binary), "--lsmc-replay", "128", "129", "1CD", "aad", "local_vol", "compiled", "deadfix", "retrained"],
+            capture_output=True, text=True, timeout=90, shell=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        replay = next(line for line in result.stdout.splitlines() if line.startswith("LSMC_REPLAY "))
+        fields = dict(pair.split("=", 1) for pair in replay.split()[1:])
+        self.assertIn(fields["backend"], ("JIT", "AADET"))
+        self.assertTrue(math.isfinite(float(fields["pv"])))
+        self.assertTrue(all(math.isfinite(float(value)) for value in fields["risks"].split(",")))
+
     def sample(self, **options):
         settings = {
             "case": "positive_control",
