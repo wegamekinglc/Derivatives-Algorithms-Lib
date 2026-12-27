@@ -54,22 +54,27 @@ void RunGSRSLVCalibrationCases() {
                 checksum += result[0].price_;
             },
             1, 3));
-        Bench::Print(Bench::Run(
-            prefix + "leverage fit (3 quotes, 8192 fit + 16384 validation paths)",
-            [&] {
-                const auto result = CalibrateGSRSLV(*initial, quotes, parameters, settings);
-                REQUIRE(result.converged_ && result.fitWithinTolerance_ && result.numericalValidationPassed_, "SLV benchmark calibration failed");
-                checksum += result.parameters_[0];
-            },
-            1, 3));
-        Bench::Print(Bench::Run(
-            prefix + "recalibrated quote risk (3 quotes x 3 targets, two bump sizes)",
-            [&] {
-                const auto result = GSRSLVQuoteRisk(*initial, quotes, parameters, options, settings);
-                REQUIRE(std::all_of(result.stable_.begin(), result.stable_.end(), [](bool stable) { return stable; }), "SLV benchmark risk unstable");
-                checksum += result.sensitivities_(0, 0);
-            },
-            1, 3));
+        for (bool aad : {false, true}) {
+            settings.useAADJacobian_ = aad;
+            const std::string mode = aad ? "AAD " : "FD ";
+            Bench::Print(Bench::Run(
+                prefix + mode + "leverage fit (3 quotes, 8192 fit + 16384 validation paths)",
+                [&] {
+                    const auto result = CalibrateGSRSLV(*initial, quotes, parameters, settings);
+                    REQUIRE(result.converged_ && result.fitWithinTolerance_ && result.numericalValidationPassed_, "SLV benchmark calibration failed");
+                    checksum += result.parameters_[0];
+                },
+                1, 3));
+            Bench::Print(Bench::Run(
+                prefix + mode + "recalibrated quote risk (3 quotes x 3 targets, two bump sizes)",
+                [&] {
+                    const auto result = GSRSLVQuoteRisk(*initial, quotes, parameters, options, settings);
+                    REQUIRE(std::all_of(result.stable_.begin(), result.stable_.end(), [](bool stable) { return stable; }),
+                            "SLV benchmark risk unstable");
+                    checksum += result.sensitivities_(0, 0);
+                },
+                1, 3));
+        }
     }
     REQUIRE(std::isfinite(checksum), "invalid SLV calibration benchmark checksum");
     Bench::DoNotOptimize(&checksum);

@@ -507,3 +507,15 @@ namespace Dal::AAD {
         pathCount_ = paths;
     }
 } // namespace Dal::AAD
+
+namespace Dal::MarketIvLocalVolDetail {
+    const AAD::HybridModel_<double>* JitAccess_::Prepared(const AAD::MarketIvLocalVolModel_& model) {
+        return model.state_ && model.state_->initialized_ ? model.state_->delegate_.get() : nullptr;
+    }
+
+    size_t JitAccess_::WorkspaceRemaining(const AAD::MarketIvLocalVolModel_& model) {
+        const size_t budget = model.source_->Configuration().workspaceBudgetBytes_;
+        const size_t reserved = model.state_->execution_.plannedWorkspaceBytes_;
+        return budget > reserved ? budget - reserved : 0;
+    }
+} // namespace Dal::MarketIvLocalVolDetail

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -79,6 +80,8 @@ namespace Dal::AAD::Jit {
         std::vector<Table2D_> tables2D_;
         std::unordered_map<size_t, size_t> rawToActive_;
         std::unordered_map<std::uint64_t, size_t> constMap_;
+        using Operations_ = std::unordered_map<std::uint64_t, size_t>;
+        std::unique_ptr<Operations_> operations_;
 
         static RecordScope_*& ActiveSlot() {
             static thread_local RecordScope_* current = nullptr;
@@ -112,6 +115,8 @@ namespace Dal::AAD::Jit {
         [[nodiscard]] size_t VaryingInputCount() const { return varyingRawSlots_.size(); }
         [[nodiscard]] size_t OutputCount() const { return outputRawSlots_.size(); }
 
+        void ShareOperations() { operations_ = std::make_unique<Operations_>(); }
+
         RecordNumber_ MarkInput(double value) {
             const size_t raw = PushRaw(EntryKind_::ACTIVE_INPUT, Node_{Op_::CONSTANT, NO_OPERAND});
             rawToActive_.emplace(raw, activeRawSlots_.size());
@@ -140,7 +145,15 @@ namespace Dal::AAD::Jit {
         }
 
         size_t PushOp(Op_ op, size_t left, size_t right = NO_OPERAND, size_t third = NO_OPERAND) {
-            return PushRaw(EntryKind_::NODE, Node_{op, left, right, 0.0, third});
+            const Node_ node{op, left, right, 0.0, third};
+            if (operations_) {
+                // Only operation nodes have a fixed zero literal. Input identities and operand order are significant.
+                const auto key = (static_cast<uint64_t>(op) << 48) | (uint64_t{node.left_} << 32) | (uint64_t{node.right_} << 16) | node.third_;
+                const auto [it, inserted] = operations_->try_emplace(key, entries_.size());
+                if (!inserted)
+                    return it->second;
+            }
+            return PushRaw(EntryKind_::NODE, node);
         }
 
         size_t MarkOutput(const RecordNumber_& output) {

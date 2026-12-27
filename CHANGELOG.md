@@ -18,6 +18,9 @@ Only add a heading when a qualifying change ships. Do not create empty future he
 
 ## 2026-12-27
 
+- Run [compiled script benchmarks](dal-cpp/benchmarks/script_mc_perf/README.md)
+  with whole-path JIT for IRN, randomized LSMC, frozen exercise curvature,
+  larger hybrid models and market-IV local-volatility pricing.
 - Request [full Monte Carlo Hessians](docs/methodology/aad/monte-carlo-second-order.md)
   for selected risk factors in C++ and Python.
 - Compile [historical script state and shared portfolio outputs](docs/methodology/aad/engines.md#script-path-selection)
