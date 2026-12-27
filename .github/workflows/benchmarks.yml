@@ -22,6 +22,9 @@ on:
 permissions:
   contents: read
 
+env:
+  DAL_AAD_ENGINE: JIT
+
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'scheduled' && format('{0}-diagnostic-{1}', inputs.mode, github.ref) || 'scheduled-benchmarks' }}
   cancel-in-progress: false
@@ -168,7 +171,7 @@ jobs:
             -DDAL_PUBLIC_BUILD_TESTS=OFF \
             -DDAL_CPP_BUILD_TESTS=OFF \
             -DDAL_CPP_BUILD_EXAMPLES=OFF \
-            -DDAL_CPP_BUILD_BENCHMARKS=ON \
+            -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_ENABLE_AAD_JIT=ON \
             -DDAL_BUILD_PYTHON=ON \
             -DPython3_EXECUTABLE="$(command -v python3)" \
             -DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD/benchmark-base=$PWD \
@@ -194,7 +197,7 @@ jobs:
             -DDAL_PUBLIC_BUILD_TESTS=OFF \
             -DDAL_CPP_BUILD_TESTS=OFF \
             -DDAL_CPP_BUILD_EXAMPLES=OFF \
-            -DDAL_CPP_BUILD_BENCHMARKS=ON \
+            -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_ENABLE_AAD_JIT=ON \
             -DDAL_BUILD_PYTHON=ON \
             -DPython3_EXECUTABLE="$(command -v python3)" \
             -DCMAKE_CXX_FLAGS=-ffile-prefix-map=$PWD/benchmark-base=$PWD \
@@ -340,7 +343,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$PWD/benchmark-results/quantlib-install"
           cmake --build benchmark-results/quantlib-build --target install --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
           cmake --preset=Release-linux -S . -B build/Release-native-queries \
-            -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_CPP_BUILD_NATIVE_COMPARISONS=ON \
+            -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_ENABLE_AAD_JIT=ON -DDAL_CPP_BUILD_NATIVE_COMPARISONS=ON \
             -DQuantLib_DIR="$PWD/benchmark-results/quantlib-install/lib/cmake/QuantLib" \
             -DDAL_BUILD_PUBLIC=OFF -DDAL_BUILD_PYTHON=OFF -DDAL_BUILD_EXCEL=OFF \
             -DDAL_BUILD_EXCEL_PORTABLE_TESTS=OFF
@@ -548,7 +551,7 @@ jobs:
         run: |
           rm -rf build/Release-windows build/stage/Release-windows
           cmake --preset Release-windows -DDAL_BUILD_PUBLIC=ON -DDAL_CPP_BUILD_EXAMPLES=ON \
-            -DDAL_BUILD_PYTHON=OFF -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_ENABLE_NATIVE_ARCH=ON
+            -DDAL_BUILD_PYTHON=OFF -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_ENABLE_AAD_JIT=ON -DDAL_ENABLE_NATIVE_ARCH=ON
           cmake --build build/Release-windows --parallel
           cmake --install build/Release-windows
 
@@ -650,7 +653,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
               -DDAL_BUILD_PUBLIC=ON -DDAL_BUILD_PYTHON=ON \
               -DDAL_PUBLIC_BUILD_TESTS=OFF -DDAL_CPP_BUILD_TESTS=OFF \
-              -DDAL_CPP_BUILD_EXAMPLES=OFF -DDAL_CPP_BUILD_BENCHMARKS=ON \
+              -DDAL_CPP_BUILD_EXAMPLES=OFF -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_ENABLE_AAD_JIT=ON \
               -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
               -DPython3_EXECUTABLE="$(command -v python3)" \
               "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$head_source=$PWD -ffile-prefix-map=$base_source=$PWD" \

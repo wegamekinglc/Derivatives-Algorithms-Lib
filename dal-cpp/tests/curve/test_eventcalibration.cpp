@@ -263,3 +263,24 @@ TEST(EventCalibrationTest, TestRecordedSolveRequiresLiveQuoteSlotsAndValidFactor
     ASSERT_NEAR(AAD::Value(price), PV, 1.e-6);
     ASSERT_EQ(AAD::MeasureTape(*AAD::Tape()).reverseEvents_, 1U);
 }
+
+TEST(EventCalibrationTest, TestCachedFactorizationRepeatedFitsMatchExactRates) {
+    const PreparedEventCalibration_ plan(DISCOUNT, SPREAD, PERIODS);
+    const auto baseline = plan.Fit(QUOTES);
+    auto perturbed = QUOTES;
+    for (int k = 0; k < 5; ++k) {
+        perturbed[0] = QUOTES[0] + 1.e-4 * static_cast<double>(k + 1);
+        const auto fit = plan.Fit(perturbed);
+        const auto d = DISCOUNT.Build("discount", "USD", fit.discount_);
+        const auto p = SPREAD.Build("term", "USD", fit.spread_, d);
+        for (size_t i = 0; i < PERIODS.size(); ++i) {
+            const auto& row = PERIODS[i];
+            const auto& curve = row.projectTerm_ ? p : d;
+            const double rate = (1. / (*curve)(row.start_, row.end_) - 1.) * 360. / (row.end_ - row.start_);
+            ASSERT_NEAR(rate, perturbed[i], 1.e-13);
+        }
+    }
+    const auto repeat = plan.Fit(QUOTES);
+    ASSERT_EQ(repeat.discount_, baseline.discount_);
+    ASSERT_EQ(repeat.spread_, baseline.spread_);
+}

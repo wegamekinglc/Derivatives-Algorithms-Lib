@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -42,6 +43,11 @@ def discover_benchmarks(build_root: Path, results_dir: Path) -> list[dict]:
 def run_benchmark(test: dict, build_root: Path, results_dir: Path, resource_usage: bool) -> int:
     name = test["name"]
     properties = {item["name"]: item["value"] for item in test.get("properties", [])}
+    environment = os.environ.copy()
+    for assignment in properties.get("ENVIRONMENT", []):
+        key, separator, value = assignment.partition("=")
+        if key and separator:
+            environment[key] = value
     command = test["command"]
     if resource_usage:
         command = ["/usr/bin/time", "--verbose", f"--output={results_dir / (name + '.resources.txt')}", *command]
@@ -54,7 +60,7 @@ def run_benchmark(test: dict, build_root: Path, results_dir: Path, resource_usag
             completed = subprocess.run(  # nosemgrep
                 command, cwd=properties.get("WORKING_DIRECTORY", str(build_root)),
                 stdout=output, stderr=subprocess.STDOUT, check=False, shell=False,
-                timeout=BENCHMARK_TIMEOUT_SECONDS,
+                timeout=BENCHMARK_TIMEOUT_SECONDS, env=environment,
             )
             status = completed.returncode
             process_completed = True

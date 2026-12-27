@@ -3,6 +3,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/xccygaussianmoments.hpp>
 #include <dal/script/xccymcbasket_internal.hpp>
 
@@ -197,16 +198,27 @@ namespace Dal {
             }
             return progress;
         }
-        void Preflight(const Handle_<XccyGaussianModelData_>& data, const Hook_& hook, XccyMcBasketPartialSnapshot_* p) const {
+        void Preflight(const Handle_<XccyGaussianModelData_>& data,
+                       const Hook_& hook,
+                       XccyMcBasketPartialSnapshot_* p,
+                       Vector_<std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>>* directRunners = nullptr) const {
             p->header_.attemptedModelIdentity_ = data->Identity();
             RequireAllocation(allocation_);
             model_->RequireSameGeometry(*data);
             ModelCapacity(*data);
             p->header_.nativeMapIdentity_ = NativeMapIdentity(*data);
+            const bool useDirect = !hook && !header_.settings_.retainPaths_ && directRunners != nullptr;
+            if (useDirect) {
+                directRunners->clear();
+                directRunners->reserve(members_.size());
+            }
             for (size_t i = 0; i < members_.size(); ++i) {
                 p->failedMember_ = i;
                 Call(hook, "Preflight", i);
-                members_[i].Preflight(data);
+                if (useDirect)
+                    directRunners->push_back(members_[i].PreflightDirect(data));
+                else
+                    members_[i].Preflight(data);
             }
             p->failedMember_.reset();
             p->header_.candidateGeometryValidated_ = true;
@@ -356,15 +368,129 @@ namespace Dal {
             progress.state_ = "Complete";
             ++p->completedMembers_;
         }
+        struct DirectBasketTask_ {
+            size_t member_;
+            size_t batch_;
+            size_t firstCoord_;
+            size_t paths_;
+            XccyMcInternal::DirectBatchOutput_* dst_;
+        };
+        void ExecuteDirectBasketTasks(const Vector_<std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>>& runners,
+                                      const Vector_<DirectBasketTask_>& tasks,
+                                      size_t totalPaths) const {
+            ThreadPool_* pool = ThreadPool_::GetInstance();
+            if (tasks.size() > 1 && totalPaths >= 32 && pool->NumThreads() > 1) {
+                std::vector<TaskHandle_> futures;
+                futures.reserve(tasks.size());
+                for (const auto& t : tasks) {
+                    futures.push_back(pool->SpawnTask([runner = runners[t.member_], seed = allocation_.seed_, t]() {
+                        runner->RunDirectRange(seed, t.firstCoord_, t.paths_, true, t.dst_);
+                        return true;
+                    }));
+                }
+                for (const auto& f : futures)
+                    pool->ActiveWait(f);
+                return;
+            }
+            for (const auto& t : tasks)
+                runners[t.member_]->RunDirectRange(allocation_.seed_, t.firstCoord_, t.paths_, true, t.dst_);
+        }
+        void CommitDirectMember(size_t i,
+                                const Handle_<XccyGaussianModelData_>& data,
+                                const Vector_<XccyMcInternal::DirectBatchOutput_>& outputs,
+                                XccyMcBasketPartialSnapshot_* p) const {
+            p->failedMember_ = i;
+            auto& progress = p->members_[i];
+            progress.state_ = "InProgress";
+            XccyMcResult_ work;
+            work.estimate_ = EstimateHeader(members_[i], p->header_);
+            const auto& ranges = allocation_.members_[i].ranges_;
+            Vector_<size_t> batchPaths(ranges.size());
+            for (size_t b = 0; b < ranges.size(); ++b)
+                batchPaths[b] = ranges[b].pathEnd_ - ranges[b].firstPath_;
+            Vector_<CalibrationMcBatchValue_> batches;
+            members_[i].FinalizeDirectBatches(data, outputs, batchPaths, &batches, &work.estimate_);
+            for (size_t b = 0; b < ranges.size(); ++b) {
+                const auto& range = ranges[b];
+                const size_t coordCount = range.coordinateEnd_ - range.firstCoordinate_;
+                progress.actualRanges_.push_back({range.firstPath_, range.pathEnd_, range.firstCoordinate_, range.coordinateEnd_});
+                progress.consumedCoordinates_ = Add(progress.consumedCoordinates_, coordCount);
+                p->consumedCoordinates_ = Add(p->consumedCoordinates_, coordCount);
+                p->observedCursor_ = range.coordinateEnd_;
+                progress.completedPaths_ += batchPaths[b];
+                const auto row = Row(*batches[b].coefficients_);
+                Check(row.size() == Multiply(2, Add(1, header_.settings_.parameterLabels_.size())), "CalibrationContextMismatch", "/derivatives",
+                      "complete ordered native coefficient columns");
+                XccyMcInternal::FinishBatch(members_[i].coupon_, &batches[b]);
+                progress.batches_.push_back({b, batchPaths[b], range, outputs[b].firstNormals_, row});
+                ++progress.completedBatches_;
+                work.estimate_.batches_.push_back(std::move(batches[b]));
+                work.estimate_.ranges_.push_back({range.firstPath_, batchPaths[b]});
+                work.estimate_.pathsPerView_ += batchPaths[b];
+            }
+            p->failedBatch_.reset();
+            p->failedPath_.reset();
+            progress.state_ = "CoefficientsComplete";
+            work.estimate_.engineRuns_ = 2 * work.estimate_.batches_.size();
+            XccyMcInternal::Summarize(&work, members_[i].admitted_, members_[i].coupon_);
+            progress.completedEstimate_ =
+                XccyMcBasketMemberEstimate_{std::move(work.estimate_), std::move(work.coefficients_), std::move(work.coefficientCovariance_)};
+            progress.state_ = "Complete";
+            ++p->completedMembers_;
+        }
+        bool AllDirectRunnersReady(const Vector_<std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>>& runners) const {
+            if (header_.settings_.retainPaths_ || runners.size() != members_.size())
+                return false;
+            return std::all_of(runners.begin(), runners.end(), [](const auto& r) { return static_cast<bool>(r); });
+        }
+        size_t CollectDirectTasks(Vector_<Vector_<XccyMcInternal::DirectBatchOutput_>>* outputs, Vector_<DirectBasketTask_>* tasks) const {
+            size_t totalPaths = 0;
+            for (size_t i = 0; i < members_.size(); ++i) {
+                const auto& ranges = allocation_.members_[i].ranges_;
+                (*outputs)[i].Resize(ranges.size());
+                for (size_t b = 0; b < ranges.size(); ++b) {
+                    const size_t paths = ranges[b].pathEnd_ - ranges[b].firstPath_;
+                    totalPaths += paths;
+                    tasks->push_back({i, b, ranges[b].firstCoordinate_, paths, &(*outputs)[i][b]});
+                }
+            }
+            return totalPaths;
+        }
+        bool TryRunDirectBasket(const Handle_<XccyGaussianModelData_>& data,
+                                const Vector_<std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>>& runners,
+                                bool reverse,
+                                XccyMcBasketPartialSnapshot_* p) const {
+            if (!AllDirectRunnersReady(runners))
+                return false;
+            Vector_<Vector_<XccyMcInternal::DirectBatchOutput_>> outputs(members_.size());
+            Vector_<DirectBasketTask_> tasks;
+            const size_t totalPaths = CollectDirectTasks(&outputs, &tasks);
+            ExecuteDirectBasketTasks(runners, tasks, totalPaths);
+            if (std::any_of(tasks.begin(), tasks.end(), [](const auto& t) { return static_cast<bool>(t.dst_->error_); }))
+                return false;
+            for (size_t k = 0; k < members_.size(); ++k)
+                CommitDirectMember(reverse ? members_.size() - 1 - k : k, data, outputs[reverse ? members_.size() - 1 - k : k], p);
+            return true;
+        }
+        void ExecuteMembers(const Handle_<XccyGaussianModelData_>& data,
+                            const Vector_<std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>>& directRunners,
+                            const Hook_& hook,
+                            bool reverse,
+                            XccyMcBasketPartialSnapshot_* p) const {
+            if (!hook && TryRunDirectBasket(data, directRunners, reverse, p))
+                return;
+            for (size_t k = 0; k < members_.size(); ++k)
+                RunMember(reverse ? members_.size() - 1 - k : k, data, hook, p);
+        }
         XccyMcBasketResult_ Run(const Handle_<XccyGaussianModelData_>& candidate, const Hook_& hook, bool reverse) const {
             auto p = Progress();
             Handle_<XccyGaussianModelData_> validated;
             try {
                 const auto data = candidate ? candidate : model_;
-                Preflight(data, hook, &p);
+                Vector_<std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>> directRunners;
+                Preflight(data, hook, &p, hook ? nullptr : &directRunners);
                 validated = data;
-                for (size_t k = 0; k < members_.size(); ++k)
-                    RunMember(reverse ? members_.size() - 1 - k : k, data, hook, &p);
+                ExecuteMembers(data, directRunners, hook, reverse, &p);
                 p.failedMember_.reset();
                 p.observedCursor_.reset();
                 Check(p.consumedCoordinates_ == allocation_.expectedConsumption_, "CalibrationContextMismatch", "/sampling/ranges",

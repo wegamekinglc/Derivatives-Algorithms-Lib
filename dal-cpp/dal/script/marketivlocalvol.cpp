@@ -153,8 +153,13 @@ namespace Dal::Script {
         MarketIvScriptBlockPvs_
         SampleBlocks(const PreparedScript_& product, const AAD::MarketIvLocalVolModel_& model, size_t blocks, size_t paths, size_t* totalPaths) {
             const auto& simulation = product.Simulation();
-            Detail::DoubleSimulationState_<PreparedScript_> state(product, model, simulation.rsg_, simulation.useBb_, simulation.normalPrecision_);
             MarketIvScriptBlockPvs_ pvs{Vector_<>(blocks)};
+            if (simulation.compiled_.value_or(DEFAULT_COMPILED) && simulation.aadEngine_ == "JIT" &&
+                Detail::TryJitMarketBlocks(model, {{product, 1.0}}, paths, &pvs)) {
+                *totalPaths += blocks * paths;
+                return pvs;
+            }
+            Detail::DoubleSimulationState_<PreparedScript_> state(product, model, simulation.rsg_, simulation.useBb_, simulation.normalPrecision_);
             PayoffMean_ scenario;
             const auto sample = [&](auto* evaluator, const auto& evaluate) {
                 const auto evaluatePath = [&](const auto& path, auto& state) {
