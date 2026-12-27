@@ -4,6 +4,7 @@
 #include <dal/curve/xccycash.hpp>
 #include <dal/curve/xccyscript_internal.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/time/dateutils.hpp>
 
 namespace Dal::XccyScriptInternal {
@@ -114,50 +115,65 @@ namespace Dal::XccyScriptInternal {
     CheckedDescriptor(const PreparedCalibrationInstrument_&, const XccyMarketView_<double>&, const CalibrationDiagnostic_&);
     template const CalibrationXccyDescriptor_&
     CheckedDescriptor(const PreparedCalibrationInstrument_&, const XccyMarketView_<AAD::Number_>&, const CalibrationDiagnostic_&);
+    template const CalibrationXccyDescriptor_&
+    CheckedDescriptor(const PreparedCalibrationInstrument_&, const XccyMarketView_<AAD::Jit::RecordNumber_>&, const CalibrationDiagnostic_&);
 
     namespace {
         template <class T_>
         T_ Value(const PreparedCalibrationInstrument_& prepared,
                  const CalibrationXccyDescriptor_& descriptor,
                  const XccyContractValues_<T_>& values,
-                 const CalibrationDiagnostic_& d) {
+                 const CalibrationDiagnostic_& d,
+                 T_* annuityOut = nullptr) {
             const bool foreign = descriptor.plan_.config_.convention_.spreadOnForeignLeg_;
             const double sign = descriptor.receiveNonSpreadPaySpread_ ? 1. : -1.;
             const T_ a = T_(-sign) * (foreign ? values.foreignSpreadAnnuity_ : values.domesticSpreadAnnuity_);
             const T_ b = T_(sign) * (foreign ? values.domesticPv_ - values.foreignPv_ : values.foreignPv_ - values.domesticPv_);
-            RequireFiniteCoefficient(static_cast<double>(a), "/affine/a", d);
-            RequireFiniteCoefficient(static_cast<double>(b), "/affine/b", d);
+            RequireFiniteCoefficient(Dal::Value(a), "/affine/a", d);
+            RequireFiniteCoefficient(Dal::Value(b), "/affine/b", d);
+            if (annuityOut)
+                *annuityOut = a;
             if (prepared.Measure().kind_ == CalibrationMeasureKind_::Value_::Price) {
                 const T_ result = b + T_(descriptor.coupon_) * a;
-                Check(std::isfinite(static_cast<double>(result)), "CalibrationNumericalFailure", "/measure", "finite contract Price", "", d);
+                Check(std::isfinite(Dal::Value(result)), "CalibrationNumericalFailure", "/measure", "finite contract Price", "", d);
                 return result;
             }
             const auto& measure = prepared.Measure();
-            Check(measure.annuitySign_ && measure.minAbsAnnuity_ && static_cast<double>(a) * *measure.annuitySign_ >= *measure.minAbsAnnuity_,
+            Check(measure.annuitySign_ && measure.minAbsAnnuity_ && Dal::Value(a) * *measure.annuitySign_ >= *measure.minAbsAnnuity_,
                   "InvalidCalibrationAnnuity", "/annuity", "declared signed annuity and floor", "", d);
             const T_ result = -b / a;
-            Check(std::isfinite(static_cast<double>(result)), "CalibrationNumericalFailure", "/measure", "finite raw spread", "", d);
+            Check(std::isfinite(Dal::Value(result)), "CalibrationNumericalFailure", "/measure", "finite raw spread", "", d);
             return result;
         }
     } // namespace
-} // namespace Dal::XccyScriptInternal
 
-namespace Dal {
-    using namespace CalibrationInternal;
-    template <class T_> T_ EvaluateXccyScript(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market) {
+    template <class T_>
+    T_ EvaluateXccyScriptWithAnnuity(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market, T_* annuityOut) {
         CalibrationDiagnostic_ d;
         d.stage_ = CalibrationStage_::Value_::Evaluate;
         d.instrumentId_ = prepared.Instrument()->Id();
         d.measureId_ = prepared.Measure().id_;
         const auto& descriptor = XccyScriptInternal::CheckedDescriptor(prepared, market, d);
         try {
-            return XccyScriptInternal::Value(prepared, descriptor, XccyContractValues(descriptor.plan_, market, *descriptor.fixings_), d);
+            return XccyScriptInternal::Value(prepared, descriptor, XccyContractValues(descriptor.plan_, market, *descriptor.fixings_), d, annuityOut);
         } catch (const CalibrationError_&) {
             throw;
         } catch (const std::exception& error) {
             Fail("CalibrationNumericalFailure", "/market", "valid XCCY pricing inputs", String_(error.what()), d);
         }
     }
+    template double EvaluateXccyScriptWithAnnuity(const PreparedCalibrationInstrument_&, const XccyMarketView_<double>&, double*);
+    template AAD::Number_ EvaluateXccyScriptWithAnnuity(const PreparedCalibrationInstrument_&, const XccyMarketView_<AAD::Number_>&, AAD::Number_*);
+    template AAD::Jit::RecordNumber_
+    EvaluateXccyScriptWithAnnuity(const PreparedCalibrationInstrument_&, const XccyMarketView_<AAD::Jit::RecordNumber_>&, AAD::Jit::RecordNumber_*);
+} // namespace Dal::XccyScriptInternal
+
+namespace Dal {
+    using namespace CalibrationInternal;
+    template <class T_> T_ EvaluateXccyScript(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market) {
+        return XccyScriptInternal::EvaluateXccyScriptWithAnnuity<T_>(prepared, market, nullptr);
+    }
     template double EvaluateXccyScript(const PreparedCalibrationInstrument_&, const XccyMarketView_<double>&);
     template AAD::Number_ EvaluateXccyScript(const PreparedCalibrationInstrument_&, const XccyMarketView_<AAD::Number_>&);
+    template AAD::Jit::RecordNumber_ EvaluateXccyScript(const PreparedCalibrationInstrument_&, const XccyMarketView_<AAD::Jit::RecordNumber_>&);
 } // namespace Dal

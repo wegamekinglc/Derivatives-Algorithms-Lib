@@ -36,9 +36,14 @@ namespace Dal::CurveInstrumentInternal {
     T_ CashflowMeasure(const PreparedCalibrationInstrument_& plan,
                        const CandidateCurveProvider_<T_>& provider,
                        const Date_& today,
-                       CurveScriptInternal::EvaluationScratch_<T_>* scratch) {
-        if (std::holds_alternative<CalibrationCurveFamily_>(plan.Descriptor()))
-            return CurveScriptInternal::Measure(plan, provider, today, scratch);
+                       CurveScriptInternal::EvaluationScratch_<T_>* scratch,
+                       T_* annuityOut = nullptr) {
+        if (std::holds_alternative<CalibrationCurveFamily_>(plan.Descriptor())) {
+            const auto coefficients = CurveScriptInternal::Coefficients(plan, provider, today, scratch);
+            if (annuityOut)
+                *annuityOut = coefficients.a_;
+            return CurveScriptInternal::Measure(plan, coefficients);
+        }
         T_ a(0.), b(0.), price(0.);
         const auto& route = provider.Route(plan.Instrument()->Definition()->Spec().header_.discountRoute_, false);
         const auto curve = provider.Bind(route);
@@ -48,14 +53,16 @@ namespace Dal::CurveInstrumentInternal {
             b += flow.b_ * discount;
             price += *flow.amount_ * discount;
         }
+        if (annuityOut)
+            *annuityOut = a;
         if (plan.Measure().kind_ == CalibrationMeasureKind_::Value_::Price)
             return price;
         const auto& measure = plan.Measure();
-        CalibrationInternal::Check(std::isfinite(static_cast<double>(a)) && std::isfinite(static_cast<double>(b)), "CalibrationNumericalFailure",
-                                   "/coefficients", "finite affine coefficients");
+        CalibrationInternal::Check(std::isfinite(Dal::Value(a)) && std::isfinite(Dal::Value(b)), "CalibrationNumericalFailure", "/coefficients",
+                                   "finite affine coefficients");
         CalibrationInternal::Check(measure.annuitySign_ && measure.minAbsAnnuity_, "UnsupportedCalibrationMeasure", "/measure",
                                    "affine measure controls");
-        CalibrationInternal::Check(static_cast<double>(a) * *measure.annuitySign_ >= *measure.minAbsAnnuity_, "InvalidCalibrationAnnuity", "/annuity",
+        CalibrationInternal::Check(Dal::Value(a) * *measure.annuitySign_ >= *measure.minAbsAnnuity_, "InvalidCalibrationAnnuity", "/annuity",
                                    "finite annuity with declared sign and minimum magnitude");
         return -b / a;
     }

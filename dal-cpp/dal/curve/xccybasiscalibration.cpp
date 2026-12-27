@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -14,6 +15,7 @@
 #include <dal/curve/xccybasiscalibration.hpp>
 #include <dal/curve/xccycalibration.hpp>
 #include <dal/curve/xccycalibration_internal.hpp>
+#include <dal/curve/xccygaussianmoments.hpp>
 #include <dal/curve/xccygaussianstaged.hpp>
 #include <dal/curve/xccypricing.hpp>
 #include <dal/curve/xccyscript_internal.hpp>
@@ -686,16 +688,46 @@ namespace Dal {
             return result;
         }
         template <class T_>
+        std::shared_ptr<Tape::DiscountCurve_<T_>>
+        BuildXccyBasisCurve(const XccyInstrumentCalibrationSpec_& spec, const CurveDefinition_& definition, const Vector_<T_>& parameters) {
+            if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>) {
+                return std::make_shared<MemoizedRecordDiscountCurve_>(BuildDiscountCurveUniqueT<T_>(definition, parameters),
+                                                                      spec.context_.valuationTime_.Date());
+            } else {
+                return BuildDiscountCurveT<T_>(definition, parameters);
+            }
+        }
+        template <class T_>
+        T_ EvaluateXccyPlanRow(const XccyInstrumentCalibrationSpec_& spec,
+                               size_t index,
+                               const PreparedCalibrationInstrument_& plan,
+                               const XccyMarketView_<T_>& market,
+                               Vector_<T_>* annuitiesOut) try {
+            const auto& descriptor = *std::get<CalibrationXccy_>(plan.Descriptor());
+            Check(XccyScriptInternal::ContextIdentity(spec.context_, descriptor.fixings_.get(), {}) == plan.ContextIdentity(),
+                  "CalibrationContextMismatch", "/context", "unchanged frozen conventions and history");
+            T_ annuity(0.);
+            const T_ value = XccyScriptInternal::EvaluateXccyScriptWithAnnuity(plan, market, annuitiesOut ? &annuity : nullptr);
+            if (annuitiesOut && plan.Measure().kind_ != CalibrationMeasureKind_::Value_::Price)
+                annuitiesOut->push_back(annuity);
+            return value;
+        } catch (const CalibrationError_& error) {
+            const auto d = Row(*spec.observations_[index], error.Failure().diagnostic_);
+            Fail(d.code_, d.field_.value_or("/market"), d.expected_.value_or("valid XCCY measure"), d.actual_.value_or(""), d);
+        }
+        template <class T_>
         Vector_<T_> Measures(const XccyInstrumentCalibrationSpec_& spec,
                              const CurveDefinition_& definition,
                              const Vector_<PreparedCalibrationInstrument_>& plans,
                              const Vector_<T_>& parameters,
                              std::shared_ptr<Tape::DiscountCurve_<T_>>* candidate = nullptr,
                              const TypedBlockStorage_<T_>* domestic = nullptr,
-                             const TypedBlockStorage_<T_>* foreign = nullptr) {
+                             const TypedBlockStorage_<T_>* foreign = nullptr,
+                             const Vector_<XccyGaussianMomentProgram_>* programs = nullptr,
+                             Vector_<T_>* annuitiesOut = nullptr) {
             if (spec.gaussianDynamics_)
-                return EvaluateXccyGaussianStaged(spec, definition, plans, parameters);
-            auto basis = BuildDiscountCurveT<T_>(definition, parameters);
+                return EvaluateXccyGaussianStaged(spec, definition, plans, parameters, programs, annuitiesOut);
+            auto basis = BuildXccyBasisCurve<T_>(spec, definition, parameters);
             std::optional<TypedBlockStorage_<T_>> localDomestic, localForeign;
             if (!domestic)
                 domestic = &localDomestic.emplace(Background<T_>(*spec.domesticCurveBlock_));
@@ -710,20 +742,37 @@ namespace Dal {
                                              basis.get()};
             Vector_<T_> values;
             values.reserve(plans.size());
-            for (size_t i = 0; i < plans.size(); ++i) {
-                try {
-                    const auto& descriptor = *std::get<CalibrationXccy_>(plans[i].Descriptor());
-                    Check(XccyScriptInternal::ContextIdentity(spec.context_, descriptor.fixings_.get(), {}) == plans[i].ContextIdentity(),
-                          "CalibrationContextMismatch", "/context", "unchanged frozen conventions and history");
-                    values.push_back(EvaluateXccyScript(plans[i], market));
-                } catch (const CalibrationError_& error) {
-                    const auto d = Row(*spec.observations_[i], error.Failure().diagnostic_);
-                    Fail(d.code_, d.field_.value_or("/market"), d.expected_.value_or("valid XCCY measure"), d.actual_.value_or(""), d);
-                }
-            }
+            if (annuitiesOut)
+                annuitiesOut->clear();
+            for (size_t i = 0; i < plans.size(); ++i)
+                values.push_back(EvaluateXccyPlanRow<T_>(spec, i, plans[i], market, annuitiesOut));
             if (candidate)
                 *candidate = std::move(basis);
             return values;
+        }
+
+        struct XccyAnnuityGuard_ {
+            int sign_ = 0;
+            double minAbs_ = 0.0;
+        };
+
+        std::vector<XccyAnnuityGuard_> BuildXccyAnnuityGuards(const Vector_<PreparedCalibrationInstrument_>& plans) {
+            std::vector<XccyAnnuityGuard_> guards;
+            for (const auto& plan : plans) {
+                const auto& measure = plan.Measure();
+                if (measure.kind_ != CalibrationMeasureKind_::Value_::Price && measure.annuitySign_ && measure.minAbsAnnuity_)
+                    guards.push_back({*measure.annuitySign_, *measure.minAbsAnnuity_});
+            }
+            return guards;
+        }
+
+        bool CheckXccyAnnuityGuards(const Vector_<>& extras, const std::vector<XccyAnnuityGuard_>& guards) {
+            if (extras.size() != guards.size())
+                return false;
+            for (size_t k = 0; k < guards.size(); ++k)
+                if (!(std::isfinite(extras[k]) && extras[k] * guards[k].sign_ >= guards[k].minAbs_))
+                    return false;
+            return true;
         }
         double Norm(const Vector_<>& values) {
             double norm = 0.;
@@ -813,8 +862,74 @@ namespace Dal {
         }
     } // namespace XccyInstrumentInternal
 
+    struct PreparedXccyInstruments_::CompiledState_ {
+        std::optional<TypedBlockStorage_<double>> domesticDouble_;
+        std::optional<TypedBlockStorage_<double>> foreignDouble_;
+        Vector_<XccyGaussianMomentProgram_> gaussianPrograms_;
+        std::once_flag once_;
+        std::optional<CompiledResidualKernel_> kernel_;
+        std::vector<XccyInstrumentInternal::XccyAnnuityGuard_> guards_;
+
+        const CompiledResidualKernel_* Ensure(const XccyInstrumentCalibrationSpec_& spec,
+                                              const CurveDefinition_& definition,
+                                              const Vector_<PreparedCalibrationInstrument_>& plans,
+                                              const Vector_<>& probe) {
+            if (!AAD::CaptureEngine().jit_ || !AAD::Jit::Available() ||
+                !std::all_of(probe.begin(), probe.end(), [](double v) { return std::isfinite(v) && std::abs(v) <= 300.0; }))
+                return nullptr;
+            std::call_once(once_, [&]() {
+                guards_ = XccyInstrumentInternal::BuildXccyAnnuityGuards(plans);
+                const auto* programs = gaussianPrograms_.empty() ? nullptr : &gaussianPrograms_;
+                kernel_ = CompiledResidualKernel_::TryCompileWithExtras(probe, plans.size(), [&](const Vector_<AAD::Jit::RecordNumber_>& active) {
+                    Vector_<AAD::Jit::RecordNumber_> annuities;
+                    auto outputs = XccyInstrumentInternal::Measures<AAD::Jit::RecordNumber_>(
+                        spec, definition, plans, active, nullptr, nullptr, nullptr, programs, &annuities);
+                    for (const auto& a : annuities)
+                        outputs.push_back(a);
+                    return outputs;
+                });
+            });
+            return kernel_ ? &*kernel_ : nullptr;
+        }
+        bool EvalMeasures(const XccyInstrumentCalibrationSpec_& spec,
+                          const CurveDefinition_& definition,
+                          const Vector_<PreparedCalibrationInstrument_>& plans,
+                          const Vector_<>& parameters,
+                          Vector_<>* out,
+                          std::shared_ptr<Tape::DiscountCurve_<double>>* candidate = nullptr) {
+            if (const auto* kernel = Ensure(spec, definition, plans, parameters)) {
+                Vector_<> extras;
+                if (kernel->TryEvalResiduals(parameters, out, &extras) && XccyInstrumentInternal::CheckXccyAnnuityGuards(extras, guards_))
+                    return true;
+            }
+            const auto* domestic = domesticDouble_ ? &*domesticDouble_ : nullptr;
+            const auto* foreign = foreignDouble_ ? &*foreignDouble_ : nullptr;
+            const auto* programs = gaussianPrograms_.empty() ? nullptr : &gaussianPrograms_;
+            auto* basisOut = spec.gaussianDynamics_ ? nullptr : candidate;
+            *out = XccyInstrumentInternal::Measures<double>(spec, definition, plans, parameters, basisOut, domestic, foreign, programs);
+            return false;
+        }
+
+        Matrix_<> EvalJacobian(const XccyInstrumentCalibrationSpec_& spec,
+                               const CurveDefinition_& definition,
+                               const Vector_<PreparedCalibrationInstrument_>& plans,
+                               const Vector_<>& parameters,
+                               const CurveInstrumentCalibrationOptions_& options) {
+            if (options.jacobianMode_ != CalibrationDerivative_::Value_::FiniteDifference && !AAD::HasCallerRecording()) {
+                if (const auto* kernel = Ensure(spec, definition, plans, parameters)) {
+                    Matrix_<> jac;
+                    Vector_<> extras;
+                    if (kernel->TryEvalJacobianMatrix(parameters, &jac, &extras) && XccyInstrumentInternal::CheckXccyAnnuityGuards(extras, guards_))
+                        return jac;
+                }
+            }
+            return XccyInstrumentInternal::NativeJacobian(spec, definition, plans, parameters, options);
+        }
+    };
+
     PreparedXccyInstruments_::PreparedXccyInstruments_(const XccyInstrumentCalibrationSpec_& spec, const CurveInstrumentCalibrationOptions_& options)
-        : spec_(spec), options_(options), axes_(BuildCalibrationObservationAxes(spec.observations_)) {
+        : spec_(spec), options_(options), axes_(BuildCalibrationObservationAxes(spec.observations_)),
+          compiled_(std::make_shared<CompiledState_>()) {
         using namespace XccyInstrumentInternal;
         try {
             Validate(spec_, options_);
@@ -834,6 +949,14 @@ namespace Dal {
                 }
             }
             frozenSpec_ = std::make_shared<const XccyInstrumentCalibrationSpec_>(spec_);
+            if (spec_.gaussianDynamics_) {
+                compiled_->gaussianPrograms_.reserve(plans_.size());
+                for (const auto& plan : plans_)
+                    compiled_->gaussianPrograms_.push_back(LowerXccyGaussianMoments(plan));
+            } else {
+                compiled_->domesticDouble_.emplace(Background<double>(*spec_.domesticCurveBlock_));
+                compiled_->foreignDouble_.emplace(Background<double>(*spec_.foreignCurveBlock_));
+            }
             auto identity =
                 Obj({{"adapter", Str("dal.staged-xccy-instruments/1")},
                      {"domestic", BackgroundIdentity(*spec_.domesticCurveBlock_)},
@@ -908,7 +1031,7 @@ namespace Dal {
         using namespace XccyInstrumentInternal;
         Vector_<> measures;
         try {
-            measures = Measures(spec_, definition_, plans_, parameters);
+            compiled_->EvalMeasures(spec_, definition_, plans_, parameters, &measures);
             return CalculateResiduals(axes_, measures).raw_;
         } catch (const CalibrationError_& error) {
             auto result = Describe();
@@ -929,7 +1052,7 @@ namespace Dal {
         auto result = Describe();
         try {
             std::shared_ptr<Tape::DiscountCurve_<double>> candidate;
-            result.modelMeasures_ = Measures(spec_, definition_, plans_, parameters, spec_.gaussianDynamics_ ? nullptr : &candidate);
+            compiled_->EvalMeasures(spec_, definition_, plans_, parameters, &result.modelMeasures_, &candidate);
             ApplyResiduals(&result);
             result.parameters_ = parameters;
             result.curve_ = candidate ? Handle_<DiscountCurve_>(std::move(candidate))
@@ -941,7 +1064,7 @@ namespace Dal {
             if (derivatives) {
                 const bool aad = options_.jacobianMode_ != CalibrationDerivative_::Value_::FiniteDifference;
                 result.derivativeMethod_ = aad ? CalibrationDerivative_::Value_::AAD : CalibrationDerivative_::Value_::FiniteDifference;
-                auto jacobian = NativeJacobian(spec_, definition_, plans_, parameters, options_);
+                auto jacobian = compiled_->EvalJacobian(spec_, definition_, plans_, parameters, options_);
                 RequireFiniteValues(jacobian, "raw XCCY Jacobian");
                 result.quoteJacobian_ = std::move(jacobian);
             }
@@ -961,6 +1084,15 @@ namespace Dal {
     std::unique_ptr<Underdetermined::Jacobian_> PreparedXccyInstruments_::Jacobian(const Vector_<>& parameters) const {
         if (options_.jacobianMode_ == CalibrationDerivative_::Value_::FiniteDifference)
             return nullptr;
+        if (!AAD::HasCallerRecording()) {
+            if (const auto* kernel = compiled_->Ensure(spec_, definition_, plans_, parameters)) {
+                Matrix_<> jac;
+                Vector_<> extras;
+                if (kernel->TryEvalJacobianMatrix(parameters, &jac, &extras) &&
+                    XccyInstrumentInternal::CheckXccyAnnuityGuards(extras, compiled_->guards_))
+                    return std::make_unique<XCurveJacobian_>(std::move(jac));
+            }
+        }
         return std::make_unique<XCurveJacobian_>(XccyInstrumentInternal::NativeJacobian(spec_, definition_, plans_, parameters, options_));
     }
 

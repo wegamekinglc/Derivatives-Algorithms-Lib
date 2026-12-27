@@ -38,6 +38,8 @@ namespace Dal {
         CalibrationObservationAxes_ axes_;
         Vector_<PreparedCalibrationInstrument_> plans_;
         std::shared_ptr<const XccyInstrumentCalibrationSpec_> frozenSpec_;
+        struct CompiledState_;
+        std::shared_ptr<CompiledState_> compiled_;
         String_ planIdentity_;
 
     public:

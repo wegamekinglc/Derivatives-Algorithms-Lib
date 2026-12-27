@@ -78,7 +78,7 @@ namespace Dal::CurveScriptInternal {
         Require(valid, "CalibrationNumericalFailure", source, expected);
     }
     template <class T_> T_ CheckedGrowth(const T_& value, const CalibrationDiagnostic_& source, CalibrationStage_ stage) {
-        if (!(std::isfinite(static_cast<double>(value)) && static_cast<double>(value) > 0.)) {
+        if (!(std::isfinite(Dal::Value(value)) && Dal::Value(value) > 0.)) {
             auto diagnostic = source;
             diagnostic.stage_ = stage;
             RequireNumerical(false, diagnostic, "finite positive overnight factor and cumulative product");
@@ -95,7 +95,7 @@ namespace Dal::CurveScriptInternal {
             return CheckedGrowth<T_>(left * right, source, stage);
         if (operation == 's') {
             const T_ value = left + right;
-            CheckedGrowth(std::exp(static_cast<double>(value)), source, stage);
+            CheckedGrowth(std::exp(Dal::Value(value)), source, stage);
             return value;
         }
         if (operation == 'e')
@@ -103,7 +103,7 @@ namespace Dal::CurveScriptInternal {
         if (operation == '*')
             return left * right;
         if (operation == '/') {
-            RequireNumerical(static_cast<double>(right) != 0., source, "nonzero coupon denominator");
+            RequireNumerical(Dal::Value(right) != 0., source, "nonzero coupon denominator");
             return left / right;
         }
         const double sign = operation == '+' ? 1. : -1.;
@@ -127,7 +127,7 @@ namespace Dal::CurveScriptInternal {
     template <class T_, class F_>
     T_ ForwardRate(const CalibrationCurveInstruction_& instruction, const F_& fixing, const CalibrationDiagnostic_& source) {
         const T_ discount = fixing(instruction.left_);
-        RequireNumerical(static_cast<double>(discount) != 0., source, "nonzero coupon denominator");
+        RequireNumerical(Dal::Value(discount) != 0., source, "nonzero coupon denominator");
         RequireNumerical(instruction.value_ != 0., source, "nonzero coupon denominator");
         return (T_(1.) / discount - T_(1.)) / instruction.value_;
     }
@@ -141,7 +141,7 @@ namespace Dal::CurveScriptInternal {
             return CheckedGrowth<T_>(T_(1.) + instruction.value_ * fixing(instruction.left_), source, stage);
         if (instruction.operation_ == 'l') {
             const T_ increment = instruction.value_ * fixing(instruction.left_);
-            CheckedGrowth(1. + static_cast<double>(increment), source, stage);
+            CheckedGrowth(1. + Dal::Value(increment), source, stage);
             return CompoundedOisInternal::LogOnePlus(increment);
         }
         if (instruction.operation_ == 'f')
@@ -199,7 +199,7 @@ namespace Dal::CurveScriptInternal {
             values.Push(value);
         }
         const auto result = values.Back();
-        RequireNumerical(std::isfinite(static_cast<double>(result.a_)) && std::isfinite(static_cast<double>(result.b_)), source,
+        RequireNumerical(std::isfinite(Dal::Value(result.a_)) && std::isfinite(Dal::Value(result.b_)), source,
                          "finite independent cashflow coefficients");
         return result;
     }
@@ -229,7 +229,7 @@ namespace Dal::CurveScriptInternal {
             values.Push(value);
         }
         const auto result = values.Back();
-        RequireNumerical(std::isfinite(static_cast<double>(result)), source, "finite independent cashflow coefficient");
+        RequireNumerical(std::isfinite(Dal::Value(result)), source, "finite independent cashflow coefficient");
         return result;
     }
     template <class T_, class F_>
