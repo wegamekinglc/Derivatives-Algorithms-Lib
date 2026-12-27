@@ -470,7 +470,9 @@ namespace {
         std::cout
             << "{\"record\":\"request\",\"sample\":" << sample << ",\"scenario\":" << std::quoted(options.scenario_)
             << ",\"mode\":" << std::quoted(options.mode_) << ",\"engine\":" << std::quoted(options.engine_)
-            << ",\"measurement\":" << std::quoted(options.measurement_) << ",\"outputs\":" << options.outputs_
+            << ",\"aad_engine\":" << std::quoted(scriptCase.prepared_.front().Simulation().aadEngine_.c_str())
+            << ",\"jit_available\":" << (Script::JitAvailable() ? "true" : "false") << ",\"measurement\":" << std::quoted(options.measurement_)
+            << ",\"outputs\":" << options.outputs_
             << ",\"output_strategy\":\"sequential_single_output\",\"channel_width\":" << (options.Aad() ? 1 : 0)
             << ",\"paths_per_output\":" << options.paths_ << ",\"parameters\":" << scriptCase.parameters_
             << ",\"active_parameters\":" << (options.Aad() ? scriptCase.parameters_ : 0) << ",\"events\":" << scriptCase.events_
@@ -511,7 +513,11 @@ namespace {
             std::cout << "],\"risks\":[";
             if (options.Aad())
                 PrintNumbers(result.risks_);
-            std::cout << "]}\n";
+            std::cout << ']';
+            if (options.measurement_ != "structure")
+                std::cout << ",\"backend\":" << std::quoted(result.aad_.Backend().c_str())
+                          << ",\"fallback\":" << std::quoted(result.aad_.fallback_.c_str());
+            std::cout << "}\n";
         }
     }
 
