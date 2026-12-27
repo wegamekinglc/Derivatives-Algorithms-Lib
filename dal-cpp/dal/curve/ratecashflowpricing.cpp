@@ -11,6 +11,8 @@
 #include <set>
 #include <type_traits>
 #include <typeinfo>
+#include <unordered_map>
+#include <vector>
 
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveparameterization.hpp>
@@ -1141,6 +1143,335 @@ namespace Dal {
             });
         }
 
+        struct DfQueryRecord_ {
+            AAD::Number_ node_;
+            double dfVal_ = 0.0;
+            Date_ from_;
+            Date_ to_;
+        };
+
+        struct DfAdjointWeight_ {
+            Date_ from_;
+            Date_ to_;
+            double weight_ = 0.0;
+        };
+
+        class AdjointProxyCurve_ final : public Tape::DiscountCurve_<AAD::Number_> {
+            const Dal::DiscountCurve_* backing_;
+            std::vector<DfQueryRecord_>* queries_;
+
+        public:
+            AdjointProxyCurve_(const Dal::DiscountCurve_* backing, std::vector<DfQueryRecord_>* queries)
+                : Tape::DiscountCurve_<AAD::Number_>(backing->Name(), backing->ccy_.String()), backing_(backing), queries_(queries) {}
+
+            AAD::Number_ operator()(const Date_& from, const Date_& to) const override {
+                const double df = (*backing_)(from, to);
+                if (from == to)
+                    return AAD::Number_(df);
+                AAD::Number_ node(df);
+                AAD::PutOnTape(node);
+                queries_->push_back({node, df, from, to});
+                return node;
+            }
+
+            void Poll(Vector_<const YCComponent_*>* all) const override { backing_->Poll(all); }
+            void Poll(std::map<const YCComponent_*, Handle_<YCComponent_>>* all) const override { backing_->Poll(all); }
+            [[nodiscard]] std::unique_ptr<YCComponent_> Clone(const String_& newName, const substitutions_t& baseChanges) const override {
+                return backing_->Clone(newName, baseChanges);
+            }
+            void Write(Archive::Store_& dst) const override { backing_->Write(dst); }
+        };
+
+        class CurveLogDfAdjoint_ {
+            enum class Kind_ { PWC, LOG_LINEAR, CACHED_TAPE };
+            const NodeSensitivityPreparation_* prep_ = nullptr;
+            Kind_ kind_ = Kind_::CACHED_TAPE;
+            Vector_<Date_> pwcKnots_;
+            Vector_<> pwcDt_;
+            Date_ logDfAnchor_;
+            DayBasis_ logDfDayCount_;
+            Vector_<> logDfYf_;
+            std::unordered_map<uint64_t, Vector_<>> pairSens_;
+
+            static uint64_t PairKey(const Date_& from, const Date_& to) noexcept {
+                return (static_cast<uint64_t>(static_cast<uint32_t>(Date::ToExcel(from))) << 32) | static_cast<uint32_t>(Date::ToExcel(to));
+            }
+
+            void AddPwcIntegralTo(const Date_& date, double coeff, Vector_<>* grad) const {
+                const int n = static_cast<int>(pwcKnots_.size());
+                const int iGE = static_cast<int>(LowerBound(pwcKnots_, date) - pwcKnots_.begin());
+                if (iGE <= 0) {
+                    (*grad)[0] += coeff * (-static_cast<double>(pwcKnots_.front() - date) / DAYS_PER_YEAR);
+                    return;
+                }
+                if (iGE < n && pwcKnots_[iGE] == date) {
+                    for (int j = 0; j < iGE; ++j)
+                        (*grad)[j] += coeff * pwcDt_[j];
+                    return;
+                }
+                const int iLT = iGE - 1;
+                for (int j = 0; j < iLT; ++j)
+                    (*grad)[j] += coeff * pwcDt_[j];
+                (*grad)[iLT] += coeff * (static_cast<double>(date - pwcKnots_[iLT]) / DAYS_PER_YEAR);
+            }
+
+            void AddLogLinearExtrapolated(double y, double w, Vector_<>* grad) const {
+                const int n = static_cast<int>(logDfYf_.size());
+                const double excess = (y - logDfYf_[n - 1]) / (logDfYf_[n - 1] - logDfYf_[n - 2]);
+                if (n >= 3)
+                    (*grad)[n - 3] += w * (-excess);
+                (*grad)[n - 2] += w * (1.0 + excess);
+            }
+
+            void AddLogLinearAt(const Date_& date, double w, Vector_<>* grad) const {
+                if (date == logDfAnchor_)
+                    return;
+                const double y = logDfDayCount_(logDfAnchor_, date, nullptr);
+                if (y > logDfYf_.back()) {
+                    AddLogLinearExtrapolated(y, w, grad);
+                    return;
+                }
+                const auto it = std::lower_bound(logDfYf_.begin(), logDfYf_.end(), y);
+                if (it == logDfYf_.begin())
+                    return;
+                const int hi = static_cast<int>(it - logDfYf_.begin());
+                if (*it == y) {
+                    (*grad)[hi - 1] += w;
+                    return;
+                }
+                const int lo = hi - 1;
+                const double t = (y - logDfYf_[lo]) / (logDfYf_[hi] - logDfYf_[lo]);
+                if (lo >= 1)
+                    (*grad)[lo - 1] += w * (1.0 - t);
+                (*grad)[hi - 1] += w * t;
+            }
+
+            const Vector_<>& CachedPairSens(const Date_& from, const Date_& to) {
+                const uint64_t key = PairKey(from, to);
+                if (const auto found = pairSens_.find(key); found != pairSens_.end())
+                    return found->second;
+                Vector_<> sens(prep_->expectedParameterCount_, 0.0);
+                if (from != to) {
+                    TapeGuard_ guard(AAD::Tape());
+                    Vector_<AAD::Number_> params = RegisterCurveParameters(prep_->passiveParameters_);
+                    AAD::NewRecording(*AAD::Tape());
+                    const auto selfCurve = BuildDiscountCurveUniqueT<AAD::Number_>(prep_->definition_, params, Handle_<DiscountCurve_>());
+                    AAD::Number_ df = (*selfCurve)(from, to);
+                    const double dfVal = AAD::Value(df);
+                    if (!df.IsPassive() && std::isfinite(dfVal) && dfVal > 0.0) {
+                        AAD::Adjoint(df) = 1.0 / dfVal;
+                        AAD::PropagateToStart(*AAD::Tape());
+                        for (int i = 0; i < prep_->expectedParameterCount_; ++i)
+                            sens[i] = AAD::AdjointValue(params[i]);
+                    }
+                    guard.Close();
+                }
+                return pairSens_.emplace(key, std::move(sens)).first->second;
+            }
+
+        public:
+            CurveLogDfAdjoint_(const DiscountCurve_* target, const NodeSensitivityPreparation_* prep) : prep_(prep) {
+                if (const auto* pwc = dynamic_cast<const Tape::DiscountPWC_<double>*>(target)) {
+                    kind_ = Kind_::PWC;
+                    pwcKnots_ = pwc->KnotDates();
+                    const int n = static_cast<int>(pwcKnots_.size());
+                    pwcDt_.Resize(n > 1 ? n - 1 : 0);
+                    for (int j = 0; j + 1 < n; ++j)
+                        pwcDt_[j] = static_cast<double>(pwcKnots_[j + 1] - pwcKnots_[j]) / DAYS_PER_YEAR;
+                    return;
+                }
+                if (const auto* logDf = dynamic_cast<const Tape::DiscountLogDF_<double>*>(target);
+                    logDf && logDf->Scheme() == LogDfScheme_::Value_::LOG_LINEAR) {
+                    kind_ = Kind_::LOG_LINEAR;
+                    const auto& dates = logDf->NodeDates();
+                    logDfAnchor_ = dates.front();
+                    logDfDayCount_ = logDf->DayCount();
+                    logDfYf_.Resize(dates.size());
+                    for (int i = 0; i < static_cast<int>(dates.size()); ++i)
+                        logDfYf_[i] = logDfDayCount_(logDfAnchor_, dates[i], nullptr);
+                }
+            }
+
+            void AddLogDfAdjoint(const Date_& from, const Date_& to, double w, Vector_<>* grad) {
+                if (w == 0.0 || from == to)
+                    return;
+                if (kind_ == Kind_::PWC) {
+                    AddPwcIntegralTo(to, -w, grad);
+                    AddPwcIntegralTo(from, w, grad);
+                    return;
+                }
+                if (kind_ == Kind_::LOG_LINEAR) {
+                    AddLogLinearAt(to, w, grad);
+                    AddLogLinearAt(from, -w, grad);
+                    return;
+                }
+                const auto& sens = CachedPairSens(from, to);
+                for (int i = 0; i < static_cast<int>(sens.size()); ++i)
+                    (*grad)[i] += w * sens[i];
+            }
+        };
+
+        bool CanUseProxySweep() {
+            return RateCashflowPricingInternal::g_nodeSensitivityTapeSizeSink.load(std::memory_order_relaxed) == nullptr &&
+                   RateCashflowPricingInternal::g_jointNodeSensitivityRecordedPvHook.load(std::memory_order_relaxed) == nullptr;
+        }
+
+        double AccumulateIrsFixedLeg(const RateTradeDefinition_& trade,
+                                     const FixedFloatTradeTerms_& terms,
+                                     const RatePricingMarket_& market,
+                                     const DiscountCurve_& discCurve,
+                                     bool discActive,
+                                     RequestCashflows_* cashflows,
+                                     CurveLogDfAdjoint_* targetSens,
+                                     Vector_<>* grad) {
+            const double sign = terms.payFixed_ ? -1.0 : 1.0;
+            const Date_ valDate = market.valuationTime_.Date();
+            double pv = 0.0;
+            for (const auto& period : cashflows->Leg(trade, terms.fixedLeg_, 0, Holidays::None())) {
+                const double df = Tape::DiscountFromValuation(discCurve, market.valuationTime_, period.schedule_.paymentDate_,
+                                                              "Rate pricing requires positive finite discount factors");
+                if (df == 0.0)
+                    continue;
+                const double cf = sign * terms.notional_ * terms.contractRate_ * period.accrual_.dcf_ * df;
+                pv += cf;
+                if (discActive && period.schedule_.paymentDate_ != valDate)
+                    targetSens->AddLogDfAdjoint(valDate, period.schedule_.paymentDate_, cf, grad);
+            }
+            return pv;
+        }
+
+        std::optional<double> TryHistoricalIrsFixing(const SchedulePeriod_& sched,
+                                                     const FixedFloatTradeTerms_& terms,
+                                                     const RatePricingMarket_& market) {
+            REQUIRE(ValidFixingIdentity(terms.fixingIdentity_), "Floating rate pricing requires an explicit valid fixing identity");
+            const DateTime_ fixingTime = FixingDateTime(sched.fixingDate_, terms.fixingIdentity_);
+            if (fixingTime > market.valuationTime_)
+                return std::nullopt;
+            const auto supplied = market.fixings_ ? market.fixings_->Find(terms.fixingIdentity_.indexName_, fixingTime) : std::optional<double>();
+            if (fixingTime == market.valuationTime_ && !supplied)
+                return std::nullopt;
+            REQUIRE(supplied.has_value() && std::isfinite(*supplied), "Historical rate fixing must be finite");
+            return *supplied;
+        }
+
+        double ResolveIrsPeriodRate(const CouponPeriod_& period,
+                                    const FixedFloatTradeTerms_& terms,
+                                    const RatePricingMarket_& market,
+                                    const DiscountCurve_& fwdCurve,
+                                    double sign,
+                                    double df,
+                                    bool fwdActive,
+                                    CurveLogDfAdjoint_* targetSens,
+                                    Vector_<>* grad) {
+            const auto& sched = period.schedule_;
+            if (const auto fixed = TryHistoricalIrsFixing(sched, terms, market))
+                return *fixed;
+            const double accrual = terms.floatIndex_.dayBasis_(sched.accrualStart_, sched.accrualEnd_, sched.dayCountContext_.get());
+            const double fwdDf = fwdCurve(sched.accrualStart_, sched.accrualEnd_);
+            REQUIRE(std::isfinite(accrual) && accrual > 0.0 && std::isfinite(fwdDf) && fwdDf > 0.0,
+                    "Floating rate pricing requires positive finite accrual and forecast discount factor");
+            if (fwdActive && sched.accrualStart_ != sched.accrualEnd_)
+                targetSens->AddLogDfAdjoint(sched.accrualStart_, sched.accrualEnd_,
+                                            -sign * terms.notional_ * period.accrual_.dcf_ * df / (accrual * fwdDf), grad);
+            return (1.0 / fwdDf - 1.0) / accrual;
+        }
+
+        double AccumulateIrsFloatLeg(const RateTradeDefinition_& trade,
+                                     const FixedFloatTradeTerms_& terms,
+                                     const RatePricingMarket_& market,
+                                     const DiscountCurve_& discCurve,
+                                     const DiscountCurve_& fwdCurve,
+                                     bool discActive,
+                                     bool fwdActive,
+                                     RequestCashflows_* cashflows,
+                                     CurveLogDfAdjoint_* targetSens,
+                                     Vector_<>* grad) {
+            const double sign = terms.payFixed_ ? 1.0 : -1.0;
+            const Date_ valDate = market.valuationTime_.Date();
+            double pv = 0.0;
+            for (const auto& period : cashflows->Leg(trade, terms.floatLeg_, terms.floatIndex_.fixingLag_, terms.floatIndex_.fixingHolidays_)) {
+                const double df = Tape::DiscountFromValuation(discCurve, market.valuationTime_, period.schedule_.paymentDate_,
+                                                              "Rate pricing requires positive finite discount factors");
+                if (df == 0.0)
+                    continue;
+                const double rate = ResolveIrsPeriodRate(period, terms, market, fwdCurve, sign, df, fwdActive, targetSens, grad);
+                const double cf = sign * terms.notional_ * rate * period.accrual_.dcf_ * df;
+                pv += cf;
+                if (discActive && period.schedule_.paymentDate_ != valDate)
+                    targetSens->AddLogDfAdjoint(valDate, period.schedule_.paymentDate_, cf, grad);
+            }
+            return pv;
+        }
+
+        RateTradeNodeSensitivityResult_ RunDirectIrsSensitivity(const RateTradeDefinition_& trade,
+                                                                const IrsTradeTerms_& irs,
+                                                                const RatePricingMarket_& market,
+                                                                const DiscountCurve_* targetCurve,
+                                                                const String_* componentKey,
+                                                                const NodeSensitivityPreparation_& targetPrep,
+                                                                RequestCashflows_* cashflows,
+                                                                CurveLogDfAdjoint_* targetSens) {
+            using namespace RateCashflowPricingInternal;
+            ++g_nodeSensitivitySweepCount;
+            try {
+                const auto& terms = irs.value_;
+                REQUIRE(std::isfinite(terms.notional_) && terms.notional_ > 0.0, "Swap notional must be positive and finite");
+                REQUIRE(std::isfinite(terms.contractRate_), "Swap contract rate must be finite");
+                const auto discIt = market.curveComponents_.find(terms.discountComponentKey_);
+                const auto fwdIt = market.curveComponents_.find(terms.forecastComponentKey_);
+                REQUIRE(discIt != market.curveComponents_.end() && discIt->second && fwdIt != market.curveComponents_.end() && fwdIt->second,
+                        "Rate pricing market is missing curve component");
+                const DiscountCurve_* discCurve = discIt->second.get();
+                const DiscountCurve_* fwdCurve = fwdIt->second.get();
+                const bool discActive = componentKey ? (terms.discountComponentKey_ == *componentKey) : CurveDependsOn(discCurve, targetCurve);
+                const bool fwdActive = componentKey ? (terms.forecastComponentKey_ == *componentKey) : CurveDependsOn(fwdCurve, targetCurve);
+                Vector_<> grad(targetPrep.expectedParameterCount_, 0.0);
+                double pv = AccumulateIrsFixedLeg(trade, terms, market, *discCurve, discActive, cashflows, targetSens, &grad);
+                pv += AccumulateIrsFloatLeg(trade, terms, market, *discCurve, *fwdCurve, discActive, fwdActive, cashflows, targetSens, &grad);
+                return FinalizeNodeSensitivityCandidate({pv, std::move(grad)}, targetPrep.expectedParameterCount_);
+            } catch (const std::exception&) {
+                return NodeSensitivityFailure("AAD_EVALUATION_FAILED");
+            }
+        }
+
+        template <class EvalFn_>
+        RateTradeNodeSensitivityResult_ RunProxySensitivityStage(int expectedParameterCount,
+                                                                 std::vector<DfQueryRecord_>* queries,
+                                                                 std::vector<DfAdjointWeight_>* weights,
+                                                                 CurveLogDfAdjoint_* targetSens,
+                                                                 EvalFn_&& evaluate) {
+            using namespace RateCashflowPricingInternal;
+            ++g_nodeSensitivitySweepCount;
+            try {
+                double pvVal = 0.0;
+                queries->clear();
+                weights->clear();
+                {
+                    TapeGuard_ guard(AAD::Tape());
+                    AAD::NewRecording(*AAD::Tape());
+                    AAD::Number_ pv = std::forward<EvalFn_>(evaluate)();
+                    pvVal = AAD::Value(pv);
+                    if (!pv.IsPassive()) {
+                        AAD::Adjoint(pv) = 1.0;
+                        AAD::PropagateToStart(*AAD::Tape());
+                        weights->reserve(queries->size());
+                        for (const auto& q : *queries) {
+                            const double adj = AAD::AdjointValue(q.node_);
+                            if (adj != 0.0)
+                                weights->push_back({q.from_, q.to_, adj * q.dfVal_});
+                        }
+                    }
+                    guard.Close();
+                }
+                Vector_<> grad(expectedParameterCount, 0.0);
+                for (const auto& w : *weights)
+                    targetSens->AddLogDfAdjoint(w.from_, w.to_, w.weight_, &grad);
+                return FinalizeNodeSensitivityCandidate({pvVal, std::move(grad)}, expectedParameterCount);
+            } catch (const std::exception&) {
+                return NodeSensitivityFailure("AAD_EVALUATION_FAILED");
+            }
+        }
+
         // The six-gate sweep engine shared by the single-trade entry point and the batch: per-key
         // classification gates and per-curve preparations are memoized across every cell of one
         // sweeper instance, and per-trade passive validation is memoized per trade object, so a
@@ -1323,6 +1654,20 @@ namespace Dal {
                 return {};
             }
 
+            RateTradeNodeSensitivityResult_ DispatchJointStage(const RateTradeDefinition_& trade,
+                                                               const DiscountCurve_* target,
+                                                               const JointNodePreparations_& preparations,
+                                                               const XccyNodeSensitivityHoist_* hoist) {
+                if (!CanUseProxySweep())
+                    return RunJointNodeSensitivityStage(trade, market_, target, preparations, hoist, hoist ? nullptr : CashflowsFor(trade));
+                const auto* targetPrep = preparations.at(target);
+                CurveLogDfAdjoint_* sens = LogDfAdjointFor(target, *targetPrep);
+                if (!hoist)
+                    if (const auto* irs = std::get_if<IrsTradeTerms_>(&trade.terms_))
+                        return RunDirectIrsSensitivity(trade, *irs, market_, target, nullptr, *targetPrep, CashflowsFor(trade), sens);
+                return SweepJointProxy(trade, target, *targetPrep, preparations, hoist, sens);
+            }
+
             RateTradeNodeSensitivityResult_
             SweepJoint(const RateTradeDefinition_& trade, const String_& key, const XccyNodeSensitivityHoist_* hoist = nullptr) {
                 const auto& closure = JointClosureFor(trade);
@@ -1337,7 +1682,42 @@ namespace Dal {
                 const auto preparations = JointPreparations(closure, target, hoist != nullptr);
                 if (!preparations.count(target))
                     return RateCashflowPricingInternal::NodeSensitivityFailure("AAD_EVALUATION_FAILED");
-                return RunJointNodeSensitivityStage(trade, market_, target, preparations, hoist, hoist ? nullptr : CashflowsFor(trade));
+                return DispatchJointStage(trade, target, preparations, hoist);
+            }
+
+            RateTradeNodeSensitivityResult_ SweepJointProxy(const RateTradeDefinition_& trade,
+                                                            const DiscountCurve_* target,
+                                                            const NodeSensitivityPreparation_& targetPrep,
+                                                            const JointNodePreparations_& preparations,
+                                                            const XccyNodeSensitivityHoist_* hoist,
+                                                            CurveLogDfAdjoint_* sens) {
+                return RunProxySensitivityStage(targetPrep.expectedParameterCount_, &proxyQueries_, &proxyWeights_, sens, [&]() -> AAD::Number_ {
+                    ActiveCurveMap_ active;
+                    for (const auto& [curve, preparation] : preparations) {
+                        static_cast<void>(preparation);
+                        if (CurveDependsOn(curve, target))
+                            active.emplace(curve, std::make_shared<AdjointProxyCurve_>(curve, &proxyQueries_));
+                        else
+                            active.emplace(curve, PassiveAadCurveFor(curve));
+                    }
+                    if (const auto* terms = std::get_if<XccyTradeTerms_>(&trade.terms_)) {
+                        REQUIRE(hoist && market_.xccyMarket_, "Joint quote risk requires prepared XCCY pricing");
+                        if (hoist->expired_)
+                            return AAD::Number_(0.0);
+                        XccyActiveAssembly_ assembly;
+                        assembly.active_ = std::move(active);
+                        for (const auto* curve : hoist->consumed_.curves_)
+                            if (!assembly.active_.count(curve))
+                                assembly.active_.emplace(curve, PassiveAadCurveFor(curve));
+                        FillXccyActiveView(*terms, market_, *market_.xccyMarket_, &assembly);
+                        return terms->positionCount_ * PriceXccyContract(*hoist->plan_, assembly.view_, XccyFixings(market_, *market_.xccyMarket_),
+                                                                         terms->contractSpread_, terms->spreadOnForeignLeg_,
+                                                                         terms->receiveNonSpreadPaySpread_);
+                    }
+                    RatePricingTradeResult_ diagnostics;
+                    const RateMarketView_<AAD::Number_> view{&market_, nullptr, nullptr, &active};
+                    return Price(trade, view, &diagnostics, CashflowsFor(trade));
+                });
             }
 
             RateTradeNodeSensitivityResult_
@@ -1359,6 +1739,18 @@ namespace Dal {
                 const NodeSensitivityPreparation_* target = PreparationForKey(componentKey);
                 if (!target)
                     return NodeSensitivityFailure("AAD_EVALUATION_FAILED");
+                if (CanUseProxySweep()) {
+                    const DiscountCurve_* targetCurve = GateForKey(componentKey).curve_;
+                    CurveLogDfAdjoint_* sens = LogDfAdjointFor(targetCurve, *target);
+                    if (const auto* irs = std::get_if<IrsTradeTerms_>(&trade.terms_))
+                        return RunDirectIrsSensitivity(trade, *irs, market_, targetCurve, &componentKey, *target, CashflowsFor(trade), sens);
+                    return RunProxySensitivityStage(target->expectedParameterCount_, &proxyQueries_, &proxyWeights_, sens, [&]() {
+                        AdjointProxyCurve_ proxy(targetCurve, &proxyQueries_);
+                        RatePricingTradeResult_ diagnostics;
+                        const RateMarketView_<AAD::Number_> view{&market_, &componentKey, &proxy};
+                        return Price(trade, view, &diagnostics, CashflowsFor(trade));
+                    });
+                }
                 return RunSingleNodeSensitivityStage(trade, market_, componentKey, *target, CashflowsFor(trade));
             }
 
@@ -1416,6 +1808,49 @@ namespace Dal {
                 return hoist.preparationAttempted_ && hoist.preparationOk_ && hoist.plan_;
             }
 
+            RateTradeNodeSensitivityResult_ DispatchXccyStage(const XccyTradeTerms_& terms,
+                                                              const DiscountCurve_* targetCurve,
+                                                              const XccyNodeSensitivityHoist_& hoist) {
+                if (!CanUseProxySweep())
+                    return RunXccyNodeSensitivityStage(terms, market_, targetCurve, hoist);
+                const auto& targetPrep = hoist.prepared_.at(targetCurve);
+                CurveLogDfAdjoint_* sens = LogDfAdjointFor(targetCurve, targetPrep);
+                return RunProxySensitivityStage(targetPrep.expectedParameterCount_, &proxyQueries_, &proxyWeights_, sens, [&]() -> AAD::Number_ {
+                    if (hoist.expired_)
+                        return AAD::Number_(0.0);
+                    XccyActiveAssembly_ assembly;
+                    for (const auto& [curve, preparation] : hoist.prepared_) {
+                        static_cast<void>(preparation);
+                        assembly.active_.emplace(
+                            curve, curve == targetCurve ? std::make_shared<AdjointProxyCurve_>(curve, &proxyQueries_) : PassiveAadCurveFor(curve));
+                    }
+                    FillXccyActiveView(terms, market_, *market_.xccyMarket_, &assembly);
+                    return terms.positionCount_ * PriceXccyContract(*hoist.plan_, assembly.view_, XccyFixings(market_, *market_.xccyMarket_),
+                                                                     terms.contractSpread_, terms.spreadOnForeignLeg_,
+                                                                     terms.receiveNonSpreadPaySpread_);
+                });
+            }
+
+            RateTradeNodeSensitivityResult_
+            SweepXccyGated(const RateTradeDefinition_& trade,
+                           const XccyTradeTerms_& terms,
+                           const String_& componentKey,
+                           bool jointCoordinates,
+                           const XccyNodeSensitivityHoist_& hoist,
+                           const DiscountCurve_* targetCurve) {
+                using namespace RateCashflowPricingInternal;
+                if (jointCoordinates && !hoist.expired_)
+                    return hoist.plan_ ? SweepJoint(trade, componentKey, &hoist) : NodeSensitivityFailure("AAD_EVALUATION_FAILED");
+                if (!XccyPreparationReady(hoist))
+                    return NodeSensitivityFailure("AAD_EVALUATION_FAILED");
+                if (jointCoordinates && !hoist.prepared_.count(targetCurve)) {
+                    const auto* target = PreparationForKey(componentKey);
+                    return target ? RateTradeNodeSensitivityResult_{true, 0.0, Vector_<>(target->expectedParameterCount_, 0.0), String_()}
+                                  : NodeSensitivityFailure("AAD_EVALUATION_FAILED");
+                }
+                return DispatchXccyStage(terms, targetCurve, hoist);
+            }
+
             RateTradeNodeSensitivityResult_
             SweepXccy(const RateTradeDefinition_& trade, const XccyTradeTerms_& terms, const String_& componentKey, bool jointCoordinates) {
                 using namespace RateCashflowPricingInternal;
@@ -1436,16 +1871,19 @@ namespace Dal {
                                                                                                    : "AAD_EVALUATION_FAILED");
                 if (!PassiveOk(trade))
                     return NodeSensitivityFailure("TRADE_VALIDATION_FAILED");
-                if (jointCoordinates && !hoist.expired_)
-                    return hoist.plan_ ? SweepJoint(trade, componentKey, &hoist) : NodeSensitivityFailure("AAD_EVALUATION_FAILED");
-                if (!XccyPreparationReady(hoist))
-                    return NodeSensitivityFailure("AAD_EVALUATION_FAILED");
-                if (jointCoordinates && !hoist.prepared_.count(targetCurve)) {
-                    const auto* target = PreparationForKey(componentKey);
-                    return target ? RateTradeNodeSensitivityResult_{true, 0.0, Vector_<>(target->expectedParameterCount_, 0.0), String_()}
-                                  : NodeSensitivityFailure("AAD_EVALUATION_FAILED");
-                }
-                return RunXccyNodeSensitivityStage(terms, market_, targetCurve, hoist);
+                return SweepXccyGated(trade, terms, componentKey, jointCoordinates, hoist, targetCurve);
+            }
+
+            const std::shared_ptr<Tape::DiscountCurve_<AAD::Number_>>& PassiveAadCurveFor(const DiscountCurve_* curve) {
+                auto [it, inserted] = passiveAadCurves_.try_emplace(curve);
+                if (inserted)
+                    it->second = std::make_shared<Tape::PassiveDiscountCurve_<AAD::Number_>>(*curve);
+                return it->second;
+            }
+
+            CurveLogDfAdjoint_* LogDfAdjointFor(const DiscountCurve_* curve, const NodeSensitivityPreparation_& prep) {
+                auto [it, inserted] = logDfAdjoints_.try_emplace(curve, curve, &prep);
+                return &it->second;
             }
 
             const Vector_<String_>& DependencyKeysFor(const RateTradeDefinition_& trade) {
@@ -1470,6 +1908,10 @@ namespace Dal {
             std::map<const RateTradeDefinition_*, JointCurveClosure_> jointClosures_;
             std::map<const DiscountCurve_*, NodeSensitivityPreparation_> jointPrepared_;
             std::set<const DiscountCurve_*> jointPreparationFailures_;
+            std::map<const DiscountCurve_*, std::shared_ptr<Tape::DiscountCurve_<AAD::Number_>>> passiveAadCurves_;
+            std::map<const DiscountCurve_*, CurveLogDfAdjoint_> logDfAdjoints_;
+            std::vector<DfQueryRecord_> proxyQueries_;
+            std::vector<DfAdjointWeight_> proxyWeights_;
         };
         // #lizard forgives -- one plan builder keeps family-specific cashflow admission atomic.
         RateCashflowPlan_
