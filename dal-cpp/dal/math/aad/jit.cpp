@@ -284,7 +284,32 @@ namespace Dal::AAD::Jit {
                 call(rax);
             }
 
+            static constexpr std::uint8_t FPCLASS_NONFINITE = 0x99U;      // QNaN | +Inf | -Inf | SNaN
+            static constexpr std::uint8_t FPCLASS_NOT_POS_NORMAL = 0xFFU; // anything outside finite positive normal [DBL_MIN, DBL_MAX]
+            static constexpr std::uint8_t FPCLASS_NAN = 0x81U;            // QNaN | SNaN
+            static constexpr std::uint8_t FPCLASS_NEG_FINITE = 0x40U;     // finite negative (< 0, excludes -0.0)
+
+            Xbyak::Address ConstOp(const Xbyak::Label& label) const {
+                if constexpr (AVX512_)
+                    return ptr_b[rip + label];
+                else
+                    return ptr[rip + label];
+            }
+
+            void LoadConst(const VReg& dst, const Xbyak::Label& label) {
+                if constexpr (AVX512_)
+                    vbroadcastsd(dst, ptr[rip + label]);
+                else
+                    vmovapd(dst, ptr[rip + label]);
+            }
+
             void EmitVec(Xbyak::Label* label, std::uint64_t bits) {
+                if constexpr (AVX512_) {
+                    align(8);
+                    L(*label);
+                    dq(bits);
+                    return;
+                }
                 align(static_cast<int>(PACK_BYTES));
                 L(*label);
                 for (size_t i = 0; i < LANES; ++i)
@@ -412,13 +437,14 @@ namespace Dal::AAD::Jit {
             template <class Op2_> void EmitJumpIfNotAllCmp(const VReg& a, const Op2_& b, int pred, const VReg& tmp, const Xbyak::Label& slow) {
                 if constexpr (AVX512_) {
                     vcmppd(k1, a, b, pred);
-                    kmovb(eax, k1);
+                    kortestb(k1, k1);
+                    jnc(slow, T_NEAR);
                 } else {
                     vcmppd(tmp, a, b, pred);
                     vmovmskpd(eax, tmp);
+                    cmp(eax, FULL_MASK);
+                    jne(slow, T_NEAR);
                 }
-                cmp(eax, FULL_MASK);
-                jne(slow, T_NEAR);
             }
 
             // A one-ulp approximation error can flip a hard comparison. Let it call the scalar path directly.
@@ -441,32 +467,32 @@ namespace Dal::AAD::Jit {
                 Xbyak::Label cAbsMask, cMax, cInvLn2, cShift, cLn2Hi, cLn2Lo, cOne;
                 Xbyak::Label c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13;
 
-                vandpd(V(1), V(0), ptr[rip + cAbsMask]);
-                EmitJumpIfNotAllCmp(V(1), ptr[rip + cMax], _CMP_LE_OQ, V(1), slow);
+                vandpd(V(1), V(0), ConstOp(cAbsMask));
+                EmitJumpIfNotAllCmp(V(1), ConstOp(cMax), _CMP_LE_OQ, V(1), slow);
 
-                vmovapd(V(1), ptr[rip + cShift]);
-                vfmadd231pd(V(1), V(0), ptr[rip + cInvLn2]);
+                LoadConst(V(1), cShift);
+                vfmadd231pd(V(1), V(0), ConstOp(cInvLn2));
                 vpsllq(V(5), V(1), 52);
-                vsubpd(V(1), V(1), ptr[rip + cShift]);
-                vfnmadd231pd(V(0), V(1), ptr[rip + cLn2Hi]);
-                vfnmadd231pd(V(0), V(1), ptr[rip + cLn2Lo]);
+                vsubpd(V(1), V(1), ConstOp(cShift));
+                vfnmadd231pd(V(0), V(1), ConstOp(cLn2Hi));
+                vfnmadd231pd(V(0), V(1), ConstOp(cLn2Lo));
 
                 vmulpd(V(1), V(0), V(0));
-                vmovapd(V(2), ptr[rip + c12]);
-                vmovapd(V(3), ptr[rip + c13]);
-                vfmadd213pd(V(2), V(1), ptr[rip + c10]);
-                vfmadd213pd(V(3), V(1), ptr[rip + c11]);
-                vfmadd213pd(V(2), V(1), ptr[rip + c8]);
-                vfmadd213pd(V(3), V(1), ptr[rip + c9]);
-                vfmadd213pd(V(2), V(1), ptr[rip + c6]);
-                vfmadd213pd(V(3), V(1), ptr[rip + c7]);
-                vfmadd213pd(V(2), V(1), ptr[rip + c4]);
-                vfmadd213pd(V(3), V(1), ptr[rip + c5]);
-                vfmadd213pd(V(2), V(1), ptr[rip + c2]);
-                vfmadd213pd(V(3), V(1), ptr[rip + c3]);
+                LoadConst(V(2), c12);
+                LoadConst(V(3), c13);
+                vfmadd213pd(V(2), V(1), ConstOp(c10));
+                vfmadd213pd(V(3), V(1), ConstOp(c11));
+                vfmadd213pd(V(2), V(1), ConstOp(c8));
+                vfmadd213pd(V(3), V(1), ConstOp(c9));
+                vfmadd213pd(V(2), V(1), ConstOp(c6));
+                vfmadd213pd(V(3), V(1), ConstOp(c7));
+                vfmadd213pd(V(2), V(1), ConstOp(c4));
+                vfmadd213pd(V(3), V(1), ConstOp(c5));
+                vfmadd213pd(V(2), V(1), ConstOp(c2));
+                vfmadd213pd(V(3), V(1), ConstOp(c3));
                 vfmadd231pd(V(2), V(3), V(0));
                 vfmadd213pd(V(2), V(1), V(0));
-                vaddpd(V(0), V(2), ptr[rip + cOne]);
+                vaddpd(V(0), V(2), ConstOp(cOne));
                 vmulpd(V(0), V(0), V(5));
                 ret();
 
@@ -509,62 +535,63 @@ namespace Dal::AAD::Jit {
                 Xbyak::Label c3, c5, c7, c9, c11, c13, c15, c17, c19;
 
                 if constexpr (AVX512_) {
-                    vcmppd(k1, V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
-                    vcmppd(k2, V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    kmovb(eax, k1);
+                    vfpclasspd(k1, V(0), FPCLASS_NOT_POS_NORMAL);
+                    kortestb(k1, k1);
+                    jnz(slow, T_NEAR);
                 } else {
                     vcmppd(V(1), V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
                     vcmppd(V(2), V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
                     vandpd(V(1), V(1), V(2));
                     vmovmskpd(eax, V(1));
+                    cmp(eax, FULL_MASK);
+                    jne(slow, T_NEAR);
                 }
-                cmp(eax, FULL_MASK);
-                jne(slow, T_NEAR);
 
-                vpaddq(V(1), V(0), ptr[rip + cAdd]);
+                vpaddq(V(1), V(0), ConstOp(cAdd));
                 vpsrlq(V(5), V(1), 52);
                 if constexpr (AVX512_)
-                    vporq(V(5), V(5), ptr[rip + cTwo52]);
+                    vporq(V(5), V(5), ConstOp(cTwo52));
                 else
                     vpor(V(5), V(5), ptr[rip + cTwo52]);
-                vsubpd(V(5), V(5), ptr[rip + cBiasF]);
+                vsubpd(V(5), V(5), ConstOp(cBiasF));
                 if constexpr (AVX512_)
-                    vpandq(V(1), V(1), ptr[rip + cMantMask]);
+                    vpandq(V(1), V(1), ConstOp(cMantMask));
                 else
                     vpand(V(1), V(1), ptr[rip + cMantMask]);
-                vpaddq(V(1), V(1), ptr[rip + cOffset]);
-                vsubpd(V(2), V(1), ptr[rip + cOne]);
-                vaddpd(V(1), V(1), ptr[rip + cOne]);
+                vpaddq(V(1), V(1), ConstOp(cOffset));
+                vsubpd(V(2), V(1), ConstOp(cOne));
+                vaddpd(V(1), V(1), ConstOp(cOne));
                 vdivpd(V(0), V(2), V(1));
                 vmulpd(V(1), V(0), V(0));
                 vmulpd(V(4), V(1), V(1));
 
-                vmovapd(V(2), ptr[rip + c19]);
-                vmovapd(V(3), ptr[rip + c17]);
-                vfmadd213pd(V(2), V(4), ptr[rip + c15]);
-                vfmadd213pd(V(3), V(4), ptr[rip + c13]);
-                vfmadd213pd(V(2), V(4), ptr[rip + c11]);
-                vfmadd213pd(V(3), V(4), ptr[rip + c9]);
-                vfmadd213pd(V(2), V(4), ptr[rip + c7]);
-                vfmadd213pd(V(3), V(4), ptr[rip + c5]);
-                vfmadd213pd(V(2), V(4), ptr[rip + c3]);
+                LoadConst(V(2), c19);
+                LoadConst(V(3), c17);
+                vfmadd213pd(V(2), V(4), ConstOp(c15));
+                vfmadd213pd(V(3), V(4), ConstOp(c13));
+                vfmadd213pd(V(2), V(4), ConstOp(c11));
+                vfmadd213pd(V(3), V(4), ConstOp(c9));
+                vfmadd213pd(V(2), V(4), ConstOp(c7));
+                vfmadd213pd(V(3), V(4), ConstOp(c5));
+                vfmadd213pd(V(2), V(4), ConstOp(c3));
                 vfmadd231pd(V(2), V(3), V(1));
 
                 vmulpd(V(1), V(0), V(1));
                 vmulpd(V(2), V(1), V(2));
-                vfmadd231pd(V(2), V(5), ptr[rip + cLn2Lo]);
+                vfmadd231pd(V(2), V(5), ConstOp(cLn2Lo));
                 vaddpd(V(0), V(0), V(0));
                 vaddpd(V(0), V(0), V(2));
-                vfmadd231pd(V(0), V(5), ptr[rip + cLn2Hi]);
+                vfmadd231pd(V(0), V(5), ConstOp(cLn2Hi));
                 ret();
 
                 L(slow);
                 libmLogOffset_ = EmitLibmEntry();
                 EmitSlowFallback(Op_::LOG);
 
-                EmitVecDouble(&cDblMin, std::numeric_limits<double>::min());
-                EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
+                if constexpr (!AVX512_) {
+                    EmitVecDouble(&cDblMin, std::numeric_limits<double>::min());
+                    EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
+                }
                 EmitVec(&cAdd, 0x00095f619980c433ULL);
                 EmitVec(&cTwo52, 0x4330000000000000ULL);
                 EmitVecDouble(&cBiasF, 4503599627371519.0);
@@ -597,8 +624,8 @@ namespace Dal::AAD::Jit {
                 Xbyak::Label p0, p1, p2, p3, p4, p5, p6;
                 Xbyak::Label q0, q1, q2, q3, q4, q5, q6, q7;
 
-                vandpd(V(1), V(0), ptr[rip + cAbsMask]);
-                EmitJumpIfNotAllCmp(V(1), ptr[rip + cMax], _CMP_LE_OQ, V(2), slow);
+                vandpd(V(1), V(0), ConstOp(cAbsMask));
+                EmitJumpIfNotAllCmp(V(1), ConstOp(cMax), _CMP_LE_OQ, V(2), slow);
 
                 // Save x and z in a 16-byte aligned frame across the exponential call.
                 constexpr int frameBytes = static_cast<int>(2 * PACK_BYTES + 8);
@@ -606,36 +633,36 @@ namespace Dal::AAD::Jit {
                 vmovupd(ptr[rsp], V(0));
                 vmovupd(ptr[rsp + static_cast<int>(PACK_BYTES)], V(1));
                 vmulpd(V(0), V(1), V(1));
-                vmulpd(V(0), V(0), ptr[rip + cNegHalf]);
+                vmulpd(V(0), V(0), ConstOp(cNegHalf));
                 CallElementary(Op_::EXP);
 
                 vmovupd(V(4), ptr[rsp + static_cast<int>(PACK_BYTES)]);
-                vmovapd(V(1), ptr[rip + p6]);
-                vmovapd(V(2), ptr[rip + q7]);
-                vfmadd213pd(V(1), V(4), ptr[rip + p5]);
-                vfmadd213pd(V(2), V(4), ptr[rip + q6]);
-                vfmadd213pd(V(1), V(4), ptr[rip + p4]);
-                vfmadd213pd(V(2), V(4), ptr[rip + q5]);
-                vfmadd213pd(V(1), V(4), ptr[rip + p3]);
-                vfmadd213pd(V(2), V(4), ptr[rip + q4]);
-                vfmadd213pd(V(1), V(4), ptr[rip + p2]);
-                vfmadd213pd(V(2), V(4), ptr[rip + q3]);
-                vfmadd213pd(V(1), V(4), ptr[rip + p1]);
-                vfmadd213pd(V(2), V(4), ptr[rip + q2]);
-                vfmadd213pd(V(1), V(4), ptr[rip + p0]);
-                vfmadd213pd(V(2), V(4), ptr[rip + q1]);
-                vfmadd213pd(V(2), V(4), ptr[rip + q0]);
+                LoadConst(V(1), p6);
+                LoadConst(V(2), q7);
+                vfmadd213pd(V(1), V(4), ConstOp(p5));
+                vfmadd213pd(V(2), V(4), ConstOp(q6));
+                vfmadd213pd(V(1), V(4), ConstOp(p4));
+                vfmadd213pd(V(2), V(4), ConstOp(q5));
+                vfmadd213pd(V(1), V(4), ConstOp(p3));
+                vfmadd213pd(V(2), V(4), ConstOp(q4));
+                vfmadd213pd(V(1), V(4), ConstOp(p2));
+                vfmadd213pd(V(2), V(4), ConstOp(q3));
+                vfmadd213pd(V(1), V(4), ConstOp(p1));
+                vfmadd213pd(V(2), V(4), ConstOp(q2));
+                vfmadd213pd(V(1), V(4), ConstOp(p0));
+                vfmadd213pd(V(2), V(4), ConstOp(q1));
+                vfmadd213pd(V(2), V(4), ConstOp(q0));
 
                 vdivpd(V(1), V(1), V(2));
                 vmulpd(V(1), V(1), V(0));
-                vmovapd(V(2), ptr[rip + cOne]);
+                LoadConst(V(2), cOne);
                 vsubpd(V(2), V(2), V(1));
                 vmovupd(V(3), ptr[rsp]);
-                vxorpd(V(4), V(4), V(4));
                 if constexpr (AVX512_) {
-                    vcmppd(k1, V(3), V(4), _CMP_GE_OQ);
-                    vblendmpd(V(0) | k1, V(1), V(2));
+                    vfpclasspd(k1, V(3), FPCLASS_NEG_FINITE);
+                    vblendmpd(V(0) | k1, V(2), V(1));
                 } else {
+                    vxorpd(V(4), V(4), V(4));
                     vcmppd(V(3), V(3), V(4), _CMP_GE_OQ);
                     vblendvpd(V(0), V(1), V(2), V(3));
                 }
@@ -677,27 +704,42 @@ namespace Dal::AAD::Jit {
                 }
                 Xbyak::Label slow, cAbsMask, cTen, cNegHalf, cInvSqrt2Pi;
                 // Match Dal::NPDF: 0 outside [-10, 10], NaN propagates via slow fallback.
-                EmitJumpIfNotAllCmp(V(0), V(0), _CMP_ORD_Q, V(3), slow);
-
-                vandpd(V(1), V(0), ptr[rip + cAbsMask]);
                 if constexpr (AVX512_) {
-                    vcmppd(k1, V(1), ptr[rip + cTen], _CMP_LE_OQ);
-                    vpmovm2q(V(2), k1);
+                    vfpclasspd(k1, V(0), FPCLASS_NAN);
+                    kortestb(k1, k1);
+                    jnz(slow, T_NEAR);
+                    vandpd(V(1), V(0), ConstOp(cAbsMask));
+                    vcmppd(k1, V(1), ConstOp(cTen), _CMP_LE_OQ);
+                    vmovapd(V(0) | k1 | T_z, V(0));
+                    kmovb(eax, k1);
+                    sub(rsp, 8);
+                    mov(dword[rsp], eax);
+                    vmulpd(V(0), V(0), V(0));
+                    vmulpd(V(0), V(0), ConstOp(cNegHalf));
+                    CallElementary(Op_::EXP);
+                    vmulpd(V(0), V(0), ConstOp(cInvSqrt2Pi));
+                    mov(eax, dword[rsp]);
+                    kmovb(k1, eax);
+                    vmovapd(V(0) | k1 | T_z, V(0));
+                    add(rsp, 8);
+                    ret();
                 } else {
+                    EmitJumpIfNotAllCmp(V(0), V(0), _CMP_ORD_Q, V(3), slow);
+                    vandpd(V(1), V(0), ptr[rip + cAbsMask]);
                     vcmppd(V(2), V(1), ptr[rip + cTen], _CMP_LE_OQ);
+                    vandpd(V(0), V(0), V(2));
+                    constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
+                    sub(rsp, frameBytes);
+                    vmovupd(ptr[rsp], V(2));
+                    vmulpd(V(0), V(0), V(0));
+                    vmulpd(V(0), V(0), ptr[rip + cNegHalf]);
+                    CallElementary(Op_::EXP);
+                    vmulpd(V(0), V(0), ptr[rip + cInvSqrt2Pi]);
+                    vmovupd(V(2), ptr[rsp]);
+                    vandpd(V(0), V(0), V(2));
+                    add(rsp, frameBytes);
+                    ret();
                 }
-                vandpd(V(0), V(0), V(2));
-                constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
-                sub(rsp, frameBytes);
-                vmovupd(ptr[rsp], V(2));
-                vmulpd(V(0), V(0), V(0));
-                vmulpd(V(0), V(0), ptr[rip + cNegHalf]);
-                CallElementary(Op_::EXP);
-                vmulpd(V(0), V(0), ptr[rip + cInvSqrt2Pi]);
-                vmovupd(V(2), ptr[rsp]);
-                vandpd(V(0), V(0), V(2));
-                add(rsp, frameBytes);
-                ret();
 
                 L(slow);
                 EmitSlowFallback(Op_::NPDF);
@@ -717,11 +759,11 @@ namespace Dal::AAD::Jit {
                     return;
                 }
                 Xbyak::Label slow, cAbsMask, cMax, cNegSqrt2;
-                vandpd(V(1), V(0), ptr[rip + cAbsMask]);
-                EmitJumpIfNotAllCmp(V(1), ptr[rip + cMax], _CMP_LE_OQ, V(1), slow);
+                vandpd(V(1), V(0), ConstOp(cAbsMask));
+                EmitJumpIfNotAllCmp(V(1), ConstOp(cMax), _CMP_LE_OQ, V(1), slow);
 
                 sub(rsp, 8);
-                vmulpd(V(0), V(0), ptr[rip + cNegSqrt2]);
+                vmulpd(V(0), V(0), ConstOp(cNegSqrt2));
                 call(ncdfLabel_);
                 vaddpd(V(0), V(0), V(0));
                 add(rsp, 8);
@@ -746,13 +788,10 @@ namespace Dal::AAD::Jit {
                 }
                 Xbyak::Label slow, cAbsMask, cDblMin, cDblMax;
                 if constexpr (AVX512_) {
-                    vcmppd(k1, V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
-                    vcmppd(k2, V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    vandpd(V(3), V(1), ptr[rip + cAbsMask]);
-                    vcmppd(k2, V(3), ptr[rip + cDblMax], _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    kmovb(eax, k1);
+                    vfpclasspd(k1, V(0), FPCLASS_NOT_POS_NORMAL);
+                    vfpclasspd(k2, V(1), FPCLASS_NONFINITE);
+                    kortestb(k1, k2);
+                    jnz(slow, T_NEAR);
                 } else {
                     vcmppd(V(2), V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
                     vcmppd(V(3), V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
@@ -761,9 +800,9 @@ namespace Dal::AAD::Jit {
                     vcmppd(V(3), V(3), ptr[rip + cDblMax], _CMP_LE_OQ);
                     vandpd(V(2), V(2), V(3));
                     vmovmskpd(eax, V(2));
+                    cmp(eax, FULL_MASK);
+                    jne(slow, T_NEAR);
                 }
-                cmp(eax, FULL_MASK);
-                jne(slow, T_NEAR);
 
                 constexpr int frameBytes = static_cast<int>(PACK_BYTES + 8);
                 sub(rsp, frameBytes);
@@ -779,9 +818,11 @@ namespace Dal::AAD::Jit {
                 libmPowOffset_ = EmitLibmEntry();
                 EmitSlowBinaryFallback(Op_::POW);
 
-                EmitVec(&cAbsMask, 0x7fffffffffffffffULL);
-                EmitVecDouble(&cDblMin, std::numeric_limits<double>::min());
-                EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
+                if constexpr (!AVX512_) {
+                    EmitVec(&cAbsMask, 0x7fffffffffffffffULL);
+                    EmitVecDouble(&cDblMin, std::numeric_limits<double>::min());
+                    EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
+                }
             }
 
             void EmitDualSlowFallback(Op_ op) {
@@ -800,21 +841,21 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitDualExpRangeCheck(const Xbyak::Label& cAbsMask, const Xbyak::Label& cMax, const Xbyak::Label& slow) {
-                vandpd(V(2), V(0), ptr[rip + cAbsMask]);
-                vandpd(V(3), V(1), ptr[rip + cAbsMask]);
+                vandpd(V(2), V(0), ConstOp(cAbsMask));
+                vandpd(V(3), V(1), ConstOp(cAbsMask));
                 if constexpr (AVX512_) {
-                    vcmppd(k1, V(2), ptr[rip + cMax], _CMP_LE_OQ);
-                    vcmppd(k2, V(3), ptr[rip + cMax], _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    kmovb(eax, k1);
+                    vcmppd(k1, V(2), ConstOp(cMax), _CMP_LE_OQ);
+                    vcmppd(k1 | k1, V(3), ConstOp(cMax), _CMP_LE_OQ);
+                    kortestb(k1, k1);
+                    jnc(slow, T_NEAR);
                 } else {
                     vcmppd(V(2), V(2), ptr[rip + cMax], _CMP_LE_OQ);
                     vcmppd(V(3), V(3), ptr[rip + cMax], _CMP_LE_OQ);
                     vandpd(V(2), V(2), V(3));
                     vmovmskpd(eax, V(2));
+                    cmp(eax, FULL_MASK);
+                    jne(slow, T_NEAR);
                 }
-                cmp(eax, FULL_MASK);
-                jne(slow, T_NEAR);
             }
 
             void EmitExp2(bool fma) {
@@ -831,25 +872,25 @@ namespace Dal::AAD::Jit {
                 Xbyak::Label c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13;
                 EmitDualExpRangeCheck(cAbsMask, cMax, slow);
 
-                vmovapd(V(2), ptr[rip + cShift]);
-                vmovapd(V(3), ptr[rip + cShift]);
-                vfmadd231pd(V(2), V(0), ptr[rip + cInvLn2]);
-                vfmadd231pd(V(3), V(1), ptr[rip + cInvLn2]);
+                LoadConst(V(2), cShift);
+                vmovapd(V(3), V(2));
+                vfmadd231pd(V(2), V(0), ConstOp(cInvLn2));
+                vfmadd231pd(V(3), V(1), ConstOp(cInvLn2));
                 vpsllq(V(8), V(2), 52);
                 vpsllq(V(9), V(3), 52);
-                vsubpd(V(2), V(2), ptr[rip + cShift]);
-                vsubpd(V(3), V(3), ptr[rip + cShift]);
-                vfnmadd231pd(V(0), V(2), ptr[rip + cLn2Hi]);
-                vfnmadd231pd(V(1), V(3), ptr[rip + cLn2Hi]);
-                vfnmadd231pd(V(0), V(2), ptr[rip + cLn2Lo]);
-                vfnmadd231pd(V(1), V(3), ptr[rip + cLn2Lo]);
+                vsubpd(V(2), V(2), ConstOp(cShift));
+                vsubpd(V(3), V(3), ConstOp(cShift));
+                vfnmadd231pd(V(0), V(2), ConstOp(cLn2Hi));
+                vfnmadd231pd(V(1), V(3), ConstOp(cLn2Hi));
+                vfnmadd231pd(V(0), V(2), ConstOp(cLn2Lo));
+                vfnmadd231pd(V(1), V(3), ConstOp(cLn2Lo));
 
                 vmulpd(V(2), V(0), V(0));
                 vmulpd(V(3), V(1), V(1));
-                vmovapd(V(4), ptr[rip + c12]);
-                vmovapd(V(5), ptr[rip + c13]);
-                vmovapd(V(6), ptr[rip + c12]);
-                vmovapd(V(7), ptr[rip + c13]);
+                LoadConst(V(4), c12);
+                LoadConst(V(5), c13);
+                vmovapd(V(6), V(4));
+                vmovapd(V(7), V(5));
                 const std::array<std::pair<const Xbyak::Label*, const Xbyak::Label*>, 5> coefs{{
                     {&c10, &c11},
                     {&c8, &c9},
@@ -858,17 +899,17 @@ namespace Dal::AAD::Jit {
                     {&c2, &c3},
                 }};
                 for (const auto& [ce, co] : coefs) {
-                    vfmadd213pd(V(4), V(2), ptr[rip + *ce]);
-                    vfmadd213pd(V(5), V(2), ptr[rip + *co]);
-                    vfmadd213pd(V(6), V(3), ptr[rip + *ce]);
-                    vfmadd213pd(V(7), V(3), ptr[rip + *co]);
+                    vfmadd213pd(V(4), V(2), ConstOp(*ce));
+                    vfmadd213pd(V(5), V(2), ConstOp(*co));
+                    vfmadd213pd(V(6), V(3), ConstOp(*ce));
+                    vfmadd213pd(V(7), V(3), ConstOp(*co));
                 }
                 vfmadd231pd(V(4), V(5), V(0));
                 vfmadd231pd(V(6), V(7), V(1));
                 vfmadd213pd(V(4), V(2), V(0));
                 vfmadd213pd(V(6), V(3), V(1));
-                vaddpd(V(0), V(4), ptr[rip + cOne]);
-                vaddpd(V(1), V(6), ptr[rip + cOne]);
+                vaddpd(V(0), V(4), ConstOp(cOne));
+                vaddpd(V(1), V(6), ConstOp(cOne));
                 vmulpd(V(0), V(0), V(8));
                 vmulpd(V(1), V(1), V(9));
                 ret();
@@ -899,14 +940,10 @@ namespace Dal::AAD::Jit {
 
             void EmitDualLogRangeCheck(const Xbyak::Label& cDblMin, const Xbyak::Label& cDblMax, const Xbyak::Label& slow) {
                 if constexpr (AVX512_) {
-                    vcmppd(k1, V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
-                    vcmppd(k2, V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    vcmppd(k2, V(1), ptr[rip + cDblMin], _CMP_GE_OQ);
-                    kandb(k1, k1, k2);
-                    vcmppd(k2, V(1), ptr[rip + cDblMax], _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    kmovb(eax, k1);
+                    vfpclasspd(k1, V(0), FPCLASS_NOT_POS_NORMAL);
+                    vfpclasspd(k2, V(1), FPCLASS_NOT_POS_NORMAL);
+                    kortestb(k1, k2);
+                    jnz(slow, T_NEAR);
                 } else {
                     vcmppd(V(2), V(0), ptr[rip + cDblMin], _CMP_GE_OQ);
                     vcmppd(V(3), V(0), ptr[rip + cDblMax], _CMP_LE_OQ);
@@ -916,17 +953,17 @@ namespace Dal::AAD::Jit {
                     vcmppd(V(3), V(1), ptr[rip + cDblMax], _CMP_LE_OQ);
                     vandpd(V(2), V(2), V(3));
                     vmovmskpd(eax, V(2));
+                    cmp(eax, FULL_MASK);
+                    jne(slow, T_NEAR);
                 }
-                cmp(eax, FULL_MASK);
-                jne(slow, T_NEAR);
             }
 
             void EmitDualBitwiseOrAnd(const VReg& dst, const VReg& src, const Xbyak::Label& mask, bool isOr) {
                 if constexpr (AVX512_) {
                     if (isOr)
-                        vporq(dst, src, ptr[rip + mask]);
+                        vporq(dst, src, ConstOp(mask));
                     else
-                        vpandq(dst, src, ptr[rip + mask]);
+                        vpandq(dst, src, ConstOp(mask));
                 } else {
                     if (isOr)
                         vpor(dst, src, ptr[rip + mask]);
@@ -953,25 +990,25 @@ namespace Dal::AAD::Jit {
                 constexpr int frameBytes = 2 * pb + 8;
                 sub(rsp, frameBytes);
 
-                vpaddq(V(2), V(0), ptr[rip + cAdd]);
-                vpaddq(V(3), V(1), ptr[rip + cAdd]);
+                vpaddq(V(2), V(0), ConstOp(cAdd));
+                vpaddq(V(3), V(1), ConstOp(cAdd));
                 vpsrlq(V(8), V(2), 52);
                 vpsrlq(V(9), V(3), 52);
                 EmitDualBitwiseOrAnd(V(8), V(8), cTwo52, true);
                 EmitDualBitwiseOrAnd(V(9), V(9), cTwo52, true);
-                vsubpd(V(8), V(8), ptr[rip + cBiasF]);
-                vsubpd(V(9), V(9), ptr[rip + cBiasF]);
+                vsubpd(V(8), V(8), ConstOp(cBiasF));
+                vsubpd(V(9), V(9), ConstOp(cBiasF));
                 vmovupd(ptr[rsp], V(8));
                 vmovupd(ptr[rsp + pb], V(9));
 
                 EmitDualBitwiseOrAnd(V(2), V(2), cMantMask, false);
                 EmitDualBitwiseOrAnd(V(3), V(3), cMantMask, false);
-                vpaddq(V(2), V(2), ptr[rip + cOffset]);
-                vpaddq(V(3), V(3), ptr[rip + cOffset]);
-                vsubpd(V(4), V(2), ptr[rip + cOne]);
-                vsubpd(V(5), V(3), ptr[rip + cOne]);
-                vaddpd(V(2), V(2), ptr[rip + cOne]);
-                vaddpd(V(3), V(3), ptr[rip + cOne]);
+                vpaddq(V(2), V(2), ConstOp(cOffset));
+                vpaddq(V(3), V(3), ConstOp(cOffset));
+                vsubpd(V(4), V(2), ConstOp(cOne));
+                vsubpd(V(5), V(3), ConstOp(cOne));
+                vaddpd(V(2), V(2), ConstOp(cOne));
+                vaddpd(V(3), V(3), ConstOp(cOne));
                 vdivpd(V(0), V(4), V(2));
                 vdivpd(V(1), V(5), V(3));
                 vmulpd(V(2), V(0), V(0));
@@ -979,23 +1016,23 @@ namespace Dal::AAD::Jit {
                 vmulpd(V(8), V(2), V(2));
                 vmulpd(V(9), V(3), V(3));
 
-                vmovapd(V(4), ptr[rip + c19]);
-                vmovapd(V(5), ptr[rip + c17]);
-                vmovapd(V(6), ptr[rip + c19]);
-                vmovapd(V(7), ptr[rip + c17]);
+                LoadConst(V(4), c19);
+                LoadConst(V(5), c17);
+                vmovapd(V(6), V(4));
+                vmovapd(V(7), V(5));
                 const std::array<std::pair<const Xbyak::Label*, const Xbyak::Label*>, 3> pairs{{
                     {&c15, &c13},
                     {&c11, &c9},
                     {&c7, &c5},
                 }};
                 for (const auto& [ce, co] : pairs) {
-                    vfmadd213pd(V(4), V(8), ptr[rip + *ce]);
-                    vfmadd213pd(V(5), V(8), ptr[rip + *co]);
-                    vfmadd213pd(V(6), V(9), ptr[rip + *ce]);
-                    vfmadd213pd(V(7), V(9), ptr[rip + *co]);
+                    vfmadd213pd(V(4), V(8), ConstOp(*ce));
+                    vfmadd213pd(V(5), V(8), ConstOp(*co));
+                    vfmadd213pd(V(6), V(9), ConstOp(*ce));
+                    vfmadd213pd(V(7), V(9), ConstOp(*co));
                 }
-                vfmadd213pd(V(4), V(8), ptr[rip + c3]);
-                vfmadd213pd(V(6), V(9), ptr[rip + c3]);
+                vfmadd213pd(V(4), V(8), ConstOp(c3));
+                vfmadd213pd(V(6), V(9), ConstOp(c3));
                 vfmadd231pd(V(4), V(5), V(2));
                 vfmadd231pd(V(6), V(7), V(3));
 
@@ -1005,22 +1042,24 @@ namespace Dal::AAD::Jit {
                 vmulpd(V(3), V(1), V(3));
                 vmulpd(V(4), V(2), V(4));
                 vmulpd(V(6), V(3), V(6));
-                vfmadd231pd(V(4), V(8), ptr[rip + cLn2Lo]);
-                vfmadd231pd(V(6), V(9), ptr[rip + cLn2Lo]);
+                vfmadd231pd(V(4), V(8), ConstOp(cLn2Lo));
+                vfmadd231pd(V(6), V(9), ConstOp(cLn2Lo));
                 vaddpd(V(0), V(0), V(0));
                 vaddpd(V(1), V(1), V(1));
                 vaddpd(V(0), V(0), V(4));
                 vaddpd(V(1), V(1), V(6));
-                vfmadd231pd(V(0), V(8), ptr[rip + cLn2Hi]);
-                vfmadd231pd(V(1), V(9), ptr[rip + cLn2Hi]);
+                vfmadd231pd(V(0), V(8), ConstOp(cLn2Hi));
+                vfmadd231pd(V(1), V(9), ConstOp(cLn2Hi));
                 add(rsp, frameBytes);
                 ret();
 
                 L(slow);
                 EmitDualSlowFallback(Op_::LOG);
 
-                EmitVecDouble(&cDblMin, std::numeric_limits<double>::min());
-                EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
+                if constexpr (!AVX512_) {
+                    EmitVecDouble(&cDblMin, std::numeric_limits<double>::min());
+                    EmitVecDouble(&cDblMax, std::numeric_limits<double>::max());
+                }
                 EmitVec(&cAdd, 0x00095f619980c433ULL);
                 EmitVec(&cTwo52, 0x4330000000000000ULL);
                 EmitVecDouble(&cBiasF, 4503599627371519.0);
@@ -4511,50 +4550,47 @@ namespace Dal::AAD::Jit {
                     workspacePacks_ = std::max(workspacePacks_, primalPacks_ + scratch.count_);
             }
 
-            void EmitBatchGuardsAvx512(const Graph_& graph, const Primals_& plan, const Guards_& guards, Xbyak::Label* batchFail) {
-                kxorb(k5, k5, k5);
-                vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
-                vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
-                if (!guards.denominators_.empty() || !guards.degrees_.empty())
-                    vxorpd(V(8), V(8), V(8));
-                if (!guards.degrees_.empty()) {
-                    vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
-                    vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
-                    vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
-                }
-                for (size_t k = 0; k < graph.OutputCount(); ++k) {
-                    vandpd(V(0), V(6), PrimalAddress(static_cast<Slot_>(graph.OutputAt(k)), graph, plan, true));
-                    vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
-                    korb(k5, k5, k1);
-                }
-                for (const auto slot : guards.spots_) {
-                    vandpd(V(0), V(6), SlotAddress(slot, graph));
-                    vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
-                    korb(k5, k5, k1);
-                }
-                for (const auto slot : guards.denominators_) {
-                    vmovapd(V(0), SlotAddress(slot, graph));
-                    vandpd(V(1), V(6), V(0));
-                    vcmppd(k1, V(1), V(7), _CMP_NLT_UQ);
-                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
+            static constexpr std::uint8_t FPCLASS_NONFINITE = 0x99U; // QNaN | +Inf | -Inf | SNaN
+            static constexpr std::uint8_t FPCLASS_BAD_DENOM = 0x9FU; // QNaN | +0 | -0 | +Inf | -Inf | SNaN
+            static constexpr std::uint8_t FPCLASS_ZERO = 0x06U;      // +0 | -0
+
+            void EmitAvx512DegreeGuard(const VReg& val, const Xbyak::Opmask& dstMask) {
+                if constexpr (AVX512_) {
+                    // Valid iff (val >= EPSILON && val <= 1 - EPSILON) || val == +-0.0 || val == 1.0.
+                    vcmppd(k1, val, ptr_b[rip + ConstLabel(EPSILON)], _CMP_GE_OQ);
+                    vcmppd(k1 | k1, val, ptr_b[rip + ConstLabel(1.0 - EPSILON)], _CMP_LE_OQ);
+                    vfpclasspd(k2, val, FPCLASS_ZERO);
                     korb(k1, k1, k2);
-                    korb(k5, k5, k1);
-                }
-                for (const auto slot : guards.degrees_) {
-                    vmovapd(V(0), SlotAddress(slot, graph));
-                    vcmppd(k1, V(0), V(9), _CMP_GE_OQ);
-                    vcmppd(k2, V(0), V(10), _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
-                    korb(k1, k1, k2);
-                    vcmppd(k2, V(0), V(11), _CMP_EQ_OQ);
+                    vcmppd(k2, val, ptr_b[rip + ConstLabel(1.0)], _CMP_EQ_OQ);
                     korb(k1, k1, k2);
                     knotb(k1, k1);
-                    korb(k5, k5, k1);
+                    korb(dstMask, dstMask, k1);
                 }
-                kmovb(eax, k5);
-                test(eax, eax);
-                jnz(*batchFail, T_NEAR);
+            }
+
+            void EmitBatchGuardsAvx512(const Graph_& graph, const Primals_& plan, const Guards_& guards, Xbyak::Label* batchFail) {
+                if constexpr (AVX512_) {
+                    kxorb(k5, k5, k5);
+                    for (size_t k = 0; k < graph.OutputCount(); ++k) {
+                        const auto addr = PrimalAddress(static_cast<Slot_>(graph.OutputAt(k)), graph, plan, true);
+                        vfpclasspd(k1, zword[addr.getRegExp()], FPCLASS_NONFINITE);
+                        korb(k5, k5, k1);
+                    }
+                    for (const auto slot : guards.spots_) {
+                        vfpclasspd(k1, zword[SlotAddress(slot, graph).getRegExp()], FPCLASS_NONFINITE);
+                        korb(k5, k5, k1);
+                    }
+                    for (const auto slot : guards.denominators_) {
+                        vfpclasspd(k1, zword[SlotAddress(slot, graph).getRegExp()], FPCLASS_BAD_DENOM);
+                        korb(k5, k5, k1);
+                    }
+                    for (const auto slot : guards.degrees_) {
+                        vmovapd(V(0), SlotAddress(slot, graph));
+                        EmitAvx512DegreeGuard(V(0), k5);
+                    }
+                    kortestb(k5, k5);
+                    jnz(*batchFail, T_NEAR);
+                }
             }
 
             void EmitBatchGuardsAvx2Checks(const Graph_& graph, const Primals_& plan, const Guards_& guards) {
@@ -4766,66 +4802,47 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitLoopStepGuardChecksAvx512(const CompiledBody_& cb, const Guards_& guards) {
-                for (const auto slot : guards.spots_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vandpd(V(0), V(6), V(0));
-                    vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
-                    korb(k5, k5, k1);
-                }
-                for (const auto slot : guards.denominators_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vandpd(V(1), V(6), V(0));
-                    vcmppd(k1, V(1), V(7), _CMP_NLT_UQ);
-                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
-                    korb(k1, k1, k2);
-                    korb(k6, k6, k1);
-                }
-                for (const auto slot : guards.degrees_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vcmppd(k1, V(0), V(9), _CMP_GE_OQ);
-                    vcmppd(k2, V(0), V(10), _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
-                    korb(k1, k1, k2);
-                    vcmppd(k2, V(0), V(11), _CMP_EQ_OQ);
-                    korb(k1, k1, k2);
-                    knotb(k1, k1);
-                    korb(k7, k7, k1);
+                if constexpr (AVX512_) {
+                    for (const auto slot : guards.spots_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        vfpclasspd(k1, V(0), FPCLASS_NONFINITE);
+                        korb(k5, k5, k1);
+                    }
+                    for (const auto slot : guards.denominators_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        vfpclasspd(k1, V(0), FPCLASS_BAD_DENOM);
+                        korb(k6, k6, k1);
+                    }
+                    for (const auto slot : guards.degrees_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        EmitAvx512DegreeGuard(V(0), k7);
+                    }
                 }
             }
 
             void EmitLoopStepGuardsAvx512(const CompiledBody_& cb, const Guards_& guards, Xbyak::Label* failRet) {
-                kxorb(k5, k5, k5);
-                kxorb(k6, k6, k6);
-                kxorb(k7, k7, k7);
-                vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
-                vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
-                if (!guards.denominators_.empty() || !guards.degrees_.empty())
-                    vxorpd(V(8), V(8), V(8));
-                if (!guards.degrees_.empty()) {
-                    vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
-                    vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
-                    vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
+                if constexpr (AVX512_) {
+                    kxorb(k5, k5, k5);
+                    kxorb(k6, k6, k6);
+                    kxorb(k7, k7, k7);
+                    EmitLoopStepGuardChecksAvx512(cb, guards);
+                    Xbyak::Label clean;
+                    korb(k1, k5, k6);
+                    kortestb(k1, k7);
+                    jz(clean, T_NEAR);
+                    vpmovm2q(V(5), k5);
+                    vorpd(V(5), V(5), ptr[rbp]);
+                    vmovapd(ptr[rbp], V(5));
+                    vpmovm2q(V(5), k6);
+                    vorpd(V(5), V(5), ptr[rbp + PACK_BYTES]);
+                    vmovapd(ptr[rbp + PACK_BYTES], V(5));
+                    vpmovm2q(V(5), k7);
+                    vorpd(V(5), V(5), ptr[rbp + 2 * PACK_BYTES]);
+                    vmovapd(ptr[rbp + 2 * PACK_BYTES], V(5));
+                    cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
+                    jne(*failRet, T_NEAR);
+                    L(clean);
                 }
-                EmitLoopStepGuardChecksAvx512(cb, guards);
-                Xbyak::Label clean;
-                korb(k1, k5, k6);
-                korb(k1, k1, k7);
-                kmovb(eax, k1);
-                test(eax, eax);
-                jz(clean, T_NEAR);
-                vpmovm2q(V(5), k5);
-                vorpd(V(5), V(5), ptr[rbp]);
-                vmovapd(ptr[rbp], V(5));
-                vpmovm2q(V(5), k6);
-                vorpd(V(5), V(5), ptr[rbp + PACK_BYTES]);
-                vmovapd(ptr[rbp + PACK_BYTES], V(5));
-                vpmovm2q(V(5), k7);
-                vorpd(V(5), V(5), ptr[rbp + 2 * PACK_BYTES]);
-                vmovapd(ptr[rbp + 2 * PACK_BYTES], V(5));
-                cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
-                jne(*failRet, T_NEAR);
-                L(clean);
             }
 
             void EmitLoopStepGuardChecks(const CompiledBody_& cb, const Guards_& guards) {
@@ -4908,6 +4925,8 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitLoopGuardConsts(const Guards_& guards) {
+                if constexpr (AVX512_)
+                    return;
                 vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
                 vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
                 if (!guards.denominators_.empty() || !guards.degrees_.empty())
@@ -4916,37 +4935,26 @@ namespace Dal::AAD::Jit {
                     vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
                     vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
                     vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
-                    if constexpr (!AVX512_)
-                        EmitAllOnes(V(12));
+                    EmitAllOnes(V(12));
                 }
             }
 
-            void EmitLoopDualGuardChecksAvx512(const CompiledBody_& cb, const Guards_& guards) {
-                for (const auto slot : guards.spots_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vandpd(V(0), V(6), V(0));
-                    vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
-                    korb(k5, k5, k1);
-                }
-                for (const auto slot : guards.denominators_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vandpd(V(1), V(6), V(0));
-                    vcmppd(k1, V(1), V(7), _CMP_NLT_UQ);
-                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
-                    korb(k1, k1, k2);
-                    korb(k5, k5, k1);
-                }
-                for (const auto slot : guards.degrees_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vcmppd(k1, V(0), V(9), _CMP_GE_OQ);
-                    vcmppd(k2, V(0), V(10), _CMP_LE_OQ);
-                    kandb(k1, k1, k2);
-                    vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
-                    korb(k1, k1, k2);
-                    vcmppd(k2, V(0), V(11), _CMP_EQ_OQ);
-                    korb(k1, k1, k2);
-                    knotb(k1, k1);
-                    korb(k5, k5, k1);
+            void EmitLoopDualGuardChecksAvx512(const CompiledBody_& cb, const Guards_& guards, const Xbyak::Opmask& dstMask) {
+                if constexpr (AVX512_) {
+                    for (const auto slot : guards.spots_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        vfpclasspd(k1, V(0), FPCLASS_NONFINITE);
+                        korb(dstMask, dstMask, k1);
+                    }
+                    for (const auto slot : guards.denominators_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        vfpclasspd(k1, V(0), FPCLASS_BAD_DENOM);
+                        korb(dstMask, dstMask, k1);
+                    }
+                    for (const auto slot : guards.degrees_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        EmitAvx512DegreeGuard(V(0), dstMask);
+                    }
                 }
             }
 
@@ -4980,35 +4988,39 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitLoopDualStepGuards(const CompiledBody_& cb, Xbyak::Label* failRetA, Xbyak::Label* failRetB) {
-                EmitLoopGuardConsts(cb.dualGuards_);
-                Xbyak::Label checkB, done;
                 if constexpr (AVX512_) {
+                    Xbyak::Label done;
                     kxorb(k5, k5, k5);
                     dual_.SetPackA();
-                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_);
-                    kmovb(eax, k5);
-                } else {
-                    vxorpd(V(5), V(5), V(5));
-                    dual_.SetPackA();
-                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
-                    vmovmskpd(eax, V(5));
+                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_, k5);
+                    kxorb(k6, k6, k6);
+                    dual_.SetPackB();
+                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_, k6);
+                    kortestb(k5, k6);
+                    jz(done);
+                    cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
+                    je(done);
+                    kortestb(k5, k5);
+                    jnz(*failRetA, T_NEAR);
+                    jmp(*failRetB, T_NEAR);
+                    L(done);
+                    return;
                 }
+                EmitLoopGuardConsts(cb.dualGuards_);
+                Xbyak::Label checkB, done;
+                vxorpd(V(5), V(5), V(5));
+                dual_.SetPackA();
+                EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
+                vmovmskpd(eax, V(5));
                 test(eax, eax);
                 jz(checkB, T_NEAR);
                 cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
                 jne(*failRetA, T_NEAR);
                 L(checkB);
-                if constexpr (AVX512_) {
-                    kxorb(k5, k5, k5);
-                    dual_.SetPackB();
-                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_);
-                    kmovb(eax, k5);
-                } else {
-                    vxorpd(V(5), V(5), V(5));
-                    dual_.SetPackB();
-                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
-                    vmovmskpd(eax, V(5));
-                }
+                vxorpd(V(5), V(5), V(5));
+                dual_.SetPackB();
+                EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
+                vmovmskpd(eax, V(5));
                 test(eax, eax);
                 jz(done, T_NEAR);
                 cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
@@ -5823,17 +5835,17 @@ namespace Dal::AAD::Jit {
 
             void EmitExactUniformNearKnotTest(const Lookup2DRuntime_& rt, const Xbyak::Label& slowFix) {
                 const double hiBound = static_cast<double>(rt.rows_) - 1.5;
-                vbroadcastsd(V(5), ptr[rip + ConstLabel(0.5)]);
-                vsubpd(V(3), V(2), V(5));
                 if constexpr (AVX512_) {
+                    vsubpd(V(3), V(2), ptr_b[rip + ConstLabel(0.5)]);
                     vandpd(V(3), V(3), ptr_b[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
                     vcmppd(k1, V(3), ptr_b[rip + ConstLabel(0.5 - 1e-9)], _CMP_GT_OQ);
-                    vcmppd(k2, V(4), V(5), _CMP_GT_OQ);
-                    kandw(k1, k1, k2);
-                    vcmppd(k2, V(4), ptr_b[rip + ConstLabel(hiBound)], _CMP_LT_OQ);
-                    kandw(k1, k1, k2);
-                    kmovb(eax, k1);
+                    vcmppd(k1 | k1, V(4), ptr_b[rip + ConstLabel(0.5)], _CMP_GT_OQ);
+                    vcmppd(k1 | k1, V(4), ptr_b[rip + ConstLabel(hiBound)], _CMP_LT_OQ);
+                    kortestb(k1, k1);
+                    jnz(slowFix, T_NEAR);
                 } else {
+                    vbroadcastsd(V(5), ptr[rip + ConstLabel(0.5)]);
+                    vsubpd(V(3), V(2), V(5));
                     vbroadcastsd(V(5), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
                     vandpd(V(3), V(3), V(5));
                     vbroadcastsd(V(5), ptr[rip + ConstLabel(0.5 - 1e-9)]);
@@ -5845,9 +5857,9 @@ namespace Dal::AAD::Jit {
                     vcmppd(V(5), V(4), V(5), _CMP_LT_OQ);
                     vandpd(V(3), V(3), V(5));
                     vmovmskpd(eax, V(3));
+                    test(eax, eax);
+                    jnz(slowFix, T_NEAR);
                 }
-                test(eax, eax);
-                jnz(slowFix, T_NEAR);
             }
 
             void EmitExactUniformFastClampW(const Lookup2DRuntime_& rt) {
@@ -5870,10 +5882,15 @@ namespace Dal::AAD::Jit {
 
             void EmitFindLowerAndWeightExactUniformVec(const Lookup2DRuntime_& rt) {
                 Xbyak::Label slowFix, doneW;
-                vbroadcastsd(V(2), ptr[rip + ConstLabel(rt.x0_)]);
-                vbroadcastsd(V(3), ptr[rip + ConstLabel(rt.invUniformDx_)]);
-                vsubpd(V(4), V(0), V(2));
-                vmulpd(V(4), V(4), V(3));
+                if constexpr (AVX512_) {
+                    vsubpd(V(4), V(0), ptr_b[rip + ConstLabel(rt.x0_)]);
+                    vmulpd(V(4), V(4), ptr_b[rip + ConstLabel(rt.invUniformDx_)]);
+                } else {
+                    vbroadcastsd(V(2), ptr[rip + ConstLabel(rt.x0_)]);
+                    vbroadcastsd(V(3), ptr[rip + ConstLabel(rt.invUniformDx_)]);
+                    vsubpd(V(4), V(0), V(2));
+                    vmulpd(V(4), V(4), V(3));
+                }
                 vcvttpd2dq(I32(1), V(4));
                 vpxor(I32(2), I32(2), I32(2));
                 vpmaxsd(I32(1), I32(1), I32(2));
