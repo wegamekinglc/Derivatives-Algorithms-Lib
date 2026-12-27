@@ -3,6 +3,8 @@
 #include <limits>
 
 #include <dal/curve/ycconst.hpp>
+#include <dal/math/aad/engine.hpp>
+#include <dal/math/aad/statistics.hpp>
 
 #include "xccyinstrumentfixture.hpp"
 
@@ -476,4 +478,33 @@ TEST(XccyInstrumentCalibrationTest, TestNonrootNativeOracleAndDifferenceRefineme
         ASSERT_NE(value.planIdentity_, rescaled.planIdentity_);
         ASSERT_DOUBLE_EQ(value.modelMeasures_[0], rescaled.modelMeasures_[0]);
     }
+}
+
+TEST(XccyInstrumentCalibrationTest, TestCompiledJitXccyInstrumentsMatchesAadet) {
+    auto spec = Spec(XccyNotionalMode_::Value_::MARK_TO_MARKET);
+    spec.knotDates_ = {Date_(2027, 8, 4), END};
+    CurveInstrumentCalibrationOptions_ options;
+    options.jacobianMode_ = CalibrationDerivative_::Value_::AAD;
+    options.computeQuoteJacobian_ = true;
+    const Vector_<> theta{.004, .002};
+
+    const auto aadet = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PreparedXccyInstruments_(spec, options).Evaluate(theta, true);
+    }();
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jit = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PreparedXccyInstruments_(spec, options).Evaluate(theta, true);
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_EQ(jit.modelMeasures_.size(), aadet.modelMeasures_.size());
+    for (size_t i = 0; i < jit.modelMeasures_.size(); ++i)
+        ASSERT_NEAR(jit.modelMeasures_[i], aadet.modelMeasures_[i], 1e-12);
+    ASSERT_EQ(jit.quoteJacobian_.Rows(), aadet.quoteJacobian_.Rows());
+    ASSERT_EQ(jit.quoteJacobian_.Cols(), aadet.quoteJacobian_.Cols());
+    for (int i = 0; i < jit.quoteJacobian_.Rows(); ++i)
+        for (int j = 0; j < jit.quoteJacobian_.Cols(); ++j)
+            ASSERT_NEAR(jit.quoteJacobian_(i, j), aadet.quoteJacobian_(i, j), 1e-10);
 }

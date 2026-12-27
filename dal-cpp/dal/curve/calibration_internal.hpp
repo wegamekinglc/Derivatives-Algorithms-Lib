@@ -477,9 +477,10 @@ namespace Dal {
         AAD::Jit::Kernel_ kernel_;
         size_t nParams_ = 0;
         size_t nResiduals_ = 0;
+        size_t nTotalOutputs_ = 0;
 
-        CompiledResidualKernel_(AAD::Jit::Kernel_ kernel, size_t nParams, size_t nResiduals)
-            : kernel_(std::move(kernel)), nParams_(nParams), nResiduals_(nResiduals) {}
+        CompiledResidualKernel_(AAD::Jit::Kernel_ kernel, size_t nParams, size_t nResiduals, size_t nTotalOutputs)
+            : kernel_(std::move(kernel)), nParams_(nParams), nResiduals_(nResiduals), nTotalOutputs_(nTotalOutputs) {}
 
         template <class PackT_> static std::vector<PackT_>& Workspace(size_t packs) {
             thread_local std::vector<PackT_> ws;
@@ -499,19 +500,29 @@ namespace Dal {
                 (*ws)[i].fill(x[i]);
             kernel_.Prepare(ws->data());
             kernel_.Forward(ws->data());
-            for (size_t r = 0; r < nResiduals_; ++r)
+            for (size_t r = 0; r < nTotalOutputs_; ++r)
                 if (!std::isfinite((*ws)[kernel_.outputs_[r]][0]))
                     return false;
             return true;
         }
 
-        template <class PackT_> bool EvalResidualsTyped(const Vector_<>& x, Vector_<>* out) const {
+        template <class PackT_> void CopyExtras(const std::vector<PackT_>& ws, Vector_<>* extras) const {
+            if (!extras)
+                return;
+            const size_t nExtras = nTotalOutputs_ - nResiduals_;
+            extras->Resize(nExtras);
+            for (size_t i = 0; i < nExtras; ++i)
+                (*extras)[i] = ws[kernel_.outputs_[nResiduals_ + i]][0];
+        }
+
+        template <class PackT_> bool EvalResidualsTyped(const Vector_<>& x, Vector_<>* out, Vector_<>* extras) const {
             auto& ws = Workspace<PackT_>(kernel_.workspacePacks_);
             if (!RunForward(x, &ws))
                 return false;
             out->Resize(nResiduals_);
             for (size_t r = 0; r < nResiduals_; ++r)
                 (*out)[r] = ws[kernel_.outputs_[r]][0];
+            CopyExtras(ws, extras);
             return true;
         }
 
@@ -529,10 +540,11 @@ namespace Dal {
             return true;
         }
 
-        template <class PackT_> bool EvalJacobianTyped(const Vector_<>& x, Matrix_<>* jac) const {
+        template <class PackT_> bool EvalJacobianTyped(const Vector_<>& x, Matrix_<>* jac, Vector_<>* extras) const {
             auto& ws = Workspace<PackT_>(kernel_.workspacePacks_);
             if (!RunForward(x, &ws))
                 return false;
+            CopyExtras(ws, extras);
             jac->Resize(static_cast<int>(nResiduals_), static_cast<int>(nParams_));
             constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
             for (size_t row = 0; row < nResiduals_; row += LANES) {
@@ -549,31 +561,36 @@ namespace Dal {
             return true;
         }
 
-        template <class ComputeResiduals_>
-        static std::optional<CompiledResidualKernel_> CompileRecordedScope(const Vector_<>& probe, ComputeResiduals_&& computeResiduals) {
+        template <class ComputeOutputs_>
+        static std::optional<CompiledResidualKernel_>
+        CompileRecordedScope(const Vector_<>& probe, size_t nResiduals, ComputeOutputs_&& computeOutputs) {
             const auto start = std::chrono::steady_clock::now();
             AAD::Jit::RecordScope_ scope;
             Vector_<AAD::Jit::RecordNumber_> active(probe.size());
             for (size_t i = 0; i < probe.size(); ++i)
                 active[i] = scope.MarkInput(probe[i]);
-            const Vector_<AAD::Jit::RecordNumber_> residuals = computeResiduals(active);
-            if (residuals.empty())
+            const Vector_<AAD::Jit::RecordNumber_> outputs = computeOutputs(active);
+            if (outputs.empty())
                 return std::nullopt;
-            for (const auto& r : residuals)
+            const size_t diffCount = nResiduals > 0 ? nResiduals : outputs.size();
+            if (diffCount > outputs.size())
+                return std::nullopt;
+            for (const auto& r : outputs)
                 scope.MarkOutput(r);
             auto kernel = scope.CompileWide();
             if (!kernel.cacheHit_)
                 AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-            return CompiledResidualKernel_(std::move(kernel), probe.size(), residuals.size());
+            return CompiledResidualKernel_(std::move(kernel), probe.size(), diffCount, outputs.size());
         }
 
     public:
-        template <class ComputeResiduals_>
-        static std::optional<CompiledResidualKernel_> TryCompile(const Vector_<>& probe, ComputeResiduals_&& computeResiduals) {
+        template <class ComputeOutputs_>
+        static std::optional<CompiledResidualKernel_>
+        TryCompileWithExtras(const Vector_<>& probe, size_t nResiduals, ComputeOutputs_&& computeOutputs) {
             if (!AAD::CaptureEngine().jit_ || !AAD::Jit::Available() || probe.empty())
                 return std::nullopt;
             try {
-                return CompileRecordedScope(probe, std::forward<ComputeResiduals_>(computeResiduals));
+                return CompileRecordedScope(probe, nResiduals, std::forward<ComputeOutputs_>(computeOutputs));
             } catch (const AAD::Jit::Unsupported_&) {
                 return std::nullopt;
             } catch (const Exception_&) {
@@ -581,21 +598,28 @@ namespace Dal {
             }
         }
 
-        [[nodiscard]] bool TryEvalResiduals(const Vector_<>& x, Vector_<>* out) const {
-            if (!AAD::CaptureEngine().jit_)
-                return false;
-            return kernel_.lanes_ == 8 ? EvalResidualsTyped<AAD::Jit::Pack512_>(x, out) : EvalResidualsTyped<AAD::Jit::Pack_>(x, out);
+        template <class ComputeResiduals_>
+        static std::optional<CompiledResidualKernel_> TryCompile(const Vector_<>& probe, ComputeResiduals_&& computeResiduals) {
+            return TryCompileWithExtras(probe, 0, std::forward<ComputeResiduals_>(computeResiduals));
         }
 
-        [[nodiscard]] bool TryEvalJacobianMatrix(const Vector_<>& x, Matrix_<>* jac) const {
+        [[nodiscard]] bool TryEvalResiduals(const Vector_<>& x, Vector_<>* out, Vector_<>* extras = nullptr) const {
             if (!AAD::CaptureEngine().jit_)
                 return false;
-            return kernel_.lanes_ == 8 ? EvalJacobianTyped<AAD::Jit::Pack512_>(x, jac) : EvalJacobianTyped<AAD::Jit::Pack_>(x, jac);
+            return kernel_.lanes_ == 8 ? EvalResidualsTyped<AAD::Jit::Pack512_>(x, out, extras)
+                                       : EvalResidualsTyped<AAD::Jit::Pack_>(x, out, extras);
         }
 
-        [[nodiscard]] std::unique_ptr<XCurveJacobian_> TryEvalJacobian(const Vector_<>& x) const {
+        [[nodiscard]] bool TryEvalJacobianMatrix(const Vector_<>& x, Matrix_<>* jac, Vector_<>* extras = nullptr) const {
+            if (!AAD::CaptureEngine().jit_)
+                return false;
+            return kernel_.lanes_ == 8 ? EvalJacobianTyped<AAD::Jit::Pack512_>(x, jac, extras)
+                                       : EvalJacobianTyped<AAD::Jit::Pack_>(x, jac, extras);
+        }
+
+        [[nodiscard]] std::unique_ptr<XCurveJacobian_> TryEvalJacobian(const Vector_<>& x, Vector_<>* extras = nullptr) const {
             Matrix_<> jac;
-            if (!TryEvalJacobianMatrix(x, &jac))
+            if (!TryEvalJacobianMatrix(x, &jac, extras))
                 return nullptr;
             return std::make_unique<XCurveJacobian_>(std::move(jac));
         }

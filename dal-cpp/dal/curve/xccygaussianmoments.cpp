@@ -1,6 +1,7 @@
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
 
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/curve/xccygaussianmomentmath.hpp>
 #include <dal/curve/xccyscript_internal.hpp>
 #include <dal/time/dateutils.hpp>
@@ -259,8 +260,11 @@ namespace Dal {
     }
     template struct XccyGaussianMomentValues_<double>;
     template struct XccyGaussianMomentValues_<AAD::Number_>;
+    template struct XccyGaussianMomentValues_<AAD::Jit::RecordNumber_>;
     template XccyGaussianMomentValues_<double>
     EvaluateXccyGaussianMoments(const XccyGaussianMomentProgram_&, const XccyGaussianModelData_&, const Vector_<double>&);
     template XccyGaussianMomentValues_<AAD::Number_>
     EvaluateXccyGaussianMoments(const XccyGaussianMomentProgram_&, const XccyGaussianModelData_&, const Vector_<AAD::Number_>&);
+    template XccyGaussianMomentValues_<AAD::Jit::RecordNumber_>
+    EvaluateXccyGaussianMoments(const XccyGaussianMomentProgram_&, const XccyGaussianModelData_&, const Vector_<AAD::Jit::RecordNumber_>&);
 } // namespace Dal

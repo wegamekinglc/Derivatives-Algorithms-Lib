@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <mutex>
 #include <tuple>
 #include <vector>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/xccygaussianmoments.hpp>
 #include <dal/math/aad/detail/tapejit.hpp>
 #include <dal/math/aad/engine.hpp>
@@ -711,7 +713,281 @@ namespace Dal {
                 PullbackStage1(batchGradB_, invPaths, &batch->coefficients_->db_);
             }
         };
+
+        template <class PackT_> class DirectJitRunner_ final : public XccyMcInternal::PreparedJitRunner_ {
+            static constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            std::shared_ptr<const XccyMcInternal::CompiledXccyKernel_> compiled_;
+            bool aad_;
+            std::vector<PackT_> preparedSpace_;
+
+            void WriteDirectLane(size_t k, const Vector_<>& pathBuf, std::vector<PackT_>* space) const {
+                const size_t dim = compiled_->dim_;
+                const size_t base = compiled_->nCoeffs_;
+                for (size_t d = 0; d < dim; ++d) {
+                    const double v = pathBuf[d];
+                    if (!std::isfinite(v))
+                        XccyGaussianDetail::NumericalCheck(false, "innovation");
+                    (*space)[base + d][k] = v;
+                }
+            }
+
+            void FillDirectChunk(PseudoRandom_* rng,
+                                 size_t path,
+                                 size_t live,
+                                 Vector_<>* pathBuf,
+                                 std::vector<PackT_>* space,
+                                 Vector_<>* firstNormals,
+                                 size_t* failedOffset) const {
+                const size_t dim = compiled_->dim_;
+                const size_t base = compiled_->nCoeffs_;
+                if (live < LANES)
+                    for (size_t d = 0; d < dim; ++d)
+                        (*space)[base + d].fill(0.0);
+                for (size_t k = 0; k < live; ++k) {
+                    *failedOffset = path + k;
+                    if (dim > 0)
+                        rng->FillNormal(pathBuf);
+                    if (path == 0 && k == 0)
+                        *firstNormals = *pathBuf;
+                    WriteDirectLane(k, *pathBuf, space);
+                }
+            }
+
+            void ValidateDirectOutputs(const std::vector<PackT_>& space, size_t path, size_t live, size_t* failedOffset) const {
+                const auto& out = compiled_->kernel_.outputs_;
+                for (size_t k = 0; k < live; ++k) {
+                    *failedOffset = path + k;
+                    const double a = space[out[0]][k], b = space[out[1]][k];
+                    if (!(std::isfinite(a) && std::isfinite(b)))
+                        Check(false, "CalibrationNumericalFailure", "/execution/payment", "finite source A/B");
+                    CheckResolvedScalar(space[out[2]][k], space[out[3]][k], space[out[4]][k] * compiled_->lowRoundFactor_,
+                                        space[out[5]][k] * compiled_->highRoundFactor_, compiled_->views_);
+                }
+            }
+
+            void AccumulateSweepPacks(size_t outSlot, size_t live, std::vector<PackT_>* space, std::vector<PackT_>* acc) const {
+                const auto& kernel = compiled_->kernel_;
+                kernel.ClearSeeds(space->data());
+                for (size_t k = 0; k < live; ++k)
+                    (*space)[kernel.outputSeeds_[outSlot]][k] = 1.0;
+                kernel.ClearAdjoints(space->data());
+                kernel.Reverse(space->data());
+                AAD::Jit::CountSweep(true);
+                for (size_t c = 0; c < compiled_->nCoeffs_; ++c) {
+                    const auto& grad = (*space)[kernel.primalPacks_ + c];
+                    auto& dst = (*acc)[c];
+                    for (size_t k = 0; k < live; ++k)
+                        dst[k] += grad[k];
+                }
+            }
+
+            static void ReducePackGrads(const std::vector<PackT_>& acc, Vector_<>* out) {
+                out->Resize(acc.size());
+                for (size_t c = 0; c < acc.size(); ++c) {
+                    double sum = 0.0;
+                    for (size_t k = 0; k < LANES; ++k)
+                        sum += acc[c][k];
+                    (*out)[c] = sum;
+                }
+            }
+
+            void StepDirectChunk(size_t path,
+                                 size_t live,
+                                 double invPaths,
+                                 PseudoRandom_* rng,
+                                 Vector_<>* pathBuf,
+                                 std::vector<PackT_>* space,
+                                 std::vector<PackT_>* accA,
+                                 std::vector<PackT_>* accB,
+                                 XccyMcInternal::DirectBatchOutput_* out) const {
+                FillDirectChunk(rng, path, live, pathBuf, space, &out->firstNormals_, &out->failedPathOffset_);
+                compiled_->kernel_.Forward(space->data());
+                ValidateDirectOutputs(*space, path, live, &out->failedPathOffset_);
+                const auto& outs = compiled_->kernel_.outputs_;
+                for (size_t k = 0; k < live; ++k) {
+                    out->sumA_ += (*space)[outs[0]][k] * invPaths;
+                    out->sumB_ += (*space)[outs[1]][k] * invPaths;
+                }
+                if (aad_) {
+                    AccumulateSweepPacks(0, live, space, accA);
+                    AccumulateSweepPacks(1, live, space, accB);
+                }
+            }
+
+            void ExecuteLoop(int seed, size_t firstCoord, size_t paths, bool scalarRng, XccyMcInternal::DirectBatchOutput_* out) const {
+                auto space = preparedSpace_;
+                std::vector<PackT_> accA, accB;
+                if (aad_) {
+                    PackT_ zero{};
+                    zero.fill(0.0);
+                    accA.assign(compiled_->nCoeffs_, zero);
+                    accB.assign(compiled_->nCoeffs_, zero);
+                }
+                const size_t dim = compiled_->dim_;
+                auto rng = dim > 0 ? New(RNGType_("MRG32"), seed, scalarRng ? 1 : dim, true) : nullptr;
+                if (rng)
+                    rng->SkipNormalTo(firstCoord);
+                Vector_<> pathBuf(dim, 0.0);
+                const double invPaths = paths > 0 ? 1.0 / static_cast<double>(paths) : 0.0;
+                for (size_t path = 0; path < paths;) {
+                    const size_t live = std::min(LANES, paths - path);
+                    StepDirectChunk(path, live, invPaths, rng.get(), &pathBuf, &space, &accA, &accB, out);
+                    path += live;
+                }
+                if (aad_) {
+                    ReducePackGrads(accA, &out->gradA_);
+                    ReducePackGrads(accB, &out->gradB_);
+                }
+            }
+
+        public:
+            DirectJitRunner_(const XccyMcInternal::Member_& member,
+                             const AAD::XccyGaussian_<double>& model,
+                             std::shared_ptr<const XccyMcInternal::CompiledXccyKernel_> compiled)
+                : compiled_(std::move(compiled)), aad_(member.settings_.aad_), preparedSpace_(compiled_->kernel_.workspacePacks_) {
+                Vector_<> coeffValues;
+                ExtractModelCoefficients(model, compiled_->rateSpecs_, &coeffValues);
+                Check(coeffValues.size() == compiled_->nCoeffs_, "CalibrationContextMismatch", "/derivatives/mapping",
+                      "unchanged prepared path coefficient axis");
+                for (size_t i = 0; i < compiled_->nCoeffs_; ++i)
+                    preparedSpace_[i].fill(coeffValues[i]);
+                compiled_->kernel_.Prepare(preparedSpace_.data());
+            }
+
+            DirectJitRunner_(const XccyMcInternal::Member_& member,
+                             const Handle_<XccyGaussianModelData_>& data,
+                             std::shared_ptr<const XccyMcInternal::CompiledXccyKernel_> compiled)
+                : compiled_(std::move(compiled)), aad_(member.settings_.aad_), preparedSpace_(compiled_->kernel_.workspacePacks_) {
+                if (aad_)
+                    XccyMcInternal::RequireDerivatives(*data, member.settings_);
+                const Script::XccyScriptPathProvider_<double> lowProbe(member.zero_, data), highProbe(member.unit_, data);
+                Check(lowProbe.Model().SimDim() == member.mapping_.dimension_ && lowProbe.Model().Grid() == highProbe.Model().Grid(),
+                      "CalibrationContextMismatch", "/sampling/mapping", "unchanged prepared grid and five-slot mapping");
+                Vector_<> coeffValues;
+                ExtractModelCoefficients(lowProbe.Model(), compiled_->rateSpecs_, &coeffValues);
+                Check(coeffValues.size() == compiled_->nCoeffs_, "CalibrationContextMismatch", "/derivatives/mapping",
+                      "unchanged prepared path coefficient axis");
+                for (size_t i = 0; i < compiled_->nCoeffs_; ++i)
+                    preparedSpace_[i].fill(coeffValues[i]);
+                compiled_->kernel_.Prepare(preparedSpace_.data());
+            }
+
+            void RunDirectRange(int seed, size_t firstCoord, size_t paths, bool scalarRng, XccyMcInternal::DirectBatchOutput_* out) const override {
+                *out = XccyMcInternal::DirectBatchOutput_{};
+                try {
+                    ExecuteLoop(seed, firstCoord, paths, scalarRng, out);
+                } catch (...) {
+                    out->error_ = std::current_exception();
+                }
+            }
+        };
+
+        class Stage1Pullback_ {
+            std::unique_ptr<AAD::RecordingScope_> recording_;
+            std::unique_ptr<Script::XccyScriptPathProvider_<AAD::Number_>> provider_;
+            Vector_<AAD::Number_> coeffs_;
+            Matrix_<> nativeMap_;
+            Vector_<size_t> columns_;
+            size_t nodes_ = 0;
+            size_t bytes_ = 0;
+
+        public:
+            Stage1Pullback_(const XccyMcInternal::Member_& member,
+                            const Handle_<XccyGaussianModelData_>& data,
+                            const Vector_<RateFactorSpec_>& rateSpecs) {
+                XccyMcInternal::RequireDerivatives(*data, member.settings_);
+                recording_ = Recording<AAD::Number_>();
+                provider_ = std::make_unique<Script::XccyScriptPathProvider_<AAD::Number_>>(member.zero_, data);
+                Vector_<String_> labels;
+                nativeMap_ = XccyGaussianMomentNativeMap(*data, &labels);
+                Check(provider_->Model().ParameterLabels() == XccyGaussianMomentInputs(*data).labels_, "CalibrationContextMismatch",
+                      "/derivatives/mapping", "runtime and snapshot map have identical ordered axes");
+                columns_ = CalibrationMcParameterColumns(labels, member.settings_.parameterLabels_);
+                ExtractModelCoefficients(provider_->Model(), rateSpecs, &coeffs_);
+                recording_->FinishRecording();
+                nodes_ = std::max<size_t>(1, static_cast<size_t>(AAD::Tape()->nodes_.Size()));
+                bytes_ = AAD::MeasureTape(*AAD::Tape()).capacityBytes_;
+            }
+
+            [[nodiscard]] size_t Nodes() const { return nodes_; }
+            [[nodiscard]] size_t Bytes() const { return bytes_; }
+
+            [[nodiscard]] Matrix_<> BuildJacobian() const {
+                Matrix_<> jac(static_cast<int>(coeffs_.size()), static_cast<int>(columns_.size()), 0.0);
+                const auto& params = provider_->Model().Parameters();
+                for (size_t c = 0; c < coeffs_.size(); ++c) {
+                    if (coeffs_[c].IsPassive())
+                        continue;
+                    recording_->ClearAdjoints();
+                    Adjoint(coeffs_[c]) = 1.0;
+                    recording_->Reverse();
+                    for (size_t j = 0; j < columns_.size(); ++j) {
+                        double acc = 0.0;
+                        const int col = static_cast<int>(columns_[j]);
+                        for (size_t row = 0; row < params.size(); ++row)
+                            acc += nativeMap_(static_cast<int>(row), col) * Adjoint(*params[row]);
+                        Check(std::isfinite(acc), "CalibrationNumericalFailure", "/derivatives", "finite native partials");
+                        jac(static_cast<int>(c), static_cast<int>(j)) = acc;
+                    }
+                }
+                return jac;
+            }
+
+            void Apply(const Vector_<>& coeffGrad, double scale, Vector_<>* dst) const {
+                recording_->ClearAdjoints();
+                for (size_t c = 0; c < coeffs_.size(); ++c)
+                    if (coeffGrad[c] != 0.0 && !coeffs_[c].IsPassive())
+                        Adjoint(coeffs_[c]) += coeffGrad[c];
+                recording_->Reverse();
+                const auto& params = provider_->Model().Parameters();
+                for (size_t j = 0; j < columns_.size(); ++j) {
+                    double acc = 0.0;
+                    const int col = static_cast<int>(columns_[j]);
+                    for (size_t row = 0; row < params.size(); ++row)
+                        acc += nativeMap_(static_cast<int>(row), col) * Adjoint(*params[row]);
+                    if (!std::isfinite(acc))
+                        Check(false, "CalibrationNumericalFailure", "/derivatives", "finite native partials");
+                    (*dst)[j] += acc * scale;
+                }
+            }
+        };
+        void ApplyStage1Jacobian(const Matrix_<>& jac, const Vector_<>& coeffGrad, double scale, Vector_<>* dst) {
+            const int rows = jac.Rows();
+            const int cols = jac.Cols();
+            for (int j = 0; j < cols; ++j) {
+                double acc = 0.0;
+                for (int c = 0; c < rows; ++c)
+                    acc += coeffGrad[c] * jac(c, j);
+                Check(std::isfinite(acc), "CalibrationNumericalFailure", "/derivatives", "finite native partials");
+                (*dst)[j] += acc * scale;
+            }
+        }
+
+        void RequireScalarTapeForAad(bool aad) {
+            if (!aad)
+                return;
+            Check(!AAD::Tape()->multi_ && AAD::Tape()->numAdj_ == 1, "DerivativeUnavailable", "/derivatives/tape", "scalar native tape");
+            Check(!AAD::HasCallerRecording(), "DerivativeUnavailable", "/derivatives/tape", "available independent scalar recording");
+        }
+
+        std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>
+        MakeDirectRunnerFromModel(const XccyMcInternal::Member_& member,
+                                  const AAD::XccyGaussian_<double>& model,
+                                  const std::shared_ptr<const XccyMcInternal::CompiledXccyKernel_>& kernel) {
+            if (kernel->kernel_.lanes_ == 8)
+                return std::make_shared<DirectJitRunner_<AAD::Jit::Pack512_>>(member, model, kernel);
+            return std::make_shared<DirectJitRunner_<AAD::Jit::Pack_>>(member, model, kernel);
+        }
     } // namespace
+
+    struct XccyMcInternal::Member_::DefaultDirectCache_ {
+        std::shared_ptr<const XccyMcInternal::PreparedJitRunner_> runner_;
+        std::once_flag stage1Once_;
+        Matrix_<> stage1Jacobian_;
+        size_t stage1Nodes_ = 0;
+        size_t stage1Bytes_ = 0;
+        bool hasStage1_ = false;
+    };
 
     void XccyMcInternal::Accumulate(const CalibrationAffineCoefficients_& c, size_t paths, CalibrationMcBatchValue_* batch) {
         batch->coefficients_->a_ += c.a_ / paths;
@@ -740,6 +1016,9 @@ namespace Dal {
         mapping_ = Dal::Mapping(provider.Model(), settings.seed_);
         reservation_ = PrepareXccyMcReservation(settings, mapping_);
         compiledKernel_ = TryCompileXccyKernel(zero_, unit_, model_, views_);
+        defaultDirectCache_ = std::make_shared<DefaultDirectCache_>();
+        if (compiledKernel_)
+            defaultDirectCache_->runner_ = MakeDirectRunnerFromModel(*this, provider.Model(), compiledKernel_);
         identity_ = Fingerprint(Obj({{"admission", Str(admitted_.PlanIdentity())},
                                      {"model", Str(model->Identity())},
                                      {"mapping", Str(mapping_.identity_)},
@@ -801,11 +1080,177 @@ namespace Dal {
             return std::make_unique<BoundExecution_<AAD::Number_>>(*this, data);
         return std::make_unique<BoundExecution_<double>>(*this, data);
     }
+    std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>
+    XccyMcInternal::Member_::TryPrepareDirectRunner(const Handle_<XccyGaussianModelData_>& data) const {
+        if (!AAD::CaptureEngine().jit_)
+            return nullptr;
+        if (data.get() == model_.get() && defaultDirectCache_ && defaultDirectCache_->runner_) {
+            RequireDerivatives(*data, settings_);
+            RequireScalarTapeForAad(settings_.aad_);
+            return defaultDirectCache_->runner_;
+        }
+        const auto kernel = compiledKernel_ ? compiledKernel_ : TryCompileXccyKernel(zero_, unit_, data, views_);
+        if (!kernel)
+            return nullptr;
+        if (kernel->kernel_.lanes_ == 8)
+            return std::make_shared<DirectJitRunner_<AAD::Jit::Pack512_>>(*this, data, kernel);
+        return std::make_shared<DirectJitRunner_<AAD::Jit::Pack_>>(*this, data, kernel);
+    }
+    namespace {
+        std::shared_ptr<const XccyMcInternal::CompiledXccyKernel_>
+        ResolveDirectKernel(const XccyMcInternal::Member_& member, const Handle_<XccyGaussianModelData_>& data) {
+            if (!AAD::CaptureEngine().jit_)
+                return nullptr;
+            return member.compiledKernel_ ? member.compiledKernel_ : TryCompileXccyKernel(member.zero_, member.unit_, data, member.views_);
+        }
+    } // namespace
+    std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>
+    XccyMcInternal::Member_::PreflightDirect(const Handle_<XccyGaussianModelData_>& data) const {
+        if (data.get() == model_.get() && defaultDirectCache_ && defaultDirectCache_->runner_ && AAD::CaptureEngine().jit_) {
+            RequireDerivatives(*data, settings_);
+            RequireScalarTapeForAad(settings_.aad_);
+            return defaultDirectCache_->runner_;
+        }
+        model_->RequireSameGeometry(*data);
+        RequireDerivatives(*data, settings_);
+        RequireScalarTapeForAad(settings_.aad_);
+        const Script::XccyScriptPathProvider_<> low(zero_, data), high(unit_, data);
+        const auto mapping = Dal::Mapping(low.Model(), settings_.seed_);
+        Check(Bytes(mapping.identity_) == Bytes(mapping_.identity_) && mapping.dimension_ == mapping_.dimension_ &&
+                  low.Model().Grid() == high.Model().Grid(),
+              "CalibrationContextMismatch", "/sampling/mapping", "unchanged full dated mapping");
+        if (const auto kernel = ResolveDirectKernel(*this, data))
+            return MakeDirectRunnerFromModel(*this, low.Model(), kernel);
+        static_cast<void>(Execution(data));
+        return nullptr;
+    }
+    namespace {
+        void RecordDirectTapeStats(CalibrationMcResult_* estimate, size_t nodes, size_t stage1Bytes, size_t wsBytes) {
+            if (!estimate)
+                return;
+            estimate->peakTapeNodes_ = std::max(estimate->peakTapeNodes_, nodes);
+            estimate->peakTapeBytes_ = std::max(estimate->peakTapeBytes_, std::max(stage1Bytes, wsBytes));
+        }
+
+        void PopulateDirectBatchGrads(const XccyMcInternal::DirectBatchOutput_& output,
+                                      size_t paths,
+                                      const Matrix_<>* cachedJac,
+                                      const Stage1Pullback_* stage1,
+                                      CalibrationMcBatchValue_* batch) {
+            if (paths == 0)
+                return;
+            const double invPaths = 1.0 / static_cast<double>(paths);
+            if (cachedJac) {
+                ApplyStage1Jacobian(*cachedJac, output.gradA_, invPaths, &batch->coefficients_->da_);
+                ApplyStage1Jacobian(*cachedJac, output.gradB_, invPaths, &batch->coefficients_->db_);
+            } else if (stage1) {
+                stage1->Apply(output.gradA_, invPaths, &batch->coefficients_->da_);
+                stage1->Apply(output.gradB_, invPaths, &batch->coefficients_->db_);
+            }
+        }
+    } // namespace
+    void XccyMcInternal::Member_::FinalizeDirectBatches(const Handle_<XccyGaussianModelData_>& data,
+                                                        const Vector_<DirectBatchOutput_>& outputs,
+                                                        const Vector_<size_t>& batchPaths,
+                                                        Vector_<CalibrationMcBatchValue_>* batches,
+                                                        CalibrationMcResult_* estimate) const {
+        const size_t nLabels = settings_.parameterLabels_.size();
+        batches->clear();
+        batches->reserve(outputs.size());
+        const auto kernel = compiledKernel_ ? compiledKernel_ : TryCompileXccyKernel(zero_, unit_, data, views_);
+        const Matrix_<>* cachedJac = nullptr;
+        std::unique_ptr<Stage1Pullback_> stage1;
+        if (settings_.aad_) {
+            RequireScalarTapeForAad(true);
+            if (data.get() == model_.get() && defaultDirectCache_) {
+                std::call_once(defaultDirectCache_->stage1Once_, [&]() {
+                    const Stage1Pullback_ builder(*this, data, kernel->rateSpecs_);
+                    defaultDirectCache_->stage1Jacobian_ = builder.BuildJacobian();
+                    defaultDirectCache_->stage1Nodes_ = builder.Nodes();
+                    defaultDirectCache_->stage1Bytes_ = builder.Bytes();
+                    defaultDirectCache_->hasStage1_ = true;
+                });
+                cachedJac = &defaultDirectCache_->stage1Jacobian_;
+                RecordDirectTapeStats(estimate, defaultDirectCache_->stage1Nodes_, defaultDirectCache_->stage1Bytes_, kernel->workspaceBytes_);
+            } else {
+                stage1 = std::make_unique<Stage1Pullback_>(*this, data, kernel->rateSpecs_);
+                RecordDirectTapeStats(estimate, stage1->Nodes(), stage1->Bytes(), kernel->workspaceBytes_);
+            }
+        }
+        for (size_t b = 0; b < outputs.size(); ++b) {
+            CalibrationMcBatchValue_ batch;
+            batch.coefficients_ =
+                CalibrationAffineCoefficients_{outputs[b].sumA_, outputs[b].sumB_, Vector_<>(nLabels, 0.0), Vector_<>(nLabels, 0.0)};
+            PopulateDirectBatchGrads(outputs[b], batchPaths[b], cachedJac, stage1.get(), &batch);
+            batches->push_back(std::move(batch));
+        }
+    }
 
     struct PreparedXccyMc_::Impl_ : XccyMcInternal::Member_ {
         using Member_::Member_;
+        void DispatchDirectRanges(const std::shared_ptr<const XccyMcInternal::PreparedJitRunner_>& runner,
+                                  const Vector_<size_t>& batchPaths,
+                                  size_t totalPaths,
+                                  Vector_<XccyMcInternal::DirectBatchOutput_>* outputs) const {
+            const size_t nRanges = reservation_.ranges_.size();
+            ThreadPool_* pool = ThreadPool_::GetInstance();
+            if (nRanges > 1 && totalPaths >= 32 && pool->NumThreads() > 1) {
+                std::vector<TaskHandle_> futures;
+                futures.reserve(nRanges);
+                for (size_t r = 0; r < nRanges; ++r) {
+                    const size_t firstPath = reservation_.ranges_[r].firstPath_;
+                    const size_t paths = batchPaths[r];
+                    futures.push_back(pool->SpawnTask([runner, seed = settings_.seed_, firstPath, paths, dst = &(*outputs)[r]]() {
+                        runner->RunDirectRange(seed, firstPath, paths, false, dst);
+                        return true;
+                    }));
+                }
+                for (const auto& f : futures)
+                    pool->ActiveWait(f);
+                return;
+            }
+            for (size_t r = 0; r < nRanges; ++r)
+                runner->RunDirectRange(settings_.seed_, reservation_.ranges_[r].firstPath_, batchPaths[r], false, &(*outputs)[r]);
+        }
+        void CommitDirectRanges(const Handle_<XccyGaussianModelData_>& data,
+                                Vector_<XccyMcInternal::DirectBatchOutput_>* outputs,
+                                const Vector_<size_t>& batchPaths,
+                                XccyMcResult_* result) const {
+            const size_t nRanges = reservation_.ranges_.size();
+            for (size_t r = 0; r < nRanges; ++r)
+                if ((*outputs)[r].error_)
+                    std::rethrow_exception((*outputs)[r].error_);
+            Vector_<CalibrationMcBatchValue_> batches;
+            FinalizeDirectBatches(data, *outputs, batchPaths, &batches, &result->estimate_);
+            for (size_t r = 0; r < nRanges; ++r) {
+                XccyMcInternal::FinishBatch(coupon_, &batches[r]);
+                result->estimate_.batches_.push_back(std::move(batches[r]));
+                result->estimate_.ranges_.push_back({reservation_.ranges_[r].firstPath_, batchPaths[r]});
+                result->estimate_.pathsPerView_ += batchPaths[r];
+                result->consumedCoordinates_ += batchPaths[r] * mapping_.dimension_;
+                if (batchPaths[r] > 0)
+                    result->firstNormals_.push_back(std::move((*outputs)[r].firstNormals_));
+            }
+        }
+        bool TryRunDirect(const Handle_<XccyGaussianModelData_>& data, XccyMcResult_* result) const {
+            if (settings_.retainPaths_)
+                return false;
+            const auto runner = TryPrepareDirectRunner(data);
+            if (!runner)
+                return false;
+            const size_t nRanges = reservation_.ranges_.size();
+            Vector_<XccyMcInternal::DirectBatchOutput_> outputs(nRanges);
+            Vector_<size_t> batchPaths(nRanges);
+            size_t totalPaths = 0;
+            for (size_t r = 0; r < nRanges; ++r) {
+                batchPaths[r] = reservation_.ranges_[r].pathEnd_ - reservation_.ranges_[r].firstPath_;
+                totalPaths += batchPaths[r];
+            }
+            DispatchDirectRanges(runner, batchPaths, totalPaths, &outputs);
+            CommitDirectRanges(data, &outputs, batchPaths, result);
+            return true;
+        }
         [[nodiscard]] XccyMcResult_ Run(const Handle_<XccyGaussianModelData_>& data) const {
-            auto execution = Execution(data);
             XccyMcResult_ result;
             result.mapping_ = mapping_;
             result.reservation_ = reservation_;
@@ -819,19 +1264,22 @@ namespace Dal {
             estimate.parameterLabels_ = settings_.parameterLabels_;
             estimate.validation_ = settings_.phase_ == XccyMonteCarloPhase_::Value_::Validation;
             estimate.heldOut_ = settings_.phase_ == XccyMonteCarloPhase_::Value_::HeldOut;
-            auto rng = New(RNGType_("MRG32"), settings_.seed_, mapping_.dimension_, true);
-            const size_t n = settings_.parameterLabels_.size();
-            const size_t width = execution->BatchWidth();
-            for (const auto& range : reservation_.ranges_) {
-                rng->SkipNormalTo(range.firstPath_);
-                const size_t paths = range.pathEnd_ - range.firstPath_;
-                CalibrationMcBatchValue_ batch;
-                batch.coefficients_ = CalibrationAffineCoefficients_{0., 0., Vector_<>(n, 0.), Vector_<>(n, 0.)};
-                RunRange(paths, width, execution.get(), rng.get(), &batch, &result);
-                XccyMcInternal::FinishBatch(coupon_, &batch);
-                estimate.batches_.push_back(batch);
-                estimate.ranges_.push_back({range.firstPath_, paths});
-                estimate.pathsPerView_ += paths;
+            if (!TryRunDirect(data, &result)) {
+                auto execution = Execution(data);
+                auto rng = New(RNGType_("MRG32"), settings_.seed_, mapping_.dimension_, true);
+                const size_t n = settings_.parameterLabels_.size();
+                const size_t width = execution->BatchWidth();
+                for (const auto& range : reservation_.ranges_) {
+                    rng->SkipNormalTo(range.firstPath_);
+                    const size_t paths = range.pathEnd_ - range.firstPath_;
+                    CalibrationMcBatchValue_ batch;
+                    batch.coefficients_ = CalibrationAffineCoefficients_{0., 0., Vector_<>(n, 0.), Vector_<>(n, 0.)};
+                    RunRange(paths, width, execution.get(), rng.get(), &batch, &result);
+                    XccyMcInternal::FinishBatch(coupon_, &batch);
+                    estimate.batches_.push_back(batch);
+                    estimate.ranges_.push_back({range.firstPath_, paths});
+                    estimate.pathsPerView_ += paths;
+                }
             }
             estimate.engineRuns_ = 2 * estimate.batches_.size();
             XccyMcInternal::Summarize(&result, admitted_, coupon_);
