@@ -14,10 +14,12 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <dal/math/aad/engine.hpp>
 #include <dal/utilities/exceptions.hpp>
 #include <deque>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -30,34 +32,53 @@ namespace Dal {
     class ThreadPoolTestAccess_;
 
     class ThreadPool_ {
+        struct alignas(64) WorkerSlot_ {
+            std::mutex mutex_;
+            std::condition_variable cv_;
+            std::deque<Task_> tasks_;
+            std::atomic<size_t> size_{0};
+            bool accepting_{false};
+            bool stopping_{false};
+            bool sleeping_{false};
+        };
+
         static ThreadPool_ instance_;
-        std::deque<Task_> taskQueue_;
+        size_t maxSlots_;
+        std::unique_ptr<WorkerSlot_[]> slots_;
         std::vector<std::thread> threads_;
         std::mutex lifecycleMutex_;
         std::mutex transitionMutex_;
         std::condition_variable lifecycleCondition_;
-        std::condition_variable workCondition_;
         size_t threadCount_;
         std::atomic<size_t> cachedThreadCount_;
-        std::atomic<size_t> queuedCount_;
+        std::atomic<size_t> activeSlots_;
+        std::atomic<uint64_t> sleepingMask_;
         size_t generation_;
         size_t activeCallers_;
-        size_t sleepingWorkers_;
-        size_t pendingWakeups_;
         bool active_;
         std::atomic<bool> cachedActive_;
         bool stopping_;
         std::atomic<void (*)()> beforeWorkerClaimHookForTesting_;
         static thread_local size_t tlsNum_;
         static thread_local bool tlsExecutingTask_;
+        static thread_local size_t tlsSubmitCursor_;
 
         friend class ThreadPoolTestAccess_;
 
         void ReleaseActiveCaller(size_t generation);
+        size_t SelectSubmitSlot(size_t nSlots) const noexcept;
+        bool TryPushSlot(size_t slotIdx, Task_& task);
         void SubmitTask(Task_ task);
-        void SpinWaitForWork() const noexcept;
-        bool WaitForWorkLocked(std::unique_lock<std::mutex>& lock);
-        bool ClaimNextTask(Task_* task);
+        void SpinWaitSlot(const WorkerSlot_& slot) const noexcept;
+        bool PopFromSlotLocked(WorkerSlot_& slot, std::unique_lock<std::mutex>& lock, Task_* task);
+        bool TryStealFromSlot(WorkerSlot_& peer, Task_* task);
+        bool TryStealTask(size_t workerIdx, Task_* task);
+        bool PreClaimFastPath(size_t workerIdx, WorkerSlot_& own, Task_* task);
+        void WaitForSlotWorkLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock);
+        bool WaitOrStealLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock, Task_* task);
+        bool ClaimNextTask(size_t workerIdx, Task_* task);
+        bool TryPopForCaller(Task_* task, size_t* generation);
+        void MarkSleeping(size_t workerIdx, bool sleeping) noexcept;
 
         class ActiveCallerGuard_ {
             ThreadPool_* owner_;

@@ -457,3 +457,32 @@ TEST(ConcurrencyTest, TestThreadPoolHighThroughputBurstsAndReuse) {
     threadPool->Stop();
     ASSERT_FALSE(threadPool->IsActive());
 }
+
+TEST(ConcurrencyTest, TestThreadPoolWorkerWakesAfterCallerStealsQueuedTask) {
+    if (ExpectedThreadCount(2) < 2)
+        GTEST_SKIP() << "requires one pool worker in addition to the caller";
+
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(2, true);
+    ASSERT_EQ(threadPool->NumThreads(), 2u);
+
+    for (int round = 0; round < 32; ++round) {
+        if ((round & 7) == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        auto stolen = threadPool->SpawnTask([]() { return true; });
+        threadPool->ActiveWait(stolen);
+        ASSERT_TRUE(stolen.get());
+
+        std::atomic<size_t> workerId{0};
+        auto followUp = threadPool->SpawnTask([&workerId]() {
+            workerId.store(ThreadPool_::ThreadNum(), std::memory_order_release);
+            return true;
+        });
+        ASSERT_EQ(followUp.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        ASSERT_TRUE(followUp.get());
+        ASSERT_NE(workerId.load(std::memory_order_acquire), 0u);
+    }
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}
