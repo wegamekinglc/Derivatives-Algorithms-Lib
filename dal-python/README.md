@@ -372,8 +372,8 @@ accept several named future EQ indices; BS accepts one distinct index.
 Future IR discount-factor, Libor, and swap observations are supported by the
 single-currency GSR model. The Python model constructors do not expose
 the [C++ Hybrid FX basket](../docs/models/hybrid-model.md#fx-and-foreign-equities)
-for future FX observations. Composite and delivery-suffixed EQ observations
-are unsupported.
+for future FX observations. Composite indices are unsupported.
+Delivery-suffixed EQ indices are supported for historical fixings only.
 `default_index` gives legacy `SPOT()` an identity; it does not affect `FIX`
 literals. Unbound future-only `SPOT()` remains supported for one-asset models.
 Multi-asset `SPOT()` always requires a default, which also selects the one LSM
