@@ -432,6 +432,7 @@ TEST(LsmcCheckpointTest, TestScalarFitAcrossNativePathChunkWithoutValidation) {
     }
     const ScriptProductData_ product("chunk boundary", dates, scripts);
     auto simulation = CheckpointSettings();
+    simulation.aadEngine_ = "AADET";
     simulation.lsmcTrainingPaths_ = 8193;
     simulation.lsmcValidationPaths_.reset();
     simulation.lsmcBasisDegree_ = 3;

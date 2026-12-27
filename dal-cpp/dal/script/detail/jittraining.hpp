@@ -60,6 +60,9 @@ namespace Dal::Script::Detail {
         double* sumSqOut_;
         Vector_<size_t>* exerciseCountsOut_;
         AadExecution_* execution_ = nullptr;
+        size_t replicates_ = 1;
+        std::optional<int> pricingSeed_;
+        Vector_<double>* replicateMeansOut_ = nullptr;
     };
 
     bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& request);

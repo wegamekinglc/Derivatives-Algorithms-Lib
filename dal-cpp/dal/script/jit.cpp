@@ -1052,6 +1052,11 @@ namespace Dal::Script {
                     }
                 }
 
+                Scalar_ C2PositivePartJit(Scalar_ x, double width) const {
+                    const auto t = Min(Max(x / x.graph_->Literal(width), zero_), one_);
+                    return x * t * t * (6.0 + t * (-8.0 + 3.0 * t));
+                }
+
                 Scalar_ ApplyExtremum(Scalar_ a, Scalar_ b, bool maximum) const {
                     const auto raw = maximum ? Max(a, b) : Min(a, b);
                     if (!secondOrder_ || settings_.eps_ <= 0.0)
@@ -1064,6 +1069,16 @@ namespace Dal::Script {
                     return Select(inBand, mid, raw);
                 }
 
+                Scalar_ ApplyConstMax(Cursor_* cursor, Scalar_ x, bool left) const {
+                    if (exercise_ && secondOrder_) {
+                        const int idx = cursor->Next();
+                        Admit(constants_[idx] == 0.0 && settings_.eps_ > 0.0, "Unsupported LSMC second-order extremum");
+                        return C2PositivePartJit(x, settings_.eps_);
+                    }
+                    const auto lit = cursor->Literal();
+                    return left ? ApplyExtremum(lit, x, true) : ApplyExtremum(x, lit, true);
+                }
+
                 bool ExtremaAndNegation(int op, Cursor_* cursor, State_* state) {
                     auto& stack = state->stack_;
                     switch (op) {
@@ -1074,13 +1089,13 @@ namespace Dal::Script {
                         stack.back() = ApplyExtremum(stack.back(), cursor->Literal(), false);
                         return true;
                     case Max2Const:
-                        stack.back() = ApplyExtremum(stack.back(), cursor->Literal(), true);
+                        stack.back() = ApplyConstMax(cursor, stack.back(), false);
                         return true;
                     case ConstMin2:
                         stack.back() = ApplyExtremum(cursor->Literal(), stack.back(), false);
                         return true;
                     case ConstMax2:
-                        stack.back() = ApplyExtremum(cursor->Literal(), stack.back(), true);
+                        stack.back() = ApplyConstMax(cursor, stack.back(), true);
                         return true;
                     case FuzzyNot:
                         stack.back() = one_ - stack.back();
@@ -1302,6 +1317,11 @@ namespace Dal::Script {
                 return continuation;
             }
 
+            Scalar_ C2ExerciseRampSafeJit(Scalar_ value, double lower, double invWidth, Scalar_ zero, Scalar_ one) {
+                const auto t = Min(Max((value - lower) * invWidth, zero), one);
+                return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
+            }
+
             Scalar_ Blend(const Values_& features, Scalar_ h, Scalar_ hold, const ExerciseRegression_& fit, double width) {
                 Admit(width > 0.0, "Invalid JIT exercise width");
                 auto& g = *h.graph_;
@@ -1311,12 +1331,24 @@ namespace Dal::Script {
                 return d * h + (one - d) * hold;
             }
 
+            Scalar_ C2ExerciseBlendJit(const Values_& features, Scalar_ h, Scalar_ hold, const ExerciseRegression_& fit, double width) {
+                Admit(width > 0.0, "Invalid JIT exercise width");
+                auto& g = *h.graph_;
+                const auto zero = g.Literal(0.0), one = g.Literal(1.0);
+                const auto continuation = EvaluateContinuation(features, fit, zero, one);
+                const double invW = 1.0 / width;
+                const auto d =
+                    C2ExerciseRampSafeJit(h, 0.0, invW, zero, one) * C2ExerciseRampSafeJit(h - continuation, -0.5 * width, invW, zero, one);
+                return d * h + (one - d) * hold;
+            }
+
             Scalar_ ExerciseValue(const JitExercise_& exercise,
                                   const Values_& pays,
                                   const Values_& intrinsics,
                                   const std::vector<Values_>& features,
                                   const Values_& numeraires,
-                                  Scalar_ zero) {
+                                  Scalar_ zero,
+                                  bool secondOrder = false) {
                 auto value = zero;
                 for (size_t i = pays.size(); i-- > 0;) {
                     if (i + 1 < pays.size())
@@ -1324,7 +1356,8 @@ namespace Dal::Script {
                     value = value + pays[i];
                     const size_t day = exercise.eventToExercise_[i];
                     if (day != NO_OPERAND)
-                        value = Blend(features[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day]);
+                        value = secondOrder ? C2ExerciseBlendJit(features[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day])
+                                            : Blend(features[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day]);
                 }
                 return value / numeraires.front();
             }
@@ -1390,7 +1423,7 @@ namespace Dal::Script {
                     graph.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                     return;
                 }
-                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, features, numeraires, zero).slot_;
+                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, features, numeraires, zero, secondOrder).slot_;
             }
 
             constexpr size_t MAX_TLS_BUFFER_BYTES = 4U * 1024U * 1024U;
@@ -1603,6 +1636,12 @@ namespace Dal::Script {
                 return total;
             }
 
+            std::optional<uint64_t> LsmcPricingScrambleKey(size_t replicates, std::optional<int> pricingSeed, size_t replicate) {
+                if (replicates <= 1)
+                    return std::nullopt;
+                return (uint64_t{1} << 63) | (static_cast<uint64_t>(pricingSeed.value_or(0)) << 32) | static_cast<uint64_t>(replicate);
+            }
+
             template <class PackT_>
             void EvaluateTyped(const Path_& path,
                                const Kernel_& kernel,
@@ -1610,13 +1649,14 @@ namespace Dal::Script {
                                const Vector_<>& inputs,
                                const AADBatchSettings_& settings,
                                size_t offset,
+                               std::optional<uint64_t> scrambleKey,
                                AADBatchValues_* result) {
                 constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
                 const auto worker = [&](const auto& run) {
-                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, scrambleKey, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
                     auto& tls = lease.Get();
                     tls.draws_.Resize(graph.normals_);
@@ -1672,16 +1712,17 @@ namespace Dal::Script {
                           const Vector_<>& inputs,
                           const AADBatchSettings_& settings,
                           size_t offset,
+                          std::optional<uint64_t> scrambleKey,
                           AADBatchValues_* result) {
                 if (kernel.lanes_ == 8)
-                    EvaluateTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, result);
+                    EvaluateTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, scrambleKey, result);
                 else
-                    EvaluateTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, result);
+                    EvaluateTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, scrambleKey, result);
             }
 
             bool SupportsExercise(const PreparedScript_& prepared) {
                 const auto& s = prepared.Simulation();
-                return !s.lsmcRqmcReplicates_ && !s.lsmcTrainingMemoryMb_ && s.rsg_ != "irn";
+                return !s.lsmcTrainingMemoryMb_ && s.rsg_ != "irn";
             }
 
             Vector_<> BindCoefficients(const AAD::GSR_<double>* rates, size_t) {
@@ -5451,7 +5492,19 @@ namespace Dal::Script {
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 AppendActiveInputs(model, rates != nullptr || direct, product.ConstVarValues(), graph.active_, &inputs);
                 AADBatchValues_ totals(graph.active_);
-                Evaluate(path, code, model, inputs, settings, exercise ? exercise->offset_ : 0, &totals);
+                const size_t replicates = exercise ? exercise->replicates_ : 1U;
+                const size_t baseOffset = exercise ? exercise->offset_ : 0U;
+                const auto pricingSeed = exercise ? exercise->pricingSeed_ : std::nullopt;
+                for (size_t r = 0; r < replicates; ++r) {
+                    const auto key = LsmcPricingScrambleKey(replicates, pricingSeed, r);
+                    Evaluate(path, code, model, inputs, settings, baseOffset + r * settings.nPaths_, key, &totals);
+                }
+                if (replicates > 1) {
+                    const double invRep = 1.0 / static_cast<double>(replicates);
+                    totals.aggregated_ *= invRep;
+                    for (double& risk : totals.risks_)
+                        risk *= invRep;
+                }
                 result->aggregated_ = totals.aggregated_;
                 FinalizeJitRisks(*prepared, data, rates, path.pullback_, settings, &totals.risks_, &result->risks_);
                 result->aad_ = MakeJitExecution(code, bytes, elapsed);
@@ -5488,13 +5541,21 @@ namespace Dal::Script {
             }
 
             void CheckSecondOrderPath(const ScriptProduct_& product,
+                                      const PreparedScript_* prepared,
                                       const ScriptCompiled_* program,
                                       const AADBatchSettings_& settings,
-                                      const std::vector<size_t>& cols) {
+                                      const std::vector<size_t>& cols,
+                                      const JitExercise_* exercise) {
                 Admit(JitAvailable() && ResolveSweep(false, 1), "Native JIT unavailable");
                 Admit(program != nullptr && settings.nPaths_ > 0 && !cols.empty(), "Unsupported second-order JIT");
-                Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
-                Admit(settings.rsg_ != "irn" && product.PastEvents().empty() && !product.ContainsExercise(), "Unsupported second-order JIT");
+                Admit(!AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
+                Admit(settings.rsg_ != "irn" && product.PastEvents().empty(), "Unsupported second-order JIT");
+                if (!exercise) {
+                    Admit(!AAD::ProfilingActive() && !product.ContainsExercise(), "Unsupported second-order JIT");
+                    return;
+                }
+                Admit(prepared != nullptr && SupportsExercise(*prepared), "Unsupported LSMC second-order JIT");
+                Admit(!prepared->Simulation().lsmcSecondOrderRecordingCapacityBudgetBytes_.has_value(), "LSMC second-order capacity budget");
             }
 
             template <class PackT_>
@@ -5510,8 +5571,10 @@ namespace Dal::Script {
                 kernel.Validate(space, lanes);
                 if (includePrimal) {
                     const auto& pvPack = space[kernel.outputs_[0]];
-                    for (size_t l = 0; l < lanes; ++l)
+                    for (size_t l = 0; l < lanes; ++l) {
+                        Admit(std::isfinite(pvPack[l]), "Non-finite JIT second-order payoff");
                         *total += pvPack[l];
+                    }
                     kernel.ClearAdjoints(space);
                     kernel.ClearSeeds(space);
                     space[kernel.outputSeeds_[0]].fill(1.0);
@@ -5539,6 +5602,7 @@ namespace Dal::Script {
                                      const Kernel_& kernel,
                                      const SecondOrderAxes_& axes,
                                      bool includePrimal,
+                                     size_t offset,
                                      const PathBatch_& batch,
                                      Random_* random,
                                      Vector_<>* draws,
@@ -5551,7 +5615,7 @@ namespace Dal::Script {
                 std::fill(out->risks_.begin(), out->risks_.end(), 0.0);
                 std::fill(out->secondOrderRisks_.begin(), out->secondOrderRisks_.end(), 0.0);
                 if (random)
-                    random->SkipNormalTo(batch.firstPath_);
+                    random->SkipNormalTo(offset + batch.firstPath_);
                 const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
                     const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
@@ -5593,6 +5657,8 @@ namespace Dal::Script {
                                           const AADBatchSettings_& settings,
                                           const SecondOrderAxes_& axes,
                                           bool includePrimal,
+                                          size_t offset,
+                                          std::optional<uint64_t> scrambleKey,
                                           SimResults_* result) {
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
@@ -5601,7 +5667,7 @@ namespace Dal::Script {
                     capacity, [&] { return SecondOrderChunk_(includePrimal ? graph.active_ : 0U, axes.count_ * axes.width_); }));
                 const double invPaths = 1.0 / static_cast<double>(settings.nPaths_);
                 const auto worker = [&](const auto& run) {
-                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, scrambleKey, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
                     auto& tls = lease.Get();
                     tls.draws_.Resize(graph.normals_);
@@ -5612,7 +5678,7 @@ namespace Dal::Script {
                     kernel.BindPassiveParams(tls.space_.data(), passiveValues);
                     kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
-                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, axes, includePrimal, batch, random.get(),
+                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, axes, includePrimal, offset, batch, random.get(),
                                             &tls.draws_, tls.space_.data(), tls.normalsBuf_.data(), &tls.pack4Buf_, values);
                         NormalizeSecondOrderChunk(invPaths, includePrimal, values);
                     });
@@ -5636,11 +5702,15 @@ namespace Dal::Script {
                                      const AADBatchSettings_& settings,
                                      const SecondOrderAxes_& axes,
                                      bool includePrimal,
+                                     size_t offset,
+                                     std::optional<uint64_t> scrambleKey,
                                      SimResults_* result) {
                 if (kernel.lanes_ == 8)
-                    EvaluateSecondOrderTyped<AAD::Jit::Pack512_>(graph, passiveValues, kernel, model, inputs, settings, axes, includePrimal, result);
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack512_>(
+                        graph, passiveValues, kernel, model, inputs, settings, axes, includePrimal, offset, scrambleKey, result);
                 else
-                    EvaluateSecondOrderTyped<AAD::Jit::Pack_>(graph, passiveValues, kernel, model, inputs, settings, axes, includePrimal, result);
+                    EvaluateSecondOrderTyped<AAD::Jit::Pack_>(
+                        graph, passiveValues, kernel, model, inputs, settings, axes, includePrimal, offset, scrambleKey, result);
             }
 
             struct CompiledTangentChunk_ {
@@ -5677,39 +5747,44 @@ namespace Dal::Script {
                                              const AAD::Model_<double>& model,
                                              const ModelData_& data,
                                              const ScriptCompiled_& program,
-                                             const AADBatchSettings_& settings) {
+                                             const AADBatchSettings_& settings,
+                                             const JitExercise_* exercise) {
                 const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 const auto rateCoeffs = BindCoefficients(rates, times.size());
-                if (prepared) {
+                if (prepared && !exercise) {
                     if (auto looped = TryBuildLoopedPath(product, *prepared, model, data, rates, program, settings, rateCoeffs, true))
                         return std::move(*looped);
                 }
                 const auto defLine = prepared ? Vector_<AAD::SampleDef_>{} : product.DefLine();
                 Path_ path(prepared, times, settings, model, &data, rates, rateCoeffs, product.ConstVarValues(), rates != nullptr,
                            prepared ? nullptr : &defLine);
-                Record(product, prepared, &data, program, settings, nullptr, &path, true);
+                Record(product, prepared, &data, program, settings, exercise, &path, true);
                 return path;
             }
-        } // namespace
 
-        bool TryJitSecondOrder(const ScriptProduct_& product,
-                               const PreparedScript_* prepared,
-                               const AAD::Model_<double>& model,
-                               const ModelData_& data,
-                               const ScriptCompiled_* program,
-                               const AADBatchSettings_& settings,
-                               const std::vector<size_t>& secondOrderCols,
-                               SimResults_* result) {
-            using namespace AAD::Jit;
-            try {
-                CheckSecondOrderPath(product, program, settings, secondOrderCols);
-                const auto start = std::chrono::steady_clock::now();
-                auto primal = BuildSecondOrderPrimalPath(product, prepared, model, data, *program, settings);
+            void ScaleSecondOrderReplicates(size_t replicates, SimResults_* result) {
+                if (replicates <= 1)
+                    return;
+                const double inv = 1.0 / static_cast<double>(replicates);
+                result->aggregated_ *= inv;
+                for (double& r : result->risks_)
+                    r *= inv;
+                for (double& h : result->secondOrderRisks_)
+                    h *= inv;
+            }
+
+            void ExecuteSecondOrderChunks(const Path_& primal,
+                                          const AAD::Model_<double>& model,
+                                          const Vector_<>& inputs,
+                                          const AADBatchSettings_& settings,
+                                          const std::vector<size_t>& secondOrderCols,
+                                          size_t baseOffset,
+                                          size_t replicates,
+                                          std::optional<int> pricingSeed,
+                                          std::chrono::steady_clock::time_point start,
+                                          SimResults_* result) {
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
-                Vector_<> inputs;
-                AppendActiveInputs(model, false, product.ConstVarValues(), primal.graph_.active_, &inputs);
-
                 size_t chunkSize = std::min<size_t>(secondOrderCols.size(), 8U);
                 const size_t width = result->secondOrderRisks_.size() / secondOrderCols.size();
                 size_t totalCodeBytes = 0, maxWorkerBytes = 0, lanes = 0, forwardSpills = 0, reverseSpills = 0;
@@ -5722,7 +5797,11 @@ namespace Dal::Script {
                     compileSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
                     const size_t len = chunk.graph_.OutputCount() - 1;
                     const SecondOrderAxes_ axes{secondOrderCols, offset, len, width};
-                    EvaluateSecondOrder(chunk.graph_, primal.passiveValues_, chunk.code_, model, inputs, settings, axes, offset == 0, result);
+                    for (size_t r = 0; r < replicates; ++r) {
+                        const auto key = LsmcPricingScrambleKey(replicates, pricingSeed, r);
+                        EvaluateSecondOrder(chunk.graph_, primal.passiveValues_, chunk.code_, model, inputs, settings, axes, offset == 0,
+                                            baseOffset + r * settings.nPaths_, key, result);
+                    }
                     totalCodeBytes += chunk.code_.codeBytes_;
                     maxWorkerBytes = std::max(maxWorkerBytes, chunk.workerBytes_);
                     allCacheHit = allCacheHit && chunk.code_.cacheHit_;
@@ -5732,9 +5811,33 @@ namespace Dal::Script {
                     reverseSpills += chunk.code_.reverseSpills_;
                     offset += len;
                 }
+                ScaleSecondOrderReplicates(replicates, result);
                 const auto totalSetup = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 result->aad_ = {"JIT",       "",          totalCodeBytes, maxWorkerBytes, std::min(compileSeconds, totalSetup),
                                 allCacheHit, IsaName(isa), lanes,         forwardSpills,  reverseSpills};
+            }
+        } // namespace
+
+        bool TryJitSecondOrder(const ScriptProduct_& product,
+                               const PreparedScript_* prepared,
+                               const AAD::Model_<double>& model,
+                               const ModelData_& data,
+                               const ScriptCompiled_* program,
+                               const AADBatchSettings_& settings,
+                               const std::vector<size_t>& secondOrderCols,
+                               SimResults_* result,
+                               const JitExercise_* exercise) {
+            using namespace AAD::Jit;
+            try {
+                CheckSecondOrderPath(product, prepared, program, settings, secondOrderCols, exercise);
+                const auto start = std::chrono::steady_clock::now();
+                auto primal = BuildSecondOrderPrimalPath(product, prepared, model, data, *program, settings, exercise);
+                Vector_<> inputs;
+                AppendActiveInputs(model, false, product.ConstVarValues(), primal.graph_.active_, &inputs);
+                const size_t baseOffset = exercise ? exercise->offset_ : 0U;
+                const size_t replicates = exercise ? exercise->replicates_ : 1U;
+                const auto pricingSeed = exercise ? exercise->pricingSeed_ : std::nullopt;
+                ExecuteSecondOrderChunks(primal, model, inputs, settings, secondOrderCols, baseOffset, replicates, pricingSeed, start, result);
                 return true;
             } catch (const Unsupported_& unsupported) {
                 result->aggregated_ = 0.0;
@@ -6075,6 +6178,7 @@ namespace Dal::Script {
                                            const Vector_<>& inputs,
                                            const AADBatchSettings_& settings,
                                            size_t offset,
+                                           std::optional<uint64_t> scrambleKey,
                                            double* totalOut) {
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
@@ -6083,7 +6187,7 @@ namespace Dal::Script {
                 OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
                 std::atomic<bool> failed{false};
                 const auto worker = [&](const auto& run) {
-                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, scrambleKey, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
                     auto& tls = lease.Get();
                     tls.draws_.Resize(graph.normals_);
@@ -6116,10 +6220,11 @@ namespace Dal::Script {
                                       const Vector_<>& inputs,
                                       const AADBatchSettings_& settings,
                                       size_t offset,
+                                      std::optional<uint64_t> scrambleKey,
                                       double* totalOut) {
                 if (kernel.lanes_ == 8)
-                    return EvaluateForwardValueTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, totalOut);
-                return EvaluateForwardValueTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, totalOut);
+                    return EvaluateForwardValueTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, scrambleKey, totalOut);
+                return EvaluateForwardValueTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, scrambleKey, totalOut);
             }
             template <class PackT_> double SumPackLanes(const PackT_& acc, size_t lanes) {
                 double sum = 0.0;
@@ -6376,12 +6481,14 @@ namespace Dal::Script {
                                     const std::vector<double>& passiveValues,
                                     size_t normals,
                                     size_t maxTilePacks,
+                                    size_t pricingOffset,
+                                    std::optional<uint64_t> scrambleKey,
                                     const PathBatch_& batch,
                                     const ChunkPlan_& chunks,
                                     Vector_<>* chunkSums,
                                     HardReplayBatchOut_* out) {
                 const auto& sim = req.prepared_.Simulation();
-                auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, req.scrambleKey_, sim.normalPrecision_);
+                auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, scrambleKey, sim.normalPrecision_);
                 TlsJitLease_<PackT_> lease;
                 auto& tls = lease.Get();
                 const size_t nDays = req.regressions_.size();
@@ -6394,7 +6501,7 @@ namespace Dal::Script {
                 kernel.BindPassiveParams(tls.space_.data(), passiveValues);
                 kernel.Prepare(tls.space_.data());
                 if (random)
-                    random->SkipTo(req.pricingOffset_ + batch.firstPath_);
+                    random->SkipTo(pricingOffset + batch.firstPath_);
                 for (size_t first = 0; first < batch.pathCount_; first += chunks.BatchSize()) {
                     const size_t count = std::min(chunks.BatchSize(), batch.pathCount_ - first);
                     double cSum = 0.0;
@@ -6431,7 +6538,12 @@ namespace Dal::Script {
                                            const Vector_<>& inputs,
                                            const std::vector<double>& passiveValues,
                                            size_t normals,
-                                           size_t maxTilePacks) {
+                                           size_t maxTilePacks,
+                                           size_t pricingOffset,
+                                           std::optional<uint64_t> scrambleKey,
+                                           double* sumOut,
+                                           double* sumSqOut,
+                                           Vector_<size_t>* countsOut) {
                 const ChunkPlan_ chunks(req.batchPlan_.PathCount());
                 const size_t nDays = req.regressions_.size();
                 Vector_<> chunkSums(chunks.BatchCount(), 0.0);
@@ -6445,8 +6557,8 @@ namespace Dal::Script {
                     tasks.Spawn([&, b, batch]() {
                         if (failed.load(std::memory_order_relaxed))
                             return true;
-                        if (!RunHardReplayBatch<PackT_>(req, kernel, inputs, passiveValues, normals, maxTilePacks, batch, chunks, &chunkSums,
-                                                        &outs[b]))
+                        if (!RunHardReplayBatch<PackT_>(req, kernel, inputs, passiveValues, normals, maxTilePacks, pricingOffset, scrambleKey, batch,
+                                                        chunks, &chunkSums, &outs[b]))
                             failed.store(true, std::memory_order_relaxed);
                         return true;
                     });
@@ -6454,7 +6566,7 @@ namespace Dal::Script {
                 tasks.Complete();
                 if (failed.load(std::memory_order_relaxed))
                     return false;
-                return ReduceHardReplayOuts(chunkSums, outs, nDays, req.sumOut_, req.sumSqOut_, req.exerciseCountsOut_);
+                return ReduceHardReplayOuts(chunkSums, outs, nDays, sumOut, sumSqOut, countsOut);
             }
 
             // ---- AMC (EXERCISE INTO) SIMD JIT lowering & execution ----
@@ -6544,8 +6656,7 @@ namespace Dal::Script {
             }
 
             Scalar_ C2ExerciseRampJit(Scalar_ value, double lower, double invWidth, Scalar_ zero, Scalar_ one) {
-                const auto t = Min(Max((value - lower) * invWidth, zero), one);
-                return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
+                return C2ExerciseRampSafeJit(value, lower, invWidth, zero, one);
             }
 
             Scalar_ LowerAmcSmoothValue(Path_* path,
@@ -6575,7 +6686,8 @@ namespace Dal::Script {
             State_ LowerAmcEvents(const PreparedScript_& prepared,
                                   const ScriptCompiled_& program,
                                   const AADBatchSettings_& settings,
-                                  Path_* path) {
+                                  Path_* path,
+                                  bool secondOrder = false) {
                 auto& g = path->graph_;
                 const auto zero = g.Literal(0.0), one = g.Literal(1.0);
                 State_ state;
@@ -6588,7 +6700,8 @@ namespace Dal::Script {
                     const auto& sample = path->samples_.at(sampleId);
                     EventProgram_ ev{&prepared, nullptr, settings, program.NodeStreams()[i], program.ConstStreams()[i],
                                      path,      sampleId, sample,  zero,                     one,
-                                     zero,      zero,     {},      constBase,                false};
+                                     zero,      zero,     {},      constBase,                false,
+                                     nullptr,   nullptr,  nullptr, 0,                        secondOrder};
                     ev.Lower(0, ev.ops_.size(), &state);
                 }
                 return state;
@@ -6918,6 +7031,35 @@ namespace Dal::Script {
                     path->graph_.AddOutput(path->samples_.at(day.stateSample_).numeraire_.slot_);
                 }
             }
+            bool RunHardReplayReplicates(const JitLsmcHardReplayRequest_& req,
+                                         const Kernel_& kernel,
+                                         const Vector_<>& inputs,
+                                         const std::vector<double>& passiveValues,
+                                         size_t normals,
+                                         size_t maxTilePacks) {
+                const size_t nPaths = req.batchPlan_.PathCount();
+                double totalSum = 0.0, totalSumSq = 0.0;
+                for (size_t r = 0; r < req.replicates_; ++r) {
+                    const auto key =
+                        req.replicates_ > 1 ? LsmcPricingScrambleKey(req.replicates_, req.pricingSeed_, r) : req.scrambleKey_;
+                    const size_t offset = req.pricingOffset_ + r * nPaths;
+                    double repSum = 0.0, repSumSq = 0.0;
+                    const bool ok = kernel.lanes_ == 8
+                                        ? RunHardReplayWorkersTyped<AAD::Jit::Pack512_>(req, kernel, inputs, passiveValues, normals, maxTilePacks,
+                                                                                        offset, key, &repSum, &repSumSq, req.exerciseCountsOut_)
+                                        : RunHardReplayWorkersTyped<AAD::Jit::Pack_>(req, kernel, inputs, passiveValues, normals, maxTilePacks,
+                                                                                     offset, key, &repSum, &repSumSq, req.exerciseCountsOut_);
+                    if (!ok)
+                        return false;
+                    totalSum += repSum;
+                    totalSumSq += repSumSq;
+                    if (req.replicates_ > 1 && req.replicateMeansOut_)
+                        req.replicateMeansOut_->push_back(repSum / static_cast<double>(nPaths));
+                }
+                *req.sumOut_ = totalSum;
+                *req.sumSqOut_ = totalSumSq;
+                return std::isfinite(totalSum) && std::isfinite(totalSumSq);
+            }
         } // namespace
 
         bool TryJitLsmcHardReplay(const JitLsmcHardReplayRequest_& req) {
@@ -6954,11 +7096,7 @@ namespace Dal::Script {
                 Admit(bytes * workers <= 64U * 1024U * 1024U, "JIT hard replay memory limit");
                 attempt.Compiled(kernel, bytes);
                 AppendActiveInputs(req.model_, rates != nullptr, consts, graph.active_, &inputs);
-                if (kernel.lanes_ == 8)
-                    return attempt.Finish(
-                        RunHardReplayWorkersTyped<AAD::Jit::Pack512_>(req, kernel, inputs, path.passiveValues_, graph.normals_, maxTilePacks));
-                return attempt.Finish(
-                    RunHardReplayWorkersTyped<AAD::Jit::Pack_>(req, kernel, inputs, path.passiveValues_, graph.normals_, maxTilePacks));
+                return attempt.Finish(RunHardReplayReplicates(req, kernel, inputs, path.passiveValues_, graph.normals_, maxTilePacks));
             } catch (const Unsupported_& unsupported) {
                 return attempt.Fallback(unsupported.reason_);
             }
@@ -7131,6 +7269,40 @@ namespace Dal::Script {
             }
         }
 
+        bool TryJitAmcSecondOrder(const JitAmcSecondOrderRequest_& req) {
+            using namespace AAD::Jit;
+            try {
+                if (req.prepared_.Simulation().aadEngine_ == "AADET") {
+                    Detail::ReportJit("AMC.SecondOrder", req.result_->aad_);
+                    return false;
+                }
+                CheckAmcRequest(req.prepared_, true, req.nPaths_);
+                Admit(ResolveSweep(false, 1) && !req.secondOrderCols_.empty(), "Unsupported AMC second-order JIT");
+                Admit(!req.prepared_.Simulation().lsmcSecondOrderRecordingCapacityBudgetBytes_.has_value(), "AMC second-order capacity budget");
+                const auto start = std::chrono::steady_clock::now();
+                const auto& consts = req.prepared_.Product().ConstVarValues();
+                const auto settings = MakeAmcBatchSettings(req.prepared_, req.model_, req.nPaths_);
+                const auto coeffs = BindCoefficients(&req.model_, req.prepared_.TimeLine().size());
+                Path_ path(&req.prepared_, req.prepared_.TimeLine(), settings, req.model_, &req.modelData_, &req.model_, coeffs, consts, true);
+                const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(true), settings, &path, true);
+                path.graph_.root_ =
+                    LowerAmcSmoothValue(&path, state, req.days_, req.policy_, req.selectedSlot_, req.factors_, req.smoothing_).slot_;
+                Vector_<> inputs;
+                AppendActiveInputs(req.model_, false, consts, path.graph_.active_, &inputs);
+                ExecuteSecondOrderChunks(path, req.model_, inputs, settings, req.secondOrderCols_, req.pricingOffset_, req.replicates_,
+                                         req.prepared_.Simulation().lsmcPricingSeed_, start, req.result_);
+                Detail::ReportJit("AMC.SecondOrder", req.result_->aad_);
+                return true;
+            } catch (const Unsupported_& unsupported) {
+                req.result_->aggregated_ = 0.0;
+                std::fill(req.result_->risks_.begin(), req.result_->risks_.end(), 0.0);
+                std::fill(req.result_->secondOrderRisks_.begin(), req.result_->secondOrderRisks_.end(), 0.0);
+                SetFallbackExecution(unsupported.reason_, &req.result_->aad_);
+                Detail::ReportJit("AMC.SecondOrder", req.result_->aad_);
+                return false;
+            }
+        }
+
         bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& req) {
             using namespace AAD::Jit;
             JitAttempt_ attempt("LSMC.Training");
@@ -7206,7 +7378,16 @@ namespace Dal::Script {
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT value memory limit");
                 attempt.Compiled(kernel, bytes);
                 AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
-                return attempt.Finish(EvaluateForwardValue(path, kernel, req.model_, inputs, settings, req.exercise_.offset_, req.value_));
+                double total = 0.0;
+                for (size_t r = 0; r < req.exercise_.replicates_; ++r) {
+                    const auto key = LsmcPricingScrambleKey(req.exercise_.replicates_, req.exercise_.pricingSeed_, r);
+                    double repVal = 0.0;
+                    if (!EvaluateForwardValue(path, kernel, req.model_, inputs, settings, req.exercise_.offset_ + r * req.nPaths_, key, &repVal))
+                        return attempt.Finish(false);
+                    total += repVal;
+                }
+                *req.value_ = total;
+                return attempt.Finish(std::isfinite(total));
             } catch (const Unsupported_& unsupported) {
                 return attempt.Fallback(unsupported.reason_);
             }
