@@ -2250,3 +2250,73 @@ TEST(ScriptJitTest, TestSecondOrderJitGsrGsrSlvHybridLoopBlockAndChunkedColumnsM
         basket4, cbs4, {"K", "spot:EQ[A]", "vol:EQ[A]", "div:EQ[A]", "spot:EQ[B]", "vol:EQ[B]", "div:EQ[B]", "spot:EQ[C]", "vol:EQ[C]", "spot:EQ[D]"},
         0.2, 515U, true));
 }
+
+namespace {
+    Script::ScriptProductData_
+    MakeUniformStepProduct(const char* name, int daysPerStep, int steps, const String_& stepEvent, const String_& payEvent) {
+        Dal::Vector_<Dal::Cell_> dates;
+        Dal::Vector_<String_> events;
+        for (int i = 1; i <= steps; ++i) {
+            dates.push_back(Cell_(TODAY.AddDays(daysPerStep * i)));
+            events.push_back(i < steps ? stepEvent : payEvent);
+        }
+        return Script::ScriptProductData_(name, dates, events);
+    }
+
+    Script::ScriptProductData_ MakeNonUniformAsianProduct(const char* name, const std::vector<int>& offsets, double strike) {
+        Dal::Vector_<Dal::Cell_> dates;
+        Dal::Vector_<String_> events;
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            dates.push_back(Cell_(TODAY.AddDays(offsets[i])));
+            if (i + 1 < offsets.size()) {
+                events.push_back("acc = acc + SPOT()");
+            } else {
+                const String_ pay("acc = (acc + SPOT()) / " + std::to_string(offsets.size()) + " pay PAYS MAX(acc - " + std::to_string(strike) +
+                                  ", 0)");
+                events.push_back(pay);
+            }
+        }
+        return Script::ScriptProductData_(name, dates, events);
+    }
+} // namespace
+
+TEST(ScriptJitTest, TestEquityMaturityAndScheduleGeneralizationReusesKernel) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    const auto model = Cases::Model("call");
+    const auto jitSet = Cases::Settings("JIT");
+    const auto refSet = Cases::Settings("AADET");
+
+    // 1. European calls across different maturities (0.5Y, 1Y, 1.5Y, 2Y) and strikes share one compiled kernel.
+    const std::array<std::pair<int, double>, 4> calls{{{180, 95.0}, {365, 100.0}, {547, 105.0}, {730, 112.0}}};
+    for (size_t i = 0; i < calls.size(); ++i) {
+        const String_ ev("pay PAYS MAX(SPOT() - " + std::to_string(calls[i].second) + ", 0)");
+        const Script::ScriptProductData_ prod("gen_call", {Cell_(TODAY.AddDays(calls[i].first))}, {ev});
+        const auto jit = Script::MCSimulation<Number_>(prod, model, 515, Cases::Valuation(), jitSet);
+        const auto ref = Script::MCSimulation<Number_>(prod, model, 515, Cases::Valuation(), refSet);
+        if (i > 0)
+            ASSERT_TRUE(jit.aad_.cacheHit_) << "call idx=" << i;
+        Check(jit, ref, 515);
+    }
+
+    // 2. Non-uniform calendar Asians (same step count, different day offsets & strikes) share one compiled kernel.
+    const auto asian1 = MakeNonUniformAsianProduct("gen_asian1", {31, 59, 90, 120, 151, 181}, 98.0);
+    const auto asian2 = MakeNonUniformAsianProduct("gen_asian2", {28, 61, 95, 130, 165, 210}, 104.0);
+    const auto jA1 = Script::MCSimulation<Number_>(asian1, model, 515, Cases::Valuation(), jitSet);
+    const auto jA2 = Script::MCSimulation<Number_>(asian2, model, 515, Cases::Valuation(), jitSet);
+    ASSERT_TRUE(jA2.aad_.cacheHit_);
+    Check(jA1, Script::MCSimulation<Number_>(asian1, model, 515, Cases::Valuation(), refSet), 515);
+    Check(jA2, Script::MCSimulation<Number_>(asian2, model, 515, Cases::Valuation(), refSet), 515);
+
+    // 3. 60-step uniform barriers across different maturities and barrier levels share one compiled kernel.
+    const auto bar1 = MakeUniformStepProduct("gen_bar1", 6, 60, "IF SPOT() > 125 THEN knocked = 1 END",
+                                             "IF SPOT() > 125 THEN knocked = 1 END pay PAYS (1 - knocked) * MAX(SPOT() - 100, 0)");
+    const auto bar2 = MakeUniformStepProduct("gen_bar2", 9, 60, "IF SPOT() > 138 THEN knocked = 1 END",
+                                             "IF SPOT() > 138 THEN knocked = 1 END pay PAYS (1 - knocked) * MAX(SPOT() - 105, 0)");
+    const auto jB1 = Script::MCSimulation<Number_>(bar1, model, 515, Cases::Valuation(), jitSet);
+    const auto jB2 = Script::MCSimulation<Number_>(bar2, model, 515, Cases::Valuation(), jitSet);
+    ASSERT_TRUE(jB2.aad_.cacheHit_);
+    Check(jB1, Script::MCSimulation<Number_>(bar1, model, 515, Cases::Valuation(), refSet), 515);
+    Check(jB2, Script::MCSimulation<Number_>(bar2, model, 515, Cases::Valuation(), refSet), 515);
+}

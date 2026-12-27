@@ -2586,6 +2586,7 @@ namespace Dal::AAD::Jit {
 
         struct CompiledCode_ {
             virtual ~CompiledCode_() = default;
+            [[nodiscard]] virtual size_t CodeBytes() const = 0;
             [[nodiscard]] virtual Kernel_ Kernel(const std::shared_ptr<const CompiledCode_>& owner, bool hit) const = 0;
         };
 
@@ -7544,6 +7545,8 @@ namespace Dal::AAD::Jit {
                 ReleaseBuildState();
             }
 
+            [[nodiscard]] size_t CodeBytes() const override { return getSize(); }
+
             [[nodiscard]] Kernel_ Kernel(const std::shared_ptr<const CompiledCode_>& owner, bool hit) const override {
                 const auto base = getCode<std::uint8_t*>();
                 Kernel_ k{owner,
@@ -7681,27 +7684,47 @@ namespace Dal::AAD::Jit {
             return HashLoopCalls(h, g);
         }
 
+        size_t ParseEnvBudget(const char* name, size_t fallback) {
+            const char* raw = std::getenv(name);
+            if (!raw || !*raw)
+                return fallback;
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(raw, &end, 10);
+            if (end == raw || *end != '\0')
+                return fallback;
+            return static_cast<size_t>(parsed);
+        }
+
         class KernelCache_ {
-            static constexpr size_t CAPACITY = 64;
+            static constexpr size_t DEFAULT_MAX_ENTRIES = 64;
+            static constexpr size_t DEFAULT_MAX_CODE_BYTES = 16U * 1024U * 1024U;
+            static constexpr size_t DEMAND_SLOTS = 256;
             struct Entry_ {
                 std::uint64_t hash_;
                 Isa_ isa_;
                 bool forwardOnly_;
+                size_t codeBytes_;
                 Graph_ graph_;
                 std::shared_ptr<const CompiledCode_> code_;
             };
             std::mutex mutex_;
             std::list<Entry_> lru_;
             std::unordered_multimap<std::uint64_t, std::list<Entry_>::iterator> index_;
+            size_t maxEntries_ = ParseEnvBudget("DAL_JIT_CACHE_MAX_ENTRIES", DEFAULT_MAX_ENTRIES);
+            size_t maxCodeBytes_ = ParseEnvBudget("DAL_JIT_CACHE_MAX_CODE_BYTES", DEFAULT_MAX_CODE_BYTES);
+            size_t totalCodeBytes_ = 0;
+            size_t hits_ = 0;
+            size_t misses_ = 0;
+            size_t evictions_ = 0;
             struct Demand_ {
                 std::uint64_t hash_ = 0;
                 size_t paths_ = 0;
             };
-            std::array<Demand_, CAPACITY> demand_{};
+            std::array<Demand_, DEMAND_SLOTS> demand_{};
 
             bool ReadyToCompileLocked(std::uint64_t hash, size_t nodes, size_t paths) {
                 // A collision can reset the estimate. Kernel reuse always checks graph equality.
-                auto& request = demand_[hash % CAPACITY];
+                auto& request = demand_[hash % DEMAND_SLOTS];
                 if (request.hash_ != hash)
                     request = {hash, 0};
                 const size_t threshold = std::clamp<size_t>(nodes * 8, 256, 4096);
@@ -7726,6 +7749,8 @@ namespace Dal::AAD::Jit {
 
             void EvictOldestLocked() {
                 const auto victim = std::prev(lru_.end());
+                totalCodeBytes_ -= victim->codeBytes_;
+                ++evictions_;
                 const auto vrange = index_.equal_range(victim->hash_);
                 for (auto vit = vrange.first; vit != vrange.second; ++vit) {
                     if (vit->second == victim) {
@@ -7734,6 +7759,12 @@ namespace Dal::AAD::Jit {
                     }
                 }
                 lru_.pop_back();
+            }
+
+            void TrimToBudgetLocked(size_t reserveEntries, size_t reserveBytes) {
+                while (!lru_.empty() &&
+                       (lru_.size() + reserveEntries > maxEntries_ || totalCodeBytes_ + reserveBytes > maxCodeBytes_))
+                    EvictOldestLocked();
             }
 
             static std::shared_ptr<const CompiledCode_> BuildCode(const Graph_& graph, Isa_ isa, bool forwardOnly) {
@@ -7747,25 +7778,63 @@ namespace Dal::AAD::Jit {
             }
 
         public:
+            static KernelCache_& Instance() {
+                static KernelCache_ cache;
+                return cache;
+            }
+
+            CacheStats_ Stats() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return {lru_.size(), totalCodeBytes_, maxEntries_, maxCodeBytes_, hits_, misses_, evictions_};
+            }
+
+            void Configure(size_t maxEntries, size_t maxCodeBytes) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                maxEntries_ = maxEntries;
+                maxCodeBytes_ = maxCodeBytes;
+                TrimToBudgetLocked(0, 0);
+            }
+
+            void Clear(bool resetStats) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                lru_.clear();
+                index_.clear();
+                totalCodeBytes_ = 0;
+                demand_.fill(Demand_{});
+                if (resetStats) {
+                    hits_ = 0;
+                    misses_ = 0;
+                    evictions_ = 0;
+                }
+            }
+
             Kernel_ GetOrCompile(const Graph_& graph, Isa_ isa, bool forwardOnly, size_t adaptivePaths) {
                 const std::uint64_t hash =
                     Mix64(Mix64(HashGraph(graph), static_cast<std::uint64_t>(isa)), static_cast<std::uint64_t>(forwardOnly));
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (auto existing = FindLocked(hash, isa, forwardOnly, graph))
+                    if (auto existing = FindLocked(hash, isa, forwardOnly, graph)) {
+                        ++hits_;
                         return existing->Kernel(existing, true);
+                    }
                     if (adaptivePaths)
                         Admit(ReadyToCompileLocked(hash, graph.nodes_.size(), adaptivePaths), "Adaptive JIT: small uncached request");
                 }
                 auto compiled = BuildCode(graph, isa, forwardOnly);
+                const size_t codeBytes = compiled->CodeBytes();
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (auto existing = FindLocked(hash, isa, forwardOnly, graph))
+                    if (auto existing = FindLocked(hash, isa, forwardOnly, graph)) {
+                        ++hits_;
                         return existing->Kernel(existing, true);
-                    if (lru_.size() >= CAPACITY)
-                        EvictOldestLocked();
-                    lru_.push_front(Entry_{hash, isa, forwardOnly, graph, compiled});
-                    index_.emplace(hash, lru_.begin());
+                    }
+                    ++misses_;
+                    if (maxEntries_ > 0 && codeBytes <= maxCodeBytes_) {
+                        TrimToBudgetLocked(1, codeBytes);
+                        lru_.push_front(Entry_{hash, isa, forwardOnly, codeBytes, graph, compiled});
+                        index_.emplace(hash, lru_.begin());
+                        totalCodeBytes_ += codeBytes;
+                    }
                 }
                 return compiled->Kernel(compiled, false);
             }
@@ -7819,14 +7888,16 @@ namespace Dal::AAD::Jit {
             } else {
                 Admit(resolved == Isa_::AVX2 || resolved == Isa_::AVX512, "Unsupported JIT ISA");
             }
-            static KernelCache_ cache;
-            return cache.GetOrCompile(graph, resolved, forwardOnly, adaptivePaths);
+            return KernelCache_::Instance().GetOrCompile(graph, resolved, forwardOnly, adaptivePaths);
         }
     } // namespace
 
     bool Available() { return HasAvx2(); }
     bool Avx512Available() { return HasAvx512(); }
     Isa_ ActiveIsa() { return ResolveConfiguredIsa(); }
+    CacheStats_ KernelCacheStats() { return KernelCache_::Instance().Stats(); }
+    void ConfigureKernelCache(size_t maxEntries, size_t maxCodeBytes) { KernelCache_::Instance().Configure(maxEntries, maxCodeBytes); }
+    void ClearKernelCache(bool resetStats) { KernelCache_::Instance().Clear(resetStats); }
 
     void Kernel_::Validate(const Pack512_* space, size_t lanes) const {
         unsigned spots = CollectNonFiniteMask8(guards_->spots_, space, lanes);
@@ -7903,6 +7974,9 @@ namespace Dal::AAD::Jit {
     bool Available() { return false; }
     bool Avx512Available() { return false; }
     Isa_ ActiveIsa() { return Isa_::AVX2; }
+    CacheStats_ KernelCacheStats() { return {}; }
+    void ConfigureKernelCache(size_t, size_t) {}
+    void ClearKernelCache(bool) {}
     void Kernel_::Validate(const Pack_*, size_t) const { throw Unsupported_{"Native JIT disabled"}; }
     void Kernel_::Validate(const Pack512_*, size_t) const { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ Compile(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }

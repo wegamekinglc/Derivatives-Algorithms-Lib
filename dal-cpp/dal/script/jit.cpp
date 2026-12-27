@@ -237,6 +237,11 @@ namespace Dal::Script {
 
                 static bool IsStructuralConstant(double x) { return x == 0.0 && !std::signbit(x); }
 
+                Scalar_ AddPassiveParam(double x) {
+                    passiveValues_.push_back(x);
+                    return graph_.Param();
+                }
+
                 Scalar_ PassiveLiteral(double x) {
                     if (IsStructuralConstant(x))
                         return graph_.Literal(x);
@@ -245,8 +250,7 @@ namespace Dal::Script {
                     const auto it = passiveMap_.find(bits);
                     if (it != passiveMap_.end())
                         return it->second;
-                    passiveValues_.push_back(x);
-                    const auto param = graph_.Param();
+                    const auto param = AddPassiveParam(x);
                     passiveMap_.emplace(bits, param);
                     return param;
                 }
@@ -269,7 +273,8 @@ namespace Dal::Script {
                 void Observe(const AAD::GSR_<double>& model, size_t i, const Values_& prices, Scalar_ zero, const F_& bind, Sample_* sample) {
                     const auto price = [&](const auto& bond) { return prices.at(bond.index_); };
                     const auto libor = [&](const Access_::Libor_& f) {
-                        return (bind(f.scale_) * price(f.start_) / price(f.end_) - 1.0) / f.accrual_;
+                        Admit(f.accrual_ != 0.0, "Zero Libor accrual");
+                        return (bind(f.scale_) * price(f.start_) / price(f.end_) - 1.0) / PassiveLiteral(f.accrual_);
                     };
                     for (const auto& request : Access_::Observations(model, i)) {
                         if (const auto* df = std::get_if<Access_::Discount_>(&request))
@@ -280,10 +285,10 @@ namespace Dal::Script {
                             const auto& swap = std::get<Access_::Swap_>(request);
                             auto annuity = zero, floating = zero;
                             for (const auto& c : swap.fixed_)
-                                annuity = annuity + price(c.payment_) * c.accrual_;
+                                annuity = annuity + price(c.payment_) * PassiveLiteral(c.accrual_);
                             graph_.guards_.denominators_.push_back(annuity.slot_);
                             for (const auto& c : swap.floating_)
-                                floating = floating + libor(c.fixing_) * c.accrual_ * price(c.payment_);
+                                floating = floating + libor(c.fixing_) * PassiveLiteral(c.accrual_) * price(c.payment_);
                             sample->observations_.push_back(floating / annuity);
                         }
                     }
@@ -394,27 +399,89 @@ namespace Dal::Script {
                     }
                 }
 
-                void AdvanceEquityStep(double dt, bool single, const Matrix_<>& lower, const Values_& z, Equity_* values, Sample_* sample) {
-                    AdvanceEquityStepScalar(graph_.Literal(dt), graph_.Literal(std::sqrt(dt)), single, lower, z, values, sample);
+                static bool IsUniformPositiveDt(const Vector_<>& times, double* dtOut) {
+                    double prev = 0.0;
+                    bool hasDt = false;
+                    double dt0 = 0.0;
+                    for (double t : times) {
+                        const double dt = t - prev;
+                        prev = t;
+                        if (dt <= 0.0)
+                            continue;
+                        if (!hasDt) {
+                            dt0 = dt;
+                            hasDt = true;
+                        } else if (std::abs(dt - dt0) > 1e-13 * std::max(1.0, dt0)) {
+                            return false;
+                        }
+                    }
+                    *dtOut = dt0;
+                    return hasDt;
                 }
+
+                void AdvanceEquityStep(double dt, bool single, const Matrix_<>& lower, const Values_& z, Equity_* values, Sample_* sample) {
+                    const auto dtVal = AddPassiveParam(dt);
+                    AdvanceEquityStepScalar(dtVal, AAD::Jit::Sqrt(dtVal), single, lower, z, values, sample);
+                }
+
+                struct EquityTimeGrid_ {
+                    Path_* path_;
+                    bool uniform_ = false;
+                    bool dedupNonUniform_ = false;
+                    Scalar_ one_;
+                    Scalar_ uniformDt_;
+                    Scalar_ uniformSqrtDt_;
+                    Scalar_ prevT_;
+                    size_t stepIdx_ = 0;
+
+                    EquityTimeGrid_(Path_* path, const Vector_<>& times)
+                        : path_(path), one_(path->graph_.Literal(1.0)), uniformDt_(one_), uniformSqrtDt_(one_), prevT_(path->graph_.Literal(0.0)) {
+                        double dt0 = 0.0;
+                        uniform_ = IsUniformPositiveDt(times, &dt0);
+                        dedupNonUniform_ = !uniform_ && times.size() > 16;
+                        if (uniform_) {
+                            uniformDt_ = path_->AddPassiveParam(dt0);
+                            uniformSqrtDt_ = AAD::Jit::Sqrt(uniformDt_);
+                        }
+                    }
+
+                    Scalar_ Next(double t, double dt, Scalar_* dtOut, Scalar_* sqrtDtOut) {
+                        const size_t idx = ++stepIdx_;
+                        if (uniform_) {
+                            *dtOut = uniformDt_;
+                            *sqrtDtOut = uniformSqrtDt_;
+                            return idx == 1 ? uniformDt_ : uniformDt_ * static_cast<double>(idx);
+                        }
+                        *dtOut = dedupNonUniform_ ? path_->PassiveLiteral(dt) : path_->AddPassiveParam(dt);
+                        *sqrtDtOut = AAD::Jit::Sqrt(*dtOut);
+                        if (dedupNonUniform_) {
+                            prevT_ = idx == 1 ? *dtOut : (prevT_ + *dtOut);
+                            return prevT_;
+                        }
+                        return idx == 1 ? *dtOut : path_->AddPassiveParam(t);
+                    }
+                };
 
                 void BuildEquity(const Vector_<>& times, const CorrelatedBSModelData_* correlated, Scalar_ rate) {
                     const bool single = correlated == nullptr;
                     const size_t assets = single ? 1U : correlated->indices_.size();
                     auto values = EquityInputs(assets, single, rate);
                     const Matrix_<> lower = single ? Matrix_<>() : FactorCorrelations(correlated->correlations_);
+                    EquityTimeGrid_ grid(this, times);
                     double previous = 0.0;
                     size_t random = graph_.active_;
                     for (double t : times) {
                         const double dt = t - previous;
                         Admit(ValidTime(t, dt), "Unsupported JIT timeline");
-                        Sample_ sample{values.initial_, AAD::Jit::Exp(rate * t), {}, {}};
+                        Scalar_ dtVal = grid.one_, sqrtDtVal = grid.one_;
+                        const Scalar_ numeraire = dt > 0.0 ? AAD::Jit::Exp(rate * grid.Next(t, dt, &dtVal, &sqrtDtVal)) : grid.one_;
+                        Sample_ sample{values.initial_, numeraire, {}, {}};
                         if (dt > 0.0) {
                             Values_ z;
                             z.reserve(assets);
                             for (size_t k = 0; k < assets; ++k)
                                 z.push_back(graph_.Input(random++));
-                            AdvanceEquityStep(dt, single, lower, z, &values, &sample);
+                            AdvanceEquityStepScalar(dtVal, sqrtDtVal, single, lower, z, &values, &sample);
                         }
                         samples_.push_back(std::move(sample));
                         previous = t;
@@ -1058,9 +1125,12 @@ namespace Dal::Script {
                         return raw;
                     const double s = settings_.eps_;
                     const auto gap = a - b;
-                    const auto inBand = MaskAnd(CmpGt(gap, a.graph_->Literal(-s)), CmpLt(gap, a.graph_->Literal(s)));
-                    const auto w = gap + s;
-                    const auto mid = maximum ? (b + (w * w) / (4.0 * s)) : (a - (w * w) / (4.0 * s));
+                    const auto sVal = paramLiterals_ ? a.graph_->Literal(s) : path_->PassiveLiteral(s);
+                    const auto negS = paramLiterals_ ? a.graph_->Literal(-s) : (-sVal);
+                    const auto fourS = paramLiterals_ ? a.graph_->Literal(4.0 * s) : (sVal * 4.0);
+                    const auto inBand = MaskAnd(CmpGt(gap, negS), CmpLt(gap, sVal));
+                    const auto w = gap + sVal;
+                    const auto mid = maximum ? (b + (w * w) / fourS) : (a - (w * w) / fourS);
                     return Select(inBand, mid, raw);
                 }
 
@@ -1340,7 +1410,7 @@ namespace Dal::Script {
                 state.vectors_.resize(product.VectorValues().size());
                 if (product.PastEvents().empty()) {
                     for (const auto value : product.VarValues())
-                        state.vars_.push_back(path->graph_.Literal(value));
+                        state.vars_.push_back(path->PassiveLiteral(value));
                     return state;
                 }
                 Admit(prepared != nullptr, "Historical replay requires preparation");
@@ -2123,6 +2193,9 @@ namespace Dal::Script {
                 size_t dtParam_ = NO_OPERAND;
                 size_t sqrtDtParam_ = NO_OPERAND;
                 size_t tParam_ = NO_OPERAND;
+                size_t dtInv_ = NO_OPERAND;
+                size_t sqrtDtInv_ = NO_OPERAND;
+                size_t tInv_ = NO_OPERAND;
                 double dtUniform_ = 0.0;
                 double sqrtDtUniform_ = 0.0;
                 double tUniform_ = 0.0;
@@ -2130,6 +2203,7 @@ namespace Dal::Script {
                 std::vector<size_t> constInv_;
                 std::vector<double> constUniform_;
                 std::vector<double> constInvValues_;
+                std::vector<double> timeInvValues_;
                 std::vector<double> table_;
             };
 
@@ -2152,6 +2226,40 @@ namespace Dal::Script {
                 varying->push_back(col);
             }
 
+            void RegisterInvariantColumn(const std::vector<double>& col,
+                                         bool forceVarying,
+                                         bool skipStructuralZero,
+                                         std::vector<std::vector<double>>* varying,
+                                         size_t* paramIdx,
+                                         size_t* invIdx,
+                                         double* uniformVal,
+                                         std::vector<double>* invValues) {
+                RegisterStepColumn(col, forceVarying, varying, paramIdx, uniformVal);
+                if (*paramIdx == NO_OPERAND && (!skipStructuralZero || !Path_::IsStructuralConstant(*uniformVal))) {
+                    *invIdx = invValues->size();
+                    invValues->push_back(*uniformVal);
+                }
+            }
+
+            void CollectLoopConstColumns(size_t start,
+                                         size_t len,
+                                         const ScriptCompiled_& program,
+                                         bool forceVarying,
+                                         std::vector<std::vector<double>>* varying,
+                                         StepParamLayout_* layout) {
+                const size_t nConst = program.ConstStreams()[start].size();
+                layout->constParam_.assign(nConst, NO_OPERAND);
+                layout->constInv_.assign(nConst, NO_OPERAND);
+                layout->constUniform_.assign(nConst, 0.0);
+                for (size_t c = 0; c < nConst; ++c) {
+                    std::vector<double> col(len);
+                    for (size_t k = 0; k < len; ++k)
+                        col[k] = program.ConstStreams()[start + k][c];
+                    RegisterInvariantColumn(col, forceVarying, true, varying, &layout->constParam_[c], &layout->constInv_[c],
+                                            &layout->constUniform_[c], &layout->constInvValues_);
+                }
+            }
+
             StepParamLayout_ BuildStepParamLayout(size_t start,
                                                   size_t len,
                                                   const Vector_<>& times,
@@ -2170,24 +2278,14 @@ namespace Dal::Script {
                     tCol[k] = t;
                     prev = t;
                 }
-                RegisterStepColumn(dtCol, forceVarying, &varying, &layout.dtParam_, &layout.dtUniform_);
-                RegisterStepColumn(sqrtCol, forceVarying, &varying, &layout.sqrtDtParam_, &layout.sqrtDtUniform_);
+                RegisterInvariantColumn(dtCol, forceVarying, false, &varying, &layout.dtParam_, &layout.dtInv_, &layout.dtUniform_,
+                                        &layout.timeInvValues_);
+                RegisterInvariantColumn(sqrtCol, forceVarying, false, &varying, &layout.sqrtDtParam_, &layout.sqrtDtInv_, &layout.sqrtDtUniform_,
+                                        &layout.timeInvValues_);
                 if (usesNumeraire)
-                    RegisterStepColumn(tCol, forceVarying, &varying, &layout.tParam_, &layout.tUniform_);
-                const size_t nConst = program.ConstStreams()[start].size();
-                layout.constParam_.assign(nConst, NO_OPERAND);
-                layout.constInv_.assign(nConst, NO_OPERAND);
-                layout.constUniform_.assign(nConst, 0.0);
-                for (size_t c = 0; c < nConst; ++c) {
-                    std::vector<double> col(len);
-                    for (size_t k = 0; k < len; ++k)
-                        col[k] = program.ConstStreams()[start + k][c];
-                    RegisterStepColumn(col, forceVarying, &varying, &layout.constParam_[c], &layout.constUniform_[c]);
-                    if (layout.constParam_[c] == NO_OPERAND && !Path_::IsStructuralConstant(layout.constUniform_[c])) {
-                        layout.constInv_[c] = layout.constInvValues_.size();
-                        layout.constInvValues_.push_back(layout.constUniform_[c]);
-                    }
-                }
+                    RegisterInvariantColumn(tCol, forceVarying, true, &varying, &layout.tParam_, &layout.tInv_, &layout.tUniform_,
+                                            &layout.timeInvValues_);
+                CollectLoopConstColumns(start, len, program, forceVarying, &varying, &layout);
                 layout.paramCount_ = varying.size();
                 layout.table_.resize(len * layout.paramCount_);
                 for (size_t k = 0; k < len; ++k)
@@ -2237,13 +2335,21 @@ namespace Dal::Script {
                     bg->AddOutput(bodyState.vecAcc_[v].slot_);
             }
 
+            Scalar_ ResolveLoopTimeScalar(
+                Graph_* g, size_t timeInvBase, size_t paramBase, size_t invIdx, size_t paramIdx, double uniformVal) {
+                if (invIdx != NO_OPERAND)
+                    return g->Input(timeInvBase + invIdx);
+                return ResolveParamScalar(g, paramBase, paramIdx, uniformVal);
+            }
+
             LoopBody_ BuildEquityLoopBody(size_t start,
                                           const LoopStepInfo_& info,
                                           const StepParamLayout_& layout,
                                           const EquityLoopCtx_& ctx,
                                           size_t nVars) {
                 const size_t constInvBase = 1 + 2 * ctx.assets_ + ctx.settings_.nConstVars_;
-                const size_t nInv = constInvBase + layout.constInvValues_.size();
+                const size_t timeInvBase = constInvBase + layout.constInvValues_.size();
+                const size_t nInv = timeInvBase + layout.timeInvValues_.size();
                 const size_t nCarry = ctx.assets_ + nVars + ctx.scalarVecIds_.size();
                 const size_t nParam = layout.paramCount_;
                 Path_ bodyPath(Graph_{nInv + nCarry, nParam + ctx.assets_});
@@ -2260,11 +2366,13 @@ namespace Dal::Script {
                     bodyEq.logs_.push_back(bg.Input(nInv + a));
                     z.push_back(bg.Input(paramBase + nParam + a));
                 }
-                const auto dtVal = ResolveParamScalar(&bg, paramBase, layout.dtParam_, layout.dtUniform_);
-                const auto sqrtDtVal = ResolveParamScalar(&bg, paramBase, layout.sqrtDtParam_, layout.sqrtDtUniform_);
-                const auto numeraire = info.usesNumeraire_
-                                           ? AAD::Jit::Exp(rate * ResolveParamScalar(&bg, paramBase, layout.tParam_, layout.tUniform_))
-                                           : one;
+                const auto dtVal = ResolveLoopTimeScalar(&bg, timeInvBase, paramBase, layout.dtInv_, layout.dtParam_, layout.dtUniform_);
+                const auto sqrtDtVal =
+                    ResolveLoopTimeScalar(&bg, timeInvBase, paramBase, layout.sqrtDtInv_, layout.sqrtDtParam_, layout.sqrtDtUniform_);
+                const auto numeraire =
+                    info.usesNumeraire_
+                        ? AAD::Jit::Exp(rate * ResolveLoopTimeScalar(&bg, timeInvBase, paramBase, layout.tInv_, layout.tParam_, layout.tUniform_))
+                        : one;
                 Sample_ sample{Values_(ctx.assets_, zero), numeraire, {}, {}};
                 bodyPath.AdvanceEquityStepScalar(dtVal, sqrtDtVal, ctx.single_, ctx.lower_, z, &bodyEq, &sample);
 
@@ -2321,7 +2429,8 @@ namespace Dal::Script {
                                        State_* state) {
                 auto& g = path->graph_;
                 const auto zero = g.Literal(0.0), one = g.Literal(1.0);
-                Sample_ sample{equity->initial_, AAD::Jit::Exp(ctx.rate_ * t), {}, {}};
+                const auto numeraire = t == 0.0 ? one : AAD::Jit::Exp(ctx.rate_ * path->AddPassiveParam(t));
+                Sample_ sample{equity->initial_, numeraire, {}, {}};
                 if (dt > 0.0) {
                     Values_ z;
                     z.reserve(ctx.assets_);
@@ -2409,6 +2518,8 @@ namespace Dal::Script {
                 auto invs = CollectLoopInvariants(ctx, *equity);
                 for (const double val : layout.constInvValues_)
                     invs.push_back(path->PassiveLiteral(val).slot_);
+                for (const double val : layout.timeInvValues_)
+                    invs.push_back(path->AddPassiveParam(val).slot_);
                 auto initCarries = CollectLoopCarries(ctx, *equity, *state);
                 const auto outs = AddLoop(&path->graph_, {bodyId, len, *normalIdx, std::move(invs), std::move(initCarries), layout.table_, {}});
                 *normalIdx += len * ctx.assets_;
@@ -2450,7 +2561,7 @@ namespace Dal::Script {
 
             State_ InitEquityLoopState(const ScriptProduct_& product,
                                        const std::vector<VecReduceMode_>& vecModes,
-                                       Graph_* graph,
+                                       Path_* path,
                                        std::vector<size_t>* scalarVecIds) {
                 bool hasRawVec = false;
                 for (size_t v = 0; v < vecModes.size(); ++v) {
@@ -2459,10 +2570,10 @@ namespace Dal::Script {
                     else
                         hasRawVec = true;
                 }
-                const auto zero = graph->Literal(0.0);
+                const auto zero = path->graph_.Literal(0.0);
                 State_ state;
                 for (const auto value : product.VarValues())
-                    state.vars_.push_back(graph->Literal(value));
+                    state.vars_.push_back(path->PassiveLiteral(value));
                 state.vecAcc_.assign(vecModes.size(), zero);
                 state.vecCount_.assign(vecModes.size(), 0);
                 if (hasRawVec)
@@ -2538,7 +2649,7 @@ namespace Dal::Script {
                 auto equity = path.EquityInputs(assets, single, rate);
                 const Matrix_<> lower = single ? Matrix_<>() : Path_::FactorCorrelations(correlated->correlations_);
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const EquityLoopCtx_ ctx{&prepared,    correlated, &program, settings, vecModes,
                                          scalarVecIds, lower,      single,   assets,   path.graph_.active_ - settings.nConstVars_,
                                          rate,         secondOrder, forwardConsts};
@@ -3128,7 +3239,7 @@ namespace Dal::Script {
                 PrecomputeLocalVolLogDfCarries(&path.graph_, *spec, div, &logDfs, &stepCarries);
                 Scalar_ logSpot = AAD::Jit::Log(spot);
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const LocalVolLoopCtx_ ctx{&prepared,    &program, settings, vecModes, scalarVecIds, *spec, outerTableId,
                                            path.graph_.active_ - settings.nConstVars_, spot, rate, carryRate, std::move(logDfs),
                                            std::move(stepCarries), secondOrder};
@@ -3658,7 +3769,7 @@ namespace Dal::Script {
                 PrepareLoopSamples(infos, &path);
                 Values_ modelState(model.NumFactors() + 1, path.graph_.Literal(0.0));
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const size_t constBase = secondOrder ? settings.nParams_ : coeffs.size();
                 const GsrLoopCtx_ ctx{&prepared, &model,    &program, settings, coeffs, vecModes, scalarVecIds, sigs, model.NumFactors(),
                                       constBase, secondOrder ? &coeffSlots : nullptr, secondOrder};
@@ -4314,7 +4425,7 @@ namespace Dal::Script {
                 modelState[meta.nFactors_ + meta.symYCount_] = one;
                 modelState[meta.nFactors_ + meta.symYCount_ + 1] = one;
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const size_t constBase = secondOrder ? settings.nParams_ : path.directInputs_.size();
                 const GsrSlvLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLevTid, constBase, secondOrder};
                 LowerGsrSlvLoopSequence(infos, ctx, &path, &modelState, &state);
@@ -5311,7 +5422,7 @@ namespace Dal::Script {
                 const auto outerLvTids = RegisterHybridLvTables(&path.graph_, meta);
                 auto modelState = InitHybridModelState(&path.graph_, meta);
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path.graph_, &scalarVecIds);
+                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const size_t constBase = secondOrder ? settings.nParams_ : path.directInputs_.size();
                 const GeneralHybridLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLvTids, constBase, secondOrder};
                 LowerGeneralHybridSequence(infos, ctx, &path, &modelState, &state);

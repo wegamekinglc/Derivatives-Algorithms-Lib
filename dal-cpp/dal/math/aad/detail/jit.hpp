@@ -439,9 +439,22 @@ namespace Dal::AAD::Jit {
     [[nodiscard]] std::uintptr_t BinaryAddress8(Op_ op);
     [[nodiscard]] std::uintptr_t PowDerivAddress8(bool right);
 #endif
+    struct CacheStats_ {
+        size_t entries_ = 0;
+        size_t codeBytes_ = 0;
+        size_t maxEntries_ = 0;
+        size_t maxCodeBytes_ = 0;
+        size_t hits_ = 0;
+        size_t misses_ = 0;
+        size_t evictions_ = 0;
+    };
+
     [[nodiscard]] bool Available();
     [[nodiscard]] bool Avx512Available();
     [[nodiscard]] Isa_ ActiveIsa();
+    [[nodiscard]] CacheStats_ KernelCacheStats();
+    void ConfigureKernelCache(size_t maxEntries, size_t maxCodeBytes);
+    void ClearKernelCache(bool resetStats = true);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport = true);
     [[nodiscard]] Kernel_ CompileWide(const Graph_& graph);
