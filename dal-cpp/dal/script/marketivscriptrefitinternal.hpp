@@ -2,9 +2,26 @@
 
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include <dal/math/compensatedsum.hpp>
 #include <dal/script/marketivlocalvol.hpp>
+
+namespace Dal::AAD {
+    class MarketIvLocalVolModel_;
+}
+
+namespace Dal::Script::Detail {
+    struct MarketBlockTrade_ {
+        const PreparedScript_& script_;
+        double weight_;
+    };
+
+    [[nodiscard]] bool TryJitMarketBlocks(const AAD::MarketIvLocalVolModel_& model,
+                                          const std::vector<MarketBlockTrade_>& trades,
+                                          size_t pathsPerBlock,
+                                          MarketIvScriptBlockPvs_* result);
+} // namespace Dal::Script::Detail
 
 namespace Dal::Script::MarketIvScriptRefitInternal {
     [[nodiscard]] Vector_<MarketIvScriptRefitRow_> RefitRows(const MarketIvScriptRefitRequest_& request);

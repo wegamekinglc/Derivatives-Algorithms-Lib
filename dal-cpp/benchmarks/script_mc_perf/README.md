@@ -9,6 +9,20 @@ explicit tree-walk, and explicit compiled execution for vanilla and
 weekly barrier products in double and AAD modes. The RNG-policy profile also
 uses compiled evaluation when its optional evaluator argument is omitted.
 
+Compiled AAD rows use prepared scripts. Double and tree rows time the direct
+API. On a JIT-capable host
+with the default engine they require a whole-path kernel for both vanilla
+and weekly barrier pricing. Set `DAL_AAD_ENGINE=AADET` to measure the
+interpreter. The tree rows, direct path generators, explicit SoA executor
+and finite-difference calibration rows are separate controls.
+
+The RNG policy, LSMC replay, LSMC training sample, market-IV valuation
+and production result records report the actual `backend` after timing.
+The [execution labels](../../../docs/methodology/aad/engines.md#observing-execution)
+distinguish whole-path JIT from generated reverse sweeps. Production and
+training JSON also include the fallback reason. Structure measurements
+inspect an explicit recording and have no backend field.
+
 ## Market-grid local volatility
 
 Build `script_mc_perf` in Release with `DAL_CPP_BUILD_BENCHMARKS=ON`; it uses

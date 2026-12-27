@@ -373,6 +373,32 @@ namespace {
     }
 } // namespace
 
+TEST(JitRecordTest, TestSharingPreservesOperandIdentityAndOrder) {
+    Jit::RecordScope_ rec;
+    rec.ShareOperations();
+    const auto x = rec.MarkInput(2.0);
+    const auto y = rec.MarkInput(2.0);
+    const auto diff = x - y;
+    ASSERT_EQ(rec.Materialize(diff), rec.Materialize(x - y));
+    ASSERT_NE(rec.Materialize(diff), rec.Materialize(y - x));
+    ASSERT_NE(rec.Materialize(diff), rec.Materialize(x + y));
+    ASSERT_NE(rec.Materialize(Jit::Select(x > y, x, y)), rec.Materialize(Jit::Select(x > y, x, x)));
+    if (!Jit::Available())
+        return;
+    rec.MarkOutput(diff + (x - y));
+    const auto kernel = rec.Compile();
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    space[0].fill(5.0);
+    space[1].fill(3.0);
+    kernel.Forward(space.data());
+    kernel.ClearAdjoints(space.data());
+    space[kernel.outputSeeds_[0]].fill(1.0);
+    kernel.Reverse(space.data());
+    ASSERT_DOUBLE_EQ(space[kernel.outputs_[0]][0], 4.0);
+    ASSERT_DOUBLE_EQ(space[kernel.primalPacks_][0], 2.0);
+    ASSERT_DOUBLE_EQ(space[kernel.primalPacks_ + 1][0], -2.0);
+}
+
 TEST(JitRecordTest, TestUnaryAndBinaryMathOpsMatchAad) {
     if (!Jit::Available())
         GTEST_SKIP();

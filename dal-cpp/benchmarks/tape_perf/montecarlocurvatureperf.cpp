@@ -73,10 +73,10 @@ namespace {
                 Bench::DoNotOptimize(&result);
             },
             1, 3);
-        std::cout << std::setprecision(17) << "{\"case\":\"" << shape.name_ << "\",\"method\":\"NativeForwardOverReverse"
-                  << "\",\"first_order_min_ns\":" << firstOrderTiming.minNs << ",\"min_ns\":" << timing.minNs
-                  << ",\"value\":" << result.aggregated_ / 65.0
-                  << ",\"spot_gamma\":" << result.SecondOrder("spot") << ",\"selected_inputs\":" << shape.selected_.size() << "}\n";
+        std::cout << std::setprecision(17) << "{\"case\":\"" << shape.name_ << "\",\"method\":\"ForwardOverReverse"
+                  << "\",\"backend\":\"" << result.aad_.Backend() << "\",\"first_order_min_ns\":" << firstOrderTiming.minNs
+                  << ",\"min_ns\":" << timing.minNs << ",\"value\":" << result.aggregated_ / 65.0 << ",\"spot_gamma\":" << result.SecondOrder("spot")
+                  << ",\"selected_inputs\":" << shape.selected_.size() << "}\n";
     }
 } // namespace
 

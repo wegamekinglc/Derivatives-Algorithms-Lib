@@ -38,7 +38,10 @@ The first-order input filter does not change these axes.
 
 For each tangent direction, reverse execution reads all selected adjoints.
 The whole-path JIT groups at most eight directions per compiled graph.
-General replay, including eligible frozen LSMC and cashflow AMC, reads
+Eligible frozen LSMC uses the same tangent kernels with a fixed policy
+and the exercise-specific smoothing rules. An explicit LSMC recording
+capacity budget selects tape replay so that each batch observes the cap.
+General replay, including cashflow AMC, reads
 the same entries from Hessian-vector products. A selection of $n$ names
 requires $n^2$ returned values in full mode and $n$ by default.
 

@@ -34,6 +34,19 @@ class ProductionProfileTest(unittest.TestCase):
     def records(self, rows, kind):
         return [row for row in rows if row["record"] == kind]
 
+    def test_compiled_hybrid_paths_report_actual_backend(self):
+        for scenario in ("hybrid-gsr-swap-3f", "hybrid-slv-swap-3f"):
+            for mode in ("double", "aad"):
+                with self.subTest(scenario=scenario, mode=mode):
+                    rows = self.run_cli([scenario, "65", mode, "compiled", "warm", "1", "0", "0", "1"])
+                    request = self.records(rows, "request")[0]
+                    result = self.records(rows, "result")[0]
+                    if request["jit_available"] and request["aad_engine"] == "JIT":
+                        self.assertEqual(result["backend"], "JIT", result["fallback"])
+                        self.assertFalse(result["fallback"])
+                    else:
+                        self.assertEqual(result["backend"], "AADET" if mode == "aad" else "DOUBLE")
+
     def check_finite(self, results):
         for row in results:
             self.assertTrue(math.isfinite(row["pv"]))
