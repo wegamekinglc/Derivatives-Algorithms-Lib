@@ -416,6 +416,49 @@ TEST(MarketIvLocalVolTest, TestModelCloneOwnsDefinitionLifetimeAndPrivatePaths) 
         ASSERT_DOUBLE_EQ(job.get(), expected);
 }
 
+TEST(MarketIvLocalVolTest, TestCompiledTermCarryUsesForwardKernelForAsian) {
+    using namespace Script;
+    const Handle_<ModelData_> model(BuildMarketIvLocalVolModelData("market", Grid(), Settings()));
+    ScriptValuationSettings_ valuation;
+    const auto today = CarryMarket().EvaluationDate();
+    valuation.evaluationDate_ = today;
+    const ScriptProductData_ asian("asian", {Cell_(today.AddDays(91)), Cell_(today.AddDays(365))},
+                                   {"first = FIX(EQ[A])", "pay PAYS MAX((first + FIX(EQ[A])) / 2 - 100, 0)"});
+    for (const String_ method : {"sobol", "mrg32"}) {
+        MonteCarloSettings_ simulation;
+        simulation.rsg_ = method;
+        simulation.useBb_ = method == "sobol";
+        simulation.aadEngine_ = "AADET";
+        const auto reference = MCSimulation<double>(asian, model, 1027, valuation, simulation);
+        ASSERT_FALSE(reference.aad_.WholePath());
+        simulation.aadEngine_ = "JIT";
+        const auto result = MCSimulation<double>(asian, model, 1027, valuation, simulation);
+        ASSERT_EQ(result.aad_.WholePath(), JitAvailable()) << result.aad_.fallback_.c_str();
+        ASSERT_NEAR(result.aggregated_ / 1027., reference.aggregated_ / 1027., 1e-10);
+    }
+}
+
+TEST(MarketIvLocalVolTest, TestForwardKernelRespectsRemainingWorkspace) {
+    using namespace Script;
+    const auto grid = Grid();
+    auto settings = Settings();
+    const auto ample = BuildMarketIvLocalVolModelData("ample", grid, settings);
+    const auto today = CarryMarket().EvaluationDate();
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    const ScriptProductData_ call("call", {Cell_(today.AddDays(365))}, {"pay PAYS MAX(FIX(EQ[A]) - 100, 0)"});
+    MonteCarloSettings_ simulation;
+    simulation.aadEngine_ = "JIT";
+    settings.workspaceBudgetBytes_ = InspectMarketIvLocalVolExecution(call, *ample, valuation, simulation).plannedWorkspaceBytes_;
+    const Handle_<ModelData_> exact(BuildMarketIvLocalVolModelData("exact", grid, settings));
+    const auto result = MCSimulation<double>(call, exact, 257, valuation, simulation);
+    ASSERT_FALSE(result.aad_.WholePath());
+    if (JitAvailable())
+        ASSERT_EQ(result.aad_.fallback_, "Market IV JIT workspace limit");
+    simulation.aadEngine_ = "AADET";
+    ASSERT_EQ(result.aggregated_, MCSimulation<double>(call, exact, 257, valuation, simulation).aggregated_);
+}
+
 TEST(MarketIvLocalVolTest, TestOrdinaryMcPriceDiscountAndParallelExecution) {
     using namespace Script;
     const auto data = BuildMarketIvLocalVolModelData("model", Grid(), Settings());

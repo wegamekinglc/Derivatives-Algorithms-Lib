@@ -12,6 +12,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <type_traits>
 
 #include <dal/benchmarks/bench.hpp>
 #include <dal/math/aad/aad.hpp>
@@ -42,7 +43,7 @@ using namespace Dal;
 using namespace Dal::Script;
 
 namespace {
-    ScriptProduct_ BuildVanillaProduct() {
+    ScriptProductData_ BuildVanillaProduct() {
         const Date_ maturity = Date_(2025, 1, 1);
         Vector_<Cell_> eventDates;
         Vector_<String_> events;
@@ -50,7 +51,7 @@ namespace {
         events.push_back("100.0");
         eventDates.push_back(Cell_(maturity));
         events.push_back(String_("call pays MAX(spot() - STRIKE, 0.0)"));
-        return {eventDates, events, "call"};
+        return {"vanilla", eventDates, events};
     }
 
     ScriptProductData_ BuildWeeklyBarrierData(const String_& barrierWidth = "0.1") {
@@ -71,7 +72,7 @@ namespace {
         return {"weekly barrier", eventDates, events};
     }
 
-    ScriptProduct_ BuildWeeklyBarrierProduct() { return BuildWeeklyBarrierData().Product(); }
+    ScriptProductData_ BuildWeeklyBarrierProduct() { return BuildWeeklyBarrierData(); }
 
     Handle_<ModelData_> BuildModelData() { return Handle_<ModelData_>(new BSModelData_("bs", 100.0, 0.20, 0.05, 0.02)); }
 
@@ -94,7 +95,7 @@ namespace {
 
     struct ScriptBenchmarkCase_ {
         const char* name_;
-        ScriptProduct_ (*buildProduct_)();
+        ScriptProductData_ (*buildProduct_)();
         size_t doublePaths_;
         size_t aadPaths_;
         int eventCount_;
@@ -106,36 +107,38 @@ namespace {
                std::to_string(scriptCase.eventCount_) + " events)";
     }
 
-    void RunDoubleCase(const ScriptBenchmarkCase_& scriptCase, std::optional<bool> compiled, int repeats) {
+    template <class T_> void RunScriptCase(const ScriptBenchmarkCase_& scriptCase, std::optional<bool> compiled, int repeats) {
+        constexpr bool aad = std::is_same_v<T_, Number_>;
+        const size_t paths = aad ? scriptCase.aadPaths_ : scriptCase.doublePaths_;
+        MonteCarloSettings_ simulation;
+        simulation.compiled_ = compiled;
+        const bool useCompiled = compiled.value_or(DEFAULT_COMPILED);
+        const auto evaluate = [&] {
+            // Direct AAD collectors preserve their reduction order and only compile the reverse sweep.
+            if constexpr (aad) {
+                if (useCompiled)
+                    return MCSimulation<Number_>(scriptCase.buildProduct_(), BuildModelData(), paths, {}, simulation);
+            }
+            auto product = scriptCase.buildProduct_().Product();
+            const int depth = product.PreProcess(aad, aad);
+            return MCSimulation<T_>(product, BuildModelData(), paths, "sobol", false, compiled, depth, simulation.smooth_);
+        };
+        const auto name = CaseName(scriptCase, aad ? "Number_" : "double", compiled, paths);
         double sink = 0.0;
-        auto r = Bench::Run(
-            CaseName(scriptCase, "double", compiled, scriptCase.doublePaths_),
+        bool wholePath = true;
+        auto timing = Bench::Run(
+            name,
             [&]() {
-                ScriptProduct_ product = scriptCase.buildProduct_();
-                (void)product.PreProcess(false, false);
-                auto results = compiled ? MCSimulation<double>(product, BuildModelData(), scriptCase.doublePaths_, "sobol", false, compiled)
-                                        : MCSimulation<double>(product, BuildModelData(), scriptCase.doublePaths_);
-                sink += results.aggregated_;
+                const auto result = evaluate();
+                wholePath &= result.aad_.WholePath();
+                sink += result.aggregated_;
+                if constexpr (aad)
+                    sink += result.risks_[0];
             },
             1, repeats);
-        Bench::Print(r);
-        Bench::DoNotOptimize(&sink);
-    }
-
-    void RunAadCase(const ScriptBenchmarkCase_& scriptCase, std::optional<bool> compiled, int repeats) {
-        double sink = 0.0;
-        auto r = Bench::Run(
-            CaseName(scriptCase, "Number_", compiled, scriptCase.aadPaths_),
-            [&]() {
-                ScriptProduct_ product = scriptCase.buildProduct_();
-                int maxNestedIfs = product.PreProcess(true, true);
-                auto results = MCSimulation<Number_>(product, BuildModelData(), scriptCase.aadPaths_, "sobol", false, compiled, maxNestedIfs, 0.01);
-                sink += results.aggregated_;
-                if (!results.risks_.empty())
-                    sink += results.risks_[0];
-            },
-            1, repeats);
-        Bench::Print(r);
+        if (useCompiled && simulation.aadEngine_ == "JIT" && Script::JitAvailable())
+            REQUIRE(wholePath, "Expected whole-path JIT for " + name);
+        Bench::Print(timing);
         Bench::DoNotOptimize(&sink);
     }
 
@@ -308,7 +311,7 @@ namespace {
         }
         const Handle_<ModelData_> model = profile.model_ == "bs"
                                               ? BuildModelData()
-                                              : MakeFlatRateLocalVolHybridModelData("local_vol", "EQ[DAL418_TEST]", 100.0, 0.05, 0.02, {50.0, 150.0},
+                                              : MakeFlatRateLocalVolHybridModelData("local_vol", "EQ[DAL418_BENCH]", 100.0, 0.05, 0.02, {50.0, 150.0},
                                                                                     {0.0, 2.0}, Matrix_<>(2, 2, 0.20));
         MonteCarloSettings_ simulation;
         simulation.compiled_ = profile.engine_ == "compiled";
@@ -321,8 +324,8 @@ namespace {
         const double elapsedMs = std::chrono::duration<double, std::milli>(end - begin).count();
         std::cout << std::setprecision(17) << "LSMC_REPLAY training=" << profile.trainingPaths_ << " pricing=" << profile.pricingPaths_
                   << " frequency=" << profile.frequency_ << " mode=" << profile.mode_ << " model=" << profile.model_ << " engine=" << profile.engine_
-                  << " deadfix=" << profile.deadFix_ << " policy=" << simulation.lsmcPolicyRiskMode_ << " time_ms=" << elapsedMs
-                  << " pv=" << result.aggregated_ / static_cast<double>(profile.pricingPaths_) << " risks=";
+                  << " deadfix=" << profile.deadFix_ << " policy=" << simulation.lsmcPolicyRiskMode_ << " backend=" << result.aad_.Backend()
+                  << " time_ms=" << elapsedMs << " pv=" << result.aggregated_ / static_cast<double>(profile.pricingPaths_) << " risks=";
         const Vector_<> risks = profile.mode_ == "aad" ? result.risks_ : Vector_<>();
         for (size_t i = 0; i < risks.size(); ++i)
             std::cout << (i ? "," : "") << risks[i];
@@ -405,12 +408,11 @@ int main(int argc, char** argv) {
     };
 
     for (const auto& scriptCase : scriptCases) {
-        RunDoubleCase(scriptCase, std::nullopt, kRepeats);
-        RunDoubleCase(scriptCase, false, kRepeats);
-        RunDoubleCase(scriptCase, true, kRepeats);
-        RunAadCase(scriptCase, std::nullopt, kRepeats);
-        RunAadCase(scriptCase, false, kRepeats);
-        RunAadCase(scriptCase, true, kRepeats);
+        const std::array<std::optional<bool>, 3> modes{std::nullopt, false, true};
+        for (const auto compiled : modes)
+            RunScriptCase<double>(scriptCase, compiled, kRepeats);
+        for (const auto compiled : modes)
+            RunScriptCase<Number_>(scriptCase, compiled, kRepeats);
     }
 
     //  Early-exercise products: LSMC driver, double engine — pins the cost of the

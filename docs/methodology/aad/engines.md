@@ -74,16 +74,21 @@ that exchange settings or simulation results across binary boundaries.
   emission DAL releases the assembler and makes the buffer read-only
   and executable. Sweep statistics count the emitted instructions in bytes.
 - **Whole-path compilation** is an additional optimization for scalar
-  prepared, compiled scripts on Black–Scholes, two correlated equities
-  and Gaussian short-rate (GSR) models. GSR paths read step and bond
+  prepared, compiled scripts on Black–Scholes, correlated equities,
+  Gaussian short-rate (GSR) and eligible hybrid models. GSR paths read step and bond
   coefficients from the prepared model. The kernel advances all factors,
   computes numeraires, discounts, floating and swap rates, and values
   payments including delayed settlement. After reducing the path gradients,
   DAL differentiates model initialization once to obtain the original market
   risks. This keeps active tape objects out of parallel path evaluation.
   Eligible single-state LSMC uses the same frozen base replay for both
-  policy modes. Retrained risk adds its policy bumps separately. Training
-  still runs on the original disjoint paths. Before emission, the compiler
+  policy modes. Retrained risk adds its policy bumps separately. With
+  randomized Sobol sampling, training and pricing use separate shifts.
+  Each pricing replicate keeps its own path offset and shift, including
+  in policy bumps. Ordinary Script MC also supports IRN by handing each
+  worker a generator positioned at the start of its chunk.
+
+  Before emission, the compiler
   simplifies the recorded graph by folding finite constants, eliminating
   algebraic identities, precomputing reciprocals of eligible market-only
   divisors during preparation, and sharing identical passive subexpressions.
@@ -162,6 +167,13 @@ the live events. Known observations come from the valuation snapshot.
 Historical decisions stay hard, settled payments are discarded and script
 constants keep their derivatives through carried scalar and vector state.
 Historical exercise and second-order requests use general replay.
+
+The market-IV local-volatility model supports forward pricing with its
+prepared surface, term carry and discounts. Quote refits can share one path
+kernel across trades with matching observation slots. The sampler retains
+the requested block boundaries and compensated sums for paired estimates.
+Different observation projections or insufficient kernel workspace use
+the original sampler. The market-IV model remains price-only.
 
 Eligible portfolio trades share the market path and common discount
 expressions. The Jacobian evaluates one reverse seed per distinct compiled

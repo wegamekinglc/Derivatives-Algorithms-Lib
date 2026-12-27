@@ -433,6 +433,29 @@ TEST(LsmcSecondOrderTest, TestSameDayCashFlowAndActiveNumeraire) {
     ASSERT_NEAR(result.HessianProducts()(0, 0), 28.875, 1e-13);
 }
 
+TEST(LsmcSecondOrderTest, TestCompiledFrozenReplayUsesTangentKernel) {
+    RegisterAll_::Init(1);
+    for (auto fixture : {Put(), Swaption()}) {
+        fixture.settings_.lsmcRqmcReplicates_ = 2;
+        fixture.settings_.lsmcTrainingSeed_ = 7;
+        fixture.settings_.lsmcPricingSeed_ = 19;
+        fixture.settings_.fullHessian_ = true;
+        fixture.settings_.aadEngine_ = "AADET";
+        const auto reference = Evaluate(fixture, 1027);
+        fixture.settings_.aadEngine_ = "JIT";
+        const auto result = Evaluate(fixture, 1027);
+        ASSERT_EQ(result.aad_.WholePath(), JitAvailable()) << result.aad_.fallback_.c_str();
+        ASSERT_NEAR(result.aggregated_ / 1027., reference.aggregated_ / 1027., 1e-10);
+        ASSERT_EQ(result.names_, reference.names_);
+        ASSERT_EQ(result.secondOrderNames_, reference.secondOrderNames_);
+        ASSERT_EQ(result.secondOrderRisks_.size(), reference.secondOrderRisks_.size());
+        for (size_t i = 0; i < result.risks_.size(); ++i)
+            ASSERT_NEAR(result.risks_[i], reference.risks_[i], 1e-9 * std::max(1., std::abs(reference.risks_[i])));
+        for (size_t i = 0; i < result.secondOrderRisks_.size(); ++i)
+            ASSERT_NEAR(result.secondOrderRisks_[i], reference.secondOrderRisks_[i], 1e-8 * std::max(1., std::abs(reference.secondOrderRisks_[i])));
+    }
+}
+
 TEST(LsmcSecondOrderTest, TestNativeBermudanPutAgainstCommonPathOracle) {
     RegisterAll_::Init(1);
     CheckReference(Put(), false);
@@ -508,6 +531,7 @@ TEST(LsmcSecondOrderTest, TestReplicatesAndTailBatchesReduceInFixedOrder) {
 
 TEST(LsmcSecondOrderTest, TestReplayBudgetIsExactAndFailureDrainsBeforeRecovery) {
     auto fixture = Put();
+    fixture.settings_.aadEngine_ = "AADET";
     fixture.settings_.enableAad_ = true;
     fixture.settings_.lsmcTrainingPaths_ = 32;
     constexpr size_t PATHS = 129;
@@ -547,6 +571,9 @@ TEST(LsmcSecondOrderTest, TestReplayBudgetIsExactAndFailureDrainsBeforeRecovery)
     ASSERT_EQ(exact.secondOrderRisks_, reference.secondOrderRisks_);
     fixture.settings_.lsmcSecondOrderRecordingCapacityBudgetBytes_ = 0;
     ASSERT_THROW((void)Evaluate(fixture, PATHS), Exception_);
+    auto jit = fixture;
+    jit.settings_.aadEngine_ = "JIT";
+    ASSERT_THROW((void)Evaluate(jit, PATHS), Exception_);
     fixture.settings_.lsmcSecondOrderRecordingCapacityBudgetBytes_.reset();
     const auto recovery = Evaluate(fixture, PATHS);
     ASSERT_EQ(recovery.aggregated_, reference.aggregated_);

@@ -28,7 +28,7 @@ class RunBenchmarksTest(unittest.TestCase):
         worker.write_text(
             "import json, os, sys\n"
             "print(json.dumps({'args': sys.argv[1:], 'cwd': os.getcwd(), "
-            "'threads': os.getenv('DAL_NUM_THREADS')}), flush=True)\n"
+            "'threads': os.getenv('DAL_NUM_THREADS'), 'engine': os.getenv('DAL_AAD_ENGINE')}), flush=True)\n"
             "print('Fixture case     1.0 us     1.0 us     1.0 us     1')\n"
             "print('fixture stderr', file=sys.stderr)\n"
             "sys.exit(23 if '--fail' in sys.argv else 0)\n",
@@ -40,6 +40,7 @@ class RunBenchmarksTest(unittest.TestCase):
             cases = f"""
 add_test(NAME ordinary_perf COMMAND {command} {"--fail" if failure else ""})
 add_test(NAME script_mc_compiled_soa_profile COMMAND {command} {" ".join(PROFILE_ARGS)})
+set_tests_properties(script_mc_compiled_soa_profile PROPERTIES ENVIRONMENT "DAL_NUM_THREADS=2;DAL_AAD_ENGINE=JIT")
 set_tests_properties(ordinary_perf script_mc_compiled_soa_profile PROPERTIES
     LABELS "benchmark" WORKING_DIRECTORY "{working.as_posix()}")
 """
@@ -76,7 +77,8 @@ set_tests_properties(negative_perf PROPERTIES
         record = json.loads(output.splitlines()[0])
         self.assertEqual(record["args"], PROFILE_ARGS)
         self.assertEqual(Path(record["cwd"]), working)
-        self.assertEqual(record["threads"], "4")
+        self.assertEqual(record["threads"], "2")
+        self.assertEqual(record["engine"], "JIT")
         self.assertIn("fixture stderr", output)
         self.assertEqual((results / "script_mc_compiled_soa_profile.status").read_text(), "0\n")
         self.assertFalse((results / "excluded.status").exists())

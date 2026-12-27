@@ -4,6 +4,11 @@
 #include <dal/model/marketivlocalvolinternal.hpp>
 
 namespace Dal::MarketIvLocalVolDetail {
+    struct JitAccess_ {
+        static const AAD::HybridModel_<double>* Prepared(const AAD::MarketIvLocalVolModel_& model);
+        static size_t WorkspaceRemaining(const AAD::MarketIvLocalVolModel_& model);
+    };
+
     class TermCarryEquity_ final : public AAD::HybridComponent_<double> {
         AAD::HybridLocalVolEquity_<double> delegate_;
         Carry_ carry_;
@@ -19,6 +24,7 @@ namespace Dal::MarketIvLocalVolDetail {
                          const MarketIvLocalVolModelSettings_& settings,
                          const Vector_<>& extraKnots = {});
         [[nodiscard]] const String_& Name() const override { return delegate_.Name(); }
+        [[nodiscard]] const AAD::HybridLocalVolEquity_<double>& Equity() const { return delegate_; }
         [[nodiscard]] const String_& Currency() const override { return delegate_.Currency(); }
         [[nodiscard]] size_t StateDim() const override { return delegate_.StateDim(); }
         [[nodiscard]] size_t FactorDim() const override { return delegate_.FactorDim(); }
