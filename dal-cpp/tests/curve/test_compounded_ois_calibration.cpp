@@ -6,6 +6,8 @@
 #include <dal/curve/curveinstrumentcontext_internal.hpp>
 #include <dal/curve/curveinstrumentevaluation_internal.hpp>
 #include <dal/curve/scriptcurvequoterisk.hpp>
+#include <dal/math/aad/engine.hpp>
+#include <dal/math/aad/statistics.hpp>
 #include <dal/math/matrix/linearsolveaccuracy.hpp>
 
 #include "compoundedoiscalibrationfixture.hpp"
@@ -301,4 +303,32 @@ TEST(CompoundedOisCalibrationTest, TestObservationBindingsRecheckExactRouteAndRo
     descriptor.observations_.back() = projection;
     descriptor.observations_.back().projection_ = false;
     EXPECT_THROW(CurveScriptInternal::BindObservations(descriptor, provider, &bindings), CalibrationError_);
+}
+
+TEST(CompoundedOisCalibrationTest, TestCompiledJitCompoundedOisMatchesAadet) {
+    const auto spec = Spec("ObservationShift", "Shared");
+    CurveInstrumentCalibrationOptions_ options;
+    options.jacobianMode_ = CalibrationDerivative_::Value_::AAD;
+    options.computeQuoteJacobian_ = true;
+    const auto theta = Parameters();
+
+    const auto aadet = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PreparedCurveInstruments_(spec, options).Evaluate(theta, true);
+    }();
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jit = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PreparedCurveInstruments_(spec, options).Evaluate(theta, true);
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_EQ(jit.modelMeasures_.size(), aadet.modelMeasures_.size());
+    for (size_t i = 0; i < jit.modelMeasures_.size(); ++i)
+        ASSERT_NEAR(jit.modelMeasures_[i], aadet.modelMeasures_[i], 1e-12);
+    ASSERT_EQ(jit.quoteJacobian_.Rows(), aadet.quoteJacobian_.Rows());
+    ASSERT_EQ(jit.quoteJacobian_.Cols(), aadet.quoteJacobian_.Cols());
+    for (int i = 0; i < jit.quoteJacobian_.Rows(); ++i)
+        for (int j = 0; j < jit.quoteJacobian_.Cols(); ++j)
+            ASSERT_NEAR(jit.quoteJacobian_(i, j), aadet.quoteJacobian_(i, j), 1e-10);
 }

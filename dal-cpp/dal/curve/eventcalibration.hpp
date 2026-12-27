@@ -1,10 +1,13 @@
 #pragma once
 
+#include <memory>
+
 #include <dal/curve/eventcurve.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/matrix/squarematrix.hpp>
 
 namespace Dal {
+    class LinearSolvePullback_;
     // Single ACT/360 period. Term quotes observe both discount and spread layers.
     struct EventRatePeriod_ {
         String_ id_;
@@ -21,6 +24,7 @@ namespace Dal {
         Vector_<String_> quoteIds_;
         Vector_<> accruals_;
         SquareMatrix_<> weights_;
+        std::shared_ptr<const LinearSolvePullback_> factorized_;
         double reciprocalCondition_;
 
     public:

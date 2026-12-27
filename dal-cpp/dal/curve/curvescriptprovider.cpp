@@ -3,6 +3,7 @@
 #include <set>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveinstrumentcontext_internal.hpp>
 #include <dal/curve/curvescriptevaluation_internal.hpp>
 #include <dal/curve/termcurves_internal.hpp>
@@ -151,15 +152,20 @@ namespace Dal {
         REQUIRE(geometry_, "Candidate curve geometry is required");
         const auto& definition = geometry_->definition_;
         for (size_t j = 0; j < parameters.size(); ++j)
-            if (!std::isfinite(static_cast<double>(parameters[j]))) {
+            if (!std::isfinite(Dal::Value(parameters[j]))) {
                 const auto labels = DescribeCurveFreeParameters(definition);
                 CalibrationDiagnostic_ d;
                 if (j < labels.size())
                     d.parameterKey_ = String_(labels[j].component_.String()) + ":" + Date::ToString(labels[j].date_);
                 Fail("CalibrationNumericalFailure", "/candidate/parameters/" + OrdinalText(j), "finite native parameter",
-                     NumberText(static_cast<double>(parameters[j])), d);
+                     NumberText(Dal::Value(parameters[j])), d);
             }
-        target_ = BuildDiscountCurveT<T_>(definition, parameters, geometry_->geometry_.baseCurve_);
+        if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>) {
+            target_ = std::make_shared<MemoizedRecordDiscountCurve_>(
+                BuildDiscountCurveUniqueT<T_>(definition, parameters, geometry_->geometry_.baseCurve_), definition.anchorDate_);
+        } else {
+            target_ = BuildDiscountCurveT<T_>(definition, parameters, geometry_->geometry_.baseCurve_);
+        }
     }
     template <class T_> const CurveScriptRoute_& CandidateCurveProvider_<T_>::Route(const String_& id, bool projection) const {
         const auto& routes = geometry_->routes_;
@@ -210,4 +216,5 @@ namespace Dal {
     }
     template class CandidateCurveProvider_<double>;
     template class CandidateCurveProvider_<AAD::Number_>;
+    template class CandidateCurveProvider_<AAD::Jit::RecordNumber_>;
 } // namespace Dal

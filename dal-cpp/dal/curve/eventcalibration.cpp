@@ -75,11 +75,12 @@ namespace Dal {
         const DiagnosedLinearSolve_ check(weights_, Matrix_<>(n, 1));
         reciprocalCondition_ = check.Diagnostics().reciprocalConditionInfinity_;
         REQUIRE(reciprocalCondition_ > 1.e-12, "Ill-conditioned event curve calibration equations");
+        factorized_ = std::make_shared<const LinearSolvePullback_>(check.Solve());
     }
 
     EventCurveRates_<> PreparedEventCalibration_::Fit(const Vector_<>& quotes) const {
         const auto rhs = LogFactors(quotes, accruals_, quoteIds_);
-        return Rates(LinearSolvePullback_(weights_, rhs).Solution(), discountCount_);
+        return Rates(factorized_->SolveRhs(rhs), discountCount_);
     }
 
     EventCurveRates_<AAD::Number_> PreparedEventCalibration_::Record(AAD::RecordingScope_* recording, const Vector_<AAD::Number_>& quotes) const {

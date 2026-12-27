@@ -195,3 +195,32 @@ TEST(XccyMcBasketTest, TestCompiledJitBasketMatchesAadet) {
     }
     ASSERT_EQ(AAD::Tape()->nodes_.Size(), 0U);
 }
+
+TEST(XccyMcBasketTest, TestParallelDirectJitBasketMatchesAadetAndRepeatsBitForBit) {
+    const auto spec = NonflatSpec();
+    const auto model = Data(spec);
+    const auto context = Context(spec, Empty());
+    auto settings = AadSettings();
+    settings.batches_ = 6;
+    settings.pathsPerBatch_ = 16;
+    settings.retainPaths_ = false;
+
+    const auto aadet = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PreparedXccyMcBasket_(Members(), context, model, settings).Evaluate();
+    }();
+    const AAD::EngineScope_ jitScope("JIT");
+    const PreparedXccyMcBasket_ plan(Members(), context, model, settings);
+    const auto first = plan.Evaluate();
+    const auto second = plan.Evaluate();
+    ASSERT_EQ(first.Snapshot().coefficientRows_, second.Snapshot().coefficientRows_);
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& a = aadet.Snapshot().members_[i].completedEstimate_->estimate_;
+        const auto& j = first.Snapshot().members_[i].completedEstimate_->estimate_;
+        ASSERT_NEAR(j.mean_, a.mean_, 1e-11);
+        ASSERT_EQ(j.gradient_.size(), a.gradient_.size());
+        for (size_t g = 0; g < j.gradient_.size(); ++g)
+            ASSERT_NEAR(j.gradient_[g], a.gradient_[g], 1e-9);
+    }
+    ASSERT_EQ(AAD::Tape()->nodes_.Size(), 0U);
+}
