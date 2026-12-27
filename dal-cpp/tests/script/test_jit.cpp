@@ -439,6 +439,59 @@ TEST(ScriptJitTest, TestMathOpcodesSqrtLogExpPowAndConstDivCompileToJit) {
     Check(actual, reference, 2051);
 }
 
+TEST(ScriptJitTest, TestPreparedIrnUsesPathKernelAcrossChunksAndTail) {
+    constexpr size_t paths = 8195;
+    for (bool bridge : {false, true}) {
+        const auto run = [&](const String_& engine, bool aad) {
+            auto settings = Cases::Settings(engine);
+            settings.enableAad_ = aad;
+            settings.rsg_ = "irn";
+            settings.normalPrecision_ = bridge ? "Fast" : "Precise";
+            settings.useBb_ = bridge;
+            const auto product = Cases::Product("call");
+            const auto model = Cases::Model("call");
+            return aad ? Script::MCSimulation<Number_>(product, model, paths, Cases::Valuation(), settings)
+                       : Script::MCSimulation<double>(product, model, paths, Cases::Valuation(), settings);
+        };
+        Check(run("JIT", true), run("AADET", true), paths);
+        const auto forward = run("JIT", false);
+        ASSERT_EQ(forward.aad_.WholePath(), Script::JitAvailable()) << forward.aad_.fallback_.c_str();
+        ASSERT_NEAR(forward.aggregated_ / paths, run("AADET", false).aggregated_ / paths, 1e-10);
+    }
+}
+
+TEST(ScriptJitTest, TestRandomizedLsmcUsesShiftedTrainingAndReplayKernels) {
+    constexpr size_t paths = 519;
+    for (bool aad : {false, true}) {
+        const auto run = [&](const String_& engine) {
+            auto settings = Cases::Settings(engine, "bermput");
+            settings.enableAad_ = aad;
+            settings.lsmcTrainingPaths_ = 1027;
+            settings.lsmcValidationPaths_ = 257;
+            settings.lsmcRqmcReplicates_ = 3;
+            settings.lsmcTrainingSeed_ = 17;
+            settings.lsmcPricingSeed_ = 29;
+            settings.lsmcPolicyRiskMode_ = aad ? "RetrainedBump" : "Frozen";
+            const auto product = Cases::Product("bermput");
+            const auto model = Cases::Model("bermput");
+            return aad ? Script::MCSimulation<Number_>(product, model, paths, Cases::Valuation(), settings)
+                       : Script::MCSimulation<double>(product, model, paths, Cases::Valuation(), settings);
+        };
+        const auto reference = run("AADET");
+        Script::JitDiagnostics_ trace;
+        const Script::ScopedJitDiagnostics_ record(&trace);
+        const auto result = run("JIT");
+        ASSERT_FALSE(trace.empty());
+        for (const auto& event : trace)
+            ASSERT_EQ(event.execution_.WholePath(), Script::JitAvailable()) << event.phase_.c_str() << " " << event.execution_.fallback_.c_str();
+        ASSERT_NEAR(result.aggregated_ / paths, reference.aggregated_ / paths, 1e-10);
+        ASSERT_EQ(result.names_, reference.names_);
+        ASSERT_EQ(result.risks_.size(), reference.risks_.size());
+        for (size_t i = 0; i < result.risks_.size(); ++i)
+            ASSERT_NEAR(result.risks_[i], reference.risks_[i], 1e-7) << result.names_[i].c_str();
+    }
+}
+
 TEST(ScriptJitTest, TestLsmcTrainingJitMatchesAadetForRetrainedBumpAndValidation) {
     auto run = [&](const String_& engine) {
         auto settings = Cases::Settings(engine, "bermput");
@@ -2170,7 +2223,7 @@ TEST(ScriptJitTest, TestAadExecutionReportsStructuredJitDiagnostics) {
     ASSERT_GT(jitSo.aad_.codeBytes_, 0U);
 
     auto fallbackSettings = Cases::Settings("JIT");
-    fallbackSettings.rsg_ = "irn";
+    fallbackSettings.compiled_ = false;
     const auto fallback = Script::MCSimulation<Number_>(callProd, callModel, 128, Cases::Valuation(), fallbackSettings);
     ASSERT_EQ(fallback.aad_.Backend(), "JIT_SWEEP");
     ASSERT_FALSE(fallback.aad_.WholePath());

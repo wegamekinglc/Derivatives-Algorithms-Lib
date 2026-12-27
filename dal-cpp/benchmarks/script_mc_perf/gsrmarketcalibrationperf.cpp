@@ -175,17 +175,20 @@ void RunGSRMarketCalibrationCases() {
     Bench::Print(Bench::Run(
         "GSR lagged swaption, 512 outer x 32 inner paths",
         [&] { checksum += PriceGSRSLVEuropeanOptions(single, {lagged}, {512, 1729, 32})[0].price_; }, 1, 3));
-    settings.useAADJacobian_ = false;
     quotes.Resize(1);
     targets.Resize(1);
-    Bench::Print(Bench::Run(
-        "GSR market vol + native curve quote risk, one fitted node",
-        [&] {
-            const auto risk = GSRSLVMarketQuoteRisk(single, quotes, {{"leverage:0:0", 0.2, 2.0, 1.0}}, targets, settings, {}, &bridge);
-            REQUIRE(risk.curveRiskIncluded_, "market benchmark curve risk missing");
-            checksum += risk.sensitivities_(0, 1);
-        },
-        1, 3));
+    for (bool aad : {false, true}) {
+        settings.useAADJacobian_ = aad;
+        const std::string mode = aad ? "AAD" : "FD";
+        Bench::Print(Bench::Run(
+            "GSR market vol + native curve quote risk, one fitted node, " + mode + " fit",
+            [&] {
+                const auto risk = GSRSLVMarketQuoteRisk(single, quotes, {{"leverage:0:0", 0.2, 2.0, 1.0}}, targets, settings, {}, &bridge);
+                REQUIRE(risk.curveRiskIncluded_, "market benchmark curve risk missing");
+                checksum += risk.sensitivities_(0, 1);
+            },
+            1, 3));
+    }
     REQUIRE(std::isfinite(checksum), "invalid GSR market benchmark checksum");
     Bench::DoNotOptimize(&checksum);
 }

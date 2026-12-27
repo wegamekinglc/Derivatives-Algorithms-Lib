@@ -80,14 +80,19 @@ that exchange settings or simulation results across binary boundaries.
   and hybrid models, including hybrid local volatility. For GSR, the kernel
   reads prepared step and bond coefficients and values payments including
   delayed settlement. After reducing the path gradients, DAL differentiates
-  model initialization once to recover market risks.
+  model initialization once to recover market risks. For independent
+  random numbers (IRN), ordinary Script MC gives each worker a generator
+  positioned at the start of its chunk.
 
   LSMC can compile training paths, hard pricing and first-order replay
   separately, including eligible multivariate regressions and GSR swaptions.
   Both first-order policy modes use the same frozen base replay.
   `RetrainedBump` adds the effect of retraining on bumped inputs.
-  Training and pricing keep disjoint path ranges. Check the
-  [phase diagnostics](#observing-execution) for the kernel used at each stage.
+  Training and pricing keep disjoint path ranges. Randomized Sobol
+  sampling also uses separate shifts for training and pricing. Each
+  pricing replicate keeps its own offset and shift across policy bumps.
+  Check the [phase diagnostics](#observing-execution) for the kernel
+  used at each stage.
 
   Rounding can change which branch a hard `IF` selects. The forward-only
   JIT traces comparison inputs through nested functions and across event
@@ -155,8 +160,16 @@ Historical decisions stay hard, settled payments are discarded and script
 constants keep their derivatives through carried scalar and vector state.
 Scripts with historical events use general replay for exercise and
 second-order risk. Eligible [second-order requests](monte-carlo-second-order.md)
-without history or exercise can compile tangent directions in groups of up
-to eight.
+without history can compile tangent directions in groups of up to eight.
+This includes eligible [frozen exercise policies](frozen-exercise-risk.md)
+when no recording capacity limit is set.
+
+The market-IV local-volatility model supports forward pricing with its
+prepared surface, term carry and discounts. Quote refits can share one path
+kernel across trades with matching observation slots. The sampler retains
+the requested block boundaries and compensated sums for paired estimates.
+Different observation projections or insufficient kernel workspace use
+the original sampler. The market-IV model remains price-only.
 
 Eligible portfolio trades share the market path and common discount
 expressions. The Jacobian evaluates one reverse seed per distinct compiled

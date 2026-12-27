@@ -19,11 +19,13 @@
 #include <dal/model/correlatedblackscholes.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/hybrid.hpp>
+#include <dal/model/marketivlocalvolcomponent.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/calibrationmc_internal.hpp>
 #include <dal/script/detail/jitamc.hpp>
 #include <dal/script/detail/jitportfolio.hpp>
 #include <dal/script/detail/jittraining.hpp>
+#include <dal/script/marketivscriptrefitinternal.hpp>
 #include <dal/script/simulation.hpp>
 
 namespace Dal::AAD {
@@ -107,6 +109,7 @@ namespace Dal::AAD {
         template <class T_> static size_t SpotSlot(const HybridModel_<T_>& m) { return m.spotSlot_; }
         template <class T_> static const Vector_<>& TimeLine(const HybridModel_<T_>& m) { return m.timeLine_; }
         template <class T_> static const Vector_<size_t>& ProductGrid(const HybridModel_<T_>& m) { return m.productGridIndices_; }
+        template <class T_> static const auto& Definitions(const HybridModel_<T_>& m) { return *m.defLine_; }
         template <class T_> static bool TodayOnTimeLine(const HybridModel_<T_>& m) { return m.todayOnTimeLine_; }
         template <class T_> static const auto& OutputSlots(const HybridModel_<T_>& m) { return m.outputSlots_; }
         template <class T_> static const Vector_<T_>& InitialCarry(const HybridModel_<T_>& m) { return m.initialCarry_; }
@@ -570,6 +573,12 @@ namespace Dal::Script {
                     Admit(recorded->Parameters().size() == settings.nParams_ && recorded->SimDim() == doubleModel.SimDim(),
                           "Inconsistent hybrid JIT dimensions");
                     RecordScope_ scope;
+                    // Multi-factor SLV can exhaust raw slots on repeated bond and covariance expressions.
+                    if (std::any_of(data.components_.begin(), data.components_.end(), [](const auto& component) {
+                            const auto* rate = dynamic_cast<const HybridGSRSLVRateData_*>(component.get());
+                            return rate && rate->model_->gaussian_->vol_->factorNames_.size() > 1;
+                        }))
+                        scope.ShareOperations();
                     const auto& recParams = recorded->Parameters();
                     const auto& dblParams = doubleModel.Parameters();
                     for (size_t i = 0; i < recParams.size(); ++i)
@@ -1124,6 +1133,13 @@ namespace Dal::Script {
                     if (!secondOrder_ || settings_.eps_ <= 0.0)
                         return raw;
                     const double s = settings_.eps_;
+                    if (exercise_) {
+                        // Frozen second-order replay admits only MAX(x, 0) and MAX(0, x).
+                        const auto x = a + b;
+                        const auto t = Min(Max(x / s, zero_), one_);
+                        const auto positive = x * t * t * (6.0 + t * (-8.0 + 3.0 * t));
+                        return Select(CmpGe(x, a.graph_->Literal(s)), x, Select(CmpGt(x, zero_), positive, zero_));
+                    }
                     const auto gap = a - b;
                     const auto sVal = paramLiterals_ ? a.graph_->Literal(s) : path_->PassiveLiteral(s);
                     const auto negS = paramLiterals_ ? a.graph_->Literal(-s) : (-sVal);
@@ -1372,12 +1388,19 @@ namespace Dal::Script {
                 return continuation;
             }
 
-            Scalar_ Blend(const Values_& features, Scalar_ h, Scalar_ hold, const ExerciseRegression_& fit, double width) {
+            Scalar_ C2ExerciseRampJit(Scalar_ value, double lower, double invWidth, Scalar_ zero, Scalar_ one) {
+                const auto t = Min(Max((value - lower) * invWidth, zero), one);
+                return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
+            }
+
+            Scalar_ Blend(const Values_& features, Scalar_ h, Scalar_ hold, const ExerciseRegression_& fit, double width, bool secondOrder) {
                 Admit(width > 0.0, "Invalid JIT exercise width");
                 auto& g = *h.graph_;
                 const auto zero = g.Literal(0.0), one = g.Literal(1.0);
                 const auto continuation = EvaluateContinuation(features, fit, zero, one);
-                const auto d = Min(Max((h - continuation + 0.5 * width) / width, zero), one) * Min(Max(h / width, zero), one);
+                const auto d = secondOrder ? C2ExerciseRampJit(h, 0.0, 1.0 / width, zero, one) *
+                                                 C2ExerciseRampJit(h - continuation, -0.5 * width, 1.0 / width, zero, one)
+                                           : Min(Max((h - continuation + 0.5 * width) / width, zero), one) * Min(Max(h / width, zero), one);
                 return d * h + (one - d) * hold;
             }
 
@@ -1386,7 +1409,8 @@ namespace Dal::Script {
                                   const Values_& intrinsics,
                                   const std::vector<Values_>& features,
                                   const Values_& numeraires,
-                                  Scalar_ zero) {
+                                  Scalar_ zero,
+                                  bool secondOrder) {
                 auto value = zero;
                 for (size_t i = pays.size(); i-- > 0;) {
                     if (i + 1 < pays.size())
@@ -1394,7 +1418,7 @@ namespace Dal::Script {
                     value = value + pays[i];
                     const size_t day = exercise.eventToExercise_[i];
                     if (day != NO_OPERAND)
-                        value = Blend(features[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day]);
+                        value = Blend(features[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day], secondOrder);
                 }
                 return value / numeraires.front();
             }
@@ -1434,13 +1458,14 @@ namespace Dal::Script {
                         const AADBatchSettings_& settings,
                         const JitExercise_* exercise,
                         Path_* path,
-                        bool secondOrder = false) {
+                        bool secondOrder = false,
+                        std::optional<size_t> firstConstant = std::nullopt) {
                 auto& graph = path->graph_;
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
                 Values_ pays, intrinsics, numeraires;
                 std::vector<Values_> features;
                 const auto* pair = data ? dynamic_cast<const CorrelatedBSModelData_*>(data) : nullptr;
-                const size_t constBase = graph.active_ - settings.nConstVars_;
+                const size_t constBase = firstConstant.value_or(graph.active_ - settings.nConstVars_);
                 auto state = InitialEventState(product, prepared, settings, path, constBase, zero, one);
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = prepared ? prepared->Plan().EventToSample()[i] : i;
@@ -1460,7 +1485,7 @@ namespace Dal::Script {
                     graph.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                     return;
                 }
-                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, features, numeraires, zero).slot_;
+                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, features, numeraires, zero, secondOrder).slot_;
             }
 
             constexpr size_t MAX_TLS_BUFFER_BYTES = 4U * 1024U * 1024U;
@@ -1673,20 +1698,37 @@ namespace Dal::Script {
                 return total;
             }
 
+            std::optional<uint64_t> PricingScrambleKey(const MonteCarloSettings_& sim, size_t replicate) {
+                if (!sim.lsmcRqmcReplicates_)
+                    return std::nullopt;
+                return LsmcScrambleKey(true, sim.lsmcPricingSeed_.value_or(0), replicate);
+            }
+
+            struct PricingStream_ {
+                size_t offset_;
+                std::optional<uint64_t> scrambleKey_;
+            };
+
+            std::unique_ptr<Random_> IrnPositioner(const AADBatchSettings_& settings, const AAD::Model_<double>& model) {
+                if (settings.rsg_ != "irn" || ThreadPool_::GetInstance()->NumThreads() == 1)
+                    return nullptr;
+                return CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+            }
+
             template <class PackT_>
             void EvaluateTyped(const Path_& path,
                                const Kernel_& kernel,
                                const AAD::Model_<double>& model,
                                const Vector_<>& inputs,
                                const AADBatchSettings_& settings,
-                               size_t offset,
+                               const PricingStream_& stream,
                                AADBatchValues_* result) {
                 constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
                 const auto worker = [&](const auto& run) {
-                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, stream.scrambleKey_, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
                     auto& tls = lease.Get();
                     tls.draws_.Resize(graph.normals_);
@@ -1699,10 +1741,12 @@ namespace Dal::Script {
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
                     kernel.Prepare(tls.space_.data());
-                    run([&](const PathBatch_& batch, AADBatchValues_* values, std::unique_ptr<Random_>) {
+                    run([&](const PathBatch_& batch, AADBatchValues_* values, std::unique_ptr<Random_> positioned) {
                         std::fill(tls.risks_.begin(), tls.risks_.end(), 0.0);
-                        if (random)
-                            random->SkipNormalTo(offset + batch.firstPath_);
+                        if (positioned)
+                            random = std::move(positioned);
+                        else if (random)
+                            random->SkipNormalTo(stream.offset_ + batch.firstPath_);
                         double total = RunEvaluateFullPacks(graph, kernel, batch.pathCount_ / LANES, maxTilePacks, random.get(), &tls.draws_,
                                                             tls.space_.data(), adjoints, tls.normalsBuf_.data(), &tls.pack4Buf_, &tls.risks_);
                         total += RunEvaluateTailPack(graph, kernel, batch.pathCount_ % LANES, random.get(), &tls.draws_, tls.space_.data(), adjoints,
@@ -1733,7 +1777,7 @@ namespace Dal::Script {
                 }
                 const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_) * sizeof(double));
                 OrderedChunkResults_<AADBatchValues_> partials(MakeSimulationPartials(capacity, [&] { return AADBatchValues_(graph.active_); }));
-                RunChunkWorkers(pool, chunks, &partials, nullptr, worker, reduce);
+                RunChunkWorkers(pool, chunks, &partials, IrnPositioner(settings, model), worker, reduce);
             }
 
             void Evaluate(const Path_& path,
@@ -1741,17 +1785,17 @@ namespace Dal::Script {
                           const AAD::Model_<double>& model,
                           const Vector_<>& inputs,
                           const AADBatchSettings_& settings,
-                          size_t offset,
+                          const PricingStream_& stream,
                           AADBatchValues_* result) {
                 if (kernel.lanes_ == 8)
-                    EvaluateTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, result);
+                    EvaluateTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, stream, result);
                 else
-                    EvaluateTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, result);
+                    EvaluateTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, stream, result);
             }
 
             bool SupportsExercise(const PreparedScript_& prepared) {
                 const auto& s = prepared.Simulation();
-                return !s.lsmcRqmcReplicates_ && !s.lsmcTrainingMemoryMb_ && s.rsg_ != "irn";
+                return !s.lsmcTrainingMemoryMb_ && s.rsg_ != "irn";
             }
 
             Vector_<> BindCoefficients(const AAD::GSR_<double>* rates, size_t) {
@@ -1790,7 +1834,6 @@ namespace Dal::Script {
                 // The raw API shares its exact reduction order with direct batch collectors.
                 Admit(prepared != nullptr, "Raw script collector order");
                 Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
-                Admit(settings.rsg_ != "irn", "Unsupported JIT settings");
                 if (exercise)
                     Admit(product.PastEvents().empty() && SupportsExercise(*prepared), "Unsupported LSMC policy");
             }
@@ -2666,6 +2709,86 @@ namespace Dal::Script {
                 const Scalar_ stdDev = vol * sqrtDt;
                 const Scalar_ half = g->Literal(0.5);
                 *logSpot = *logSpot + (stepCarry - (half * stdDev) * stdDev + stdDev * z);
+            }
+
+            using MarketJit_ = MarketIvLocalVolDetail::JitAccess_;
+
+            size_t AddMarketLoop(Graph_* graph, const AAD::HybridLocalVolEquity_<double>& equity, Vector_<>* inputs) {
+                using Access = AAD::HybridJitAccess_;
+                const auto& surface = Access::LvSurface(equity);
+                const auto& xs = Access::SurfLogSpots(surface);
+                const auto& ts = Access::SurfTimes(surface);
+                const auto& vols = Access::SurfVols(surface);
+                const Table2D_ table{0, xs.size(), ts.size(), {xs.begin(), xs.end()}, {ts.begin(), ts.end()}};
+                *inputs = Vector_<>(vols.Data(), vols.Data() + xs.size() * ts.size());
+                AddTable2D(graph, table);
+                Graph_ body{1, 4};
+                auto logSpot = body.Input(0);
+                AdvanceLocalVolStep(&body, body.Input(1), body.Input(2), body.Input(3), body.Input(4), AddTable2D(&body, table), &logSpot);
+                // Defer extreme paths to the model's checked exponentiation, including non-observation steps.
+                const auto safe = CmpLt(Abs(logSpot), body.Literal(std::log(std::numeric_limits<double>::max())));
+                body.guards_.denominators_.push_back(Select(safe, body.Literal(1.), body.Literal(0.)).slot_);
+                body.AddOutput(logSpot.slot_);
+                return AddLoopBody(graph, {0, 1, 3, 1, std::move(body)});
+            }
+
+            Sample_ MarketSample(const AAD::HybridModel_<double>& model, const AAD::SampleDef_& def, size_t sample, Scalar_ spot, Path_* path) {
+                using Access = AAD::HybridJitAccess_;
+                const size_t grid = Access::ProductGrid(model)[sample];
+                const auto& rate = *Access::Components(model)[Access::RateSlot(model)];
+                Sample_ result{{spot}, path->PassiveLiteral(def.numeraire_ ? Access::Numeraires(model)[sample] : 1.0), {}, {}};
+                for (const auto& slot : Access::OutputSlots(model)[sample]) {
+                    if (slot.component_ == Access::SpotSlot(model))
+                        result.observations_.push_back(spot);
+                    else
+                        result.observations_.push_back(path->PassiveLiteral(rate.Observe(grid, slot.observable_, {}, 0, grid == 0)));
+                }
+                if (!def.discountMats_.empty()) {
+                    Vector_<> discounts(def.discountMats_.size());
+                    rate.FillDiscounts(grid, Access::TimeLine(model)[grid], def.discountMats_, {}, 0, &discounts);
+                    for (const double value : discounts)
+                        result.discounts_.push_back(path->PassiveLiteral(value));
+                }
+                return result;
+            }
+
+            void BuildMarketForward(const PreparedScript_& prepared, const AAD::MarketIvLocalVolModel_& market, Path_* path, Vector_<>* inputs) {
+                using Access = AAD::HybridJitAccess_;
+                const auto* hybrid = MarketJit_::Prepared(market);
+                Admit(hybrid && hybrid->SimDim() == market.SimDim(), "Unprepared market IV model");
+                const auto& model = *hybrid;
+                const auto* term =
+                    dynamic_cast<const MarketIvLocalVolDetail::TermCarryEquity_*>(Access::Components(model)[Access::SpotSlot(model)].get());
+                Admit(term != nullptr, "Unsupported market IV component");
+                const auto& equity = term->Equity();
+                const auto& vols = Access::SurfVols(Access::LvSurface(equity));
+                auto& graph = path->graph_;
+                graph.active_ += static_cast<size_t>(vols.Rows()) * vols.Cols();
+                Admit(graph.Inputs() < MAX_SLOTS, "Market IV table limit");
+                const auto body = AddMarketLoop(&graph, equity, inputs);
+                const auto& grid = Access::ProductGrid(model);
+                const auto& times = Access::TimeLine(model);
+                Admit(grid.size() == prepared.DefLine().size() && times.size() == graph.normals_ + 1, "Market IV grid mismatch");
+                const double initial = Access::LvSpot(equity);
+                auto state = path->PassiveLiteral(std::log(initial));
+                size_t previous = 0;
+                for (size_t i = 0; i < grid.size(); ++i) {
+                    const size_t count = grid[i] - previous;
+                    if (count > 0) {
+                        LoopCall_ call{body, count, previous, {}, {state.slot_}, {}, {}, {}};
+                        call.stepParams_.reserve(3 * count);
+                        for (size_t step = previous; step < grid[i]; ++step) {
+                            call.stepParams_.push_back(Access::LvRootDt(equity)[step]);
+                            call.stepParams_.push_back(Access::LvCarry(equity)[step]);
+                            call.stepParams_.push_back(times[step]);
+                        }
+                        state = AddLoop(&graph, std::move(call)).front();
+                    }
+                    const auto spot = grid[i] == 0 ? path->PassiveLiteral(initial) : AAD::Jit::Exp(state);
+                    // A shared refit grid can require payment numeraires absent from the first trade.
+                    path->samples_.push_back(MarketSample(model, Access::Definitions(model)[i], i, spot, path));
+                    previous = grid[i];
+                }
             }
 
             struct LocalVolHybridSpec_ {
@@ -5438,12 +5561,13 @@ namespace Dal::Script {
                                                     const ScriptCompiled_& program,
                                                     const AADBatchSettings_& settings,
                                                     const Vector_<>& inputs,
-                                                    bool secondOrder = false) {
+                                                    bool secondOrder = false,
+                                                    const Vector_<>* forwardConsts = nullptr) {
                 if (!product.PastEvents().empty())
                     return std::nullopt;
                 if (rates)
                     return TryBuildGsrLoopPath(product, prepared, *rates, data, program, settings, inputs, secondOrder);
-                if (auto looped = TryBuildEquityLoopPath(product, prepared, model, data, program, settings, secondOrder))
+                if (auto looped = TryBuildEquityLoopPath(product, prepared, model, data, program, settings, secondOrder, forwardConsts))
                     return looped;
                 if (auto looped = TryBuildLocalVolHybridLoopPath(product, prepared, model, data, program, settings, secondOrder))
                     return looped;
@@ -5562,7 +5686,18 @@ namespace Dal::Script {
                 const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 AppendActiveInputs(model, rates != nullptr || direct, product.ConstVarValues(), graph.active_, &inputs);
                 AADBatchValues_ totals(graph.active_);
-                Evaluate(path, code, model, inputs, settings, exercise ? exercise->offset_ : 0, &totals);
+                if (exercise && prepared->Simulation().lsmcRqmcReplicates_) {
+                    const auto& sim = prepared->Simulation();
+                    const auto count = static_cast<size_t>(*sim.lsmcRqmcReplicates_);
+                    for (size_t r = 0; r < count; ++r) {
+                        const PricingStream_ stream{exercise->offset_ + r * settings.nPaths_, PricingScrambleKey(sim, r)};
+                        Evaluate(path, code, model, inputs, settings, stream, &totals);
+                    }
+                    totals.aggregated_ /= static_cast<double>(count);
+                    for (auto& risk : totals.risks_)
+                        risk /= static_cast<double>(count);
+                } else
+                    Evaluate(path, code, model, inputs, settings, {exercise ? exercise->offset_ : 0, std::nullopt}, &totals);
                 result->aggregated_ = totals.aggregated_;
                 FinalizeJitRisks(*prepared, data, rates, path.pullback_, settings, &totals.risks_, &result->risks_);
                 result->aad_ = MakeJitExecution(code, bytes, elapsed);
@@ -5580,6 +5715,7 @@ namespace Dal::Script {
             struct SecondOrderAxes_ {
                 const std::vector<size_t>& inputs_;
                 size_t offset_, count_, width_;
+                PricingStream_ stream_;
 
                 size_t Input(size_t direction, size_t column) const { return inputs_[width_ == 1 ? offset_ + direction : column]; }
             };
@@ -5605,7 +5741,7 @@ namespace Dal::Script {
                 Admit(JitAvailable() && ResolveSweep(false, 1), "Native JIT unavailable");
                 Admit(program != nullptr && settings.nPaths_ > 0 && !cols.empty(), "Unsupported second-order JIT");
                 Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
-                Admit(settings.rsg_ != "irn" && product.PastEvents().empty() && !product.ContainsExercise(), "Unsupported second-order JIT");
+                Admit(settings.rsg_ != "irn" && product.PastEvents().empty(), "Unsupported second-order JIT");
             }
 
             template <class PackT_>
@@ -5662,7 +5798,7 @@ namespace Dal::Script {
                 std::fill(out->risks_.begin(), out->risks_.end(), 0.0);
                 std::fill(out->secondOrderRisks_.begin(), out->secondOrderRisks_.end(), 0.0);
                 if (random)
-                    random->SkipNormalTo(batch.firstPath_);
+                    random->SkipNormalTo(axes.stream_.offset_ + batch.firstPath_);
                 const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
                     const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
@@ -5712,7 +5848,7 @@ namespace Dal::Script {
                     capacity, [&] { return SecondOrderChunk_(includePrimal ? graph.active_ : 0U, axes.count_ * axes.width_); }));
                 const double invPaths = 1.0 / static_cast<double>(settings.nPaths_);
                 const auto worker = [&](const auto& run) {
-                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, axes.stream_.scrambleKey_, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
                     auto& tls = lease.Get();
                     tls.draws_.Resize(graph.normals_);
@@ -5788,18 +5924,19 @@ namespace Dal::Script {
                                              const AAD::Model_<double>& model,
                                              const ModelData_& data,
                                              const ScriptCompiled_& program,
-                                             const AADBatchSettings_& settings) {
+                                             const AADBatchSettings_& settings,
+                                             const JitExercise_* exercise) {
                 const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 const auto rateCoeffs = BindCoefficients(rates, times.size());
-                if (prepared) {
+                if (prepared && !exercise) {
                     if (auto looped = TryBuildLoopedPath(product, *prepared, model, data, rates, program, settings, rateCoeffs, true))
                         return std::move(*looped);
                 }
                 const auto defLine = prepared ? Vector_<AAD::SampleDef_>{} : product.DefLine();
                 Path_ path(prepared, times, settings, model, &data, rates, rateCoeffs, product.ConstVarValues(), rates != nullptr,
                            prepared ? nullptr : &defLine);
-                Record(product, prepared, &data, program, settings, nullptr, &path, true);
+                Record(product, prepared, &data, program, settings, exercise, &path, true);
                 return path;
             }
         } // namespace
@@ -5812,11 +5949,25 @@ namespace Dal::Script {
                                const AADBatchSettings_& settings,
                                const std::vector<size_t>& secondOrderCols,
                                SimResults_* result) {
+            return TryJitSecondOrder(product, prepared, model, data, program, settings, secondOrderCols, result, nullptr);
+        }
+
+        bool TryJitSecondOrder(const ScriptProduct_& product,
+                               const PreparedScript_* prepared,
+                               const AAD::Model_<double>& model,
+                               const ModelData_& data,
+                               const ScriptCompiled_* program,
+                               const AADBatchSettings_& settings,
+                               const std::vector<size_t>& secondOrderCols,
+                               SimResults_* result,
+                               const JitExercise_* exercise) {
             using namespace AAD::Jit;
             try {
                 CheckSecondOrderPath(product, program, settings, secondOrderCols);
+                Admit(exercise ? prepared && SupportsExercise(*prepared) : !product.ContainsExercise(), "Unsupported second-order policy");
                 const auto start = std::chrono::steady_clock::now();
-                auto primal = BuildSecondOrderPrimalPath(product, prepared, model, data, *program, settings);
+                auto primal = BuildSecondOrderPrimalPath(product, prepared, model, data, *program, settings, exercise);
+                const size_t replicates = exercise ? prepared->Simulation().lsmcRqmcReplicates_.value_or(1) : 1;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 Vector_<> inputs;
                 AppendActiveInputs(model, false, product.ConstVarValues(), primal.graph_.active_, &inputs);
@@ -5832,8 +5983,12 @@ namespace Dal::Script {
                     auto chunk = CompileSecondOrderChunk(primal.graph_, secondOrderCols, offset, width, &chunkSize, workers);
                     compileSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
                     const size_t len = chunk.graph_.OutputCount() - 1;
-                    const SecondOrderAxes_ axes{secondOrderCols, offset, len, width};
-                    EvaluateSecondOrder(chunk.graph_, primal.passiveValues_, chunk.code_, model, inputs, settings, axes, offset == 0, result);
+                    for (size_t r = 0; r < replicates; ++r) {
+                        const PricingStream_ stream{(exercise ? exercise->offset_ : 0) + r * settings.nPaths_,
+                                                    exercise ? PricingScrambleKey(prepared->Simulation(), r) : std::nullopt};
+                        const SecondOrderAxes_ axes{secondOrderCols, offset, len, width, stream};
+                        EvaluateSecondOrder(chunk.graph_, primal.passiveValues_, chunk.code_, model, inputs, settings, axes, offset == 0, result);
+                    }
                     totalCodeBytes += chunk.code_.codeBytes_;
                     maxWorkerBytes = std::max(maxWorkerBytes, chunk.workerBytes_);
                     allCacheHit = allCacheHit && chunk.code_.cacheHit_;
@@ -5842,6 +5997,13 @@ namespace Dal::Script {
                     forwardSpills += chunk.code_.forwardSpills_;
                     reverseSpills += chunk.code_.reverseSpills_;
                     offset += len;
+                }
+                if (replicates > 1) {
+                    result->aggregated_ /= static_cast<double>(replicates);
+                    for (double& risk : result->risks_)
+                        risk /= static_cast<double>(replicates);
+                    for (double& risk : result->secondOrderRisks_)
+                        risk /= static_cast<double>(replicates);
                 }
                 const auto totalSetup = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 result->aad_ = {"JIT",       "",          totalCodeBytes, maxWorkerBytes, std::min(compileSeconds, totalSetup),
@@ -6185,7 +6347,7 @@ namespace Dal::Script {
                                            const AAD::Model_<double>& model,
                                            const Vector_<>& inputs,
                                            const AADBatchSettings_& settings,
-                                           size_t offset,
+                                           const PricingStream_& stream,
                                            double* totalOut) {
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
@@ -6194,7 +6356,7 @@ namespace Dal::Script {
                 OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
                 std::atomic<bool> failed{false};
                 const auto worker = [&](const auto& run) {
-                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+                    auto random = CreateRNG(settings.rsg_, model, settings.useBb_, stream.scrambleKey_, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
                     auto& tls = lease.Get();
                     tls.draws_.Resize(graph.normals_);
@@ -6208,8 +6370,8 @@ namespace Dal::Script {
                     run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
                         if (failed.load(std::memory_order_relaxed))
                             return;
-                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, offset, batch, random.get(), &tls.draws_, tls.space_.data(),
-                                                  tls.normalsBuf_.data(), tls.outBuf_.data(), &tls.pack4Buf_, value))
+                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, stream.offset_, batch, random.get(), &tls.draws_,
+                                                  tls.space_.data(), tls.normalsBuf_.data(), tls.outBuf_.data(), &tls.pack4Buf_, value))
                             failed.store(true, std::memory_order_relaxed);
                     });
                 };
@@ -6226,11 +6388,11 @@ namespace Dal::Script {
                                       const AAD::Model_<double>& model,
                                       const Vector_<>& inputs,
                                       const AADBatchSettings_& settings,
-                                      size_t offset,
+                                      const PricingStream_& stream,
                                       double* totalOut) {
                 if (kernel.lanes_ == 8)
-                    return EvaluateForwardValueTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, offset, totalOut);
-                return EvaluateForwardValueTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, offset, totalOut);
+                    return EvaluateForwardValueTyped<AAD::Jit::Pack512_>(path, kernel, model, inputs, settings, stream, totalOut);
+                return EvaluateForwardValueTyped<AAD::Jit::Pack_>(path, kernel, model, inputs, settings, stream, totalOut);
             }
             template <class PackT_> double SumPackLanes(const PackT_& acc, size_t lanes) {
                 double sum = 0.0;
@@ -6302,16 +6464,19 @@ namespace Dal::Script {
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
                     kernel.Prepare(tls.space_.data());
-                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
+                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_> positioned) {
                         if (failed.load(std::memory_order_relaxed))
                             return;
+                        if (positioned)
+                            random = std::move(positioned);
                         if (!RunForwardSumBatch(graph.normals_, kernel, maxTilePacks, batch, random.get(), &tls.draws_, tls.space_.data(),
                                                 tls.normalsBuf_.data(), &tls.pack4Buf_, value))
                             failed.store(true, std::memory_order_relaxed);
                     });
                 };
                 double sum = 0.0;
-                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](double partial) { sum += partial; });
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, IrnPositioner(settings, model), worker,
+                                [&](double partial) { sum += partial; });
                 if (failed.load(std::memory_order_relaxed))
                     return false;
                 *totalOut = sum;
@@ -6331,9 +6496,99 @@ namespace Dal::Script {
 
             void CheckForwardPath(const ScriptProduct_& product, const ScriptCompiled_* program, const AADBatchSettings_& settings) {
                 Admit(JitAvailable() && program != nullptr && settings.nPaths_ > 0, "Forward JIT unavailable");
-                Admit(!AAD::ProfilingActive() && settings.rsg_ != "irn" && !product.ContainsExercise(), "Unsupported forward JIT request");
+                Admit(!AAD::ProfilingActive() && !product.ContainsExercise(), "Unsupported forward JIT request");
+            }
+
+            template <class PackT_>
+            bool SampleMarketBlocks(const AAD::MarketIvLocalVolModel_& model,
+                                    const std::vector<MarketBlockTrade_>& trades,
+                                    const Path_& path,
+                                    const Kernel_& kernel,
+                                    const Vector_<>& inputs,
+                                    size_t paths,
+                                    MarketIvScriptBlockPvs_* result) {
+                using MarketIvScriptRefitInternal::PayoffMean_;
+                const auto& sim = trades.front().script_.Simulation();
+                auto random = CreateRNG(sim.rsg_, model, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                Vector_<> draws(model.SimDim());
+                // Request-owned buffers stay on the refit workspace ledger.
+                Vector_<PackT_> space(kernel.workspacePacks_), normals(model.SimDim()), output(trades.size());
+                for (size_t i = 0; i < inputs.size(); ++i)
+                    space[i].fill(inputs[i]);
+                kernel.BindPassiveParams(space.data(), path.passiveValues_);
+                kernel.Prepare(space.data());
+                PayoffMean_ overall;
+                for (size_t b = 0; b < result->blockMeans_.size(); ++b) {
+                    if (random)
+                        random->SkipNormalTo(b * paths);
+                    PayoffMean_ block;
+                    for (size_t first = 0; first < paths; first += PackLanes<PackT_>()) {
+                        const size_t lanes = std::min(PackLanes<PackT_>(), paths - first);
+                        FillTailPack(model.SimDim(), lanes, random.get(), &draws, normals.data());
+                        kernel.ForwardBatch(space.data(), normals.data(), 1, output.data());
+                        for (size_t lane = 0; lane < lanes; ++lane) {
+                            PayoffMean_ weighted;
+                            for (size_t t = 0; t < trades.size(); ++t) {
+                                const double value = trades[t].weight_ * output[t][lane];
+                                if (!std::isfinite(value))
+                                    return false;
+                                weighted += value;
+                            }
+                            const double total = weighted.Sum();
+                            if (!std::isfinite(total))
+                                return false;
+                            block += total;
+                        }
+                    }
+                    result->blockMeans_[b] = block.Mean();
+                    overall += result->blockMeans_[b];
+                }
+                result->mean_ = overall.Mean();
+                return true;
             }
         } // namespace
+
+        bool TryJitMarketBlocks(const AAD::MarketIvLocalVolModel_& model,
+                                const std::vector<MarketBlockTrade_>& trades,
+                                size_t pathsPerBlock,
+                                MarketIvScriptBlockPvs_* result) {
+            using namespace AAD::Jit;
+            JitAttempt_ attempt("MarketIV.Refit");
+            try {
+                Admit(JitAvailable() && !trades.empty(), "Market IV JIT unavailable");
+                const auto& first = trades.front().script_;
+                const auto& sim = first.Simulation();
+                size_t constants = 0;
+                for (const auto& trade : trades)
+                    constants += trade.script_.Product().ConstVarValues().size();
+                Path_ path(Graph_{constants, model.SimDim()});
+                Vector_<> inputs;
+                BuildMarketForward(first, model, &path, &inputs);
+                for (const auto& trade : trades) {
+                    const auto& script = trade.script_;
+                    const auto& product = script.Product();
+                    const auto& values = product.ConstVarValues();
+                    const AADBatchSettings_ settings{
+                        sim.rsg_, sim.useBb_, -1, 0., pathsPerBlock, 0, values.size(), product.PayOffIdx(), sim.normalPrecision_};
+                    CheckForwardPath(product, &script.CompiledProgram(), settings);
+                    path.forwardConsts_ = &values;
+                    Record(product, &script, nullptr, script.CompiledProgram(), settings, nullptr, &path, false, inputs.size());
+                    path.graph_.AddOutput(path.graph_.root_);
+                    for (double value : values)
+                        inputs.push_back(value);
+                }
+                const auto kernel = CompileScriptPath(path.graph_, &first, pathsPerBlock * result->blockMeans_.size(), true);
+                const size_t bytes =
+                    ((kernel.workspacePacks_ + model.SimDim() + trades.size()) * kernel.lanes_ + inputs.size() + model.SimDim()) * sizeof(double);
+                Admit(bytes <= MarketJit_::WorkspaceRemaining(model), "Market IV JIT workspace limit");
+                attempt.Compiled(kernel, bytes);
+                return attempt.Finish(kernel.lanes_ == 8
+                                          ? SampleMarketBlocks<AAD::Jit::Pack512_>(model, trades, path, kernel, inputs, pathsPerBlock, result)
+                                          : SampleMarketBlocks<AAD::Jit::Pack_>(model, trades, path, kernel, inputs, pathsPerBlock, result));
+            } catch (const Unsupported_& unsupported) {
+                return attempt.Fallback(unsupported.reason_);
+            }
+        }
 
         bool TryJitDouble(const ScriptProduct_& product,
                           const PreparedScript_* prepared,
@@ -6350,11 +6605,16 @@ namespace Dal::Script {
                 const auto& times = prepared ? prepared->TimeLine() : product.TimeLine();
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(&model);
                 auto inputs = BindCoefficients(rates, times.size());
+                const auto* market = dynamic_cast<const AAD::MarketIvLocalVolModel_*>(&model);
                 std::optional<Path_> path;
-                if (!rates && prepared && data && product.PastEvents().empty())
-                    path = TryBuildEquityLoopPath(product, *prepared, model, *data, *program, settings, false, &product.ConstVarValues());
+                if (prepared && data && !market)
+                    path = TryBuildLoopedPath(product, *prepared, model, *data, rates, *program, settings, inputs, false, &product.ConstVarValues());
                 if (!path) {
-                    path.emplace(prepared, times, settings, model, data, rates, inputs, product.ConstVarValues());
+                    if (market && prepared) {
+                        path.emplace(Graph_{settings.nConstVars_, model.SimDim()});
+                        BuildMarketForward(*prepared, *market, &*path, &inputs);
+                    } else
+                        path.emplace(prepared, times, settings, model, data, rates, inputs, product.ConstVarValues());
                     path->forwardConsts_ = &product.ConstVarValues();
                     Record(product, prepared, data, *program, settings, nullptr, &*path);
                 }
@@ -6365,7 +6625,13 @@ namespace Dal::Script {
                 const size_t bytes =
                     (kernel.workspacePacks_ + MaxTilePacks(graph.normals_) * std::max<size_t>(1, graph.normals_)) * packBytes;
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT forward memory limit");
-                AppendActiveInputs(model, rates, product.ConstVarValues(), graph.active_, &inputs);
+                if (market)
+                    Admit(bytes * workers + inputs.size() * sizeof(double) <= MarketJit_::WorkspaceRemaining(*market),
+                          "Market IV JIT workspace limit");
+                const bool direct = path->pullback_ != PullbackKind_::NONE;
+                if (direct)
+                    inputs = std::move(path->directInputs_);
+                AppendActiveInputs(model, rates != nullptr || direct, product.ConstVarValues(), graph.active_, &inputs);
                 attempt.Compiled(kernel, bytes);
                 return attempt.Finish(EvaluateForwardSum(*path, kernel, model, inputs, settings, aggregated));
             } catch (const Unsupported_& unsupported) {
@@ -6581,13 +6847,6 @@ namespace Dal::Script {
                 Admit(paths > 0, "Empty AMC request");
             }
 
-            std::optional<uint64_t> AmcScrambleKey(const MonteCarloSettings_& sim, bool pricing, size_t replicate) {
-                if (!sim.lsmcRqmcReplicates_)
-                    return std::nullopt;
-                const int seed = pricing ? sim.lsmcPricingSeed_.value_or(0) : sim.lsmcTrainingSeed_.value_or(0);
-                return (static_cast<uint64_t>(pricing) << 63) | (static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(replicate);
-            }
-
             Scalar_ AddAmcPassiveParam(Path_* path, double value) {
                 path->passiveValues_.push_back(value);
                 return path->graph_.Param();
@@ -6652,11 +6911,6 @@ namespace Dal::Script {
                     feats.push_back(col < factors ? gsrState.at(col) : state.vars_.at(day.knownSlots_[col - factors]));
                 }
                 return feats;
-            }
-
-            Scalar_ C2ExerciseRampJit(Scalar_ value, double lower, double invWidth, Scalar_ zero, Scalar_ one) {
-                const auto t = Min(Max((value - lower) * invWidth, zero), one);
-                return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
             }
 
             Scalar_ LowerAmcSmoothValue(Path_* path,
@@ -6877,7 +7131,7 @@ namespace Dal::Script {
                                           double* repSumSq,
                                           Vector_<size_t>* counts) {
                 const size_t nDays = req.selectedSlot_ ? 0U : req.days_.size();
-                const auto key = AmcScrambleKey(req.prepared_.Simulation(), true, replicate);
+                const auto key = PricingScrambleKey(req.prepared_.Simulation(), replicate);
                 const size_t offset = req.pricingOffset_ + replicate * req.nPaths_;
                 const BatchPlan_ batches(req.nPaths_, 1);
                 const ChunkPlan_ chunks(req.nPaths_);
@@ -6909,7 +7163,7 @@ namespace Dal::Script {
                 constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = path.graph_;
                 const auto& sim = req.prepared_.Simulation();
-                const auto key = AmcScrambleKey(sim, true, replicate);
+                const auto key = PricingScrambleKey(sim, replicate);
                 const size_t offset = req.pricingOffset_ + replicate * req.nPaths_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(req.nPaths_);
@@ -6960,7 +7214,7 @@ namespace Dal::Script {
                                            double* sumOut) {
                 const auto& graph = path.graph_;
                 const auto& sim = req.prepared_.Simulation();
-                const auto key = AmcScrambleKey(sim, true, replicate);
+                const auto key = PricingScrambleKey(sim, replicate);
                 const size_t offset = req.pricingOffset_ + replicate * req.nPaths_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(req.nPaths_);
@@ -7317,7 +7571,17 @@ namespace Dal::Script {
                 Admit(bytes * workers <= 64 * 1024 * 1024, "JIT value memory limit");
                 attempt.Compiled(kernel, bytes);
                 AppendActiveInputs(req.model_, rates, consts, graph.active_, &inputs);
-                return attempt.Finish(EvaluateForwardValue(path, kernel, req.model_, inputs, settings, req.exercise_.offset_, req.value_));
+                const auto count = static_cast<size_t>(simulation.lsmcRqmcReplicates_.value_or(1));
+                double sum = 0.0;
+                for (size_t r = 0; r < count; ++r) {
+                    const PricingStream_ stream{req.exercise_.offset_ + r * req.nPaths_, PricingScrambleKey(simulation, r)};
+                    double value = 0.0;
+                    if (!EvaluateForwardValue(path, kernel, req.model_, inputs, settings, stream, &value))
+                        return attempt.Finish(false);
+                    sum += value;
+                }
+                *req.value_ = sum / static_cast<double>(count);
+                return attempt.Finish(true);
             } catch (const Unsupported_& unsupported) {
                 return attempt.Fallback(unsupported.reason_);
             }
