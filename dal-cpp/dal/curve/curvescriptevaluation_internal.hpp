@@ -4,18 +4,25 @@
 #include <dal/curve/curvescript_internal.hpp>
 
 namespace Dal {
-    template <class T_>
-    T_ CandidateCurveProvider_<T_>::Discount(const CurveBinding_& binding, const CurveScriptRoute_& route, const Date_& from, const Date_& to) const {
-        if (!(from.IsValid() && to.IsValid() && from >= geometry_->geometry_.today_ && to >= from))
+    inline void ValidateCandidateDiscountDates(const Date_& today,
+                                               const std::optional<std::pair<Date_, Date_>>& domain,
+                                               const String_& routeId,
+                                               const Date_& from,
+                                               const Date_& to) {
+        if (!(from.IsValid() && to.IsValid() && from >= today && to >= from))
             CalibrationInternal::Fail("CalibrationContextMismatch", "/candidate/dates",
                                       "ordered dates on or after valuation; history is resolved before evaluation");
-        if (binding.domain_ && (from < binding.domain_->first || to > binding.domain_->second))
-            CalibrationInternal::Fail("CalibrationContextMismatch", "/routes/" + route.id_ + "/horizon",
+        if (domain && (from < domain->first || to > domain->second))
+            CalibrationInternal::Fail("CalibrationContextMismatch", "/routes/" + routeId + "/horizon",
                                       "live rate intervals and actual payments within explicit curve coverage");
+    }
+    template <class T_>
+    T_ CandidateCurveProvider_<T_>::Discount(const CurveBinding_& binding, const CurveScriptRoute_& route, const Date_& from, const Date_& to) const {
+        ValidateCandidateDiscountDates(geometry_->geometry_.today_, binding.domain_, route.id_, from, to);
         T_ value = binding.target_ ? (*binding.target_)(from, to) : T_((*binding.background_)(from, to));
         if (binding.factor_)
             value *= (*binding.factor_)(from, to);
-        if (!(std::isfinite(static_cast<double>(value)) && static_cast<double>(value) > 0.))
+        if (!(std::isfinite(Dal::Value(value)) && Dal::Value(value) > 0.))
             CalibrationInternal::Fail("CalibrationNumericalFailure", "/routes/" + route.id_, "finite positive discount factor");
         return value;
     }
@@ -26,11 +33,11 @@ namespace Dal {
         if (!(std::isfinite(accrual) && accrual > 0.))
             CalibrationInternal::Fail("InvalidCalibrationPlan", "/routes/" + route.id_ + "/accrual", "explicit positive accrual");
         const T_ value = (T_(1.) / Discount(binding, route, start, end) - T_(1.)) / accrual;
-        if (!std::isfinite(static_cast<double>(value))) {
+        if (!std::isfinite(Dal::Value(value))) {
             CalibrationDiagnostic_ d;
             d.stage_ = CalibrationStage_::Value_::Evaluate;
             CalibrationInternal::Fail("CalibrationNumericalFailure", "/routes/" + route.id_ + "/forward", "finite forward in native rate units",
-                                      CalibrationInternal::NumberText(static_cast<double>(value)), d);
+                                      CalibrationInternal::NumberText(Dal::Value(value)), d);
         }
         return value;
     }
@@ -141,7 +148,7 @@ namespace Dal::CurveScriptInternal {
             total.a_ += ab.a_ * discount;
             total.b_ += ab.b_ * discount;
         }
-        CheckCompoundedAnnuity(descriptor, static_cast<double>(total.a_));
+        CheckCompoundedAnnuity(descriptor, Dal::Value(total.a_));
         return total;
     }
     template <class T_> T_ Measure(const PreparedCalibrationInstrument_& plan, const Affine_<T_>& total) {
@@ -150,7 +157,7 @@ namespace Dal::CurveScriptInternal {
             return total.b_ + descriptor.coupon_ * total.a_;
         const auto& measure = plan.Measure();
         CalibrationInternal::Check(measure.annuitySign_ && measure.minAbsAnnuity_, "InvalidCalibrationAnnuity", "/annuity", "annuity sign and floor");
-        CheckSignedAnnuity(static_cast<double>(total.a_), *measure.annuitySign_, *measure.minAbsAnnuity_);
+        CheckSignedAnnuity(Dal::Value(total.a_), *measure.annuitySign_, *measure.minAbsAnnuity_);
         return -total.b_ / total.a_;
     }
     template <class T_>

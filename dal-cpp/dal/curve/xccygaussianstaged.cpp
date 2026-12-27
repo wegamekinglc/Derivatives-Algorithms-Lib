@@ -2,10 +2,12 @@
 #include <dal/platform/strict.hpp>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/xccygaussianmoments.hpp>
 #include <dal/curve/xccygaussianstaged.hpp>
 #include <dal/curve/xccyscript_internal.hpp>
 #include <dal/curve/ycconst.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/operators.hpp>
 
 namespace Dal {
@@ -38,6 +40,39 @@ namespace Dal {
             return Handle_<XccyGaussianCurveData_>(new XccyGaussianCurveData_(original.Name(), anchored.currency_, anchored.route_,
                                                                               anchored.nodeDates_, anchored.logDF_, labels, pwc.FRight(), jacobian));
         }
+        template <class T_>
+        std::shared_ptr<Tape::DiscountCurve_<T_>>
+        BuildActiveBasisCurve(const XccyInstrumentCalibrationSpec_& spec, const CurveDefinition_& definition, const Vector_<T_>& parameters) {
+            if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>) {
+                return std::make_shared<MemoizedRecordDiscountCurve_>(BuildDiscountCurveUniqueT<T_>(definition, parameters),
+                                                                      spec.context_.valuationTime_.Date());
+            } else {
+                return BuildDiscountCurveT<T_>(definition, parameters);
+            }
+        }
+        template <class T_>
+        T_ EvaluateStagedPlan(const XccyInstrumentCalibrationSpec_& spec,
+                              size_t index,
+                              const PreparedCalibrationInstrument_& plan,
+                              const XccyGaussianModelData_& model,
+                              const Vector_<T_>& numeric,
+                              const Vector_<XccyGaussianMomentProgram_>* programs,
+                              Vector_<T_>* annuitiesOut) try {
+            const auto& descriptor = *std::get<CalibrationXccy_>(plan.Descriptor());
+            CalibrationInternal::Check(XccyScriptInternal::ContextIdentity(spec.context_, descriptor.fixings_.get(), {}) == plan.ContextIdentity(),
+                                       "CalibrationContextMismatch", "/context", "unchanged frozen conventions and history");
+            const auto values = programs ? EvaluateXccyGaussianMoments<T_>((*programs)[index], model, numeric)
+                                         : EvaluateXccyGaussianMoments<T_>(plan, model, numeric);
+            if (annuitiesOut && plan.Measure().kind_ != CalibrationMeasureKind_::Value_::Price)
+                annuitiesOut->push_back(values.a_);
+            return values.Value(plan);
+        } catch (const CalibrationError_& error) {
+            auto d = error.Failure().diagnostic_;
+            d.observationId_ = spec.observations_[index]->Id();
+            d.quoteId_ = spec.observations_[index]->Quote()->Id();
+            CalibrationInternal::Fail(d.code_, d.field_.value_or("/model"), d.expected_.value_or("valid Gaussian measure"),
+                                      d.actual_.value_or(""), d);
+        }
     } // namespace
     Handle_<XccyGaussianModelData_> XccyGaussianBasisCandidate(const XccyInstrumentCalibrationSpec_& spec, const Handle_<DiscountCurve_>& basis) {
         CalibrationInternal::Check(static_cast<bool>(spec.gaussianDynamics_), "InvalidCalibrationPlan", "/model/dynamics", "explicit fixed dynamics");
@@ -61,7 +96,9 @@ namespace Dal {
     Vector_<T_> EvaluateXccyGaussianStaged(const XccyInstrumentCalibrationSpec_& spec,
                                            const CurveDefinition_& definition,
                                            const Vector_<PreparedCalibrationInstrument_>& plans,
-                                           const Vector_<T_>& parameters) {
+                                           const Vector_<T_>& parameters,
+                                           const Vector_<XccyGaussianMomentProgram_>* programs,
+                                           Vector_<T_>* annuitiesOut) {
         Vector_<> passive;
         for (const auto& value : parameters)
             passive.push_back(Value(value));
@@ -71,35 +108,34 @@ namespace Dal {
         Vector_<T_> numeric;
         for (double value : inputs.values_)
             numeric.push_back(T_(value));
-        const auto activeBasis = BuildDiscountCurveT<T_>(definition, parameters);
+        const auto activeBasis = BuildActiveBasisCurve<T_>(spec, definition, parameters);
         for (size_t i = 1; i < model->market_->basis_->nodeDates_.size(); ++i)
             numeric[inputs.curveOffsets_[2] + i - 1] =
                 Dal::log((*activeBasis)(spec.context_.valuationTime_.Date(), model->market_->basis_->nodeDates_[i]));
         Vector_<T_> result;
-        for (size_t i = 0; i < plans.size(); ++i) {
-            try {
-                const auto& plan = plans[i];
-                const auto& descriptor = *std::get<CalibrationXccy_>(plan.Descriptor());
-                CalibrationInternal::Check(XccyScriptInternal::ContextIdentity(spec.context_, descriptor.fixings_.get(), {}) ==
-                                               plan.ContextIdentity(),
-                                           "CalibrationContextMismatch", "/context", "unchanged frozen conventions and history");
-                result.push_back(EvaluateXccyGaussianMoments<T_>(plan, *model, numeric).Value(plan));
-            } catch (const CalibrationError_& error) {
-                auto d = error.Failure().diagnostic_;
-                d.observationId_ = spec.observations_[i]->Id();
-                d.quoteId_ = spec.observations_[i]->Quote()->Id();
-                CalibrationInternal::Fail(d.code_, d.field_.value_or("/model"), d.expected_.value_or("valid Gaussian measure"),
-                                          d.actual_.value_or(""), d);
-            }
-        }
+        result.reserve(plans.size());
+        if (annuitiesOut)
+            annuitiesOut->clear();
+        for (size_t i = 0; i < plans.size(); ++i)
+            result.push_back(EvaluateStagedPlan<T_>(spec, i, plans[i], *model, numeric, programs, annuitiesOut));
         return result;
     }
     template Vector_<double> EvaluateXccyGaussianStaged(const XccyInstrumentCalibrationSpec_&,
                                                         const CurveDefinition_&,
                                                         const Vector_<PreparedCalibrationInstrument_>&,
-                                                        const Vector_<double>&);
+                                                        const Vector_<double>&,
+                                                        const Vector_<XccyGaussianMomentProgram_>*,
+                                                        Vector_<double>*);
     template Vector_<AAD::Number_> EvaluateXccyGaussianStaged(const XccyInstrumentCalibrationSpec_&,
                                                               const CurveDefinition_&,
                                                               const Vector_<PreparedCalibrationInstrument_>&,
-                                                              const Vector_<AAD::Number_>&);
+                                                              const Vector_<AAD::Number_>&,
+                                                              const Vector_<XccyGaussianMomentProgram_>*,
+                                                              Vector_<AAD::Number_>*);
+    template Vector_<AAD::Jit::RecordNumber_> EvaluateXccyGaussianStaged(const XccyInstrumentCalibrationSpec_&,
+                                                                         const CurveDefinition_&,
+                                                                         const Vector_<PreparedCalibrationInstrument_>&,
+                                                                         const Vector_<AAD::Jit::RecordNumber_>&,
+                                                                         const Vector_<XccyGaussianMomentProgram_>*,
+                                                                         Vector_<AAD::Jit::RecordNumber_>*);
 } // namespace Dal
