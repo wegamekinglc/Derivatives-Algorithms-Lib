@@ -174,6 +174,16 @@ namespace {
         PathTrace_* trace_;
         [[nodiscard]] InterleavedCollector_ DoubleCollector(double*) const { return {{}, trace_, trace_->first_.empty()}; }
     };
+
+    void AssertAppendExecution(const Script::SimResults_& result, const String_& mode) {
+        ASSERT_EQ(result.aad_.Backend(), "DOUBLE");
+        if (mode == "tree")
+            ASSERT_EQ(result.aad_.fallback_, "Compiled script disabled");
+        else if (mode == "AADET")
+            ASSERT_TRUE(result.aad_.fallback_.empty());
+        else
+            ASSERT_FALSE(result.aad_.fallback_.empty());
+    }
 } // namespace
 
 TEST(ScriptTest, TestChunkExternalWaitersKeepIndependentEvaluatorsAndRandomStreams) {
@@ -230,7 +240,7 @@ TEST(ScriptTest, TestChunkExternalWaitersKeepIndependentEvaluatorsAndRandomStrea
 TEST(ScriptTest, TestChunkConcurrentPreparedDoubleRequestsPreserveAppendPayoffs) {
     ScopedChunkWorkers_ workers;
     workers.Start(4);
-    constexpr size_t PATHS = 2051;
+    static constexpr size_t PATHS = 2051;
     const Date_ today(2024, 1, 2);
     Script::ScriptValuationSettings_ valuation;
     valuation.evaluationDate_ = today;
@@ -258,13 +268,7 @@ TEST(ScriptTest, TestChunkConcurrentPreparedDoubleRequestsPreserveAppendPayoffs)
         for (size_t caller = 0; caller < calls.size(); ++caller) {
             const auto result = calls[caller].get();
             ASSERT_EQ(result.aggregated_ / PATHS, caller % 2 ? 3.0 : 10.0);
-            ASSERT_EQ(result.aad_.Backend(), "DOUBLE");
-            if (mode == "tree")
-                ASSERT_EQ(result.aad_.fallback_, "Compiled script disabled");
-            else if (mode == "AADET")
-                ASSERT_TRUE(result.aad_.fallback_.empty());
-            else
-                ASSERT_FALSE(result.aad_.fallback_.empty());
+            AssertAppendExecution(result, mode);
         }
     }
 }

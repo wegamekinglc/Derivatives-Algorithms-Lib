@@ -869,6 +869,38 @@ namespace Dal::Script {
             }
         };
 
+        // External waiters all report thread zero. Each task borrows one state for all its chunks.
+        template <class P_> class DoubleSimulationStatePool_ {
+            using State_ = DoubleSimulationState_<P_>;
+            const size_t limit_;
+            std::mutex mutex_;
+            Vector_<std::unique_ptr<State_>> idle_;
+
+        public:
+            DoubleSimulationStatePool_(size_t limit, std::unique_ptr<State_> first) : limit_(limit) {
+                idle_.reserve(limit_);
+                idle_.push_back(std::move(first));
+            }
+
+            template <class F_> [[nodiscard]] std::unique_ptr<State_> Acquire(const F_& makeState) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!idle_.empty()) {
+                        auto state = std::move(idle_.back());
+                        idle_.pop_back();
+                        return state;
+                    }
+                }
+                return makeState();
+            }
+
+            void Release(std::unique_ptr<State_> state) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (idle_.size() < limit_)
+                    idle_.push_back(std::move(state));
+            }
+        };
+
         template <class P_> bool RequiresLsmc(const P_& product) {
             if constexpr (std::is_base_of_v<PreparedScript_, P_>)
                 return product.Product().ContainsExercise();
@@ -1050,25 +1082,13 @@ namespace Dal::Script {
             const size_t nThreads = pool->NumThreads();
             const auto payoffIndex = product.PayOffIdx();
             const auto makeState = [&] { return std::make_unique<DoubleSimulationState_<P_>>(product, *mdl, rsg, useBb, NormalPrecision(product)); };
-            std::mutex stateMutex;
-            Vector_<std::unique_ptr<DoubleSimulationState_<P_>>> idle;
-            idle.reserve(nThreads);
-            idle.push_back(makeState());
-            auto positioner = rsg == "irn" && nThreads > 1 && idle.back()->random_ ? idle.back()->random_->Clone() : nullptr;
+            auto first = makeState();
+            auto positioner = rsg == "irn" && nThreads > 1 && first->random_ ? first->random_->Clone() : nullptr;
+            DoubleSimulationStatePool_<P_> states(nThreads, std::move(first));
 
-            // External waiters all report thread zero. Lend one state for the entire task, including all its chunks.
             const auto worker = [&](const auto& run) {
                 AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
-                std::unique_ptr<DoubleSimulationState_<P_>> state;
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex);
-                    if (!idle.empty()) {
-                        state = std::move(idle.back());
-                        idle.pop_back();
-                    }
-                }
-                if (!state)
-                    state = makeState();
+                auto state = states.Acquire(makeState);
                 initialize.Finish();
                 run([&](const PathBatch_& batch, auto* partial, std::unique_ptr<Random_> random) {
                     if (random)
@@ -1083,9 +1103,7 @@ namespace Dal::Script {
                     else
                         objective.SetDoubleValue(partial, runPaths(state->evaluator_, [&](const auto& p, auto& e) { product.Evaluate(p, e); }));
                 });
-                std::lock_guard<std::mutex> lock(stateMutex);
-                if (idle.size() < nThreads)
-                    idle.push_back(std::move(state));
+                states.Release(std::move(state));
             };
             const auto captureResults = [&](const auto& partials) {
 #if defined(DAL_ENABLE_AAD_PROFILING)
