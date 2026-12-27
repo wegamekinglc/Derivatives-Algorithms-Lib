@@ -281,10 +281,23 @@ namespace Dal::Script {
                                                 const AAD::MarketIvLocalVolModel_& model,
                                                 MarketIvScriptPortfolioRefitExecution_* execution,
                                                 String_* failedTradeId) {
-            if (request.simulation_.compiled_.value_or(DEFAULT_COMPILED))
+            if (request.simulation_.compiled_.value_or(DEFAULT_COMPILED)) {
+                if (request.simulation_.aadEngine_ == "JIT" &&
+                    std::all_of(shared.trades_.begin(), shared.trades_.end(), [](const auto& trade) { return trade.projection_.empty(); })) {
+                    std::vector<Detail::MarketBlockTrade_> trades;
+                    for (const auto& trade : shared.trades_)
+                        trades.push_back({trade.script_, request.trades_[trade.position_].weight_});
+                    MarketIvScriptBlockPvs_ prices{Vector_<>(request.blocks_)};
+                    if (Detail::TryJitMarketBlocks(model, trades, request.pathsPerBlock_, &prices)) {
+                        execution->totalPaths_ += request.blocks_ * request.pathsPerBlock_;
+                        execution->productEvaluations_ += request.blocks_ * request.pathsPerBlock_ * trades.size();
+                        return prices;
+                    }
+                }
                 return SampleBlocks(
                     request, shared, model, execution, failedTradeId, [](const auto& script) { return script.template BuildEvalState<double>(); },
                     [](const auto& script, const auto& path, auto* evaluator) { script.CompiledProgram().Evaluate(path, *evaluator); });
+            }
             return SampleBlocks(
                 request, shared, model, execution, failedTradeId, [](const auto& script) { return script.template BuildEvaluator<double>(); },
                 [](const auto& script, const auto& path, auto* evaluator) { script.Evaluate(path, *evaluator); });

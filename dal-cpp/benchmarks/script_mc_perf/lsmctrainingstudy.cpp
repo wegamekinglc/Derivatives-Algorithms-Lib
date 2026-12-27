@@ -394,7 +394,7 @@ namespace {
         auto model = CreateModel<double>(data);
         const auto prepared = PrepareScript(product, model.get(), {}, settings);
         LsmcDiagnostics_ diagnostics;
-        static_cast<void>(MCLsmcSimulation(prepared, model.get(), options.pricing_, &diagnostics));
+        static_cast<void>(MCLsmcSimulation(prepared, model.get(), options.pricing_, &diagnostics, data.get()));
         return diagnostics;
     }
 
@@ -411,7 +411,7 @@ namespace {
         const auto prepared = PrepareScript(product, model.get(), {}, StudySettings(options));
         const double preparationMs = Milliseconds(prepareStart);
         const auto valuationStart = Clock_::now();
-        const auto result = options.mode_ == "hard" ? MCLsmcSimulation(prepared, model.get(), options.pricing_)
+        const auto result = options.mode_ == "hard" ? MCLsmcSimulation(prepared, model.get(), options.pricing_, nullptr, data.get())
                                                     : MCLsmcAadSimulation(prepared, data, options.pricing_);
         const double valuationMs = Milliseconds(valuationStart);
         REQUIRE(std::isfinite(result.aggregated_) &&
@@ -426,6 +426,8 @@ namespace {
         Writer_ writer(buffer);
         writer.StartObject();
         WriteSettings(&writer, options, study, prepared);
+        WriteText(&writer, "backend", result.aad_.Backend().c_str());
+        WriteText(&writer, "fallback", result.aad_.fallback_.c_str());
         WriteDouble(&writer, "pv", result.aggregated_ / static_cast<double>(options.pricing_));
         WriteRisks(&writer, result, options.mode_ != "hard");
         WriteDouble(&writer, "preparation_ms", preparationMs);
