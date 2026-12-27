@@ -506,17 +506,16 @@ TEST(LsmcSecondOrderTest, TestReplicatesAndTailBatchesReduceInFixedOrder) {
     fixture.settings_.lsmcPricingSeed_ = 29;
     constexpr size_t PATHS = 16385;
     const ReplayThreads_ threads(1);
-    AAD::ProfilingData_ profile;
-    const auto single = [&] {
-        std::optional<AAD::ProfilingScope_> measure;
-        if (AAD::ProfilingAvailable())
-            measure.emplace(&profile);
-        return Evaluate(fixture, PATHS);
-    }();
     if (AAD::ProfilingAvailable()) {
+        AAD::ProfilingData_ profile;
+        {
+            const AAD::ProfilingScope_ measure(&profile);
+            ASSERT_FALSE(Evaluate(fixture, PATHS).aad_.WholePath());
+        }
         ASSERT_TRUE(profile.complete_);
         ASSERT_EQ(profile.Phase(AAD::AADProfilingPhase_::Value_::LSM_TRAIN).calls_, 1U);
     }
+    const auto single = Evaluate(fixture, PATHS);
     ThreadPool_::GetInstance()->Start(2, true);
     const auto multiple = Evaluate(fixture, PATHS);
     ASSERT_EQ(single.aggregated_, multiple.aggregated_);
