@@ -107,36 +107,37 @@ namespace {
                std::to_string(scriptCase.eventCount_) + " events)";
     }
 
+    template <class T_> SimResults_ EvaluateScriptCase(const ScriptBenchmarkCase_& scriptCase, size_t paths, const MonteCarloSettings_& simulation) {
+        constexpr bool aad = std::is_same_v<T_, Number_>;
+        // Direct AAD collectors preserve their reduction order and only compile the reverse sweep.
+        if constexpr (aad) {
+            if (simulation.compiled_.value_or(DEFAULT_COMPILED))
+                return MCSimulation<Number_>(scriptCase.buildProduct_(), BuildModelData(), paths, {}, simulation);
+        }
+        auto product = scriptCase.buildProduct_().Product();
+        const int depth = product.PreProcess(aad, aad);
+        return MCSimulation<T_>(product, BuildModelData(), paths, "sobol", false, simulation.compiled_, depth, simulation.smooth_);
+    }
+
     template <class T_> void RunScriptCase(const ScriptBenchmarkCase_& scriptCase, std::optional<bool> compiled, int repeats) {
         constexpr bool aad = std::is_same_v<T_, Number_>;
         const size_t paths = aad ? scriptCase.aadPaths_ : scriptCase.doublePaths_;
         MonteCarloSettings_ simulation;
         simulation.compiled_ = compiled;
-        const bool useCompiled = compiled.value_or(DEFAULT_COMPILED);
-        const auto evaluate = [&] {
-            // Direct AAD collectors preserve their reduction order and only compile the reverse sweep.
-            if constexpr (aad) {
-                if (useCompiled)
-                    return MCSimulation<Number_>(scriptCase.buildProduct_(), BuildModelData(), paths, {}, simulation);
-            }
-            auto product = scriptCase.buildProduct_().Product();
-            const int depth = product.PreProcess(aad, aad);
-            return MCSimulation<T_>(product, BuildModelData(), paths, "sobol", false, compiled, depth, simulation.smooth_);
-        };
         const auto name = CaseName(scriptCase, aad ? "Number_" : "double", compiled, paths);
         double sink = 0.0;
         bool wholePath = true;
         auto timing = Bench::Run(
             name,
             [&]() {
-                const auto result = evaluate();
+                const auto result = EvaluateScriptCase<T_>(scriptCase, paths, simulation);
                 wholePath &= result.aad_.WholePath();
                 sink += result.aggregated_;
                 if constexpr (aad)
                     sink += result.risks_[0];
             },
             1, repeats);
-        if (useCompiled && simulation.aadEngine_ == "JIT" && Script::JitAvailable())
+        if (compiled.value_or(DEFAULT_COMPILED) && simulation.aadEngine_ == "JIT" && Script::JitAvailable())
             REQUIRE(wholePath, "Expected whole-path JIT for " + name);
         Bench::Print(timing);
         Bench::DoNotOptimize(&sink);
