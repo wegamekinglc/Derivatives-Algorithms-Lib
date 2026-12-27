@@ -57,7 +57,8 @@ For a complete build and run, start with the
 - [Segmented Black–Scholes](segmented-black-scholes.md) covers the compiled
   fixed-path and Monte Carlo adapters.
 - [Selected second-order Monte Carlo risk](monte-carlo-second-order.md) covers
-  named diagonal Gamma, Volga and script-constant curvature.
+  diagonal risks such as Gamma and Volga, and the optional full Hessian
+  with cross derivatives such as Vanna.
 - [First-order LSMC policy risk](lsmc-policy-risk.md) explains Frozen adjoints,
   RetrainedBump secants and common-path validation.
 - [Frozen-policy exercise curvature](frozen-exercise-risk.md) covers smooth

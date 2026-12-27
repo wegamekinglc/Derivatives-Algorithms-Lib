@@ -23,8 +23,9 @@ median wall time. Timing includes preparation, simulation, differentiation
 and any policy training. It checks PV and every first derivative against
 AADET. A speed ratio appears only for a JIT path kernel with nonzero code
 size and no fallback. Small cases can favor AADET. Curvature and other
-risk requests retain separate results. Try `lsmc_second_order both --first-order`
-to compare eligible Black-Scholes exercise with the GSR policy fallback.
+risk requests retain separate results. Run `lsmc_second_order both --first-order`
+and read the `Execution` column for the Black–Scholes put and GSR swaption.
+It shows the generated kernel size or the reason for fallback when available.
 
 `DAL_AAD_ENGINE` controls requests that use the process default. The explicit
 pairs always run both requests. These commands exercise both defaults

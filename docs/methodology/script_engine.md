@@ -466,6 +466,10 @@ Use an explicitly typed `ScriptValuationSettings_` for the fourth argument;
 | `MonteCarloSettings_`      | `rsg_`                       | `"sobol"`                           | `sobol`, `mrg32`, or `irn`, using DAL's case-insensitive comparison.                                                               |
 | `MonteCarloSettings_`      | `useBb_`                     | `false`                             | Enable Brownian bridge; a zero-dimensional model constructs neither RNG nor bridge.                                                |
 | `MonteCarloSettings_`      | `enableAad_`                 | `false`                             | Enable parameter risks, hard historical replay, and fuzzy future evaluation.                                                       |
+| `MonteCarloSettings_`      | `aadEngine_`                 | `DefaultAadEngine()`                | Capture the [current AAD engine](aad/engines.md#selecting-an-engine) when constructing the settings.                               |
+| `MonteCarloSettings_`      | `adaptiveJit_`               | `false`                             | Defer compilation of small uncached forward or first-order path requests.                                                          |
+| `MonteCarloSettings_`      | `jitCheckpoint_`             | `false`                             | Recompute blocks in eligible first-order loops. See [JIT path selection](aad/engines.md#script-path-selection).                    |
+| `MonteCarloSettings_`      | `fullHessian_`               | `false`                             | Return cross derivatives as well as diagonal risks. Requires a nonempty `secondOrderInputs_` selection.                            |
 | `MonteCarloSettings_`      | `smooth_`                    | `0.01`                              | Finite and strictly positive, including when AAD is disabled or the product is expired.                                            |
 | `MonteCarloSettings_`      | `autoSmoothing_`             | `false`                             | [Classify future AAD IF conditions](#automatic-smoothing) during preparation.                                                      |
 | `MonteCarloSettings_`      | `compiled_`                  | `true`                              | Unset also selects compiled execution; explicit `false` selects tree execution.                                                    |
@@ -538,13 +542,14 @@ concurrent mutation of input tables, settings, handles, or model data while
 an operation reads them. Entry copies do not make unsynchronized writes safe.
 
 Each valuation creates fresh preparation. Its worker reads use only the sealed
-plan and scenario; historical AAD state is rebuilt on the worker's own recording.
+plan and scenario. Historical AAD state can be replayed by a
+[compiled path kernel](aad/engines.md#script-path-selection) or rebuilt
+on each worker's tape.
 The returned map contains the mean `PV` and, with AAD, first derivatives
 under `d_<name>` for model parameters and script constants. A nonempty
 `secondOrderInputs_` also enables AAD and adds a normalized `d2_<name>`
 for each selected diagonal second derivative. Set `fullHessian_ = true`
 to include [cross derivatives](aad/monte-carlo-second-order.md) between the selected inputs.
-See [selected second-order risk](aad/monte-carlo-second-order.md).
 
 The example in [`dal-cpp/examples/products/script_settings/`](../../dal-cpp/examples/products/script_settings/)
 uses an explicit date and snapshot, historical `SCALE * FIX(EQ[DAL196_TEST])`,
@@ -594,8 +599,9 @@ default-bound `SPOT()` on the same relations are tabulated under
 A model request has no historical value slot. The overload without a model
 leaves it unresolved; model-aware preparation binds it to a scenario output.
 Missing required history raises an error without model fallback.
-Historical requests accept the built-in `Index::Equity_`, `Index::Fx_`, and
-`Index::Libor_` implementations only. EQ delivery identities remain distinct.
+Historical requests accept the built-in `Index::Equity_`, `Index::Fx_`,
+`Index::Libor_` and `Index::TermRate_` implementations. EQ delivery identities
+remain distinct.
 IR discount-factor and swap indices, composites, third-party indices, and
 subclasses are not admitted as historical adapters.
 
@@ -615,8 +621,10 @@ the script and its observations but skips historical I/O and leaves
 
 ### Identity, Snapshot Reads, and Virtual Fixings
 
-`ObservationPlan_::Requests()` deduplicates FIX uses by `Index_::Name()` and
-exact timestamp, using DAL's case-insensitive name comparison. Different
+`ObservationPlan_::Requests()` deduplicates FIX uses by index key and exact
+timestamp, using DAL's case-insensitive name comparison. The key is
+`Index_::Name()` except for historical [term rates](../yield-curves/term-projection-keys.md#run-the-same-payment-through-script-engine),
+which use `TermIndex_::FixingKey()` across accrual periods. Different
 dates, EQ delivery identities, and the two FX directions remain distinct
 logical requests. Each request retains every source use and its
 event/statement/node identifiers; `historyValueId_` identifies its resolved
@@ -709,10 +717,10 @@ future EQ index (`MultipleModelIndices`). GSR and a Hybrid GSR rate component
 support compatible future IR requests. An unsupported model-observed index
 fails before history access or worker submission. A [Hybrid FX basket](../models/hybrid-model.md#fx-and-foreign-equities)
 supports its configured future FX direction. Composite and EQ delivery
-(`>` or `@`) outputs are unsupported. Historical EQ, FX, and Libor observations need no model index;
-several historical equities, delivery identities, and FX directions can coexist
-with one future ordinary EQ. Historical inverse-FX lookup does not imply a
-future FX model or a reciprocal projection of model spot.
+(`>` or `@`) outputs are unsupported. Historical EQ, FX, Libor and term-rate
+observations need no model index. Several historical equities, delivery
+identities and FX directions can coexist with one future ordinary EQ.
+Historical inverse-FX lookup does not supply a reciprocal model projection.
 
 Zero-argument `SPOT()` retains the existing future-only legacy tree, compiled,
 and AAD paths and defaults. In model-aware preparation,
@@ -885,7 +893,7 @@ and payment numeraires as the double entry. The data overload enables AAD
 automatically; `simulation.smooth_` selects the default future-condition width
 and `simulation.compiled_` selects tree or compiled execution. Each call
 prepares a fresh product and historical plan from the supplied inputs.
-Historical EQ, FX, and Libor values remain passive, while model observations and script
+Historical fixing values remain passive, while model observations and script
 constant variables participate in differentiation.
 
 To simulate a retained `PreparedScript_`, prepare it with a double model and
