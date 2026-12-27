@@ -20,9 +20,10 @@ or first-order mode.
 Hard LSMC trains the continuation coefficients once at the base point. Replay
 keeps the coefficients, normalization and basis fixed, and differentiates the
 model, live features, continuation prediction, payoffs and numeraires on the
-same simulated paths. PV, first derivatives and the selected `d2_*` values
-describe the same C² replay price. First-order-only Frozen requests retain their
-own smoothing convention.
+same simulated paths. PV, first derivatives, selected diagonal risks and
+optional [cross derivatives](monte-carlo-second-order.md) describe the same
+C² replay price. First-order-only Frozen requests retain their own smoothing
+convention.
 
 For width $w$, the positive part joins zero to $x$ over $0<x<w$ using
 $w(6t^3-8t^4+3t^5)$ with $t=x/w$. This preserves the zero-payoff branch.

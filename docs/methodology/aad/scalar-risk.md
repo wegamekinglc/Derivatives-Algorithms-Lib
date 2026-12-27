@@ -19,9 +19,10 @@ therefore insufficient evidence of differentiability at an endpoint.
 
 `ValueByMonteCarloWithRisk` in `dal-public/src/value.hpp` runs one valuation and
 returns a passive `Script::RiskResult_`. Its default simulation enables native
-AAD. Supplying `MonteCarloSettings_` with `enableAad_=false` selects price-only
-execution; omitted inputs then select no risk columns. The existing dictionary
-valuation entries retain their defaults and execution path.
+AAD. For price-only execution, set `enableAad_ = false` and leave
+`secondOrderInputs_` empty. Omitted inputs then select no risk columns.
+Selecting [second-order inputs](monte-carlo-second-order.md) enables AAD
+independently of the flag.
 
 The output ID is `payoff`; its raw Jacobian always has shape `(1, n)`, including
 `(1, 0)` for an explicit empty input selection. Omitted native inputs select all columns;
@@ -36,8 +37,12 @@ smoothed native estimator; they do not switch to passive hard decisions.
 
 `Jacobian()` returns raw derivatives. `ReportedJacobian()` returns a separate
 matrix with each requested positive finite reporting factor applied once.
-`LegacyValues()` returns raw `PV`/`d_...` values and rejects colliding display
-keys; equal model/script display names remain distinct in structured columns.
+`SecondOrderValues()` returns the diagonal in `SecondOrderNames()` order.
+With `fullHessian_ = true`, both axes of `Hessian()` follow that same order,
+independently of the first-order column selection. Otherwise the matrix is empty.
+`LegacyValues()` projects `PV`, raw first derivatives, selected diagonal
+entries and any requested cross derivatives. It rejects colliding display
+keys. Equal model and script display names remain distinct in structured columns.
 Getters expose no active numbers and do not rerun calculation.
 
 `numericPayloadBudgetBytes_` bounds returned value and raw-Jacobian numeric
