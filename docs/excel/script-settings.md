@@ -193,6 +193,11 @@ a supported equity or rate model output.
 | Simulation      | `lsmc_policy_risk_mode`        | `Frozen`                                        | Exact text `Frozen` or `RetrainedBump`; the latter requires AAD               |
 | Simulation      | `lsmc_policy_bump_relative`    | `0.001`                                         | Finite number in (0, 0.1]; not boolean                                        |
 
+The Excel settings range does not accept `second_order_inputs`, `full_hessian`,
+`adaptive_jit` or `jit_checkpoint`. To compare first-order engines in Excel,
+set `DAL_AAD_ENGINE` before [starting each process](../../dal-excel/examples/README.md).
+The `compiled` key selects the script evaluator.
+
 Settings keys and RNG names use DAL's case-insensitive
 comparison, with no whitespace trimming. Today-policy values are case-sensitive:
 `MODEL`, `model`, and `UseIfAvailable` are invalid. Boolean fields reject text
@@ -326,9 +331,11 @@ not change `FIX` literals. For model-sourced named observations, each ordinary
 EQ binds to its own model output. `CORRELATEDBSMODELDATA.NEW` and
 `HYBRIDMODELDATA.NEW` accept multiple named equities; BS accepts one
 distinct future EQ index. GSR and a Hybrid GSR rate component support
-compatible future IR observations. Future FX, composite, and delivery indices are
-unsupported. Historical EQ, FX, and Libor observations need no model index and may contain
-multiple identities. A product default does not supply market data: the model
+compatible future IR observations. Excel model constructors do not expose the
+[C++ Hybrid FX basket](../models/hybrid-model.md#fx-and-foreign-equities).
+Future FX, composite and delivery indices are unsupported in these worksheets.
+Historical EQ, FX, Libor and [term-rate](../yield-curves/term-projection-keys.md#run-the-same-payment-through-script-engine)
+observations need no model index and may contain multiple identities. The model
 inputs must describe the intended market. In a multi-asset model, `SPOT()`
 requires an explicit `default_index`. Multi-asset LSM exercise requires either
 that single-state default or a `regression_features` row, for example
@@ -409,7 +416,7 @@ no exercise events skip the simulation run and return an empty
 `exercise_events` array. With `enable_aad=TRUE`, the market-grid local
 volatility model reports `DerivativeUnavailable` before the general AAD
 check. Other supported models report `UnsupportedExecutionMode`.
-`compiled` selects the engine for the run.
+`compiled` selects tree or compiled script evaluation for the run.
 
 Both functions return one column of text, with no header or row-number column.
 Concatenate every row in order **without separators or added newlines**, then

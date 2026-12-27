@@ -2,7 +2,9 @@
 
 The public C++ call `ValueByMonteCarlo` prepares a script, builds a model,
 generates future paths, evaluates payments, and returns a `PV` with optional
-`d_` parameter sensitivities and selected `d2_` diagonal second derivatives.
+`d_` parameter sensitivities. [Selected second-order risk](../aad/monte-carlo-second-order.md)
+adds `d2_<name>` for each selected input and, with `fullHessian_ = true`,
+`d2[first,second]` for each ordered pair of distinct selected inputs.
 The core driver is `MCSimulation<T_>` in `dal-cpp/dal/script/simulation.hpp`.
 Scalar exercise uses the [LSM driver](lsm.md). Physical `EXERCISE INTO` uses
 the [GSR cash-flow driver](../../models/gaussian-short-rate.md#physical-exercise-into-cash-flows).
@@ -37,13 +39,17 @@ valuation and simulation arguments.
 ## Preparation and Cashflows
 
 The script preprocessor expands definitions and schedules, parses the AST, and
-resolves constant variables. Model-aware preparation partitions expired and
-future events, captures the valuation date and fixing snapshot, resolves each
+resolves constant variables. Model-aware preparation separates past and live
+events, captures the valuation date and fixing snapshot, resolves each
 `FIX` to historical or model data, and constructs a future sample timeline.
 The model is allocated and initialized against that timeline and the retained
-observation definitions. A future `PAYS` adds a cashflow to a receiver; its
-contribution is divided by the event's own numeraire. Historical `PAYS` are
-expired. The detailed binding and today-fixing rules are in
+observation definitions. A future `PAYS` adds a cashflow to a receiver.
+The amount is discounted from the payment date to the event date before division
+by the event numeraire. For a past event, replay retains the amount if payment
+is due today or later. Cash due today enters at face value, later payments
+use the time-zero discount factor, and settled payments contribute nothing.
+See [payment dates](../script_engine.md#retained-observations-and-payment-dates)
+and the binding and today-fixing rules in
 [script preparation](../script_engine.md#historical-fixing-preparation).
 
 The factory constructs [Black-Scholes](../../models/black-scholes.md),
@@ -135,8 +141,9 @@ The detailed opcode and observation contracts are in
 
 With `enableAad_ = true`, `MCSimulation<AAD::Number_>` uses the selected
 [AAD engine](../aad/engines.md). On supported hosts JIT can compile the
-model path, event stream and adjoints into one four-lane kernel. Workers
-receive independent input and scratch arrays and share the executable code.
+model path, event stream and adjoints into a kernel with four AVX2 lanes
+or eight AVX-512 lanes. Workers have private inputs and scratch arrays
+and share the executable code.
 
 For general tape evaluation DAL creates an active model
 and tape on each worker. Model parameters and script constants are registered

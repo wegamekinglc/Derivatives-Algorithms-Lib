@@ -301,9 +301,10 @@ exercise events array is empty either way) and returns the
 `dal.script-simulation/1` exercise diagnostics dictionary. Low-level `dal._dal`
 and `dal.dal` diagnostics return raw JSON strings with the same schemas.
 Diagnostics are not loadable archives; Python has no public script-product
-serializer. Value results contain only already-normalized `PV`, optional `d_` parameter
-risks and explicitly selected `d2_` diagonal risks, with no fixing-risk or
-diagnostic keys.
+serializer. Value results contain normalized `PV`, optional `d_` parameter
+risks and [selected second derivatives](#selected-monte-carlo-second-order-risk).
+These include `d2_<name>` on the diagonal and `d2[first,second]` in full
+Hessian mode. Fixing-risk and diagnostic keys are absent.
 
 Existing three-to-eight-argument `MonteCarlo_Value` retains its original
 keywords/defaults and valid flag/float conversions. It cannot take the new
@@ -320,8 +321,9 @@ nonempty defaults with `DebugSchemaUnsupported`.
 
 `MonteCarlo_ValueWithRisk(product, modelData, num_path, *, request=None,
 valuation=None, simulation=None)` returns a read-only `RiskResult_`.
-The omitted simulation enables native AAD; an explicit
-`MonteCarloSettings_(enable_aad=False)` requests price only.
+Omitting the simulation enables native AAD. For price only, set
+`enable_aad=False` and leave `second_order_inputs` empty. Selecting any
+second-order input enables AAD automatically.
 
 ```python
 request = dal.RiskRequest_(
@@ -827,8 +829,8 @@ For the example above, `result["d2[spot,vol]"]` then gives vanna. With
 diagonal mode. The optional `adaptive_jit` and `jit_checkpoint` flags control
 [forward and first-order path selection](../methodology/aad/engines.md#script-path-selection).
 
-The field accepts a list or tuple of strings and returns a detached list from
-its property. Unknown or duplicate names raise `RuntimeError` before pricing.
+`second_order_inputs` accepts a list or tuple of strings and returns a detached
+list. Unknown or duplicate names raise `RuntimeError` before pricing.
 Selecting any second-order input automatically uses AAD; `enable_aad=True` is
 not required. Current requests require compiled evaluation and reject passive
 constants. The specialized market-grid local-vol

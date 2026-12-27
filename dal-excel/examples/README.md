@@ -30,6 +30,8 @@ barriers and serves as a separate reference.
 
 These timings include Excel and XLL overhead. The result cells expose
 the requested valuation's price and sensitivities only. A JIT request
-can fall back, including for local volatility or historical replay.
+can fall back if a kernel guard fails or native code is unavailable.
+Eligible hybrid local-volatility paths and compiled historical prefixes
+can use [whole-path JIT](../../docs/methodology/aad/engines.md#script-path-selection).
 Use the [core examples](../../dal-cpp/examples/README.md#comparing-first-order-monte-carlo)
 to inspect actual execution on representative contracts.

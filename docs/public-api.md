@@ -509,6 +509,9 @@ Write an explicit `ScriptValuationSettings_`, since a bare fourth-argument
 `{}` is ambiguous. Results contain `PV` and, for AAD valuations, first derivatives
 under `d_<name>`. Selecting `simulation.secondOrderInputs_` enables AAD and adds
 one diagonal second derivative under `d2_<name>` per selected input.
+Set `simulation.fullHessian_ = true` with a nonempty selection to include
+both orders of each cross derivative, for example `d2[spot,vol]` and
+`d2[vol,spot]`. See [selected Monte Carlo risk](methodology/aad/monte-carlo-second-order.md).
 
 `NewScriptProduct(name, dates, events, contract)` accepts
 `ScriptProductSettings_`; the three-argument form uses an empty default index.
@@ -516,11 +519,13 @@ one diagonal second derivative under `d2_<name>` per selected input.
 uses `SPOT()`, the retained zero-argument compatibility form for model spot at
 the event date; unbound future-only scripts need no change. The named form for
 new scripts is unquoted `FIX(EQ[AAPL])` or `FIX(EQ[AAPL], 2026-09-11)`.
-Historical EQ, FX, and Libor requests resolve at exact midnight, and a missing
+Historical EQ, FX, Libor and term-rate requests resolve at exact midnight, and a missing
 required fixing is an error, never a model or placeholder fallback.
 Model-sourced requests bind by index name: BS accepts one ordinary EQ,
 correlated BS and hybrid models accept multiple configured equities, and GSR
 rate components support compatible IR discount-factor, Libor, and swap indices.
+A [Hybrid FX basket](models/hybrid-model.md#fx-and-foreign-equities) also
+provides its configured FX pair in the specified direction.
 A product default names legacy `SPOT()`; it does not supply model market data. The
 per-form, per-date rules are in the
 [SPOT/FIX boundary](methodology/script_engine.md#spot-compatibility-and-the-fix-boundary).
@@ -628,8 +633,9 @@ coordinate IDs, labels and values.
 
 `ValueByMonteCarloWithRisk(product, modelData, paths, request = {}, valuation = {},
 simulation = DefaultRiskMonteCarloSettings())` returns a passive structured result.
-The new default enables native AAD. An explicit simulation with AAD disabled
-returns price only and rejects nonempty risk selection.
+The default enables native AAD. Price-only execution requires
+`enableAad_ = false` and empty `secondOrderInputs_`. It rejects a nonempty
+first-order input selection.
 
 ```cpp
 Dal::Script::RiskRequest_ request;
@@ -643,9 +649,12 @@ const auto reported = risk.ReportedJacobian();
 IDs select positions on the retained complete model/script axis; labels remain
 display data. Omitted native inputs select all, explicit empty inputs preserve
 a `(1, 0)` matrix and native smoothing, and unknown/repeated IDs fail before
-preparation. The output ID is `payoff`. `LegacyValues()` projects raw `PV` and
-`d_...` keys and rejects display collisions. Raw gradients are means and reporting
-factors apply only in the separate reported getter.
+preparation. The output ID is `payoff`. `LegacyValues()` returns `PV`, the
+selected first derivatives and any independently selected second derivatives.
+It uses the key formats of `ValueByMonteCarlo` and rejects display collisions.
+Raw gradients are means and reporting factors apply only in the separate
+reported getter. `Hessian()` is empty in diagonal mode. In full mode both axes
+follow `SecondOrderNames()` independently of the first-order input selection.
 
 `numericPayloadBudgetBytes_` bounds numeric values/raw-Jacobian storage;
 metadata, worker/tape storage and getter copies are outside that budget.

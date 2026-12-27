@@ -1,7 +1,7 @@
 # Active Codex Artifacts
 
-This directory contains only specifications and API decisions that still control
-active work or current acceptance checks. Completed implementation, validation,
+This directory holds specifications, plans and API decisions for active work
+or current acceptance checks. Completed implementation, validation,
 review and performance records belong to Git and pull-request history, not the
 working tree. Reusable current-state explanations belong in `docs/` or the focused
 references.
@@ -19,6 +19,14 @@ These controls retain the independent PDE fixed-plan/schema/acceptance limits,
 shared script ownership and binding rules, and XCCY model/scalar-allocation
 contracts. Their numerical and platform qualifications remain scoped to the
 named fixtures and producers; task completion alone does not supersede a contract.
+
+## Implementation plans
+
+The [AAD JIT plan](specs/dal-aad-jit.md) records proposed stages, experiments
+and acceptance criteria. For supported platforms, kernel selection and
+fallback behavior, see [JIT and AADET engines](../../docs/methodology/aad/engines.md).
+The [benchmark guide](../../dal-cpp/benchmarks/jit_perf/README.md) describes
+the available comparisons.
 
 ## Implemented contracts and qualification
 
