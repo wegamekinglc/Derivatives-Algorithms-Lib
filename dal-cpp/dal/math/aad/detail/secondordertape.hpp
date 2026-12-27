@@ -227,11 +227,8 @@ namespace Dal::AAD::SecondOrderDetail {
         }
     };
 
-#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
-    extern thread_local Arena_* activeArena __attribute__((tls_model("initial-exec")));
-#else
+    // The core can be linked into a module loaded after process startup.
     extern thread_local Arena_* activeArena;
-#endif
     void SetSecondOrderCleanupFailureForTest(bool fail);
     void SetSecondOrderResultFailureForTest(bool fail);
     [[nodiscard]] size_t LastSecondOrderLogicalPeak();
