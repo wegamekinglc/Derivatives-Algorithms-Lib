@@ -1,11 +1,30 @@
 """Test basic DAL Python module import and type availability."""
 
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
 import dal
 
 
 def test_import_dal():
     """Verify the dal module can be imported."""
     assert dal is not None  # nosec B101 - pytest assertions are intentional
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="glibc loader tunable")
+def test_import_without_optional_static_tls():
+    # glibc reserves this space at startup, before Python loads any extensions.
+    subprocess.run(
+        [sys.executable, "-E", "-S", "-c", "import dal"],
+        cwd=Path(dal.__file__).resolve().parents[1],
+        env={**os.environ, "GLIBC_TUNABLES": "glibc.rtld.optional_static_tls=0"},
+        check=True,
+        timeout=30,
+    )
 
 
 def test_module_has_expected_attributes():
