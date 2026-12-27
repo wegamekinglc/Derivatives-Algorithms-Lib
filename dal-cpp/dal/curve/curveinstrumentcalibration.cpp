@@ -1,6 +1,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <map>
+#include <mutex>
 #include <set>
 
 #include <dal/calibration/validation_internal.hpp>
@@ -448,11 +449,33 @@ namespace Dal {
             return result;
         }
         template <class T_>
+        T_ EvaluateMeasureSlot(const CurveInstrumentCalibrationSpec_& spec,
+                               const PreparedCalibrationInstrument_& plan,
+                               size_t index,
+                               const CandidateCurveProvider_<T_>& provider,
+                               const std::optional<CurveScriptInternal::Affine_<T_>>& coefficients,
+                               CurveScriptInternal::EvaluationScratch_<T_>* scratch,
+                               Vector_<T_>* annuitiesOut) try {
+            T_ annuity(0.);
+            T_ value = coefficients ? (annuity = coefficients->a_, CurveScriptInternal::Measure(plan, *coefficients))
+                                    : CurveInstrumentInternal::CashflowMeasure(plan, provider, spec.geometry_.today_, scratch, &annuity);
+            if (annuitiesOut)
+                annuitiesOut->push_back(annuity);
+            Check(std::isfinite(Dal::Value(value)), "CalibrationNumericalFailure", "/measure", "finite raw measure");
+            return value;
+        } catch (const CalibrationError_& error) {
+            CurveFailure({}, RowDiagnostic(*spec.observations_[index], CalibrationStage_::Value_::Evaluate, error.Failure().diagnostic_));
+        }
+
+        template <class T_>
         Vector_<T_> Measures(const CurveInstrumentCalibrationSpec_& spec,
                              const Vector_<PreparedCalibrationInstrument_>& plans,
-                             const CandidateCurveProvider_<T_>& provider) {
+                             const CandidateCurveProvider_<T_>& provider,
+                             Vector_<T_>* annuitiesOut = nullptr) {
             Vector_<T_> result;
             result.reserve(plans.size());
+            if (annuitiesOut)
+                annuitiesOut->clear();
             CurveScriptInternal::EvaluationScratch_<T_> scratch;
             for (size_t i = 0; i < plans.size();) {
                 std::optional<CurveScriptInternal::Affine_<T_>> coefficients;
@@ -465,16 +488,8 @@ namespace Dal {
                     }
                 }
                 const size_t end = i + (shared ? 2 : 1);
-                for (; i < end; ++i) {
-                    try {
-                        const T_ value = coefficients ? CurveScriptInternal::Measure(plans[i], *coefficients)
-                                                      : CurveInstrumentInternal::CashflowMeasure(plans[i], provider, spec.geometry_.today_, &scratch);
-                        Check(std::isfinite(static_cast<double>(value)), "CalibrationNumericalFailure", "/measure", "finite raw measure");
-                        result.push_back(value);
-                    } catch (const CalibrationError_& error) {
-                        CurveFailure({}, RowDiagnostic(*spec.observations_[i], CalibrationStage_::Value_::Evaluate, error.Failure().diagnostic_));
-                    }
-                }
+                for (; i < end; ++i)
+                    result.push_back(EvaluateMeasureSlot(spec, plans[i], i, provider, coefficients, &scratch, annuitiesOut));
             }
             return result;
         }
@@ -482,9 +497,39 @@ namespace Dal {
         Vector_<T_> Measures(const CurveInstrumentCalibrationSpec_& spec,
                              const Vector_<PreparedCalibrationInstrument_>& plans,
                              const Vector_<T_>& parameters,
-                             const std::shared_ptr<const CandidateCurveGeometry_>& geometry) {
+                             const std::shared_ptr<const CandidateCurveGeometry_>& geometry,
+                             Vector_<T_>* annuitiesOut = nullptr) {
             const CandidateCurveProvider_<T_> provider(geometry, parameters);
-            return Measures(spec, plans, provider);
+            return Measures(spec, plans, provider, annuitiesOut);
+        }
+
+        struct CurveAnnuityGuard_ {
+            size_t planIndex_ = 0;
+            int sign_ = 0;
+            double minAbs_ = 0.0;
+        };
+
+        std::vector<CurveAnnuityGuard_> BuildCurveAnnuityGuards(const Vector_<PreparedCalibrationInstrument_>& plans) {
+            std::vector<CurveAnnuityGuard_> guards;
+            for (size_t i = 0; i < plans.size(); ++i) {
+                if (const auto* family = std::get_if<CalibrationCurveFamily_>(&plans[i].Descriptor())) {
+                    if ((*family)->compounded_ && !(*family)->payments_.empty())
+                        guards.push_back({i, (*family)->annuitySign_, (*family)->minAbsAnnuity_});
+                }
+                const auto& measure = plans[i].Measure();
+                if (measure.kind_ != CalibrationMeasureKind_::Value_::Price && measure.annuitySign_ && measure.minAbsAnnuity_)
+                    guards.push_back({i, *measure.annuitySign_, *measure.minAbsAnnuity_});
+            }
+            return guards;
+        }
+
+        bool CheckCurveAnnuityGuards(const Vector_<>& extras, const std::vector<CurveAnnuityGuard_>& guards) {
+            if (extras.size() != guards.size())
+                return false;
+            for (size_t k = 0; k < guards.size(); ++k)
+                if (!(std::isfinite(extras[k]) && extras[k] * guards[k].sign_ >= guards[k].minAbs_))
+                    return false;
+            return true;
         }
         double L2(const Vector_<>& values) {
             double result = 0.;
@@ -652,9 +697,36 @@ namespace Dal {
         return std::move(prepared.plan_);
     }
 
+    struct PreparedCurveInstruments_::CompiledKernelCache_ {
+        std::once_flag once_;
+        std::optional<CompiledResidualKernel_> kernel_;
+        std::vector<CurveAnnuityGuard_> guards_;
+
+        const CompiledResidualKernel_* Ensure(const CurveInstrumentCalibrationSpec_& spec,
+                                              const Vector_<PreparedCalibrationInstrument_>& plans,
+                                              const std::shared_ptr<const CandidateCurveGeometry_>& geometry,
+                                              const Vector_<>& probe) {
+            if (!AAD::CaptureEngine().jit_ || !AAD::Jit::Available() ||
+                !std::all_of(probe.begin(), probe.end(), [](double v) { return std::isfinite(v) && std::abs(v) <= 300.0; }))
+                return nullptr;
+            std::call_once(once_, [&]() {
+                guards_ = BuildCurveAnnuityGuards(plans);
+                kernel_ = CompiledResidualKernel_::TryCompileWithExtras(probe, plans.size(), [&](const Vector_<AAD::Jit::RecordNumber_>& active) {
+                    Vector_<AAD::Jit::RecordNumber_> annuities;
+                    auto outputs = Measures<AAD::Jit::RecordNumber_>(spec, plans, active, geometry, &annuities);
+                    for (const auto& guard : guards_)
+                        outputs.push_back(annuities[guard.planIndex_]);
+                    return outputs;
+                });
+            });
+            return kernel_ ? &*kernel_ : nullptr;
+        }
+    };
+
     PreparedCurveInstruments_::PreparedCurveInstruments_(const CurveInstrumentCalibrationSpec_& spec,
                                                          const CurveInstrumentCalibrationOptions_& options)
-        : spec_(spec), options_(options), axes_(BuildCalibrationObservationAxes(spec.observations_)) {
+        : spec_(spec), options_(options), axes_(BuildCalibrationObservationAxes(spec.observations_)),
+          compiledKernel_(std::make_shared<CompiledKernelCache_>()) {
         try {
             Check(!spec.observations_.empty(), "InvalidCalibrationObservation", "/observations", "nonempty ordered observations");
             PreparationSettings(spec, options);
@@ -702,6 +774,16 @@ namespace Dal {
         }
     }
     std::unique_ptr<Underdetermined::Jacobian_> PreparedCurveInstruments_::AadJacobian(const Vector_<>& parameters) const try {
+        if (!AAD::HasCallerRecording()) {
+            if (const auto* kernel = compiledKernel_->Ensure(spec_, plans_, geometry_, parameters)) {
+                Matrix_<> jac;
+                Vector_<> extras;
+                if (kernel->TryEvalJacobianMatrix(parameters, &jac, &extras) && CheckCurveAnnuityGuards(extras, compiledKernel_->guards_)) {
+                    ValidateNativeJacobian(jac, spec_, DescribeCurveFreeParameters(definition_));
+                    return std::make_unique<XCurveJacobian_>(std::move(jac));
+                }
+            }
+        }
         auto result =
             TapeResidualJacobian(parameters, [&](const Vector_<AAD::Number_>& active) { return Measures(spec_, plans_, active, geometry_); });
         ValidateNativeJacobian(static_cast<const XCurveJacobian_&>(*result).j_, spec_, DescribeCurveFreeParameters(definition_));
@@ -734,6 +816,13 @@ namespace Dal {
         return result;
     }
     Vector_<> PreparedCurveInstruments_::Residuals(const Vector_<>& parameters) const try {
+        if (options_.jacobianMode_ == CalibrationDerivative_::Value_::AAD) {
+            if (const auto* kernel = compiledKernel_->Ensure(spec_, plans_, geometry_, parameters)) {
+                Vector_<> measures, extras;
+                if (kernel->TryEvalResiduals(parameters, &measures, &extras) && CheckCurveAnnuityGuards(extras, compiledKernel_->guards_))
+                    return CalculateResiduals(axes_, measures).raw_;
+            }
+        }
         return CalculateResiduals(axes_, Measures(spec_, plans_, parameters, geometry_)).raw_;
     } catch (const CalibrationError_& error) {
         auto d = error.Failure().diagnostic_;
@@ -749,7 +838,16 @@ namespace Dal {
         auto result = Describe();
         result.parameters_ = parameters;
         const CandidateCurveProvider_<double> provider(geometry_, parameters);
-        result.modelMeasures_ = Measures(spec_, plans_, provider);
+        bool compiledMeasures = false;
+        if (options_.jacobianMode_ == CalibrationDerivative_::Value_::AAD) {
+            if (const auto* kernel = compiledKernel_->Ensure(spec_, plans_, geometry_, parameters)) {
+                Vector_<> extras;
+                compiledMeasures = kernel->TryEvalResiduals(parameters, &result.modelMeasures_, &extras) &&
+                                   CheckCurveAnnuityGuards(extras, compiledKernel_->guards_);
+            }
+        }
+        if (!compiledMeasures)
+            result.modelMeasures_ = Measures(spec_, plans_, provider);
         result.candidateIdentity_ = CandidateIdentity(planIdentity_, parameters);
         result.curve_ = Handle_<DiscountCurve_>(provider.Target());
         ApplyResiduals(&result);
