@@ -430,3 +430,30 @@ TEST(ConcurrencyTest, TestThreadPoolStopAllowsNestedQueriesAndRejectsSubmission)
         },
         ::testing::ExitedWithCode(0), "");
 }
+
+TEST(ConcurrencyTest, TestThreadPoolHighThroughputBurstsAndReuse) {
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(ExpectedThreadCount(4), true);
+    ASSERT_TRUE(threadPool->IsActive());
+
+    for (int round = 0; round < 3; ++round) {
+        constexpr int TASK_COUNT = 512;
+        std::atomic<int> sum{0};
+        std::vector<TaskHandle_> futures;
+        futures.reserve(TASK_COUNT);
+        for (int i = 1; i <= TASK_COUNT; ++i) {
+            futures.push_back(threadPool->SpawnTask([&sum, i]() {
+                sum.fetch_add(i, std::memory_order_relaxed);
+                return true;
+            }));
+        }
+        for (auto& future : futures) {
+            threadPool->ActiveWait(future);
+            ASSERT_TRUE(future.get());
+        }
+        ASSERT_EQ(sum.load(std::memory_order_acquire), TASK_COUNT * (TASK_COUNT + 1) / 2);
+    }
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}

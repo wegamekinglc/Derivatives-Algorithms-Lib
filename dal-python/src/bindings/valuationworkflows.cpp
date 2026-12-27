@@ -57,7 +57,11 @@ namespace {
 
     py::dict Price(PricingRequest_ request, const std::string& method) {
         request.method_ = String_(method);
-        const auto result = ValueByPricingMethod(request);
+        PricingResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = ValueByPricingMethod(request);
+        }
         return py::dict("method"_a = result.method_.c_str(), "engine"_a = result.engine_.c_str(), "risk_order"_a = result.riskOrder_,
                         "price"_a = result.price_, "risks"_a = Numbers(result.risks_));
     }
@@ -123,12 +127,24 @@ namespace {
               "component_key"_a, "node_date"_a, "amount"_a);
         m.def("EstimatePortfolioChange",
               [](const ScenarioPortfolio_& portfolio, const py::iterable& shifts) {
-                  return Report(EstimatePortfolioChange(portfolio, Items<ScenarioShift_>(shifts)));
+                  auto shiftItems = Items<ScenarioShift_>(shifts);
+                  ScenarioReport_ report;
+                  {
+                      py::gil_scoped_release release;
+                      report = EstimatePortfolioChange(portfolio, shiftItems);
+                  }
+                  return Report(std::move(report));
               },
               "portfolio"_a, "shifts"_a);
         m.def("RevaluePortfolio",
               [](const ScenarioPortfolio_& portfolio, const py::iterable& shifts) {
-                  return Report(RevaluePortfolio(portfolio, Items<ScenarioShift_>(shifts)));
+                  auto shiftItems = Items<ScenarioShift_>(shifts);
+                  ScenarioReport_ report;
+                  {
+                      py::gil_scoped_release release;
+                      report = RevaluePortfolio(portfolio, shiftItems);
+                  }
+                  return Report(std::move(report));
               },
               "portfolio"_a, "shifts"_a);
     }

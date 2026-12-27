@@ -14,12 +14,13 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <dal/concurrency/concurrentqueue.hpp>
 #include <dal/math/aad/engine.hpp>
 #include <dal/utilities/exceptions.hpp>
+#include <deque>
 #include <future>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Dal {
@@ -30,15 +31,21 @@ namespace Dal {
 
     class ThreadPool_ {
         static ThreadPool_ instance_;
-        ConcurrentQueue_<Task_> queue_;
+        std::deque<Task_> taskQueue_;
         std::vector<std::thread> threads_;
         std::mutex lifecycleMutex_;
         std::mutex transitionMutex_;
         std::condition_variable lifecycleCondition_;
+        std::condition_variable workCondition_;
         size_t threadCount_;
+        std::atomic<size_t> cachedThreadCount_;
+        std::atomic<size_t> queuedCount_;
         size_t generation_;
         size_t activeCallers_;
+        size_t sleepingWorkers_;
+        size_t pendingWakeups_;
         bool active_;
+        std::atomic<bool> cachedActive_;
         bool stopping_;
         std::atomic<void (*)()> beforeWorkerClaimHookForTesting_;
         static thread_local size_t tlsNum_;
@@ -47,6 +54,10 @@ namespace Dal {
         friend class ThreadPoolTestAccess_;
 
         void ReleaseActiveCaller(size_t generation);
+        void SubmitTask(Task_ task);
+        void SpinWaitForWork() const noexcept;
+        bool WaitForWorkLocked(std::unique_lock<std::mutex>& lock);
+        bool ClaimNextTask(Task_* task);
 
         class ActiveCallerGuard_ {
             ThreadPool_* owner_;
@@ -73,15 +84,9 @@ namespace Dal {
     public:
         static ThreadPool_* GetInstance() { return &instance_; }
 
-        [[nodiscard]] size_t NumThreads() {
-            std::lock_guard<std::mutex> lock(lifecycleMutex_);
-            return threadCount_;
-        }
+        [[nodiscard]] size_t NumThreads() const noexcept;
 
-        [[nodiscard]] bool IsActive() {
-            std::lock_guard<std::mutex> lock(lifecycleMutex_);
-            return active_;
-        }
+        [[nodiscard]] bool IsActive() const noexcept;
 
         [[nodiscard]] static size_t ThreadNum() { return tlsNum_; }
 
@@ -102,11 +107,7 @@ namespace Dal {
                 return work();
             });
             TaskHandle_ f = t.get_future();
-            std::unique_lock<std::mutex> lock(lifecycleMutex_);
-            REQUIRE(!stopping_, "cannot submit a task while the thread pool is stopping");
-            if (!active_)
-                StartLocked(lock, threadCount_);
-            queue_.Push(std::move(t));
+            SubmitTask(std::move(t));
             return f;
         }
 
