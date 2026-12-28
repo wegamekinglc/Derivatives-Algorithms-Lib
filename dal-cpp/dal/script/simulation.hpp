@@ -948,6 +948,8 @@ namespace Dal::Script {
             const Vector_<size_t>& eventToExercise_;
             Vector_<> widths_;
             size_t offset_;
+            size_t replicates_ = 1;
+            std::optional<int> pricingSeed_;
         };
 
         bool TryJit(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
@@ -965,7 +967,8 @@ namespace Dal::Script {
 
         bool TryJitSecondOrder(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
                                const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
-                               const std::vector<size_t>& secondOrderCols, SimResults_* result);
+                               const std::vector<size_t>& secondOrderCols, SimResults_* result,
+                               const JitExercise_* exercise = nullptr);
 
         template <class P_, class O_>
         bool TryDoubleScalarJit(const P_& product,

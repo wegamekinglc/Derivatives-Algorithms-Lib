@@ -64,18 +64,12 @@ namespace Dal::Script::Detail {
         double* sumSqOut_;
         Vector_<size_t>* exerciseCountsOut_;
         AadExecution_* execution_ = nullptr;
+        size_t replicates_ = 1;
+        std::optional<int> pricingSeed_;
+        Vector_<double>* replicateMeansOut_ = nullptr;
     };
 
     bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& request);
-    bool TryJitSecondOrder(const ScriptProduct_& product,
-                           const PreparedScript_* prepared,
-                           const AAD::Model_<double>& model,
-                           const ModelData_& data,
-                           const ScriptCompiled_* program,
-                           const AADBatchSettings_& settings,
-                           const std::vector<size_t>& secondOrderCols,
-                           SimResults_* result,
-                           const JitExercise_* exercise);
     bool TryJitLsmcValue(const JitLsmcValueRequest_& request);
     bool TryJitLsmcHardReplay(const JitLsmcHardReplayRequest_& request);
 } // namespace Dal::Script::Detail
