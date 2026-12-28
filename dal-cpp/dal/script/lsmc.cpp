@@ -66,9 +66,7 @@ namespace Dal::Script {
             return {training, validation, training + validation, replicates};
         }
 
-        uint64_t LsmcScrambleKey(bool pricing, int seed, size_t replicate = 0) {
-            return (static_cast<uint64_t>(pricing) << 63) | (static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(replicate);
-        }
+        using Detail::LsmcScrambleKey;
 
         template <class E_> const E_* RowData(const Vector_<E_>& row) { return row.empty() ? nullptr : &row[0]; }
 
@@ -1986,7 +1984,7 @@ namespace Dal::Script {
             const Detail::JitLsmcValueRequest_ req{prepared, baseModel, modelData, fuzzyCompiled, exercise, constants, nPaths, &total};
             if (!Detail::TryJitLsmcValue(req))
                 return false;
-            *meanOut = total / static_cast<double>(counts.replicates_ * nPaths);
+            *meanOut = total / static_cast<double>(nPaths);
             return true;
         }
 

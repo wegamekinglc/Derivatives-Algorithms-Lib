@@ -2,8 +2,13 @@
 
 #include <dal/model/marketivlocalvol.hpp>
 
+namespace Dal::MarketIvLocalVolDetail {
+    struct JitAccess_;
+} // namespace Dal::MarketIvLocalVolDetail
+
 namespace Dal::AAD {
     class MarketIvLocalVolModel_ final : public Model_<double> {
+        friend struct MarketIvLocalVolDetail::JitAccess_;
         struct State_;
         std::shared_ptr<const MarketIvLocalVolDetail::Source_> source_;
         std::unique_ptr<State_> state_;

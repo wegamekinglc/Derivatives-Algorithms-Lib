@@ -12,6 +12,10 @@
 #include <dal/script/visitor/evalstate.hpp>
 
 namespace Dal::Script::Detail {
+    inline uint64_t LsmcScrambleKey(bool pricing, int seed, size_t replicate = 0) {
+        return (static_cast<uint64_t>(pricing) << 63) | (static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(replicate);
+    }
+
     struct JitLsmcTrainingRequest_ {
         const PreparedScript_& prepared_;
         const AAD::Model_<double>& model_;
