@@ -1382,6 +1382,13 @@ namespace Dal::AAD::Jit {
             [[nodiscard]] bool IsNegOne(size_t s) const { return isConst_[s] && constVal_[s] == -1.0; }
             [[nodiscard]] bool IsBoundedZeroPair(size_t a, size_t b) const { return IsZero(a) && isBoundedFinite_[b]; }
 
+            [[nodiscard]] size_t NegOperand(size_t s) const {
+                if (s < out_.Inputs())
+                    return NO_OPERAND;
+                const auto& node = out_.nodes_[s - out_.Inputs()];
+                return node.op_ == Op_::NEG ? node.left_ : NO_OPERAND;
+            }
+
             size_t EmitNeg(size_t s) { return EmitNode(Op_::NEG, s, NO_OPERAND, NO_OPERAND, isActive_[s], isBoundedFinite_[s]); }
 
             size_t TryFold(Op_ op, size_t l, size_t r, bool unary) {
@@ -1391,6 +1398,17 @@ namespace Dal::AAD::Jit {
                 return std::isfinite(folded) ? PushConst(folded) : NO_OPERAND;
             }
 
+            size_t TrySimplifyAddSubNeg(Op_ op, size_t l, size_t r) {
+                if (const size_t nr = NegOperand(r); nr != NO_OPERAND) {
+                    const Op_ flipped = op == Op_::ADD ? Op_::SUB : Op_::ADD;
+                    return EmitNode(flipped, l, nr, NO_OPERAND, isActive_[l] || isActive_[nr], false);
+                }
+                if (op == Op_::ADD)
+                    if (const size_t nl = NegOperand(l); nl != NO_OPERAND)
+                        return EmitNode(Op_::SUB, r, nl, NO_OPERAND, isActive_[r] || isActive_[nl], false);
+                return NO_OPERAND;
+            }
+
             size_t TrySimplifyAddSub(Op_ op, size_t l, size_t r) {
                 if (op == Op_::ADD && IsZero(l))
                     return r;
@@ -1398,10 +1416,47 @@ namespace Dal::AAD::Jit {
                     return l;
                 if (op == Op_::SUB && IsZero(l))
                     return EmitNeg(r);
-                return NO_OPERAND;
+                return TrySimplifyAddSubNeg(op, l, r);
             }
 
-            size_t TrySimplifyMul(size_t l, size_t r) {
+            bool ExtractMulConstFactor(size_t x, size_t* base, size_t* innerC) const {
+                if (x < out_.Inputs())
+                    return false;
+                const auto& inner = out_.nodes_[x - out_.Inputs()];
+                if (inner.op_ != Op_::MUL || isConst_[inner.left_] == isConst_[inner.right_])
+                    return false;
+                *base = isConst_[inner.left_] ? inner.right_ : inner.left_;
+                *innerC = isConst_[inner.left_] ? inner.left_ : inner.right_;
+                return true;
+            }
+
+            size_t TrySimplifyMulConstChain(size_t x, size_t cSlot) {
+                size_t base = 0, innerC = 0;
+                if (!isConst_[cSlot] || !ExtractMulConstFactor(x, &base, &innerC))
+                    return NO_OPERAND;
+                const double prod = constVal_[innerC] * constVal_[cSlot];
+                if (!std::isfinite(prod) || std::abs(prod) < std::numeric_limits<double>::min())
+                    return NO_OPERAND;
+                return EmitNode(Op_::MUL, base, PushConst(prod), NO_OPERAND, isActive_[base], false);
+            }
+
+            size_t TryMulNegConst(size_t negArg, size_t cSlot) {
+                if (negArg == NO_OPERAND || !isConst_[cSlot] || !std::isfinite(-constVal_[cSlot]))
+                    return NO_OPERAND;
+                return EmitNode(Op_::MUL, negArg, PushConst(-constVal_[cSlot]), NO_OPERAND, isActive_[negArg], false);
+            }
+
+            size_t TrySimplifyMulNeg(size_t l, size_t r) {
+                const size_t nl = NegOperand(l);
+                const size_t nr = NegOperand(r);
+                if (nl != NO_OPERAND && nr != NO_OPERAND)
+                    return EmitNode(Op_::MUL, nl, nr, NO_OPERAND, isActive_[nl] || isActive_[nr], false);
+                if (const size_t res = TryMulNegConst(nl, r); res != NO_OPERAND)
+                    return res;
+                return TryMulNegConst(nr, l);
+            }
+
+            size_t TrySimplifyMulIdentity(size_t l, size_t r) {
                 if (IsOne(l))
                     return r;
                 if (IsOne(r))
@@ -1410,9 +1465,19 @@ namespace Dal::AAD::Jit {
                     return EmitNeg(r);
                 if (IsNegOne(r))
                     return EmitNeg(l);
-                if (IsBoundedZeroPair(l, r) || IsBoundedZeroPair(r, l))
-                    return PushConst(0.0);
-                return NO_OPERAND;
+                return (IsBoundedZeroPair(l, r) || IsBoundedZeroPair(r, l)) ? PushConst(0.0) : NO_OPERAND;
+            }
+
+            size_t TrySimplifyMul(size_t l, size_t r, bool allowReassoc) {
+                if (const size_t id = TrySimplifyMulIdentity(l, r); id != NO_OPERAND)
+                    return id;
+                if (const size_t neg = TrySimplifyMulNeg(l, r); neg != NO_OPERAND)
+                    return neg;
+                if (!allowReassoc)
+                    return NO_OPERAND;
+                if (const size_t chain = TrySimplifyMulConstChain(l, r); chain != NO_OPERAND)
+                    return chain;
+                return TrySimplifyMulConstChain(r, l);
             }
 
             size_t TryConstReciprocal(size_t l, size_t r) {
@@ -1429,6 +1494,10 @@ namespace Dal::AAD::Jit {
             size_t TrySimplifyDiv(size_t l, size_t r) {
                 if (IsOne(r))
                     return l;
+                const size_t nl = NegOperand(l);
+                const size_t nr = NegOperand(r);
+                if (nl != NO_OPERAND && nr != NO_OPERAND)
+                    return EmitNode(Op_::DIV, nl, nr, NO_OPERAND, isActive_[nl] || isActive_[nr], false);
                 const size_t scaled = TryConstReciprocal(l, r);
                 if (scaled != NO_OPERAND)
                     return scaled;
@@ -1447,18 +1516,28 @@ namespace Dal::AAD::Jit {
                 return EmitNode(Op_::DIV, one, denom, NO_OPERAND, isActive_[denom], false);
             }
 
+            size_t TrySimplifyPowHigh(size_t l, double p, bool active) {
+                if (p != 5.0 && p != 6.0 && p != 8.0)
+                    return NO_OPERAND;
+                const size_t sq = EmitNode(Op_::MUL, l, l, NO_OPERAND, active, false);
+                const size_t q4 = EmitNode(Op_::MUL, sq, sq, NO_OPERAND, active, false);
+                if (p == 5.0)
+                    return EmitNode(Op_::MUL, q4, l, NO_OPERAND, active, false);
+                return p == 6.0 ? EmitNode(Op_::MUL, q4, sq, NO_OPERAND, active, false)
+                                : EmitNode(Op_::MUL, q4, q4, NO_OPERAND, active, false);
+            }
+
             size_t TrySimplifyPowSquareChain(size_t l, double p) {
+                const bool active = isActive_[l];
                 if (p == 2.0)
-                    return EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false);
-                if (p == 3.0) {
-                    const size_t sq = EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false);
-                    return EmitNode(Op_::MUL, sq, l, NO_OPERAND, isActive_[l], false);
-                }
+                    return EmitNode(Op_::MUL, l, l, NO_OPERAND, active, false);
+                if (p == 3.0)
+                    return EmitNode(Op_::MUL, EmitNode(Op_::MUL, l, l, NO_OPERAND, active, false), l, NO_OPERAND, active, false);
                 if (p == 4.0) {
-                    const size_t sq = EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false);
-                    return EmitNode(Op_::MUL, sq, sq, NO_OPERAND, isActive_[l], false);
+                    const size_t sq = EmitNode(Op_::MUL, l, l, NO_OPERAND, active, false);
+                    return EmitNode(Op_::MUL, sq, sq, NO_OPERAND, active, false);
                 }
-                return NO_OPERAND;
+                return TrySimplifyPowHigh(l, p, active);
             }
 
             size_t TrySimplifyPowPos(size_t l, double p) {
@@ -1466,7 +1545,21 @@ namespace Dal::AAD::Jit {
                     return PushConst(1.0);
                 if (p == 0.5)
                     return EmitNode(Op_::SQRT, l, NO_OPERAND, NO_OPERAND, isActive_[l], false);
+                if (p == 1.5) {
+                    const size_t rt = EmitNode(Op_::SQRT, l, NO_OPERAND, NO_OPERAND, isActive_[l], false);
+                    return EmitNode(Op_::MUL, l, rt, NO_OPERAND, isActive_[l], false);
+                }
                 return TrySimplifyPowSquareChain(l, p);
+            }
+
+            size_t TrySimplifyPowNeg(size_t l, double p) {
+                if (p == -1.0)
+                    return EmitReciprocal(l);
+                if (p == -0.5)
+                    return EmitReciprocal(EmitNode(Op_::SQRT, l, NO_OPERAND, NO_OPERAND, isActive_[l], false));
+                if (p == -2.0 || p == -3.0 || p == -4.0)
+                    return EmitReciprocal(TrySimplifyPowSquareChain(l, -p));
+                return NO_OPERAND;
             }
 
             size_t TrySimplifyPow(size_t l, size_t r) {
@@ -1477,13 +1570,7 @@ namespace Dal::AAD::Jit {
                 const double p = constVal_[r];
                 if (const size_t pos = TrySimplifyPowPos(l, p); pos != NO_OPERAND)
                     return pos;
-                if (p == -1.0)
-                    return EmitReciprocal(l);
-                if (p == -0.5)
-                    return EmitReciprocal(EmitNode(Op_::SQRT, l, NO_OPERAND, NO_OPERAND, isActive_[l], false));
-                if (p == -2.0)
-                    return EmitReciprocal(EmitNode(Op_::MUL, l, l, NO_OPERAND, isActive_[l], false));
-                return NO_OPERAND;
+                return TrySimplifyPowNeg(l, p);
             }
 
             size_t TrySimplifyUnary(Op_ op, size_t l) {
@@ -1499,18 +1586,23 @@ namespace Dal::AAD::Jit {
                 return NO_OPERAND;
             }
 
+            size_t TrySimplifyDivOrPow(size_t i, Op_ op, size_t l, size_t r) {
+                if (compared_.Contains(i))
+                    return NO_OPERAND;
+                // Multiplication by a rounded reciprocal or product chain can differ by an ulp at branch boundaries.
+                if (op == Op_::DIV)
+                    return TrySimplifyDiv(l, r);
+                return op == Op_::POW ? TrySimplifyPow(l, r) : NO_OPERAND;
+            }
+
             size_t TrySimplifyAlgebraic(size_t i, Op_ op, size_t l, size_t r) {
+                if (IsExtremumOp(op) && l == r)
+                    return l;
                 if (op == Op_::ADD || op == Op_::SUB)
                     return TrySimplifyAddSub(op, l, r);
                 if (op == Op_::MUL)
-                    return TrySimplifyMul(l, r);
-                // Multiplication by a rounded reciprocal need not round like division.
-                if (op == Op_::DIV && !compared_.Contains(i))
-                    return TrySimplifyDiv(l, r);
-                // Even a short product chain can differ from std::pow by an ulp at a branch boundary.
-                if (op == Op_::POW && !compared_.Contains(i))
-                    return TrySimplifyPow(l, r);
-                return NO_OPERAND;
+                    return TrySimplifyMul(l, r, !compared_.Contains(i));
+                return TrySimplifyDivOrPow(i, op, l, r);
             }
 
             void MarkBoundedInput(Slot_ rawSlot, size_t mapped) {
@@ -2745,6 +2837,11 @@ namespace Dal::AAD::Jit {
             const std::vector<size_t>* activeRevInvs_ = nullptr;
             Xbyak::Label forwardSubLabel_;
             Xbyak::Label reverseSubLabel_;
+            Xbyak::Label marketRevSubLabel_;
+            std::vector<Slot_> frontierMarket_;
+            std::vector<Slot_> marketAdjSlot_;
+            size_t marketAdjBase_ = 0;
+            bool hoistMarketRev_ = false;
             bool hasPrepare_ = false;
             size_t runOffset_ = 0;
             size_t batchOffset_ = 0;
@@ -2758,14 +2855,18 @@ namespace Dal::AAD::Jit {
             Xbyak::Label laneOffsetsLabel_;
 
             struct Scratch_ {
+                enum class RevScope_ : std::uint8_t { ALL, PATH_ONLY, MARKET_ONLY };
                 // Regs 0..2 hold source and temporaries; regs 3..NUM_VREGS-1 hold live adjoints (preserved across math stubs).
                 static constexpr Slot_ REGISTERS = REV_REGS;
-                std::vector<Slot_> addresses_, freeRegs_, freeMem_, plannedReg_;
+                std::vector<Slot_> addresses_, freeRegs_, freeMem_, plannedReg_, passTarget_;
+                std::vector<bool> inV0_;
                 std::array<bool, REGISTERS> inUse_{};
                 Slot_ count_ = 0;
                 Slot_ fixedSlots_ = 0;
                 Slot_ peakCount_ = 0;
                 Slot_ regLimit_ = REGISTERS;
+                RevScope_ scope_ = RevScope_::ALL;
+                const std::vector<Slot_>* prebound_ = nullptr;
                 bool usePlanned_ = false;
                 size_t spills_ = 0;
                 size_t plannedSpills_ = 0;
@@ -2775,30 +2876,63 @@ namespace Dal::AAD::Jit {
                          bool accumulateInputs,
                          const Primals_* plan = nullptr,
                          Slot_ regLimit = REGISTERS,
-                         bool planLoops = false)
-                    : addresses_(g.Slots(), NO_SLOT), count_(static_cast<Slot_>(g.active_ + 1)), fixedSlots_(static_cast<Slot_>(g.active_ + 1)),
-                      peakCount_(static_cast<Slot_>(g.active_ + 1)), regLimit_(regLimit) {
+                         bool planLoops = false,
+                         bool allowV0Pass = false,
+                         RevScope_ scope = RevScope_::ALL,
+                         const std::vector<Slot_>* prebound = nullptr,
+                         size_t extraFixed = 0)
+                    : addresses_(g.Slots(), NO_SLOT), count_(static_cast<Slot_>(g.active_ + 1 + extraFixed)),
+                      fixedSlots_(static_cast<Slot_>(g.active_ + 1 + extraFixed)), peakCount_(static_cast<Slot_>(g.active_ + 1 + extraFixed)),
+                      regLimit_(regLimit), scope_(scope), prebound_(prebound) {
                     if (accumulateInputs)
                         for (size_t i = 0; i < g.active_; ++i)
                             addresses_[i] = static_cast<Slot_>(REGISTERS + i);
                     addresses_[g.root_] = static_cast<Slot_>(REGISTERS + seed);
+                    ApplyPrebound();
                     InitFree();
                     if (plan && (planLoops || g.loopCalls_.empty()))
-                        PlanReverseRegs(g, *plan, true);
+                        PlanReverseRegs(g, *plan, true, allowV0Pass && g.loopCalls_.empty());
                 }
 
-                static Scratch_ Multi(const Graph_& g, const Primals_* plan = nullptr, Slot_ regLimit = REGISTERS) {
+                static Scratch_ Multi(const Graph_& g,
+                                      const Primals_* plan = nullptr,
+                                      Slot_ regLimit = REGISTERS,
+                                      bool allowV0Pass = false,
+                                      RevScope_ scope = RevScope_::ALL,
+                                      const std::vector<Slot_>* prebound = nullptr,
+                                      size_t extraFixed = 0) {
                     Scratch_ s;
                     s.addresses_.assign(g.Slots(), NO_SLOT);
-                    s.count_ = static_cast<Slot_>(g.active_ + g.OutputCount());
+                    s.count_ = static_cast<Slot_>(g.active_ + g.OutputCount() + extraFixed);
                     s.fixedSlots_ = s.count_;
                     s.peakCount_ = s.count_;
                     s.regLimit_ = regLimit;
+                    s.scope_ = scope;
+                    s.prebound_ = prebound;
+                    for (size_t i = 0; i < g.active_; ++i)
+                        s.addresses_[i] = static_cast<Slot_>(REGISTERS + i);
+                    s.ApplyPrebound();
+                    s.InitFree();
+                    if (plan && g.loopCalls_.empty())
+                        s.PlanReverseRegs(g, *plan, false, allowV0Pass);
+                    return s;
+                }
+
+                static Scratch_ Market(const Graph_& g,
+                                       const Primals_& plan,
+                                       size_t fixedSlots,
+                                       const std::vector<Slot_>& frontierMarket) {
+                    Scratch_ s;
+                    s.addresses_.assign(g.Slots(), NO_SLOT);
+                    s.count_ = static_cast<Slot_>(fixedSlots);
+                    s.fixedSlots_ = s.count_;
+                    s.peakCount_ = s.count_;
+                    s.regLimit_ = REGISTERS;
+                    s.scope_ = RevScope_::MARKET_ONLY;
                     for (size_t i = 0; i < g.active_; ++i)
                         s.addresses_[i] = static_cast<Slot_>(REGISTERS + i);
                     s.InitFree();
-                    if (plan && g.loopCalls_.empty())
-                        s.PlanReverseRegs(g, *plan, false);
+                    s.PlanMarketRegs(g, plan, frontierMarket);
                     return s;
                 }
 
@@ -2833,6 +2967,26 @@ namespace Dal::AAD::Jit {
 
             private:
                 Scratch_() = default;
+
+                void ApplyPrebound() {
+                    if (!prebound_)
+                        return;
+                    for (size_t s = 0; s < prebound_->size(); ++s)
+                        if ((*prebound_)[s] != NO_SLOT)
+                            addresses_[s] = (*prebound_)[s];
+                }
+
+                [[nodiscard]] bool InScope(size_t i, const Primals_& plan) const {
+                    if (!plan.use_[i].reverse_)
+                        return false;
+                    if (scope_ == RevScope_::PATH_ONLY)
+                        return plan.Varies(static_cast<Slot_>(i));
+                    if (scope_ == RevScope_::MARKET_ONLY)
+                        return plan.MarketValue(static_cast<Slot_>(i));
+                    return true;
+                }
+
+                [[nodiscard]] bool IsPrebound(Slot_ s) const { return prebound_ && (*prebound_)[s] != NO_SLOT; }
 
                 void InitFree() {
                     freeRegs_.reserve(regLimit_);
@@ -2910,15 +3064,25 @@ namespace Dal::AAD::Jit {
                     }
                 }
 
-                static size_t PickFarthestRevVictim(const std::vector<Slot_>& activeRegs) {
+                static bool BetterRevEvictVictim(Slot_ cur, Slot_ prev, Slot_ now, const std::vector<std::uint16_t>& remUses) {
+                    const std::uint64_t lhs = static_cast<std::uint64_t>(remUses[cur]) * static_cast<std::uint64_t>(now - prev);
+                    const std::uint64_t rhs = static_cast<std::uint64_t>(remUses[prev]) * static_cast<std::uint64_t>(now - cur);
+                    return lhs < rhs || (lhs == rhs && cur < prev);
+                }
+
+                static size_t PickRevVictim(const std::vector<Slot_>& activeRegs, Slot_ now, const std::vector<std::uint16_t>& remUses) {
                     size_t best = 0;
                     for (size_t k = 1; k < activeRegs.size(); ++k)
-                        if (activeRegs[k] < activeRegs[best])
+                        if (BetterRevEvictVictim(activeRegs[k], activeRegs[best], now, remUses))
                             best = k;
                     return best;
                 }
 
-                void AssignPlannedRevReg(Slot_ s, std::vector<Slot_>* activeRegs, std::vector<Slot_>* freeRegs) {
+                void AssignPlannedRevReg(Slot_ s,
+                                         Slot_ now,
+                                         const std::vector<std::uint16_t>& remUses,
+                                         std::vector<Slot_>* activeRegs,
+                                         std::vector<Slot_>* freeRegs) {
                     if (!freeRegs->empty()) {
                         plannedReg_[s] = freeRegs->back();
                         freeRegs->pop_back();
@@ -2928,9 +3092,9 @@ namespace Dal::AAD::Jit {
                     ++plannedSpills_;
                     if (activeRegs->empty())
                         return;
-                    const size_t idx = PickFarthestRevVictim(*activeRegs);
+                    const size_t idx = PickRevVictim(*activeRegs, now, remUses);
                     const Slot_ victim = (*activeRegs)[idx];
-                    if (victim >= s)
+                    if (!BetterRevEvictVictim(victim, s, now, remUses))
                         return;
                     plannedReg_[s] = plannedReg_[victim];
                     plannedReg_[victim] = NO_SLOT;
@@ -2945,58 +3109,187 @@ namespace Dal::AAD::Jit {
                     return s;
                 }
 
+                [[nodiscard]] bool IsPassedInV0(Slot_ s) const { return !inV0_.empty() && inV0_[s]; }
+
+                [[nodiscard]] bool NeedsSimSpill(
+                    Slot_ s, size_t first, size_t i, const std::vector<Slot_>& birth, const std::vector<Slot_>& simSlot) const {
+                    return s >= first && !IsPassedInV0(s) && !IsPrebound(s) && birth[s] == i && plannedReg_[s] == NO_SLOT && simSlot[s] == NO_SLOT;
+                }
+
                 void SimulateSpillPeak(const Graph_& g, const Primals_& plan, const std::vector<Slot_>& birth) {
                     const size_t first = g.Inputs();
                     Slot_ simCount = fixedSlots_;
                     std::vector<Slot_> simFree;
                     std::vector<Slot_> simSlot(g.Slots(), NO_SLOT);
                     for (size_t i = g.Slots(); i-- > first;) {
-                        if (!plan.use_[i].reverse_)
+                        if (!InScope(i, plan))
                             continue;
                         if (simSlot[i] != NO_SLOT)
                             simFree.push_back(simSlot[i]);
                         VisitReverseOperands(g, g.nodes_[i - first], plan, [&](Slot_ s) {
-                            if (s >= first && birth[s] == i && plannedReg_[s] == NO_SLOT && simSlot[s] == NO_SLOT)
+                            if (NeedsSimSpill(s, first, i, birth, simSlot))
                                 simSlot[s] = AllocSimSpill(&simCount, &simFree);
                         });
                     }
                     peakCount_ = simCount;
                 }
 
-                static std::vector<Slot_> ComputeReverseBirths(const Graph_& g, const Primals_& plan, bool singleRoot) {
-                    const size_t first = g.Inputs();
-                    const size_t slots = g.Slots();
-                    std::vector<Slot_> birth(slots, 0);
-                    for (size_t i = slots; i-- > first;) {
-                        if (!plan.use_[i].reverse_)
-                            continue;
-                        VisitReverseOperands(g, g.nodes_[i - first], plan, [&](Slot_ s) {
-                            if (s >= first && (!singleRoot || s != g.root_) && birth[s] == 0)
-                                birth[s] = static_cast<Slot_>(i);
-                        });
-                    }
-                    return birth;
+                static bool IsV0PassableOp(const Node_& node, const Primals_& plan) {
+                    const Op_ op = node.op_;
+                    if (op == Op_::LOOP || op == Op_::LOOP_OUT || op == Op_::LOOKUP2D || op == Op_::SELECT || op == Op_::POW)
+                        return false;
+                    if (op == Op_::DIV || IsExtremumOp(op))
+                        return plan.Active(node.left_) != plan.Active(node.right_);
+                    return true;
                 }
 
-                void PlanReverseRegs(const Graph_& g, const Primals_& plan, bool singleRoot) {
+                static std::vector<bool> BuildSeededMask(const Graph_& g, bool singleRoot) {
+                    std::vector<bool> seeded(g.Slots(), false);
+                    if (singleRoot) {
+                        seeded[g.root_] = true;
+                        return seeded;
+                    }
+                    for (size_t k = 0; k < g.OutputCount(); ++k)
+                        seeded[g.OutputAt(k)] = true;
+                    return seeded;
+                }
+
+                static void BumpRevUse(Slot_ s, size_t first, std::vector<std::uint16_t>* revUses) {
+                    if (s >= first && (*revUses)[s] < std::numeric_limits<std::uint16_t>::max())
+                        ++(*revUses)[s];
+                }
+
+                static bool IsSelfBinaryRevNode(const Node_& node, size_t first, const Primals_& plan) {
+                    const Op_ op = node.op_;
+                    if (op == Op_::LOOP || op == Op_::LOOP_OUT || op == Op_::SELECT || op == Op_::LOOKUP2D)
+                        return false;
+                    return node.right_ == node.left_ && node.left_ >= first && plan.Active(node.left_);
+                }
+
+                void RecordReverseOperand(Slot_ s,
+                                          size_t i,
+                                          size_t first,
+                                          bool singleRoot,
+                                          Slot_ root,
+                                          std::vector<Slot_>* birth,
+                                          std::vector<std::uint16_t>* revUses) const {
+                    if (IsPrebound(s))
+                        return;
+                    if (s >= first && (!singleRoot || s != root) && (*birth)[s] == 0)
+                        (*birth)[s] = static_cast<Slot_>(i);
+                    BumpRevUse(s, first, revUses);
+                }
+
+                void ComputeReverseStats(const Graph_& g,
+                                         const Primals_& plan,
+                                         bool singleRoot,
+                                         std::vector<Slot_>* birth,
+                                         std::vector<std::uint16_t>* revUses) const {
                     const size_t first = g.Inputs();
                     const size_t slots = g.Slots();
-                    const auto birth = ComputeReverseBirths(g, plan, singleRoot);
+                    birth->assign(slots, 0);
+                    revUses->assign(slots, 0);
+                    for (size_t i = slots; i-- > first;) {
+                        if (!InScope(i, plan))
+                            continue;
+                        const auto& node = g.nodes_[i - first];
+                        VisitReverseOperands(g, node, plan, [&](Slot_ s) { RecordReverseOperand(s, i, first, singleRoot, g.root_, birth, revUses); });
+                        if (IsSelfBinaryRevNode(node, first, plan) && !IsPrebound(node.left_))
+                            BumpRevUse(node.left_, first, revUses);
+                    }
+                }
+
+                static bool CanPassV0ToPrev(Slot_ nxt,
+                                            size_t i,
+                                            const Node_& node,
+                                            const Primals_& plan,
+                                            const std::vector<bool>& seeded,
+                                            const std::vector<Slot_>& birth,
+                                            const std::vector<std::uint16_t>& revUses) {
+                    if (nxt == NO_SLOT || seeded[nxt] || birth[nxt] != i || revUses[nxt] != 1)
+                        return false;
+                    return IsV0PassableOp(node, plan) && (node.left_ == nxt || node.right_ == nxt);
+                }
+
+                void ComputeV0PassChain(const Graph_& g,
+                                        const Primals_& plan,
+                                        const std::vector<bool>& seeded,
+                                        const std::vector<Slot_>& birth,
+                                        const std::vector<std::uint16_t>& revUses) {
+                    const size_t first = g.Inputs();
+                    const size_t slots = g.Slots();
+                    inV0_.assign(slots, false);
+                    passTarget_.assign(slots, NO_SLOT);
+                    Slot_ prevActive = NO_SLOT;
+                    for (size_t i = first; i < slots; ++i) {
+                        if (!InScope(i, plan))
+                            continue;
+                        const Slot_ nxt = prevActive;
+                        prevActive = static_cast<Slot_>(i);
+                        if (CanPassV0ToPrev(nxt, i, g.nodes_[i - first], plan, seeded, birth, revUses)) {
+                            passTarget_[i] = nxt;
+                            inV0_[nxt] = true;
+                        }
+                    }
+                }
+
+                static std::vector<std::uint16_t> InitRemUses(size_t first, size_t slots, const std::vector<std::uint16_t>& revUses) {
+                    std::vector<std::uint16_t> remUses(slots, 0);
+                    for (size_t s = first; s < slots; ++s)
+                        remUses[s] = static_cast<std::uint16_t>(std::min<size_t>(revUses[s] + 1U, std::numeric_limits<std::uint16_t>::max()));
+                    return remUses;
+                }
+
+                void PlanReverseStep(size_t i,
+                                     size_t first,
+                                     const Graph_& g,
+                                     const Primals_& plan,
+                                     const std::vector<Slot_>& birth,
+                                     std::vector<std::uint16_t>* remUses,
+                                     std::vector<Slot_>* activeRegs,
+                                     std::vector<Slot_>* freeRegs) {
+                    ExpireRevReg(static_cast<Slot_>(i), plannedReg_, activeRegs, freeRegs);
+                    VisitReverseOperands(g, g.nodes_[i - first], plan, [&](Slot_ s) {
+                        if (s >= first && !IsPassedInV0(s) && !IsPrebound(s) && birth[s] == i)
+                            AssignPlannedRevReg(s, static_cast<Slot_>(i), *remUses, activeRegs, freeRegs);
+                        if (s >= first && (*remUses)[s] > 1)
+                            --(*remUses)[s];
+                    });
+                }
+
+                void FinishPlannedRegs(const Graph_& g,
+                                       const Primals_& plan,
+                                       const std::vector<bool>& seeded,
+                                       bool singleRoot,
+                                       bool allowV0Pass) {
+                    const size_t first = g.Inputs();
+                    const size_t slots = g.Slots();
+                    std::vector<Slot_> birth;
+                    std::vector<std::uint16_t> revUses;
+                    ComputeReverseStats(g, plan, singleRoot, &birth, &revUses);
+                    if (allowV0Pass)
+                        ComputeV0PassChain(g, plan, seeded, birth, revUses);
+                    auto remUses = InitRemUses(first, slots, revUses);
                     plannedReg_.assign(slots, NO_SLOT);
                     std::vector<Slot_> activeRegs;
                     activeRegs.reserve(regLimit_);
                     std::vector<Slot_> freeRegs = freeRegs_;
-                    for (size_t i = slots; i-- > first;) {
-                        if (!plan.use_[i].reverse_)
-                            continue;
-                        ExpireRevReg(static_cast<Slot_>(i), plannedReg_, &activeRegs, &freeRegs);
-                        VisitReverseOperands(g, g.nodes_[i - first], plan, [&](Slot_ s) {
-                            if (s >= first && birth[s] == i)
-                                AssignPlannedRevReg(s, &activeRegs, &freeRegs);
-                        });
-                    }
+                    for (size_t i = slots; i-- > first;)
+                        if (InScope(i, plan))
+                            PlanReverseStep(i, first, g, plan, birth, &remUses, &activeRegs, &freeRegs);
                     usePlanned_ = true;
                     SimulateSpillPeak(g, plan, birth);
+                }
+
+                void PlanReverseRegs(const Graph_& g, const Primals_& plan, bool singleRoot, bool allowV0Pass) {
+                    FinishPlannedRegs(g, plan, BuildSeededMask(g, singleRoot), singleRoot, allowV0Pass);
+                }
+
+                void PlanMarketRegs(const Graph_& g, const Primals_& plan, const std::vector<Slot_>& frontierMarket) {
+                    std::vector<bool> seeded(g.Slots(), false);
+                    for (const Slot_ m : frontierMarket)
+                        seeded[m] = true;
+                    FinishPlannedRegs(g, plan, seeded, false, true);
                 }
             };
 
@@ -4085,6 +4378,12 @@ namespace Dal::AAD::Jit {
 
             bool TryFastReverseFmaSpecial(
                 size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Slot_ address) {
+                if (node.op_ == Op_::SQRT) {
+                    vbroadcastsd(V(2), ptr[rip + ConstLabel(0.5)]);
+                    vdivpd(V(2), V(2), NodePrimalAddress(plan.address_[output]));
+                    EmitFmaAccumulate(address, V(0), V(2), false);
+                    return true;
+                }
                 if (node.op_ == Op_::NCDF) {
                     LoadPrimal(V(2), node.left_, graph, plan, streamNormals);
                     CallReverseUnaryStub(Op_::NPDF, V(2), V(2));
@@ -4434,7 +4733,36 @@ namespace Dal::AAD::Jit {
                 return false;
             }
 
+            void EmitPartialToV0(
+                size_t output, const Node_& node, const Graph_& g, const Primals_& plan, bool right, bool streamNormals) {
+                if (IsAdditiveReverse(node.op_, right))
+                    return;
+                if (node.op_ == Op_::NEG || (node.op_ == Op_::SUB && right)) {
+                    vxorpd(V(1), V(1), V(1));
+                    vsubpd(V(0), V(1), V(0));
+                    return;
+                }
+                if (node.op_ == Op_::EXP) {
+                    vmulpd(V(0), V(0), NodePrimalAddress(plan.address_[output]));
+                    return;
+                }
+                if (node.op_ == Op_::MUL) {
+                    PartialMul(node, g, plan, right, streamNormals, V(0));
+                    return;
+                }
+                Partial(output, node, g, plan, right, streamNormals, V(1));
+                vmovapd(V(0), V(1));
+            }
+
             void ReverseNode(size_t output, const Node_& node, const Graph_& graph, const Primals_& plan, bool streamNormals, Scratch_* scratch) {
+                if (!scratch->passTarget_.empty() && scratch->passTarget_[output] != NO_SLOT) {
+                    const bool passRight = node.right_ == scratch->passTarget_[output];
+                    const Slot_ other = passRight ? node.left_ : node.right_;
+                    if (other != NO_OPERAND)
+                        ReverseOperand(output, node, graph, plan, !passRight, streamNormals, scratch);
+                    EmitPartialToV0(output, node, graph, plan, passRight, streamNormals);
+                    return;
+                }
                 if (TryReverseSpecial(output, node, graph, plan, streamNormals, scratch))
                     return;
                 ReverseOperand(output, node, graph, plan, false, streamNormals, scratch);
@@ -4446,17 +4774,21 @@ namespace Dal::AAD::Jit {
                     ReverseLoop(node, graph, plan, true, scratch);
                     return;
                 }
-                const auto source = scratch->addresses_[output];
-                if (source < Scratch_::REGISTERS)
-                    vmovapd(V(0), Register(source));
-                else
-                    vmovapd(V(0), AdjointSlot(source));
-                if (output != graph.root_)
-                    scratch->Release(source);
+                if (scratch->inV0_.empty() || !scratch->inV0_[output]) {
+                    const auto source = scratch->addresses_[output];
+                    if (source < Scratch_::REGISTERS)
+                        vmovapd(V(0), Register(source));
+                    else
+                        vmovapd(V(0), AdjointSlot(source));
+                    if (output != graph.root_)
+                        scratch->Release(source);
+                }
                 ReverseNode(output, node, graph, plan, true, scratch);
             }
 
             void LoadMultiReverseSource(size_t i, const Graph_& graph, const std::vector<size_t>& seeds, Scratch_* scratch) {
+                if (!scratch->inV0_.empty() && scratch->inV0_[i])
+                    return;
                 const Slot_ source = scratch->addresses_[i];
                 if (source != NO_SLOT) {
                     if (source < Scratch_::REGISTERS)
@@ -4474,12 +4806,28 @@ namespace Dal::AAD::Jit {
                     vaddpd(V(0), V(0), SeedAddress(seeds[idx]));
             }
 
-            void EmitMultiReverse(const Graph_& graph, const Primals_& plan, bool streamNormals, size_t* maxAdjPacks = nullptr) {
-                const size_t first = graph.Inputs();
-                const size_t slots = graph.Slots();
-                const size_t outCount = graph.OutputCount();
-                std::vector<std::vector<size_t>> seedsAt(slots);
-                for (size_t k = 0; k < outCount; ++k) {
+            [[nodiscard]] bool ShouldSkipReverseNode(size_t i, const Primals_& plan, bool skipMarket) const {
+                return !plan.use_[i].reverse_ || (skipMarket && plan.MarketValue(static_cast<Slot_>(i)));
+            }
+
+            Scratch_ MakeSingleReverseScratch(
+                const Graph_& graph, size_t seed, const Primals_& plan, Slot_ regLimit, bool planLoops, bool allowV0Pass) const {
+                const auto scope = hoistMarketRev_ ? Scratch_::RevScope_::PATH_ONLY : Scratch_::RevScope_::ALL;
+                const auto* prebound = hoistMarketRev_ ? &marketAdjSlot_ : nullptr;
+                const size_t extra = hoistMarketRev_ ? frontierMarket_.size() : 0U;
+                return Scratch_(graph, seed, true, &plan, regLimit, planLoops, allowV0Pass, scope, prebound, extra);
+            }
+
+            Scratch_ MakeMultiReverseScratch(const Graph_& graph, const Primals_& plan, bool skipMarket) const {
+                const auto scope = skipMarket ? Scratch_::RevScope_::PATH_ONLY : Scratch_::RevScope_::ALL;
+                const auto* prebound = skipMarket ? &marketAdjSlot_ : nullptr;
+                const size_t extra = skipMarket ? frontierMarket_.size() : 0U;
+                return Scratch_::Multi(graph, &plan, Scratch_::REGISTERS, true, scope, prebound, extra);
+            }
+
+            std::vector<std::vector<size_t>> CollectMultiOutputSeeds(const Graph_& graph) {
+                std::vector<std::vector<size_t>> seedsAt(graph.Slots());
+                for (size_t k = 0; k < graph.OutputCount(); ++k) {
                     const size_t s = graph.OutputAt(k);
                     seedsAt[s].push_back(k);
                     if (s < graph.active_) {
@@ -4489,10 +4837,17 @@ namespace Dal::AAD::Jit {
                         vmovapd(adjSlot, V(0));
                     }
                 }
+                return seedsAt;
+            }
+
+            void EmitMultiReverse(
+                const Graph_& graph, const Primals_& plan, bool streamNormals, size_t* maxAdjPacks = nullptr, bool skipMarket = false) {
+                const size_t first = graph.Inputs();
+                const auto seedsAt = CollectMultiOutputSeeds(graph);
                 activeRevInvs_ = nullptr;
-                Scratch_ scratch = Scratch_::Multi(graph, &plan);
-                for (size_t i = slots; i-- > first;) {
-                    if (!plan.use_[i].reverse_)
+                Scratch_ scratch = MakeMultiReverseScratch(graph, plan, skipMarket);
+                for (size_t i = graph.Slots(); i-- > first;) {
+                    if (ShouldSkipReverseNode(i, plan, skipMarket))
                         continue;
                     const auto& node = graph.nodes_[i - first];
                     if (node.op_ == Op_::LOOP) {
@@ -4710,6 +5065,8 @@ namespace Dal::AAD::Jit {
                 release(callParamIndex_);
                 release(loopCarrySeedOffset_);
                 release(loopTapeOffset_);
+                release(frontierMarket_);
+                release(marketAdjSlot_);
                 dualPlan_.reset();
                 dualGuards_ = {};
             }
@@ -4916,17 +5273,15 @@ namespace Dal::AAD::Jit {
                     vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
                     vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
                     vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
-                    if constexpr (!AVX512_)
-                        EmitAllOnes(V(12));
                 }
             }
 
-            void EmitLoopDualGuardChecksAvx512(const CompiledBody_& cb, const Guards_& guards) {
+            void EmitLoopDualGuardChecksAvx512(const CompiledBody_& cb, const Guards_& guards, const Xbyak::Opmask& dstMask) {
                 for (const auto slot : guards.spots_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vandpd(V(0), V(6), V(0));
                     vcmppd(k1, V(0), V(7), _CMP_NLT_UQ);
-                    korb(k5, k5, k1);
+                    korb(dstMask, dstMask, k1);
                 }
                 for (const auto slot : guards.denominators_) {
                     LoadLoopGuardValue(V(0), slot, cb);
@@ -4934,7 +5289,7 @@ namespace Dal::AAD::Jit {
                     vcmppd(k1, V(1), V(7), _CMP_NLT_UQ);
                     vcmppd(k2, V(0), V(8), _CMP_EQ_OQ);
                     korb(k1, k1, k2);
-                    korb(k5, k5, k1);
+                    korb(dstMask, dstMask, k1);
                 }
                 for (const auto slot : guards.degrees_) {
                     LoadLoopGuardValue(V(0), slot, cb);
@@ -4946,16 +5301,16 @@ namespace Dal::AAD::Jit {
                     vcmppd(k2, V(0), V(11), _CMP_EQ_OQ);
                     korb(k1, k1, k2);
                     knotb(k1, k1);
-                    korb(k5, k5, k1);
+                    korb(dstMask, dstMask, k1);
                 }
             }
 
-            void EmitLoopDualGuardChecksAvx2(const CompiledBody_& cb, const Guards_& guards) {
+            void EmitLoopDualGuardChecksAvx2(const CompiledBody_& cb, const Guards_& guards, const VReg& dstMask) {
                 for (const auto slot : guards.spots_) {
                     LoadLoopGuardValue(V(0), slot, cb);
                     vandpd(V(0), V(6), V(0));
                     vcmppd(V(0), V(0), V(7), _CMP_NLT_UQ);
-                    vorpd(V(5), V(5), V(0));
+                    vorpd(dstMask, dstMask, V(0));
                 }
                 for (const auto slot : guards.denominators_) {
                     LoadLoopGuardValue(V(0), slot, cb);
@@ -4963,56 +5318,54 @@ namespace Dal::AAD::Jit {
                     vcmppd(V(1), V(1), V(7), _CMP_NLT_UQ);
                     vcmppd(V(2), V(0), V(8), _CMP_EQ_OQ);
                     vorpd(V(1), V(1), V(2));
-                    vorpd(V(5), V(5), V(1));
+                    vorpd(dstMask, dstMask, V(1));
                 }
                 for (const auto slot : guards.degrees_) {
                     LoadLoopGuardValue(V(0), slot, cb);
-                    vcmppd(V(1), V(0), V(9), _CMP_GE_OQ);
-                    vcmppd(V(2), V(0), V(10), _CMP_LE_OQ);
+                    vcmppd(V(1), V(0), V(9), _CMP_NGE_UQ);
+                    vcmppd(V(2), V(0), V(10), _CMP_NLE_UQ);
+                    vorpd(V(1), V(1), V(2));
+                    vcmppd(V(2), V(0), V(8), _CMP_NEQ_UQ);
                     vandpd(V(1), V(1), V(2));
-                    vcmppd(V(2), V(0), V(8), _CMP_EQ_OQ);
-                    vorpd(V(1), V(1), V(2));
-                    vcmppd(V(2), V(0), V(11), _CMP_EQ_OQ);
-                    vorpd(V(1), V(1), V(2));
-                    vandnpd(V(1), V(1), V(12));
-                    vorpd(V(5), V(5), V(1));
+                    vcmppd(V(2), V(0), V(11), _CMP_NEQ_UQ);
+                    vandpd(V(1), V(1), V(2));
+                    vorpd(dstMask, dstMask, V(1));
                 }
             }
 
             void EmitLoopDualStepGuards(const CompiledBody_& cb, Xbyak::Label* failRetA, Xbyak::Label* failRetB) {
                 EmitLoopGuardConsts(cb.dualGuards_);
-                Xbyak::Label checkB, done;
+                Xbyak::Label done;
                 if constexpr (AVX512_) {
                     kxorb(k5, k5, k5);
                     dual_.SetPackA();
-                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_);
-                    kmovb(eax, k5);
+                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_, k5);
+                    kxorb(k6, k6, k6);
+                    dual_.SetPackB();
+                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_, k6);
+                    korb(k1, k5, k6);
+                    kmovb(eax, k1);
                 } else {
                     vxorpd(V(5), V(5), V(5));
                     dual_.SetPackA();
-                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
-                    vmovmskpd(eax, V(5));
+                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_, V(5));
+                    vxorpd(V(12), V(12), V(12));
+                    dual_.SetPackB();
+                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_, V(12));
+                    vorpd(V(0), V(5), V(12));
+                    vmovmskpd(eax, V(0));
                 }
                 test(eax, eax);
-                jz(checkB, T_NEAR);
+                jz(done);
                 cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
-                jne(*failRetA, T_NEAR);
-                L(checkB);
-                if constexpr (AVX512_) {
-                    kxorb(k5, k5, k5);
-                    dual_.SetPackB();
-                    EmitLoopDualGuardChecksAvx512(cb, cb.dualGuards_);
+                je(done);
+                if constexpr (AVX512_)
                     kmovb(eax, k5);
-                } else {
-                    vxorpd(V(5), V(5), V(5));
-                    dual_.SetPackB();
-                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_);
+                else
                     vmovmskpd(eax, V(5));
-                }
                 test(eax, eax);
-                jz(done, T_NEAR);
-                cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
-                jne(*failRetB, T_NEAR);
+                jnz(*failRetA, T_NEAR);
+                jmp(*failRetB, T_NEAR);
                 L(done);
             }
 
@@ -6711,12 +7064,16 @@ namespace Dal::AAD::Jit {
                 EmitSpaceEpilogue();
             }
 
-            static bool UseSharedLoopReverse(const Graph_& raw, const Graph_& graph) {
-                return !graph.loopCalls_.empty() && (raw.IsMultiOutput() || graph.root_ >= graph.active_);
+            [[nodiscard]] bool UseSharedForwardSub(const Graph_& graph, const Primals_& plan) const {
+                return !graph.loopCalls_.empty() || (!useDualPack_ && plan.path_.size() >= 128);
+            }
+
+            [[nodiscard]] bool UseSharedLoopReverse(const Graph_& raw, const Graph_& graph, const Primals_& plan) const {
+                return UseSharedForwardSub(graph, plan) && (raw.IsMultiOutput() || graph.root_ >= graph.active_);
             }
 
             void EmitForwardPathSub(const Graph_& graph, const Primals_& plan) {
-                if (graph.loopCalls_.empty())
+                if (!UseSharedForwardSub(graph, plan))
                     return;
                 Xbyak::Label subFail;
                 L(forwardSubLabel_);
@@ -6738,13 +7095,60 @@ namespace Dal::AAD::Jit {
                 ret();
             }
 
+            void EmitZeroMarketAdjoints() {
+                if (!hoistMarketRev_)
+                    return;
+                vxorpd(V(0), V(0), V(0));
+                for (size_t idx = 0; idx < frontierMarket_.size(); ++idx)
+                    vmovapd(Address(primalPacks_ + marketAdjBase_ + idx), V(0));
+            }
+
+            void LoadMarketReverseSource(size_t i, Scratch_* scratch) {
+                if (!scratch->inV0_.empty() && scratch->inV0_[i])
+                    return;
+                const Slot_ source = scratch->addresses_[i];
+                const Slot_ frontier = marketAdjSlot_[i];
+                if (source != NO_SLOT) {
+                    if (source < Scratch_::REGISTERS)
+                        vmovapd(V(0), Register(source));
+                    else
+                        vmovapd(V(0), AdjointSlot(source));
+                    scratch->Release(source);
+                    if (frontier != NO_SLOT)
+                        vaddpd(V(0), V(0), AdjointSlot(frontier));
+                    return;
+                }
+                Admit(frontier != NO_SLOT, "Unreachable market reverse node");
+                vmovapd(V(0), AdjointSlot(frontier));
+            }
+
+            void EmitMarketReverseSub(const Graph_& graph, const Primals_& plan) {
+                if (!hoistMarketRev_)
+                    return;
+                L(marketRevSubLabel_);
+                // Caller holds rsp % 16 == 0; call + sub(rsp, 8) preserves 16-byte alignment.
+                sub(rsp, 8);
+                const size_t first = graph.Inputs();
+                Scratch_ scratch = Scratch_::Market(graph, plan, marketAdjBase_ + frontierMarket_.size(), frontierMarket_);
+                for (size_t i = graph.Slots(); i-- > first;) {
+                    if (!plan.use_[i].reverse_ || !plan.MarketValue(static_cast<Slot_>(i)))
+                        continue;
+                    LoadMarketReverseSource(i, &scratch);
+                    ReverseNode(i, graph.nodes_[i - first], graph, plan, false, &scratch);
+                }
+                reverseSpills_ += scratch.spills_;
+                workspacePacks_ = std::max(workspacePacks_, primalPacks_ + scratch.count_);
+                add(rsp, 8);
+                ret();
+            }
+
             void EmitReversePathSub(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
-                if (!UseSharedLoopReverse(raw, graph))
+                if (!UseSharedLoopReverse(raw, graph, plan))
                     return;
                 L(reverseSubLabel_);
                 // Caller holds rsp % 16 == 0; call + sub(rsp, 8) preserves 16-byte alignment.
                 sub(rsp, 8);
-                EmitMultiReverse(graph, plan, true);
+                EmitMultiReverse(graph, plan, true, nullptr, hoistMarketRev_);
                 add(rsp, 8);
                 ret();
             }
@@ -6767,9 +7171,12 @@ namespace Dal::AAD::Jit {
             void EmitReverseEntry(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
                 reverseOffset_ = getSize();
                 endbr64();
-                if (!UseSharedLoopReverse(raw, graph)) {
+                if (!UseSharedLoopReverse(raw, graph, plan)) {
                     EmitSpacePrologue();
-                    EmitMultiReverse(graph, plan, false);
+                    EmitZeroMarketAdjoints();
+                    EmitMultiReverse(graph, plan, false, nullptr, hoistMarketRev_);
+                    if (hoistMarketRev_)
+                        call(marketRevSubLabel_);
                     EmitSpaceEpilogue();
                     return;
                 }
@@ -6789,7 +7196,10 @@ namespace Dal::AAD::Jit {
                 mov(rbx, rdi);
 #endif
                 lea(r12, ptr[rbx + graph.active_ * PACK_BYTES]);
+                EmitZeroMarketAdjoints();
                 call(reverseSubLabel_);
+                if (hoistMarketRev_)
+                    call(marketRevSubLabel_);
 #ifdef _WIN32
                 for (int r = 6; r < 16; ++r)
                     vmovdqu(Xbyak::Xmm(r), ptr[rsp + (r - 6) * 16]);
@@ -6863,7 +7273,7 @@ namespace Dal::AAD::Jit {
                 const auto first = graph.Inputs();
                 const size_t outCount = graph.OutputCount();
                 L(loop);
-                if (!graph.loopCalls_.empty()) {
+                if (UseSharedForwardSub(graph, plan)) {
                     xor_(r11d, r11d);
                     call(forwardSubLabel_);
                 } else {
@@ -7023,11 +7433,14 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitDualAdjointInit(size_t active) {
-                if (active == 0)
+                if (active == 0 && !hoistMarketRev_)
                     return;
                 vxorpd(V(0), V(0), V(0));
                 for (size_t i = 0; i < active; ++i)
                     vmovapd(ptr[rbp + (dualAdjOff_ + i) * PACK_BYTES], V(0));
+                if (hoistMarketRev_)
+                    for (size_t idx = 0; idx < frontierMarket_.size(); ++idx)
+                        vmovapd(ptr[rbp + (dualAdjOff_ + marketAdjBase_ + idx) * PACK_BYTES], V(0));
             }
 
             void EmitDualAdjointFold(size_t active) {
@@ -7035,6 +7448,14 @@ namespace Dal::AAD::Jit {
                     vmovapd(V(0), Address(primalPacks_ + i));
                     vaddpd(V(0), V(0), ptr[rbp + (dualAdjOff_ + i) * PACK_BYTES]);
                     vmovapd(Address(primalPacks_ + i), V(0));
+                }
+                if (hoistMarketRev_) {
+                    for (size_t idx = 0; idx < frontierMarket_.size(); ++idx) {
+                        const size_t slot = marketAdjBase_ + idx;
+                        vmovapd(V(0), Address(primalPacks_ + slot));
+                        vaddpd(V(0), V(0), ptr[rbp + (dualAdjOff_ + slot) * PACK_BYTES]);
+                        vmovapd(Address(primalPacks_ + slot), V(0));
+                    }
                 }
             }
 
@@ -7103,10 +7524,10 @@ namespace Dal::AAD::Jit {
 
             void EmitDualReverse(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
                 const auto first = graph.Inputs();
-                Scratch_ scratchA(graph, raw.Seed(), true, &plan, DUAL_REV_REGS, true);
-                Scratch_ scratchB(graph, raw.Seed(), true, &plan, DUAL_REV_REGS, true);
+                Scratch_ scratchA = MakeSingleReverseScratch(graph, raw.Seed(), plan, DUAL_REV_REGS, true, false);
+                Scratch_ scratchB = MakeSingleReverseScratch(graph, raw.Seed(), plan, DUAL_REV_REGS, true, false);
                 for (size_t i = graph.Slots(); i-- > first;) {
-                    if (!plan.use_[i].reverse_)
+                    if (ShouldSkipReverseNode(i, plan, hoistMarketRev_))
                         continue;
                     const auto& node = graph.nodes_[i - first];
                     if (node.op_ == Op_::LOOP) {
@@ -7210,7 +7631,7 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitBatchForward(const Graph_& graph, const Primals_& plan, Xbyak::Label* batchFail) {
-                if (!graph.loopCalls_.empty()) {
+                if (UseSharedForwardSub(graph, plan)) {
                     mov(r11, r15);
                     call(forwardSubLabel_);
                     test(eax, eax);
@@ -7226,20 +7647,20 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitBatchReverse(const Graph_& raw, const Graph_& graph, const Primals_& plan) {
-                if (UseSharedLoopReverse(raw, graph)) {
+                if (UseSharedLoopReverse(raw, graph, plan)) {
                     call(reverseSubLabel_);
                     return;
                 }
                 if (raw.IsMultiOutput()) {
-                    EmitMultiReverse(graph, plan, true);
+                    EmitMultiReverse(graph, plan, true, nullptr, hoistMarketRev_);
                     return;
                 }
                 const auto first = graph.Inputs();
                 activeRevInvs_ = nullptr;
-                Scratch_ scratch(graph, raw.Seed(), true, &plan);
+                Scratch_ scratch = MakeSingleReverseScratch(graph, raw.Seed(), plan, Scratch_::REGISTERS, false, true);
                 EmitTrivialRootSeed(raw, graph);
                 for (size_t i = graph.Slots(); i-- > first;) {
-                    if (!plan.use_[i].reverse_)
+                    if (ShouldSkipReverseNode(i, plan, hoistMarketRev_))
                         continue;
                     if (graph.nodes_[i - first].op_ != Op_::LOOP)
                         FlushRevInvsIfContains(i, graph, plan, &scratch);
@@ -7306,8 +7727,9 @@ namespace Dal::AAD::Jit {
 
             void EmitFullAadEntries(const Graph_& raw, const Graph_& graph, const Primals_& plan, Xbyak::Label* forwardBatchBody) {
                 EmitReversePathSub(raw, graph, plan);
+                EmitMarketReverseSub(graph, plan);
                 runOffset_ = getSize();
-                Xbyak::Label batchBody, tailStart, batchLoop, batchDone, batchFail;
+                Xbyak::Label batchBody, tailStart, batchLoop, batchDone, batchExit, batchFail;
                 EmitSinglePackEntry(raw, graph, &batchBody);
                 batchOffset_ = getSize();
                 endbr64();
@@ -7315,7 +7737,8 @@ namespace Dal::AAD::Jit {
                 EmitBatchPrologue();
                 xor_(r14d, r14d);
                 test(r13, r13);
-                jz(batchDone, T_NEAR);
+                jz(batchExit, T_NEAR);
+                EmitZeroMarketAdjoints();
                 if (useDualPack_)
                     EmitDualAadLoop(raw, graph, forwardBatchBody, &tailStart, &batchFail);
                 L(tailStart);
@@ -7329,6 +7752,9 @@ namespace Dal::AAD::Jit {
                 cmp(r14, r13);
                 jb(batchLoop, T_NEAR);
                 L(batchDone);
+                if (hoistMarketRev_)
+                    call(marketRevSubLabel_);
+                L(batchExit);
                 xor_(eax, eax);
                 EmitEpilogue();
                 L(batchFail);
@@ -7418,11 +7844,65 @@ namespace Dal::AAD::Jit {
                 return estTape * PACK_BYTES <= maxTapeBytes;
             }
 
+            template <class F_> static void VisitNodeMarketOperands(const Node_& n, const F_& mark) {
+                if (n.op_ == Op_::SELECT) {
+                    mark(n.right_);
+                    mark(n.third_);
+                    return;
+                }
+                mark(n.left_);
+                if (n.op_ != Op_::LOOKUP2D && n.right_ != NO_OPERAND)
+                    mark(n.right_);
+            }
+
+            void MarkFrontierMarketOperands(const Graph_& graph, const Primals_& plan, size_t first, std::vector<bool>* isFrontier) const {
+                const auto mark = [&](Slot_ s) {
+                    if (s >= first && plan.MarketValue(s) && plan.use_[s].reverse_)
+                        (*isFrontier)[s] = true;
+                };
+                for (size_t i = first; i < graph.Slots(); ++i) {
+                    if (!plan.use_[i].reverse_ || !plan.Varies(static_cast<Slot_>(i)))
+                        continue;
+                    VisitNodeMarketOperands(graph.nodes_[i - first], mark);
+                }
+            }
+
+            [[nodiscard]] bool AllOutputsVary(const Graph_& graph, const Primals_& plan) const {
+                for (size_t k = 0; k < graph.OutputCount(); ++k)
+                    if (!plan.Varies(static_cast<Slot_>(graph.OutputAt(k))))
+                        return false;
+                return true;
+            }
+
+            [[nodiscard]] bool EligibleForMarketReverseHoist(const Graph_& graph, const Primals_& plan) const {
+                return !forwardOnly_ && graph.loopCalls_.empty() && !plan.market_.empty() && graph.normals_ > 0 && AllOutputsVary(graph, plan);
+            }
+
+            void InitMarketReversePlan(const Graph_& graph, const Primals_& plan) {
+                if (!EligibleForMarketReverseHoist(graph, plan))
+                    return;
+                const size_t first = graph.Inputs();
+                std::vector<bool> isFrontier(graph.Slots(), false);
+                MarkFrontierMarketOperands(graph, plan, first, &isFrontier);
+                for (size_t i = first; i < graph.Slots(); ++i)
+                    if (isFrontier[i])
+                        frontierMarket_.push_back(static_cast<Slot_>(i));
+                if (frontierMarket_.size() < 4 || frontierMarket_.size() > 32) {
+                    frontierMarket_.clear();
+                    return;
+                }
+                marketAdjBase_ = graph.active_ + graph.OutputCount();
+                marketAdjSlot_.assign(graph.Slots(), NO_SLOT);
+                for (size_t idx = 0; idx < frontierMarket_.size(); ++idx)
+                    marketAdjSlot_[frontierMarket_[idx]] = static_cast<Slot_>(Scratch_::REGISTERS + marketAdjBase_ + idx);
+                hoistMarketRev_ = true;
+            }
+
             bool CheckDualReverseBudget(const Graph_& raw, const Graph_& graph, const Primals_& plan, const Primals_& dp, size_t* adjPacks) const {
                 if (forwardOnly_)
                     return true;
-                const Scratch_ singleChk(graph, raw.Seed(), true, &plan, REV_REGS, true);
-                const Scratch_ dualChk(graph, raw.Seed(), true, &dp, DUAL_REV_REGS, true);
+                const Scratch_ singleChk = MakeSingleReverseScratch(graph, raw.Seed(), plan, REV_REGS, true, false);
+                const Scratch_ dualChk = MakeSingleReverseScratch(graph, raw.Seed(), dp, DUAL_REV_REGS, true, false);
                 if (dualChk.plannedSpills_ > singleChk.plannedSpills_ + 2)
                     return false;
                 *adjPacks = dualChk.peakCount_;
@@ -7506,6 +7986,7 @@ namespace Dal::AAD::Jit {
                 std::vector<Primals_> bodyPlans;
                 std::vector<Primals_> dualBodyPlans;
                 PlanLoopBodies(graph, compared, &bodyPlans);
+                InitMarketReversePlan(graph, plan);
                 InitPackPlan(raw, graph, compared, plan, bodyPlans, &dualBodyPlans);
                 forwardSpills_ += plan.spills_;
                 activeInputs_ = graph.active_;
@@ -7525,7 +8006,8 @@ namespace Dal::AAD::Jit {
                     outputSeeds_.push_back(primalPacks_ + activeInputs_ + k);
                 }
                 payoff_ = outputs_.front();
-                workspacePacks_ = forwardOnly_ ? primalPacks_ : (primalPacks_ + activeInputs_ + outCount);
+                const size_t marketAdjPacks = hoistMarketRev_ ? frontierMarket_.size() : 0U;
+                workspacePacks_ = forwardOnly_ ? primalPacks_ : (primalPacks_ + activeInputs_ + outCount + marketAdjPacks);
 
                 Xbyak::Label forwardBatchBody;
                 EmitForwardPathSub(graph, plan);

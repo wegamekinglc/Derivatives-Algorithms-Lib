@@ -81,6 +81,7 @@ int RunRngPolicyProfile(int argc, char** argv, Dal::Script::ScriptProductData_ (
         1, 3);
     Bench::PrintHeader();
     Bench::Print(timing);
+    std::cout << "backend=" << values.aad_.Backend() << '\n';
     std::cout << std::setprecision(17) << "NUMERICS paths=" << paths << " threads=" << ThreadPool_::GetInstance()->NumThreads()
               << " PV=" << values.aggregated_ / paths;
     if (settings.enableAad_)

@@ -20,4 +20,6 @@ namespace Dal::XccyScriptInternal {
     template <class T_>
     const CalibrationXccyDescriptor_&
     CheckedDescriptor(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market, const CalibrationDiagnostic_& diagnostic);
+    template <class T_>
+    T_ EvaluateXccyScriptWithAnnuity(const PreparedCalibrationInstrument_& prepared, const XccyMarketView_<T_>& market, T_* annuityOut);
 } // namespace Dal::XccyScriptInternal

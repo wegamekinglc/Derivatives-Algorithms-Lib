@@ -207,6 +207,72 @@ namespace Dal::PDE {
             risk->rates_[cr] += dRate;
         }
 
+        void AccumulateAdjointsFastSingleLayer(int n,
+                                               int cols,
+                                               int layer,
+                                               double dt,
+                                               double theta,
+                                               double em,
+                                               const Matrix_<>& generator,
+                                               const Matrix_<>& dxMat,
+                                               const Matrix_<>& dxxMat,
+                                               const Matrix_<>& oldValues,
+                                               const Matrix_<>& solution,
+                                               const Matrix_<>& lambda,
+                                               SampledThetaStepAdjoints_* risk,
+                                               double* dtAcc,
+                                               double* thetaAcc) noexcept {
+            const double oneMinusTheta = 1.0 - theta;
+            const double* oldBase = oldValues.Data() + layer;
+            const double* solBase = solution.Data() + layer;
+            const double* lamBase = lambda.Data() + layer;
+            double* riskBase = risk->oldValues_.Data() + layer;
+            double dtSum = *dtAcc, thetaSum = *thetaAcc;
+            for (int row = 1; row < n - 1; ++row) {
+                const double l = lamBase[row * cols];
+                if (l == 0.0)
+                    continue;
+                const int cr = row - 1;
+                const double* g = &generator(cr, 0);
+                const double* dx = &dxMat(cr, 0);
+                const double* dxx = &dxxMat(cr, 0);
+                riskBase[(row - 1) * cols] += l * (em * g[0]);
+                riskBase[row * cols] += l * (1.0 + em * g[1]);
+                riskBase[(row + 1) * cols] += l * (em * g[2]);
+                const double oP = oldBase[(row - 1) * cols], oC = oldBase[row * cols], oN = oldBase[(row + 1) * cols];
+                const double sP = solBase[(row - 1) * cols], sC = solBase[row * cols], sN = solBase[(row + 1) * cols];
+                const double pc0 = l * (theta * sP + oneMinusTheta * oP);
+                const double pc1 = l * (theta * sC + oneMinusTheta * oC);
+                const double pc2 = l * (theta * sN + oneMinusTheta * oN);
+                const double gr0 = dt * pc0, gr1 = dt * pc1, gr2 = dt * pc2;
+                risk->drifts_[cr] += gr0 * dx[0] + gr1 * dx[1] + gr2 * dx[2];
+                risk->variances_[cr] += 0.5 * (gr0 * dxx[0] + gr1 * dxx[1] + gr2 * dxx[2]);
+                risk->rates_[cr] -= gr1;
+                dtSum += pc0 * g[0] + pc1 * g[1] + pc2 * g[2];
+                thetaSum += dt * l * (g[0] * (sP - oP) + g[1] * (sC - oC) + g[2] * (sN - oN));
+            }
+            *dtAcc = dtSum;
+            *thetaAcc = thetaSum;
+        }
+
+        int SingleActiveLayer(int n, int cols, const Matrix_<>& values) noexcept {
+            int active = -1;
+            for (int c = 0; c < cols; ++c) {
+                bool nonzero = false;
+                for (int row = 0; row < n; ++row)
+                    if (values(row, c) != 0.0) {
+                        nonzero = true;
+                        break;
+                    }
+                if (!nonzero)
+                    continue;
+                if (active >= 0)
+                    return -2;
+                active = c;
+            }
+            return active;
+        }
+
         void AccumulateBoundaryAdjointsFast(
             int n, int cols, const std::array<bool, 2>& extBounds, const Matrix_<>& lambda, SampledThetaStepAdjoints_* risk) noexcept {
             for (int layer = 0; layer < cols; ++layer) {
@@ -223,16 +289,15 @@ namespace Dal::PDE {
         bool CanRunFastAdjoints(double dt,
                                 double theta,
                                 double em,
+                                bool safeGenerator,
                                 const Matrix_<>& lambda,
                                 const Matrix_<>& oldValues,
                                 const Matrix_<>& solution,
-                                const Matrix_<>& generator,
                                 const Matrix_<>& dx,
                                 const Matrix_<>& dxx) noexcept {
-            if (!AllSafeTriple(dt, theta, 1.0 - theta) || !SafeRange(em))
+            if (!safeGenerator || !AllSafeTriple(dt, theta, 1.0 - theta) || !SafeRange(em))
                 return false;
-            return AllSafeRange(lambda) && AllSafeRange(oldValues) && AllSafeRange(solution) && AllSafeRange(generator) && AllSafeRange(dx) &&
-                   AllSafeRange(dxx);
+            return AllSafeRange(lambda) && AllSafeRange(oldValues) && AllSafeRange(solution) && AllSafeRange(dx) && AllSafeRange(dxx);
         }
     } // namespace
 
@@ -267,10 +332,14 @@ namespace Dal::PDE {
         dxx_ = Matrix_<>(rows, 3);
         generator_ = Matrix_<>(rows, 3);
         const bool fast = AllSafeRange(inputs.x_) && AllSafeRange(inputs.rates_) && AllSafeRange(inputs.drifts_) && AllSafeRange(inputs.variances_);
+        bool allSafe = fast;
         for (int row = 0; row < rows; ++row) {
-            if (!fast || !TryFastGeneratorRow(row, inputs, &dx_, &dxx_, &generator_))
+            if (!fast || !TryFastGeneratorRow(row, inputs, &dx_, &dxx_, &generator_)) {
+                allSafe = false;
                 CheckedGeneratorRow(row, inputs, &dx_, &dxx_, &generator_);
+            }
         }
+        safeGenerator_ = allSafe;
     }
 
     double SampledThetaStepPullback_::ImplicitEntry(int row, int column) const {
@@ -291,7 +360,7 @@ namespace Dal::PDE {
         diagonal[n - 1] = 1.0;
         upper[0] = 0.0;
         lower[n - 2] = 0.0;
-        const bool fast = SafeRange(implicitMultiplier_) && AllSafeRange(generator_);
+        const bool fast = SafeRange(implicitMultiplier_) && safeGenerator_;
         if (fast) {
             const double imp = implicitMultiplier_;
             for (int row = 1; row < n - 1; ++row) {
@@ -328,7 +397,7 @@ namespace Dal::PDE {
         const int n = oldValues_.Rows(), cols = oldValues_.Cols();
         Matrix_<> rhs(n, cols);
         FillBoundaryRhs(n, cols, externalBoundaries_, oldValues_, inputs.externalValues_, &rhs);
-        if (SafeRange(explicitMultiplier_) && AllSafeRange(generator_) && AllSafeRange(oldValues_)) {
+        if (SafeRange(explicitMultiplier_) && safeGenerator_ && AllSafeRange(oldValues_)) {
             FillFastRhsInterior(n, cols, explicitMultiplier_, generator_, oldValues_, &rhs);
             return rhs;
         }
@@ -345,9 +414,30 @@ namespace Dal::PDE {
     }
 
     namespace {
+        FORCE_INLINE double FastCompensatedRowError(double rhs, int count, const double* coeffs, const double* vals) {
+            Dal::Detail::CompensatedSum_ residual;
+            residual.Add(-rhs);
+            double denominator = std::abs(rhs);
+            for (int i = 0; i < count; ++i) {
+                const double product = coeffs[i] * vals[i];
+                const double roundoff = std::fma(coeffs[i], vals[i], -product);
+                residual.Add(product);
+                residual.Add(roundoff);
+                denominator += std::abs(product);
+            }
+            if (denominator == 0.0)
+                return 0.0;
+            if (denominator >= 0x1p-400 && denominator <= 0x1p400)
+                return std::min(1.0, std::abs(residual.Value()) / denominator);
+            return LinearSolveDetail::PhysicalRowBackwardError(
+                rhs, count, [&](int i) { return LinearSolveDetail::ScaledProduct_(coeffs[i], vals[i]); });
+        }
+
         void AccumulateRowBackwardErrors(int row,
                                          int n,
                                          int cols,
+                                         bool allSafe,
+                                         int activeLayer,
                                          const double* coeffs,
                                          const Matrix_<>& rhs,
                                          const Matrix_<>& solution,
@@ -355,11 +445,15 @@ namespace Dal::PDE {
             const int begin = std::max(0, row - 1);
             const int count = std::min(n, row + 2) - begin;
             const double* rhsRow = &rhs(row, 0);
-            for (int layer = 0; layer < cols; ++layer) {
+            const int first = activeLayer >= 0 ? activeLayer : 0;
+            const int end = activeLayer >= 0 ? activeLayer + 1 : cols;
+            for (int layer = first; layer < end; ++layer) {
                 double vals[3];
                 for (int entry = 0; entry < count; ++entry)
                     vals[entry] = solution(begin + entry, layer);
-                (*errors)[layer] = std::max((*errors)[layer], LinearSolveDetail::PhysicalRowBackwardErrorFast(rhsRow[layer], count, coeffs, vals));
+                const double err = allSafe ? FastCompensatedRowError(rhsRow[layer], count, coeffs, vals)
+                                           : LinearSolveDetail::PhysicalRowBackwardErrorFast(rhsRow[layer], count, coeffs, vals);
+                (*errors)[layer] = std::max((*errors)[layer], err);
             }
         }
 
@@ -368,22 +462,59 @@ namespace Dal::PDE {
                 return r == c ? 1.0 : 0.0;
             return (r == c ? 1.0 : 0.0) - imp * generator(r - 1, c - r + 1);
         }
+
+        int ActiveBackwardLayer(int n, int cols, const Matrix_<>& rhs, const Matrix_<>& solution) noexcept {
+            const int rActive = SingleActiveLayer(n, cols, rhs);
+            const int sActive = SingleActiveLayer(n, cols, solution);
+            if (rActive == sActive)
+                return rActive;
+            if (rActive == -1)
+                return sActive;
+            return sActive == -1 ? rActive : -2;
+        }
+
+        void FillFastInteriorCoeffs(int row, int n, bool transpose, double imp, const Matrix_<>& generator, double* coeffs) noexcept {
+            if (!transpose) {
+                const double* g = &generator(row - 1, 0);
+                coeffs[0] = -imp * g[0];
+                coeffs[1] = 1.0 - imp * g[1];
+                coeffs[2] = -imp * g[2];
+                return;
+            }
+            coeffs[0] = row > 1 ? -imp * generator(row - 2, 2) : 0.0;
+            coeffs[1] = 1.0 - imp * generator(row - 1, 1);
+            coeffs[2] = row < n - 2 ? -imp * generator(row, 0) : 0.0;
+        }
+        template <class F_>
+        void FillRowCoeffs(
+            int row, int n, bool transpose, bool fastImp, double imp, const Matrix_<>& generator, const F_& implicitEntry, double* coeffs) {
+            if (fastImp && row > 0 && row < n - 1) {
+                FillFastInteriorCoeffs(row, n, transpose, imp, generator, coeffs);
+                return;
+            }
+            const int begin = std::max(0, row - 1);
+            const int count = std::min(n, row + 2) - begin;
+            for (int entry = 0; entry < count; ++entry) {
+                const int r = transpose ? begin + entry : row;
+                const int c = transpose ? row : begin + entry;
+                coeffs[entry] = fastImp ? FastImplicitAt(r, c, n, imp, generator) : implicitEntry(r, c);
+            }
+        }
     } // namespace
 
     Vector_<> SampledThetaStepPullback_::BackwardErrors(bool transpose, const Matrix_<>& rhs, const Matrix_<>& solution) const {
         const int n = oldValues_.Rows(), cols = rhs.Cols();
         Vector_<> errors(cols, 0.0);
-        const bool fastImp = SafeRange(implicitMultiplier_) && AllSafeRange(generator_);
+        const int activeLayer = ActiveBackwardLayer(n, cols, rhs, solution);
+        if (activeLayer == -1)
+            return errors;
+        const bool fastImp = SafeRange(implicitMultiplier_) && safeGenerator_;
+        const bool allSafe = fastImp && AllSafeRange(rhs) && AllSafeRange(solution);
+        const auto slowEntry = [this](int r, int c) { return ImplicitEntry(r, c); };
         for (int row = 0; row < n; ++row) {
-            const int begin = std::max(0, row - 1);
-            const int count = std::min(n, row + 2) - begin;
             double coeffs[3];
-            for (int entry = 0; entry < count; ++entry) {
-                const int r = transpose ? begin + entry : row;
-                const int c = transpose ? row : begin + entry;
-                coeffs[entry] = fastImp ? FastImplicitAt(r, c, n, implicitMultiplier_, generator_) : ImplicitEntry(r, c);
-            }
-            AccumulateRowBackwardErrors(row, n, cols, coeffs, rhs, solution, &errors);
+            FillRowCoeffs(row, n, transpose, fastImp, implicitMultiplier_, generator_, slowEntry, coeffs);
+            AccumulateRowBackwardErrors(row, n, cols, allSafe, activeLayer, coeffs, rhs, solution, &errors);
         }
         return errors;
     }
@@ -427,11 +558,19 @@ namespace Dal::PDE {
 
     void SampledThetaStepPullback_::AccumulateAdjoints(const Matrix_<>& lambda, SampledThetaStepAdjoints_* risk) const {
         const int n = lambda.Rows(), cols = lambda.Cols();
-        if (CanRunFastAdjoints(dt_, theta_, explicitMultiplier_, lambda, oldValues_, solution_, generator_, dx_, dxx_)) {
+        if (CanRunFastAdjoints(dt_, theta_, explicitMultiplier_, safeGenerator_, lambda, oldValues_, solution_, dx_, dxx_)) {
+            const int active = SingleActiveLayer(n, cols, lambda);
+            if (active == -1)
+                return;
             double dtAcc = risk->dt_, thetaAcc = risk->theta_;
-            for (int row = 1; row < n - 1; ++row)
-                AccumulateAdjointsFastRow(row, cols, dt_, theta_, explicitMultiplier_, generator_, dx_, dxx_, oldValues_, solution_, lambda, risk,
-                                          &dtAcc, &thetaAcc);
+            if (active >= 0) {
+                AccumulateAdjointsFastSingleLayer(n, cols, active, dt_, theta_, explicitMultiplier_, generator_, dx_, dxx_, oldValues_, solution_,
+                                                  lambda, risk, &dtAcc, &thetaAcc);
+            } else {
+                for (int row = 1; row < n - 1; ++row)
+                    AccumulateAdjointsFastRow(row, cols, dt_, theta_, explicitMultiplier_, generator_, dx_, dxx_, oldValues_, solution_, lambda,
+                                              risk, &dtAcc, &thetaAcc);
+            }
             risk->dt_ = dtAcc;
             risk->theta_ = thetaAcc;
             AccumulateBoundaryAdjointsFast(n, cols, externalBoundaries_, lambda, risk);
