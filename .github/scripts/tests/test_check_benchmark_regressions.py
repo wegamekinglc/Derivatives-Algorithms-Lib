@@ -531,6 +531,14 @@ Case in nanoseconds      120.000 ns  100.000 ns  130.000 ns    10
         self.assertEqual(parsed["Case in milliseconds"], 900_000.0)
         self.assertEqual(parsed["Case in nanoseconds"], 100.0)
 
+    def test_parse_rejects_invalid_native_samples_and_duplicates(self):
+        valid = "case  2 ns  1 ns  3 ns  10"
+        for invalid in ("case  2 ns  0 ns  3 ns  10", "case  2 ns  1 ns  3 ns  0",
+                        "case  2 ns  1 ns  3 ns  -1", "case  2 ns  nan ns  3 ns  10",
+                        "case  2 ns  " + "9" * 400 + " ns  3 ns  10", valid + "\n" + valid):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                BENCHMARKS.parse_benchmark_output("good  2 ns  1 ns  3 ns  10\n" + invalid)
+
     def test_compare_benchmark_applies_regression_threshold(self):
         samples = {
             "base": {"case": [100.0] * 20},
