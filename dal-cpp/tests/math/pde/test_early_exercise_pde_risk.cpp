@@ -750,3 +750,33 @@ TEST(EarlyExercisePdeRiskTest, TestUpwindChoicesAreDiagnosticsAndDoNotAutomatica
     ASSERT_TRUE(changed);
     ASSERT_EQ(result.Risks()[2].status_, EarlyExercisePdeRiskAvailability_("AVAILABLE"));
 }
+
+TEST(EarlyExercisePdeRiskTest, TestParallelAndSpotReuseMatchIndependentRollbacksBitwise) {
+    for (const char* style : {"BERMUDAN", "AMERICAN"}) {
+        auto r = RiskRequest();
+        r.valuation_.contract_.exerciseStyle_ = EarlyExerciseStyle_(style);
+        if (std::string(style) == "AMERICAN")
+            r.valuation_.contract_.exerciseDates_.clear();
+        r.valuation_.settings_.gridPoints_ = 101;
+        r.valuation_.settings_.ordinarySteps_ = 100;
+        const auto result = EvaluateEarlyExercisePdeRisk(r);
+        ASSERT_TRUE(result.PriceAvailable());
+        ASSERT_EQ(result.Scenarios().size(), 17);
+        Vector_<EarlyExercisePdeMarket_> markets;
+        for (size_t i = 1; i < result.Scenarios().size(); ++i)
+            markets.push_back(ScenarioMarket(r.valuation_.market_, result.Scenarios()[i]));
+        const auto plan = EarlyExercisePdeInternal::BuildPlan(r.valuation_, markets);
+        for (size_t i = 0; i < result.Scenarios().size(); ++i) {
+            auto scenario = r.valuation_;
+            if (i > 0)
+                scenario.market_ = markets[i - 1];
+            const auto independent = EarlyExercisePdeInternal::RollbackForRisk(scenario, plan);
+            ASSERT_EQ(result.Scenarios()[i].price_, independent.Price());
+            ASSERT_EQ(result.Scenarios()[i].workUnits_, independent.Execution().workUnits_);
+            ASSERT_EQ(result.Scenarios()[i].totalSolves_, independent.Execution().totalSolves_);
+            ASSERT_EQ(result.Scenarios()[i].maxLinearBackwardError_, independent.Execution().maxLinearBackwardError_);
+            ASSERT_EQ(result.Scenarios()[i].peakWorkspaceBytes_, independent.Execution().peakWorkspaceBytes_);
+            ASSERT_EQ(result.Scenarios()[i].numericPayloadBytes_, independent.Execution().numericPayloadBytes_);
+        }
+    }
+}

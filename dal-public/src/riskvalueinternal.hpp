@@ -14,5 +14,6 @@ namespace Dal::Detail {
     [[nodiscard]] Script::RiskResultProvenance_ CaptureScriptRiskProvenance(const Script::PreparedScript_& prepared,
                                                                             const Script::ScriptProductData_& product,
                                                                             const ModelData_& model,
-                                                                            int paths);
+                                                                            int paths,
+                                                                            const String_* modelSnapshotJson = nullptr);
 } // namespace Dal::Detail
