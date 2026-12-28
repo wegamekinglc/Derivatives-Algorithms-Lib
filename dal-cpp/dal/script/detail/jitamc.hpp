@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <dal/math/vectors.hpp>
 #include <dal/model/gsr.hpp>
@@ -87,8 +88,25 @@ namespace Dal::Script::Detail {
         double* diffOut_ = nullptr;
     };
 
+    struct JitAmcSecondOrderRequest_ {
+        const PreparedScript_& prepared_;
+        const AAD::GSR_<double>& model_;
+        const ModelData_& modelData_;
+        const Vector_<JitAmcExerciseDay_>& days_;
+        const Vector_<JitAmcPolicyDay_>& policy_;
+        std::optional<size_t> selectedSlot_;
+        size_t factors_ = 1;
+        size_t nPaths_ = 0;
+        size_t pricingOffset_ = 0;
+        size_t replicates_ = 1;
+        double smoothing_ = 0.0;
+        const std::vector<size_t>& secondOrderCols_;
+        SimResults_* result_ = nullptr;
+    };
+
     bool TryJitAmcRecord(const JitAmcRecordRequest_& request);
     bool TryJitAmcPrice(const JitAmcPriceRequest_& request);
     bool TryJitAmcPriceAad(const JitAmcAadRequest_& request);
     bool TryJitAmcPolicyDiff(const JitAmcPolicyDiffRequest_& request);
+    bool TryJitAmcSecondOrder(const JitAmcSecondOrderRequest_& request);
 } // namespace Dal::Script::Detail

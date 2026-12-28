@@ -1049,15 +1049,38 @@ namespace Dal::Script {
                               SimResults_* result,
                               LsmcDiagnostics_* diagnostics) {
             const auto& simulation = run.prepared_.Simulation();
-            if (run.curvature_) {
-                result->aad_.engine_ = Detail::SweepEngine();
-                if (simulation.aadEngine_ == "JIT")
-                    result->aad_.fallback_ = "AMC second-order replay";
-                Detail::ReportJit("AMC.SecondOrder", result->aad_);
-                return false;
-            }
             const auto jitDays = MakeJitAmcDays(run.plan_);
             const auto jitPolicy = MakeJitAmcPolicy(run.policy_);
+            if (run.curvature_) {
+                result->aad_.engine_ = Detail::SweepEngine();
+                if (simulation.aadEngine_ != "JIT") {
+                    Detail::ReportJit("AMC.SecondOrder", result->aad_);
+                    return false;
+                }
+                if (simulation.lsmcSecondOrderRecordingCapacityBudgetBytes_.has_value()) {
+                    result->aad_.fallback_ = "AMC second-order recording capacity budget";
+                    Detail::ReportJit("AMC.SecondOrder", result->aad_);
+                    return false;
+                }
+                const std::vector<size_t> cols(run.curvature_->axes_.begin(), run.curvature_->axes_.end());
+                const Detail::JitAmcSecondOrderRequest_ req{run.prepared_,
+                                                            run.model_,
+                                                            *run.data_,
+                                                            jitDays,
+                                                            jitPolicy,
+                                                            run.plan_.selectedSlot_,
+                                                            run.plan_.factors_,
+                                                            nPaths,
+                                                            counts.PricingOffset(),
+                                                            counts.replicates_,
+                                                            simulation.smooth_,
+                                                            cols,
+                                                            result};
+                if (!Detail::TryJitAmcSecondOrder(req))
+                    return false;
+                Detail::FinishHessian(simulation.fullHessian_, result);
+                return true;
+            }
             if (simulation.enableAad_) {
                 const Detail::JitAmcAadRequest_ req{run.prepared_,
                                                     run.model_,

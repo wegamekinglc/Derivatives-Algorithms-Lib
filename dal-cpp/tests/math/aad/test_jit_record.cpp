@@ -3038,6 +3038,66 @@ TEST(JitRecordTest, TestKernelCacheGovernanceByteBudgetStatsAndReset) {
 }
 
 namespace {
+    bool ContainsEvexMap3Opcode(const std::uint8_t* code, size_t size, std::uint8_t op) {
+        if (!code || size < 5)
+            return false;
+        for (size_t i = 0; i + 4 < size; ++i)
+            if (code[i] == 0x62U && (code[i + 1] & 0x03U) == 0x03U && code[i + 4] == op)
+                return true;
+        return false;
+    }
+
+    bool ContainsVexKortestb(const std::uint8_t* code, size_t size) {
+        if (!code || size < 3)
+            return false;
+        for (size_t i = 0; i + 2 < size; ++i)
+            if (code[i] == 0xC5U && code[i + 2] == 0x98U)
+                return true;
+        return false;
+    }
+} // namespace
+
+TEST(JitRecordTest, TestAvx512MicroarchVfpclassKortestAndCompactStubs) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto gAll = BuildAllOpsAvx512Graph();
+    const auto kAll = Jit::Compile(gAll, Jit::Isa_::AVX512, false);
+    ASSERT_TRUE(ContainsEvexMap3Opcode(kAll.codeBegin_, kAll.codeBytes_, 0x66U));
+    ASSERT_TRUE(ContainsVexKortestb(kAll.codeBegin_, kAll.codeBytes_));
+
+    // Dual-pack loop with spots + degrees exercises EmitLoopDualStepGuards & EmitAvx512DegreeGuard.
+    constexpr size_t STEPS = 16;
+    Jit::Graph_ gLoop{4, STEPS};
+    const auto spot0 = gLoop.Input(0), vol = gLoop.Input(1), rate = gLoop.Input(2), barrier = gLoop.Input(3);
+    const auto drift = rate - vol * vol * 0.5;
+    const size_t bodyId = Jit::AddLoopBody(&gLoop, BuildGbmBarrierStepBody());
+    const auto out = Jit::AddLoop(&gLoop, {bodyId, STEPS, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                           {Jit::Log(spot0).slot_, gLoop.Literal(0.0).slot_, gLoop.Literal(1.0).slot_}, MakeStepSchedule(STEPS), {}});
+    gLoop.root_ = (out[2] * out[1]).slot_;
+    const auto kLoopFull = Jit::Compile(gLoop, Jit::Isa_::AVX512, false);
+    const auto kLoopFwd = Jit::Compile(gLoop, Jit::Isa_::AVX512, false);
+    ASSERT_TRUE(ContainsEvexMap3Opcode(kLoopFull.codeBegin_, kLoopFull.codeBytes_, 0x66U));
+    ASSERT_TRUE(ContainsVexKortestb(kLoopFull.codeBegin_, kLoopFull.codeBytes_));
+    ASSERT_TRUE(kLoopFwd.cacheHit_);
+
+    // Dual-pack straight-line graph exercises EmitExp2 / EmitLog2 / EmitDualGuardsAndPayoff on AVX-512.
+    Jit::Graph_ gDual{3, 3};
+    const auto x0 = gDual.Input(0), x1 = gDual.Input(1), x2 = gDual.Input(2);
+    const auto z0 = gDual.Input(3), z1 = gDual.Input(4), z2 = gDual.Input(5);
+    const auto e0 = Jit::Exp(x0 * z0 * 0.2);
+    const auto e1 = Jit::Exp(x1 * z1 * 0.2);
+    const auto l0 = Jit::Log(e0 + e1 + 1.0);
+    const auto p0 = (l0 + Jit::Exp(x2 * z2 * 0.1)) / (x2 + 2.0);
+    gDual.root_ = p0.slot_;
+    gDual.guards_.spots_.push_back(e0.slot_);
+    gDual.guards_.denominators_.push_back((x2 + 2.0).slot_);
+    const auto kDual = Jit::Compile(gDual, Jit::Isa_::AVX512, false);
+    ASSERT_TRUE(ContainsEvexMap3Opcode(kDual.codeBegin_, kDual.codeBytes_, 0x66U));
+    ASSERT_TRUE(ContainsVexKortestb(kDual.codeBegin_, kDual.codeBytes_));
+    ASSERT_GT(kDual.codeBytes_, 0U);
+}
+
+namespace {
     Jit::Graph_ BuildAlgebraicAndPowGraph() {
         Jit::Graph_ g{3, 1};
         const auto x = g.Input(0), y = g.Input(1), w = g.Input(2), z = g.Input(3);
