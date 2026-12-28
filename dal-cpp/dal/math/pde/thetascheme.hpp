@@ -1,7 +1,5 @@
 #pragma once
 
-#include <dal/math/matrix/banded.hpp>
-#include <dal/math/matrix/decompositions.hpp>
 #include <dal/math/pde/pde.hpp>
 
 #include <memory>
@@ -38,7 +36,11 @@ namespace Dal::PDE {
         const VectorCoeff_* advection_ = nullptr;
         const MatrixCoeff_* diffusion_ = nullptr;
         Vector_<> probeSamples_;
-        std::unique_ptr<Sparse::TriDiagonal_> explicitOp_;
-        std::unique_ptr<SquareMatrixDecomposition_> implicitSolve_;
+        Vector_<> expLower_;
+        Vector_<> expDiag_;
+        Vector_<> expUpper_;
+        Vector_<> impBetaInv_;
+        Vector_<> impLowerFactor_;
+        Vector_<> impUpperFactor_;
     };
 } // namespace Dal::PDE

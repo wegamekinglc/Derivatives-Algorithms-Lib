@@ -318,7 +318,7 @@ def test_native_requested_mapping_releases_gil_without_a_test_barrier():
     settings = dal.DupireRiskInputs_(
         quote_strikes=[75.0, 105.0, 135.0], quote_maturities=[0.4, 1.2],
         quote_spreads=dal.DoubleMatrix_(3, 2), inclusion_spots=[60.0, 100.0, 140.0],
-        max_spot_spacing=1.0, inclusion_times=[ordinal / 10 for ordinal in range(1, 49)], max_time_spacing=0.1,
+        max_spot_spacing=0.5, inclusion_times=[ordinal / 20 for ordinal in range(1, 161)], max_time_spacing=0.05,
     )
     boundary = dal.CalibrationPullback_New(dal.DupireCalibration_New(dal.BSModelData_New(100, 0.2, 0.05, 0.02), settings))
     plan = dal.CalibrationRiskPlan_New(boundary, request=dal.CalibrationRiskRequest_(inputs=[]))

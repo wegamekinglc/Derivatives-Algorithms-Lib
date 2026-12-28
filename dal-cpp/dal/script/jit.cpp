@@ -24,6 +24,7 @@
 #include <dal/script/calibrationmc_internal.hpp>
 #include <dal/script/detail/jitamc.hpp>
 #include <dal/script/detail/jitportfolio.hpp>
+#include <dal/script/detail/jitsegmented.hpp>
 #include <dal/script/detail/jittraining.hpp>
 #include <dal/script/marketivscriptrefitinternal.hpp>
 #include <dal/script/simulation.hpp>
@@ -7588,22 +7589,36 @@ namespace Dal::Script {
         }
 
         namespace {
+            struct PortfolioRowSlice_ {
+                size_t constOffset_ = 0;
+                size_t constCount_ = 0;
+            };
+
             struct PortfolioRows_ {
                 std::vector<size_t> seeds_;
                 std::vector<size_t> row_;
+                std::vector<PortfolioRowSlice_> slices_;
 
-                explicit PortfolioRows_(const Kernel_& kernel, bool jacobian) {
+                PortfolioRows_(const Kernel_& kernel,
+                               bool jacobian,
+                               const Vector_<size_t>& outputEvaluators,
+                               const std::vector<size_t>& constOffsets,
+                               const std::vector<size_t>& constCounts) {
                     if (!jacobian)
                         return;
                     // Live outputs share a slot only when graph simplification proved them identical.
                     const auto& outputs = kernel.outputs_;
                     row_.reserve(outputs.size());
                     seeds_.reserve(outputs.size());
+                    slices_.reserve(outputs.size());
                     for (size_t k = 0; k < outputs.size(); ++k) {
                         const auto it = std::find(outputs.begin(), outputs.begin() + k, outputs[k]);
                         const size_t first = static_cast<size_t>(it - outputs.begin());
-                        if (first == k)
+                        if (first == k) {
                             seeds_.push_back(kernel.outputSeeds_[k]);
+                            const size_t t = outputEvaluators[k];
+                            slices_.push_back({constOffsets[t], constCounts[t]});
+                        }
                         row_.push_back(first == k ? seeds_.size() - 1 : row_[first]);
                     }
                 }
@@ -7625,26 +7640,32 @@ namespace Dal::Script {
                 PortfolioRows_ rows_;
             };
 
-            void CheckPortfolioTrades(const JitPortfolioSelection_& sel) {
-                Admit(JitAvailable(), "Native JIT unavailable");
-                Admit(!sel.tradePositions_.empty() && !sel.outputs_.empty(), "Empty portfolio batch");
-                Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording(), "Native recording context");
-                const auto& rep = sel.portfolio_.Trades()[sel.tradePositions_.front()];
-                const auto& sim = rep.Simulation();
-                Admit(sim.enableAad_ && sim.compiled_.value_or(DEFAULT_COMPILED) && sim.rsg_ != "irn", "Unsupported portfolio JIT settings");
-                for (const size_t pos : sel.tradePositions_) {
-                    const auto& trade = sel.portfolio_.Trades()[pos];
-                    Admit(trade.Product().PastEvents().empty() || trade.Product().VectorValues().empty(),
-                          "Portfolio vector history requires ordered reduction");
-                    Admit(!trade.Product().ContainsExercise() && trade.Simulation().compiled_.value_or(DEFAULT_COMPILED),
-                          "Unsupported portfolio trade");
-                }
+            void CheckPortfolioTrade(const PreparedScript_& trade) {
+                Admit(trade.Product().PastEvents().empty() || trade.Product().VectorValues().empty(),
+                      "Portfolio vector history requires ordered reduction");
+                Admit(!trade.Product().ContainsExercise() && trade.Simulation().compiled_.value_or(DEFAULT_COMPILED),
+                      "Unsupported portfolio trade");
+            }
+
+            void CheckPortfolioContext(const JitPortfolioSelection_& sel, bool passive) {
+                Admit(JitAvailable() && !sel.tradePositions_.empty() && !sel.outputs_.empty(), "Native portfolio JIT unavailable");
+                Admit(!AAD::ProfilingActive() && (passive || !AAD::HasCallerRecording()), "Native recording context");
+            }
+
+            void CheckPortfolioTrades(const JitPortfolioSelection_& sel, bool passive = false) {
+                CheckPortfolioContext(sel, passive);
+                const auto& sim = sel.portfolio_.Trades()[sel.tradePositions_.front()].Simulation();
+                const bool aadOk = passive || sim.enableAad_;
+                Admit(aadOk && sim.compiled_.value_or(DEFAULT_COMPILED) && sim.rsg_ != "irn", "Unsupported portfolio JIT settings");
+                for (const size_t pos : sel.tradePositions_)
+                    CheckPortfolioTrade(sel.portfolio_.Trades()[pos]);
             }
 
             void LowerPortfolioTrades(const JitPortfolioSelection_& sel,
                                       const ModelData_& modelData,
                                       size_t modelActive,
                                       const std::vector<size_t>& constOffsets,
+                                      bool passive,
                                       Path_* path) {
                 auto& graph = path->graph_;
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
@@ -7654,7 +7675,7 @@ namespace Dal::Script {
                     const auto& trade = sel.portfolio_.Trades()[sel.tradePositions_[t]];
                     const auto& product = trade.Product();
                     const auto& sim = trade.Simulation();
-                    const auto& program = trade.CompiledProgram(true);
+                    const auto& program = trade.CompiledProgram(!passive);
                     const AADBatchSettings_ ts{sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, 0, product.ConstVarNames().size(), product.PayOffIdx()};
                     const size_t cBase = modelActive + constOffsets[t];
                     auto& st = states[t];
@@ -7674,9 +7695,43 @@ namespace Dal::Script {
                 }
             }
 
-            PortfolioPlan_ BuildPortfolioPlan(const JitPortfolioSelection_& sel, bool jacobian) {
+            size_t CollectPortfolioConstants(const JitPortfolioSelection_& sel,
+                                             std::vector<size_t>* constOffsets,
+                                             std::vector<size_t>* constCounts,
+                                             Vector_<>* allConsts) {
+                size_t totalConsts = 0;
+                for (const size_t pos : sel.tradePositions_) {
+                    const auto& cv = sel.portfolio_.Trades()[pos].Product().ConstVarValues();
+                    constOffsets->push_back(totalConsts);
+                    constCounts->push_back(cv.size());
+                    totalConsts += cv.size();
+                    for (const double v : cv)
+                        allConsts->push_back(v);
+                }
+                return totalConsts;
+            }
+
+            size_t CheckPortfolioWorkerMemory(const Kernel_& kernel,
+                                              const Graph_& graph,
+                                              size_t maxTilePacks,
+                                              size_t uniqueSeeds,
+                                              bool jacobian,
+                                              bool passive) {
+                const size_t rows = graph.OutputCount();
+                const size_t workers = std::max<size_t>(1, ThreadPool_::GetInstance()->NumThreads());
+                const size_t packBytes = kernel.lanes_ * sizeof(double);
+                const size_t tileSpan = std::max<size_t>(1, graph.normals_);
+                const size_t bytes = (kernel.workspacePacks_ + maxTilePacks * tileSpan) * packBytes;
+                Admit(bytes * workers <= 64 * 1024 * 1024, "Portfolio JIT worker memory limit");
+                if (passive)
+                    return bytes + rows * packBytes;
+                const size_t perActive = jacobian ? uniqueSeeds * (packBytes + sizeof(double)) : sizeof(double);
+                return bytes + rows * packBytes + graph.active_ * perActive;
+            }
+
+            PortfolioPlan_ BuildPortfolioPlan(const JitPortfolioSelection_& sel, bool jacobian, bool passive = false) {
                 const auto start = std::chrono::steady_clock::now();
-                CheckPortfolioTrades(sel);
+                CheckPortfolioTrades(sel, passive);
                 const auto& rep = sel.portfolio_.Trades()[sel.tradePositions_.front()];
                 const auto& sim = rep.Simulation();
                 const auto modelData = sel.portfolio_.Portfolio()->Models()[sel.portfolio_.Groups()[sel.group_].modelOwner_];
@@ -7686,37 +7741,25 @@ namespace Dal::Script {
                 if (sel.modelInputs_)
                     sel.modelInputs_->ValidateExtent(model->Parameters().size());
                 const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(model.get());
-                Admit(!rates || !AAD::Tape()->multi_, "GSR portfolio pullback requires scalar tape mode");
+                Admit(passive || !rates || !AAD::Tape()->multi_, "GSR portfolio pullback requires scalar tape mode");
                 std::vector<size_t> constOffsets, constCounts;
                 Vector_<> allConsts;
-                size_t totalConsts = 0;
-                for (const size_t pos : sel.tradePositions_) {
-                    const auto& cv = sel.portfolio_.Trades()[pos].Product().ConstVarValues();
-                    constOffsets.push_back(totalConsts);
-                    constCounts.push_back(cv.size());
-                    totalConsts += cv.size();
-                    for (const double v : cv)
-                        allConsts.push_back(v);
-                }
+                const size_t totalConsts = CollectPortfolioConstants(sel, &constOffsets, &constCounts, &allConsts);
                 const AADBatchSettings_ settings{
                     sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, model->Parameters().size(), totalConsts, 0, sim.normalPrecision_, false};
                 auto inputs = BindCoefficients(rates, rep.TimeLine().size());
                 Path_ path(rep, settings, *model, modelData.get(), rates, inputs, allConsts);
                 const size_t modelActive = path.graph_.active_ - totalConsts;
-                LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, &path);
-                path.graph_.portfolio_ = true;
-                const auto kernel = CompileWide(path.graph_);
+                LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, passive, &path);
+                path.graph_.portfolio_ = !passive;
+                const auto kernel = passive ? CompileForwardWide(path.graph_) : CompileWide(path.graph_);
                 const size_t maxTilePacks = MaxTilePacks(path.graph_.normals_);
-                const size_t workers = std::max<size_t>(1, ThreadPool_::GetInstance()->NumThreads());
-                const size_t packBytes = kernel.lanes_ * sizeof(double);
-                const size_t bytes =
-                    (kernel.workspacePacks_ + maxTilePacks * std::max<size_t>(1, path.graph_.normals_)) * packBytes;
-                Admit(bytes * workers <= 64 * 1024 * 1024, "Portfolio JIT worker memory limit");
-                const size_t rows = path.graph_.OutputCount();
-                PortfolioRows_ unique(kernel, jacobian);
-                const size_t riskBytes = path.graph_.active_ * (jacobian ? unique.seeds_.size() * (packBytes + sizeof(double)) : sizeof(double));
-                *sel.execution_ = MakeJitExecution(kernel, bytes + rows * packBytes + riskBytes,
-                                                   std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                PortfolioRows_ unique(kernel, jacobian, sel.outputEvaluators_, constOffsets, constCounts);
+                const size_t totalBytes = CheckPortfolioWorkerMemory(kernel, path.graph_, maxTilePacks, unique.seeds_.size(), jacobian, passive);
+                *sel.execution_ =
+                    MakeJitExecution(kernel, totalBytes, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                if (passive)
+                    sel.execution_->engine_.clear();
                 AppendActiveInputs(*model, rates, allConsts, path.graph_.active_, &inputs);
                 return {&rep,
                         modelData,
@@ -7846,6 +7889,13 @@ namespace Dal::Script {
             }
 
             template <class PackT_>
+            void AccumulateAdjointRange(size_t begin, size_t count, size_t lanes, const PackT_* src, PackT_* dst) {
+                for (size_t j = begin; j < begin + count; ++j)
+                    for (size_t lane = 0; lane < lanes; ++lane)
+                        dst[j][lane] += src[j][lane];
+            }
+
+            template <class PackT_>
             void EvaluateJacobianPack(const PortfolioPlan_& plan,
                                       const PackT_* normals,
                                       size_t lanes,
@@ -7862,7 +7912,7 @@ namespace Dal::Script {
                 for (size_t k = 0; k < nOut; ++k)
                     for (size_t lane = 0; lane < lanes; ++lane)
                         (*outAcc)[k][lane] += (*space)[kernel.outputs_[k]][lane];
-                auto* adjoints = space->data() + kernel.primalPacks_;
+                const auto* adjoints = space->data() + kernel.primalPacks_;
                 const auto& seeds = plan.rows_.seeds_;
                 for (size_t k = 0; k < seeds.size(); ++k) {
                     kernel.ClearAdjoints(space->data());
@@ -7871,9 +7921,9 @@ namespace Dal::Script {
                     (*space)[seeds[k]].fill(1.0);
                     kernel.Reverse(space->data());
                     auto* dst = rowAdjoints->data() + k * graph.active_;
-                    for (size_t j = 0; j < graph.active_; ++j)
-                        for (size_t lane = 0; lane < lanes; ++lane)
-                            dst[j][lane] += adjoints[j][lane];
+                    AccumulateAdjointRange(0, plan.modelActive_, lanes, adjoints, dst);
+                    const auto& slice = plan.rows_.slices_[k];
+                    AccumulateAdjointRange(plan.modelActive_ + slice.constOffset_, slice.constCount_, lanes, adjoints, dst);
                 }
                 (*space)[seeds.back()].fill(0.0);
             }
@@ -7892,6 +7942,7 @@ namespace Dal::Script {
                                       std::vector<Vector_<double>>* rowRisks) {
                 constexpr size_t LANES = PackLanes<PackT_>();
                 const auto& graph = plan.path_.graph_;
+                plan.kernel_.ClearAdjoints(space->data());
                 ZeroPackBuffer(outAcc);
                 ZeroPackBuffer(rowAdjoints);
                 for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
@@ -7930,6 +7981,7 @@ namespace Dal::Script {
                 if (const size_t fullPacks = batch.pathCount_ / LANES; fullPacks > 0)
                     RunJacobianFullPacks(plan, fullPacks, random, draws, space, normalsBuf, outAcc, rowAdjoints, pack4Buf, componentSums, rowRisks);
                 if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
+                    plan.kernel_.ClearAdjoints(space->data());
                     ZeroPackBuffer(outAcc);
                     ZeroPackBuffer(rowAdjoints);
                     FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
@@ -8047,7 +8099,579 @@ namespace Dal::Script {
                     return result;
                 });
             }
+            template <class PackT_>
+            void RunPassivePacks(const PortfolioPlan_& plan,
+                                 const PathBatch_& batch,
+                                 Random_* random,
+                                 Vector_<>* draws,
+                                 std::vector<PackT_>* space,
+                                 std::vector<PackT_>* normalsBuf,
+                                 std::vector<PackT_>* outAcc,
+                                 std::vector<AAD::Jit::Pack_>* pack4Buf,
+                                 Vector_<double>* componentSums) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                const auto& graph = plan.path_.graph_;
+                std::fill(componentSums->begin(), componentSums->end(), 0.0);
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                const size_t fullPacks = batch.pathCount_ / LANES;
+                if (fullPacks > 0) {
+                    ZeroPackBuffer(outAcc);
+                    for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
+                        const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
+                        FillNormalTile(graph.normals_, tilePacks, random, draws, normalsBuf->data(), pack4Buf);
+                        Admit(plan.kernel_.ForwardBatchSum(space->data(), normalsBuf->data(), tilePacks, outAcc->data()) == 0,
+                              "Invalid passive portfolio JIT batch");
+                    }
+                    SumComponentLanes(*outAcc, LANES, componentSums);
+                }
+                if (const size_t tail = batch.pathCount_ % LANES; tail > 0) {
+                    ZeroPackBuffer(outAcc);
+                    FillTailPack(graph.normals_, tail, random, draws, normalsBuf->data());
+                    Admit(plan.kernel_.ForwardBatchSum(space->data(), normalsBuf->data(), 1, outAcc->data()) == 0,
+                          "Invalid passive portfolio JIT tail");
+                    SumComponentLanes(*outAcc, tail, componentSums);
+                }
+            }
+
+            template <class PackT_>
+            void RunPortfolioPassiveTyped(
+                const JitPortfolioSelection_& sel,
+                const PortfolioPlan_& plan,
+                const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume) {
+                const auto& graph = plan.path_.graph_;
+                const auto& sim = plan.rep_->Simulation();
+                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                tls.draws_.Resize(graph.normals_);
+                EnsureAtLeast(&tls.space_, plan.kernel_.workspacePacks_);
+                EnsureAtLeast(&tls.normalsBuf_, plan.maxTilePacks_ * std::max<size_t>(1, graph.normals_));
+                tls.outBuf_.resize(graph.OutputCount());
+                for (size_t i = 0; i < graph.active_; ++i)
+                    tls.space_[i].fill(plan.inputs_[i]);
+                plan.kernel_.BindPassiveParams(tls.space_.data(), plan.path_.passiveValues_);
+                plan.kernel_.Prepare(tls.space_.data());
+                consume([&](const PathBatch_& batch) {
+                    PortfolioWeightedBatchResult_ result(sel.outputs_.size());
+                    RunPassivePacks(plan, batch, random.get(), &tls.draws_, &tls.space_, &tls.normalsBuf_, &tls.outBuf_, &tls.pack4Buf_,
+                                    &result.componentSums_);
+                    double weighted = 0.0;
+                    for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                        Admit(std::isfinite(result.componentSums_[k]), "Non-finite passive portfolio component");
+                        weighted += sel.weights_[k] * result.componentSums_[k];
+                    }
+                    Admit(std::isfinite(weighted), "Non-finite passive portfolio weighted sum");
+                    result.weightedSum_ = weighted;
+                    result.tradePositions_ = sel.tradePositions_;
+                    result.generatedScenarios_ = batch.pathCount_;
+                    result.evaluatorCalls_ = batch.pathCount_ * sel.tradePositions_.size();
+                    return result;
+                });
+            }
+
+            struct SplitJacobianEntry_ {
+                size_t tradeIdx_ = 0;
+                size_t constCount_ = 0;
+                Vector_<> inputs_;
+                std::vector<double> passiveValues_;
+                Kernel_ kernel_;
+                size_t active_ = 0;
+            };
+
+            struct SplitJacobianPlan_ {
+                const PreparedScript_* rep_ = nullptr;
+                Handle_<ModelData_> modelData_;
+                std::unique_ptr<AAD::Model_<double>> model_;
+                const AAD::GSR_<double>* rates_ = nullptr;
+                std::vector<size_t> constCounts_;
+                size_t modelActive_ = 0;
+                size_t normals_ = 0;
+                size_t maxTilePacks_ = 1;
+                size_t lanes_ = 4;
+                std::vector<SplitJacobianEntry_> entries_;
+                std::vector<size_t> outputToEntry_;
+            };
+
+            struct SplitJacobianStats_ {
+                size_t totalCodeBytes_ = 0;
+                size_t totalWorkspacePacks_ = 0;
+                size_t forwardSpills_ = 0;
+                size_t reverseSpills_ = 0;
+                bool allCacheHit_ = true;
+            };
+
+            std::optional<Path_> TryBuildSplitLoopedPath(const PreparedScript_& rep,
+                                                         const PreparedScript_& trade,
+                                                         size_t outSlot,
+                                                         const AAD::Model_<double>& model,
+                                                         const ModelData_& modelData,
+                                                         const AAD::GSR_<double>* rates,
+                                                         const ScriptCompiled_& program,
+                                                         const AADBatchSettings_& settings,
+                                                         const Vector_<>& baseCoeffs) {
+                if (outSlot != trade.PayOffIdx() || trade.TimeLine() != rep.TimeLine())
+                    return std::nullopt;
+                auto looped = TryBuildLoopedPath(trade.Product(), trade, model, modelData, rates, program, settings, baseCoeffs);
+                if (!looped || looped->pullback_ != PullbackKind_::NONE || looped->graph_.normals_ != model.SimDim())
+                    return std::nullopt;
+                looped->graph_.checkpoint_ = trade.Simulation().jitCheckpoint_ && !looped->graph_.loopCalls_.empty();
+                return looped;
+            }
+
+            std::optional<SplitJacobianEntry_> BuildSplitOutputEntry(const PreparedScript_& rep,
+                                                                     const PreparedScript_& trade,
+                                                                     size_t tradeIdx,
+                                                                     size_t outSlot,
+                                                                     const AAD::Model_<double>& model,
+                                                                     const ModelData_& modelData,
+                                                                     const AAD::GSR_<double>* rates,
+                                                                     const Vector_<>& baseCoeffs,
+                                                                     SplitJacobianStats_* stats) {
+                const auto& product = trade.Product();
+                const auto& sim = trade.Simulation();
+                const auto& cv = product.ConstVarValues();
+                const AADBatchSettings_ settings{
+                    sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, model.Parameters().size(), cv.size(), outSlot, sim.normalPrecision_, false};
+                auto inputs = baseCoeffs;
+                const auto& program = trade.CompiledProgram(true);
+                auto path = TryBuildSplitLoopedPath(rep, trade, outSlot, model, modelData, rates, program, settings, inputs);
+                if (!path) {
+                    if (rep.TimeLine().size() > 16)
+                        return std::nullopt;
+                    path.emplace(rep, settings, model, &modelData, rates, inputs, cv);
+                    auto& graph = path->graph_;
+                    const size_t modelActive = graph.active_ - cv.size();
+                    const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
+                    const auto* pair = dynamic_cast<const CorrelatedBSModelData_*>(&modelData);
+                    auto st = InitialEventState(product, &trade, settings, &*path, modelActive, zero, one);
+                    for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
+                        const size_t sampleId = trade.Plan().EventToSample()[i];
+                        const auto& sample = path->samples_.at(sampleId);
+                        EventProgram_ event{&trade, pair, settings, program.NodeStreams()[i], program.ConstStreams()[i], &*path, sampleId,
+                                            sample, zero, one,      zero,                     zero,                      {},     modelActive,
+                                            false};
+                        event.Lower(0, event.ops_.size(), &st);
+                    }
+                    graph.root_ = st.vars_.at(outSlot).slot_;
+                }
+                const auto kernel = CompileWide(path->graph_);
+                AppendActiveInputs(model, rates != nullptr, cv, path->graph_.active_, &inputs);
+                stats->totalCodeBytes_ += kernel.codeBytes_;
+                stats->totalWorkspacePacks_ += kernel.workspacePacks_;
+                stats->allCacheHit_ = stats->allCacheHit_ && kernel.cacheHit_;
+                stats->forwardSpills_ += kernel.forwardSpills_;
+                stats->reverseSpills_ += kernel.reverseSpills_;
+                return SplitJacobianEntry_{tradeIdx, cv.size(), std::move(inputs), std::move(path->passiveValues_), kernel, path->graph_.active_};
+            }
+
+            bool BuildSplitEntries(const JitPortfolioSelection_& sel,
+                                   const PreparedScript_& rep,
+                                   const AAD::Model_<double>& model,
+                                   const ModelData_& modelData,
+                                   const AAD::GSR_<double>* rates,
+                                   const Vector_<>& baseCoeffs,
+                                   std::vector<SplitJacobianEntry_>* entries,
+                                   std::vector<size_t>* outputToEntry,
+                                   SplitJacobianStats_* stats) {
+                std::vector<std::pair<size_t, size_t>> uniqueKeys;
+                for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                    const std::pair<size_t, size_t> key{sel.outputEvaluators_[k], sel.outputs_[k].coordinate_.slot_};
+                    const auto it = std::find(uniqueKeys.begin(), uniqueKeys.end(), key);
+                    if (it != uniqueKeys.end()) {
+                        outputToEntry->push_back(static_cast<size_t>(it - uniqueKeys.begin()));
+                        continue;
+                    }
+                    uniqueKeys.push_back(key);
+                    outputToEntry->push_back(entries->size());
+                    const auto& trade = sel.portfolio_.Trades()[sel.tradePositions_[key.first]];
+                    auto built = BuildSplitOutputEntry(rep, trade, key.first, key.second, model, modelData, rates, baseCoeffs, stats);
+                    if (!built)
+                        return false;
+                    entries->push_back(std::move(*built));
+                }
+                const size_t lanes = entries->front().kernel_.lanes_;
+                for (const auto& e : *entries)
+                    Admit(e.kernel_.lanes_ == lanes, "Mixed split portfolio lane widths");
+                return true;
+            }
+
+            bool ShouldUseSplitJacobian(const JitPortfolioSelection_& sel, const PreparedScript_& rep) {
+                const bool longPathOk = rep.TimeLine().size() <= 16 || sel.outputs_.size() >= 8;
+                return sel.outputs_.size() >= 2 && sel.outputs_.size() <= 32 && sel.portfolio_.PathCount() >= 2048 && longPathOk;
+            }
+
+            std::optional<SplitJacobianPlan_> TryBuildSplitJacobianPlan(const JitPortfolioSelection_& sel) {
+                const auto& rep = sel.portfolio_.Trades()[sel.tradePositions_.front()];
+                if (!ShouldUseSplitJacobian(sel, rep))
+                    return std::nullopt;
+                const auto start = std::chrono::steady_clock::now();
+                CheckPortfolioTrades(sel, false);
+                const auto modelData = sel.portfolio_.Portfolio()->Models()[sel.portfolio_.Groups()[sel.group_].modelOwner_];
+                auto model = CreateModel<double>(modelData);
+                model->Allocate(rep.TimeLine(), rep.DefLine());
+                model->Init(rep.TimeLine(), rep.DefLine());
+                if (sel.modelInputs_)
+                    sel.modelInputs_->ValidateExtent(model->Parameters().size());
+                const auto* rates = dynamic_cast<const AAD::GSR_<double>*>(model.get());
+                Admit(!rates || !AAD::Tape()->multi_, "GSR portfolio pullback requires scalar tape mode");
+                const auto baseCoeffs = BindCoefficients(rates, rep.TimeLine().size());
+                const size_t modelActive = rates ? baseCoeffs.size() : model->Parameters().size();
+                std::vector<size_t> constCounts;
+                for (const size_t pos : sel.tradePositions_)
+                    constCounts.push_back(sel.portfolio_.Trades()[pos].Product().ConstVarValues().size());
+                std::vector<size_t> outputToEntry;
+                std::vector<SplitJacobianEntry_> entries;
+                SplitJacobianStats_ stats;
+                if (!BuildSplitEntries(sel, rep, *model, *modelData, rates, baseCoeffs, &entries, &outputToEntry, &stats))
+                    return std::nullopt;
+                const size_t lanes = entries.front().kernel_.lanes_;
+                const size_t normals = model->SimDim();
+                const size_t maxTilePacks = MaxTilePacks(normals);
+                const size_t workers = std::max<size_t>(1, ThreadPool_::GetInstance()->NumThreads());
+                const size_t bytes = (stats.totalWorkspacePacks_ + maxTilePacks * std::max<size_t>(1, normals)) * lanes * sizeof(double);
+                Admit(bytes * workers <= 64 * 1024 * 1024, "Split portfolio JIT memory limit");
+                const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                *sel.execution_ = {"JIT",
+                                   "",
+                                   stats.totalCodeBytes_,
+                                   bytes,
+                                   elapsed,
+                                   stats.allCacheHit_,
+                                   IsaName(entries.front().kernel_.isa_),
+                                   lanes,
+                                   stats.forwardSpills_,
+                                   stats.reverseSpills_};
+                return SplitJacobianPlan_{&rep,        modelData,  std::move(model), rates, std::move(constCounts), modelActive,
+                                          normals,     maxTilePacks, lanes,          std::move(entries), std::move(outputToEntry)};
+            }
+
+            Vector_<> PullbackSplitModelRow(const SplitJacobianPlan_& plan, const Vector_<>& rawRisks) {
+                if (!plan.rates_)
+                    return Vector_<>(rawRisks.begin(), rawRisks.begin() + static_cast<ptrdiff_t>(plan.modelActive_));
+                const auto& sim = plan.rep_->Simulation();
+                const AADBatchSettings_ settings{
+                    sim.rsg_, sim.useBb_, -1, sim.smooth_, 1, plan.model_->Parameters().size(), 0, 0, sim.normalPrecision_, false};
+                Vector_<> pulled(plan.model_->Parameters().size(), 0.0);
+                PullbackRates(*plan.rep_, *plan.modelData_, settings, rawRisks, &pulled);
+                return pulled;
+            }
+
+            template <class PackT_>
+            void ReduceSplitEntryPack(const SplitJacobianEntry_& entry,
+                                      const PackT_& payoff,
+                                      const std::vector<PackT_>& space,
+                                      size_t lanes,
+                                      double* entrySum,
+                                      Vector_<double>* entryRisk) {
+                for (size_t lane = 0; lane < lanes; ++lane)
+                    *entrySum += payoff[lane];
+                SumLanes(entry.active_, lanes, space.data() + entry.kernel_.primalPacks_, entryRisk);
+            }
+
+            template <class PackT_>
+            void RunSplitJacobianFullPacks(const SplitJacobianPlan_& plan,
+                                           size_t fullPacks,
+                                           Random_* random,
+                                           Vector_<>* draws,
+                                           std::vector<std::vector<PackT_>>* spaces,
+                                           std::vector<PackT_>* normalsBuf,
+                                           std::vector<AAD::Jit::Pack_>* pack4Buf,
+                                           std::vector<double>* entrySums,
+                                           std::vector<Vector_<double>>* entryRisks) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                const size_t nEntries = plan.entries_.size();
+                std::vector<PackT_> payAccs(nEntries);
+                for (size_t e = 0; e < nEntries; ++e) {
+                    payAccs[e].fill(0.0);
+                    plan.entries_[e].kernel_.ClearAdjoints((*spaces)[e].data());
+                }
+                for (size_t done = 0; done < fullPacks; done += plan.maxTilePacks_) {
+                    const size_t tilePacks = std::min(plan.maxTilePacks_, fullPacks - done);
+                    FillNormalTile(plan.normals_, tilePacks, random, draws, normalsBuf->data(), pack4Buf);
+                    for (size_t e = 0; e < nEntries; ++e)
+                        Admit(plan.entries_[e].kernel_.RunBatch((*spaces)[e].data(), normalsBuf->data(), tilePacks, &payAccs[e]) == 0,
+                              "Invalid split portfolio JIT batch");
+                }
+                for (size_t e = 0; e < nEntries; ++e)
+                    ReduceSplitEntryPack(plan.entries_[e], payAccs[e], (*spaces)[e], LANES, &(*entrySums)[e], &(*entryRisks)[e]);
+            }
+
+            template <class PackT_>
+            void RunSplitJacobianTail(const SplitJacobianPlan_& plan,
+                                      size_t tail,
+                                      Random_* random,
+                                      Vector_<>* draws,
+                                      std::vector<std::vector<PackT_>>* spaces,
+                                      std::vector<PackT_>* normalsBuf,
+                                      std::vector<double>* entrySums,
+                                      std::vector<Vector_<double>>* entryRisks) {
+                FillTailPack(plan.normals_, tail, random, draws, normalsBuf->data());
+                for (size_t e = 0; e < plan.entries_.size(); ++e) {
+                    PackT_ tailPay{};
+                    tailPay.fill(0.0);
+                    plan.entries_[e].kernel_.ClearAdjoints((*spaces)[e].data());
+                    Admit(plan.entries_[e].kernel_.RunBatch((*spaces)[e].data(), normalsBuf->data(), 1, &tailPay) == 0,
+                          "Invalid split portfolio JIT tail");
+                    ReduceSplitEntryPack(plan.entries_[e], tailPay, (*spaces)[e], tail, &(*entrySums)[e], &(*entryRisks)[e]);
+                }
+            }
+
+            template <class PackT_>
+            void RunSplitJacobianEntries(const SplitJacobianPlan_& plan,
+                                         const PathBatch_& batch,
+                                         Random_* random,
+                                         Vector_<>* draws,
+                                         std::vector<std::vector<PackT_>>* spaces,
+                                         std::vector<PackT_>* normalsBuf,
+                                         std::vector<AAD::Jit::Pack_>* pack4Buf,
+                                         std::vector<double>* entrySums,
+                                         std::vector<Vector_<double>>* entryRisks) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                std::fill(entrySums->begin(), entrySums->end(), 0.0);
+                for (auto& r : *entryRisks)
+                    std::fill(r.begin(), r.end(), 0.0);
+                if (random)
+                    random->SkipNormalTo(batch.firstPath_);
+                if (const size_t fullPacks = batch.pathCount_ / LANES; fullPacks > 0)
+                    RunSplitJacobianFullPacks(plan, fullPacks, random, draws, spaces, normalsBuf, pack4Buf, entrySums, entryRisks);
+                if (const size_t tail = batch.pathCount_ % LANES; tail > 0)
+                    RunSplitJacobianTail(plan, tail, random, draws, spaces, normalsBuf, entrySums, entryRisks);
+            }
+
+            void BuildSplitJacobianMatrices(const JitPortfolioSelection_& sel,
+                                            const SplitJacobianPlan_& plan,
+                                            size_t width,
+                                            const std::vector<double>& entrySums,
+                                            const std::vector<Vector_<double>>& entryRisks,
+                                            PortfolioJacobianBatchResult_* result) {
+                const size_t nModelCols = sel.modelInputs_ ? sel.modelInputs_->Size() : plan.model_->Parameters().size();
+                result->modelGradientSums_ = Matrix_<double>(static_cast<int>(width), static_cast<int>(nModelCols), 0.0);
+                result->constantGradientSums_.reserve(sel.tradePositions_.size());
+                for (size_t t = 0; t < sel.tradePositions_.size(); ++t) {
+                    const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                    const size_t nCols = cols ? cols->Size() : plan.constCounts_[t];
+                    result->constantGradientSums_.emplace_back(static_cast<int>(width), static_cast<int>(nCols), 0.0);
+                }
+                for (size_t k = 0; k < sel.outputs_.size(); ++k) {
+                    const size_t e = plan.outputToEntry_[k];
+                    Admit(std::isfinite(entrySums[e]), "Non-finite portfolio component");
+                    result->componentSums_[k] = entrySums[e];
+                    ValidateFiniteRow(entryRisks[e]);
+                    const auto modelGrad = PullbackSplitModelRow(plan, entryRisks[e]);
+                    WritePortfolioMatrixRow(&result->modelGradientSums_, k, modelGrad, 0, modelGrad.size(), sel.modelInputs_);
+                    const size_t t = plan.entries_[e].tradeIdx_;
+                    const auto* cols = sel.gradients_ ? &sel.gradients_->Constants(sel.tradePositions_[t]) : nullptr;
+                    WritePortfolioMatrixRow(&result->constantGradientSums_[t], k, entryRisks[e], plan.modelActive_, plan.constCounts_[t], cols);
+                }
+            }
+
+            template <class PackT_>
+            void RunSplitJacobianTyped(
+                const JitPortfolioSelection_& sel,
+                const SplitJacobianPlan_& plan,
+                size_t width,
+                const std::function<void(const std::function<PortfolioJacobianBatchResult_(const PathBatch_&)>&)>& consume) {
+                const auto& sim = plan.rep_->Simulation();
+                auto random = CreateRNG(sim.rsg_, *plan.model_, sim.useBb_, std::nullopt, sim.normalPrecision_);
+                TlsJitLease_<PackT_> lease;
+                auto& tls = lease.Get();
+                tls.draws_.Resize(plan.normals_);
+                EnsureAtLeast(&tls.normalsBuf_, plan.maxTilePacks_ * std::max<size_t>(1, plan.normals_));
+                std::vector<std::vector<PackT_>> spaces(plan.entries_.size());
+                std::vector<double> entrySums(plan.entries_.size(), 0.0);
+                std::vector<Vector_<double>> entryRisks(plan.entries_.size());
+                for (size_t e = 0; e < plan.entries_.size(); ++e) {
+                    const auto& entry = plan.entries_[e];
+                    spaces[e].resize(entry.kernel_.workspacePacks_);
+                    entryRisks[e].Resize(entry.active_);
+                    for (size_t i = 0; i < entry.active_; ++i)
+                        spaces[e][i].fill(entry.inputs_[i]);
+                    entry.kernel_.BindPassiveParams(spaces[e].data(), entry.passiveValues_);
+                    entry.kernel_.Prepare(spaces[e].data());
+                    spaces[e][entry.kernel_.outputSeeds_[0]].fill(1.0);
+                }
+                consume([&](const PathBatch_& batch) {
+                    PortfolioJacobianBatchResult_ result(sel.outputs_.size());
+                    RunSplitJacobianEntries(plan, batch, random.get(), &tls.draws_, &spaces, &tls.normalsBuf_, &tls.pack4Buf_, &entrySums,
+                                            &entryRisks);
+                    BuildSplitJacobianMatrices(sel, plan, width, entrySums, entryRisks, &result);
+                    FillPortfolioCounters(batch.pathCount_, sel.tradePositions_.size(), sel.tradePositions_, &result);
+                    return result;
+                });
+            }
+
+            template <class PackT_> struct SegmentedJitWorkspaceImpl_ final : SegmentedJitWorkspace_ {
+                std::vector<PackT_> space_;
+                std::vector<PackT_> normalsBuf_;
+                std::vector<AAD::Jit::Pack_> pack4Buf_;
+            };
+
+            template <class PackT_> class SegmentedJitKernelImpl_ final : public SegmentedJitKernel_ {
+                Kernel_ kernel_;
+                Vector_<> inputs_;
+                std::vector<double> passiveValues_;
+                size_t active_ = 0;
+                size_t normals_ = 0;
+                size_t maxTilePacks_ = 1;
+
+                void ReducePayoffAndRisk(const PackT_& payoff, size_t lanes, const PackT_* adjoints, double* total, Vector_<>* grad) const {
+                    for (size_t lane = 0; lane < lanes; ++lane)
+                        *total += payoff[lane];
+                    SumLanes(active_, lanes, adjoints, grad);
+                }
+
+                bool RunFullPacks(size_t fullPacks,
+                                  Random_* random,
+                                  Vector_<>* gaussian,
+                                  SegmentedJitWorkspaceImpl_<PackT_>* ws,
+                                  double* total,
+                                  Vector_<>* grad) const {
+                    constexpr size_t LANES = PackLanes<PackT_>();
+                    auto* adjoints = ws->space_.data() + kernel_.primalPacks_;
+                    kernel_.ClearAdjoints(ws->space_.data());
+                    PackT_ payoffAcc{};
+                    payoffAcc.fill(0.0);
+                    for (size_t done = 0; done < fullPacks; done += maxTilePacks_) {
+                        const size_t tilePacks = std::min(maxTilePacks_, fullPacks - done);
+                        FillNormalTile(normals_, tilePacks, random, gaussian, ws->normalsBuf_.data(), &ws->pack4Buf_);
+                        if (kernel_.RunBatch(ws->space_.data(), ws->normalsBuf_.data(), tilePacks, &payoffAcc) != 0)
+                            return false;
+                    }
+                    ReducePayoffAndRisk(payoffAcc, LANES, adjoints, total, grad);
+                    return true;
+                }
+
+                bool RunTailPack(size_t tail,
+                                 Random_* random,
+                                 Vector_<>* gaussian,
+                                 SegmentedJitWorkspaceImpl_<PackT_>* ws,
+                                 double* total,
+                                 Vector_<>* grad) const {
+                    auto* adjoints = ws->space_.data() + kernel_.primalPacks_;
+                    kernel_.ClearAdjoints(ws->space_.data());
+                    PackT_ tailPayoff{};
+                    tailPayoff.fill(0.0);
+                    FillTailPack(normals_, tail, random, gaussian, ws->normalsBuf_.data());
+                    if (kernel_.RunBatch(ws->space_.data(), ws->normalsBuf_.data(), 1, &tailPayoff) != 0)
+                        return false;
+                    ReducePayoffAndRisk(tailPayoff, tail, adjoints, total, grad);
+                    return true;
+                }
+
+            public:
+                SegmentedJitKernelImpl_(Kernel_ kernel, Vector_<> inputs, std::vector<double> passiveValues, size_t active, size_t normals)
+                    : kernel_(kernel), inputs_(std::move(inputs)), passiveValues_(std::move(passiveValues)), active_(active), normals_(normals),
+                      maxTilePacks_(MaxTilePacks(normals)) {}
+
+                [[nodiscard]] std::unique_ptr<SegmentedJitWorkspace_> CreateWorkspace() const override {
+                    auto ws = std::make_unique<SegmentedJitWorkspaceImpl_<PackT_>>();
+                    ws->space_.resize(kernel_.workspacePacks_);
+                    ws->normalsBuf_.resize(maxTilePacks_ * std::max<size_t>(1, normals_));
+                    for (size_t i = 0; i < active_; ++i)
+                        ws->space_[i].fill(inputs_[i]);
+                    kernel_.BindPassiveParams(ws->space_.data(), passiveValues_);
+                    kernel_.Prepare(ws->space_.data());
+                    ws->space_[kernel_.outputSeeds_[0]].fill(1.0);
+                    return ws;
+                }
+
+                bool EvaluateBatch(const PathBatch_& batch,
+                                   Random_* random,
+                                   Vector_<>* gaussian,
+                                   SegmentedJitWorkspace_* workspace,
+                                   double* valueOut,
+                                   Vector_<>* gradientOut) const override {
+                    constexpr size_t LANES = PackLanes<PackT_>();
+                    auto* ws = static_cast<SegmentedJitWorkspaceImpl_<PackT_>*>(workspace);
+                    if (random)
+                        random->SkipNormalTo(batch.firstPath_);
+                    double total = 0.0;
+                    if (const size_t fullPacks = batch.pathCount_ / LANES; fullPacks > 0)
+                        if (!RunFullPacks(fullPacks, random, gaussian, ws, &total, gradientOut))
+                            return false;
+                    if (const size_t tail = batch.pathCount_ % LANES; tail > 0)
+                        if (!RunTailPack(tail, random, gaussian, ws, &total, gradientOut))
+                            return false;
+                    *valueOut = total;
+                    return true;
+                }
+
+                [[nodiscard]] size_t TapeBytes() const override { return kernel_.workspacePacks_ * sizeof(PackT_); }
+                [[nodiscard]] size_t CheckpointBytes() const override { return kernel_.primalPacks_ * sizeof(PackT_); }
+            };
+
+            bool IsSegmentedJitEligible(const PreparedScript_& prepared,
+                                        const Vector_<>& parameters,
+                                        const SegmentedMonteCarloSettings_& settings) {
+                if (!JitAvailable() || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive() || AAD::HasCallerRecording())
+                    return false;
+                const auto& product = prepared.Product();
+                if (product.ContainsExercise() || prepared.TimeLine().empty() || settings.rsg_ == "irn")
+                    return false;
+                return parameters.size() == 4 + product.ConstVarNames().size();
+            }
         } // namespace
+
+        std::shared_ptr<const SegmentedJitKernel_> TryCompileSegmentedJit(const PreparedScript_& prepared,
+                                                                          const Vector_<>& parameters,
+                                                                          const SegmentedMonteCarloSettings_& settings) {
+            using namespace AAD::Jit;
+            try {
+                if (!IsSegmentedJitEligible(prepared, parameters, settings))
+                    return nullptr;
+                const auto& product = prepared.Product();
+                const BSModelData_ data("", parameters[0], parameters[1], parameters[2], parameters[3]);
+                AAD::BlackScholes_<double> model(parameters[0], parameters[1], parameters[2], parameters[3]);
+                model.Allocate(prepared.TimeLine(), prepared.DefLine());
+                model.Init(prepared.TimeLine(), prepared.DefLine());
+                const Vector_<> constVals(parameters.begin() + 4, parameters.end());
+                const AADBatchSettings_ batchSettings{settings.rsg_,
+                                                      settings.useBb_,
+                                                      -1,
+                                                      prepared.Simulation().smooth_,
+                                                      32,
+                                                      4,
+                                                      constVals.size(),
+                                                      prepared.PayOffIdx(),
+                                                      settings.normalPrecision_,
+                                                      false};
+                const auto& program = prepared.CompiledProgram(true);
+                auto looped = TryBuildLoopedPath(product, prepared, model, data, nullptr, program, batchSettings, {});
+                if (!looped) {
+                    looped.emplace(prepared, batchSettings, model, &data, nullptr, Vector_<>{}, constVals);
+                    Record(product, &prepared, &data, program, batchSettings, nullptr, &*looped);
+                }
+                auto& path = *looped;
+                path.graph_.checkpoint_ = !path.graph_.loopCalls_.empty();
+                const auto kernel = CompileWide(path.graph_);
+                if (kernel.lanes_ == 8)
+                    return std::make_shared<SegmentedJitKernelImpl_<AAD::Jit::Pack512_>>(
+                        kernel, parameters, std::move(path.passiveValues_), path.graph_.active_, path.graph_.normals_);
+                return std::make_shared<SegmentedJitKernelImpl_<AAD::Jit::Pack_>>(
+                    kernel, parameters, std::move(path.passiveValues_), path.graph_.active_, path.graph_.normals_);
+            } catch (const Unsupported_&) {
+                return nullptr;
+            }
+        }
+
+        bool TryJitPortfolioPassiveBatches(
+            const JitPortfolioSelection_& sel,
+            const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume) {
+            using namespace AAD::Jit;
+            try {
+                const auto plan = BuildPortfolioPlan(sel, false, true);
+                if (plan.kernel_.lanes_ == 8)
+                    RunPortfolioPassiveTyped<AAD::Jit::Pack512_>(sel, plan, consume);
+                else
+                    RunPortfolioPassiveTyped<AAD::Jit::Pack_>(sel, plan, consume);
+                return true;
+            } catch (const Unsupported_& unsupported) {
+                *sel.execution_ = {};
+                sel.execution_->fallback_ = unsupported.reason_;
+                return false;
+            }
+        }
 
         bool TryJitPortfolioWeightedBatches(
             const JitPortfolioSelection_& sel,
@@ -8073,6 +8697,13 @@ namespace Dal::Script {
             const std::function<void(const std::function<PortfolioJacobianBatchResult_(const PathBatch_&)>&)>& consume) {
             using namespace AAD::Jit;
             try {
+                if (auto split = TryBuildSplitJacobianPlan(sel)) {
+                    if (split->lanes_ == 8)
+                        RunSplitJacobianTyped<AAD::Jit::Pack512_>(sel, *split, width, consume);
+                    else
+                        RunSplitJacobianTyped<AAD::Jit::Pack_>(sel, *split, width, consume);
+                    return true;
+                }
                 const auto plan = BuildPortfolioPlan(sel, true);
                 if (plan.kernel_.lanes_ == 8)
                     RunPortfolioJacobianTyped<AAD::Jit::Pack512_>(sel, plan, width, consume);

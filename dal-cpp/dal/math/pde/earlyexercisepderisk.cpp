@@ -4,8 +4,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <optional>
 #include <sstream>
+#include <vector>
 
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/math/pde/earlyexercisepdeinternal.hpp>
 #include <dal/math/pde/earlyexercisepderiskinternal.hpp>
 
@@ -339,14 +343,28 @@ namespace Dal::PDE {
             }
             return contact ? Membership_::BOUNDARY : Membership_::CONTINUATION;
         }
-        Membership_ Membership(const EarlyExercisePdeResult_& result) {
+        Membership_ MembershipAtSpot(const EarlyExercisePdeResult_& result, double spot) {
             if (!HasEvaluationExercise(result))
                 return Membership_::NOT_EXERCISABLE;
             const auto& grid = result.Grid();
-            const double spot = result.Request().market_.spot_;
             const auto it = std::lower_bound(grid.begin(), grid.end(), spot);
             const int high = static_cast<int>(it - grid.begin()), low = *it == spot ? high : high - 1;
             return ContactMembership(result, low, high);
+        }
+        Membership_ Membership(const EarlyExercisePdeResult_& result) { return MembershipAtSpot(result, result.Request().market_.spot_); }
+        bool SamePdeMarket(const EarlyExercisePdeMarket_& a, const EarlyExercisePdeMarket_& b) noexcept {
+            if (a.volatility_ != b.volatility_ || a.carry_.size() != b.carry_.size())
+                return false;
+            for (size_t i = 0; i < a.carry_.size(); ++i)
+                if (a.carry_[i].rate_ != b.carry_[i].rate_ || a.carry_[i].dividendYield_ != b.carry_[i].dividendYield_)
+                    return false;
+            return true;
+        }
+        double InterpolateSpotPrice(const Vector_<double>& grid, const Vector_<double>& values, double spot) {
+            const auto it = std::lower_bound(grid.begin(), grid.end(), spot);
+            const size_t high = static_cast<size_t>(it - grid.begin());
+            const double weight = (spot - grid[high - 1]) / (grid[high] - grid[high - 1]);
+            return weight == 1.0 ? values[high] : (1.0 - weight) * values[high - 1] + weight * values[high];
         }
         bool ClosedIntersection(double a, double b, double low, double high) { return b >= low && a <= high; }
         bool RegionIntersects(const EarlyExercisePdeExerciseRegion_& region, const Vector_<double>& grid, double low, double high) {
@@ -751,6 +769,80 @@ namespace Dal::PDE {
             execution->peakWorkspaceBytes_ = std::max(execution->peakWorkspaceBytes_, temporary);
             execution->peakNativeBytes_ = std::max(execution->peakNativeBytes_, Add(payloadBytes, temporary));
         }
+        void ReuseSpotScenario(EarlyExercisePdeRiskScenario_* row,
+                               const EarlyExercisePdeRiskScenario_& baseRow,
+                               const EarlyExercisePdeResult_& base,
+                               const EarlyExercisePdeRequest_& scenario,
+                               const EarlyExercisePdeRiskRequest_& r) {
+            row->solverStatus_ = baseRow.solverStatus_;
+            row->actualSteps_ = baseRow.actualSteps_;
+            row->completedSteps_ = baseRow.completedSteps_;
+            row->totalSolves_ = baseRow.totalSolves_;
+            row->workUnits_ = baseRow.workUnits_;
+            row->numericPayloadBytes_ = baseRow.numericPayloadBytes_;
+            row->peakWorkspaceBytes_ = baseRow.peakWorkspaceBytes_;
+            row->maxLinearBackwardError_ = baseRow.maxLinearBackwardError_;
+            row->maxObstacleViolation_ = baseRow.maxObstacleViolation_;
+            row->maxDualViolation_ = baseRow.maxDualViolation_;
+            row->maxComplementarityResidual_ = baseRow.maxComplementarityResidual_;
+            row->maxIterationChange_ = baseRow.maxIterationChange_;
+            const double price = InterpolateSpotPrice(base.Grid(), base.Values(), scenario.market_.spot_);
+            if (!std::isfinite(price)) {
+                row->status_ = EarlyExercisePdeRiskScenarioStatus_(ScenarioStatus_::NUMERICAL_FAILURE);
+                row->solverStatus_ = EarlyExercisePdeStatus_(EarlyExercisePdeStatus_::Value_::NONFINITE);
+                row->failure_ = EarlyExercisePdeFailure_{
+                    *row->solverStatus_,           0, 0, r.valuation_.contract_.evaluationDate_, {}, {}, {}, base.Execution().workUnits_,
+                    "nonfinite interpolated price"};
+                return;
+            }
+            row->status_ = EarlyExercisePdeRiskScenarioStatus_(ScenarioStatus_::SUCCESS);
+            row->priceAvailable_ = true;
+            row->price_ = price;
+            row->evaluationMembership_ = EarlyExercisePdeRiskMembership_(MembershipAtSpot(base, scenario.market_.spot_));
+            row->evaluationBoundaryIntersectsSpotStencil_ = baseRow.evaluationBoundaryIntersectsSpotStencil_;
+            row->futureContactChanged_ = false;
+            row->upwindChanged_ = false;
+        }
+        bool SafeMulCheck(size_t a, size_t b, size_t* out) noexcept {
+            if (a != 0 && b > std::numeric_limits<size_t>::max() / a)
+                return false;
+            *out = a * b;
+            return true;
+        }
+        bool WorstCaseScenarioWork(const EarlyExercisePdeRiskRequest_& input, const Internal::Plan_& plan, size_t* out) noexcept {
+            const size_t steps = plan.Steps().size();
+            const size_t interior = static_cast<size_t>(input.valuation_.settings_.gridPoints_ - 2);
+            const bool american = input.valuation_.contract_.exerciseStyle_ == EarlyExerciseStyle_::Value_::AMERICAN;
+            const size_t solvesPerStep = american ? static_cast<size_t>(input.valuation_.settings_.maxIterationsPerStep_) : 1;
+            size_t stepWork = 0, total = 0;
+            if (!SafeMulCheck(steps, solvesPerStep, &stepWork) || !SafeMulCheck(stepWork, interior, &total))
+                return false;
+            *out = std::min(total, input.valuation_.settings_.maxWorkUnits_);
+            return true;
+        }
+        bool HasEnoughBudgetForParallel(const EarlyExercisePdeRiskResult_& result,
+                                        const EarlyExercisePdeRiskRequest_& input,
+                                        const Internal::Plan_& plan,
+                                        size_t spotCount,
+                                        size_t nonSpotCount) noexcept {
+            size_t worstPerScenario = 0, nonSpotWork = 0, spotWork = 0;
+            if (!WorstCaseScenarioWork(input, plan, &worstPerScenario))
+                return false;
+            if (!SafeMulCheck(nonSpotCount, worstPerScenario, &nonSpotWork))
+                return false;
+            if (!SafeMulCheck(spotCount, result.BaseResult().Execution().workUnits_, &spotWork))
+                return false;
+            if (spotWork > std::numeric_limits<size_t>::max() - nonSpotWork)
+                return false;
+            const size_t remaining = input.risk_.maxWorkUnits_ - result.Execution().workUnits_;
+            return remaining >= nonSpotWork + spotWork;
+        }
+        bool CanUseSpotReuse(const EarlyExercisePdeResult_& base,
+                             const EarlyExercisePdeRequest_& scenario,
+                             const EarlyExercisePdeRiskInternal::TestControl_* control) noexcept {
+            return control == nullptr && SamePdeMarket(base.Request().market_, scenario.market_) &&
+                   scenario.settings_.maxWorkUnits_ >= base.Execution().workUnits_;
+        }
         Status_ AggregateStatus(bool baseFailed, bool globalStop, bool complete) {
             if (baseFailed)
                 return Status_::BASE_FAILED;
@@ -809,32 +901,175 @@ namespace Dal::PDE {
         e.peakWorkspaceBytes_ = Add(state.setupBytes_, state.plan_.PeakTemporaryBytes());
         e.peakNativeBytes_ = e.peakWorkspaceBytes_;
     }
+    namespace {
+        void MarkTailNotRun(Vector_<EarlyExercisePdeRiskScenario_>* scenarios,
+                            EarlyExercisePdeRiskExecution_* execution,
+                            size_t first,
+                            bool baseFailed) {
+            for (size_t i = first; i < scenarios->size(); ++i) {
+                MarkNotRun(&(*scenarios)[i], baseFailed);
+                ++execution->notRunScenarios_;
+            }
+        }
+        void CollectNonSpotIndices(const EarlyExercisePdeMarket_& baseMarket,
+                                   const Vector_<EarlyExercisePdeMarket_>& markets,
+                                   bool hasControl,
+                                   Vector_<size_t>* nonSpot,
+                                   size_t* spotCount) {
+            *spotCount = 0;
+            nonSpot->reserve(markets.size());
+            for (size_t i = 0; i < markets.size(); ++i) {
+                if (!hasControl && SamePdeMarket(baseMarket, markets[i]))
+                    ++*spotCount;
+                else
+                    nonSpot->push_back(i + 1);
+            }
+        }
+        std::vector<std::optional<EarlyExercisePdeResult_>> ExecuteNonSpotParallel(const EarlyExercisePdeRiskRequest_& input,
+                                                                                   const Internal::Plan_& plan,
+                                                                                   const Vector_<EarlyExercisePdeMarket_>& markets,
+                                                                                   const Vector_<size_t>& indices,
+                                                                                   size_t count) {
+            auto* pool = ThreadPool_::GetInstance();
+            std::vector<std::optional<EarlyExercisePdeResult_>> results(count);
+            std::vector<std::exception_ptr> errors(count);
+            std::vector<TaskHandle_> tasks;
+            tasks.reserve(indices.size());
+            for (size_t idx : indices) {
+                tasks.push_back(pool->SpawnTask([&, idx]() {
+                    try {
+                        const auto scenario = ScenarioRequest(input, &markets[idx - 1], input.valuation_.settings_.maxWorkUnits_);
+                        results[idx].emplace(ExecuteScenario(scenario, plan, idx, nullptr));
+                    } catch (...) {
+                        errors[idx] = std::current_exception();
+                    }
+                    return true;
+                }));
+            }
+            for (auto& task : tasks)
+                pool->ActiveWait(task);
+            for (size_t idx : indices)
+                if (errors[idx])
+                    std::rethrow_exception(errors[idx]);
+            return results;
+        }
+        void ApplyReusedSpot(EarlyExercisePdeRiskScenario_* row,
+                             const EarlyExercisePdeRiskScenario_& baseRow,
+                             const EarlyExercisePdeResult_& base,
+                             const EarlyExercisePdeRequest_& scenario,
+                             const EarlyExercisePdeRiskRequest_& input,
+                             const Internal::Plan_& plan,
+                             size_t setupBytes,
+                             EarlyExercisePdeRiskExecution_* e) {
+            e->numericPayloadBytes_ -= ScenarioPayload(*row);
+            ReuseSpotScenario(row, baseRow, base, scenario, input);
+            AccountScenario(*row, e);
+            e->numericPayloadBytes_ = Add(e->numericPayloadBytes_, ScenarioPayload(*row));
+            ObserveMemory(e, scenario, base, false, plan, setupBytes, e->numericPayloadBytes_);
+        }
+        bool ApplyEvaluatedBump(EarlyExercisePdeRiskScenario_* row,
+                                const EarlyExercisePdeResult_& evaluated,
+                                const EarlyExercisePdeResult_& base,
+                                const EarlyExercisePdeRequest_& scenario,
+                                const EarlyExercisePdeRiskRequest_& input,
+                                const Internal::Plan_& plan,
+                                size_t setupBytes,
+                                size_t index,
+                                size_t remaining,
+                                EarlyExercisePdeRiskExecution_* e) {
+            e->numericPayloadBytes_ -= ScenarioPayload(*row);
+            Summarize(row, evaluated, input, &base);
+            const bool globalStop = AccountWorkLimit(row, remaining, index, scenario.settings_.gridPoints_, e);
+            AccountScenario(*row, e);
+            e->numericPayloadBytes_ = Add(e->numericPayloadBytes_, ScenarioPayload(*row));
+            ObserveMemory(e, scenario, evaluated, false, plan, setupBytes, e->numericPayloadBytes_);
+            return globalStop;
+        }
+        bool ShouldRunParallel(const EarlyExercisePdeRiskResult_& result,
+                               const EarlyExercisePdeRiskRequest_& input,
+                               const Internal::Plan_& plan,
+                               bool hasControl,
+                               size_t spotCount,
+                               size_t nonSpotCount) noexcept {
+            auto* pool = ThreadPool_::GetInstance();
+            if (hasControl || pool->NumThreads() <= 1 || ThreadPool_::ThreadNum() != 0 || nonSpotCount < 2)
+                return false;
+            const size_t gridWork = plan.Steps().size() * static_cast<size_t>(input.valuation_.settings_.gridPoints_);
+            return gridWork >= 8000 && HasEnoughBudgetForParallel(result, input, plan, spotCount, nonSpotCount);
+        }
+        void ApplyParallelTail(Vector_<EarlyExercisePdeRiskScenario_>* scenarios,
+                               const EarlyExercisePdeResult_& base,
+                               const EarlyExercisePdeRiskRequest_& input,
+                               const Internal::Plan_& plan,
+                               const Vector_<EarlyExercisePdeMarket_>& markets,
+                               size_t setupBytes,
+                               std::vector<std::optional<EarlyExercisePdeResult_>>* parallelResults,
+                               EarlyExercisePdeRiskExecution_* e,
+                               bool* globalStop) {
+            for (size_t i = 1; i < scenarios->size(); ++i) {
+                const size_t remaining = input.risk_.maxWorkUnits_ - e->workUnits_;
+                const auto scenario = ScenarioRequest(input, &markets[i - 1], remaining);
+                if (!(*parallelResults)[i]) {
+                    ApplyReusedSpot(&(*scenarios)[i], (*scenarios)[0], base, scenario, input, plan, setupBytes, e);
+                } else {
+                    *globalStop =
+                        ApplyEvaluatedBump(&(*scenarios)[i], *(*parallelResults)[i], base, scenario, input, plan, setupBytes, i, remaining, e);
+                    (*parallelResults)[i].reset();
+                }
+            }
+        }
+    } // namespace
     void EarlyExercisePdeRiskInternal::Evaluator_::RunScenario(EarlyExercisePdeRiskResult_* result, State_* state, size_t index) {
         auto& row = result->scenarios_[index];
         auto& e = result->execution_;
         const size_t remaining = state->input_.risk_.maxWorkUnits_ - e.workUnits_;
         const auto scenario = ScenarioRequest(state->input_, index == 0 ? nullptr : &state->markets_[index - 1], remaining);
-        auto evaluated = ExecuteScenario(scenario, state->plan_, index, state->control_);
-        e.numericPayloadBytes_ -= ScenarioPayload(row);
-        Summarize(&row, evaluated, state->input_, index == 0 ? nullptr : &*result->base_);
-        state->globalStop_ = AccountWorkLimit(&row, remaining, index, scenario.settings_.gridPoints_, &e);
-        AccountScenario(row, &e);
-        if (index == 0) {
-            state->baseFailed_ = !row.priceAvailable_;
-            result->base_ = std::move(evaluated);
-            e.numericPayloadBytes_ = Add(e.numericPayloadBytes_, BasePayload(*result));
+        if (index > 0 && CanUseSpotReuse(result->BaseResult(), scenario, state->control_)) {
+            ApplyReusedSpot(&row, result->scenarios_[0], result->BaseResult(), scenario, state->input_, state->plan_, state->setupBytes_, &e);
+            return;
         }
+        auto evaluated = ExecuteScenario(scenario, state->plan_, index, state->control_);
+        if (index > 0) {
+            state->globalStop_ = ApplyEvaluatedBump(&row, evaluated, result->BaseResult(), scenario, state->input_, state->plan_, state->setupBytes_,
+                                                    index, remaining, &e);
+            return;
+        }
+        e.numericPayloadBytes_ -= ScenarioPayload(row);
+        Summarize(&row, evaluated, state->input_, nullptr);
+        state->globalStop_ = AccountWorkLimit(&row, remaining, 0, scenario.settings_.gridPoints_, &e);
+        AccountScenario(row, &e);
+        state->baseFailed_ = !row.priceAvailable_;
+        result->base_ = std::move(evaluated);
+        e.numericPayloadBytes_ = Add(e.numericPayloadBytes_, BasePayload(*result));
         e.numericPayloadBytes_ = Add(e.numericPayloadBytes_, ScenarioPayload(row));
-        const auto& observed = index == 0 ? result->BaseResult() : evaluated;
-        ObserveMemory(&e, scenario, observed, index == 0, state->plan_, state->setupBytes_, e.numericPayloadBytes_);
+        ObserveMemory(&e, scenario, result->BaseResult(), true, state->plan_, state->setupBytes_, e.numericPayloadBytes_);
     }
     void EarlyExercisePdeRiskInternal::Evaluator_::RunAll(EarlyExercisePdeRiskResult_* result, State_* state) {
-        for (size_t i = 0; i < result->scenarios_.size(); ++i) {
-            if (state->baseFailed_ || state->globalStop_) {
-                MarkNotRun(&result->scenarios_[i], state->baseFailed_);
-                ++result->execution_.notRunScenarios_;
-            } else
-                RunScenario(result, state, i);
+        if (result->scenarios_.empty())
+            return;
+        RunScenario(result, state, 0);
+        if (state->baseFailed_ || state->globalStop_) {
+            MarkTailNotRun(&result->scenarios_, &result->execution_, 1, state->baseFailed_);
+            return;
+        }
+        const size_t count = result->scenarios_.size();
+        if (count <= 1)
+            return;
+        Vector_<size_t> nonSpotIndices;
+        size_t spotCount = 0;
+        CollectNonSpotIndices(result->BaseResult().Request().market_, state->markets_, state->control_ != nullptr, &nonSpotIndices, &spotCount);
+        if (ShouldRunParallel(*result, state->input_, state->plan_, state->control_ != nullptr, spotCount, nonSpotIndices.size())) {
+            auto parallelResults = ExecuteNonSpotParallel(state->input_, state->plan_, state->markets_, nonSpotIndices, count);
+            ApplyParallelTail(&result->scenarios_, result->BaseResult(), state->input_, state->plan_, state->markets_, state->setupBytes_,
+                              &parallelResults, &result->execution_, &state->globalStop_);
+            return;
+        }
+        for (size_t i = 1; i < count; ++i) {
+            if (state->globalStop_) {
+                MarkTailNotRun(&result->scenarios_, &result->execution_, i, false);
+                return;
+            }
+            RunScenario(result, state, i);
         }
     }
     void EarlyExercisePdeRiskInternal::Evaluator_::Finish(EarlyExercisePdeRiskResult_* result, const State_& state) {

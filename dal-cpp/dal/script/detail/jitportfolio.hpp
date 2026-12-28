@@ -19,6 +19,10 @@ namespace Dal::Script::Detail {
         AadExecution_* execution_;
     };
 
+    bool TryJitPortfolioPassiveBatches(
+        const JitPortfolioSelection_& selection,
+        const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume);
+
     bool TryJitPortfolioWeightedBatches(
         const JitPortfolioSelection_& selection,
         const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume);
