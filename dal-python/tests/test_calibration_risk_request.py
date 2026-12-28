@@ -10,7 +10,7 @@ import pickle
 import dal
 import pytest
 
-from test_calibration_risk import captured_generic, captured_xccy
+from test_calibration_risk import _dupire_heartbeat_inputs, captured_generic, captured_xccy
 from test_dupire_risk import flat_calibration, inputs as dupire_inputs
 from test_quote_risk import _run_with_quote_risk_gil_heartbeat, _single_quote_risk_inputs
 
@@ -315,14 +315,8 @@ def test_concurrent_owned_requests_keep_exact_native_results():
 
 
 def test_native_requested_mapping_releases_gil_without_a_test_barrier():
-    settings = dal.DupireRiskInputs_(
-        quote_strikes=[75.0, 105.0, 135.0], quote_maturities=[0.4, 1.2],
-        quote_spreads=dal.DoubleMatrix_(3, 2), inclusion_spots=[60.0, 100.0, 140.0],
-        max_spot_spacing=0.5, inclusion_times=[ordinal / 20 for ordinal in range(1, 161)], max_time_spacing=0.05,
-    )
-    boundary = dal.CalibrationPullback_New(dal.DupireCalibration_New(dal.BSModelData_New(100, 0.2, 0.05, 0.02), settings))
+    boundary, seed = _dupire_heartbeat_inputs()
     plan = dal.CalibrationRiskPlan_New(boundary, request=dal.CalibrationRiskRequest_(inputs=[]))
-    seed = dal.CalibrationParameterAdjoints_New(boundary, dal.DoubleMatrix_(boundary.parameter_rows, boundary.parameter_cols, 0.25))
     reference = dal.PullbackCalibration(boundary, seed).total_adjoints.to_rows()
     result = _run_with_quote_risk_gil_heartbeat(lambda: dal.CalibrationRiskResult_New(plan, seed), barrier=lambda _: None)
     assert result.quote_risk.total_adjoints.to_rows() == reference
