@@ -4,6 +4,7 @@
 
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
+#include <dal/script/detail/jitsegmented.hpp>
 #include <dal/script/segmentedmontecarlo.hpp>
 #include <dal/script/simulation.hpp>
 
@@ -25,6 +26,7 @@ namespace Dal::Script {
 
         struct Lane_ {
             std::unique_ptr<Random_> random_;
+            std::unique_ptr<Detail::SegmentedJitWorkspace_> jitWorkspace_;
             Vector_<> gaussian_;
             Sum_ batch_;
             Resources_ resources_{};
@@ -77,7 +79,26 @@ namespace Dal::Script {
             return result;
         }
 
+        bool TryEvaluateJitBatch(const Detail::SegmentedJitKernel_* jitKernel, const PathBatch_& batch, Lane_* lane) {
+            if (!jitKernel)
+                return false;
+            if (!lane->jitWorkspace_)
+                lane->jitWorkspace_ = jitKernel->CreateWorkspace();
+            double value = 0.0;
+            if (!jitKernel->EvaluateBatch(batch, lane->random_.get(), &lane->gaussian_, lane->jitWorkspace_.get(), &value, &lane->batch_.gradient_))
+                return false;
+            if (!std::isfinite(value))
+                return false;
+            for (const double g : lane->batch_.gradient_)
+                if (!std::isfinite(g))
+                    return false;
+            lane->batch_.value_ = value;
+            Capture({jitKernel->TapeBytes(), jitKernel->CheckpointBytes(), 0U}, &lane->resources_);
+            return true;
+        }
+
         void EvaluateBatch(const BlackScholesSegmentedPath_& kernel,
+                           const Detail::SegmentedJitKernel_* jitKernel,
                            const Vector_<>& parameters,
                            const AAD::SegmentedPathSettings_& settings,
                            const PathBatch_& batch,
@@ -86,6 +107,11 @@ namespace Dal::Script {
             for (double& value : lane->batch_.gradient_)
                 value = 0.0;
             lane->resources_ = {};
+            if (TryEvaluateJitBatch(jitKernel, batch, lane))
+                return;
+            lane->batch_.value_ = 0.0;
+            for (double& value : lane->batch_.gradient_)
+                value = 0.0;
             if (lane->random_)
                 lane->random_->SkipNormalTo(batch.firstPath_);
             for (size_t i = 0; i < batch.pathCount_; ++i) {
@@ -96,6 +122,17 @@ namespace Dal::Script {
                 const auto& usage = path.Execution();
                 Capture({usage.peakTapeBytes_, usage.checkpointBytes_, usage.cleanupReserveBytes_}, &lane->resources_);
             }
+        }
+
+        std::shared_ptr<const Detail::SegmentedJitKernel_> MaybeCompileSegmentedJit(const BlackScholesSegmentedPath_& kernel,
+                                                                                   const Vector_<>& inputs,
+                                                                                   size_t pathCount,
+                                                                                   const SegmentedMonteCarloSettings_& request) {
+            if (pathCount < 4 || kernel.SimDim() == 0 || request.rsg_ == "irn")
+                return nullptr;
+            if (request.path_.recordingCapacityBudgetBytes_.has_value() || request.path_.checkpointCapacityBudgetBytes_.has_value())
+                return nullptr;
+            return Detail::TryCompileSegmentedJit(*kernel.PreparedHandle(), inputs, request);
         }
 
         SegmentedMonteCarloExecution_ Execution(size_t paths, const SegmentedMonteCarloSettings_& settings) {
@@ -127,6 +164,7 @@ namespace Dal::Script {
         execution.lanes_ = std::min({MAX_SEGMENTED_LANES, execution.batches_, pool->NumThreads()});
         REQUIRE2(execution.lanes_ > 0, "SegmentedMonteCarlo: thread pool must have a positive lane count", ScriptError_);
         auto lanes = MakeLanes(execution.lanes_, inputs.size(), kernel.SimDim(), std::move(prototype));
+        const auto jitKernel = MaybeCompileSegmentedJit(kernel, inputs, pathCount, request);
         Sum_ total(inputs.size());
         Resources_ resources{};
         for (size_t first = 0; first < execution.batches_;) {
@@ -137,7 +175,7 @@ namespace Dal::Script {
                 const PathBatch_ batch{request.firstPath_ + relative, std::min(SEGMENTED_BATCH_SIZE, pathCount - relative)};
                 Lane_* lane = &lanes[slot];
                 tasks.Spawn([&, batch, lane]() {
-                    EvaluateBatch(kernel, inputs, request.path_, batch, lane);
+                    EvaluateBatch(kernel, jitKernel.get(), inputs, request.path_, batch, lane);
                     return true;
                 });
             }
