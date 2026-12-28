@@ -1,6 +1,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -255,6 +256,7 @@ namespace Dal::PDE {
         }
         struct Envelope_ {
             size_t payload_, workspace_, peak_;
+            size_t workers_ = 1;
         };
         size_t RequestDynamic(const EarlyExercisePdeRiskRequest_& r) {
             return Add(Add(Mul(r.valuation_.market_.carry_.size(), sizeof(EarlyExercisePdeCarrySegment_)),
@@ -266,17 +268,28 @@ namespace Dal::PDE {
                        Add(Mul(scenarios, Add(512, Mul(r.valuation_.market_.carry_.size(), sizeof(EarlyExercisePdeCarrySegment_)))),
                            Mul(4, RequestDynamic(r))));
         }
-        Envelope_ Admit(const EarlyExercisePdeRiskRequest_& r, size_t scenarios, const Internal::PlanLayout_& layout) {
+        Envelope_ Admit(const EarlyExercisePdeRiskRequest_& r, size_t scenarios, const Internal::PlanLayout_& layout, size_t nonSpotCount) {
             const size_t records = Add(3, Mul(2, r.valuation_.market_.carry_.size()));
             const size_t payload = Add(Add(Add(Add(32768, Mul(2, RequestDynamic(r))), layout.payloadBytes_),
                                            Add(Mul(r.valuation_.settings_.gridPoints_, 8), Mul(Add(layout.counts_.steps_, 1), 128))),
                                        Add(Mul(records, 4096), Add(Mul(scenarios, 4096), Mul(r.valuation_.market_.carry_.size(), 64))));
             const size_t setup = SetupEnvelope(r, scenarios);
-            const size_t temporary =
-                Add(Add(setup, layout.planBytes_), std::max(layout.canonicalWorkspaceBytes_, Add(layout.payloadBytes_, layout.workspaceBytes_)));
+            const size_t shared = Add(setup, layout.planBytes_);
+            const size_t rollback = Add(layout.payloadBytes_, layout.workspaceBytes_);
+            size_t temporary = Add(shared, std::max(layout.canonicalWorkspaceBytes_, rollback));
             Budget(payload, r.risk_.numericPayloadBudgetBytes_, "risk.numeric_payload_budget_bytes");
             Budget(temporary, r.risk_.workspaceBudgetBytes_, "risk.workspace_budget_bytes");
-            return {payload, temporary, Add(payload, temporary)};
+            size_t workers = 1;
+            if (nonSpotCount >= 2 && ThreadPool_::ThreadNum() == 0 && Mul(layout.counts_.steps_, r.valuation_.settings_.gridPoints_) >= 8000) {
+                // Each worker owns at most one request, rollback result and scratch area.
+                const size_t request = Add(RequestDynamic(r), sizeof(EarlyExercisePdeRequest_));
+                const size_t perWorker = Add(rollback, Add(request, 1025 + sizeof(TaskHandle_) + sizeof(size_t)));
+                const size_t slots = (r.risk_.workspaceBudgetBytes_ - shared) / perWorker;
+                workers = std::max<size_t>(1, std::min({nonSpotCount, ThreadPool_::GetInstance()->NumThreads(), slots}));
+                if (workers > 1)
+                    temporary = std::max(temporary, Add(shared, Mul(workers, perWorker)));
+            }
+            return {payload, temporary, Add(payload, temporary), workers};
         }
         void ResolveRiskConfiguration(const EarlyExercisePdeRiskRequest_& r, EarlyExercisePdeRiskPlan_* p) {
             p->resolvedRisk_ = r.risk_;
@@ -723,9 +736,16 @@ namespace Dal::PDE {
                 ClearUnattemptedObservations(row);
             return global;
         }
-        void AccountScenario(const EarlyExercisePdeRiskScenario_& row, EarlyExercisePdeRiskExecution_* execution) {
+        void AccountScenario(const EarlyExercisePdeRiskScenario_& row,
+                             EarlyExercisePdeRiskExecution_* execution,
+                             EarlyExercisePdeRiskInternal::RollbackCounts_* counts) {
             execution->totalSolves_ = Add(execution->totalSolves_, row.totalSolves_);
             execution->workUnits_ = Add(execution->workUnits_, row.workUnits_);
+            if (counts) {
+                ++counts->rollbacks_;
+                counts->solves_ = Add(counts->solves_, row.totalSolves_);
+                counts->workUnits_ = Add(counts->workUnits_, row.workUnits_);
+            }
             if (row.status_ == ScenarioStatus_::NOT_RUN_WORK_LIMIT) {
                 ++execution->notRunScenarios_;
                 return;
@@ -755,6 +775,11 @@ namespace Dal::PDE {
                 ++*control->rollbacksStarted_;
             return PriceCall([&]() { return Internal::RollbackForRisk(scenario, plan, controlled ? &solverControl : nullptr); });
         }
+        size_t RollbackBytes(const EarlyExercisePdeRequest_& scenario, const EarlyExercisePdeResult_& observed, bool base) {
+            const size_t request = Add(sizeof(scenario), Add(Bytes(scenario.market_.carry_), Bytes(scenario.contract_.exerciseDates_)));
+            const size_t result = base ? sizeof(observed) : Add(observed.Execution().numericPayloadBytes_, FailureBytes(observed.Failure()));
+            return Add(request, Add(result, observed.Execution().peakWorkspaceBytes_));
+        }
         void ObserveMemory(EarlyExercisePdeRiskExecution_* execution,
                            const EarlyExercisePdeRequest_& scenario,
                            const EarlyExercisePdeResult_& observed,
@@ -762,10 +787,7 @@ namespace Dal::PDE {
                            const Internal::Plan_& plan,
                            size_t setupBytes,
                            size_t payloadBytes) {
-            size_t temporary = Add(Add(setupBytes, plan.StorageBytes()),
-                                   Add(sizeof(scenario), Add(Bytes(scenario.market_.carry_), Bytes(scenario.contract_.exerciseDates_))));
-            temporary = Add(temporary, observed.Execution().peakWorkspaceBytes_);
-            temporary = Add(temporary, base ? sizeof(observed) : Add(observed.Execution().numericPayloadBytes_, FailureBytes(observed.Failure())));
+            const size_t temporary = Add(Add(setupBytes, plan.StorageBytes()), RollbackBytes(scenario, observed, base));
             execution->peakWorkspaceBytes_ = std::max(execution->peakWorkspaceBytes_, temporary);
             execution->peakNativeBytes_ = std::max(execution->peakNativeBytes_, Add(payloadBytes, temporary));
         }
@@ -882,6 +904,8 @@ namespace Dal::PDE {
         const Envelope_& envelope_;
         const TestControl_* control_;
         size_t setupBytes_;
+        size_t nonSpotCount_;
+        RollbackCounts_* counts_;
         bool globalStop_ = false, baseFailed_ = false;
     };
     void EarlyExercisePdeRiskInternal::Evaluator_::Initialize(EarlyExercisePdeRiskResult_* result, const State_& state) {
@@ -911,61 +935,16 @@ namespace Dal::PDE {
                 ++execution->notRunScenarios_;
             }
         }
-        void CollectNonSpotIndices(const EarlyExercisePdeMarket_& baseMarket,
-                                   const Vector_<EarlyExercisePdeMarket_>& markets,
-                                   bool hasControl,
-                                   Vector_<size_t>* nonSpot,
-                                   size_t* spotCount) {
-            *spotCount = 0;
-            nonSpot->reserve(markets.size());
-            for (size_t i = 0; i < markets.size(); ++i) {
-                if (!hasControl && SamePdeMarket(baseMarket, markets[i]))
-                    ++*spotCount;
-                else
-                    nonSpot->push_back(i + 1);
-            }
-        }
-        std::vector<std::optional<EarlyExercisePdeResult_>> ExecuteNonSpotParallel(const EarlyExercisePdeRiskRequest_& input,
-                                                                                   const Internal::Plan_& plan,
-                                                                                   const Vector_<EarlyExercisePdeMarket_>& markets,
-                                                                                   const Vector_<size_t>& indices,
-                                                                                   size_t count) {
-            auto* pool = ThreadPool_::GetInstance();
-            std::vector<std::optional<EarlyExercisePdeResult_>> results(count);
-            std::vector<std::exception_ptr> errors(count);
-            std::vector<TaskHandle_> tasks;
-            tasks.reserve(indices.size());
-            for (size_t idx : indices) {
-                tasks.push_back(pool->SpawnTask([&, idx]() {
-                    try {
-                        const auto scenario = ScenarioRequest(input, &markets[idx - 1], input.valuation_.settings_.maxWorkUnits_);
-                        results[idx].emplace(ExecuteScenario(scenario, plan, idx, nullptr));
-                    } catch (...) {
-                        errors[idx] = std::current_exception();
-                    }
-                    return true;
-                }));
-            }
-            for (auto& task : tasks)
-                pool->ActiveWait(task);
-            for (size_t idx : indices)
-                if (errors[idx])
-                    std::rethrow_exception(errors[idx]);
-            return results;
-        }
         void ApplyReusedSpot(EarlyExercisePdeRiskScenario_* row,
                              const EarlyExercisePdeRiskScenario_& baseRow,
                              const EarlyExercisePdeResult_& base,
                              const EarlyExercisePdeRequest_& scenario,
                              const EarlyExercisePdeRiskRequest_& input,
-                             const Internal::Plan_& plan,
-                             size_t setupBytes,
                              EarlyExercisePdeRiskExecution_* e) {
             e->numericPayloadBytes_ -= ScenarioPayload(*row);
             ReuseSpotScenario(row, baseRow, base, scenario, input);
-            AccountScenario(*row, e);
+            AccountScenario(*row, e, nullptr);
             e->numericPayloadBytes_ = Add(e->numericPayloadBytes_, ScenarioPayload(*row));
-            ObserveMemory(e, scenario, base, false, plan, setupBytes, e->numericPayloadBytes_);
         }
         bool ApplyEvaluatedBump(EarlyExercisePdeRiskScenario_* row,
                                 const EarlyExercisePdeResult_& evaluated,
@@ -976,47 +955,74 @@ namespace Dal::PDE {
                                 size_t setupBytes,
                                 size_t index,
                                 size_t remaining,
-                                EarlyExercisePdeRiskExecution_* e) {
+                                EarlyExercisePdeRiskExecution_* e,
+                                EarlyExercisePdeRiskInternal::RollbackCounts_* counts) {
             e->numericPayloadBytes_ -= ScenarioPayload(*row);
             Summarize(row, evaluated, input, &base);
             const bool globalStop = AccountWorkLimit(row, remaining, index, scenario.settings_.gridPoints_, e);
-            AccountScenario(*row, e);
+            AccountScenario(*row, e, counts);
             e->numericPayloadBytes_ = Add(e->numericPayloadBytes_, ScenarioPayload(*row));
             ObserveMemory(e, scenario, evaluated, false, plan, setupBytes, e->numericPayloadBytes_);
             return globalStop;
         }
-        bool ShouldRunParallel(const EarlyExercisePdeRiskResult_& result,
-                               const EarlyExercisePdeRiskRequest_& input,
-                               const Internal::Plan_& plan,
-                               bool hasControl,
-                               size_t spotCount,
-                               size_t nonSpotCount) noexcept {
-            auto* pool = ThreadPool_::GetInstance();
-            if (hasControl || pool->NumThreads() <= 1 || ThreadPool_::ThreadNum() != 0 || nonSpotCount < 2)
-                return false;
-            const size_t gridWork = plan.Steps().size() * static_cast<size_t>(input.valuation_.settings_.gridPoints_);
-            return gridWork >= 8000 && HasEnoughBudgetForParallel(result, input, plan, spotCount, nonSpotCount);
-        }
         void ApplyParallelTail(Vector_<EarlyExercisePdeRiskScenario_>* scenarios,
                                const EarlyExercisePdeResult_& base,
-                               const EarlyExercisePdeRiskRequest_& input,
-                               const Internal::Plan_& plan,
-                               const Vector_<EarlyExercisePdeMarket_>& markets,
-                               size_t setupBytes,
-                               std::vector<std::optional<EarlyExercisePdeResult_>>* parallelResults,
-                               EarlyExercisePdeRiskExecution_* e,
-                               bool* globalStop) {
+                               const EarlyExercisePdeRiskInternal::Evaluator_::State_& state,
+                               EarlyExercisePdeRiskExecution_* e) {
+            const auto& input = state.input_;
+            const size_t workers = state.envelope_.workers_;
+            Vector_<size_t> peaks(workers, 0);
+            Vector_<TaskHandle_> tasks;
+            tasks.reserve(workers);
+            auto* pool = ThreadPool_::GetInstance();
+            std::atomic<size_t> next{1};
+            const auto run = [&](size_t slot) {
+                for (;;) {
+                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= scenarios->size())
+                        return true;
+                    const auto& market = state.markets_[i - 1];
+                    if (SamePdeMarket(base.Request().market_, market))
+                        continue;
+                    const auto scenario = ScenarioRequest(input, &market, input.valuation_.settings_.maxWorkUnits_);
+                    const auto result = ExecuteScenario(scenario, state.plan_, i, nullptr);
+                    Summarize(&(*scenarios)[i], result, input, &base);
+                    peaks[slot] = std::max(peaks[slot], RollbackBytes(scenario, result, false));
+                }
+            };
+            try {
+                for (size_t slot = 0; slot < workers; ++slot)
+                    tasks.push_back(pool->SpawnTask([&, slot] { return run(slot); }));
+                for (auto& task : tasks) {
+                    pool->ActiveWait(task);
+                    task.get();
+                }
+            } catch (...) {
+                // A failed submission or worker must not outlive any captured state.
+                for (auto& task : tasks)
+                    if (task.valid())
+                        pool->ActiveWait(task);
+                throw;
+            }
+            // Reduce in scenario order after releasing every full bump result.
+            size_t temporary = Add(Add(state.setupBytes_, state.plan_.StorageBytes()), Add(Bytes(tasks), Bytes(peaks)));
+            for (size_t peak : peaks)
+                temporary = Add(temporary, peak);
+            e->peakWorkspaceBytes_ = std::max(e->peakWorkspaceBytes_, temporary);
             for (size_t i = 1; i < scenarios->size(); ++i) {
+                auto& row = (*scenarios)[i];
+                const auto& market = state.markets_[i - 1];
                 const size_t remaining = input.risk_.maxWorkUnits_ - e->workUnits_;
-                const auto scenario = ScenarioRequest(input, &markets[i - 1], remaining);
-                if (!(*parallelResults)[i]) {
-                    ApplyReusedSpot(&(*scenarios)[i], (*scenarios)[0], base, scenario, input, plan, setupBytes, e);
+                if (SamePdeMarket(base.Request().market_, market)) {
+                    const auto scenario = ScenarioRequest(input, &market, remaining);
+                    ApplyReusedSpot(&row, (*scenarios)[0], base, scenario, input, e);
                 } else {
-                    *globalStop =
-                        ApplyEvaluatedBump(&(*scenarios)[i], *(*parallelResults)[i], base, scenario, input, plan, setupBytes, i, remaining, e);
-                    (*parallelResults)[i].reset();
+                    AccountWorkLimit(&row, remaining, i, input.valuation_.settings_.gridPoints_, e);
+                    AccountScenario(row, e, state.counts_);
+                    e->numericPayloadBytes_ = Add(e->numericPayloadBytes_, FailureBytes(row.failure_));
                 }
             }
+            e->peakNativeBytes_ = std::max(e->peakNativeBytes_, Add(e->numericPayloadBytes_, temporary));
         }
     } // namespace
     void EarlyExercisePdeRiskInternal::Evaluator_::RunScenario(EarlyExercisePdeRiskResult_* result, State_* state, size_t index) {
@@ -1025,19 +1031,19 @@ namespace Dal::PDE {
         const size_t remaining = state->input_.risk_.maxWorkUnits_ - e.workUnits_;
         const auto scenario = ScenarioRequest(state->input_, index == 0 ? nullptr : &state->markets_[index - 1], remaining);
         if (index > 0 && CanUseSpotReuse(result->BaseResult(), scenario, state->control_)) {
-            ApplyReusedSpot(&row, result->scenarios_[0], result->BaseResult(), scenario, state->input_, state->plan_, state->setupBytes_, &e);
+            ApplyReusedSpot(&row, result->scenarios_[0], result->BaseResult(), scenario, state->input_, &e);
             return;
         }
         auto evaluated = ExecuteScenario(scenario, state->plan_, index, state->control_);
         if (index > 0) {
             state->globalStop_ = ApplyEvaluatedBump(&row, evaluated, result->BaseResult(), scenario, state->input_, state->plan_, state->setupBytes_,
-                                                    index, remaining, &e);
+                                                    index, remaining, &e, state->counts_);
             return;
         }
         e.numericPayloadBytes_ -= ScenarioPayload(row);
         Summarize(&row, evaluated, state->input_, nullptr);
         state->globalStop_ = AccountWorkLimit(&row, remaining, 0, scenario.settings_.gridPoints_, &e);
-        AccountScenario(row, &e);
+        AccountScenario(row, &e, state->counts_);
         state->baseFailed_ = !row.priceAvailable_;
         result->base_ = std::move(evaluated);
         e.numericPayloadBytes_ = Add(e.numericPayloadBytes_, BasePayload(*result));
@@ -1055,13 +1061,9 @@ namespace Dal::PDE {
         const size_t count = result->scenarios_.size();
         if (count <= 1)
             return;
-        Vector_<size_t> nonSpotIndices;
-        size_t spotCount = 0;
-        CollectNonSpotIndices(result->BaseResult().Request().market_, state->markets_, state->control_ != nullptr, &nonSpotIndices, &spotCount);
-        if (ShouldRunParallel(*result, state->input_, state->plan_, state->control_ != nullptr, spotCount, nonSpotIndices.size())) {
-            auto parallelResults = ExecuteNonSpotParallel(state->input_, state->plan_, state->markets_, nonSpotIndices, count);
-            ApplyParallelTail(&result->scenarios_, result->BaseResult(), state->input_, state->plan_, state->markets_, state->setupBytes_,
-                              &parallelResults, &result->execution_, &state->globalStop_);
+        if (state->envelope_.workers_ > 1 &&
+            HasEnoughBudgetForParallel(*result, state->input_, state->plan_, count - 1 - state->nonSpotCount_, state->nonSpotCount_)) {
+            ApplyParallelTail(&result->scenarios_, result->BaseResult(), *state, &result->execution_);
             return;
         }
         for (size_t i = 1; i < count; ++i) {
@@ -1085,7 +1087,8 @@ namespace Dal::PDE {
         Budget(e.peakNativeBytes_, state.envelope_.peak_, "peak_storage_layout");
     }
     EarlyExercisePdeRiskResult_ EarlyExercisePdeRiskInternal::Evaluator_::Run(const EarlyExercisePdeRiskRequest_& input,
-                                                                              const TestControl_* control) {
+                                                                              const TestControl_* control,
+                                                                              RollbackCounts_* counts) {
         ValidateEarlyExercisePdeRiskRequest(input);
         const size_t count = ScenarioCount(input);
         Budget(count, input.risk_.maxScenarios_, "risk.max_scenarios");
@@ -1093,9 +1096,14 @@ namespace Dal::PDE {
         auto axes = Axes(input);
         const auto markets = ScenarioMarkets(input, &axes, count);
         const auto layout = PriceCall([&]() { return Internal::PreviewPlan(input.valuation_, markets); });
-        const auto envelope = Admit(input, count, layout);
+        const size_t nonSpotCount = control ? 0 : std::count_if(markets.begin(), markets.end(), [&](const auto& market) {
+            return !SamePdeMarket(input.valuation_.market_, market);
+        });
+        const auto envelope = Admit(input, count, layout, nonSpotCount);
         const auto plan = PriceCall([&]() { return Internal::BuildPlan(input.valuation_, markets, &layout); });
-        State_ state{input, plan, axes, markets, envelope, control, SetupBytes(axes, markets)};
+        if (counts)
+            *counts = {};
+        State_ state{input, plan, axes, markets, envelope, control, SetupBytes(axes, markets), nonSpotCount, counts};
         EarlyExercisePdeRiskResult_ result;
         Initialize(&result, state);
         RunAll(&result, &state);

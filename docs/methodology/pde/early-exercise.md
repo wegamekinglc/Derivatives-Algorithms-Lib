@@ -413,15 +413,22 @@ positive finite bump per segment. Disabled-axis fields are still validated.
 All admitted scenarios share one grid, dated time grid, step subdivision,
 theta/damping schedule, residual tolerance and interpolation policy
 (`LINEAR_SPOT`). Planning checks monotonicity across base and admitted bumps
-before rollback. Each scenario rebuilds coefficients, discounted boundaries
-and exercise decisions. It does not reuse the base contact mask.
+before rollback. Changes to volatility or carry require new coefficients,
+discounted boundaries and exercise decisions. A pure spot shift leaves the
+fixed-grid solution unchanged. With a successful base and enough remaining
+work for an equivalent solve, the engine interpolates that solution at the
+shifted spot and checks contact membership there.
 
 For a parameter bump `a`, the first derivative estimate is
 `(V(x+a)-V(x-a))/(2*a)`. Gamma uses
 `(V(S+a)-2*V(S)+V(S-a))/(a*a)`. Delta and Gamma share four spot scenarios;
 each other admitted axis has four scenarios for coarse/fine central estimates.
-The base runs first, followed by Spot, Volatility, then Rate/DividendYield
-per segment; each axis runs coarse minus/plus then fine minus/plus.
+The base runs first. Results and budget charges follow Spot, Volatility,
+then Rate/DividendYield per segment, with coarse minus/plus and then fine
+minus/plus within each axis. Independent rollbacks can run in parallel
+when the remaining work covers their worst case and the workspace cap
+admits multiple workers. Tighter budgets reduce concurrency or select
+sequential execution.
 In a nondegenerate, fully admitted request with all switches enabled and
 `m` carry segments, the count is `1+4*(2+2*m)`.
 
@@ -461,13 +468,20 @@ reduce the selected axes or bump scales.
 Risk defaults are `maxScenarios_=129`, `maxWorkUnits_=100000000`,
 `numericPayloadBudgetBytes_=67108864` and
 `workspaceBudgetBytes_=268435456`. The valuation's own work/byte limits
-also apply. Risk work is cumulative over every solve in every attempted
-scenario, including American penalty iterations. Count and byte envelopes
-are admitted before rollback; zero is a real cap. Only the base's full
-rollback result is retained; bumped results are summarized and released.
-The shared plan is charged once to its owner, and reported actual native
-peak measures simultaneously live storage. Allocator bookkeeping, process
-RSS and caller-owned copies are outside these byte budgets.
+also apply. `totalSolves_` and `workUnits_` charge every attempted scenario
+including American penalty iterations. Spot reuse incurs the base solve
+and work charges. To obtain actual solve and work counts, subtract the
+base counts once per reused spot scenario. The benchmark command
+`pde_perf --risk Bermudan17 verify 1` reports `executed_rollbacks`,
+`executed_solves` and `executed_work_units` alongside the budget charges.
+
+Count and byte envelopes are checked before rollback. Zero is a real cap.
+The shared plan is charged once. Each worker summarizes and releases the
+current bump before claiming another. Parallel peak reporting conservatively
+sums the workers' largest request, result and scratch footprints for that
+phase. It compares this with the planning and base phases separately.
+Allocator bookkeeping, process RSS and caller-owned copies are outside
+these byte budgets.
 
 Malformed requests raise `InvalidEarlyExercisePdeRiskRequest`; preflight
 count/byte rejection raises `EarlyExercisePdeRiskBudgetExceeded`.
@@ -477,10 +491,11 @@ Numerical or work failure returns an owning inspectable result.
 unavailable selected risk, or `EarlyExercisePdeRiskUnknownRiskId` for an
 unknown/unrequested ID. IDs are case-sensitive.
 
-For all admitted full-axis requests, `m` carry segments require `9+8*m`
-rollbacks (17 for one segment, 25 for two); Delta/Gamma share spot work.
+For a complete full-axis request, `m` carry segments yield `9+8*m`
+scenarios. With four spot reuses this gives 13 rollbacks for 17 scenarios
+with one segment and 21 rollbacks for 25 scenarios with two segments.
 Retained storage is the full base diagnostics, shared plan and scenario/risk
-summaries. Peak storage additionally includes one full bump and scratch.
+summaries. Each active worker needs space for one full bump and scratch.
 American worst-case exercise-region capacity can grow as nodes × time steps;
 the complete interface does not have an O(nodes) memory bound. Detached
 getter copies are caller-owned and are released independently.

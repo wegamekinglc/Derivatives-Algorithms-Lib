@@ -6,6 +6,7 @@
 #include <string>
 
 #include <dal/benchmarks/bench.hpp>
+#include <dal/math/pde/earlyexercisepderiskinternal.hpp>
 
 #include "reference.hpp"
 
@@ -22,7 +23,8 @@ namespace {
 
     void PrintIdentity(const char* name, const EarlyExercisePdeRiskRequest_& request) {
         const auto reference = Reference(request);
-        const auto risk = EvaluateEarlyExercisePdeRisk(request);
+        PDE::EarlyExercisePdeRiskInternal::RollbackCounts_ actual;
+        const auto risk = PDE::EarlyExercisePdeRiskInternal::Evaluator_::Run(request, nullptr, &actual);
         CheckIdentity(reference, risk);
         REQUIRE(risk.Status() == EarlyExercisePdeRiskStatus_(std::string(name) == "Boundary17" ? "PARTIAL" : "COMPLETE"),
                 "benchmark aggregate status mismatch");
@@ -30,6 +32,8 @@ namespace {
         std::cout << std::setprecision(17) << "{\"case\":\"" << name << "\",\"status\":\"" << risk.Status().String() << "\",\"plan_id\":\""
                   << risk.Plan().planId_ << "\",\"price\":" << risk.Price() << ",\"steps\":" << risk.Plan().plannedSteps_
                   << ",\"scenarios\":" << risk.Scenarios().size() << ",\"solves\":" << e.totalSolves_ << ",\"work\":" << e.workUnits_
+                  << ",\"executed_rollbacks\":" << actual.rollbacks_ << ",\"executed_solves\":" << actual.solves_
+                  << ",\"executed_work_units\":" << actual.workUnits_
                   << ",\"payload\":" << e.numericPayloadBytes_ << ",\"workspace\":" << e.peakWorkspaceBytes_
                   << ",\"peak_native\":" << e.peakNativeBytes_ << ",\"planned_payload\":" << e.plannedNumericPayloadBytes_
                   << ",\"planned_workspace\":" << e.plannedWorkspaceBytes_ << ",\"planned_peak\":" << e.plannedPeakNativeBytes_ << "}\n";
