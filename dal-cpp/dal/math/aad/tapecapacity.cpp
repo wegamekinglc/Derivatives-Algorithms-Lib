@@ -54,14 +54,15 @@ namespace Dal::AAD {
 
     size_t TapeCapacityBudget_::LimitBytes() const { return limitBytes_; }
 
-    size_t TapeCapacityBudget_::CapacityBytes() const {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        return capacityBytes_;
-    }
+    size_t TapeCapacityBudget_::CapacityBytes() const { return capacityBytes_.load(std::memory_order_acquire); }
 
-    size_t TapeCapacityBudget_::PeakCapacityBytes() const {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        return peakBytes_;
+    size_t TapeCapacityBudget_::PeakCapacityBytes() const { return peakBytes_.load(std::memory_order_relaxed); }
+
+    // Writers hold the ledger lock. Publish the peak before the current capacity.
+    void TapeCapacityBudget_::SetCapacity(size_t bytes) noexcept {
+        if (bytes > PeakCapacityBytes())
+            peakBytes_.store(bytes, std::memory_order_relaxed);
+        capacityBytes_.store(bytes, std::memory_order_release);
     }
 
     // Edge and vector blocks keep their first allocation across Clear().
@@ -90,8 +91,9 @@ namespace Dal::AAD {
         auto& ledger = *budget_;
         const std::lock_guard<std::mutex> lock(ledger.mutex_);
         const auto bytes = TapeCleanupCapacityBytes();
-        RequireCapacity(ledger.capacityBytes_, ledger.cleanupBytes_, ledger.limitBytes_);
-        RequireCapacity(ledger.capacityBytes_ + ledger.cleanupBytes_, bytes, ledger.limitBytes_);
+        const size_t current = ledger.CapacityBytes();
+        RequireCapacity(current, ledger.cleanupBytes_, ledger.limitBytes_);
+        RequireCapacity(current + ledger.cleanupBytes_, bytes, ledger.limitBytes_);
         ledger.cleanupBytes_ += bytes;
         cleanupBytes_ = bytes;
     }
@@ -109,7 +111,7 @@ namespace Dal::AAD {
                 prior = TotalBytes(ledger.firstSizes_);
             else if (const auto entry = ledger.otherTapes_.find(tape); entry != ledger.otherTapes_.end())
                 prior = TotalBytes(entry->second);
-            const auto otherTapes = ledger.capacityBytes_ - prior - TotalBytes(initialSizes_);
+            const auto otherTapes = ledger.CapacityBytes() - prior - TotalBytes(initialSizes_);
             const auto available = ledger.limitBytes_ - ledger.cleanupBytes_;
             RequireCapacity(otherTapes, capacity, available);
             const auto cleanup = reserveCleanup ? TapeCleanupCapacityBytes() : 0;
@@ -122,10 +124,9 @@ namespace Dal::AAD {
                 sizes_ = &ledger.otherTapes_[tape];
             *sizes_ = sizes;
             lists_ = {&tape->nodes_, &tape->edges_, &tape->adjointsMulti_, tape};
-            ledger.capacityBytes_ = otherTapes + capacity;
+            ledger.SetCapacity(otherTapes + capacity);
             ledger.cleanupBytes_ += cleanup;
             cleanupBytes_ += cleanup;
-            ledger.peakBytes_ = std::max(ledger.peakBytes_, ledger.capacityBytes_);
             ++ledger.activeScopes_;
         }
     }
@@ -134,8 +135,7 @@ namespace Dal::AAD {
         auto& ledger = *budget_;
         {
             const std::lock_guard<std::mutex> lock(ledger.mutex_);
-            for (const auto bytes : initialSizes_)
-                ledger.capacityBytes_ -= bytes;
+            ledger.SetCapacity(ledger.CapacityBytes() - TotalBytes(initialSizes_));
             ledger.cleanupBytes_ -= cleanupBytes_;
         }
         activeScope = nullptr;
@@ -175,20 +175,21 @@ namespace Dal::AAD {
         const bool cleanup = replacement && cleanupBytes_ != 0;
         if (cleanup)
             REQUIRE(bytes <= cleanupBytes_, "Tape capacity: replacement exceeds reserved cleanup payload");
-        RequireCapacity(ledger.capacityBytes_, bytes, cleanup ? ledger.limitBytes_ : ledger.limitBytes_ - ledger.cleanupBytes_);
+        const size_t current = ledger.CapacityBytes();
+        RequireCapacity(current, bytes, cleanup ? ledger.limitBytes_ : ledger.limitBytes_ - ledger.cleanupBytes_);
         (*sizes_)[slot] += bytes;
-        ledger.capacityBytes_ += bytes;
-        ledger.peakBytes_ = std::max(ledger.peakBytes_, ledger.capacityBytes_);
+        ledger.SetCapacity(current + bytes);
     }
 
     void TapeCapacityScope_::Release(size_t slot, size_t bytes) noexcept {
         auto& ledger = *budget_;
         const std::lock_guard<std::mutex> lock(ledger.mutex_);
         auto& capacity = (*sizes_)[slot];
-        if (bytes > capacity || bytes > ledger.capacityBytes_)
+        const size_t current = ledger.CapacityBytes();
+        if (bytes > capacity || bytes > current)
             std::terminate();
         capacity -= bytes;
-        ledger.capacityBytes_ -= bytes;
+        ledger.SetCapacity(current - bytes);
     }
 
     BlockAllocationTicket_::BlockAllocationTicket_(const void* list, size_t bytes) : BlockAllocationTicket_(list, bytes, false) {}
