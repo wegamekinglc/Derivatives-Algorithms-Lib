@@ -536,6 +536,22 @@ TEST(ScriptExerciseLSMCTest, TestQrPivotKeepsFirstEligibleColumnAcrossRoundoff) 
     ASSERT_NO_FATAL_FAILURE(check(std::nextafter(rankTolerance, 0.0), rankTolerance, 1));
 }
 
+TEST(ScriptExerciseLSMCTest, TestQrPivotUsesLargestRemainingNormForRoundoff) {
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    constexpr double rankTolerance = 1e-10;
+    RegressionQR::Workspace_<3> ws;
+    ws.rows_ = 60;
+    ws.basis_ = 3;
+    for (int k : {60, 61}) {
+        SCOPED_TRACE(k);
+        // Only the last two columns are within roundoff of the maximum in both cases.
+        ws.colNormSq_ = {0.5, 0.5 * (1.0 + k * eps), 0.5 * (1.0 + 90.0 * eps)};
+        const auto [pivot, squared] = RegressionQR::SelectPivot(ws, 0, rankTolerance * rankTolerance);
+        ASSERT_EQ(pivot, 1U);
+        ASSERT_EQ(squared, ws.colNormSq_[1]);
+    }
+}
+
 TEST(ScriptExerciseLSMCTest, TestQrNormPreservesVerySmallAndVeryLargeColumns) {
     for (double magnitude : {std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::max() / 4.}) {
         Vector_<> column(4, magnitude);

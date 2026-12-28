@@ -82,16 +82,21 @@ namespace Dal::Script::RegressionQR {
     }
 
     template <size_t N_> std::pair<size_t, double> SelectPivot(const Workspace_<N_>& ws, size_t step, double minNormSq = 0.0) {
-        // Keep the first eligible column when the dot products differ only by summation roundoff.
-        const double normFactor = 1.0 + ws.rows_ * std::numeric_limits<double>::epsilon();
         size_t pivot = step;
         double best = 0.0;
         for (size_t term = step; term < ws.basis_; ++term) {
             const double squared = ws.colNormSq_[term];
-            if (squared > (best < minNormSq ? best : best * normFactor)) {
+            if (squared > best) {
                 best = squared;
                 pivot = term;
             }
+        }
+        // Near equality is not transitive. Compare earlier eligible columns to the same maximum.
+        const double normFactor = 1.0 + ws.rows_ * std::numeric_limits<double>::epsilon();
+        for (size_t term = step; term < pivot; ++term) {
+            const double squared = ws.colNormSq_[term];
+            if (squared >= minNormSq && squared * normFactor >= best)
+                return {term, squared};
         }
         return {pivot, best};
     }
