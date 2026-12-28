@@ -51,8 +51,9 @@ namespace Dal::AAD {
             SolveAccuracyEvent_ event_;
 
             void ReverseChannel(size_t channel, SolveAccuracyReport_* report) {
-                const auto seeds = CollectSeeds(outputs_, channel);
-                if (!std::all_of(seeds.begin(), seeds.end(), [](double value) { return value == 0.0; })) {
+                bool anyNonZero = false;
+                const auto seeds = CollectSeeds(outputs_, channel, &anyNonZero);
+                if (anyNonZero) {
                     const auto risk = step_.Reverse(seeds);
                     CopySolveAccuracyErrors(risk.transposeBackwardErrors_, report, channel);
                     Scatter(&inputs_.rates_, risk.rates_, channel);
@@ -69,8 +70,7 @@ namespace Dal::AAD {
             }
 
         public:
-            SampledThetaStepPayload_(const NativeInputSlots_&,
-                                     const SampledThetaStepBindings_& inputs,
+            SampledThetaStepPayload_(const SampledThetaStepBindings_& inputs,
                                      const PDE::SampledThetaStepPullback_& captured,
                                      const SolveAccuracyEvent_& event)
                 : inputs_(inputs), step_(captured), outputs_(step_.Solution().Rows(), step_.Solution().Cols()), event_(event) {}
@@ -99,7 +99,7 @@ namespace Dal::AAD {
             const auto identity = NativeRecordedOperation_::AccuracyRecording(recording, false);
             const auto token = NewSolveAccuracyEvent(identity.recording_);
             auto event =
-                NativeRecordedOperation_::MakeEvent<LinearSolveEvent_<SampledThetaStepPayload_, true>>(tape, tape, bindings, captured, token);
+                NativeRecordedOperation_::MakeEvent<LinearSolveEvent_<SampledThetaStepPayload_, true, false>>(tape, tape, bindings, captured, token);
             auto diagnostics = event->Diagnostics();
             auto solution = PublishSolve(recording, tape, std::move(event));
             return CheckedSampledThetaStepResult_{std::move(solution), std::move(diagnostics), token};

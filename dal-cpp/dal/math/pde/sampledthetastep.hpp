@@ -31,6 +31,7 @@ namespace Dal::PDE {
         LinearSolveAccuracyPolicy_ policy_;
         double dt_, theta_, implicitMultiplier_, explicitMultiplier_;
         std::array<bool, 2> externalBoundaries_;
+        bool safeGenerator_ = false;
 
         void BuildGenerator(const SampledThetaStepInputs_& inputs);
         void BuildFactors(double tolerance);

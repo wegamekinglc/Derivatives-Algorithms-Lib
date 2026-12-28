@@ -3022,3 +3022,220 @@ TEST(JitRecordTest, TestAvx512MicroarchVfpclassKortestAndCompactStubs) {
     ASSERT_TRUE(ContainsVexKortestb(kDual.codeBegin_, kDual.codeBytes_));
     ASSERT_GT(kDual.codeBytes_, 0U);
 }
+
+namespace {
+    Jit::Graph_ BuildAlgebraicAndPowGraph() {
+        Jit::Graph_ g{3, 1};
+        const auto x = g.Input(0), y = g.Input(1), w = g.Input(2), z = g.Input(3);
+        const auto a = x + z * 0.2;
+        const auto b = y + 1.5;
+        const auto negComb = (a + (-b)) + ((-a) + b * 1.1) + (a - (-b)) + ((-a) * (-b)) + ((-a) * 2.5) + ((-a) / (-b));
+        const auto constChain = (a * 1.25) * 0.8 + Jit::Max(a, a) + Jit::Min(b, b);
+        const auto p = a + 1.2;
+        const auto pows = Jit::Pow(p, g.Literal(1.5)) + Jit::Pow(p, g.Literal(5.0)) * 0.01 + Jit::Pow(p, g.Literal(6.0)) * 0.002 +
+                          Jit::Pow(p, g.Literal(8.0)) * 0.0005 + Jit::Pow(p, g.Literal(-3.0)) + Jit::Pow(p, g.Literal(-4.0));
+        const auto sq = Jit::Sqrt(b + w * w);
+        g.root_ = (negComb + constChain + pows + sq * (w + 1.0) + sq * a).slot_;
+        return g;
+    }
+
+    AAD::Number_ EvalAlgebraicAndPowAad(const std::vector<AAD::Number_>& in, double z) {
+        const AAD::Number_ a = in[0] + z * 0.2;
+        const AAD::Number_ b = in[1] + 1.5;
+        const AAD::Number_ negComb = (a + (-b)) + ((-a) + b * 1.1) + (a - (-b)) + ((-a) * (-b)) + ((-a) * 2.5) + ((-a) / (-b));
+        const AAD::Number_ constChain = (a * 1.25) * 0.8 + Dal::max(a, a) + Dal::min(b, b);
+        const AAD::Number_ p = a + 1.2;
+        const AAD::Number_ pows = Dal::pow(p, 1.5) + Dal::pow(p, 5.0) * 0.01 + Dal::pow(p, 6.0) * 0.002 + Dal::pow(p, 8.0) * 0.0005 +
+                                  Dal::pow(p, -3.0) + Dal::pow(p, -4.0);
+        const AAD::Number_ sq = Dal::sqrt(b + in[2] * in[2]);
+        return negComb + constChain + pows + sq * (in[2] + 1.0) + sq * a;
+    }
+
+    Jit::Graph_ BuildHoistedMarketDualGraph() {
+        Jit::Graph_ g{4, 3};
+        const auto x0 = g.Input(0), x1 = g.Input(1), x2 = g.Input(2), x3 = g.Input(3);
+        const auto z0 = g.Input(4), z1 = g.Input(5), z2 = g.Input(6);
+        const auto m0 = Jit::Exp(x0 * 0.1);
+        const auto m1 = Jit::Log(x1 + 1.5);
+        const auto m2 = m0 * m1 + Jit::Sqrt(x2 + 1.0);
+        const auto m3 = m2 / (x3 + 2.0);
+        const auto m4 = Jit::Exp(m3 * 0.25) - m0;
+        const auto m5 = m1 * m4 + m2;
+        const auto p0 = Jit::Exp(m0 * z0 * 0.2 + m1 * 0.1);
+        const auto p1 = Jit::Exp(m2 * z1 * 0.15 - m3 * 0.1);
+        const auto p2 = Jit::Exp(m4 * z2 * 0.1 + m5 * 0.05);
+        g.root_ = (p0 * m2 + p1 * m4 + p2 * m5 + m3 * (p0 - p1)).slot_;
+        return g;
+    }
+
+    AAD::Number_ EvalHoistedMarketDualAad(const std::vector<AAD::Number_>& in, const std::array<double, 3>& z) {
+        const AAD::Number_ m0 = Dal::exp(in[0] * 0.1);
+        const AAD::Number_ m1 = Dal::log(in[1] + 1.5);
+        const AAD::Number_ m2 = m0 * m1 + Dal::sqrt(in[2] + 1.0);
+        const AAD::Number_ m3 = m2 / (in[3] + 2.0);
+        const AAD::Number_ m4 = Dal::exp(m3 * 0.25) - m0;
+        const AAD::Number_ m5 = m1 * m4 + m2;
+        const AAD::Number_ p0 = Dal::exp(m0 * z[0] * 0.2 + m1 * 0.1);
+        const AAD::Number_ p1 = Dal::exp(m2 * z[1] * 0.15 - m3 * 0.1);
+        const AAD::Number_ p2 = Dal::exp(m4 * z[2] * 0.1 + m5 * 0.05);
+        return p0 * m2 + p1 * m4 + p2 * m5 + m3 * (p0 - p1);
+    }
+
+    Jit::Graph_ BuildLargeHoistedMultiGraph(size_t steps) {
+        Jit::Graph_ g{4, steps};
+        const auto x0 = g.Input(0), x1 = g.Input(1), x2 = g.Input(2), x3 = g.Input(3);
+        const auto m0 = Jit::Exp(x0 * 0.05);
+        const auto m1 = Jit::Sqrt(x1 + 1.2);
+        const auto m2 = m0 * m1 + Jit::Log(x2 + 2.0);
+        const auto m3 = m2 / (x3 + 1.5);
+        const auto m4 = m3 * m0 - m1 * 0.2;
+        auto acc0 = m2 + g.Input(4) * 0.05;
+        auto acc1 = m4 - g.Input(4) * 0.03;
+        for (size_t t = 0; t < steps; ++t) {
+            const auto z = g.Input(4 + t);
+            const auto step = Jit::Exp((m0 * 0.01) + (m1 * 0.02) * z);
+            acc0 = acc0 * 0.96 + step * m3 + m4 * 0.02;
+            acc1 = acc1 * 0.95 + (step - m2 * 0.1) * m1;
+        }
+        g.AddOutput(acc0.slot_);
+        g.AddOutput(acc1.slot_);
+        return g;
+    }
+
+    AAD::Number_ EvalLargeHoistedMultiAad(const std::vector<AAD::Number_>& in, const std::vector<double>& zs, size_t row) {
+        const AAD::Number_ m0 = Dal::exp(in[0] * 0.05);
+        const AAD::Number_ m1 = Dal::sqrt(in[1] + 1.2);
+        const AAD::Number_ m2 = m0 * m1 + Dal::log(in[2] + 2.0);
+        const AAD::Number_ m3 = m2 / (in[3] + 1.5);
+        const AAD::Number_ m4 = m3 * m0 - m1 * 0.2;
+        AAD::Number_ acc0 = m2 + zs[0] * 0.05;
+        AAD::Number_ acc1 = m4 - zs[0] * 0.03;
+        for (const double z : zs) {
+            const AAD::Number_ step = Dal::exp((m0 * 0.01) + (m1 * 0.02) * z);
+            acc0 = acc0 * 0.96 + step * m3 + m4 * 0.02;
+            acc1 = acc1 * 0.95 + (step - m2 * 0.1) * m1;
+        }
+        return row == 0 ? acc0 : acc1;
+    }
+
+    void CheckHoistedDualBatchCount(const Jit::Kernel_& k, const std::vector<double>& x, size_t packs) {
+        std::vector<Jit::Pack_> sp(k.workspacePacks_);
+        for (size_t i = 0; i < x.size(); ++i)
+            sp[i].fill(x[i]);
+        std::vector<Jit::Pack_> normals(packs * 3);
+        double refVal = 0.0;
+        std::array<double, 4> refGrad{0.0, 0.0, 0.0, 0.0};
+        for (size_t p = 0; p < packs; ++p) {
+            for (size_t l = 0; l < 4; ++l) {
+                const double base = 0.15 * static_cast<double>(p * 4 + l + 1);
+                const std::array<double, 3> z{std::sin(base), std::cos(base * 1.3), std::sin(base * 0.7)};
+                for (size_t d = 0; d < 3; ++d)
+                    normals[p * 3 + d][l] = z[d];
+                const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) { return EvalHoistedMarketDualAad(in, z); });
+                refVal += ref.value_;
+                for (size_t i = 0; i < 4; ++i)
+                    refGrad[i] += ref.grad_[i];
+            }
+        }
+        k.Prepare(sp.data());
+        k.ClearAdjoints(sp.data());
+        sp[k.outputSeeds_[0]].fill(1.0);
+        Jit::Pack_ acc{};
+        acc.fill(0.0);
+        ASSERT_EQ(k.runBatch_(sp.data(), normals.data(), packs, &acc), 0U);
+        const double gotVal = acc[0] + acc[1] + acc[2] + acc[3];
+        ASSERT_NEAR(gotVal, refVal, std::max(1e-11, 1e-11 * std::abs(refVal))) << "packs=" << packs;
+        for (size_t i = 0; i < 4; ++i) {
+            const auto& gPack = sp[k.primalPacks_ + i];
+            const double gotGrad = gPack[0] + gPack[1] + gPack[2] + gPack[3];
+            ASSERT_NEAR(gotGrad, refGrad[i], std::max(1e-11, 1e-11 * std::abs(refGrad[i]))) << "packs=" << packs << " i=" << i;
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestAlgebraicSimplificationsAndPowChainsMatchAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto g = BuildAlgebraicAndPowGraph();
+    const auto k = Jit::Compile(g);
+    ASSERT_GT(Jit::Compile(g, Jit::Isa_::AVX512, false).codeBytes_, 0U);
+
+    const std::vector<double> x{0.9, 1.3, 0.7};
+    const Jit::Pack_ zs{{-0.4, 0.1, 0.6, 1.2}};
+    std::vector<Jit::Pack_> sp(k.workspacePacks_);
+    for (size_t i = 0; i < x.size(); ++i)
+        sp[i].fill(x[i]);
+    sp[3] = zs;
+    k.Prepare(sp.data());
+    k.ClearAdjoints(sp.data());
+    sp[k.outputSeeds_[0]].fill(1.0);
+    k.Run(sp.data());
+    for (size_t l = 0; l < 4; ++l) {
+        const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) { return EvalAlgebraicAndPowAad(in, zs[l]); });
+        ASSERT_NEAR(sp[k.payoff_][l], ref.value_, std::max(1e-11, 1e-11 * std::abs(ref.value_))) << l;
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(sp[k.primalPacks_ + i][l], ref.grad_[i], std::max(1e-11, 1e-11 * std::abs(ref.grad_[i]))) << l << "/" << i;
+    }
+}
+
+TEST(JitRecordTest, TestHoistedMarketReverseDualBatchAndStandaloneParity) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto g = BuildHoistedMarketDualGraph();
+    const auto k = Jit::Compile(g);
+    ASSERT_GT(Jit::Compile(g, Jit::Isa_::AVX512, false).codeBytes_, 0U);
+
+    const std::vector<double> x{1.1, 0.8, 1.7, 0.6};
+    for (const size_t packs : {0U, 1U, 2U, 3U, 5U})
+        ASSERT_NO_FATAL_FAILURE(CheckHoistedDualBatchCount(k, x, packs));
+
+    // Repeated standalone Forward + Reverse calls re-zero hoisted frontier market slots.
+    std::vector<Jit::Pack_> sp(k.workspacePacks_);
+    for (size_t i = 0; i < x.size(); ++i)
+        sp[i].fill(x[i]);
+    const std::array<double, 3> z{0.3, -0.5, 0.7};
+    for (size_t d = 0; d < 3; ++d)
+        sp[4 + d].fill(z[d]);
+    const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) { return EvalHoistedMarketDualAad(in, z); });
+    k.Prepare(sp.data());
+    k.Forward(sp.data());
+    ASSERT_NEAR(sp[k.payoff_][0], ref.value_, 1e-12);
+    for (int rep = 0; rep < 2; ++rep) {
+        k.ClearAdjoints(sp.data());
+        sp[k.outputSeeds_[0]].fill(1.0);
+        k.Reverse(sp.data());
+        for (size_t i = 0; i < 4; ++i)
+            ASSERT_NEAR(sp[k.primalPacks_ + i][0], ref.grad_[i], std::max(1e-11, 1e-11 * std::abs(ref.grad_[i]))) << rep << "/" << i;
+    }
+}
+
+TEST(JitRecordTest, TestLargeHoistedMultiOutputSharedSubroutineParity) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 28;
+    const auto g = BuildLargeHoistedMultiGraph(STEPS);
+    const auto k = Jit::Compile(g);
+    ASSERT_GT(Jit::Compile(g, Jit::Isa_::AVX512, false).codeBytes_, 0U);
+
+    const std::vector<double> x{0.9, 1.4, 0.7, 1.2};
+    std::vector<double> zs(STEPS);
+    std::vector<Jit::Pack_> sp(k.workspacePacks_);
+    for (size_t i = 0; i < x.size(); ++i)
+        sp[i].fill(x[i]);
+    for (size_t t = 0; t < STEPS; ++t) {
+        zs[t] = 0.25 * std::cos(0.41 * static_cast<double>(t + 1));
+        sp[4 + t].fill(zs[t]);
+    }
+    k.Prepare(sp.data());
+    k.Forward(sp.data());
+    for (size_t row = 0; row < 2; ++row) {
+        const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) { return EvalLargeHoistedMultiAad(in, zs, row); });
+        ASSERT_NEAR(sp[k.outputs_[row]][0], ref.value_, std::max(1e-10, 1e-10 * std::abs(ref.value_))) << row;
+        k.ClearAdjoints(sp.data());
+        k.ClearSeeds(sp.data());
+        sp[k.outputSeeds_[row]].fill(1.0);
+        k.Reverse(sp.data());
+        for (size_t i = 0; i < x.size(); ++i)
+            ASSERT_NEAR(sp[k.primalPacks_ + i][0], ref.grad_[i], std::max(1e-10, 1e-10 * std::abs(ref.grad_[i]))) << row << "/" << i;
+    }
+}

@@ -312,13 +312,10 @@ namespace Dal::Script::Detail {
                                const BatchSelection_& selection,
                                const F_& build,
                                const G_& evaluate,
+                               const AadExecution_& execution,
                                const C_& consume) {
             const auto& representative = portfolio.Trades()[selection.tradePositions_.front()];
             using E_ = decltype(build(representative));
-            AadExecution_ execution;
-            if (representative.Simulation().aadEngine_ == "JIT")
-                execution.fallback_ = "Passive batch";
-            ReportJit("Portfolio.Weighted", execution);
             PassiveBatchBuffers_<E_> buffers(portfolio, group, selection, build);
             auto& model = buffers.model_;
             auto& pathState = buffers.path_;
@@ -507,11 +504,49 @@ namespace Dal::Script::Detail {
                                 size_t group,
                                 const Vector_<PortfolioBatchOutput_>& outputs,
                                 const BatchSelection_& selection,
+                                AAD::TapeCapacityBudget_* tape,
                                 const C_& consume) {
             const auto& representative = portfolio.Trades()[selection.tradePositions_.front()];
-            if (representative.Simulation().compiled_.value_or(DEFAULT_COMPILED))
-                return RunPassiveBatches(portfolio, group, outputs, selection, BuildCompiledState<double>(), EvaluateCompiled<double>(), consume);
-            return RunPassiveBatches(portfolio, group, outputs, selection, BuildTreeState<double>(), EVALUATE_TREE, consume);
+            AadExecution_ execution;
+            const auto collect = [&](const auto& run) {
+                return consume([&](const PathBatch_& batch) {
+                    auto result = run(batch);
+                    result.aad_ = execution;
+                    return result;
+                });
+            };
+            if (ShouldUsePortfolioJit(representative, tape)) {
+                const JitPortfolioSelection_ jitSelection{portfolio,
+                                                          group,
+                                                          outputs,
+                                                          selection.tradePositions_,
+                                                          selection.outputEvaluators_,
+                                                          selection.weights_,
+                                                          selection.modelInputs_,
+                                                          selection.gradients_,
+                                                          &execution};
+                using RunFn_ = std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>;
+                using Ret_ = decltype(consume(std::declval<const RunFn_&>()));
+                if constexpr (std::is_void_v<Ret_>) {
+                    if (TryJitPortfolioPassiveBatches(jitSelection, [&](const RunFn_& run) { collect(run); })) {
+                        ReportJit("Portfolio.Weighted", execution);
+                        return;
+                    }
+                } else {
+                    std::optional<Ret_> result;
+                    if (TryJitPortfolioPassiveBatches(jitSelection, [&](const RunFn_& run) { result.emplace(collect(run)); })) {
+                        ReportJit("Portfolio.Weighted", execution);
+                        return std::move(*result);
+                    }
+                }
+            } else if (representative.Simulation().aadEngine_ == "JIT") {
+                execution.fallback_ = tape ? "Tape budget" : "Compiled portfolio or JIT disabled";
+            }
+            ReportJit("Portfolio.Weighted", execution);
+            return representative.Simulation().compiled_.value_or(DEFAULT_COMPILED)
+                       ? RunPassiveBatches(portfolio, group, outputs, selection, BuildCompiledState<double>(), EvaluateCompiled<double>(), execution,
+                                           consume)
+                       : RunPassiveBatches(portfolio, group, outputs, selection, BuildTreeState<double>(), EVALUATE_TREE, execution, consume);
         }
 
         template <class O_, class C_>
@@ -524,7 +559,7 @@ namespace Dal::Script::Detail {
                                 const C_& consume) {
             if constexpr (!O_::BLOCKED)
                 if (!portfolio.Trades()[selection.tradePositions_.front()].Simulation().enableAad_)
-                    return RunSelectedPassive(portfolio, group, outputs, selection, consume);
+                    return RunSelectedPassive(portfolio, group, outputs, selection, tape, consume);
             return RunSelectedNative<O_>(portfolio, group, outputs, selection, tape, width, consume);
         }
 

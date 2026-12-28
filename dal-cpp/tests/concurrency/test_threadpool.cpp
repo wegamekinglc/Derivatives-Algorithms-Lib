@@ -430,3 +430,59 @@ TEST(ConcurrencyTest, TestThreadPoolStopAllowsNestedQueriesAndRejectsSubmission)
         },
         ::testing::ExitedWithCode(0), "");
 }
+
+TEST(ConcurrencyTest, TestThreadPoolHighThroughputBurstsAndReuse) {
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(ExpectedThreadCount(4), true);
+    ASSERT_TRUE(threadPool->IsActive());
+
+    for (int round = 0; round < 3; ++round) {
+        constexpr int TASK_COUNT = 512;
+        std::atomic<int> sum{0};
+        std::vector<TaskHandle_> futures;
+        futures.reserve(TASK_COUNT);
+        for (int i = 1; i <= TASK_COUNT; ++i) {
+            futures.push_back(threadPool->SpawnTask([&sum, i]() {
+                sum.fetch_add(i, std::memory_order_relaxed);
+                return true;
+            }));
+        }
+        for (auto& future : futures) {
+            threadPool->ActiveWait(future);
+            ASSERT_TRUE(future.get());
+        }
+        ASSERT_EQ(sum.load(std::memory_order_acquire), TASK_COUNT * (TASK_COUNT + 1) / 2);
+    }
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}
+
+TEST(ConcurrencyTest, TestThreadPoolWorkerWakesAfterCallerStealsQueuedTask) {
+    if (ExpectedThreadCount(2) < 2)
+        GTEST_SKIP() << "requires one pool worker in addition to the caller";
+
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(2, true);
+    ASSERT_EQ(threadPool->NumThreads(), 2u);
+
+    for (int round = 0; round < 32; ++round) {
+        if ((round & 7) == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        auto stolen = threadPool->SpawnTask([]() { return true; });
+        threadPool->ActiveWait(stolen);
+        ASSERT_TRUE(stolen.get());
+
+        std::atomic<size_t> workerId{0};
+        auto followUp = threadPool->SpawnTask([&workerId]() {
+            workerId.store(ThreadPool_::ThreadNum(), std::memory_order_release);
+            return true;
+        });
+        ASSERT_EQ(followUp.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        ASSERT_TRUE(followUp.get());
+        ASSERT_NE(workerId.load(std::memory_order_acquire), 0u);
+    }
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}
