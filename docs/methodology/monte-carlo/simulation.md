@@ -125,8 +125,13 @@ Ordinary scalar and weighted paths use chunks whose size depends on the path
 count, independently of the thread count. Round `ceil(nPaths / 256)` up to a
 power of two, then clamp to 64..2048 paths. At most
 `min(nThreads, nChunks)` persistent tasks claim chunks from a shared counter.
-In value-only `double` evaluation, each worker reuses its Gaussian vector,
-scenario and evaluator across batches in one valuation. Sobol, MRG32 and
+
+Independent callers can run ordinary value-only `MCSimulation<double>`
+concurrently with separately prepared products and models. Keep the pool
+configuration and global valuation inputs fixed until all calls finish.
+Waiting callers can execute queued tasks from other valuations. Each active
+task owns its Gaussian vector, scenario, evaluator and random stream across
+its chunks, including during compiled fallback. Sobol, MRG32 and
 single-threaded IRN also reuse the worker RNG. Multi-threaded IRN replaces it
 with an exclusive positioned clone for each batch. Each batch calls
 `SkipNormalTo(firstPath)` before generating its assigned normal substream;

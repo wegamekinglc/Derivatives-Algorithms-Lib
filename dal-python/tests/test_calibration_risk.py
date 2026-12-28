@@ -504,16 +504,22 @@ def test_concurrent_mappings_own_sources_and_keep_thread_local_recordings():
     assert actual == [expected[index % 2] for index in range(24)]
 
 
-def test_native_mapping_releases_gil_without_a_test_barrier():
+def _dupire_heartbeat_inputs():
+    # Give the heartbeat time to run during a single pullback even when both threads share a CPU.
     settings = dal.DupireRiskInputs_(
         quote_strikes=[75.0, 105.0, 135.0], quote_maturities=[0.4, 1.2],
         quote_spreads=dal.DoubleMatrix_(3, 2), inclusion_spots=[60.0, 100.0, 140.0],
-        max_spot_spacing=0.5, inclusion_times=[ordinal / 20 for ordinal in range(1, 161)], max_time_spacing=0.05,
+        max_spot_spacing=0.125, inclusion_times=[ordinal / 20 for ordinal in range(1, 161)], max_time_spacing=0.05,
     )
     boundary = dal.CalibrationPullback_New(dal.DupireCalibration_New(dal.BSModelData_New(100, 0.2, 0.05, 0.02), settings))
     seeds = dal.CalibrationParameterAdjoints_New(
         boundary, dal.DoubleMatrix_(boundary.parameter_rows, boundary.parameter_cols, 0.25),
     )
+    return boundary, seeds
+
+
+def test_native_mapping_releases_gil_without_a_test_barrier():
+    boundary, seeds = _dupire_heartbeat_inputs()
     expected = dal.PullbackCalibration(boundary, seeds).total_adjoints.to_rows()
     result = _run_with_quote_risk_gil_heartbeat(lambda: dal.PullbackCalibration(boundary, seeds), barrier=lambda _: None)
     assert result.total_adjoints.to_rows() == expected

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <limits>
 #include <optional>
@@ -10,6 +11,7 @@
 
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/detail/simulationobserver.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 
@@ -35,6 +37,26 @@ namespace {
                 pool_->Stop();
         }
         void Start(size_t threads) { pool_->Start(threads, true); }
+    };
+
+    // A blocked pool worker can still own queued tasks while another worker sleeps.
+    // Give each submission an independent caller so the start barrier can fill.
+    struct ChunkStartWaiters_ : Script::Detail::SimulationObserver_ {
+        std::promise<bool> stop_;
+        const Dal::TaskHandle_ done_ = stop_.get_future();
+        Vector_<std::future<bool>> callers_;
+
+        explicit ChunkStartWaiters_(size_t workers) { callers_.reserve(workers); }
+
+        void AfterSubmission() override {
+            callers_.push_back(std::async(std::launch::async, [this] { return ThreadPool_::GetInstance()->ActiveWait(done_); }));
+        }
+
+        ~ChunkStartWaiters_() override {
+            stop_.set_value(true);
+            for (auto& caller : callers_)
+                caller.wait();
+        }
     };
 
     Script::ScriptProductData_ ChunkProductData() {
@@ -137,7 +159,141 @@ namespace {
             result->aggregated_ *= 2.0;
         }
     };
+
+    struct PathTrace_ {
+        Vector_<> first_, remaining_;
+        const Vector_<>* firstEvaluator_ = nullptr;
+        bool sharedEvaluator_ = false;
+    };
+
+    struct InterleavedCollector_ : Script::Detail::ScalarPayoffCollector_ {
+        PathTrace_* trace_;
+        bool firstBatch_;
+
+        double operator()(const Vector_<>& values, size_t payoffIndex, double) const {
+            const double value = values[payoffIndex];
+            if (firstBatch_) {
+                trace_->first_.push_back(value);
+                if (trace_->first_.size() == 1) {
+                    // Pause the first worker while another external waiter runs the queued work ahead of a sentinel.
+                    trace_->firstEvaluator_ = &values;
+                    std::async(std::launch::async, [] {
+                        auto* pool = ThreadPool_::GetInstance();
+                        auto sentinel = pool->SpawnTask([] { return true; });
+                        pool->ActiveWait(sentinel);
+                        sentinel.get();
+                    }).get();
+                }
+            } else {
+                trace_->sharedEvaluator_ |= trace_->firstEvaluator_ == &values;
+                trace_->remaining_.push_back(value);
+            }
+            return value;
+        }
+    };
+
+    struct InterleavedObjective_ : Script::Detail::ScalarSimulationObjective_ {
+        PathTrace_* trace_;
+        [[nodiscard]] InterleavedCollector_ DoubleCollector(double*) const { return {{}, trace_, trace_->first_.empty()}; }
+    };
+
+    void AssertAppendExecution(const Script::SimResults_& result, const String_& mode) {
+        ASSERT_EQ(result.aad_.Backend(), "DOUBLE");
+        if (mode == "tree")
+            ASSERT_EQ(result.aad_.fallback_, "Compiled script disabled");
+        else if (mode == "AADET")
+            ASSERT_TRUE(result.aad_.fallback_.empty());
+        else
+            ASSERT_FALSE(result.aad_.fallback_.empty());
+    }
 } // namespace
+
+TEST(ScriptTest, TestChunkExternalWaitersKeepIndependentEvaluatorsAndRandomStreams) {
+    ScopedChunkWorkers_ workers;
+    workers.Start(2);
+    if (workers.pool_->NumThreads() < 2)
+        GTEST_SKIP() << "requires two chunk workers";
+    // Leave the two simulation tasks to external callers, both with thread number zero.
+    std::promise<void> started, release;
+    auto occupied = workers.pool_->SpawnTask([&started, stop = release.get_future()] {
+        started.set_value();
+        stop.wait();
+        return true;
+    });
+    started.get_future().get();
+
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(Date_(2024, 1, 2));
+    Script::ScriptProduct_ product({Cell_(Date_(2025, 1, 2))}, {"pay PAYS SPOT()"});
+    product.PreProcess(false, false);
+    const Handle_<ModelData_> data(new BSModelData_("bs", 1.0, 0.2, 0.0, 0.0));
+    constexpr size_t PATHS = 131;
+    for (const String_ method : {String_("sobol"), String_("mrg32"), String_("irn")}) {
+        for (const bool compiled : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << method.c_str() << " compiled=" << compiled);
+            auto model = CreateModel<double>(data);
+            PathTrace_ trace;
+            const InterleavedObjective_ objective{{}, &trace};
+            const auto result = Script::MCDoubleSimulationWithObjective(product, model.get(), PATHS, method, false, compiled, false, objective);
+            ASSERT_FALSE(trace.sharedEvaluator_);
+            ASSERT_EQ(trace.first_.size(), Script::Detail::ChunkPlan_(PATHS).BatchSize());
+            ASSERT_EQ(trace.first_.size() + trace.remaining_.size(), PATHS);
+
+            auto random = Script::CreateRNG(method, *model, false);
+            random->SkipNormalTo(0);
+            Vector_<> normals(model->SimDim());
+            Dal::AAD::Scenario_<> path;
+            Dal::AAD::AllocatePath(product.DefLine(), path);
+            Dal::AAD::InitializePath(path);
+            double sum = 0.0;
+            for (size_t i = 0; i < PATHS; ++i) {
+                random->FillNormal(&normals);
+                model->GeneratePath(normals, &path);
+                const double observed = i < trace.first_.size() ? trace.first_[i] : trace.remaining_[i - trace.first_.size()];
+                ASSERT_DOUBLE_EQ(observed, path.back().spot_) << "path " << i;
+                sum += path.back().spot_;
+            }
+            ASSERT_NEAR(result.aggregated_ / PATHS, sum / PATHS, 1e-12);
+        }
+    }
+    release.set_value();
+    occupied.get();
+}
+
+TEST(ScriptTest, TestChunkConcurrentPreparedDoubleRequestsPreserveAppendPayoffs) {
+    ScopedChunkWorkers_ workers;
+    workers.Start(4);
+    static constexpr size_t PATHS = 2051;
+    const Date_ today(2024, 1, 2);
+    Script::ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    for (const String_ mode : {String_("tree"), String_("AADET"), String_("fallback")}) {
+        SCOPED_TRACE(mode.c_str());
+        Script::MonteCarloSettings_ settings;
+        settings.compiled_ = mode != "tree";
+        settings.aadEngine_ = mode == "AADET" ? "AADET" : "JIT";
+        Vector_<std::future<Script::SimResults_>> calls;
+        calls.reserve(4);
+        std::promise<void> start;
+        const auto ready = start.get_future().share();
+        for (size_t caller = 0; caller < 4; ++caller) {
+            const Script::ScriptProductData_ product("append", {Cell_(today.AddDays(1))},
+                                                      {"APPEND(v, 3) IF SPOT() > 0.5 THEN APPEND(v, 7) END pay PAYS SUM(v)"});
+            const Handle_<ModelData_> data(new BSModelData_("bs", caller % 2 ? 0.25 : 1.0, 0.0, 0.0, 0.0));
+            auto model = CreateModel<double>(data);
+            auto prepared = Script::PrepareScript(product, model.get(), valuation, settings);
+            calls.push_back(std::async(std::launch::async, [prepared = std::move(prepared), data, settings, ready] {
+                ready.wait();
+                return Script::MCSimulation<double>(prepared, data, PATHS, settings.rsg_, settings.useBb_, settings.compiled_);
+            }));
+        }
+        start.set_value();
+        for (size_t caller = 0; caller < calls.size(); ++caller) {
+            const auto result = calls[caller].get();
+            ASSERT_EQ(result.aggregated_ / PATHS, caller % 2 ? 3.0 : 10.0);
+            AssertAppendExecution(result, mode);
+        }
+    }
+}
 
 TEST(ScriptTest, TestChunkRawAadIsExactlyIndependentOfWorkers) { AssertAadChunkDeterminism(false); }
 
@@ -344,14 +500,16 @@ TEST(ScriptTest, TestChunkWorkersCancelCapacityWaitersOnReductionFailure) {
         ~LiveWorker_() { --*live_; }
     };
     bool caught = false;
+    std::optional<ChunkStartWaiters_> waiters(std::in_place, expectedWorkers);
     try {
+        const Script::Detail::ScopedSimulationObserver_ observer(&*waiters);
         Script::Detail::RunChunkWorkers(
             workers.pool_, plan, &partials, nullptr,
             [&](const auto& run) {
                 const LiveWorker_ owner(&live);
                 if (++started == expectedWorkers)
                     allStarted.set_value();
-                ready.wait();
+                REQUIRE(ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "chunk workers did not reach the start barrier");
                 run([](const Script::PathBatch_&, double* partial, std::unique_ptr<Dal::Random_>) { *partial = 1.0; });
             },
             [](double) { THROW("injected reduction failure"); });
@@ -362,6 +520,8 @@ TEST(ScriptTest, TestChunkWorkersCancelCapacityWaitersOnReductionFailure) {
     ASSERT_TRUE(partials.Cancelled());
     ASSERT_EQ(started.load(), expectedWorkers);
     ASSERT_EQ(live.load(), 0u);
+    // Check the group's own drain before joining helpers, then recover with the pool alone.
+    waiters.reset();
     std::atomic<size_t> recovered{0};
     Script::Detail::OrderedChunkResults_<double> recovery(Vector_<>{0.0});
     Script::Detail::RunChunkWorkers(
