@@ -59,8 +59,11 @@ namespace Dal {
             return "NativeAAD";
         }
 
-        Script::RiskResultProvenance_
-        Provenance(const Script::PreparedScript_& prepared, const ScriptProductData_& product, const ModelData_& model, int paths) {
+        Script::RiskResultProvenance_ Provenance(const Script::PreparedScript_& prepared,
+                                                 const ScriptProductData_& product,
+                                                 const ModelData_& model,
+                                                 int paths,
+                                                 const String_* modelSnapshotJson = nullptr) {
             const auto& simulation = prepared.Simulation();
             const bool exercise = product.HasAmcSource() || prepared.Product().ContainsExercise();
             Script::RiskResultProvenance_ provenance;
@@ -77,7 +80,7 @@ namespace Dal {
             execution.productEvents_ = product.EventTexts();
             execution.todayFixingPolicy_ = prepared.Settings().todayFixingPolicy_.String();
             execution.fixingSource_ = Script::FixingSourceKind(prepared.Settings());
-            execution.modelSnapshotJson_ = JSON::WriteString(model);
+            execution.modelSnapshotJson_ = modelSnapshotJson ? *modelSnapshotJson : JSON::WriteString(model);
             execution.observations_ = Detail::CaptureScriptRiskObservations(prepared);
             execution.amcExerciseHistoryThrough_ = prepared.Settings().amcExerciseHistoryThrough_;
             execution.amcExercisedStream_ = prepared.Settings().amcExercisedStream_;
@@ -142,15 +145,20 @@ namespace Dal {
             return Handle_<ScriptProductData_>(new ScriptProductData_(product->Name(), product->Dates(), product->EventTexts(), product->Settings()));
         }
 
-        template <class R_> Handle_<ModelData_> SnapshotRiskModel(const Handle_<ModelData_>& model, const R_&) { return model; }
+        template <class R_>
+        Handle_<ModelData_> SnapshotRiskModel(const Handle_<ModelData_>& model, const R_&, std::optional<String_>*) {
+            return model;
+        }
 
-        Handle_<ModelData_> SnapshotRiskModel(const Handle_<ModelData_>& model, const Script::JacobianRiskRequest_&) {
+        Handle_<ModelData_>
+        SnapshotRiskModel(const Handle_<ModelData_>& model, const Script::JacobianRiskRequest_&, std::optional<String_>* serialized) {
             REQUIRE2(model, "InvalidJacobianRiskRequest: model must not be null; field=model", ScriptError_);
-            const auto snapshot = JSON::WriteString(*model);
+            auto snapshot = JSON::WriteString(*model);
             JSONReadOptions_ options;
             options.maxInputBytes_ = snapshot.size();
             const auto copy = handle_cast<ModelData_>(JSON::ReadString(snapshot.data(), snapshot.size(), options));
             REQUIRE2(copy && typeid(*copy) == typeid(*model), "UnsupportedJacobianRisk: model snapshot type changed; field=model", ScriptError_);
+            *serialized = std::move(snapshot);
             return copy;
         }
 
@@ -244,7 +252,8 @@ namespace Dal {
             const auto requested = request;
             auto valuationCopy = valuation;
             const auto productCopy = SnapshotRiskProduct(product, requested);
-            const auto modelCopy = SnapshotRiskModel(modelData, requested);
+            std::optional<String_> modelSnapshotJson;
+            const auto modelCopy = SnapshotRiskModel(modelData, requested, &modelSnapshotJson);
             Detail::CheckScriptValuationInputs(productCopy, modelCopy);
             Script::ValidateSimulationSettings(execution);
             auto model = CreateModel<double>(modelCopy);
@@ -257,7 +266,8 @@ namespace Dal {
             size_t admittedWidth = 0;
             const auto prepared = PrepareRiskValuation(*productCopy, model.get(), modelCopy, settings, execution, numPath, planned, &admittedWidth);
             ValidatePreparedRiskPlan(planned, axis, prepared, *model);
-            const auto provenance = Provenance(prepared, *productCopy, *modelCopy, numPath);
+            const auto provenance =
+                Provenance(prepared, *productCopy, *modelCopy, numPath, modelSnapshotJson ? &*modelSnapshotJson : nullptr);
             return evaluate(prepared, model.get(), modelCopy, execution, axis, planned, provenance, admittedWidth);
         }
     } // namespace
@@ -267,9 +277,12 @@ namespace Dal {
             return InputAxis(model, product);
         }
 
-        Script::RiskResultProvenance_
-        CaptureScriptRiskProvenance(const Script::PreparedScript_& prepared, const ScriptProductData_& product, const ModelData_& model, int paths) {
-            return Provenance(prepared, product, model, paths);
+        Script::RiskResultProvenance_ CaptureScriptRiskProvenance(const Script::PreparedScript_& prepared,
+                                                                  const ScriptProductData_& product,
+                                                                  const ModelData_& model,
+                                                                  int paths,
+                                                                  const String_* modelSnapshotJson) {
+            return Provenance(prepared, product, model, paths, modelSnapshotJson);
         }
     } // namespace Detail
 
