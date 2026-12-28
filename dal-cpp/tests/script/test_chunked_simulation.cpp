@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <limits>
 #include <optional>
@@ -10,6 +11,7 @@
 
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/detail/simulationobserver.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 
@@ -35,6 +37,26 @@ namespace {
                 pool_->Stop();
         }
         void Start(size_t threads) { pool_->Start(threads, true); }
+    };
+
+    // A blocked pool worker can still own queued tasks while another worker sleeps.
+    // Give each submission an independent caller so the start barrier can fill.
+    struct ChunkStartWaiters_ : Script::Detail::SimulationObserver_ {
+        std::promise<bool> stop_;
+        const Dal::TaskHandle_ done_ = stop_.get_future();
+        Vector_<std::future<bool>> callers_;
+
+        explicit ChunkStartWaiters_(size_t workers) { callers_.reserve(workers); }
+
+        void AfterSubmission() override {
+            callers_.push_back(std::async(std::launch::async, [this] { return ThreadPool_::GetInstance()->ActiveWait(done_); }));
+        }
+
+        ~ChunkStartWaiters_() override {
+            stop_.set_value(true);
+            for (auto& caller : callers_)
+                caller.wait();
+        }
     };
 
     Script::ScriptProductData_ ChunkProductData() {
@@ -478,14 +500,16 @@ TEST(ScriptTest, TestChunkWorkersCancelCapacityWaitersOnReductionFailure) {
         ~LiveWorker_() { --*live_; }
     };
     bool caught = false;
+    std::optional<ChunkStartWaiters_> waiters(std::in_place, expectedWorkers);
     try {
+        const Script::Detail::ScopedSimulationObserver_ observer(&*waiters);
         Script::Detail::RunChunkWorkers(
             workers.pool_, plan, &partials, nullptr,
             [&](const auto& run) {
                 const LiveWorker_ owner(&live);
                 if (++started == expectedWorkers)
                     allStarted.set_value();
-                ready.wait();
+                REQUIRE(ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "chunk workers did not reach the start barrier");
                 run([](const Script::PathBatch_&, double* partial, std::unique_ptr<Dal::Random_>) { *partial = 1.0; });
             },
             [](double) { THROW("injected reduction failure"); });
@@ -496,6 +520,8 @@ TEST(ScriptTest, TestChunkWorkersCancelCapacityWaitersOnReductionFailure) {
     ASSERT_TRUE(partials.Cancelled());
     ASSERT_EQ(started.load(), expectedWorkers);
     ASSERT_EQ(live.load(), 0u);
+    // Check the group's own drain before joining helpers, then recover with the pool alone.
+    waiters.reset();
     std::atomic<size_t> recovered{0};
     Script::Detail::OrderedChunkResults_<double> recovery(Vector_<>{0.0});
     Script::Detail::RunChunkWorkers(
