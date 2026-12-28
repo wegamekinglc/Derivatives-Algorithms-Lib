@@ -35,7 +35,10 @@ namespace Dal::ScenarioDetail {
         try {
             price(&row);
             REQUIRE(std::isfinite(*row.change_) && std::isfinite(*row.value_), "Nonfinite scenario result");
-            report->changesByCurrency_[currency.String()] += *row.change_;
+            auto& total = report->changesByCurrency_[currency.String()];
+            const double next = total + *row.change_;
+            REQUIRE(std::isfinite(next), String_("Nonfinite scenario total for ") + currency.String());
+            total = next;
         } catch (const Exception_& error) {
             row.value_.reset();
             row.change_.reset();
