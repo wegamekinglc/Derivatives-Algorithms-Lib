@@ -69,6 +69,41 @@ namespace Dal::AAD {
             return Channel(number, channel, "NativeAAD.ReadAdjoint");
         }
 
+        // Validated once per reverse-event batch to avoid repeated TLS and state checks per scalar slot.
+        struct AdjointChannel_ {
+            Tape_* tape_;
+            size_t channel_;
+            bool multi_;
+            const char* operation_;
+
+            FORCE_INLINE void RequireValidNode(const Number_& number) const {
+#if defined(DAL_ENABLE_AAD_LIFETIME_DIAGNOSTICS)
+                number.ValidateOperands(tape_, operation_);
+#endif
+                if (number.node_ == nullptr)
+                    Reject(operation_, "number has no tape node");
+                if (number.IsPassive())
+                    Reject(operation_, "passive constant requires explicit independent registration");
+            }
+
+            [[nodiscard]] FORCE_INLINE double& At(const Number_& number) const {
+                RequireValidNode(number);
+                if (multi_ && ((number.node_->firstOffset_ && !number.node_->PackedVector()) || number.node_->pAdjoints_ == nullptr))
+                    Reject(operation_, "number has no vector adjoint storage");
+                return multi_ ? number.node_->Adjoint(channel_) : number.node_->Adjoint();
+            }
+        };
+
+        [[nodiscard]] static FORCE_INLINE AdjointChannel_ OpenChannel(size_t channel, const char* operation) {
+            auto* tape = Tape();
+            if (tape->HasReverseEventState())
+                tape->RequireReverseEventState(operation);
+            RequireMode(tape->multi_, tape->numAdj_, operation);
+            if (channel >= (tape->multi_ ? tape->numAdj_ : 1))
+                Reject(operation, "channel must be below the current adjoint width");
+            return {tape, channel, tape->multi_, operation};
+        }
+
     private:
         friend struct CurveJacobianAccess_;
 

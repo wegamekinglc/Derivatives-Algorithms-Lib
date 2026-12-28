@@ -29,7 +29,9 @@ namespace Dal::PDE::SampledThetaDetail {
         Vector_<> lower_, diagonal_, upper_, secondUpper_;
         Vector_<int> swaps_;
         double scale_ = 0.0;
+        bool hasSwaps_ = false;
 
+        bool TryFactorNoSwapRow(int row, double tolerance) noexcept;
         void FactorColumn(int row, double tolerance);
         void ForwardColumn(int column, Matrix_<>* result) const;
         void TransposeColumn(int column, Matrix_<>* result) const;
