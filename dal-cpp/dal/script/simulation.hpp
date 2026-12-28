@@ -607,6 +607,27 @@ namespace Dal::Script {
     };
 
     namespace Detail {
+        // External callers can run pool tasks while waiting and share the same thread number.
+        // Keep one private state per submitted worker, reused only by its own batches.
+        template <class State_, class F_> void RunLsmcBatches(const BatchPlan_& plan, const F_& work) {
+            auto* pool = ThreadPool_::GetInstance();
+            const size_t workers = std::min(pool->NumThreads(), plan.BatchCount());
+            std::atomic<size_t> next{0};
+            SimulationTaskGroup_ tasks(pool, workers);
+            for (size_t i = 0; i < workers; ++i) {
+                tasks.Spawn([&]() {
+                    std::unique_ptr<State_> state;
+                    for (;;) {
+                        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= plan.BatchCount())
+                            return true;
+                        work(index, plan.BatchAt(index), state);
+                    }
+                });
+            }
+            tasks.Complete();
+        }
+
         template <class B_, class F_, class R_, class P_>
         void RunChunkWorkers(ThreadPool_* pool,
                              const P_& plan,
