@@ -76,21 +76,31 @@ namespace Dal {
             bool quoteRiskRequested_;
             int* evaluationCount_;
             AnalyticEligibility_ analyticEligibility_ = AnalyticEligibility_::Value_::UNKNOWN;
+            std::optional<CompiledResidualKernel_> compiledKernel_;
 
             [[nodiscard]] std::unique_ptr<Underdetermined::Jacobian_> AnalyticJacobian(const Vector_<>& x, const Vector_<>& /*f*/) const;
 
         public:
             JointResidualFunction_(const JointMultiCurveCalibrationSpec_& spec,
                                    const std::vector<CurveSlot_>& slots,
+                                   const Vector_<>& guess,
                                    CurveJacobianMode_ jacobianMode,
                                    bool quoteRiskRequested,
                                    int* evaluationCount)
                 : spec_(&spec), slots_(&slots), jacobianMode_(jacobianMode), quoteRiskRequested_(quoteRiskRequested),
                   evaluationCount_(evaluationCount) {
                 REQUIRE(evaluationCount_, "JointResidualFunction_: null evaluation count");
-                if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC)
+                if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC) {
                     analyticEligibility_ = JointSpecEligibleForAnalyticJacobian(spec_, slots_) ? AnalyticEligibility_::Value_::ELIGIBLE
                                                                                                : AnalyticEligibility_::Value_::INELIGIBLE;
+                    if (analyticEligibility_ == AnalyticEligibility_::Value_::ELIGIBLE) {
+                        compiledKernel_ = CompiledResidualKernel_::TryCompile(guess, [&](const Vector_<AAD::Jit::RecordNumber_>& parameters) {
+                            const auto storage =
+                                JointCalibrationInternal::BuildTypedCurveBlock<AAD::Jit::RecordNumber_>(InternalSpec(*spec_), *slots_, parameters);
+                            return ComputeTemplatedResiduals(storage.block_);
+                        });
+                    }
+                }
             }
 
             Handle_<CurveBlock_> BuildCurvesFromX(const Vector_<>& x) const {
@@ -105,11 +115,14 @@ namespace Dal {
 
             [[nodiscard]] Vector_<> F(const Vector_<>& x) const override {
                 ++*evaluationCount_;
+                Vector_<> residuals;
+                if (compiledKernel_ && compiledKernel_->TryEvalResiduals(x, &residuals))
+                    return residuals;
                 const Handle_<CurveBlock_> yc = BuildCurvesFromX(x);
                 int totalResiduals = 0;
                 for (const auto& slot : *slots_)
                     totalResiduals += slot.nInstruments_;
-                Vector_<> residuals(totalResiduals);
+                residuals.Resize(totalResiduals);
                 JointCalibrationInternal::AppendDoubleResiduals(*slots_, *yc, &residuals);
                 return residuals;
             }
@@ -128,17 +141,20 @@ namespace Dal {
                 FiniteDifferenceGradient(*this, scheme, 1.0e-6, parameters, residuals, [&](const Vector_<>& bumped) { return F(bumped); }, jacobian);
             }
 
-            [[nodiscard]] Vector_<Dal::AAD::Number_> ComputeTemplatedResiduals(const Tape::JointCurveBlock_<Dal::AAD::Number_>& block) const {
+            template <class T_> [[nodiscard]] Vector_<T_> ComputeTemplatedResiduals(const Tape::JointCurveBlock_<T_>& block) const {
                 int totalResiduals = 0;
                 for (const auto& slot : *slots_)
                     totalResiduals += slot.nInstruments_;
-                Vector_<Dal::AAD::Number_> residuals(totalResiduals);
+                Vector_<T_> residuals(totalResiduals);
                 JointCalibrationInternal::AppendTemplatedResiduals(*slots_, block, &residuals);
                 return residuals;
             }
         };
 
         std::unique_ptr<Underdetermined::Jacobian_> JointResidualFunction_::AnalyticJacobian(const Vector_<>& x, const Vector_<>& /*f*/) const {
+            if (compiledKernel_)
+                if (auto compiled = compiledKernel_->TryEvalJacobian(x))
+                    return compiled;
             return TapeResidualJacobian(x, [&](const Vector_<Dal::AAD::Number_>& parameters) {
                 const auto storage = JointCalibrationInternal::BuildTypedCurveBlock<Dal::AAD::Number_>(InternalSpec(*spec_), *slots_, parameters);
                 return ComputeTemplatedResiduals(storage.block_);
@@ -304,6 +320,33 @@ namespace Dal {
             result.jacobianAtSolution_ = std::move(fwdJac);
             return result;
         }
+        CurveSolveOutput_ SolveJointSystem(const JointMultiCurveCalibrationSpec_& spec,
+                                           const JointMultiCurveCalibrationOptions_& options,
+                                           JointResidualFunction_& func,
+                                           const Vector_<>& guess,
+                                           const Vector_<>& tol,
+                                           const Sparse::TriDiagonal_& weights,
+                                           bool exactMode,
+                                           bool initialChart) {
+            if (!initialChart)
+                return RunCurveCalibration(func, guess, tol, exactMode, options.computeEffJacobianInverse_, options.computeJacobianAtSolution_,
+                                           spec.fitTolerance_, weights, spec.maxEvaluations_, spec.maxRestarts_);
+            CurveSolveOutput_ solve;
+            solve.parameters_ = RunJointInitialChartSolver(spec, func, guess, tol, weights, &solve.effJacobianInverse_,
+                                                           options.computeJacobianAtSolution_ ? &solve.forwardJacobian_ : nullptr);
+            solve.hasEffJacobianInverse_ = true;
+            return solve;
+        }
+
+        String_ ResolveInverseAvailability(const JointMultiCurveCalibrationSpec_& spec,
+                                           const JointMultiCurveCalibrationOptions_& options,
+                                           const Matrix_<>& effInverse) {
+            if (!options.computeEffJacobianInverse_)
+                return "not_requested";
+            if (spec.solveMode_ != CurveSolveMode_::Value_::EXACT)
+                return "not_available_for_mode";
+            return effInverse.Empty() ? "not_available_for_mapping" : "available";
+        }
     } // namespace
 
     JointMultiCurveCalibrationResult_ CalibrateJointMultiCurve(const JointMultiCurveCalibrationSpec_& spec) {
@@ -326,18 +369,10 @@ namespace Dal {
         const Vector_<> tol(totalResiduals, spec.tolerance_);
         std::unique_ptr<Sparse::TriDiagonal_> weights = JointCalibrationInternal::BuildJointSmoothing(slots);
         int evaluationCount = 0;
-        JointResidualFunction_ func(spec, slots, options.jacobianMode_,
-                                    options.computeEffJacobianInverse_ && spec.solveMode_ == CurveSolveMode_::Value_::EXACT, &evaluationCount);
-        const bool initialChart =
-            options.computeEffJacobianInverse_ && spec.solveMode_ == CurveSolveMode_::Value_::EXACT && totalParams > totalResiduals;
-        CurveSolveOutput_ solve;
-        if (initialChart) {
-            solve.parameters_ = RunJointInitialChartSolver(spec, func, guess, tol, *weights, &solve.effJacobianInverse_,
-                                                           options.computeJacobianAtSolution_ ? &solve.forwardJacobian_ : nullptr);
-            solve.hasEffJacobianInverse_ = true;
-        } else
-            solve = RunCurveCalibration(func, guess, tol, spec.solveMode_ == CurveSolveMode_::Value_::EXACT, options.computeEffJacobianInverse_,
-                                        options.computeJacobianAtSolution_, spec.fitTolerance_, *weights, spec.maxEvaluations_, spec.maxRestarts_);
+        const bool exactMode = spec.solveMode_ == CurveSolveMode_::Value_::EXACT;
+        JointResidualFunction_ func(spec, slots, guess, options.jacobianMode_, options.computeEffJacobianInverse_ && exactMode, &evaluationCount);
+        const bool initialChart = options.computeEffJacobianInverse_ && exactMode && totalParams > totalResiduals;
+        CurveSolveOutput_ solve = SolveJointSystem(spec, options, func, guess, tol, *weights, exactMode, initialChart);
 
         const Vector_<> finalResiduals = func.F(solve.parameters_);
         const bool converged = ResidualsWithinBar(finalResiduals, 10.0 * spec.fitTolerance_);
@@ -351,12 +386,7 @@ namespace Dal {
             ThrowNonConvergence(evaluationCount, finalResiduals);
         result.converged_ = true;
         result.effJacobianInverse_ = std::move(solve.effJacobianInverse_);
-        result.effJacobianInverseAvailability_ = !options.computeEffJacobianInverse_
-                                                     ? "not_requested"
-                                                     : (spec.solveMode_ == CurveSolveMode_::Value_::EXACT ? "available" : "not_available_for_mode");
-        // The solver clears a requested inverse that fails its mapping verification.
-        if (result.effJacobianInverseAvailability_ == "available" && result.effJacobianInverse_.Empty())
-            result.effJacobianInverseAvailability_ = "not_available_for_mapping";
+        result.effJacobianInverseAvailability_ = ResolveInverseAvailability(spec, options, result.effJacobianInverse_);
         result.jacobianModeUsed_ = func.JacobianModeUsed();
         result.effJacobianInverseMapping_ = initialChart ? "initial_jacobian_chart" : "local_weighted";
         result.solverEvaluations_ = evaluationCount;

@@ -108,6 +108,7 @@ namespace Dal {
             REQUIRE2(std::isfinite(risk), "InvalidRisk: non-finite Monte Carlo second-order sensitivity; output=PV; input=" + n, ScriptError_);
             res["d2_" + n] = risk;
         }
+        Script::Detail::AddCrossRisks(results.SecondOrderNames(), results.hessian_, &res);
         return res;
     }
 } // namespace Dal

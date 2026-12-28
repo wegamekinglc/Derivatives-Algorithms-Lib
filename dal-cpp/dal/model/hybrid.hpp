@@ -204,6 +204,7 @@ namespace Dal {
         };
 
         template <class T_> class HybridBSEquity_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_;
             String_ currency_;
             Vector_<String_> factors_;
@@ -307,6 +308,7 @@ namespace Dal {
         };
 
         template <class T_> class HybridFxBasket_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_, currency_;
             Vector_<String_> factors_, observables_, labels_;
             Vector_<T_> levels_, drifts_, stds_;
@@ -409,6 +411,7 @@ namespace Dal {
         extern template class HybridFxBasket_<Number_>;
 
         template <class T_> class HybridLocalVolEquity_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_;
             String_ currency_;
             Vector_<String_> factors_;
@@ -530,6 +533,7 @@ namespace Dal {
         };
 
         template <class T_> class HybridGSRRate_ final : public HybridComponent_<T_> {
+            friend struct HybridJitAccess_;
             String_ name_;
             String_ currency_;
             Vector_<String_> factors_;
@@ -895,6 +899,7 @@ namespace Dal {
         };
 
         template <class T_ = double> class HybridModel_ final : public Model_<T_> {
+            friend struct HybridJitAccess_;
             struct OutputSlot_ {
                 size_t component_;
                 size_t observable_;
@@ -1375,12 +1380,8 @@ namespace Dal {
         template <class T_> std::unique_ptr<HybridComponent_<T_>> TryCreateHybridRateComponent(const HybridComponentData_& data) {
             if (const auto* rate = dynamic_cast<const HybridGSRRateData_*>(&data))
                 return std::make_unique<HybridGSRRate_<T_>>(*rate);
-            if (const auto* slvRate = dynamic_cast<const HybridGSRSLVRateData_*>(&data)) {
-                if constexpr (std::is_same_v<T_, Jit::RecordNumber_>)
-                    throw Jit::Unsupported_{"Unsupported hybrid SLV component"};
-                else
-                    return std::make_unique<HybridGSRSLVRate_<T_>>(*slvRate);
-            }
+            if (const auto* slvRate = dynamic_cast<const HybridGSRSLVRateData_*>(&data))
+                return std::make_unique<HybridGSRSLVRate_<T_>>(*slvRate);
             if (const auto* rate = dynamic_cast<const HybridDeterministicRateData_*>(&data))
                 return std::make_unique<HybridDeterministicRate_<T_>>(*rate);
             if (const auto* curve = dynamic_cast<const HybridLogDfRateData_*>(&data))

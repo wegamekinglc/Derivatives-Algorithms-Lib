@@ -187,6 +187,7 @@ namespace Dal {
             bool Stochastic(size_t i) const { return coordinates_[i].first < 0; }
             bool UseAAD() const { return settings_.useAADJacobian_; }
             int JacobianEvaluations(size_t columns) const { return UseAAD() ? 1 : 2 * static_cast<int>(columns); }
+            Vector_<GSRMonteCarloPrice_> Price(const GSRSLVModelData_& model) const { return pricer_.Price(model); }
 
             Handle_<GSRSLVModelData_> Model(const Vector_<>& x) const {
                 auto values = initial_.leverage_->values_;
@@ -295,7 +296,7 @@ namespace Dal {
                             const GSRSLVCalibrationSettings_& settings,
                             GSRSLVCalibrationResult_* result) {
             result->fitWithinTolerance_ = true;
-            const auto prices = PriceGSRSLVEuropeanOptions(*result->model_, Options(quotes), settings.pricing_);
+            const auto prices = problem.Price(*result->model_);
             for (size_t i = 0; i < prices.size(); ++i) {
                 result->modelPrices_.push_back(prices[i].price_);
                 result->standardErrors_.push_back(prices[i].standardError_);

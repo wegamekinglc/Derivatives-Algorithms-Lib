@@ -1,7 +1,9 @@
 # Pathwise Monte Carlo Adjoints
 
-DAL applies a pathwise derivative to each simulated script payoff. The worker
-reuses its recorded model and historical prefix across paths. See the
+DAL applies a pathwise derivative to each simulated script payoff.
+Eligible prepared scripts can use a [whole-path JIT kernel](engines.md#execution-and-limits).
+In general tape evaluation, each worker reuses its recorded model and
+historical prefix across paths. See the
 [simulation implementation](../../../dal-cpp/dal/script/simulation.hpp).
 
 ## Pathwise Adjoints in Monte Carlo
@@ -19,7 +21,8 @@ $$
 \frac{\partial V}{\partial \theta} = \frac{1}{P}\sum_{p=1}^{P} \frac{\partial g(\omega_p; \theta)}{\partial \theta}.
 $$
 
-This is the **pathwise adjoint** estimator. The algorithm is:
+This is the **pathwise adjoint** estimator. The general tape algorithm
+computes it in three steps.
 
 1. At worker setup, place the parameters $\theta$ on its
    tape, record shared model initialization and any parameter-dependent
@@ -89,5 +92,5 @@ later decisions without a second transition.
 
 - [Scalar results and provenance](scalar-risk.md)
 - [Weighted gradients](weighted-risk.md) and [full Jacobians](script-jacobians.md)
-- [Selected diagonal curvature](monte-carlo-second-order.md)
+- [Selected diagonal and cross derivatives](monte-carlo-second-order.md)
 - [Least-squares Monte Carlo exercise risk](lsmc-policy-risk.md#early-exercise-aad)

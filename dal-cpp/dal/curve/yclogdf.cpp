@@ -125,6 +125,7 @@ namespace Dal {
         template class DiscountLogDF_<Dal::AAD::Number_>;
         template class DiscountLogDF_<Dal::AAD::Number_, DiscountCurve_<Dal::AAD::Number_>>;
         template class DiscountLogDF_<Dal::AAD::Jit::RecordNumber_>;
+        template class DiscountLogDF_<Dal::AAD::Jit::RecordNumber_, DiscountCurve_<Dal::AAD::Jit::RecordNumber_>>;
 
     } // namespace Tape
 

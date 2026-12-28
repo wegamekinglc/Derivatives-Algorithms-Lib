@@ -3,6 +3,7 @@ import os
 import dal
 from float_format import format_float
 from compare_aad import first_order
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 EVAL = dal.Date_(2026, 9, 20)
 MID = dal.Date_(2027, 9, 20)
@@ -24,7 +25,7 @@ weekly_dates = [EVAL.AddDays(7 * week) for week in range(1, 79)]
 american = dal.Product_New(weekly_dates, [exercise] * len(weekly_dates))
 
 simulation = dal.MonteCarloSettings_(
-    lsmc_basis_degree=3, lsmc_training_paths=min(16384, NPATHS)
+    compiled=True, enable_aad=False, lsmc_basis_degree=3, lsmc_training_paths=min(16384, NPATHS)
 )
 
 
@@ -36,14 +37,18 @@ for label, contract in (("Terminal put", terminal_put), ("Maturity exercise", eu
                         ("Bermudan put", bermudan), ("Weekly put", american)):
     first_order(label, contract, model, NPATHS, lsmc_training_paths=simulation.lsmc_training_paths)
 
-european_pv = value(european)
-bermudan_pv = value(bermudan)
-american_pv = value(american)
-terminal_risk = dal.MonteCarlo_ValueWithSettings(
-    terminal_put,
-    model,
-    NPATHS,
-    simulation=dal.MonteCarloSettings_(second_order_inputs=["spot", "vol"]),
+european_pv, eu_ms = measure_median_ms(lambda: value(european), warmup=1, rounds=3)
+bermudan_pv, berm_ms = measure_median_ms(lambda: value(bermudan), warmup=1, rounds=3)
+american_pv, amer_ms = measure_median_ms(lambda: value(american), warmup=1, rounds=3)
+terminal_risk, d2_ms = measure_median_ms(
+    lambda: dal.MonteCarlo_ValueWithSettings(
+        terminal_put,
+        model,
+        NPATHS,
+        simulation=dal.MonteCarloSettings_(enable_aad=True, compiled=True, second_order_inputs=["spot", "vol"]),
+    ),
+    warmup=1,
+    rounds=3,
 )
 if terminal_risk["d2_spot"] <= 0.0:
     raise RuntimeError("Terminal put Gamma must be positive")
@@ -70,9 +75,23 @@ rates = [event["exercise_rate"] for event in diagnostic["exercise_events"]]
 if not all(0.0 < rate <= 1.0 for rate in rates):
     raise RuntimeError(f"exercise rates out of range: {rates!r}")
 
-print(f"European put (exercise at maturity only): {european_pv:.4f}")
-print(f"Bermudan put, 2 exercise dates, {NPATHS} paths: {bermudan_pv:.4f}")
-print(f"American put, weekly exercise (78 dates): {american_pv:.4f}")
-print(f"Early-exercise premium (weekly - European): {american_pv - european_pv:.4f}")
-print(f"Terminal put Gamma={terminal_risk['d2_spot']:.8f}, Volga={terminal_risk['d2_vol']:.8f}")
-print(f"Exercise rates per date (4096 paths): [{', '.join(format_float(rate, 4) for rate in rates)}]")
+print_table(
+    f"Early-exercise LSMC put comparison ({NPATHS} paths)",
+    ["Contract", "Exercise dates", "PV", "Notes"],
+    [
+        ["European put (maturity only)", "1", f"{european_pv:.6f}", "-"],
+        ["Bermudan put", "2", f"{bermudan_pv:.6f}", f"rates=[{', '.join(format_float(r, 4) for r in rates)}]"],
+        ["American put (weekly)", str(len(weekly_dates)), f"{american_pv:.6f}", f"Early-exercise premium={american_pv - european_pv:.6f}"],
+        ["Terminal put (2nd-order AAD)", "1", f"{terminal_risk['PV']:.6f}", f"Gamma={terminal_risk['d2_spot']:.6f}, Volga={terminal_risk['d2_vol']:.6f}"],
+    ],
+    alignments=["<", ">", ">", "<"],
+    min_widths=[30, 14, 12, 34],
+)
+print_performance_table(
+    [
+        ("European LSMC (primal)", "Primal", f"{NPATHS} paths", eu_ms, "median of 3"),
+        ("Bermudan LSMC (primal)", "Primal", f"{NPATHS} paths", berm_ms, "median of 3"),
+        ("Weekly LSMC (primal)", "Primal", f"{NPATHS} paths", amer_ms, "median of 3"),
+        ("Terminal put AAD + d2", current_aad_engine(), f"{NPATHS} paths", d2_ms, "median of 3"),
+    ]
+)

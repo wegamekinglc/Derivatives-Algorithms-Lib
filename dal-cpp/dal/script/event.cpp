@@ -80,18 +80,25 @@ namespace Dal::Script {
 
         // 2. Payoff back-end: parse the resolved event descriptions into AST.
         Parser_ parser(preprocessed.constVariables_, preprocessed.numericVectors_);
+        if (events_.empty()) {
+            const auto count = preprocessed.events_.size();
+            parsedEventDates_.reserve(count);
+            parsedEventSources_.reserve(count);
+            eventDates_.reserve(count);
+            events_.reserve(count);
+        }
         for (const auto& processedEvent : preprocessed.events_) {
+            auto& sources = preprocessed.sources_.at(processedEvent.first);
             REQUIRE2(processedEvent.first.IsValid(),
-                     "InvalidFixingDate: dates/events; row=" + String_(std::to_string(preprocessed.sources_.at(processedEvent.first).front().row_)) +
-                         "; expected a valid event date",
+                     "InvalidFixingDate: dates/events; row=" + String_(std::to_string(sources.front().row_)) + "; expected a valid event date",
                      ScriptError_);
-            auto event = parser.Parse(processedEvent.second, preprocessed.sources_.at(processedEvent.first), context);
+            auto event = parser.Parse(processedEvent.second, sources, context);
             if (preparationError_.empty())
                 preparationError_ = parser.PreparationError();
             hasPays_ = hasPays_ || parser.HasPays();
             hasExercise_ = hasExercise_ || parser.HasExercise();
             parsedEventDates_.push_back(processedEvent.first);
-            parsedEventSources_.push_back(preprocessed.sources_.at(processedEvent.first));
+            parsedEventSources_.push_back(std::move(sources));
             eventDates_.push_back(processedEvent.first);
             events_.push_back(std::move(event));
         }

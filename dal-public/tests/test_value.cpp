@@ -5,7 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
-#include <dal/storage/globals.hpp>
+#include <future>
 #include <limits>
 #include <memory>
 
@@ -13,6 +13,7 @@
 #include <dal-public/src/models.hpp>
 #include <dal-public/src/script.hpp>
 #include <dal-public/src/value.hpp>
+#include <dal/storage/globals.hpp>
 
 using Dal::Cell_;
 using Dal::Date_;
@@ -164,6 +165,26 @@ TEST(ValueTest, TestCompiledMatchesInterpreted) {
     const auto compiled = Dal::ValueByMonteCarlo(product, model, 4096, String_("sobol"), false, false, 0.01, true);
 
     ASSERT_DOUBLE_EQ(interpreted.at(String_("PV")), compiled.at(String_("PV")));
+}
+
+TEST(ValueTest, TestConcurrentAppendPayoffsThroughBothMonteCarloOverloads) {
+    const Date_ today(2024, 1, 2);
+    const ScopedEvaluationDate_ evalDate(today);
+    const auto price = [today](bool explicitSettings) {
+        const auto product = Dal::NewScriptProduct("append", {Cell_(today.AddDays(1))},
+                                                   {"APPEND(v, 3) IF SPOT() > 0.5 THEN APPEND(v, 7) END pay PAYS SUM(v)"});
+        const auto model = Dal::NewBSModelData("bs", 1.0, 0.0, 0.0, 0.0);
+        if (!explicitSettings)
+            return Dal::ValueByMonteCarlo(product, model, 2051).at("PV");
+        Dal::ScriptValuationSettings_ valuation;
+        valuation.evaluationDate_ = today;
+        Dal::MonteCarloSettings_ settings;
+        settings.aadEngine_ = "AADET";
+        return Dal::ValueByMonteCarlo(product, model, 2051, valuation, settings).at("PV");
+    };
+    auto legacy = std::async(std::launch::async, price, false);
+    ASSERT_EQ(price(true), 10.0);
+    ASSERT_EQ(legacy.get(), 10.0);
 }
 
 TEST(ValueTest, TestAadReturnsValueAndGreeks) {

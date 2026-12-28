@@ -300,8 +300,8 @@ namespace Dal {
             return std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); });
         }
 
-        std::vector<AAD::Jit::Pack_>& CompiledSwapWorkspace(size_t packs) {
-            thread_local std::vector<AAD::Jit::Pack_> workspace;
+        template <class PackT_> std::vector<PackT_>& CompiledSwapWorkspace(size_t packs) {
+            thread_local std::vector<PackT_> workspace;
             if (workspace.size() < packs)
                 workspace.resize(packs);
             return workspace;
@@ -324,7 +324,7 @@ namespace Dal {
                     scope.MarkOutput(rate);
                 for (const auto& annuity : evaluated.annuities_)
                     scope.MarkOutput(annuity);
-                auto kernel = scope.Compile();
+                auto kernel = scope.CompileWide();
                 if (!kernel.cacheHit_)
                     AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
                 return kernel;
@@ -333,7 +333,8 @@ namespace Dal {
             }
         }
 
-        bool RunCompiledSwapForward(const AAD::Jit::Kernel_& kernel, const Vector_<>& x, size_t swapCount, std::vector<AAD::Jit::Pack_>* workspace) {
+        template <class PackT_>
+        bool RunCompiledSwapForward(const AAD::Jit::Kernel_& kernel, const Vector_<>& x, size_t swapCount, std::vector<PackT_>* workspace) {
             for (size_t i = 0; i < x.size(); ++i)
                 (*workspace)[i].fill(x[i]);
             kernel.Prepare(workspace->data());
@@ -348,8 +349,9 @@ namespace Dal {
             return true;
         }
 
+        template <class PackT_>
         void CopyCompiledJacobianBatch(
-            const AAD::Jit::Kernel_& kernel, const std::vector<AAD::Jit::Pack_>& space, size_t row, size_t lanes, size_t cols, Matrix_<>* jacobian) {
+            const AAD::Jit::Kernel_& kernel, const std::vector<PackT_>& space, size_t row, size_t lanes, size_t cols, Matrix_<>* jacobian) {
             for (size_t col = 0; col < cols; ++col) {
                 const auto& grad = space[kernel.primalPacks_ + col];
                 for (size_t lane = 0; lane < lanes; ++lane)
@@ -357,12 +359,13 @@ namespace Dal {
             }
         }
 
-        std::unique_ptr<XCurveJacobian_> RunCompiledSwapJacobian(const AAD::Jit::Kernel_& kernel, const Vector_<>& x, size_t swapCount) {
-            auto& space = CompiledSwapWorkspace(kernel.workspacePacks_);
+        template <class PackT_>
+        std::unique_ptr<XCurveJacobian_> RunCompiledSwapJacobianTyped(const AAD::Jit::Kernel_& kernel, const Vector_<>& x, size_t swapCount) {
+            auto& space = CompiledSwapWorkspace<PackT_>(kernel.workspacePacks_);
             if (!RunCompiledSwapForward(kernel, x, swapCount, &space))
                 return nullptr;
             Matrix_<> jacobian(static_cast<int>(swapCount), static_cast<int>(x.size()), 0.0);
-            constexpr size_t LANES = 4;
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
             for (size_t row = 0; row < swapCount; row += LANES) {
                 const size_t lanes = std::min(LANES, swapCount - row);
                 kernel.ClearSeeds(space.data());
@@ -375,6 +378,35 @@ namespace Dal {
             }
             Tape::SwapGraph_::CountEvaluation();
             return std::make_unique<XCurveJacobian_>(std::move(jacobian));
+        }
+
+        template <class PackT_>
+        bool RunCompiledSwapResidualTyped(const AAD::Jit::Kernel_& kernel,
+                                          const Vector_<>& x,
+                                          const Vector_<>& marketRates,
+                                          Vector_<>* result) {
+            auto& space = CompiledSwapWorkspace<PackT_>(kernel.workspacePacks_);
+            if (!RunCompiledSwapForward(kernel, x, marketRates.size(), &space))
+                return false;
+            result->Resize(marketRates.size());
+            for (size_t i = 0; i < marketRates.size(); ++i)
+                (*result)[i] = space[kernel.outputs_[i]][0] - marketRates[i];
+            return true;
+        }
+
+        bool TryRunCompiledSwapResidual(const AAD::Jit::Kernel_& kernel,
+                                        const Vector_<>& x,
+                                        const Vector_<>& marketRates,
+                                        Vector_<>* result) {
+            if (kernel.lanes_ == 8)
+                return RunCompiledSwapResidualTyped<AAD::Jit::Pack512_>(kernel, x, marketRates, result);
+            return RunCompiledSwapResidualTyped<AAD::Jit::Pack_>(kernel, x, marketRates, result);
+        }
+
+        std::unique_ptr<XCurveJacobian_> RunCompiledSwapJacobian(const AAD::Jit::Kernel_& kernel, const Vector_<>& x, size_t swapCount) {
+            if (kernel.lanes_ == 8)
+                return RunCompiledSwapJacobianTyped<AAD::Jit::Pack512_>(kernel, x, swapCount);
+            return RunCompiledSwapJacobianTyped<AAD::Jit::Pack_>(kernel, x, swapCount);
         }
 
         class YieldCurveCalibrationFunc_ : public Underdetermined::Function_ {
@@ -456,13 +488,9 @@ namespace Dal {
 
             [[nodiscard]] Vector_<> F(const Vector_<>& x) const override {
                 if (CanUseCompiledSwapKernel(x.size()) && AllFinite(x)) {
-                    auto& space = CompiledSwapWorkspace(compiledSwapKernel_->workspacePacks_);
-                    if (RunCompiledSwapForward(*compiledSwapKernel_, x, swapGraph_.outputs_.size(), &space)) {
-                        Vector_<> result(swapGraph_.outputs_.size());
-                        for (size_t i = 0; i < swapGraph_.outputs_.size(); ++i)
-                            result[i] = space[compiledSwapKernel_->outputs_[i]][0] - marketRates_[i];
+                    Vector_<> result;
+                    if (TryRunCompiledSwapResidual(*compiledSwapKernel_, x, marketRates_, &result))
                         return result;
-                    }
                 }
                 Handle_<DiscountCurve_> dc(BuildDiscountCurveUniqueT<double>(definition_, x, baseCurve_).release());
                 if (!swapGraph_.outputs_.empty())

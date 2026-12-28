@@ -6,9 +6,10 @@
 
 #include <dal/currency/currencydata.hpp>
 #include <dal/curve/xccybasiscalibration.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/platform/initall.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -78,13 +79,16 @@ int main() {
     spec.observations_ = {NewCalibrationObservation("row", restored, "BasisSpread", quote, 1e-10)};
     CurveInstrumentCalibrationOptions_ options;
     options.jacobianMode_ = CalibrationDerivative_::Value_::AAD;
-    const auto script = PreparedXccyInstruments_(spec, options).Evaluate({basis});
-    const double bump = (native(basis + h) - native(basis - h)) / (2. * h);
+    const PreparedXccyInstruments_ prepared(spec, options);
+    const auto [script, scriptMs] = Examples::TimedMedian([&] { return prepared.Evaluate({basis}); }, 1, 5);
+    const auto [bump, bumpMs] = Examples::TimedMedian([&] { return (native(basis + h) - native(basis - h)) / (2. * h); }, 1, 5);
     REQUIRE(std::abs(quote->Value() - script.modelMeasures_[0]) < 1e-12, "Native and script spreads differ");
     REQUIRE(std::abs(bump - script.quoteJacobian_(0, 0)) < 1e-8, "Basis derivative differs from native central bumps");
-    std::cout << std::setw(28) << "USD 3M / EUR 6M" << std::setw(18) << "Native + bumps" << std::setw(18) << "Script + AAD" << '\n'
-              << std::setw(28) << "Par spread (bp)" << std::setw(18) << ExampleFloat(1e4 * quote->Value(), 6) << std::setw(18)
-              << ExampleFloat(1e4 * script.modelMeasures_[0], 6) << '\n'
-              << std::setw(28) << "dSpread/dBasis (bp/bp)" << std::setw(18) << ExampleFloat(bump, 8) << std::setw(18)
-              << ExampleFloat(script.quoteJacobian_(0, 0), 8) << '\n';
+    Examples::Table_ table("Strict curve routing (USD 3M / EUR 6M cross-currency swap)",
+                           {Examples::LeftCol("Metric", 26), Examples::RightCol("Native + bumps", 16), Examples::RightCol("Script + AAD", 16)});
+    table.AddRow({"Par spread (bp)", ExampleFloat(1e4 * quote->Value(), 6), ExampleFloat(1e4 * script.modelMeasures_[0], 6)});
+    table.AddRow({"dSpread/dBasis (bp/bp)", ExampleFloat(bump, 8), ExampleFloat(script.quoteJacobian_(0, 0), 8)});
+    table.Print();
+    Examples::PrintPerformanceTable({{"Script XCCY AAD evaluate", AAD::CurrentEngine().c_str(), "1 swap, 1 basis node", scriptMs, "median of 5"},
+                                     {"Native XCCY central bump", "FiniteDiff", "2 solves", bumpMs, "median of 5"}});
 }

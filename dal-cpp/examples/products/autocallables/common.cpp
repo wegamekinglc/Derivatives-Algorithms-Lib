@@ -1,11 +1,11 @@
 #include <algorithm>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <locale>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <dal/platform/platform.hpp>
 
@@ -17,7 +17,7 @@
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 #include "../../mccomparison.hpp"
 #include "common.hpp"
 
@@ -122,28 +122,35 @@ namespace Dal::Examples::Autocallables {
                                                             : Vector_<String_>{"spot", "vol"};
             auto plainSettings = simulation;
             plainSettings.secondOrderInputs_.clear();
-            const auto plain = Script::MCSimulation<double>(product, model, paths, {}, plainSettings);
-            CompareFirstOrder(terms.title_, product, model, paths, {}, plainSettings);
-            const auto aad = Script::MCSimulation<AAD::Number_>(product, model, paths, {}, simulation);
+            const auto [plain, plainMs] = TimedMedian([&] { return Script::MCSimulation<double>(product, model, paths, {}, plainSettings); }, 1, 3);
+            const auto firstOrder = MeasureFirstOrder(terms.title_, product, model, paths, {}, plainSettings);
+            const auto [aad, secondOrderMs] =
+                TimedMedian([&] { return Script::MCSimulation<AAD::Number_>(product, model, paths, {}, simulation); }, 1, 3);
             const double pv = plain.aggregated_ / static_cast<double>(paths);
             const double aadPv = aad.aggregated_ / static_cast<double>(paths);
             REQUIRE(std::isfinite(pv) && std::isfinite(aadPv), "autocallable prices must be finite");
-            std::cout << '\n'
-                      << terms.title_ << "; notional 1; ACT/365F; " << paths << " Sobol paths\n"
-                      << std::left << std::setw(42) << "Method / input derivative" << std::right << std::setw(20) << "PV / derivative" << '\n'
-                      << std::string(62, '-') << '\n'
-                      << std::left << std::setw(42) << "MC double" << std::right << std::setw(20) << ExampleFloat(pv, 6) << '\n'
-                      << std::left << std::setw(42) << "MC AAD (smoothed barriers)" << std::right << std::setw(20) << ExampleFloat(aadPv, 6) << '\n';
+
+            Table_ table(std::string(terms.title_.c_str()) + "  (notional 1, ACT/365F, " + std::to_string(paths) + " Sobol paths)",
+                         {LeftCol("Method / input derivative", 34), RightCol("PV / derivative", 18)});
+            table.AddRow({"MC double", ExampleFloat(pv, 6)});
+            table.AddRow({"MC AAD (smoothed barriers)", ExampleFloat(aadPv, 6)});
             for (size_t i = 0; i < aad.names_.size(); ++i) {
                 REQUIRE(std::isfinite(aad.risks_[i]), "autocallable derivatives must be finite");
-                std::cout << std::left << std::setw(42) << aad.names_[i] << std::right << std::setw(20) << ExampleFloat(aad.risks_[i], 6) << '\n';
+                table.AddRow({aad.names_[i].c_str(), ExampleFloat(aad.risks_[i], 6)});
             }
             for (const auto& name : aad.SecondOrderNames()) {
                 const double value = aad.SecondOrder(name);
                 REQUIRE(std::isfinite(value), "autocallable second-order derivatives must be finite");
-                std::cout << std::left << std::setw(42) << "d2_" + name << std::right << std::setw(20) << ExampleFloat(value, 6) << '\n';
+                table.AddRow({"d2_" + std::string(name.c_str()), ExampleFloat(value, 6)});
             }
-            std::cout << std::string(62, '-') << "\nDerivatives hold contract terms fixed; rate/vol/div inputs are decimal units.\n";
+            table.Print(std::cout, true);
+            std::cout << "Derivatives hold contract terms fixed; rate/vol/div inputs are decimal units.\n";
+            PrintFirstOrderComparisonTable({firstOrder});
+            PrintPerformanceTable({{"MC plain double", "scalar", std::to_string(paths) + " paths", plainMs, "median of 3"},
+                                   {"MC 1st-order AAD", firstOrder.result_.aad_.engine_.c_str(), std::to_string(paths) + " paths",
+                                    firstOrder.jitMs_, Execution(firstOrder.result_.aad_)},
+                                   {"MC 2nd-order AAD", EngineLabel(aad.aad_), std::to_string(paths) + " paths", secondOrderMs,
+                                    "median of 3 (selected d2)"}});
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

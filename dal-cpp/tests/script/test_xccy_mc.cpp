@@ -2,6 +2,7 @@
 
 #include "xccymcfixture.hpp"
 #include "xccymcreference.hpp"
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/random/pseudorandom.hpp>
 #include <dal/script/xccymc.hpp>
@@ -470,4 +471,38 @@ TEST(XccyMcTest, TestAadRankLabelsGeometryAndCallerTapeRefusalsAreOwned) {
     auto small = spec;
     small.dynamics_.domesticSigma_[0] = 1e-8;
     ASSERT_TRUE(std::isfinite(PreparedXccyMc_(instrument, "Price", context, Data(small), settings).Evaluate().estimate_.gradient_[0]));
+}
+
+TEST(XccyMcTest, TestCompiledJitMatchesAadetValueAndGradient) {
+    using namespace TestXccyMoments;
+    using namespace TestXccyExecution;
+    const auto spec = NonflatSpec();
+    const auto model = Data(spec);
+    const auto context = Context(spec, Empty());
+    const auto instrument = Instrument(XccyNotionalMode_::Value_::MARK_TO_MARKET, false, true, Date_(2028, 11, 4));
+    Vector_<String_> allLabels;
+    static_cast<void>(XccyGaussianMomentNativeMap(*model, &allLabels));
+
+    auto settings = Settings(4, 19);
+    settings.phase_ = XccyMonteCarloPhase_::Value_::Fit;
+    settings.aad_ = true;
+    settings.parameterLabels_ = allLabels;
+
+    const auto aadet = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PreparedXccyMc_(instrument, "Price", context, model, settings).Evaluate();
+    }();
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jit = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PreparedXccyMc_(instrument, "Price", context, model, settings).Evaluate();
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_NEAR(jit.estimate_.mean_, aadet.estimate_.mean_, 1e-11);
+    ASSERT_NEAR(jit.estimate_.standardError_, aadet.estimate_.standardError_, 1e-11);
+    ASSERT_EQ(jit.estimate_.gradient_.size(), aadet.estimate_.gradient_.size());
+    for (size_t i = 0; i < jit.estimate_.gradient_.size(); ++i)
+        ASSERT_NEAR(jit.estimate_.gradient_[i], aadet.estimate_.gradient_[i], 1e-9);
+    ASSERT_EQ(AAD::Tape()->nodes_.Size(), 0U);
 }

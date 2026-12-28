@@ -1,16 +1,17 @@
 #include <algorithm>
 #include <array>
 #include <exception>
-#include <iomanip>
 #include <iostream>
 #include <string>
+#include <vector>
 
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/native.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/platform/platform.hpp>
 
 #include "../../../test-support/europeanaadfd.hpp"
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 using namespace Dal::AAD;
@@ -54,32 +55,41 @@ namespace {
         return result;
     }
 
-    void Print(const Result_& result) {
-        std::cout << '\n'
-                  << std::string(70, '=') << "\n  Fixed-grid European option prices and native AAD risks\n"
-                  << std::string(70, '=') << "\n\n"
-                  << "S=100, K=110, r=0.05, q=0.02, sigma=0.20, T=1\n"
-                  << "61 space nodes, 120 ordinary time steps, four implicit half steps\n\n";
-        std::cout << std::left << std::setw(10) << "Option" << std::right << std::setw(16) << "Price" << std::setw(16) << "dPrice/dr" << std::setw(16)
-                  << "dPrice/dSigma" << std::setw(16) << "dPrice/dK" << '\n';
-        std::cout << std::string(74, '-') << '\n';
+    void Print(const Result_& result, double elapsedMs, const SweepStatistics_& delta) {
+        std::cout << "\nS=100, K=110, r=0.05, q=0.02, sigma=0.20, T=1\n"
+                  << "61 space nodes, 120 ordinary time steps, four implicit half steps\n";
+        Examples::Table_ table("Fixed-grid European option prices and native AAD risks",
+                               {Examples::LeftCol("Option", 10), Examples::RightCol("Price", 14), Examples::RightCol("dPrice/dr", 14),
+                                Examples::RightCol("dPrice/dSigma", 14), Examples::RightCol("dPrice/dK", 14)});
         const std::array<const char*, 2> names = {"Call", "Put"};
         for (int layer = 0; layer < 2; ++layer) {
-            std::cout << std::left << std::setw(10) << names[layer] << std::right << std::setw(16) << ExampleFloat(result.prices_[layer], 6);
-            for (int coordinate = 0; coordinate < 3; ++coordinate)
-                std::cout << std::setw(16) << ExampleFloat(result.risks_(layer, coordinate), 6);
-            std::cout << '\n';
+            table.AddRow({names[layer], ExampleFloat(result.prices_[layer], 6), ExampleFloat(result.risks_(layer, 0), 6),
+                          ExampleFloat(result.risks_(layer, 1), 6), ExampleFloat(result.risks_(layer, 2), 6)});
         }
-        std::cout << std::string(74, '-') << "\n\n"
-                  << "Checked steps: " << result.steps_ << "\nLargest physical forward error: " << ExampleFloat(result.forwardError_, 6)
-                  << "\nLargest physical transpose error: " << ExampleFloat(result.transposeError_, 6) << "\n\n";
+        table.Print(std::cout, true);
+
+        Examples::Table_ diag("Linear-solve accuracy diagnostics",
+                              {Examples::LeftCol("Diagnostic", 34), Examples::RightCol("Value", 18)});
+        diag.AddRow({"Checked steps", std::to_string(result.steps_)});
+        diag.AddRow({"Largest physical forward error", Examples::FmtSci(result.forwardError_, 3)});
+        diag.AddRow({"Largest physical transpose error", Examples::FmtSci(result.transposeError_, 3)});
+        diag.Print();
+
+        Examples::PrintPerformanceTable({{"Fixed-grid PDE AAD (2 payoffs)", CurrentEngine().c_str(), "61x120 grid", elapsedMs,
+                                          "median of 3; sweeps jit=" + std::to_string(delta.jit_) + " aadet=" + std::to_string(delta.aadet_)}});
     }
 } // namespace
 
 int main() {
     RegisterAll_::Init();
     try {
-        Print(Calculate());
+        const auto before = SweepStatistics();
+        Result_ result;
+        const double ms = Examples::MeasureMedianMs([&] { result = Calculate(); }, 1, 3);
+        const auto after = SweepStatistics();
+        const SweepStatistics_ delta{after.jit_ - before.jit_, after.aadet_ - before.aadet_, after.codeBytes_ - before.codeBytes_,
+                                     after.compileSeconds_ - before.compileSeconds_};
+        Print(result, ms, delta);
         return 0;
     } catch (const std::exception& error) {
         Clear(*Tape());

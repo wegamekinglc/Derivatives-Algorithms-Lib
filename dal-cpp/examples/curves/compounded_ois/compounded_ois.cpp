@@ -1,12 +1,15 @@
-#include <iomanip>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include <dal/curve/curvescript.hpp>
 #include <dal/curve/curvescriptevaluation.hpp>
 #include <dal/curve/scriptcurvequoterisk.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/platform/initall.hpp>
 
 #include "../../aadreport.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -34,6 +37,7 @@ namespace {
         s.coupons_ = {{"coupon", Date_(2024, 3, 5), Date_(2024, 3, 8), Date_(2024, 3, 8)}};
         return s;
     }
+
     CurveScriptEvaluationRequest_ Request(const CompoundedOisScriptSpec_& s) {
         CurveScriptEvaluationRequest_ r;
         r.geometry_.today_ = Date_(2024, 3, 1);
@@ -51,14 +55,18 @@ namespace {
         r.compoundedOis_ = PrepareCompoundedOis(s, r.valuation_);
         return r;
     }
-    void Run(const CompoundedOisObservationMode_& mode) {
+
+    void Run(const CompoundedOisObservationMode_& mode, std::vector<Examples::PerfRow_>* perf) {
         const auto s = Contract(mode);
         auto r = Request(s);
         const auto instrument = NewCompoundedOisScriptInstrument(r.compoundedOis_);
-        const auto result = EvaluateCurveScriptInstrument(instrument, r);
-        std::cout << '\n' << mode.String() << ": Price=" << result.values_[0] << " USD, ParRate=" << result.values_[1] << " decimal\n";
-        std::cout << "First row actual / rate / compounding accrual: " << result.observationSchedule_[0].accrual_ << " / "
-                  << result.observationSchedule_[0].rateAccrual_ << " / " << result.observationSchedule_[0].compoundingAccrual_ << '\n';
+        const auto [result, evalMs] = Examples::TimedMedian([&] { return EvaluateCurveScriptInstrument(instrument, r); }, 1, 3);
+        std::cout << '\n'
+                  << mode.String() << ": Price=" << ExampleFloat(result.values_[0], 8) << " USD, ParRate=" << ExampleFloat(result.values_[1], 10)
+                  << " decimal\n"
+                  << "First row actual / rate / compounding accrual: " << ExampleFloat(result.observationSchedule_[0].accrual_, 8) << " / "
+                  << ExampleFloat(result.observationSchedule_[0].rateAccrual_, 8) << " / "
+                  << ExampleFloat(result.observationSchedule_[0].compoundingAccrual_, 8) << '\n';
         Examples::PrintReferenceHeader("Price native log-discount partials (USD per unit native parameter)");
         r.derivativeMethod_ = CalibrationDerivative_("None");
         for (int j = 0; j < 2; ++j) {
@@ -69,7 +77,10 @@ namespace {
             const double fd = (plus.values_[0] - minus.values_[0]) / 2e-6;
             Examples::Compare(("node " + std::to_string(j)).c_str(), result.nativePartials_(0, j), fd, .001);
         }
+        Examples::PrintReferenceFooter();
+        perf->push_back({std::string(mode.String()) + " direct AAD", AAD::CurrentEngine().c_str(), "2 nodes", evalMs, "median of 3"});
     }
+
     double RecalibratedPrice(CurveInstrumentCalibrationSpec_ spec,
                              const Handle_<CalibrationInstrument_>& instrument,
                              CurveScriptEvaluationRequest_ request,
@@ -85,16 +96,19 @@ namespace {
         request.parameters_ = fit.parameters_;
         return EvaluateCurveScriptInstrument(instrument, request).values_[0];
     }
+
     void QuoteRisk(const CurveInstrumentCalibrationResult_& fit,
                    const Handle_<CalibrationInstrument_>& instrument,
-                   const CurveScriptEvaluationRequest_& request) {
+                   const CurveScriptEvaluationRequest_& request,
+                   const String_& modeName,
+                   std::vector<Examples::PerfRow_>* perf) {
         const auto& context = *fit.resolvedSpec_;
         auto accuracy = ScriptCurveQuoteRiskAccuracy_{{1e-12, 1e-12}, 1e-10, 1e-12};
         const auto full = NewScriptCurveQuoteRiskSnapshot(fit, accuracy);
         accuracy.pvOnly_ = true;
         const auto lean = NewScriptCurveQuoteRiskSnapshot(fit, accuracy);
         REQUIRE(full.MappingAvailable() && lean.RiskAvailable() && !lean.MappingAvailable(), "both OIS snapshot modes must be available");
-        const auto risk = ValueCalibrationInstrumentWithQuoteRisk(instrument, full, context);
+        const auto [risk, riskMs] = Examples::TimedMedian([&] { return ValueCalibrationInstrumentWithQuoteRisk(instrument, full, context); }, 1, 3);
         const auto pvOnly = ValueCalibrationInstrumentWithQuoteRisk(instrument, lean, context);
         REQUIRE(risk.Available() && pvOnly.Available(), "registered OIS Price risk must be available");
         Examples::PrintReferenceHeader("Fixed K/N quote risk: raw USD per 1.0 decimal rate; signed DV01 USD per +1bp");
@@ -107,14 +121,17 @@ namespace {
             Examples::Compare(("signed DV01 " + std::to_string(j)).c_str(), risk.DV01()[j], fd * 1e-4, limit * 1e-4);
             Examples::Compare("PV-only raw", pvOnly.RawSensitivity()[j], risk.RawSensitivity()[j], 1e-8);
         }
+        Examples::PrintReferenceFooter();
         auto unknown = request.compoundedOis_->Spec();
         unknown.instrumentId_ = "unregistered-pv";
         const auto rejected = ValueCalibrationInstrumentWithQuoteRisk(
             NewCompoundedOisScriptInstrument(PrepareCompoundedOis(unknown, context.valuation_)), full, context);
         REQUIRE(!rejected.Available() && !rejected.Diagnostics().empty(), "unregistered OIS PV must remain unavailable");
         std::cout << "Unregistered PV unavailable: " << rejected.Diagnostics()[0].code_ << '\n';
+        perf->push_back({std::string(modeName.c_str()) + " quote DV01", AAD::CurrentEngine().c_str(), "2 quotes", riskMs, "median of 3"});
     }
-    void Calibrate(const CompoundedOisObservationMode_& mode) {
+
+    void Calibrate(const CompoundedOisObservationMode_& mode, std::vector<Examples::PerfRow_>* perf) {
         const auto pvContract = Contract(mode);
         auto request = Request(pvContract);
         request.valuation_.fixings_.reset(new MarketFixingSnapshot_({{"USD-SOFR", {{DateTime_(Date_(2024, 2, 29)), -.012}}}}));
@@ -141,8 +158,9 @@ namespace {
         spec.solver_.initialGuessPerNode_ = request.parameters_ * .95;
         CurveInstrumentCalibrationOptions_ options;
         options.jacobianMode_ = CalibrationDerivative_("AAD");
-        const auto fit = CalibrateCurveInstruments(spec, options);
+        const auto [fit, calMs] = Examples::TimedOnce([&] { return CalibrateCurveInstruments(spec, options); });
         REQUIRE(fit.fitWithinTolerance_, "same-source OIS calibration must fit");
+        perf->push_back({std::string(mode.String()) + " calibration", AAD::CurrentEngine().c_str(), "2 OIS quotes", calMs, ""});
         Examples::PrintReferenceHeader("Calibration recovers the native parameters used to generate these illustrative quotes");
         for (int j = 0; j < 2; ++j)
             Examples::Compare(("calibrated node " + std::to_string(j)).c_str(), fit.parameters_[j], request.parameters_[j], 1e-8);
@@ -156,17 +174,20 @@ namespace {
         const double value = EvaluateCurveScriptInstrument(instrument, frozen).values_[0];
         request.parameters_ = fit.parameters_;
         Examples::Compare("registered PV (USD)", value, EvaluateCurveScriptInstrument(instrument, request).values_[0], 1e-6);
-        QuoteRisk(fit, instrument, frozen);
+        Examples::PrintReferenceFooter();
+        QuoteRisk(fit, instrument, frozen, mode.String(), perf);
     }
 } // namespace
 
 int main() {
     RegisterAll_::Init();
-    std::cout << std::setprecision(12);
+    std::vector<Examples::PerfRow_> perf;
     for (const auto& mode : CompoundedOisObservationModeListAll()) {
-        Run(mode);
-        Calibrate(mode);
+        Run(mode, &perf);
+        Calibrate(mode, &perf);
     }
-    std::cout << "Compounded OIS direct evaluation verified; native partials are not quote DV01.\n";
-    std::cout << "Same-source OIS calibration and fixed-contract quote DV01 verified.\n";
+    Examples::PrintPerformanceTable(perf);
+    std::cout << "Compounded OIS direct evaluation verified; native partials are not quote DV01.\n"
+              << "Same-source OIS calibration and fixed-contract quote DV01 verified.\n";
+    return 0;
 }

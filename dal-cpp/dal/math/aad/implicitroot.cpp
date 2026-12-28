@@ -298,8 +298,9 @@ namespace Dal::AAD {
                     ReverseGraphBinary(n, bar, v, v[i], adj);
             }
         }
+        template <class PackT_>
         void CopyJitJacobianBlock(const Jit::Kernel_& k,
-                                  const std::vector<Jit::Pack_>& space,
+                                  const std::vector<PackT_>& space,
                                   size_t base,
                                   size_t lanes,
                                   size_t parameterCount,
@@ -312,6 +313,39 @@ namespace Dal::AAD {
                 for (size_t col = 0; col < inputCount; ++col)
                     ev->inputJacobian_(row, static_cast<int>(col)) = space[k.primalPacks_ + parameterCount + col][lane];
             }
+        }
+
+        template <class PackT_>
+        ImplicitRootEvaluation_ EvaluateJitTyped(const Jit::Kernel_& k,
+                                                 size_t parameterCount,
+                                                 size_t inputCount,
+                                                 const Vector_<>& parameters,
+                                                 const Vector_<>& inputs) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            const int n = static_cast<int>(parameterCount);
+            const int m = static_cast<int>(inputCount);
+            std::vector<PackT_> space(k.workspacePacks_);
+            for (size_t i = 0; i < parameterCount; ++i)
+                space[i].fill(parameters[i]);
+            for (size_t j = 0; j < inputCount; ++j)
+                space[parameterCount + j].fill(inputs[j]);
+            k.Prepare(space.data());
+            k.Forward(space.data());
+            k.Validate(space.data(), 1);
+
+            ImplicitRootEvaluation_ ev{Vector_<>(parameterCount), SquareMatrix_<>(n, 0.0), Matrix_<>(n, m, 0.0)};
+            for (size_t row = 0; row < parameterCount; ++row)
+                ev.residuals_[row] = space[k.outputs_[row]][0];
+            for (size_t base = 0; base < parameterCount; base += LANES) {
+                const size_t lanes = std::min(LANES, parameterCount - base);
+                k.ClearAdjoints(space.data());
+                k.ClearSeeds(space.data());
+                for (size_t lane = 0; lane < lanes; ++lane)
+                    space[k.outputSeeds_[base + lane]][lane] = 1.0;
+                k.Reverse(space.data());
+                CopyJitJacobianBlock(k, space, base, lanes, parameterCount, inputCount, &ev);
+            }
+            return ev;
         }
     } // namespace
 
@@ -336,7 +370,7 @@ namespace Dal::AAD {
                 scope.MarkOutput(residuals[i]);
             graph_ = scope.BuildGraph();
             if (Jit::Available())
-                kernel_ = Jit::Compile(*graph_);
+                kernel_ = Jit::CompileWide(*graph_);
             else
                 fallbackReason_ = "Native JIT unavailable";
         } catch (const Jit::Unsupported_& unsupported) {
@@ -347,31 +381,9 @@ namespace Dal::AAD {
     }
 
     ImplicitRootEvaluation_ CompiledImplicitRootEquation_::EvaluateJit(const Vector_<>& parameters, const Vector_<>& inputs) const {
-        const auto& k = *kernel_;
-        const int n = static_cast<int>(parameterCount_);
-        const int m = static_cast<int>(inputCount_);
-        std::vector<Jit::Pack_> space(k.workspacePacks_);
-        for (size_t i = 0; i < parameterCount_; ++i)
-            space[i].fill(parameters[i]);
-        for (size_t j = 0; j < inputCount_; ++j)
-            space[parameterCount_ + j].fill(inputs[j]);
-        k.Prepare(space.data());
-        k.Forward(space.data());
-        k.Validate(space.data(), 1);
-
-        ImplicitRootEvaluation_ ev{Vector_<>(parameterCount_), SquareMatrix_<>(n, 0.0), Matrix_<>(n, m, 0.0)};
-        for (size_t row = 0; row < parameterCount_; ++row)
-            ev.residuals_[row] = space[k.outputs_[row]][0];
-        for (size_t base = 0; base < parameterCount_; base += 4) {
-            const size_t lanes = std::min<size_t>(4, parameterCount_ - base);
-            k.ClearAdjoints(space.data());
-            k.ClearSeeds(space.data());
-            for (size_t lane = 0; lane < lanes; ++lane)
-                space[k.outputSeeds_[base + lane]][lane] = 1.0;
-            k.Reverse(space.data());
-            CopyJitJacobianBlock(k, space, base, lanes, parameterCount_, inputCount_, &ev);
-        }
-        return ev;
+        if (kernel_->lanes_ == 8)
+            return EvaluateJitTyped<Jit::Pack512_>(*kernel_, parameterCount_, inputCount_, parameters, inputs);
+        return EvaluateJitTyped<Jit::Pack_>(*kernel_, parameterCount_, inputCount_, parameters, inputs);
     }
 
     ImplicitRootEvaluation_ CompiledImplicitRootEquation_::EvaluateGraphScalar(const Vector_<>& parameters, const Vector_<>& inputs) const {

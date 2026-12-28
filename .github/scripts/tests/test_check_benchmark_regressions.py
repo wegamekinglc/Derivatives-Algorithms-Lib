@@ -20,6 +20,57 @@ SPEC.loader.exec_module(BENCHMARKS)
 
 
 class BenchmarkRegressionTest(unittest.TestCase):
+    def test_parser_suite_is_separate_and_runs_the_parser_workloads(self):
+        with mock.patch("sys.argv", ["check", "--base-root", "base", "--head-root", "head",
+                                     "--output-dir", "out", "--parser-suite"]):
+            args = BENCHMARKS.parse_args()
+        self.assertEqual(args.benchmarks, ["script_perf"])
+        self.assertNotIn("script_perf", BENCHMARKS.BENCHMARKS)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "script_perf"
+            rows = "".join(f"{case} 29 ns 27 ns 32 ns 10\n" for case in BENCHMARKS.PARSER_CASES)
+            result = mock.Mock(returncode=0, stdout=rows, stderr="")
+            with mock.patch.object(BENCHMARKS.subprocess, "run", return_value=result) as run:
+                samples = BENCHMARKS.run_binary(binary, Path(tmp) / "raw.txt")
+                self.assertEqual(run.call_args.args[0], [str(binary), "--parser-only"])
+                self.assertEqual(samples["parse cursor (512)"], 27)
+                self.assertEqual(samples["parse alternating (32)"], 27)
+                result.stdout = rows.replace("parse cursor (512)", "unknown")
+                with self.assertRaisesRegex(ValueError, "parse cursor"):
+                    BENCHMARKS.run_binary(binary, Path(tmp) / "incomplete.txt")
+                result.stdout = rows + rows
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    BENCHMARKS.run_binary(binary, Path(tmp) / "duplicate.txt")
+                result.stdout = rows.replace("27 ns", "0 ns")
+                with self.assertRaisesRegex(ValueError, "invalid"):
+                    BENCHMARKS.run_binary(binary, Path(tmp) / "invalid.txt")
+
+    def test_scheduled_parser_suite_uses_the_same_driver_for_both_revisions(self):
+        workflow = (SCRIPT.parents[1] / "workflows/benchmarks.yml").read_text(encoding="utf-8")
+        block = workflow.split("- name: Compare parser performance", 1)[1].split("- name:", 1)[0]
+        self.assertIn("cp dal-cpp/benchmarks/script_perf/script_perf.cpp benchmark-base/dal-cpp/benchmarks/script_perf/", block)
+        self.assertIn("--target script_perf", block)
+        self.assertIn("--parser-suite", block)
+        self.assertIn("--output-dir benchmark-results/parser-paired", block)
+        self.assertNotIn("continue-on-error", block)
+
+    def test_parser_suite_requires_a_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_benchmark_binary(root / "head", "script_perf")
+            with self.assertRaisesRegex(RuntimeError, "base"):
+                BENCHMARKS.collect_samples(root / "base", root / "head", ["script_perf"], 20, root / "out")
+
+    def test_parser_suite_rejects_sustained_slowdown_only(self):
+        samples = {"base": {"parse cursor (512)": [100.0] * 20},
+                   "head": {"parse cursor (512)": [105.0] * 10 + [104.0] * 10}}
+        _, failures = BENCHMARKS.compare_benchmark("script_perf", samples, 4.0, 10.0, 10, 2)
+        self.assertEqual(failures, [])
+        samples["head"]["parse cursor (512)"] = [105.0] * 20
+        _, failures = BENCHMARKS.compare_benchmark("script_perf", samples, 4.0, 10.0, 10, 2)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("parse cursor (512)", failures[0])
+
     def test_baseline_build_covers_the_gate_and_python_without_other_benchmarks(self):
         workflow = SCRIPT.parents[1] / "workflows/benchmarks.yml"
         text = workflow.read_text(encoding="utf-8")

@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import dal as _dal
 from float_format import format_float
+from table_format import measure_median_ms, print_performance_table, print_table
 
 
 def make_flat_curve(ccy, today, rate):
@@ -137,39 +138,39 @@ def main():
     # ------------------------------------------------------------------
     # Run cross-currency calibration
     # ------------------------------------------------------------------
-    result = _dal.CalibrateXccyMarket(xccy_spec)
+    result, cal_ms = measure_median_ms(lambda: _dal.CalibrateXccyMarket(xccy_spec), warmup=1, rounds=5)
     diag = result.diagnostics_
 
-    # ------------------------------------------------------------------
-    # Print diagnostics
-    # ------------------------------------------------------------------
-    print("\n" + "=" * 70)
-    print("  Calibration residuals")
-    print("=" * 70 + "\n")
-    print(f"{'Instrument':<20}{'Market(bp)':>12}{'Model(bp)':>12}{'Error(bp)':>22}")
-    print("-" * 66)
-    for i, m in enumerate(maturities_months):
-        label = f"XCCY Swap {m}M"
-        print(f"{label:<20}{diag.marketRates_[i] * 10000:>12.4f}"
-              f"{diag.modelRates_[i] * 10000:>12.4f}{format_float(diag.residuals_[i] * 10000, 6):>22}")
-    print("-" * 66)
+    print_table(
+        "Calibration residuals",
+        ["Instrument", "Market (bp)", "Model (bp)", "Error (bp)"],
+        [
+            [
+                f"XCCY Swap {m}M",
+                f"{diag.marketRates_[i] * 10000:.4f}",
+                f"{diag.modelRates_[i] * 10000:.4f}",
+                format_float(diag.residuals_[i] * 10000, 6),
+            ]
+            for i, m in enumerate(maturities_months)
+        ],
+        alignments=["<", ">", ">", ">"],
+        min_widths=[18, 12, 12, 18],
+        banner=True,
+    )
+    print(f"FX spot: {format_float(fx_spot)}  |  max residual: {format_float(diag.maxAbsResidual_ * 10000, 6)} bp  |  "
+          f"RMS: {format_float(diag.rmsResidual_ * 10000, 6)} bp")
 
-    print(f"\n  FX spot: {format_float(fx_spot)}")
-    print(f"  Max abs residual: {format_float(diag.maxAbsResidual_ * 10000, 6)} bp")
-    print(f"  RMS residual:     {format_float(diag.rmsResidual_ * 10000, 6)} bp")
-
-    # Print FX forward curve
     fxfwd = result.fxForwardCurve_
-    print("\n" + "=" * 70)
-    print("  FX Forward Curve")
-    print("=" * 70 + "\n")
-    print(f"{'Date':<14}{'Forward':>12}")
-    print("-" * 26)
-    for i in range(len(fxfwd.dates_)):
-        print(f"{str(fxfwd.dates_[i]):<14}{fxfwd.forwards_[i]:>12.6f}")
-    print("-" * 26)
-
-    print(f"\n  All diagnostics printed successfully.")
+    print_table(
+        "FX Forward Curve",
+        ["Date", "Forward"],
+        [[str(fxfwd.dates_[i]), f"{fxfwd.forwards_[i]:.6f}"] for i in range(len(fxfwd.dates_))],
+        alignments=["<", ">"],
+        min_widths=[14, 12],
+    )
+    print_performance_table(
+        [("XCCY basis calibration", "Native C++", f"{len(instruments)} swap, {len(knot_dates)} knots", cal_ms, "median of 5")]
+    )
 
 
 if __name__ == "__main__":

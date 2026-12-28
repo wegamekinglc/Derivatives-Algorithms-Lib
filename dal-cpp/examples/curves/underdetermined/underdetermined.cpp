@@ -2,16 +2,19 @@
 // Created by wegam on 2026/4/19.
 //
 
-#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <dal/platform/platform.hpp>
 #include <dal/curve/curveblock.hpp>
+#include <dal/platform/initall.hpp>
+
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
 int main() {
+    RegisterAll_::Init();
     const Date_ today(2024, 1, 15);
     const String_& ccy = "USD";
     const DayBasis_ basis("ACT_365F");
@@ -41,35 +44,26 @@ int main() {
     const int nParams = 2 * static_cast<int>(knotDates.size());
     const int nInstruments = static_cast<int>(instruments.size());
 
-    std::cout << '\n' << std::string(70, '=') << "\n  Yield Curve Calibration via Underdetermined Search\n"
-              << std::string(70, '=') << "\n\n";
-    std::cout << "Knot dates: " << knotDates.size() << "\n";
-    std::cout << "Parameters: " << nParams << " (2 per knot: left + right)\n";
-    std::cout << "Instruments: " << nInstruments << "\n";
-    std::cout << "Degrees of freedom: " << nParams - nInstruments << "\n\n";
+    std::cout << "Yield Curve Calibration via Underdetermined Search\n"
+              << "Knot dates: " << knotDates.size() << "  |  Parameters: " << nParams << " (2 per knot: left + right)"
+              << "  |  Instruments: " << nInstruments << "  |  DOF: " << nParams - nInstruments << "\n";
 
-    std::cout << "Calibrating...\n";
-    std::unique_ptr<DiscountCurve_> dc(CalibrateYieldCurve(today, ccy, instruments, knotDates));
-    std::cout << "Calibration complete.\n\n";
+    const auto [dc, calMs] = Examples::TimedMedian(
+        [&] { return std::unique_ptr<DiscountCurve_>(CalibrateYieldCurve(today, ccy, instruments, knotDates)); }, 1, 5);
 
-    std::cout << '\n' << std::string(70, '=') << "\n  Repricing Check\n"
-              << std::string(70, '=') << "\n\n";
-    std::cout << std::fixed << std::setprecision(6);
-    std::cout << std::left << std::setw(12) << "Instrument" << std::right << std::setw(10) << "Market"
-              << std::setw(12) << "Model" << std::setw(12) << "Error(bp)" << '\n';
-    std::cout << std::string(46, '-') << '\n';
-
+    Examples::Table_ table("Repricing check",
+                           {Examples::LeftCol("Instrument", 12), Examples::RightCol("Market (%)", 10), Examples::RightCol("Model (%)", 10),
+                            Examples::RightCol("Error (bp)", 12)});
     CurveBlock_ calibYC(*dc);
     for (int i = 0; i < nInstruments; ++i) {
         Handle_<YCInstrument_::Rate_> rate = instruments[i]->Precompute(Handle_<YieldCurve_>());
         double modelRate = (*rate)(calibYC);
         double mktRate = instruments[i]->MarketRate();
-        std::cout << std::left << std::setw(12) << instruments[i]->Name() << std::right
-                  << std::setw(10) << mktRate * 100.0
-                  << std::setw(12) << modelRate * 100.0
-                  << std::setw(12) << (modelRate - mktRate) * 10000.0 << "\n";
+        table.AddRow({instruments[i]->Name().c_str(), Examples::FmtFixed(mktRate * 100.0, 6), Examples::FmtFixed(modelRate * 100.0, 6),
+                      ExampleFloat((modelRate - mktRate) * 10000.0, 6)});
     }
-
-    std::cout << std::string(46, '-') << "\n\n";
+    table.Print();
+    Examples::PrintPerformanceTable({{"Underdetermined calibration", "Native C++",
+                                      std::to_string(nInstruments) + " quotes, " + std::to_string(nParams) + " params", calMs, "median of 5"}});
     return 0;
 }

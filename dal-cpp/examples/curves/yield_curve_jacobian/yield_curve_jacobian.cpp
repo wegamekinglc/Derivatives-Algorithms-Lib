@@ -13,6 +13,7 @@
 #include <dal/curve/curveblock.hpp>
 #include <dal/curve/ycinstrument.hpp>
 #include <dal/curve/yclogdf.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/matrix/matrixarithmetic.hpp>
 #include <dal/math/matrix/matrixs.hpp>
 #include <dal/math/vectors.hpp>
@@ -25,7 +26,7 @@
 #include <dal/time/periodlength.hpp>
 #include <dal/utilities/exceptions.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -491,20 +492,14 @@ namespace {
         const double msAnalytic = meanOf(optsAnalytic);
         const double ratio = msBumped / msAnalytic;
 
-        std::cout << std::fixed << std::setprecision(4);
-        std::cout << std::left << std::setw(28) << "Mode" << std::right << std::setw(16) << "mean (ms)" << "\n";
-        std::cout << std::string(44, '-') << "\n";
-        std::cout << std::left << std::setw(28) << ("BUMPED (mean over " + std::to_string(nRuns) + ")") << std::right << std::setw(16) << msBumped << "\n";
-        std::cout << std::left << std::setw(28) << ("ANALYTIC (mean over " + std::to_string(nRuns) + ")") << std::right << std::setw(16) << msAnalytic << "\n";
-        std::cout << std::left << std::setw(28) << "ratio BUMPED/ANALYTIC" << std::right << std::setw(16) << ratio << "\n";
-        std::cout << std::string(44, '-') << '\n';
-        std::cout << "\n  NOTE: the ANALYTIC time includes the single at-solution forward-Jacobian\n"
-                  << "        evaluation the solver makes on convergence to populate the diagnostics\n"
-                  << "        jacobian_ field, which BUMPED does not perform.\n";
-        if (ratio > 1.0)
-            std::cout << "  -> ANALYTIC is " << ratio << "x faster than BUMPED\n";
-        else
-            std::cout << "  -> ANALYTIC is " << (1.0 / ratio) << "x slower than BUMPED (convergence-J eval dominates at this size)\n";
+        Examples::Table_ table("Calibration timing (BUMPED vs ANALYTIC, mean over " + std::to_string(nRuns) + " runs)",
+                               {Examples::LeftCol("Mode", 28), Examples::LeftCol("Engine", 12), Examples::RightCol("Mean (ms)", 12),
+                                Examples::RightCol("Speedup", 10)});
+        table.AddRow({"BUMPED", "FiniteDiff", Examples::FmtMs(msBumped), "1.00x"});
+        table.AddRow({"ANALYTIC", AAD::CurrentEngine().c_str(), Examples::FmtMs(msAnalytic), Examples::FmtSpeedup(ratio)});
+        table.Print();
+        std::cout << "NOTE: ANALYTIC includes the single at-solution forward-Jacobian evaluation\n"
+                  << "      used to populate diagnostics_.jacobian_ (not performed by BUMPED).\n";
     }
 } // namespace
 

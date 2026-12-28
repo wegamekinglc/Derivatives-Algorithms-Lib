@@ -1288,6 +1288,7 @@ TEST(ScriptExerciseLSMCTest, TestZeroExerciseMatchesPlainProductBitwise) {
     const Vector_<String_> plainEvents{"pay PAYS 1.0", "pay PAYS 2.0"};
     const Vector_<String_> exerciseEvents{"pay PAYS 1.0", "pay PAYS 2.0\nEXERCISE 1000.0 IF spot() > 1.0e9"};
     MonteCarloSettings_ simulation;
+    simulation.aadEngine_ = "AADET";
     for (const size_t threads : {1, 4}) {
         pool.pool_->Start(threads, true);
         for (const bool compiled : {false, true}) {
@@ -1301,6 +1302,13 @@ TEST(ScriptExerciseLSMCTest, TestZeroExerciseMatchesPlainProductBitwise) {
             }
         }
     }
+    simulation.aadEngine_ = "JIT";
+    simulation.compiled_ = true;
+    const auto jitPlain =
+        MCSimulation<double>(ScriptProductData_("", dates, plainEvents), StandardModel(), 4096, ScriptValuationSettings_(), simulation);
+    const auto jitExercise =
+        MCSimulation<double>(ScriptProductData_("", dates, exerciseEvents), StandardModel(), 4096, ScriptValuationSettings_(), simulation);
+    ASSERT_NEAR(jitPlain.aggregated_ / 4096.0, jitExercise.aggregated_ / 4096.0, 1e-11);
 }
 
 //  ---------------------------------------------------------------------------
@@ -1989,4 +1997,72 @@ TEST(ScriptExerciseLSMCTest, TestTakeAndWaitCrossTheMultivariateMinimumSampleThr
             }
         }
     }
+}
+
+TEST(ScriptExerciseLSMCTest, TestJitRqmcHardReplayAadAndRetrainedBumpMatchAadet) {
+    const auto date = XGLOBAL::SetEvaluationDateInScope(EvalDate());
+    const auto product = ExerciseOnlyProduct({Date_(2027, 9, 20), Date_(2028, 3, 20)});
+    MonteCarloSettings_ s;
+    s.lsmcTrainingPaths_ = 512;
+    s.lsmcRqmcReplicates_ = 4;
+    s.lsmcTrainingSeed_ = 17;
+    s.lsmcPricingSeed_ = 29;
+    s.smooth_ = 2.0;
+
+    s.aadEngine_ = "AADET";
+    const auto aadetHard = MCSimulation<double>(product, StandardModel(), 513, {}, s);
+    s.aadEngine_ = "JIT";
+    const auto jitHard = MCSimulation<double>(product, StandardModel(), 513, {}, s);
+    if (AAD::JitAvailable())
+        ASSERT_TRUE(jitHard.aad_.WholePath()) << jitHard.aad_.fallback_.c_str();
+    ASSERT_NEAR(jitHard.aggregated_, aadetHard.aggregated_, 1e-9);
+
+    s.enableAad_ = true;
+    s.aadEngine_ = "AADET";
+    const auto aadetAad = MCSimulation<AAD::Number_>(product, StandardModel(), 513, {}, s);
+    s.aadEngine_ = "JIT";
+    const auto jitAad = MCSimulation<AAD::Number_>(product, StandardModel(), 513, {}, s);
+    if (AAD::JitAvailable())
+        ASSERT_TRUE(jitAad.aad_.WholePath()) << jitAad.aad_.fallback_.c_str();
+    ASSERT_NEAR(jitAad.aggregated_, aadetAad.aggregated_, 1e-9);
+    for (size_t i = 0; i < aadetAad.risks_.size(); ++i)
+        ASSERT_NEAR(jitAad.risks_[i], aadetAad.risks_[i], 1e-8);
+
+    s.lsmcPolicyRiskMode_ = "RetrainedBump";
+    s.aadEngine_ = "AADET";
+    const auto aadetRetrain = MCSimulation<AAD::Number_>(product, StandardModel(), 257, {}, s);
+    s.aadEngine_ = "JIT";
+    const auto jitRetrain = MCSimulation<AAD::Number_>(product, StandardModel(), 257, {}, s);
+    ASSERT_NEAR(jitRetrain.aggregated_, aadetRetrain.aggregated_, 1e-9);
+    for (size_t i = 0; i < aadetRetrain.risks_.size(); ++i)
+        ASSERT_NEAR(jitRetrain.risks_[i], aadetRetrain.risks_[i], 1e-7);
+}
+
+TEST(ScriptExerciseLSMCTest, TestLargeMultivariateTsqrMatchesExactPolynomialAndIsThreadInvariant) {
+    constexpr size_t N = 4096;
+    Vector_<double> f0(N), f1(N), f2(N), target(N);
+    Vector_<char> included(N, 1);
+    for (size_t i = 0; i < N; ++i) {
+        const double x0 = -2.0 + 4.0 * static_cast<double>(i % 257) / 256.0;
+        const double x1 = -1.5 + 3.0 * static_cast<double>((i * 37) % 251) / 250.0;
+        const double x2 = -1.0 + 2.0 * static_cast<double>((i * 73) % 241) / 240.0;
+        f0[i] = x0;
+        f1[i] = x1;
+        f2[i] = x2;
+        target[i] = 3.0 + 0.5 * x0 - 0.4 * x1 + 0.3 * x2 + 0.2 * x0 * x1 - 0.1 * x0 * x0 * x2 + 0.05 * x2 * x2 * x2;
+        included[i] = (i % 7 == 0) ? 0 : 1;
+    }
+    const MultivariateRegressionRows_ rows{{f0.data(), f1.data(), f2.data()}, target.data(), included.data(), N, 3};
+    ThreadPool_* pool = ThreadPool_::GetInstance();
+    const size_t prevThreads = pool->NumThreads();
+    pool->Start(1, true);
+    const auto fit1 = SolveMultivariateExerciseRegression(rows, 3);
+    pool->Start(4, true);
+    const auto fit4 = SolveMultivariateExerciseRegression(rows, 3);
+    pool->Start(prevThreads, true);
+    ASSERT_EQ(fit1.effectiveRank_, 20u);
+    ASSERT_EQ(fit1.coefficients_, fit4.coefficients_);
+    const std::array<double, 3> probe{0.75, -0.5, 0.25};
+    const double expected = 3.0 + 0.5 * 0.75 - 0.4 * (-0.5) + 0.3 * 0.25 + 0.2 * 0.75 * (-0.5) - 0.1 * 0.75 * 0.75 * 0.25 + 0.05 * 0.25 * 0.25 * 0.25;
+    ASSERT_NEAR(RegressionPredict(fit1, probe), expected, 1e-10);
 }

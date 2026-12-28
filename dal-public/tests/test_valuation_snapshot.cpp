@@ -56,6 +56,24 @@ TEST(ValuationSnapshotTest, TestAutomaticSmoothingRoundTrip) {
     ASSERT_EQ(automatic.values_, ReplayValuation(automatic.archive_, automatic.fingerprint_));
 }
 
+TEST(ValuationSnapshotTest, TestJitOptionsAndCrossRisksRoundTrip) {
+    InitGlobalData(1);
+    const auto product = NewScriptProduct("quadratic", {Cell_("K"), Cell_(TODAY)}, {"3", "pay PAYS K * SPOT() ^ 2"});
+    const auto model = NewBSModelData("model", 100.0, 0.2, 0.0, 0.0);
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = TODAY;
+    MonteCarloSettings_ settings;
+    settings.secondOrderInputs_ = {"spot", "K"};
+    const auto original = CaptureScriptValuation(product, model, 8, valuation, settings);
+    settings.fullHessian_ = true;
+    settings.jitCheckpoint_ = true;
+    settings.adaptiveJit_ = true;
+    const auto saved = CaptureScriptValuation(product, model, 8, valuation, settings);
+    ASSERT_NE(original.fingerprint_, saved.fingerprint_);
+    ASSERT_DOUBLE_EQ(saved.values_.at("d2[K,spot]"), 200.0);
+    ASSERT_EQ(saved.values_, ReplayValuation(saved.archive_, saved.fingerprint_));
+}
+
 TEST(ValuationSnapshotTest, TestSelectedPdeAndAnalyticRisksSurviveRoundTrip) {
     InitGlobalData(1);
     PricingRequest_ request;

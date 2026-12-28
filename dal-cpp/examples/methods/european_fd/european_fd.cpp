@@ -9,14 +9,15 @@
 #include <dal/math/operators.hpp>
 #include <dal/math/pde/pdegrid.hpp>
 #include <dal/math/pde/thetascheme.hpp>
-#include <dal/utilities/timer.hpp>
+#include <dal/platform/initall.hpp>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
-#include <iomanip>
+#include <iostream>
 #include <memory>
 #include <string>
+
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -42,11 +43,11 @@ namespace {
 
     struct PriceResult_ {
         double value;
-        int64_t elapsedMs;
+        double elapsedMs;
     };
 
     PriceResult_ PriceEuropeanCall(const SchemeRun_& run) {
-        Timer_ timer;
+        Examples::ScopedClock_ clock;
         const int numX = run.spaceSteps + 1;
         const int numT = run.timeSteps;
 
@@ -77,7 +78,7 @@ namespace {
         Interp::Boundary_ lhs(2, 0.);
         Interp::Boundary_ rhs(2, 0);
         std::unique_ptr<Interp1_> interp(Interp::NewCubic("cubic", loc, res, lhs, rhs));
-        return {(*interp)(kSpot), timer.Elapsed<milliseconds>()};
+        return {(*interp)(kSpot), clock.ElapsedMs()};
     }
 } // namespace
 
@@ -90,37 +91,31 @@ int main() {
         {"Implicit", 1.0, kBaseSteps, kBaseSteps},
     };
 
-    Vector_<int> widths = {18, 20, 14, 14, 14, 14, 14};
-    double discounts = std::exp(-kRate * kT);
-    double fwd = std::exp((kRate - kDiv) * kT) * kSpot;
-    double volStd = std::sqrt(kT) * kVol;
+    const double discounts = std::exp(-kRate * kT);
+    const double fwd = std::exp((kRate - kDiv) * kT) * kSpot;
+    const double volStd = std::sqrt(kT) * kVol;
     const auto benchmark = discounts * Distribution::BlackOpt(fwd, volStd, kStrike, OptionType_::Value_::CALL);
 
-    std::cout << '\n' << std::string(70, '=') << "\n  European call finite-difference comparison\n"
-              << std::string(70, '=') << "\n\n";
-    std::cout << std::setw(widths[0]) << std::left << "scheme" << std::setw(widths[1]) << std::right << "grids (x/t)" << std::setw(widths[2])
-              << std::right << "spot" << std::setw(widths[3]) << std::right << "price" << std::setw(widths[4]) << std::right << "benchmark"
-              << std::setw(widths[5]) << std::right << "Diff (bps)" << std::setw(widths[6]) << std::right << "Elapsed (ms)" << std::endl;
-    std::cout << std::string(108, '-') << '\n';
+    Examples::Table_ table("European call finite-difference comparison",
+                           {Examples::LeftCol("Scheme", 16), Examples::RightCol("Grid (x/t)", 12), Examples::RightCol("Spot", 8),
+                            Examples::RightCol("Price", 12), Examples::RightCol("Benchmark", 12), Examples::RightCol("Diff (bps)", 12),
+                            Examples::RightCol("Elapsed (ms)", 13)});
 
-    const auto printRun = [&](const SchemeRun_& run) {
+    double totalMs = 0.0;
+    const auto addRun = [&](const SchemeRun_& run) {
         const PriceResult_ result = PriceEuropeanCall(run);
+        totalMs += result.elapsedMs;
         const std::string gridLabel = std::to_string(run.spaceSteps + 1) + "/" + std::to_string(run.timeSteps);
-        std::cout << std::setw(widths[0]) << std::left << run.name << std::setw(widths[1]) << std::right << gridLabel << std::fixed
-                  << std::setw(widths[2]) << std::right << std::setprecision(2) << kSpot << std::setprecision(6) << std::setw(widths[3]) << std::right
-                  << result.value << std::setw(widths[4]) << std::right << benchmark << std::setw(widths[5]) << std::right
-                  << (result.value - benchmark) / benchmark * 10000 << std::setw(widths[6]) << std::right << result.elapsedMs << std::endl;
+        table.AddRow({run.name, gridLabel, Examples::FmtFixed(kSpot, 2), Examples::FmtFixed(result.value, 6), Examples::FmtFixed(benchmark, 6),
+                      Examples::FmtFixed((result.value - benchmark) / benchmark * 10000.0, 4), Examples::FmtMs(result.elapsedMs)});
     };
 
-    for (const SchemeRun_& run : schemeRuns) {
-        printRun(run);
-    }
+    for (const SchemeRun_& run : schemeRuns)
+        addRun(run);
+    for (int i = 2; i <= kRounds; ++i)
+        addRun({"Crank-Nicolson", 0.5, kBaseSteps * i, kBaseSteps * i});
 
-    for (int i = 2; i <= kRounds; ++i) {
-        const SchemeRun_ run{"Crank-Nicolson", 0.5, kBaseSteps * i, kBaseSteps * i};
-        printRun(run);
-    }
-
-    std::cout << std::string(108, '-') << "\n\n";
+    table.Print(std::cout, true);
+    Examples::PrintPerformanceTable({{"Total PDE sweep (22 grids)", "", "up to 5001x5000", totalMs, ""}});
     return 0;
 }

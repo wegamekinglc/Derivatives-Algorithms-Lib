@@ -71,6 +71,7 @@ namespace Dal::Script {
         Vector_<RiskCoordinate_> completeInputAxis_;
         Vector_<String_> secondOrderNames_;
         Vector_<> secondOrderValues_;
+        Vector_<> hessian_;
         RiskResultProvenance_ provenance_;
 
         RiskResult_(double value,
@@ -92,9 +93,14 @@ namespace Dal::Script {
         [[nodiscard]] const RiskResultProvenance_& Provenance() const { return provenance_; }
         [[nodiscard]] const Vector_<String_>& SecondOrderNames() const { return secondOrderNames_; }
         [[nodiscard]] const Vector_<>& SecondOrderValues() const { return secondOrderValues_; }
+        [[nodiscard]] Matrix_<> Hessian() const;
         [[nodiscard]] Matrix_<> ReportedJacobian() const;
         [[nodiscard]] std::map<String_, double> LegacyValues() const;
     };
+
+    namespace Detail {
+        void AddCrossRisks(const Vector_<String_>& names, const Vector_<>& hessian, std::map<String_, double>* values);
+    }
 
     [[nodiscard]] size_t RiskResultPayloadBytes(size_t outputs, size_t inputs);
     [[nodiscard]] RiskRequest_ PlanScalarRiskRequest(const Vector_<RiskCoordinate_>& completeAxis, const RiskRequest_& request, bool enableAad);

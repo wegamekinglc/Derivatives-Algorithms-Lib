@@ -12,11 +12,40 @@ python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/jit-perf --cpu
 
 Choose one available logical CPU per physical core on the measurement host.
 Use a fresh output directory. `--cases vector4 vector vector16` selects
-the four-, eight- and sixteen-lane reverse sweeps.
+the four-, eight- and sixteen-lane reverse sweeps. `--suite wave` runs the
+long-path `LoopBlock`, 2D local-vol lookup, hybrid GSR, GSR-SLV and
+second-order matrix. `--suite business` selects the six execution cases
+below. `--suite all` combines all three plans.
 `--check` returns a failure status for a slowdown, higher peak RSS or
 inconclusive results on either measure.
 This experiment compares two engines in the same binary. The repository's
 separate branch regression checks use `tape_perf` and `jacobian_perf`.
+
+On a machine with native AVX-512 support, compare the same Release binary
+on one physical core with the two JIT instruction sets.
+
+```bash
+python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/isa-results --suite isa --cpus 2
+```
+
+The ISA suite pairs AVX2 with AVX-512 for a call, a daily barrier, its
+second-order risk, a portfolio Jacobian and calibration. It checks the
+actual ISA and lane count for every sample. The speedup is the minimum
+warm time for four lanes divided by the minimum for eight lanes.
+The manual `jit-isa` mode of Scheduled Benchmarks uploads the CPU details,
+sample data and binary fingerprints. Hosts without the requested hardware
+fail the comparison.
+
+To compare revisions on the same host, supply a full commit SHA as the
+optional `jit_isa_base` workflow input. It adds separate `AVX2` and
+`AVX512` results with 40 fresh process pairs per round for each build.
+Both revisions must provide the selected cases and structured JIT output.
+For a local comparison, use two Release builds in separate checkouts.
+
+```bash
+python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/paired --suite isa \
+  --baseline-build ../base/build/jit --fixed-isa AVX512 --cpus 2
+```
 
 ## Coverage
 
@@ -27,7 +56,25 @@ the JIT comparison. To inspect a single fresh-process sample, run
 ```bash
 DAL_NUM_THREADS=4 build/jit/dal-cpp/benchmarks/jit_perf/jit_perf asian JIT 16384
 DAL_NUM_THREADS=4 build/jit/dal-cpp/benchmarks/jit_perf/jit_perf asian AADET 16384
+python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/jit-business --suite business --cpus 0 2 4 6
 ```
+
+Each business case uses 16,384 pricing paths. The two portfolio cases
+measure an individual unbudgeted batch on one worker. The other cases
+use four workers.
+
+| Case | Measured work |
+| --- | --- |
+| `forward_call` | Passive Script MC with a forward-only kernel |
+| `lsmc_hard` | Bermudan put training and hard replay |
+| `amc` | Exercise into swap cashflows with frozen-policy AAD |
+| `calibration_mc` | GSR bond option, eight fitting batches and two gradient columns |
+| `portfolio_weighted` | Weighted call and digital, including model and contract derivatives |
+| `portfolio_jacobian` | Both output rows and their model and contract derivatives |
+
+CalibrationMC prepares its plan during the cold request and reuses it
+for warm requests. The portfolio is prepared before timing. The executable
+checks actual pricing backends and rejects fallback or missing reuse.
 
 The ten equity cases use an equity call, digital, arithmetic Asian,
 lookback, up-and-out, two-asset basket and spread, and Bermudan put, call
@@ -45,6 +92,12 @@ through the pointwise and shared second-order APIs. For the first-order
 cases, the driver checks the final value and both partial derivatives in
 every lane against the geometric sum for `z = z*x + y` starting at `z = x`.
 These checks run outside the timed section.
+
+The extended wave cases (`--suite wave`) cover a 250-day daily barrier call
+(`upout250`), a 156-week 31x61 skewed LocalVol hybrid UOC (`lv_uoc`), a
+LocalVol + 1F GSR hybrid option (`hybrid_lv_gsr`), a fine-substep GSR-SLV
+quarterly cap (`gsr_slv`), and second-order BS call and 156-week UOC Greeks
+(`so_call`, `so_uoc`).
 
 The numeric command argument specifies paths for simulations, recurrence
 length for derivative kernels and a placeholder of 1 for the fixed curve.
@@ -74,6 +127,12 @@ unit tests use a tighter 1e-12 tolerance.
   paths or retained tape capacity for scalar, vector, second-order and calibration
   cases. Second-order requests can release their entire arena at cleanup.
   Zero denotes either no retained space or no separate workspace measurement.
+  `isa`, `lanes`, `forward_spills`, `reverse_spills`, `cache_hit` and `fallback`
+  mirror `Script::AadExecution_` structured JIT diagnostics for script workloads.
+  `engine` records the requested engine. `backend` reports the selected
+  execution path, including `DOUBLE` for passive AADET requests.
+  `plan_reused` identifies a prepared CalibrationMC plan. Its evaluation
+  has zero new compilation time.
   Compare process peak RSS in `peak_kib` across all cases.
 - `metadata.json` records source, executable, shared library, build settings,
   CPU affinity and the selected workloads. The runner checks identity again

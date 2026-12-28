@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <new>
+
 #include <dal/math/vectors.hpp>
 #include <dal/script/visitorlist.hpp>
 
@@ -80,5 +82,20 @@ namespace Dal::Script {
         using VisitableBase_<VISITORS>::Accept;
         Vector_<ExprTree_> arguments_;
         virtual ~Node_() = default;
+
+        static void* operator new(size_t bytes);
+        static void operator delete(void* storage) noexcept;
+        static void* operator new(size_t bytes, const std::nothrow_t&) noexcept;
+        static void operator delete(void* storage, const std::nothrow_t&) noexcept { Node_::operator delete(storage); }
+        static void* operator new(size_t bytes, std::align_val_t alignment) { return ::operator new(bytes, alignment); }
+        static void operator delete(void* storage, std::align_val_t alignment) noexcept { ::operator delete(storage, alignment); }
+        static void* operator new(size_t bytes, std::align_val_t alignment, const std::nothrow_t& tag) noexcept {
+            return ::operator new(bytes, alignment, tag);
+        }
+        static void operator delete(void* storage, std::align_val_t alignment, const std::nothrow_t& tag) noexcept {
+            ::operator delete(storage, alignment, tag);
+        }
+        static void* operator new(size_t, void* storage) noexcept { return storage; }
+        static void operator delete(void*, void*) noexcept {}
     };
 } // namespace Dal::Script

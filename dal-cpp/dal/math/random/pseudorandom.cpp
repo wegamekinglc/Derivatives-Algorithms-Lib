@@ -210,23 +210,23 @@ namespace Dal {
                 RWT::Fill([this]() { return DrawUniform(); }, precise_, deviates->begin(), deviates->end());
             }
 
-            void FillUniformPacks(double* dst, size_t nPacks, size_t nDim) {
+            template <size_t LANES_> void FillUniformPacks(double* dst, size_t nPacks, size_t nDim) {
                 for (size_t pack = 0; pack < nPacks; ++pack) {
-                    double* const base = dst + pack * nDim * 4;
-                    for (size_t lane = 0; lane < 4; ++lane)
+                    double* const base = dst + pack * nDim * LANES_;
+                    for (size_t lane = 0; lane < LANES_; ++lane)
                         for (size_t d = 0; d < nDim; ++d)
-                            base[d * 4 + lane] = DrawUniform();
+                            base[d * LANES_ + lane] = DrawUniform();
                 }
             }
 
-            bool FillNormalPacks(double* dst, size_t nPacks) override {
+            template <size_t LANES_> bool FillNormalPacksImpl(double* dst, size_t nPacks) {
                 if (nPacks == 0)
                     return false;
                 const size_t nDim = NDim();
                 if (nDim == 0)
                     return true;
-                FillUniformPacks(dst, nPacks, nDim);
-                const size_t total = nPacks * nDim * 4;
+                FillUniformPacks<LANES_>(dst, nPacks, nDim);
+                const size_t total = nPacks * nDim * LANES_;
                 if (!precise_ && total >= 32) {
                     Math::InverseNCDFBlock(dst, total);
                     return true;
@@ -235,6 +235,9 @@ namespace Dal {
                     dst[i] = InverseNCDF(dst[i], precise_, precise_);
                 return true;
             }
+
+            bool FillNormalPacks(double* dst, size_t nPacks) override { return FillNormalPacksImpl<4>(dst, nPacks); }
+            bool FillNormalPacks8(double* dst, size_t nPacks) override { return FillNormalPacksImpl<8>(dst, nPacks); }
 
             [[nodiscard]] std::unique_ptr<PseudoRandom_> Branch(int iChild) const override { return std::make_unique<MRG32k32a_>(); }
 

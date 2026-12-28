@@ -6,6 +6,7 @@
 #include <dal/curve/xccycash.hpp>
 #include <dal/curve/xccyswitch.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/time/dateutils.hpp>
 
 namespace Dal {
@@ -165,4 +166,6 @@ namespace Dal {
     template XccyCashCurveBook_<> XccyCashCurveBook_<>::Scheduled(const XccyCashSchedule_&, const CurrencyPair_&, const Date_&) const;
     template XccyCashCurveBook_<AAD::Number_>
     XccyCashCurveBook_<AAD::Number_>::Scheduled(const XccyCashSchedule_&, const CurrencyPair_&, const Date_&) const;
+    template XccyCashCurveBook_<AAD::Jit::RecordNumber_>
+    XccyCashCurveBook_<AAD::Jit::RecordNumber_>::Scheduled(const XccyCashSchedule_&, const CurrencyPair_&, const Date_&) const;
 } // namespace Dal

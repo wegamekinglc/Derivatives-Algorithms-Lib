@@ -1,11 +1,11 @@
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 
 #include <dal-public/src/calibrationinstrument.hpp>
 #include <dal-public/src/global.hpp>
+#include <dal/math/aad/engine.hpp>
 
-#include "../../../dal-cpp/examples/floatformat.hpp"
+#include "../../../dal-cpp/examples/exampletable.hpp"
 
 using namespace Dal;
 
@@ -70,24 +70,28 @@ namespace {
     }
     void PrintValues(const CurveScriptEvaluationResult_& result, const Matrix_<>& partials) {
         std::cout << "PayFixed, N=100 USD, fixed K=0.02, today policy=Model\n"
-                  << "Friday-Mar5: one 4/360 factor across weekend and Mar4 holiday; payment=2024-03-08\n\n"
-                  << std::left << std::setw(16) << "Measure" << std::setw(16) << "Unit" << "Value\n";
+                  << "Friday-Mar5: one 4/360 factor across weekend and Mar4 holiday; payment=2024-03-08\n";
+        Examples::Table_ values("Compounded OIS evaluation measures",
+                                {Examples::LeftCol("Measure", 14), Examples::LeftCol("Unit", 14), Examples::RightCol("Value", 16)});
         for (size_t i = 0; i < result.values_.size(); ++i)
-            std::cout << std::setw(16) << result.measureIds_[i] << std::setw(16) << result.measureUnits_[i] << ExampleFloat(result.values_[i], 10)
-                      << '\n';
-        std::cout << "\nRaw native partials (no basis-point scaling)\n"
-                  << std::setw(18) << "Parameter date" << std::setw(20) << "Component" << std::setw(20) << "dPrice/dTheta" << "dParRate/dTheta\n";
+            values.AddRow({result.measureIds_[i].c_str(), result.measureUnits_[i].c_str(), ExampleFloat(result.values_[i], 10)});
+        values.Print();
+
+        Examples::Table_ partialTable("Raw native partials (no basis-point scaling)",
+                                      {Examples::LeftCol("Parameter date", 14), Examples::LeftCol("Component", 16),
+                                       Examples::RightCol("dPrice/dTheta", 18), Examples::RightCol("dParRate/dTheta", 18)});
         for (size_t j = 0; j < result.freeParameters_.size(); ++j) {
             const auto& axis = result.freeParameters_[j];
-            std::cout << std::setw(18) << Date::ToString(axis.date_) << std::setw(20) << axis.component_.String() << std::setw(20)
-                      << ExampleFloat(partials(0, j), 10) << ExampleFloat(partials(1, j), 10) << '\n';
+            partialTable.AddRow({Date::ToString(axis.date_).c_str(), axis.component_.String(), ExampleFloat(partials(0, j), 10),
+                                 ExampleFloat(partials(1, j), 10)});
         }
+        partialTable.Print();
     }
 } // namespace
 
 int main() {
-    InitGlobalData(1);
-    const auto result = Evaluate();
+    InitGlobalData();
+    const auto [result, evalMs] = Examples::TimedMedian([&] { return Evaluate(); }, 1, 5);
     REQUIRE(result.report_ && result.report_->Errors().empty() && result.values_.size() == 2, "successful Price/ParRate evaluation required");
     const double price = CurveScriptEvaluationValue(result, "Price"), par = CurveScriptEvaluationValue(result, "ParRate");
     const auto partials = CurveScriptEvaluationPartials(result);
@@ -101,6 +105,7 @@ int main() {
     const auto report = MissingFixingReport();
     REQUIRE(report && !report->Errors().empty(), "owning report must survive request, tables and exception");
     REQUIRE(report->Errors()[0].code_ == "MissingFixing", "explicit historical fixing must be the failure cause");
+    Examples::PrintPerformanceTable({{"Compounded OIS script AAD", AAD::CurrentEngine().c_str(), "Price + ParRate, 1 node", evalMs, "median of 5"}});
     std::cout << "\nOwning missing-fixing report\n";
     for (const auto& diagnostic : report->Errors())
         std::cout << diagnostic.code_ << " / " << diagnostic.field_.value_or("") << " / " << diagnostic.message_ << '\n';

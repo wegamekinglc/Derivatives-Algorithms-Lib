@@ -323,3 +323,31 @@ TEST(DupireRiskTest, TestNegativeDiscreteCurvatureIsDiagnosedWithoutClipping) {
         ASSERT_NE(std::string(error.what()).find("curvature"), std::string::npos);
     }
 }
+
+TEST(DupireRiskTest, TestMultiLaneJitPullbackAndRecalibrationMatchOracle) {
+    const Dal::AAD::MertonIVS_ merton(100.0, 0.2, 0.08, -0.1, 0.15);
+    DupireRiskInputs_ inputs;
+    inputs.quoteStrikes_ = {70.37, 90.37, 100.37, 110.37, 130.37};
+    inputs.quoteMaturities_ = {0.25, 0.85, 1.85};
+    inputs.quoteSpreads_ = Matrix_<>(5, 3, 0.0);
+    for (int r = 0; r < 5; ++r)
+        for (int c = 0; c < 3; ++c)
+            inputs.quoteSpreads_(r, c) = 0.001 + 0.00003 * r + 0.00004 * c;
+    inputs.inclusionSpots_ = {75.0, 100.0, 125.0};
+    inputs.maxSpotSpacing_ = 2.0;
+    inputs.inclusionTimes_ = {0.5, 2.0};
+    inputs.maxTimeSpacing_ = 0.35;
+    const auto snapshot = CalibrateDupireWithRisk(merton, inputs);
+    const auto recal = Dal::RecalibrateDupireWithRisk(snapshot, inputs.quoteSpreads_);
+    ASSERT_TRUE(std::equal(snapshot.Surface()->vols_.begin(), snapshot.Surface()->vols_.end(), recal.Surface()->vols_.begin()));
+    Matrix_<> seeds(snapshot.Surface()->vols_.Rows(), snapshot.Surface()->vols_.Cols());
+    for (int r = 0; r < seeds.Rows(); ++r)
+        for (int c = 0; c < seeds.Cols(); ++c)
+            seeds(r, c) = 0.1 * std::sin(0.4 * r + 0.3 * c);
+    const auto risk = Dal::PullbackDupireCalibration(snapshot, Dal::DupireParameterAdjoints_{snapshot, seeds});
+    double directional = 0.0;
+    for (int r = 0; r < inputs.quoteSpreads_.Rows(); ++r)
+        for (int c = 0; c < inputs.quoteSpreads_.Cols(); ++c)
+            directional += risk.TotalAdjoints()(r, c) * std::cos(0.7 * r + 0.4 * c);
+    ASSERT_TRUE(AdjacentQuoteStepsAgree(directional, QuoteDirectionDifferences(merton, inputs, seeds), "multilane-jit"));
+}

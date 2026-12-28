@@ -12,9 +12,8 @@
 #include <dal/protocol/collateraltype.hpp>
 #include <dal/storage/globals.hpp>
 #include <dal/time/date.hpp>
-#include <dal/utilities/timer.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -126,38 +125,25 @@ namespace Dal {
             xccyNames.push_back(String_(std::string("XCCY Swap ") + std::to_string(maturities[i]) + "M"));
         }
 
-        Timer_ timer;
-        timer.Reset();
-        const auto result = CalibrateCrossCurrencyMarket(spec);
-        const auto elapsedMs = timer.Elapsed<milliseconds>();
+        const auto [result, elapsedMs] = Examples::TimedMedian([&] { return CalibrateCrossCurrencyMarket(spec); }, 1, 5);
 
-        std::cout << "\n"
-                  << std::string(70, '=') << "\n"
-                  << "  Cross-currency basis calibration example  ("
-                  << spec.instruments_.size() << " instruments)\n"
-                  << std::string(70, '=') << "\n\n";
-        const Vector_<int> w = {26, 14, 14, 20};
-        std::cout << std::left  << std::setw(w[0]) << "Instrument"
-                  << std::right << std::setw(w[1]) << "Market(bp)"
-                  << std::setw(w[2]) << "Model(bp)"
-                  << std::setw(w[3]) << "Error(bp)" << '\n';
-        std::cout << std::string(74, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
+        Examples::Table_ table("Cross-currency basis calibration (" + std::to_string(spec.instruments_.size()) + " instruments)",
+                               {Examples::LeftCol("Instrument", 18), Examples::RightCol("Market(bp)", 12), Examples::RightCol("Model(bp)", 12),
+                                Examples::RightCol("Error(bp)", 14)});
         for (int i = 0; i < static_cast<int>(result.diagnostics_.instrumentNames_.size()); ++i) {
-            std::cout << std::left << std::setw(w[0]) << xccyNames[i].c_str() << std::right << std::setw(w[1])
-                      << result.diagnostics_.marketRates_[i] * 10000.0 << std::setw(w[2]) << result.diagnostics_.modelRates_[i] * 10000.0
-                      << std::setw(w[3]) << ExampleFloat(result.diagnostics_.residuals_[i] * 10000.0, 6) << '\n';
+            table.AddRow({xccyNames[i].c_str(), Examples::FmtFixed(result.diagnostics_.marketRates_[i] * 10000.0, 6),
+                          Examples::FmtFixed(result.diagnostics_.modelRates_[i] * 10000.0, 6),
+                          ExampleFloat(result.diagnostics_.residuals_[i] * 10000.0, 6)});
         }
-        std::cout << std::string(74, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
-        std::cout << "  FX spot: " << spec.fxSpot_ << "  |  max residual: "
-                  << ExampleFloat(std::abs(*std::max_element(result.diagnostics_.residuals_.begin(), result.diagnostics_.residuals_.end(),
-                                                             [](double a, double b) { return std::abs(a) < std::abs(b); })) *
-                                      10000.0,
-                                  6)
-                  << " bp"
-                  << "  |  elapsed: " << int(elapsedMs) << " ms"
-                  << "\n\n";
+        table.Print();
+        const double maxResBp = std::abs(*std::max_element(result.diagnostics_.residuals_.begin(), result.diagnostics_.residuals_.end(),
+                                                           [](double a, double b) { return std::abs(a) < std::abs(b); })) *
+                                10000.0;
+        std::cout << "FX spot: " << Examples::FmtFixed(spec.fxSpot_, 6) << "  |  max residual: " << ExampleFloat(maxResBp, 6)
+                  << " bp  |  elapsed: " << Examples::FmtMs(elapsedMs) << " ms\n";
+        Examples::PrintPerformanceTable({{"XCCY basis calibration", "Native C++",
+                                          std::to_string(spec.instruments_.size()) + " swaps, " + std::to_string(spec.knotDates_.size()) + " knots",
+                                          elapsedMs, "median of 5"}});
     }
 } // namespace Dal
 

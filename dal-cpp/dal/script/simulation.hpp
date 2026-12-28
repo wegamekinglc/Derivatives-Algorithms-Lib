@@ -31,6 +31,7 @@
 #include <dal/script/detail/profiling.hpp>
 #include <dal/script/detail/simulationobserver.hpp>
 #include <dal/script/event.hpp>
+#include <dal/script/jitdiagnostics.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/preparation.hpp>
 #include <dal/script/weightedrisk.hpp>
@@ -38,15 +39,6 @@
 #include <dal/utilities/numerics.hpp>
 
 namespace Dal::Script {
-
-    struct AadExecution_ {
-        String_ engine_;
-        String_ fallback_;
-        size_t codeBytes_ = 0;
-        size_t workspaceBytesPerWorker_ = 0;
-        double compileSeconds_ = 0.0;
-        bool cacheHit_ = false;
-    };
 
     struct SimResults_ {
         explicit SimResults_(const Vector_<String_>& names) : aggregated_(0.0), risks_(names.size(), 0.0), names_(names) {
@@ -57,6 +49,7 @@ namespace Dal::Script {
         Vector_<> risks_;
         Vector_<String_> names_;
         Vector_<> secondOrderRisks_;
+        Vector_<> hessian_;
         Vector_<String_> secondOrderNames_;
         std::map<String_, size_t> results_;
         std::map<String_, size_t> secondOrderResults_;
@@ -72,6 +65,13 @@ namespace Dal::Script {
             const auto it = secondOrderResults_.find(name);
             REQUIRE2(it != secondOrderResults_.end(), "second-order simulation result '" + name + "' is not available", ScriptError_);
             return secondOrderRisks_[it->second];
+        }
+
+        [[nodiscard]] double Hessian(const String_& first, const String_& second) const {
+            const auto i = secondOrderResults_.find(first), j = secondOrderResults_.find(second);
+            REQUIRE2(!hessian_.empty() && i != secondOrderResults_.end() && j != secondOrderResults_.end(),
+                     "InvalidSecondOrderInput: Hessian entry is unavailable", ScriptError_);
+            return hessian_[i->second * secondOrderNames_.size() + j->second];
         }
     };
 
@@ -869,6 +869,38 @@ namespace Dal::Script {
             }
         };
 
+        // External waiters all report thread zero. Each task borrows one state for all its chunks.
+        template <class P_> class DoubleSimulationStatePool_ {
+            using State_ = DoubleSimulationState_<P_>;
+            const size_t limit_;
+            std::mutex mutex_;
+            Vector_<std::unique_ptr<State_>> idle_;
+
+        public:
+            DoubleSimulationStatePool_(size_t limit, std::unique_ptr<State_> first) : limit_(limit) {
+                idle_.reserve(limit_);
+                idle_.push_back(std::move(first));
+            }
+
+            template <class F_> [[nodiscard]] std::unique_ptr<State_> Acquire(const F_& makeState) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!idle_.empty()) {
+                        auto state = std::move(idle_.back());
+                        idle_.pop_back();
+                        return state;
+                    }
+                }
+                return makeState();
+            }
+
+            void Release(std::unique_ptr<State_> state) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (idle_.size() < limit_)
+                    idle_.push_back(std::move(state));
+            }
+        };
+
         template <class P_> bool RequiresLsmc(const P_& product) {
             if constexpr (std::is_base_of_v<PreparedScript_, P_>)
                 return product.Product().ContainsExercise();
@@ -913,11 +945,12 @@ namespace Dal::Script {
         }
 
         template <class P_, class O_>
-        typename O_::Result_ RunDoubleLsmc(const P_& product, AAD::Model_<double>* model, size_t nPaths, const String_& rsg, bool useBb) {
+        typename O_::Result_ RunDoubleLsmc(
+            const P_& product, AAD::Model_<double>* model, size_t nPaths, const String_& rsg, bool useBb, const ModelData_* modelData = nullptr) {
             if constexpr (std::is_base_of_v<PreparedScript_, P_> && std::is_same_v<O_, ScalarSimulationObjective_>) {
                 ASSERT(rsg == product.Simulation().rsg_ && useBb == product.Simulation().useBb_,
                        "LSMC diversion drops the caller's rsg/useBb; preparation is authoritative");
-                return MCLsmcSimulation(product, model, nPaths);
+                return MCLsmcSimulation(product, model, nPaths, nullptr, modelData);
             } else
                 THROW2("UnsupportedWeightedRisk: EXERCISE requires a separate weighted estimator", ScriptError_);
         }
@@ -928,153 +961,7 @@ namespace Dal::Script {
             else
                 THROW2("UnsupportedWeightedRisk: EXERCISE requires a separate weighted estimator", ScriptError_);
         }
-    } // namespace Detail
 
-    template <class T_>
-    SimResults_ MCSimulation(const ScriptProduct_& product,
-                             const Handle_<ModelData_>& modelData,
-                             size_t nPaths,
-                             const String_& rsg = "sobol",
-                             bool useBb = false,
-                             std::optional<bool> compiled = DEFAULT_COMPILED,
-                             int maxNestedIfs = -1,
-                             double eps = 0.01) {
-        THROW("not implemented");
-    }
-
-    template <class P_, class O_ = Detail::ScalarSimulationObjective_>
-    typename O_::Result_ MCDoubleSimulationWithObjective(const P_& product,
-                                                         AAD::Model_<double>* mdl,
-                                                         size_t nPaths,
-                                                         const String_& rsg,
-                                                         bool useBb,
-                                                         std::optional<bool> compiled,
-                                                         bool initialized = false,
-                                                         const O_& objective = {}) {
-        AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
-        product.RequireExecutable();
-        ValidateRNG(rsg);
-        const bool useCompiled = compiled.value_or(DEFAULT_COMPILED);
-
-        Detail::ValidateMarketIvSimulation<O_>(product, mdl, nPaths, rsg);
-
-        if (product.EventDates().empty())
-            return objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
-
-        Detail::InitializeDoubleSimulation(product, mdl, useCompiled, initialized);
-        if (auto* market = dynamic_cast<AAD::MarketIvLocalVolModel_*>(mdl))
-            market->PrepareWorkers(ThreadPool_::GetInstance()->NumThreads());
-        if (Detail::RequiresLsmc(product)) {
-            prepare.Finish();
-            return Detail::RunDoubleLsmc<P_, O_>(product, mdl, nPaths, rsg, useBb);
-        }
-
-        std::optional<ScriptCompiled_> compiledStorage;
-        const ScriptCompiled_* compiledProduct = nullptr;
-        if (useCompiled) {
-            if constexpr (Detail::HasCompiledProgram_<P_>::value)
-                compiledProduct = &product.CompiledProgram(false);
-            else {
-                compiledStorage = product.Compile(false);
-                compiledProduct = &*compiledStorage;
-            }
-        }
-
-        ThreadPool_* pool = ThreadPool_::GetInstance();
-        const size_t nThreads = pool->NumThreads();
-
-        // Each worker constructs and reuses its own writable buffers. Keeping hot
-        // evaluator state in adjacent arrays made timing sensitive to allocation layout.
-        // Isolate snapshot metadata from another worker's adjacent writable sample.
-        using ThreadState_ = Detail::DoubleSimulationState_<P_>;
-        Vector_<std::unique_ptr<ThreadState_>> threadStates(nThreads);
-        // Preserve caller-side input validation, including the zero-path case.
-        threadStates[0] = std::make_unique<ThreadState_>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
-
-        auto results = objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
-        auto payoffIndex = product.PayOffIdx();
-        auto positioner = rsg == "irn" && nThreads > 1 && threadStates[0]->random_ ? threadStates[0]->random_->Clone() : nullptr;
-        const auto worker = [&](const auto& run) {
-            AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
-            const size_t threadNum = ThreadPool_::ThreadNum();
-            auto& state = threadStates[threadNum];
-            if (!state)
-                state = std::make_unique<ThreadState_>(product, *mdl, rsg, useBb, Detail::NormalPrecision(product));
-            initialize.Finish();
-            run([&](const PathBatch_& batch, auto* partial, std::unique_ptr<Random_> random) {
-                if (random)
-                    state->random_ = std::move(random);
-                auto collector = objective.DoubleCollector(partial);
-                auto runPaths = [&](auto& evaluator, const auto& evaluate) {
-                    return Detail::EvaluateDoubleBatch(*mdl, state.get(), &evaluator, batch, payoffIndex, evaluate, collector);
-                };
-                if (useCompiled)
-                    objective.SetDoubleValue(partial,
-                                             runPaths(state->compiledState_, [&](const auto& p, auto& e) { compiledProduct->Evaluate(p, e); }));
-                else
-                    objective.SetDoubleValue(partial, runPaths(state->evaluator_, [&](const auto& p, auto& e) { product.Evaluate(p, e); }));
-            });
-        };
-        const auto captureResults = [&](const auto& partials) {
-#if defined(DAL_ENABLE_AAD_PROFILING)
-            AAD::CaptureMemoryForProfiling([&] {
-                return AAD::ProfilingMemoryStatistics_{
-                    {}, {}, Detail::JoinProfileArrays(objective.ResultArrays(results), objective.DoubleArrays(partials)), {}};
-            });
-#endif
-        };
-        if constexpr (Detail::HasNumericDoubleBatch_<O_>::value) {
-            const Detail::ChunkPlan_ chunks(nPaths);
-            Detail::OrderedChunkResults_<typename O_::DoubleBatch_> partials(Detail::MakeDoubleChunkResults(chunks.BatchCount(), objective));
-            prepare.Finish();
-            Detail::RunChunkWorkers(pool, chunks, &partials, std::move(positioner), worker, [&](const auto& partial) {
-                AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
-                objective.AccumulateDouble(&results, partial);
-            });
-            captureResults(partials.Partials());
-        } else {
-            const BatchPlan_ batchPlan(nPaths, nThreads);
-            auto batches = Detail::MakeDoubleBatchResults(batchPlan.BatchCount(), objective);
-            prepare.Finish();
-            Detail::RunSimulationBatches(pool, batchPlan, std::move(positioner),
-                                         [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_> random) {
-                                             worker([&](const auto& evaluate) { evaluate(batch, &batches[index], std::move(random)); });
-                                         });
-            AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
-            captureResults(batches);
-            objective.AggregateDouble(&results, batches);
-        }
-        return results;
-    }
-
-    template <class P_>
-    SimResults_ MCDoubleSimulation(const P_& product,
-                                   AAD::Model_<double>* model,
-                                   size_t nPaths,
-                                   const String_& rsg,
-                                   bool useBb,
-                                   std::optional<bool> compiled,
-                                   bool initialized = false) {
-        return MCDoubleSimulationWithObjective(product, model, nPaths, rsg, useBb, compiled, initialized);
-    }
-
-    template <>
-    inline SimResults_ MCSimulation<double>(const ScriptProduct_& product,
-                                            const Handle_<ModelData_>& modelData,
-                                            size_t nPaths,
-                                            const String_& rsg,
-                                            bool useBb,
-                                            std::optional<bool> compiled,
-                                            int maxNestedIfs,
-                                            double eps) {
-        AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
-        product.RequireExecutable();
-        auto model = CreateModel<double>(modelData);
-        prepare.Finish();
-        return MCDoubleSimulation(product, model.get(), nPaths, rsg, useBb, compiled);
-    }
-
-    namespace Detail {
         struct AADBatchSettings_ {
             const String_& rsg_;
             bool useBb_;
@@ -1093,12 +980,248 @@ namespace Dal::Script {
             const Vector_<size_t>& eventToExercise_;
             Vector_<> widths_;
             size_t offset_;
+            size_t replicates_ = 1;
+            std::optional<int> pricingSeed_;
         };
 
         bool TryJit(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
                     const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
                     SimResults_* result, const JitExercise_* exercise = nullptr);
 
+        bool TryJitDouble(const ScriptProduct_& product,
+                          const PreparedScript_* prepared,
+                          const AAD::Model_<double>& model,
+                          const ModelData_* data,
+                          const ScriptCompiled_* program,
+                          const AADBatchSettings_& settings,
+                          double* aggregated,
+                          AadExecution_* execution = nullptr);
+
+        bool TryJitSecondOrder(const ScriptProduct_& product, const PreparedScript_* prepared, const AAD::Model_<double>& model,
+                               const ModelData_& data, const ScriptCompiled_* program, const AADBatchSettings_& settings,
+                               const std::vector<size_t>& secondOrderCols, SimResults_* result,
+                               const JitExercise_* exercise = nullptr);
+
+        template <class P_, class O_>
+        bool TryDoubleScalarJit(const P_& product,
+                                const AAD::Model_<double>& mdl,
+                                const ModelData_* modelData,
+                                const ScriptCompiled_* compiledProduct,
+                                size_t nPaths,
+                                const String_& rsg,
+                                bool useBb,
+                                const O_& objective,
+                                typename O_::Result_* resultsOut) {
+            if constexpr (!std::is_same_v<O_, ScalarSimulationObjective_>) {
+                return false;
+            } else {
+                if (nPaths == 0)
+                    return false;
+                const PreparedScript_* preparedPtr = nullptr;
+                const ScriptProduct_* rawProductPtr = nullptr;
+                if constexpr (std::is_base_of_v<PreparedScript_, P_>) {
+                    if (product.Simulation().aadEngine_ == "AADET")
+                        return false;
+                    preparedPtr = &product;
+                    rawProductPtr = &product.Product();
+                } else {
+                    if (DefaultAadEngine() == "AADET")
+                        return false;
+                    rawProductPtr = &product;
+                }
+                if (!compiledProduct) {
+                    resultsOut->aad_.fallback_ = "Compiled script disabled";
+                    return false;
+                }
+                const ScriptProduct_& rawProduct = *rawProductPtr;
+                const AADBatchSettings_ jitSettings{rsg,
+                                                    useBb,
+                                                    -1,
+                                                    0.0,
+                                                    nPaths,
+                                                    mdl.Parameters().size(),
+                                                    rawProduct.ConstVarNames().size(),
+                                                    rawProduct.PayOffIdx(),
+                                                    NormalPrecision(product)};
+                double jitTotal = 0.0;
+                if (!TryJitDouble(rawProduct, preparedPtr, mdl, modelData, compiledProduct, jitSettings, &jitTotal, &resultsOut->aad_))
+                    return false;
+                if (resultsOut->names_.empty()) {
+                    auto initialized = objective.MakeResult(Vector::Join(mdl.ParameterLabels(), product.ConstVarNames()));
+                    initialized.aad_ = std::move(resultsOut->aad_);
+                    *resultsOut = std::move(initialized);
+                }
+                resultsOut->aggregated_ = jitTotal;
+                return true;
+            }
+        }
+    } // namespace Detail
+
+    template <class T_>
+    SimResults_ MCSimulation(const ScriptProduct_& product,
+                             const Handle_<ModelData_>& modelData,
+                             size_t nPaths,
+                             const String_& rsg = "sobol",
+                             bool useBb = false,
+                             std::optional<bool> compiled = DEFAULT_COMPILED,
+                             int maxNestedIfs = -1,
+                             double eps = 0.01) {
+        THROW("not implemented");
+    }
+
+    namespace Detail {
+        template <class P_, class O_>
+        void ExecuteDoubleSimulationWorkers(const P_& product,
+                                            AAD::Model_<double>* mdl,
+                                            size_t nPaths,
+                                            const String_& rsg,
+                                            bool useBb,
+                                            bool useCompiled,
+                                            const ScriptCompiled_* compiledProduct,
+                                            const O_& objective,
+                                            AAD::ProfilingSpan_* prepare,
+                                            typename O_::Result_* results) {
+            ThreadPool_* pool = ThreadPool_::GetInstance();
+            const size_t nThreads = pool->NumThreads();
+            const auto payoffIndex = product.PayOffIdx();
+            const auto makeState = [&] { return std::make_unique<DoubleSimulationState_<P_>>(product, *mdl, rsg, useBb, NormalPrecision(product)); };
+            auto first = makeState();
+            auto positioner = rsg == "irn" && nThreads > 1 && first->random_ ? first->random_->Clone() : nullptr;
+            DoubleSimulationStatePool_<P_> states(nThreads, std::move(first));
+
+            const auto worker = [&](const auto& run) {
+                AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
+                auto state = states.Acquire(makeState);
+                initialize.Finish();
+                run([&](const PathBatch_& batch, auto* partial, std::unique_ptr<Random_> random) {
+                    if (random)
+                        state->random_ = std::move(random);
+                    auto collector = objective.DoubleCollector(partial);
+                    auto runPaths = [&](auto& evaluator, const auto& evaluate) {
+                        return Detail::EvaluateDoubleBatch(*mdl, state.get(), &evaluator, batch, payoffIndex, evaluate, collector);
+                    };
+                    if (useCompiled)
+                        objective.SetDoubleValue(partial,
+                                                 runPaths(state->compiledState_, [&](const auto& p, auto& e) { compiledProduct->Evaluate(p, e); }));
+                    else
+                        objective.SetDoubleValue(partial, runPaths(state->evaluator_, [&](const auto& p, auto& e) { product.Evaluate(p, e); }));
+                });
+                states.Release(std::move(state));
+            };
+            const auto captureResults = [&](const auto& partials) {
+#if defined(DAL_ENABLE_AAD_PROFILING)
+                AAD::CaptureMemoryForProfiling([&] {
+                    return AAD::ProfilingMemoryStatistics_{
+                        {}, {}, Detail::JoinProfileArrays(objective.ResultArrays(*results), objective.DoubleArrays(partials)), {}};
+                });
+#endif
+            };
+            if constexpr (Detail::HasNumericDoubleBatch_<O_>::value) {
+                const Detail::ChunkPlan_ chunks(nPaths);
+                Detail::OrderedChunkResults_<typename O_::DoubleBatch_> partials(Detail::MakeDoubleChunkResults(chunks.BatchCount(), objective));
+                prepare->Finish();
+                Detail::RunChunkWorkers(pool, chunks, &partials, std::move(positioner), worker, [&](const auto& partial) {
+                    AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
+                    objective.AccumulateDouble(results, partial);
+                });
+                captureResults(partials.Partials());
+            } else {
+                const BatchPlan_ batchPlan(nPaths, nThreads);
+                auto batches = Detail::MakeDoubleBatchResults(batchPlan.BatchCount(), objective);
+                prepare->Finish();
+                Detail::RunSimulationBatches(pool, batchPlan, std::move(positioner),
+                                             [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_> random) {
+                                                 worker([&](const auto& evaluate) { evaluate(batch, &batches[index], std::move(random)); });
+                                             });
+                AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);
+                captureResults(batches);
+                objective.AggregateDouble(results, batches);
+            }
+        }
+    } // namespace Detail
+
+    template <class P_, class O_ = Detail::ScalarSimulationObjective_>
+    typename O_::Result_ MCDoubleSimulationWithObjective(const P_& product,
+                                                         AAD::Model_<double>* mdl,
+                                                         size_t nPaths,
+                                                         const String_& rsg,
+                                                         bool useBb,
+                                                         std::optional<bool> compiled,
+                                                         bool initialized = false,
+                                                         const O_& objective = {},
+                                                         const ModelData_* modelData = nullptr) {
+        AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
+        product.RequireExecutable();
+        ValidateRNG(rsg);
+        const bool useCompiled = compiled.value_or(DEFAULT_COMPILED);
+
+        Detail::ValidateMarketIvSimulation<O_>(product, mdl, nPaths, rsg);
+
+        if (product.EventDates().empty())
+            return objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
+
+        Detail::InitializeDoubleSimulation(product, mdl, useCompiled, initialized);
+        if (auto* market = dynamic_cast<AAD::MarketIvLocalVolModel_*>(mdl))
+            market->PrepareWorkers(ThreadPool_::GetInstance()->NumThreads());
+        if (Detail::RequiresLsmc(product)) {
+            prepare.Finish();
+            return Detail::RunDoubleLsmc<P_, O_>(product, mdl, nPaths, rsg, useBb, modelData);
+        }
+
+        std::optional<ScriptCompiled_> compiledStorage;
+        const ScriptCompiled_* compiledProduct = nullptr;
+        if (useCompiled) {
+            if constexpr (Detail::HasCompiledProgram_<P_>::value)
+                compiledProduct = &product.CompiledProgram(false);
+            else {
+                compiledStorage = product.Compile(false);
+                compiledProduct = &*compiledStorage;
+            }
+        }
+
+        auto results = objective.MakeResult(Vector::Join(mdl->ParameterLabels(), product.ConstVarNames()));
+        if constexpr (std::is_same_v<O_, Detail::ScalarSimulationObjective_>) {
+            const bool jit = Detail::TryDoubleScalarJit(product, *mdl, modelData, compiledProduct, nPaths, rsg, useBb, objective, &results);
+            Detail::ReportJit("ScriptMC.Forward", results.aad_);
+            if (jit) {
+                prepare.Finish();
+                return results;
+            }
+        }
+        Detail::ExecuteDoubleSimulationWorkers(product, mdl, nPaths, rsg, useBb, useCompiled, compiledProduct, objective, &prepare, &results);
+        return results;
+    }
+
+    template <class P_>
+    SimResults_ MCDoubleSimulation(const P_& product,
+                                   AAD::Model_<double>* model,
+                                   size_t nPaths,
+                                   const String_& rsg,
+                                   bool useBb,
+                                   std::optional<bool> compiled,
+                                   bool initialized = false,
+                                   const ModelData_* modelData = nullptr) {
+        return MCDoubleSimulationWithObjective(product, model, nPaths, rsg, useBb, compiled, initialized, Detail::ScalarSimulationObjective_{},
+                                               modelData);
+    }
+
+    template <>
+    inline SimResults_ MCSimulation<double>(const ScriptProduct_& product,
+                                            const Handle_<ModelData_>& modelData,
+                                            size_t nPaths,
+                                            const String_& rsg,
+                                            bool useBb,
+                                            std::optional<bool> compiled,
+                                            int maxNestedIfs,
+                                            double eps) {
+        AAD::ProfilingSpan_ prepare(AAD::AADProfilingPhase_::Value_::PREPARE);
+        product.RequireExecutable();
+        auto model = CreateModel<double>(modelData);
+        prepare.Finish();
+        return MCDoubleSimulation(product, model.get(), nPaths, rsg, useBb, compiled, false, modelData.get());
+    }
+
+    namespace Detail {
         template <class P_> bool RequestedPassiveConstants(const P_& product) {
             if constexpr (std::is_same_v<P_, PreparedScript_>)
                 return product.Simulation().usePassiveConstants_;
@@ -1360,6 +1483,7 @@ namespace Dal::Script {
             if constexpr (std::is_same_v<P_, PreparedScript_>)
                 prepared = &product;
             values.aad_.engine_ = "AADET";
+            bool replayed = false;
             if (engine == "JIT") {
                 const auto& raw = [&]() -> const ScriptProduct_& {
                     if constexpr (std::is_same_v<P_, PreparedScript_>)
@@ -1367,9 +1491,11 @@ namespace Dal::Script {
                     else
                         return product;
                 }();
-                if (Detail::TryJit(raw, prepared, *metadataModel, *modelData, compiledProduct, settings, &values))
-                    return values;
+                replayed = Detail::TryJit(raw, prepared, *metadataModel, *modelData, compiledProduct, settings, &values);
             }
+            Detail::ReportJit("ScriptMC.AAD", values.aad_);
+            if (replayed)
+                return values;
         }
         auto positioner = rsg == "irn" ? CreateRNG(rsg, *metadataModel, useBb, std::nullopt, settings.normalPrecision_) : nullptr;
         const auto captureResults = [&](const auto& partials) {
@@ -1435,13 +1561,32 @@ namespace Dal::Script {
     }
 
     namespace Detail {
-        inline SimResults_ MakeSecondOrderResult(const Vector_<String_>& names, const Vector_<String_>& secondOrderNames) {
+        inline SimResults_ MakeSecondOrderResult(const Vector_<String_>& names, const Vector_<String_>& secondOrderNames, bool full = false) {
             SimResults_ result(names);
             result.secondOrderNames_ = secondOrderNames;
-            result.secondOrderRisks_.Resize(secondOrderNames.size());
+            const auto size = secondOrderNames.size();
+            REQUIRE2(!full || size > 0, "InvalidSecondOrderInput: full Hessian requires selected inputs", ScriptError_);
+            result.secondOrderRisks_.Resize(full ? size * size : size);
             for (size_t i = 0; i < secondOrderNames.size(); ++i)
                 result.secondOrderResults_[secondOrderNames[i]] = i;
             return result;
+        }
+
+        inline void FinishHessian(bool full, SimResults_* result) {
+            if (!full)
+                return;
+            const auto size = result->secondOrderNames_.size();
+            result->hessian_ = std::move(result->secondOrderRisks_);
+            result->secondOrderRisks_.Resize(size);
+            for (size_t i = 0; i < size; ++i)
+                result->secondOrderRisks_[i] = result->hessian_[i * size + i];
+        }
+
+        template <class C_> void CollectCurvatures(const Matrix_<>& products, const C_& axes, Vector_<>* values) {
+            const size_t width = values->size() == axes.size() ? 1 : axes.size();
+            for (size_t row = 0; row < axes.size(); ++row)
+                for (size_t col = 0; col < width; ++col)
+                    (*values)[row * width + col] = products(static_cast<int>(row), static_cast<int>(axes[width == 1 ? row : col]));
         }
 
         inline Matrix_<> SecondOrderDirections(const Vector_<String_>& names, const Vector_<String_>& selected) {
@@ -1524,6 +1669,52 @@ namespace Dal::Script {
             REQUIRE2(settings.compiled_.value_or(DEFAULT_COMPILED), "UnsupportedSecondOrder: compiled evaluation is required", ScriptError_);
             REQUIRE2(!settings.usePassiveConstants_, "UnsupportedSecondOrder: passive constants are not available", ScriptError_);
         }
+        inline std::vector<size_t> SecondOrderColumns(const Matrix_<>& directions) {
+            std::vector<size_t> cols(static_cast<size_t>(directions.Rows()), 0);
+            for (int row = 0; row < directions.Rows(); ++row)
+                for (int col = 0; col < directions.Cols(); ++col)
+                    if (directions(row, col) == 1.0)
+                        cols[static_cast<size_t>(row)] = static_cast<size_t>(col);
+            return cols;
+        }
+
+        template <class P_>
+        bool TrySecondOrderJitSimulation(const P_& product,
+                                         const AAD::Model_<double>& metadata,
+                                         const Handle_<ModelData_>& modelData,
+                                         size_t nPaths,
+                                         const MonteCarloSettings_& settings,
+                                         const Matrix_<>& directions,
+                                         SimResults_* values) {
+            if (settings.aadEngine_ != "JIT" || !modelData)
+                return false;
+            const PreparedScript_* preparedPtr = nullptr;
+            const ScriptProduct_* rawPtr = nullptr;
+            std::optional<ScriptCompiled_> compiledStorage;
+            const ScriptCompiled_* program = nullptr;
+            if constexpr (std::is_base_of_v<PreparedScript_, P_>) {
+                preparedPtr = &product;
+                rawPtr = &product.Product();
+                program = &product.CompiledProgram(true);
+            } else {
+                rawPtr = &product;
+                compiledStorage = product.Compile(true);
+                program = &*compiledStorage;
+            }
+            if (rawPtr->ContainsExercise())
+                return false;
+            const auto cols = SecondOrderColumns(directions);
+            const AADBatchSettings_ jitSettings{settings.rsg_,
+                                                settings.useBb_,
+                                                static_cast<int>(SecondOrderNestedIfs(product)),
+                                                settings.smooth_,
+                                                nPaths,
+                                                metadata.Parameters().size(),
+                                                rawPtr->ConstVarNames().size(),
+                                                rawPtr->PayOffIdx(),
+                                                NormalPrecision(product)};
+            return TryJitSecondOrder(*rawPtr, preparedPtr, metadata, *modelData, program, jitSettings, cols, values);
+        }
     } // namespace Detail
 
     template <class P_>
@@ -1536,11 +1727,20 @@ namespace Dal::Script {
         const auto metadata = CreateModel<double>(modelData);
         const auto names = Vector::Join(metadata->ParameterLabels(), product.ConstVarNames());
         const auto directions = Detail::SecondOrderDirections(names, settings.secondOrderInputs_);
-        auto values = Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_);
-        if (product.EventDates().empty())
+        auto values = Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_, settings.fullHessian_);
+        if (product.EventDates().empty()) {
+            Detail::FinishHessian(settings.fullHessian_, &values);
             return values;
+        }
         metadata->Allocate(product.TimeLine(), product.DefLine());
         metadata->Init(product.TimeLine(), product.DefLine());
+        values.aad_.engine_ = "AADET";
+        const bool jit = Detail::TrySecondOrderJitSimulation(product, *metadata, modelData, nPaths, settings, directions, &values);
+        Detail::ReportJit("ScriptMC.SecondOrder", values.aad_);
+        if (jit) {
+            Detail::FinishHessian(settings.fullHessian_, &values);
+            return values;
+        }
         Vector_<> point;
         point.reserve(names.size());
         for (const auto* parameter : metadata->Parameters())
@@ -1548,31 +1748,33 @@ namespace Dal::Script {
         const auto initial = product.template BuildEvalState<double>();
         point.Append(initial.ConstVarVals());
         const size_t modelParameters = metadata->Parameters().size();
+        const auto axes = Detail::SecondOrderColumns(directions);
         const BatchPlan_ plan(nPaths, 1);
-        Vector_<SimResults_> batches;
-        batches.reserve(plan.BatchCount());
-        for (size_t i = 0; i < plan.BatchCount(); ++i)
-            batches.push_back(Detail::MakeSecondOrderResult(names, settings.secondOrderInputs_));
-        Detail::RunSimulationBatches(ThreadPool_::GetInstance(), plan, nullptr,
-                                     [&](size_t index, const PathBatch_& batch, std::unique_ptr<Random_>) {
-                                         const auto evaluated = Detail::EvaluateSecondOrderBatch(
-                                             product, modelData, settings, batch, point, directions, modelParameters);
-                                         batches[index].aggregated_ = evaluated.Value();
-                                         batches[index].risks_ = evaluated.Gradient();
-                                         for (int row = 0; row < directions.Rows(); ++row)
-                                             for (int column = 0; column < directions.Cols(); ++column)
-                                                 if (directions(row, column) == 1.0)
-                                                     batches[index].secondOrderRisks_[row] = evaluated.HessianProducts()(row, column);
-                                     });
-        for (const auto& batch : batches) {
-            values.aggregated_ += batch.aggregated_;
-            values.risks_ += batch.risks_;
-            values.secondOrderRisks_ += batch.secondOrderRisks_;
-        }
+        using Partial = Detail::WeightedAADBatchValues_;
+        const size_t capacity = Detail::ChunkPartialCapacity(
+            plan.BatchCount(), Detail::NumericPartialBytes(Detail::ProfileArrays(values.risks_, values.secondOrderRisks_), sizeof(double)));
+        Detail::OrderedChunkResults_<Partial> partials(
+            Detail::MakeSimulationPartials(capacity, [&] { return Partial(values.risks_.size(), values.secondOrderRisks_.size()); }));
+        Detail::RunChunkWorkers(
+            ThreadPool_::GetInstance(), plan, &partials, nullptr,
+            [&](const auto& run) {
+                run([&](const PathBatch_& batch, Partial* partial, std::unique_ptr<Random_>) {
+                    const auto evaluated = Detail::EvaluateSecondOrderBatch(product, modelData, settings, batch, point, directions, modelParameters);
+                    partial->aggregated_ = evaluated.Value();
+                    partial->risks_ = evaluated.Gradient();
+                    Detail::CollectCurvatures(evaluated.HessianProducts(), axes, &partial->componentSums_);
+                });
+            },
+            [&](const Partial& partial) {
+                values.aggregated_ += partial.aggregated_;
+                values.risks_ += partial.risks_;
+                values.secondOrderRisks_ += partial.componentSums_;
+            });
         const double divisor = static_cast<double>(nPaths);
         const auto normalize = [divisor](double value) { return value / divisor; };
         std::transform(values.risks_.begin(), values.risks_.end(), values.risks_.begin(), normalize);
         std::transform(values.secondOrderRisks_.begin(), values.secondOrderRisks_.end(), values.secondOrderRisks_.begin(), normalize);
+        Detail::FinishHessian(settings.fullHessian_, &values);
         return values;
     }
 
@@ -1596,6 +1798,8 @@ namespace Dal::Script {
                              size_t nPaths,
                              const MonteCarloSettings_& settings) {
         ValidateAadEngine(settings.aadEngine_);
+        REQUIRE2(!settings.fullHessian_ || !settings.secondOrderInputs_.empty(), "InvalidSecondOrderInput: full Hessian requires selected inputs",
+                 ScriptError_);
         if (!settings.secondOrderInputs_.empty()) {
             REQUIRE2((!std::is_same_v<T_, double>), "UnsupportedExecutionMode: second-order risk requires AAD evaluation", ScriptError_);
             return MCSecondOrderSimulation(product, modelData, nPaths, settings);
@@ -1604,6 +1808,7 @@ namespace Dal::Script {
             return MCAADSimulationWithObjective(product, modelData, nPaths, settings.rsg_, settings.useBb_, settings.compiled_,
                                                 static_cast<int>(product.MaxNestedIfs()), settings.smooth_, Detail::ScalarSimulationObjective_{},
                                                 settings.aadEngine_);
+        const AAD::EngineScope_ selected(settings.aadEngine_);
         return MCSimulation<T_>(product, modelData, nPaths, settings.rsg_, settings.useBb_, settings.compiled_,
                                 static_cast<int>(product.MaxNestedIfs()), settings.smooth_);
     }
@@ -1645,7 +1850,7 @@ namespace Dal::Script {
         if (prepared.AllExpired())
             return SimResults_(Vector::Join(model->ParameterLabels(), prepared.Product().ConstVarNames()));
         prepare.Finish();
-        return MCDoubleSimulation(prepared, model.get(), nPaths, rsg, useBb, compiled);
+        return MCDoubleSimulation(prepared, model.get(), nPaths, rsg, useBb, compiled, false, modelData.get());
     }
 
     template <class T_>
@@ -1682,6 +1887,6 @@ namespace Dal::Script {
         } else {
             REQUIRE2(execution.secondOrderInputs_.empty(), "UnsupportedExecutionMode: second-order risk requires AAD evaluation", ScriptError_);
         }
-        return MCDoubleSimulation(prepared, model.get(), nPaths, execution.rsg_, execution.useBb_, execution.compiled_, true);
+        return MCDoubleSimulation(prepared, model.get(), nPaths, execution.rsg_, execution.useBb_, execution.compiled_, true, modelCopy.get());
     }
 } // namespace Dal::Script

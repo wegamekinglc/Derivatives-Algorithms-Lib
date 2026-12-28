@@ -16,7 +16,12 @@ namespace Dal::Script::Detail {
         const Vector_<double>& weights_;
         const PortfolioInputColumns_* modelInputs_;
         const PortfolioGradientSelection_* gradients_;
+        AadExecution_* execution_;
     };
+
+    bool TryJitPortfolioPassiveBatches(
+        const JitPortfolioSelection_& selection,
+        const std::function<void(const std::function<PortfolioWeightedBatchResult_(const PathBatch_&)>&)>& consume);
 
     bool TryJitPortfolioWeightedBatches(
         const JitPortfolioSelection_& selection,

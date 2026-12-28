@@ -377,25 +377,58 @@ namespace {
         ASSERT_EQ(nextClone, nextScalar);
     }
 
+    void CheckSobolBatchedCase8(bool shifted, bool precise, size_t dim, size_t offset, size_t nPacks) {
+        auto batched = MakeSobolForBatchTest(shifted, dim, offset, precise);
+        auto scalar = MakeSobolForBatchTest(shifted, dim, offset, precise);
+        Vector_<> buf(nPacks * dim * 8);
+        ASSERT_TRUE(Detail::TryFillNormalPacks8(batched.get(), buf.data(), nPacks));
+        Vector_<> draw(dim);
+        for (size_t pack = 0; pack < nPacks; ++pack) {
+            for (size_t lane = 0; lane < 8; ++lane) {
+                scalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_EQ(buf[(pack * dim + k) * 8 + lane], draw[k]);
+            }
+        }
+        auto cloned = batched->Clone();
+        Vector_<> nextBatched, nextScalar, nextClone;
+        batched->FillNormal(&nextBatched);
+        scalar->FillNormal(&nextScalar);
+        cloned->FillNormal(&nextClone);
+        ASSERT_EQ(nextBatched, nextScalar);
+        ASSERT_EQ(nextClone, nextScalar);
+    }
+
     void CheckSobolBatchedDimensions(bool shifted, bool precise) {
-        for (const size_t dim : {size_t{1}, size_t{3}, size_t{12}, size_t{53}})
-            for (const size_t offset : {size_t{0}, size_t{2048}, size_t{8193}})
-                for (const size_t nPacks : {size_t{1}, size_t{4}, size_t{16}})
+        for (const size_t dim : {size_t{1}, size_t{3}, size_t{12}, size_t{53}}) {
+            for (const size_t offset : {size_t{0}, size_t{2048}, size_t{8193}}) {
+                for (const size_t nPacks : {size_t{1}, size_t{4}, size_t{16}}) {
                     ASSERT_NO_FATAL_FAILURE(CheckSobolBatchedCase(shifted, precise, dim, offset, nPacks));
+                    ASSERT_NO_FATAL_FAILURE(CheckSobolBatchedCase8(shifted, precise, dim, offset, nPacks));
+                }
+            }
+        }
     }
 
     void CheckSobolBatchedRejectionAndExhaustion() {
         std::unique_ptr<Random_> mrg(New(RNGType_("MRG32"), 12345, 4));
-        Vector_<> tmp(16);
+        Vector_<> tmp(32);
         ASSERT_FALSE(Detail::TryFillSobolNormalPacks(mrg.get(), tmp.data(), 1));
         auto sobol = NewSobol(4, 0);
         ASSERT_FALSE(Detail::TryFillSobolNormalPacks(sobol.get(), tmp.data(), 0));
+        ASSERT_FALSE(Detail::TryFillNormalPacks8(sobol.get(), tmp.data(), 0));
         const size_t maximum = std::numeric_limits<uint32_t>::max();
         auto nearEnd = NewSobol(2, maximum - 2);
-        Vector_<> small(8);
+        Vector_<> small(16);
         try {
             Detail::TryFillSobolNormalPacks(nearEnd.get(), small.data(), 1);
             FAIL() << "Expected Sobol exhaustion";
+        } catch (const Exception_& error) {
+            ASSERT_NE(String_(error.what()).find("RandomSequenceExhausted"), String_::npos);
+        }
+        try {
+            Detail::TryFillNormalPacks8(nearEnd.get(), small.data(), 1);
+            FAIL() << "Expected Sobol 8-lane exhaustion";
         } catch (const Exception_& error) {
             ASSERT_NE(String_(error.what()).find("RandomSequenceExhausted"), String_::npos);
         }
@@ -433,16 +466,46 @@ namespace {
         ASSERT_EQ(nextBatched, nextScalar);
         ASSERT_EQ(nextClone, nextScalar);
     }
+    void CheckMrg32BatchedCase8(bool precise, size_t dim, size_t offset, size_t nPacks) {
+        auto batched = New(RNGType_("MRG32"), 1024, dim, precise);
+        auto scalar = New(RNGType_("MRG32"), 1024, dim, precise);
+        batched->SkipNormalTo(offset);
+        scalar->SkipNormalTo(offset);
+        Vector_<> buf(nPacks * dim * 8);
+        ASSERT_TRUE(Detail::TryFillNormalPacks8(batched.get(), buf.data(), nPacks));
+        Vector_<> draw(dim);
+        for (size_t pack = 0; pack < nPacks; ++pack) {
+            for (size_t lane = 0; lane < 8; ++lane) {
+                scalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_EQ(buf[(pack * dim + k) * 8 + lane], draw[k]);
+            }
+        }
+        auto cloned = batched->Clone();
+        Vector_<> nextBatched(dim), nextScalar(dim), nextClone(dim);
+        batched->FillNormal(&nextBatched);
+        scalar->FillNormal(&nextScalar);
+        cloned->FillNormal(&nextClone);
+        ASSERT_EQ(nextBatched, nextScalar);
+        ASSERT_EQ(nextClone, nextScalar);
+    }
 } // namespace
 
 TEST(RandomTest, TestMrg32BatchedNormalPacksMatchScalarDraws) {
-    for (const bool precise : {false, true})
-        for (const size_t dim : {size_t{1}, size_t{3}, size_t{12}, size_t{32}, size_t{53}})
-            for (const size_t offset : {size_t{0}, size_t{17}})
-                for (const size_t nPacks : {size_t{1}, size_t{4}, size_t{16}})
+    for (const bool precise : {false, true}) {
+        for (const size_t dim : {size_t{1}, size_t{3}, size_t{12}, size_t{32}, size_t{53}}) {
+            for (const size_t offset : {size_t{0}, size_t{17}}) {
+                for (const size_t nPacks : {size_t{1}, size_t{4}, size_t{16}}) {
                     ASSERT_NO_FATAL_FAILURE(CheckMrg32BatchedCase(precise, dim, offset, nPacks));
+                    ASSERT_NO_FATAL_FAILURE(CheckMrg32BatchedCase8(precise, dim, offset, nPacks));
+                }
+            }
+        }
+    }
     auto irn = New(RNGType_("IRN"), 1024, 4, false);
-    Vector_<> tmp(16);
+    Vector_<> tmp(32);
     ASSERT_FALSE(Detail::TryFillNormalPacks(irn.get(), tmp.data(), 1));
     ASSERT_FALSE(Detail::TryFillNormalPacks(nullptr, tmp.data(), 1));
+    ASSERT_FALSE(Detail::TryFillNormalPacks8(irn.get(), tmp.data(), 1));
+    ASSERT_FALSE(Detail::TryFillNormalPacks8(nullptr, tmp.data(), 1));
 }

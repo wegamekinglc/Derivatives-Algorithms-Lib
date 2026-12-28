@@ -13,6 +13,7 @@
 #include <dal/curve/ycinstrument.hpp>
 #include <dal/curve/yclogdf.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/protocol/accrualperiod.hpp>
 #include <dal/string/strings.hpp>
 #include <dal/time/schedules.hpp>
@@ -521,6 +522,16 @@ namespace Dal {
     template Handle_<Tape::JointRate_<double>> Future_::PrecomputeProjectionT<double>() const;
     template Handle_<Tape::JointRate_<double>> Swap_::PrecomputeProjectionT<double>() const;
 
+    template Handle_<Tape::Rate_<Dal::AAD::Jit::RecordNumber_>> Deposit_::PrecomputeT<Dal::AAD::Jit::RecordNumber_>() const;
+    template Handle_<Tape::Rate_<Dal::AAD::Jit::RecordNumber_>> FRA_::PrecomputeT<Dal::AAD::Jit::RecordNumber_>() const;
+    template Handle_<Tape::Rate_<Dal::AAD::Jit::RecordNumber_>> Future_::PrecomputeT<Dal::AAD::Jit::RecordNumber_>() const;
+    template Handle_<Tape::Rate_<Dal::AAD::Jit::RecordNumber_>> Swap_::PrecomputeT<Dal::AAD::Jit::RecordNumber_>() const;
+
+    template Handle_<Tape::JointRate_<Dal::AAD::Jit::RecordNumber_>> Deposit_::PrecomputeProjectionT<Dal::AAD::Jit::RecordNumber_>() const;
+    template Handle_<Tape::JointRate_<Dal::AAD::Jit::RecordNumber_>> FRA_::PrecomputeProjectionT<Dal::AAD::Jit::RecordNumber_>() const;
+    template Handle_<Tape::JointRate_<Dal::AAD::Jit::RecordNumber_>> Future_::PrecomputeProjectionT<Dal::AAD::Jit::RecordNumber_>() const;
+    template Handle_<Tape::JointRate_<Dal::AAD::Jit::RecordNumber_>> Swap_::PrecomputeProjectionT<Dal::AAD::Jit::RecordNumber_>() const;
+
     namespace Tape {
         template <class T_>
         Handle_<JointRate_<T_>> ProjectionRateAt(const YCInstrument_& inst) {
@@ -536,6 +547,7 @@ namespace Dal {
 
         template Handle_<JointRate_<Dal::AAD::Number_>> ProjectionRateAt<Dal::AAD::Number_>(const YCInstrument_&);
         template Handle_<JointRate_<double>> ProjectionRateAt<double>(const YCInstrument_&);
+        template Handle_<JointRate_<Dal::AAD::Jit::RecordNumber_>> ProjectionRateAt<Dal::AAD::Jit::RecordNumber_>(const YCInstrument_&);
     } // namespace Tape
 
     OISSwap_::OISSwap_(const Date_& tradeDate,

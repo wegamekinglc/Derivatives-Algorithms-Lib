@@ -1,20 +1,21 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/sharedsecondorder.hpp>
 #include <dal/math/compensatedsum.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/specialfunctions.hpp>
 #include <dal/platform/initall.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 namespace {
     using namespace Dal;
@@ -72,7 +73,6 @@ namespace {
         DifferenceStencil_ Scaled(double weight) const { return {weight * lower_, weight * upper_}; }
 
         void Accumulate(const Vector_<>& values, int node, Detail::CompensatedSum_* sum) const {
-            // The volatility derivatives of the generator have zero row sum.
             AddProduct(lower_, values[node - 1] - values[node], sum);
             AddProduct(upper_, values[node + 1] - values[node], sum);
         }
@@ -95,7 +95,6 @@ namespace {
                 const double upper = AddProduct(-implicit_.upper_, solution[node + 1], &difference);
                 const double scale = std::abs(rowRhs) + std::abs(lower) + std::abs(diagonal) + std::abs(upper);
                 const double error = difference.Value();
-                // At subnormal scale the row products cannot resolve arbitrary fractions of an ulp.
                 accurate &= std::isfinite(scale) && std::abs(error) <= RELATIVE_TOLERANCE * scale + UNDERFLOW_TOLERANCE;
                 (*residual)[node] = error;
             }
@@ -130,7 +129,6 @@ namespace {
                 return;
             REQUIRE(std::all_of(residual->begin(), residual->end(), [](double value) { return std::isfinite(value); }),
                     "PDE rollback residual is outside the finite range");
-            // The correction has homogeneous boundaries and reuses the stage factors.
             Solve([residual](int node) { return (*residual)[node]; }, residual);
             for (int node = 1; node < static_cast<int>(solution->size()) - 1; ++node)
                 (*solution)[node] += (*residual)[node];
@@ -168,7 +166,6 @@ namespace {
             }
         };
         const double dt = EXPIRY / grid.timeSteps_;
-        // Dampen the terminal payoff kink before the Crank–Nicolson steps.
         stage(1.0, 0.5 * dt, 4, 0.0);
         stage(0.5, dt, grid.timeSteps_ - 2, 2.0 * dt);
         return values;
@@ -199,7 +196,6 @@ namespace {
         const double h = grid.LogStep();
         const DifferenceStencil_ generatorVolga{1.0 / (h * h) + 1.0 / (2.0 * h), 1.0 / (h * h) - 1.0 / (2.0 * h)};
         const int nodes = grid.SpacePoints();
-        // Payoff and boundary values are independent of volatility.
         Vector_<> vega(nodes), nextVega(nodes), volga(nodes), nextVolga(nodes), residual(nodes), riskRhs(nodes);
         const auto differentiate = [&](const ThomasFactors_& factors, const Stencil_& explicitPart, double oldWeight, double nextWeight,
                                        const Vector_<>& values, const Vector_<>& nextValues) {
@@ -237,7 +233,6 @@ namespace {
                 using T_ = std::decay_t<decltype(inputs[0])>;
                 const T_ bump = inputs[1] - volatility;
                 std::array<T_, 4> interpolation;
-                // Only the value and two volatility derivatives at the base point feed the interpolation.
                 for (size_t node = 0; node < interpolation.size(); ++node)
                     interpolation[node] = prices[node] + bump * (vegas[node] + (0.5 * volgas[node]) * bump);
                 return Interpolate(grid, inputs[0], interpolation);
@@ -286,13 +281,18 @@ namespace {
         return {price, delta, vega, gamma, vanna, volga};
     }
 
-    void Show(const char* label, double aad, double finiteDifference, double exact, double exactTolerance, double fdTolerance) {
+    void AddRow(Examples::Table_* table,
+                const char* label,
+                double aad,
+                double finiteDifference,
+                double exact,
+                double exactTolerance,
+                double fdTolerance) {
         const double aadMinusFd = aad - finiteDifference;
         const double aadMinusExact = aad - exact;
         const double fdMinusExact = finiteDifference - exact;
-        std::cout << std::left << std::setw(24) << label << std::right << std::setw(18) << ExampleFloat(aad, 8) << std::setw(18)
-                  << ExampleFloat(finiteDifference, 8) << std::setw(20) << ExampleFloat(exact, 8) << std::setw(18) << ExampleFloat(aadMinusExact, 8)
-                  << std::setw(18) << ExampleFloat(fdMinusExact, 8) << '\n';
+        table->AddRow({label, ExampleFloat(aad, 8), ExampleFloat(finiteDifference, 8), ExampleFloat(exact, 8), ExampleFloat(aadMinusExact, 8),
+                       ExampleFloat(fdMinusExact, 8)});
         REQUIRE(std::abs(aadMinusFd) < fdTolerance, std::string(label) + " differs between AAD and finite differences");
         REQUIRE(std::abs(aadMinusExact) < exactTolerance && std::abs(fdMinusExact) < exactTolerance,
                 std::string(label) + " differs from the Black-Scholes reference");
@@ -302,32 +302,44 @@ namespace {
 int main(int argc, char** argv) {
     using namespace Dal;
     const auto grid = SelectGrid(argc, argv);
-    RegisterAll_::Init(1);
+    RegisterAll_::Init();
     const Vector_<> point{SPOT, VOLATILITY};
     Matrix_<> directions(2, 2, 0.0);
     directions(0, 0) = 1.0;
     directions(1, 1) = 1.0;
-    const auto risk = RollbackRisk(grid, point, directions);
+
+    const auto [risk, aadMs] = Examples::TimedMedian([&] { return RollbackRisk(grid, point, directions); }, 1, 3);
     const auto& gradient = risk.Gradient();
     const auto& hessian = risk.HessianProducts();
     const auto& work = risk.Execution();
     REQUIRE(std::abs(hessian(0, 1) - hessian(1, 0)) < 1e-10, "Mixed PDE derivatives should agree");
 
-    const auto fd = FiniteDifferenceRisk(grid, point);
+    Risk_ fd{};
+    const double fdMs = Examples::MeasureMedianMs([&] { fd = FiniteDifferenceRisk(grid, point); }, 1, 3);
     const auto analytic = AnalyticRisk();
+
     std::cout << "\nEuropean call first- and second-order PDE risk\n"
               << "S=" << SPOT << ", K=" << STRIKE << ", r=" << RATE << ", q=" << DIVIDEND << ", sigma=" << VOLATILITY << ", T=" << EXPIRY << " year\n"
-              << grid.SpacePoints() << " fixed log-moneyness nodes, " << grid.timeSteps_ << " time intervals, Crank–Nicolson with Rannacher damping\n"
+              << grid.SpacePoints() << " fixed log-moneyness nodes, " << grid.timeSteps_ << " time intervals, Crank-Nicolson with Rannacher damping\n"
               << "Differentiated tridiagonal rollback with " << work.method_ << " interpolation, shared recordings " << work.sharedRecordings_
               << ", pointwise recordings " << work.pointwiseRecordings_ << '\n'
-              << "Central bumps on the same PDE grid, spot " << grid.spotBump_ << " and absolute decimal volatility " << VOL_BUMP << "\n\n"
-              << std::left << std::setw(24) << "Quantity" << std::right << std::setw(18) << "PDE AAD" << std::setw(18) << "PDE finite diff."
-              << std::setw(20) << "Black-Scholes exact" << std::setw(18) << "AAD - exact" << std::setw(18) << "FD - exact" << '\n'
-              << std::string(116, '-') << '\n';
-    Show("PV", risk.Value(), fd.price_, analytic.price_, 1e-4, 1e-10);
-    Show("Delta (spot)", gradient[0], fd.delta_, analytic.delta_, 0.0002, 2e-6);
-    Show("Vega (vol)", gradient[1], fd.vega_, analytic.vega_, 0.02, 0.001);
-    Show("Gamma (spot, spot)", hessian(0, 0), fd.gamma_, analytic.gamma_, 0.00002, 2e-7);
-    Show("Vanna (spot, vol)", hessian(0, 1), fd.vanna_, analytic.vanna_, 0.002, 0.0002);
-    Show("Volga (vol, vol)", hessian(1, 1), fd.volga_, analytic.volga_, 0.05, 0.002);
+              << "Central bumps on the same PDE grid, spot " << grid.spotBump_ << " and absolute decimal volatility " << VOL_BUMP << '\n';
+
+    Examples::Table_ table("PDE second-order Greeks comparison",
+                           {Examples::LeftCol("Quantity", 20), Examples::RightCol("PDE AAD", 16), Examples::RightCol("PDE finite diff.", 16),
+                            Examples::RightCol("Black-Scholes exact", 19), Examples::RightCol("AAD - exact", 14),
+                            Examples::RightCol("FD - exact", 14)});
+    AddRow(&table, "PV", risk.Value(), fd.price_, analytic.price_, 1e-4, 1e-10);
+    AddRow(&table, "Delta (spot)", gradient[0], fd.delta_, analytic.delta_, 0.0002, 2e-6);
+    AddRow(&table, "Vega (vol)", gradient[1], fd.vega_, analytic.vega_, 0.02, 0.001);
+    AddRow(&table, "Gamma (spot, spot)", hessian(0, 0), fd.gamma_, analytic.gamma_, 0.00002, 2e-7);
+    AddRow(&table, "Vanna (spot, vol)", hessian(0, 1), fd.vanna_, analytic.vanna_, 0.002, 0.0002);
+    AddRow(&table, "Volga (vol, vol)", hessian(1, 1), fd.volga_, analytic.volga_, 0.05, 0.002);
+    table.Print();
+
+    const std::string mesh = std::to_string(grid.SpacePoints()) + "x" + std::to_string(grid.timeSteps_);
+    Examples::PrintPerformanceTable({{"PDE rollback + AAD 2nd-order", AAD::CurrentEngine().c_str(), mesh, aadMs,
+                                      "median of 3; " + Examples::FmtSpeedup(fdMs / aadMs) + " vs FD"},
+                                     {"PDE central finite diff.", "scalar", mesh + " x 9", fdMs, "median of 3 (9 rollbacks)"}});
+    return 0;
 }

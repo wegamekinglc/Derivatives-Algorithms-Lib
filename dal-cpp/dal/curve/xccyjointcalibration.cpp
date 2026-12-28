@@ -310,6 +310,7 @@ namespace Dal {
             Handle_<MarketFixingSnapshot_> fixings_;
             CurveJacobianMode_ jacobianMode_;
             int* evaluationCount_;
+            std::optional<CompiledResidualKernel_> compiledKernel_;
 
             template <class T_> Vector_<T_> Residuals(const Vector_<T_>& parameters) const {
                 auto domestic = JointCalibrationInternal::BuildTypedCurveBlock<T_>(layout_->domesticCollection_, layout_->domesticSlots_, parameters);
@@ -347,13 +348,28 @@ namespace Dal {
                                        const JointLayout_& layout,
                                        const Vector_<XccyCashflowPlan_>& plans,
                                        const Handle_<MarketFixingSnapshot_>& fixings,
+                                       const Vector_<>& guess,
                                        CurveJacobianMode_ jacobianMode,
                                        int* evaluationCount)
-                : spec_(&spec), layout_(&layout), plans_(&plans), fixings_(fixings), jacobianMode_(jacobianMode), evaluationCount_(evaluationCount) {}
+                : spec_(&spec), layout_(&layout), plans_(&plans), fixings_(fixings), jacobianMode_(jacobianMode), evaluationCount_(evaluationCount) {
+                if (jacobianMode_ == CurveJacobianMode_::Value_::ANALYTIC) {
+                    compiledKernel_ = CompiledResidualKernel_::TryCompile(guess, [&](const Vector_<AAD::Jit::RecordNumber_>& parameters) {
+                        return Residuals<AAD::Jit::RecordNumber_>(parameters);
+                    });
+                }
+            }
 
             [[nodiscard]] double BumpSize() const override { return spec_->solveMode_ == CurveSolveMode_::Value_::EXACT ? 1.0e-6 : 1.0e-4; }
 
             [[nodiscard]] Vector_<> F(const Vector_<>& parameters) const override {
+                ++*evaluationCount_;
+                Vector_<> residuals;
+                if (compiledKernel_ && compiledKernel_->TryEvalResiduals(parameters, &residuals))
+                    return residuals;
+                return Residuals<double>(parameters);
+            }
+
+            [[nodiscard]] Vector_<> ExactResiduals(const Vector_<>& parameters) const {
                 ++*evaluationCount_;
                 return Residuals<double>(parameters);
             }
@@ -367,6 +383,9 @@ namespace Dal {
             [[nodiscard]] std::unique_ptr<Underdetermined::Jacobian_> Gradient(const Vector_<>& parameters, const Vector_<>&) const override {
                 if (jacobianMode_ != CurveJacobianMode_::Value_::ANALYTIC)
                     return nullptr;
+                if (compiledKernel_)
+                    if (auto compiled = compiledKernel_->TryEvalJacobian(parameters))
+                        return compiled;
                 return TapeResidualJacobian(
                     parameters, [&](const Vector_<Dal::AAD::Number_>& activeParameters) { return Residuals<Dal::AAD::Number_>(activeParameters); });
             }
@@ -524,7 +543,7 @@ namespace Dal {
                                             layout.basisDefinition_, JointCalibrationInternal::SliceParameters(solve->parameters_, layout.basisSlot_))
                                             .release());
             result.fxForwardCurve_ = BuildFxForwards(spec, result.domesticCurveBlock_, result.foreignCurveBlock_, result.basisCurve_, fixings);
-            result.residuals_ = function.F(solve->parameters_);
+            result.residuals_ = function.ExactResiduals(solve->parameters_);
             AppendCurrencyDiagnostics(spec.domestic_, layout.domesticSlots_, *result.domesticCurveBlock_, solve->approximate_,
                                       &result.domesticDiagnostics_);
             AppendCurrencyDiagnostics(spec.foreign_, layout.foreignSlots_, *result.foreignCurveBlock_, solve->approximate_,
@@ -564,7 +583,7 @@ namespace Dal {
         const Vector_<> guess = BuildInitialGuess(spec, layout);
         const std::unique_ptr<Sparse::TriDiagonal_> smoothing = BuildSmoothing(layout);
         int evaluationCount = 0;
-        JointXccyResidualFunction_ function(spec, layout, plans, fixings, options.jacobianMode_, &evaluationCount);
+        JointXccyResidualFunction_ function(spec, layout, plans, fixings, guess, options.jacobianMode_, &evaluationCount);
         CurveSolveOutput_ solve = Solve(spec, options, function, guess, *smoothing, layout.totalResiduals_);
         JointXccyCalibrationResult_ result = AssembleResult(spec, layout, function, &evaluationCount, fixings, &solve);
         const double convergenceBound = spec.solveMode_ == CurveSolveMode_::Value_::EXACT ? 10.0 * spec.tolerance_ : 10.0 * spec.fitTolerance_;

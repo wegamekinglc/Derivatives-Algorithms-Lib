@@ -295,17 +295,54 @@ namespace Dal {
         void RunView(const Script::PreparedScript_& script,
                      const Handle_<ModelData_>& data,
                      const CalibrationMcSettings_& settings,
+                     const std::shared_ptr<const CalibrationMcInternal::CalibrationMcJitPlan_>& plan,
                      CalibrationMcResult_* result) {
+            const bool jit = CalibrationMcInternal::TryJitCalibrationMc(script, data, settings, plan, result);
+            Script::Detail::ReportJit("CalibrationMC.Evaluate", result->aad_);
+            if (jit)
+                return;
             if (settings.aad_)
                 Run<AAD::Number_>(script, data, settings, result);
             else
                 Run<double>(script, data, settings, result);
+        }
+        bool SameMatrix(const Matrix_<>& lhs, const Matrix_<>& rhs) {
+            if (lhs.Rows() != rhs.Rows() || lhs.Cols() != rhs.Cols())
+                return false;
+            for (int r = 0; r < lhs.Rows(); ++r)
+                for (int c = 0; c < lhs.Cols(); ++c)
+                    if (lhs(r, c) != rhs(r, c))
+                        return false;
+            return true;
+        }
+        bool SameVolFixedData(const MultiFactorGSRVolData_& ov, const MultiFactorGSRVolData_& cv) {
+            return cv.name_ == ov.name_ && cv.factorNames_ == ov.factorNames_ && cv.gKnotDates_ == ov.gKnotDates_ &&
+                   cv.hKnotDates_ == ov.hKnotDates_ && SameMatrix(cv.hValues_, ov.hValues_) && SameMatrix(cv.correlations_, ov.correlations_);
+        }
+        bool SameGsrFixedData(const MultiFactorGSRModelData_& original, const MultiFactorGSRModelData_& candidate) {
+            if (candidate.name_ != original.name_ || !SameVolFixedData(*original.vol_, *candidate.vol_))
+                return false;
+            if (candidate.curve_.get() == original.curve_.get())
+                return true;
+            return Bytes(JSON::WriteString(*candidate.curve_)) == Bytes(JSON::WriteString(*original.curve_));
         }
         void CombineAffine(CalibrationMcResult_* b,
                            const CalibrationMcResult_& a,
                            const CalibrationMeasureSpec_& measure,
                            double sigma,
                            const CalibrationDiagnostic_& d) {
+            auto& execution = b->aad_;
+            if (!a.aad_.WholePath()) {
+                execution = a.aad_;
+            } else if (execution.WholePath()) {
+                execution.codeBytes_ += a.aad_.codeBytes_;
+                execution.workspaceBytesPerWorker_ = std::max(execution.workspaceBytesPerWorker_, a.aad_.workspaceBytesPerWorker_);
+                execution.compileSeconds_ += a.aad_.compileSeconds_;
+                execution.forwardSpills_ += a.aad_.forwardSpills_;
+                execution.reverseSpills_ += a.aad_.reverseSpills_;
+                execution.cacheHit_ &= a.aad_.cacheHit_;
+                execution.planReused_ &= a.aad_.planReused_;
+            }
             Vector_<CalibrationAffineCoefficients_> coefficients;
             for (size_t i = 0; i < b->batches_.size(); ++i) {
                 const CalibrationAffineCoefficients_ c{a.batches_[i].value_, b->batches_[i].value_, a.batches_[i].derivatives_,
@@ -326,6 +363,12 @@ namespace Dal {
             b->engineRuns_ *= 2;
             b->peakTapeNodes_ = std::max(b->peakTapeNodes_, a.peakTapeNodes_);
             b->peakTapeBytes_ = std::max(b->peakTapeBytes_, a.peakTapeBytes_);
+        }
+        std::shared_ptr<const CalibrationMcInternal::CalibrationMcJitPlan_>
+        OptionalCalibrationJitPlan(const std::shared_ptr<const Script::PreparedScript_>& script,
+                                   const Handle_<ModelData_>& model,
+                                   const CalibrationMcSettings_& settings) {
+            return script ? CalibrationMcInternal::PrepareCalibrationMcJitPlan(*script, model, settings) : nullptr;
         }
     } // namespace
 
@@ -374,6 +417,7 @@ namespace Dal {
     struct PreparedCalibrationMc_::Impl_ {
         PreparedCalibrationInstrument_ admitted_;
         std::shared_ptr<const Script::PreparedScript_> script_, a_;
+        std::shared_ptr<const CalibrationMcInternal::CalibrationMcJitPlan_> jitPlan_, jitPlanA_;
         CalibrationPreparationContext_ context_;
         CalibrationMcSettings_ settings_;
         CalibrationMcMapping_ mapping_;
@@ -416,10 +460,13 @@ namespace Dal {
                   d);
             const size_t fitPaths = static_cast<size_t>(settings.fitBatches_) * settings.fitPathsPerBatch_;
             const auto identity = ExecutionIdentity(admitted, mapping, settings);
+            auto scriptPtr = std::make_shared<const Script::PreparedScript_>(std::move(script));
+            auto aPtr = a ? std::make_shared<const Script::PreparedScript_>(std::move(*a)) : nullptr;
+            auto jitPlan = OptionalCalibrationJitPlan(scriptPtr, context.model_, settings);
+            auto jitPlanA = OptionalCalibrationJitPlan(aPtr, context.model_, settings);
             return PreparedCalibrationMc_(std::make_shared<PreparedCalibrationMc_::Impl_>(
-                PreparedCalibrationMc_::Impl_{std::move(admitted), std::make_shared<const Script::PreparedScript_>(std::move(script)),
-                                              a ? std::make_shared<const Script::PreparedScript_>(std::move(*a)) : nullptr, context, settings,
-                                              std::move(mapping), Ranges(0, settings.fitBatches_, settings.fitPathsPerBatch_),
+                PreparedCalibrationMc_::Impl_{std::move(admitted), std::move(scriptPtr), std::move(aPtr), std::move(jitPlan), std::move(jitPlanA),
+                                              context, settings, std::move(mapping), Ranges(0, settings.fitBatches_, settings.fitPathsPerBatch_),
                                               Ranges(fitPaths, settings.validationBatches_, settings.validationPathsPerBatch_),
                                               Ranges(fitPaths + static_cast<size_t>(settings.validationBatches_) * settings.validationPathsPerBatch_,
                                                      settings.heldOutBatches_, settings.heldOutPathsPerBatch_),
@@ -451,10 +498,7 @@ namespace Dal {
         const auto& v = *candidate.vol_;
         Check(v.gValues_.Rows() == original.vol_->gValues_.Rows() && v.gValues_.Cols() == original.vol_->gValues_.Cols(),
               "CalibrationContextMismatch", "/mc/candidate/g", "unchanged g layout", "", d);
-        const Handle_<MultiFactorGSRVolData_> normalizedVol(
-            new MultiFactorGSRVolData_(v.name_, v.factorNames_, v.gKnotDates_, original.vol_->gValues_, v.hKnotDates_, v.hValues_, v.correlations_));
-        const MultiFactorGSRModelData_ normalized(candidate.name_, candidate.curve_, normalizedVol);
-        Check(Bytes(JSON::WriteString(normalized)) == Bytes(JSON::WriteString(original)), "CalibrationContextMismatch", "/mc/candidate",
+        Check(SameGsrFixedData(original, candidate), "CalibrationContextMismatch", "/mc/candidate",
               "only g values may change; fixed curve, geometry, H and correlations", "", d);
         CalibrationEvaluationOptions_ options;
         options.evaluation_ = CalibrationEvaluation_::Value_::ScriptMC;
@@ -470,8 +514,9 @@ namespace Dal {
         Check(Bytes(mapping.identity_) == Bytes(impl_->mapping_.identity_), "CalibrationContextMismatch", "/mc/mapping",
               "unchanged timeline and normal coordinates", "", d);
         const auto identity = ExecutionIdentity(admitted, mapping, impl_->settings_);
-        return PreparedCalibrationMc_(std::make_shared<Impl_>(Impl_{std::move(admitted), impl_->script_, impl_->a_, context, impl_->settings_,
-                                                                    mapping, impl_->fit_, impl_->validation_, impl_->heldOut_, identity}));
+        return PreparedCalibrationMc_(std::make_shared<Impl_>(Impl_{std::move(admitted), impl_->script_, impl_->a_, impl_->jitPlan_, impl_->jitPlanA_,
+                                                                    context, impl_->settings_, mapping, impl_->fit_, impl_->validation_,
+                                                                    impl_->heldOut_, identity}));
     }
 
     CalibrationMcResult_ PreparedCalibrationMc_::Evaluate(const Handle_<CalibrationInstrument_>& instrument,
@@ -504,12 +549,12 @@ namespace Dal {
             Check(!result.ranges_.empty(), "InvalidCalibrationPlan", "/mc/held_out", "explicit held-out sampling", "", d);
             result.pathsPerView_ = result.ranges_.size() * result.ranges_[0].pathCount_;
             result.engineRuns_ = result.ranges_.size();
-            RunView(*impl_->script_, context.model_, impl_->settings_, &result);
+            RunView(*impl_->script_, context.model_, impl_->settings_, impl_->jitPlan_, &result);
             if (impl_->a_) {
                 auto a = result;
                 a.batches_.clear();
                 a.pathValues_.clear();
-                RunView(*impl_->a_, context.model_, impl_->settings_, &a);
+                RunView(*impl_->a_, context.model_, impl_->settings_, impl_->jitPlanA_, &a);
                 CombineAffine(&result, a, impl_->admitted_.Measure(), impl_->settings_.annuitySigma_, d);
             } else
                 Summarize(&result);

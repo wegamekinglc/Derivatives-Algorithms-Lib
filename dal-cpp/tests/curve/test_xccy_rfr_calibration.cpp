@@ -5,6 +5,7 @@
 #include <dal/curve/xccyrfrcalibration.hpp>
 #include <dal/curve/xccyswitch.hpp>
 #include <dal/curve/ycconst.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/xccyrfr.hpp>
@@ -266,4 +267,22 @@ TEST(XccyRfrCalibrationTest, TestOnePillarWithHistoryAndIndependentRefit) {
     ASSERT_NEAR(script.Evaluate(bumped.Market(), true, bumped.Quotes()[0]).pv_, 0., 1.e-6);
     ASSERT_NEAR(script.Evaluate(original.Market(), true).pv_, 0., 1.e-6);
     ASSERT_NEAR(script.Evaluate(bumped.Market(), false).ParSpread() - swap.spread_, .0001, 1.e-12);
+}
+
+TEST(XccyRfrCalibrationTest, TestCompiledJitMatchesAadetAndUsesJitSweeps) {
+    const auto spec = Spec();
+    const auto aadetFit = [&] {
+        const AAD::EngineScope_ scope("AADET");
+        return PreparedXccyRfrCalibration_(spec).Fit();
+    }();
+    const size_t beforeJit = AAD::SweepStatistics().jit_;
+    const auto jitFit = [&] {
+        const AAD::EngineScope_ scope("JIT");
+        return PreparedXccyRfrCalibration_(spec).Fit();
+    }();
+    if (AAD::JitAvailable())
+        ASSERT_GT(AAD::SweepStatistics().jit_, beforeJit);
+    ASSERT_EQ(jitFit.Forwards().size(), aadetFit.Forwards().size());
+    for (size_t i = 0; i < jitFit.Forwards().size(); ++i)
+        ASSERT_NEAR(jitFit.Forwards()[i], aadetFit.Forwards()[i], 1.e-12);
 }

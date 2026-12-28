@@ -10,6 +10,7 @@ before simulation or valuation. The implementation lives in `dal-cpp/dal/script/
 - [Parser and AST](#parser-and-ast)
 - [Vectors and Bounded Loops](#vectors-and-bounded-loops)
 - [Events and Schedules](#events-and-schedules)
+  - [Payment lag](#payment-lag)
 - [Public C++ Settings](#public-c-settings)
 - [Historical Fixing Preparation](#historical-fixing-preparation)
 - [Core Double/Tree Fixing Valuation](#core-doubletree-fixing-valuation)
@@ -53,15 +54,25 @@ the lexer (`dal-cpp/dal/script/lexer.cpp`) and builds an expression tree of
 child expressions in `arguments_`, so arithmetic, conditions, assignments, and
 control flow all share one polymorphic hierarchy.
 
+Each parse returns an independent tree. The parser allocates nodes in blocks
+and releases each block when its last node is destroyed. A visitor can move a
+subtree out of its parent and retain it after the parser is gone.
+
+For repeated short events with identical spelling, a parser can reuse a
+sequence of node constructors. It binds the current source row and event date
+to the new tree on each call. Events with `FIX`, delayed payments or `FOR`
+still go through the grammar so index resolution, payment dates and loop
+limits are checked on every call. Merged rows keep their full origin map.
+
 ### Lexer
 
-`Lex` (`dal-cpp/dal/script/lexer.hpp`) produces positioned `Token_` values for
-the parser. Each token holds either ordinary text or an `IndexLiteral_` with
-the complete raw index spelling. `SourceLocation_` carries the character offset
-and one-based line and column in the expanded event text; source origins from
-the preprocessor add the original one-based table row and expanded event date.
-`Tokenize` projects these tokens to strings for schedule parsing and existing
-callers that do not need type or position information.
+The parser reads token text through views into the event string. The public
+`Lex` function (`dal-cpp/dal/script/lexer.hpp`) uses the same scanner and returns
+positioned `Token_` values that own their text, including the complete spelling
+of an `IndexLiteral_`. `SourceLocation_` records the offset and one-based line
+and column in the expanded event text. The preprocessor supplies the one-based
+table row and expanded event date. `Tokenize` produces strings directly for
+schedule parsing.
 
 The lexer preserves bracket contents, FX slashes, and EQ delivery suffixes as
 one index literal. Scalar numeric literals accept decimal notation and a signed
@@ -99,9 +110,9 @@ alphabetic token becomes either a `NodeVar_` (looked up in the
 preprocessor's constant-variable map and promoted to `NodeConstVar_` if it
 resolves there), or a vector name in a vector operation. Statements include
 scalar assignments (`=`, `NodeAssign_`), vector-entry assignments
-(`NodeVectorAssign_`), `APPEND` (`NodeVectorAppend_`), pays clauses (`PAYS`,
-`NodePays_`; an optional `ON <YYYY-MM-DD>` suffix delays settlement to that
-date), `FOR/END` blocks (expanded into `NodeCollect_`), and
+(`NodeVectorAssign_`), `APPEND` (`NodeVectorAppend_`), payments (`PAYS`,
+`NodePays_`, with an optional [payment date or lag](#payment-lag)),
+`FOR/END` blocks (expanded into `NodeCollect_`), and
 `IF/THEN/ELSE/END` blocks (`NodeIf_`, with
 `firstElse_` indexing the else-branch within `arguments_`), or early-exercise
 clauses (`EXERCISE <value> [IF <condition>]`, `NodeExercise_`, at most one per
@@ -203,8 +214,10 @@ elapsed times.
 
 Tree and compiled double/AAD evaluators share their reduction semantics.
 Both hard and fuzzy `IF` branches may use `APPEND` and indexed assignments.
-For a fuzzy branch, each side starts with the same incoming vectors. The
-result length is the longer branch length; missing entries on either side
+A hard `IF` selects one branch per path. Its `APPEND` statements preserve
+existing entries and add values in statement order.
+When a fuzzy `IF` blends both branches, each starts with the same vectors.
+The result has the length of the longer vector. Missing entries on either side
 count as zero, and each entry is blended by the fuzzy branch weight. Vector
 reductions such as `AVERAGE`, `MIN`, and `MAX` include these padded entries.
 LSMC supports vector reads and writes, retaining all script
@@ -365,6 +378,44 @@ recurring schedule, producing one dated event description per period. The parser
 and event layer see only the expanded, dated descriptions — they know nothing
 about schedules.
 
+### Payment lag
+
+`PAYS` determines the amount on the event date. Omit `ON` to pay that day,
+or specify a settlement date or a lag. Each line below is a separate example.
+
+```text
+pay PAYS amount ON 2023-08-01
+pay PAYS amount ON T+2BD
+pay PAYS amount ON 5D BIZRULE: ModifiedFollowing
+pay PAYS amount ON PeriodEnd + 2BD CALENDAR: CN.SSE
+```
+
+`T` is the date of this event, even when valuing it later. A lag counts
+from the day after its anchor. Use a nonnegative integer followed by `BD`
+for business days or `D` (also `CD`) for calendar days. `T+2` and `2BD`
+both mean `T+2BD`. For a Friday event with the default Monday–Friday
+calendar, `T+2BD` pays on Tuesday and `T+2D` pays on Sunday.
+
+A literal `YYYY-MM-DD` or an expanded `PeriodBegin` or `PeriodEnd` can
+also anchor a lag. Include the unit after these anchors. For example, on
+a `FIXING: BEGIN` schedule, `T+2BD` counts from the period start and
+`PeriodEnd + 2BD` counts from the period end.
+
+The `ON` clause accepts two optional fields in either order, once each.
+Payment settings are independent of the schedule's adjustment settings.
+
+- `CALENDAR:` selects one [holiday center](dates.md#holiday-centers-and-business-days)
+  such as `CN.SSE`, `CN.IB` or `TARGET`. Its holidays and working weekends
+  apply to business-day counting and rolling.
+- `BIZRULE:` adjusts the result **after** adding the lag. Choices are
+  `Unadjusted` (default), `Following`, `ModifiedFollowing` and `Preceding`.
+  A zero lag leaves the anchor unchanged unless a roll is requested.
+
+The parser resolves each payment date once after macro and schedule
+expansion. The lag must be literal at that point. A final date before
+the event fails validation. The [discounting and settlement rules](#retained-observations-and-payment-dates)
+are the same as for a fixed payment date.
+
 ### Variable Indexing and the Payoff Slot
 
 After parsing, `IndexVariables` runs a `VarIndexer_` pass to assign every named
@@ -415,6 +466,10 @@ Use an explicitly typed `ScriptValuationSettings_` for the fourth argument;
 | `MonteCarloSettings_`      | `rsg_`                       | `"sobol"`                           | `sobol`, `mrg32`, or `irn`, using DAL's case-insensitive comparison.                                                               |
 | `MonteCarloSettings_`      | `useBb_`                     | `false`                             | Enable Brownian bridge; a zero-dimensional model constructs neither RNG nor bridge.                                                |
 | `MonteCarloSettings_`      | `enableAad_`                 | `false`                             | Enable parameter risks, hard historical replay, and fuzzy future evaluation.                                                       |
+| `MonteCarloSettings_`      | `aadEngine_`                 | `DefaultAadEngine()`                | Capture the [current AAD engine](aad/engines.md#selecting-an-engine) when constructing the settings.                               |
+| `MonteCarloSettings_`      | `adaptiveJit_`               | `false`                             | Defer compilation of small uncached forward or first-order path requests.                                                          |
+| `MonteCarloSettings_`      | `jitCheckpoint_`             | `false`                             | Recompute blocks in eligible first-order loops. See [JIT path selection](aad/engines.md#script-path-selection).                    |
+| `MonteCarloSettings_`      | `fullHessian_`               | `false`                             | Return cross derivatives as well as diagonal risks. Requires a nonempty `secondOrderInputs_` selection.                            |
 | `MonteCarloSettings_`      | `smooth_`                    | `0.01`                              | Finite and strictly positive, including when AAD is disabled or the product is expired.                                            |
 | `MonteCarloSettings_`      | `autoSmoothing_`             | `false`                             | [Classify future AAD IF conditions](#automatic-smoothing) during preparation.                                                      |
 | `MonteCarloSettings_`      | `compiled_`                  | `true`                              | Unset also selects compiled execution; explicit `false` selects tree execution.                                                    |
@@ -439,7 +494,7 @@ it neither binds a model nor changes model spot/volatility inputs. Explicit
 
 For physical stream contracts, `valuation.amcExerciseHistoryThrough_` records
 the election cutoff and `valuation.amcExercisedStream_` names the elected stream.
-They default to an unset date and an empty name. For selected diagonal risks,
+They default to an unset date and an empty name. For selected second-order risks,
 `simulation.secondOrderInputs_` names the inputs and defaults to an empty vector.
 The optional `lsmcSecondOrderRecordingCapacityBudgetBytes_` bounds recording
 capacity per worker for frozen-policy second-order replay.
@@ -487,12 +542,14 @@ concurrent mutation of input tables, settings, handles, or model data while
 an operation reads them. Entry copies do not make unsynchronized writes safe.
 
 Each valuation creates fresh preparation. Its worker reads use only the sealed
-plan and scenario; historical AAD state is rebuilt on the worker's own recording.
+plan and scenario. Historical AAD state can be replayed by a
+[compiled path kernel](aad/engines.md#script-path-selection) or rebuilt
+on each worker's tape.
 The returned map contains the mean `PV` and, with AAD, first derivatives
 under `d_<name>` for model parameters and script constants. A nonempty
 `secondOrderInputs_` also enables AAD and adds a normalized `d2_<name>`
-for each selected diagonal second derivative.
-See [selected second-order risk](aad/monte-carlo-second-order.md).
+for each selected diagonal second derivative. Set `fullHessian_ = true`
+to include [cross derivatives](aad/monte-carlo-second-order.md) between the selected inputs.
 
 The example in [`dal-cpp/examples/products/script_settings/`](../../dal-cpp/examples/products/script_settings/)
 uses an explicit date and snapshot, historical `SCALE * FIX(EQ[DAL196_TEST])`,
@@ -542,8 +599,9 @@ default-bound `SPOT()` on the same relations are tabulated under
 A model request has no historical value slot. The overload without a model
 leaves it unresolved; model-aware preparation binds it to a scenario output.
 Missing required history raises an error without model fallback.
-Historical requests accept the built-in `Index::Equity_`, `Index::Fx_`, and
-`Index::Libor_` implementations only. EQ delivery identities remain distinct.
+Historical requests accept the built-in `Index::Equity_`, `Index::Fx_`,
+`Index::Libor_` and `Index::TermRate_` implementations. EQ delivery identities
+remain distinct.
 IR discount-factor and swap indices, composites, third-party indices, and
 subclasses are not admitted as historical adapters.
 
@@ -563,8 +621,10 @@ the script and its observations but skips historical I/O and leaves
 
 ### Identity, Snapshot Reads, and Virtual Fixings
 
-`ObservationPlan_::Requests()` deduplicates FIX uses by `Index_::Name()` and
-exact timestamp, using DAL's case-insensitive name comparison. Different
+`ObservationPlan_::Requests()` deduplicates FIX uses by index key and exact
+timestamp, using DAL's case-insensitive name comparison. The key is
+`Index_::Name()` except for historical [term rates](../yield-curves/term-projection-keys.md#run-the-same-payment-through-script-engine),
+which use `TermIndex_::FixingKey()` across accrual periods. Different
 dates, EQ delivery identities, and the two FX directions remain distinct
 logical requests. Each request retains every source use and its
 event/statement/node identifiers; `historyValueId_` identifies its resolved
@@ -657,10 +717,10 @@ future EQ index (`MultipleModelIndices`). GSR and a Hybrid GSR rate component
 support compatible future IR requests. An unsupported model-observed index
 fails before history access or worker submission. A [Hybrid FX basket](../models/hybrid-model.md#fx-and-foreign-equities)
 supports its configured future FX direction. Composite and EQ delivery
-(`>` or `@`) outputs are unsupported. Historical EQ, FX, and Libor observations need no model index;
-several historical equities, delivery identities, and FX directions can coexist
-with one future ordinary EQ. Historical inverse-FX lookup does not imply a
-future FX model or a reciprocal projection of model spot.
+(`>` or `@`) outputs are unsupported. Historical EQ, FX, Libor and term-rate
+observations need no model index. Several historical equities, delivery
+identities and FX directions can coexist with one future ordinary EQ.
+Historical inverse-FX lookup does not supply a reciprocal model projection.
 
 Zero-argument `SPOT()` retains the existing future-only legacy tree, compiled,
 and AAD paths and defaults. In model-aware preparation,
@@ -703,7 +763,7 @@ at the fixing sample. A known fixing of 80 paid at time `T` under a constant
 rate `r` contributes `80 * exp(-r*T)`. Even with no future FIX, future events
 retain their timeline and numeraire requests.
 
-`PAYS expr ON <date>` delays settlement past the event: preparation requests
+When a [payment date or lag](#payment-lag) delays settlement, preparation requests
 the discount factor `P(t_event, t_payment)` as an extra maturity in the paying
 event's `SampleDef_::discountMats_`, the model fills `Sample_::discounts_`
 (BS and correlated BS from their flat rate, GSR and hybrid rate components
@@ -728,8 +788,7 @@ discount risk through March 31 and no exposure to a fresh spot forecast.
 Historical replay preserves derivatives with respect to script constants.
 Models without discount-factor support fail
 preparation with `UnsupportedDelayedPayment` (GSR-SLV rate components and
-legacy unprepared products). There is no payment-calendar adjustment,
-business-day rolling, or currency conversion on the payment date.
+legacy unprepared products). A payment lag does not convert currencies.
 
 Model-aware exact and fuzzy preparation retain future branches in the AST and
 compiled streams, skipping domain analysis and constant-condition pruning.
@@ -834,7 +893,7 @@ and payment numeraires as the double entry. The data overload enables AAD
 automatically; `simulation.smooth_` selects the default future-condition width
 and `simulation.compiled_` selects tree or compiled execution. Each call
 prepares a fresh product and historical plan from the supplied inputs.
-Historical EQ, FX, and Libor values remain passive, while model observations and script
+Historical fixing values remain passive, while model observations and script
 constant variables participate in differentiation.
 
 To simulate a retained `PreparedScript_`, prepare it with a double model and
@@ -1321,9 +1380,8 @@ This is the parallel structure described in
 
 ### Value-Only vs AAD Evaluation
 
-The `double` instantiation walks the AST with an `Evaluator_<double>` (or, in
-compiled mode, an `EvalState_<double>` over the pre-compiled node/const
-streams) and accumulates the payoff slot across paths. The
+The `double` instantiation accumulates the payoff slot across paths in both
+tree-walk and compiled modes. When using the general tape evaluator, the
 `AAD::Number_` instantiation additionally:
 
 1. Activates the worker's tape and registers model parameters, constant
@@ -1350,17 +1408,33 @@ labelled by model parameter and constant variable.
 
 Legacy and model-aware prepared scripts have two execution modes. The tree-walk
 mode evaluates the preprocessed AST directly with `Evaluator_<double>` for value-only paths and
-`FuzzyEvaluator_<AAD::Number_>` for AAD paths. The compiled mode first lowers
-the same AST into flat per-event streams and then evaluates those streams with
-`EvalState_<T>`.
+`FuzzyEvaluator_<AAD::Number_>` for AAD paths. Compiled mode lowers the same
+AST into flat per-event streams. DAL can interpret these streams with
+`EvalState_<T>` or compile eligible requests to native code.
 
 `compiled` selects the evaluator implementation. It does not change prefetch,
 model capabilities, today policy, error semantics, or cashflow rules. The default is
 `compiled = true` for both `MCSimulation<double>` and
-`MCSimulation<AAD::Number_>`. An unset flag also selects the stream evaluator.
+`MCSimulation<AAD::Number_>`. An unset flag also selects compiled execution.
 Callers can pass `compiled = false` to select tree-walk evaluation. Both modes
 are required to produce the same payoff and risk numbers, aside from normal
 floating-point association noise.
+
+For scalar `double` pricing, the [forward-only JIT](aad/engines.md#execution-and-limits)
+can compile both branches of a hard `IF` and select each appended value per
+path. This requires both branches to append the same number of entries to
+each vector. If any vector's counts differ or the graph exceeds its slot
+limit, DAL evaluates the entire request with `EvalState_<double>`.
+
+The forward-only JIT can compare the model's log spot directly when a hard
+condition reduces to `SPOT() > K` or `SPOT() >= K`. The left operand must be
+the first asset's current spot, computed by exponentiating its log spot.
+`K` must be a fixed literal or a script constant variable whose value is
+a positive normal `double`. The JIT checks where the rounded spot price
+crosses `K`. If it cannot verify that boundary, or if a loop reads `K` from
+per-step data, the JIT keeps the original comparison and evaluates the spot
+exponential per lane. Tests such as `SPOT() = K` and `EXP(x ^ p) < K` also
+retain scalar rounding within the JIT.
 
 Choose the evaluator using complete requests representative of the product,
 path count, model, and double/AAD mode. Include preparation when measuring cold

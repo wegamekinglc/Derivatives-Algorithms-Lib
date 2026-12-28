@@ -20,9 +20,10 @@ or first-order mode.
 Hard LSMC trains the continuation coefficients once at the base point. Replay
 keeps the coefficients, normalization and basis fixed, and differentiates the
 model, live features, continuation prediction, payoffs and numeraires on the
-same simulated paths. PV, first derivatives and the selected `d2_*` values
-describe the same C² replay price. First-order-only Frozen requests retain their
-own smoothing convention.
+same simulated paths. PV, first derivatives, selected diagonal risks and
+optional [cross derivatives](monte-carlo-second-order.md) describe the same
+C² replay price. First-order-only Frozen requests retain their own smoothing
+convention.
 
 For width $w$, the positive part joins zero to $x$ over $0<x<w$ using
 $w(6t^3-8t^4+3t^5)$ with $t=x/w$. This preserves the zero-payoff branch.
@@ -34,9 +35,11 @@ event's payments and discounted continuation. Payments at earlier events are ret
 `lsmcSecondOrderRecordingCapacityBudgetBytes_` in C++ and
 `lsmc_second_order_recording_capacity_budget_bytes` in Python optionally cap
 the tape capacity and cleanup reserve for each replay batch per worker.
-Each batch contains at most 64 paths, independent of thread count and direction.
-An absent cap leaves that batch bound in effect. A cap of zero
-is enforced. The training memory budget is separate.
+An explicit cap, including zero, selects tape replay. Each tape batch
+contains at most 64 paths, independent of thread count and direction.
+With no cap, eligible policies use the whole-path JIT with the same
+exercise smoothing and frozen coefficients. The training memory budget
+is separate.
 
 The prepared C++ live-exercise entry uses the preparation's execution snapshot
 for admission, risk axis order and replay budget. Supply matching execution

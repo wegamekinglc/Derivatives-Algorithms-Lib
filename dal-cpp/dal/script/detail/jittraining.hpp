@@ -12,6 +12,10 @@
 #include <dal/script/visitor/evalstate.hpp>
 
 namespace Dal::Script::Detail {
+    inline uint64_t LsmcScrambleKey(bool pricing, int seed, size_t replicate = 0) {
+        return (static_cast<uint64_t>(pricing) << 63) | (static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(replicate);
+    }
+
     struct JitLsmcTrainingRequest_ {
         const PreparedScript_& prepared_;
         const AAD::Model_<double>& model_;
@@ -45,6 +49,27 @@ namespace Dal::Script::Detail {
         double* value_;
     };
 
+    struct JitLsmcHardReplayRequest_ {
+        const PreparedScript_& prepared_;
+        const AAD::Model_<double>& model_;
+        const ModelData_* modelData_;
+        const ScriptCompiled_* compiled_;
+        const Vector_<size_t>& eventToExercise_;
+        const Vector_<ExerciseRegression_>& regressions_;
+        bool anyConditional_;
+        const BatchPlan_& batchPlan_;
+        size_t pricingOffset_;
+        std::optional<uint64_t> scrambleKey_;
+        double* sumOut_;
+        double* sumSqOut_;
+        Vector_<size_t>* exerciseCountsOut_;
+        AadExecution_* execution_ = nullptr;
+        size_t replicates_ = 1;
+        std::optional<int> pricingSeed_;
+        Vector_<double>* replicateMeansOut_ = nullptr;
+    };
+
     bool TryJitLsmcTraining(const JitLsmcTrainingRequest_& request);
     bool TryJitLsmcValue(const JitLsmcValueRequest_& request);
+    bool TryJitLsmcHardReplay(const JitLsmcHardReplayRequest_& request);
 } // namespace Dal::Script::Detail

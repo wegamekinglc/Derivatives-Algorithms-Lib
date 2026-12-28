@@ -1,13 +1,17 @@
 #include <dal/platform/platform.hpp>
 
 #include <cmath>
-#include <iomanip>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/overnightfuture.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/storage/json.hpp>
+
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -44,7 +48,7 @@ namespace {
         return delta;
     }
 
-    void Show(const OvernightFutureSpec_& s) {
+    void Show(const OvernightFutureSpec_& s, Examples::Table_* table, std::vector<Examples::PerfRow_>* perf) {
         const auto definition = MakeCurveDefinition("forecast", "USD", CurveParameterization_::Value_::PIECEWISE_CONSTANT_FWD,
                                                     LogDfScheme_::Value_::LOG_LINEAR, {END}, SECOND, DayBasis_("ACT_365F"));
         const auto curve = BuildDiscountCurveT<double>(definition, {.04});
@@ -62,22 +66,27 @@ namespace {
         const double last = (accrued - .036 * 4. / 360.) / (compound ? 1. + .036 * 4. / 360. : 1.);
         const double recovered = 365. * std::log1p(last);
         REQUIRE(std::abs(recovered - .04) < 1.e-10, "Failed to recover the forward from price points");
-        const double delta = ScriptRisk(script, definition);
+        const auto [delta, deltaMs] = Examples::TimedMedian([&] { return ScriptRisk(script, definition); }, 1, 5);
         const auto bump = [&](double f) { return future.Evaluate(*BuildDiscountCurveT<double>(definition, {f})).margin_; };
         REQUIRE(std::abs(delta - 5. * (bump(.04001) - bump(.03999))) < 1.e-6, "AAD margin sensitivity mismatch");
         const PreparedOvernightFuture_ settled(s, LAST_RELEASE, history);
         const auto finalValue = settled.Evaluate(*curve);
         REQUIRE(std::abs(PreparedOvernightFutureScript_(settled, *restored).Evaluate(*curve, true).margin_ - finalValue.margin_) < 1.e-6,
                 "Settlement mismatch");
-        std::cout << s.method_.String() << "   projected " << value.price_ << " points   recovered " << 100. * recovered << "%   delta " << delta
-                  << " USD/bp\n"
-                  << "  settlement " << finalValue.price_ << " points   margin " << finalValue.margin_ << " USD\n";
+        table->AddRow({s.method_.String(), Examples::FmtFixed(value.price_, 6), Examples::FmtFixed(100. * recovered, 6),
+                       Examples::FmtFixed(delta, 6), Examples::FmtFixed(finalValue.price_, 6), Examples::FmtFixed(finalValue.margin_, 6)});
+        perf->push_back({std::string(s.method_.String()) + " script AAD delta", AAD::CurrentEngine().c_str(), "1 node", deltaMs, "median of 5"});
     }
 } // namespace
 
 int main() {
     RegisterAll_::Init();
-    std::cout << std::fixed << std::setprecision(6);
-    Show(Contract(OvernightFutureMethod_("Arithmetic")));
-    Show(Contract(OvernightFutureMethod_("Compound")));
+    Examples::Table_ table("Overnight future projection, AAD delta, and settlement",
+                           {Examples::LeftCol("Method", 10), Examples::RightCol("Projected", 10), Examples::RightCol("Fwd (%)", 10),
+                            Examples::RightCol("Delta (USD/bp)", 14), Examples::RightCol("Settlement", 10), Examples::RightCol("Margin (USD)", 12)});
+    std::vector<Examples::PerfRow_> perf;
+    Show(Contract(OvernightFutureMethod_("Arithmetic")), &table, &perf);
+    Show(Contract(OvernightFutureMethod_("Compound")), &table, &perf);
+    table.Print();
+    Examples::PrintPerformanceTable(perf);
 }

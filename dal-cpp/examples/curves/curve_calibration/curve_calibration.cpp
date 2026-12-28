@@ -14,9 +14,8 @@
 #include <dal/time/date.hpp>
 #include <dal/time/holidays.hpp>
 #include <dal/time/schedules.hpp>
-#include <dal/utilities/timer.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -225,24 +224,16 @@ namespace {
     void PrintStageDiagnostics(const CurveCalibrationDiagnostics_& diagnostics,
                                const Vector_<String_>& names,
                                double elapsedMs) {
-        std::cout << "\n" << std::string(70, '=') << '\n'
-                  << "  " << diagnostics.curveName_ << " calibration residuals"
-                  << "  (elapsed: " << int(elapsedMs) << " ms)\n"
-                  << std::string(70, '=') << "\n\n";
-        const Vector_<int> w = {26, 12, 12, 20};
-        std::cout << std::left  << std::setw(w[0]) << "Instrument"
-                  << std::right << std::setw(w[1]) << "Market(%)"
-                  << std::setw(w[2]) << "Model(%)"
-                  << std::setw(w[3]) << "Error(bp)" << '\n';
-        std::cout << std::string(70, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
+        Examples::Table_ table(std::string(diagnostics.curveName_.c_str()) + " calibration residuals  (" + Examples::FmtMs(elapsedMs) + " ms)",
+                               {Examples::LeftCol("Instrument", 22), Examples::RightCol("Market(%)", 10), Examples::RightCol("Model(%)", 10),
+                                Examples::RightCol("Error(bp)", 14)});
         for (int i = 0; i < static_cast<int>(diagnostics.instrumentNames_.size()); ++i) {
-            std::cout << std::left << std::setw(w[0])
-                      << (static_cast<size_t>(i) < names.size() ? names[i].c_str() : diagnostics.instrumentNames_[i].c_str()) << std::right
-                      << std::setw(w[1]) << diagnostics.marketRates_[i] * 100.0 << std::setw(w[2]) << diagnostics.modelRates_[i] * 100.0
-                      << std::setw(w[3]) << ExampleFloat(diagnostics.residuals_[i] * 10000.0, 6) << '\n';
+            table.AddRow({static_cast<size_t>(i) < names.size() ? names[i].c_str() : diagnostics.instrumentNames_[i].c_str(),
+                          Examples::FmtFixed(diagnostics.marketRates_[i] * 100.0, 6),
+                          Examples::FmtFixed(diagnostics.modelRates_[i] * 100.0, 6),
+                          ExampleFloat(diagnostics.residuals_[i] * 10000.0, 6)});
         }
-        std::cout << std::string(70, '-') << "\n\n";
+        table.Print();
     }
 
     void PrintMultiCurveExample(const Date_& today, const Ccy_& ccy) {
@@ -425,21 +416,17 @@ namespace {
                   << totalInstruments << " instruments)\n"
                   << std::string(70, '=') << "\n";
 
-        Timer_ timer;
-        timer.Reset();
-        const auto result = CalibrateMultiCurve(multiCurveSpec);
-        const auto totalMs = timer.Elapsed<milliseconds>();
-        const double perStageMs = static_cast<double>(totalMs) / 2.0;
+        const auto [result, totalMs] = Examples::TimedMedian([&] { return CalibrateMultiCurve(multiCurveSpec); }, 1, 3);
+        const double perStageMs = totalMs / 2.0;
         const CurveBlock_ calibratedCurve("usd_example", ccyName, result.discountCurves_, result.forwardCurves_, libor3m.dayBasis_);
 
         PrintStageDiagnostics(result.diagnostics_[0], oisNames,   perStageMs);
         PrintStageDiagnostics(result.diagnostics_[1], liborNames, perStageMs);
 
-        std::cout << "  Total calibration elapsed: " << int(totalMs) << " ms\n\n";
-
         const auto fraRate = fra3x6->Precompute(Handle_<YieldCurve_>());
-        std::cout << std::fixed << std::setprecision(6);
-        std::cout << "  Forward 3x6 FRA repriced on calibrated bundle: " << (*fraRate)(calibratedCurve) * 100.0 << "%\n";
+        std::cout << "\nForward 3x6 FRA repriced on calibrated bundle: " << Examples::FmtFixed((*fraRate)(calibratedCurve) * 100.0, 6) << "%\n";
+        Examples::PrintPerformanceTable({{"Sequential multi-curve calibration", "Native C++",
+                                          std::to_string(totalInstruments) + " instruments (2 stages)", totalMs, "median of 3"}});
     }
 } // namespace
 

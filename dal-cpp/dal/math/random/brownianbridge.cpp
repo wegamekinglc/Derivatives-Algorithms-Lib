@@ -86,52 +86,56 @@ namespace Dal {
         (*deviates)[0] /= sqrtdt_[0];
     }
 
-    void BrownianBridgeTransform_::ApplyBridgeStep(int i, const double* src, double* dst) const {
+    template <size_t LANES_> void BrownianBridgeTransform_::ApplyBridgeStep(int i, const double* src, double* dst) const {
         const int j = leftIndex_[i];
         const int k = rightIndex_[i];
         const int l = bridgeIndex_[i];
         const double rw = rightWeight_[i];
         const double sd = stdDev_[i];
-        double* const out = dst + static_cast<size_t>(l) * 4;
-        const double* const right = dst + static_cast<size_t>(k) * 4;
-        const double* const in = src + static_cast<size_t>(i) * 4;
+        double* const out = dst + static_cast<size_t>(l) * LANES_;
+        const double* const right = dst + static_cast<size_t>(k) * LANES_;
+        const double* const in = src + static_cast<size_t>(i) * LANES_;
         if (j != 0) {
             const double lw = leftWeight_[i];
-            const double* const left = dst + static_cast<size_t>(j - 1) * 4;
-            for (size_t lane = 0; lane < 4; ++lane)
+            const double* const left = dst + static_cast<size_t>(j - 1) * LANES_;
+            for (size_t lane = 0; lane < LANES_; ++lane)
                 out[lane] = lw * left[lane] + rw * right[lane] + sd * in[lane];
         } else {
-            for (size_t lane = 0; lane < 4; ++lane)
+            for (size_t lane = 0; lane < LANES_; ++lane)
                 out[lane] = rw * right[lane] + sd * in[lane];
         }
     }
 
-    void BrownianBridgeTransform_::ApplyDifferences(double* dst) const {
+    template <size_t LANES_> void BrownianBridgeTransform_::ApplyDifferences(double* dst) const {
         if (unitStep_) {
             for (size_t i = ndim_ - 1; i >= 1; --i)
-                for (size_t lane = 0; lane < 4; ++lane)
-                    dst[i * 4 + lane] -= dst[(i - 1) * 4 + lane];
+                for (size_t lane = 0; lane < LANES_; ++lane)
+                    dst[i * LANES_ + lane] -= dst[(i - 1) * LANES_ + lane];
             return;
         }
         for (size_t i = ndim_ - 1; i >= 1; --i) {
             const double scale = sqrtdt_[i];
-            for (size_t lane = 0; lane < 4; ++lane)
-                dst[i * 4 + lane] = (dst[i * 4 + lane] - dst[(i - 1) * 4 + lane]) / scale;
+            for (size_t lane = 0; lane < LANES_; ++lane)
+                dst[i * LANES_ + lane] = (dst[i * LANES_ + lane] - dst[(i - 1) * LANES_ + lane]) / scale;
         }
         const double scale0 = sqrtdt_[0];
-        for (size_t lane = 0; lane < 4; ++lane)
+        for (size_t lane = 0; lane < LANES_; ++lane)
             dst[lane] /= scale0;
     }
 
-    void BrownianBridgeTransform_::ApplyPack(const double* src, double* dst) const {
+    template <size_t LANES_> void BrownianBridgeTransform_::ApplyPackImpl(const double* src, double* dst) const {
         const double sd0 = stdDev_[0];
-        double* const last = dst + (ndim_ - 1) * 4;
-        for (size_t lane = 0; lane < 4; ++lane)
+        double* const last = dst + (ndim_ - 1) * LANES_;
+        for (size_t lane = 0; lane < LANES_; ++lane)
             last[lane] = sd0 * src[lane];
         for (int i = 1; i < static_cast<int>(ndim_); ++i)
-            ApplyBridgeStep(i, src, dst);
-        ApplyDifferences(dst);
+            ApplyBridgeStep<LANES_>(i, src, dst);
+        ApplyDifferences<LANES_>(dst);
     }
+
+    void BrownianBridgeTransform_::ApplyPack(const double* src, double* dst) const { ApplyPackImpl<4>(src, dst); }
+
+    void BrownianBridgeTransform_::ApplyPack8(const double* src, double* dst) const { ApplyPackImpl<8>(src, dst); }
 
     BrownianBridge_::BrownianBridge_(std::unique_ptr<Random_>&& rsg) : rsg_(std::move(rsg)), transform_(rsg_->NDim()), innerDeviates_(rsg_->NDim()) {}
 
@@ -160,6 +164,20 @@ namespace Dal {
         return true;
     }
 
+    bool BrownianBridge_::FillNormalPacks8(double* dst, size_t nPacks) {
+        if (nPacks == 0)
+            return false;
+        const size_t dim = NDim();
+        const size_t total = nPacks * dim * 8;
+        if (innerPacks_.size() < total)
+            innerPacks_.resize(total);
+        if (!rsg_->FillNormalPacks8(innerPacks_.data(), nPacks))
+            return false;
+        for (size_t pack = 0; pack < nPacks; ++pack)
+            transform_.ApplyPack8(innerPacks_.data() + pack * dim * 8, dst + pack * dim * 8);
+        return true;
+    }
+
     FactorBrownianBridge_::FactorBrownianBridge_(std::unique_ptr<Random_>&& rsg, size_t nFactors)
         : rsg_(std::move(rsg)), nFactors_(nFactors), transform_(FactorSteps(rsg_, nFactors_)), innerDeviates_(rsg_->NDim()),
           factorInput_(transform_.NDim()), factorOutput_(transform_.NDim()) {}
@@ -183,14 +201,17 @@ namespace Dal {
         }
     }
 
-    void FactorBrownianBridge_::TransformFactorPack(const double* src, double* dst) {
+    template <size_t LANES_> void FactorBrownianBridge_::TransformFactorPack(const double* src, double* dst) {
         const size_t nSteps = transform_.NDim();
         for (size_t factor = 0; factor < nFactors_; ++factor) {
-            transform_.ApplyPack(src + factor * nSteps * 4, factorOutPacks_.data());
+            if constexpr (LANES_ == 8)
+                transform_.ApplyPack8(src + factor * nSteps * LANES_, factorOutPacks_.data());
+            else
+                transform_.ApplyPack(src + factor * nSteps * LANES_, factorOutPacks_.data());
             for (size_t step = 0; step < nSteps; ++step) {
-                const double* const from = factorOutPacks_.data() + step * 4;
-                double* const to = dst + (step * nFactors_ + factor) * 4;
-                for (size_t lane = 0; lane < 4; ++lane)
+                const double* const from = factorOutPacks_.data() + step * LANES_;
+                double* const to = dst + (step * nFactors_ + factor) * LANES_;
+                for (size_t lane = 0; lane < LANES_; ++lane)
                     to[lane] = from[lane];
             }
         }
@@ -209,7 +230,24 @@ namespace Dal {
         if (!rsg_->FillNormalPacks(innerPacks_.data(), nPacks))
             return false;
         for (size_t pack = 0; pack < nPacks; ++pack)
-            TransformFactorPack(innerPacks_.data() + pack * nDim * 4, dst + pack * nDim * 4);
+            TransformFactorPack<4>(innerPacks_.data() + pack * nDim * 4, dst + pack * nDim * 4);
+        return true;
+    }
+
+    bool FactorBrownianBridge_::FillNormalPacks8(double* dst, size_t nPacks) {
+        if (nPacks == 0)
+            return false;
+        const size_t nDim = NDim();
+        const size_t nSteps = transform_.NDim();
+        const size_t total = nPacks * nDim * 8;
+        if (innerPacks_.size() < total)
+            innerPacks_.resize(total);
+        if (factorOutPacks_.size() < nSteps * 8)
+            factorOutPacks_.resize(nSteps * 8);
+        if (!rsg_->FillNormalPacks8(innerPacks_.data(), nPacks))
+            return false;
+        for (size_t pack = 0; pack < nPacks; ++pack)
+            TransformFactorPack<8>(innerPacks_.data() + pack * nDim * 8, dst + pack * nDim * 8);
         return true;
     }
 } // namespace Dal

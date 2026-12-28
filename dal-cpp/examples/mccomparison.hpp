@@ -5,24 +5,29 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
-#include <sstream>
 #include <string>
+#include <vector>
 
+#include <dal/math/aad/engine.hpp>
 #include <dal/script/simulation.hpp>
 
-#include "floatformat.hpp"
+#include "exampletable.hpp"
 
 namespace Dal::Examples {
+    inline std::string EngineLabel(const Script::AadExecution_& aad) {
+        return !aad.engine_.empty() ? std::string(aad.engine_.c_str()) : std::string(AAD::CurrentEngine().c_str());
+    }
+
     inline bool WholePath(const Script::AadExecution_& aad) {
         return aad.engine_ == "JIT" && aad.codeBytes_ > 0 && aad.fallback_.empty();
     }
 
     inline std::string Execution(const Script::AadExecution_& aad) {
         if (WholePath(aad))
-            return "whole-path JIT (" + std::to_string(aad.codeBytes_) + " bytes)";
+            return "whole-path JIT (" + std::to_string(aad.codeBytes_) + " B)";
         std::string result = aad.engine_.empty() ? "unreported" : std::string(aad.engine_.c_str()) + " reverse";
         if (!aad.fallback_.empty())
-            result += ", fallback: " + std::string(aad.fallback_.c_str());
+            result += " [fallback: " + std::string(aad.fallback_.c_str()) + "]";
         return result;
     }
 
@@ -44,20 +49,22 @@ namespace Dal::Examples {
                 "Execution changed during timing");
     }
 
-    inline std::string TimingSummary(const Script::AadExecution_& aad, double referenceMs, double candidateMs) {
-        std::ostringstream out;
-        out << "median AADET ms=" << ExampleFloat(referenceMs, 4) << " JIT request ms=" << ExampleFloat(candidateMs, 4) << " | " << Execution(aad);
-        if (WholePath(aad) && candidateMs > 0.0)
-            out << " AADET/JIT=" << ExampleFloat(referenceMs / candidateMs, 2) << "x";
-        return out.str();
-    }
+    struct FirstOrderComparison_ {
+        std::string label_;
+        size_t paths_ = 0;
+        double pv_ = 0.0;
+        double maxRiskDiff_ = 0.0;
+        double aadetMs_ = 0.0;
+        double jitMs_ = 0.0;
+        Script::SimResults_ result_;
+    };
 
-    inline Script::SimResults_ CompareFirstOrder(const String_& label,
-                                                 const Script::ScriptProductData_& product,
-                                                 const Handle_<ModelData_>& model,
-                                                 size_t paths,
-                                                 const Script::ScriptValuationSettings_& valuation = {},
-                                                 Script::MonteCarloSettings_ simulation = {}) {
+    inline FirstOrderComparison_ MeasureFirstOrder(const String_& label,
+                                                   const Script::ScriptProductData_& product,
+                                                   const Handle_<ModelData_>& model,
+                                                   size_t paths,
+                                                   const Script::ScriptValuationSettings_& valuation = {},
+                                                   Script::MonteCarloSettings_ simulation = {}) {
         REQUIRE(simulation.secondOrderInputs_.empty(), "Run selected curvature separately");
         simulation.enableAad_ = true;
         simulation.compiled_ = true;
@@ -84,12 +91,39 @@ namespace Dal::Examples {
         }
         const auto median = [](auto samples) {
             std::sort(samples.begin(), samples.end());
-            return (samples[1] + samples[2]) / 2.0;
+            return 0.5 * (samples[1] + samples[2]);
         };
-        std::ostringstream out;
-        out << label << " | first order, paths=" << paths << " PV=" << ExampleFloat(candidate.aggregated_ / paths, 9)
-            << " max risk diff=" << maxRiskDiff << " | " << TimingSummary(candidate.aad_, median(aadet), median(jit));
-        std::cout << out.str() << '\n';
-        return candidate;
+        return {std::string(label.c_str()),
+                paths,
+                candidate.aggregated_ / static_cast<double>(paths),
+                maxRiskDiff,
+                median(aadet),
+                median(jit),
+                candidate};
+    }
+
+    inline void PrintFirstOrderComparisonTable(const std::vector<FirstOrderComparison_>& rows,
+                                               const std::string& title = "First-order Monte Carlo AAD performance (JIT vs AADET)",
+                                               std::ostream& out = std::cout) {
+        Table_ table(title, {LeftCol("Contract", 18), RightCol("Paths", 8), RightCol("PV", 14), RightCol("Max diff", 11),
+                             RightCol("AADET (ms)", 11), RightCol("JIT (ms)", 11), RightCol("AADET/JIT", 10), LeftCol("Execution", 24)});
+        for (const auto& row : rows) {
+            const std::string speedup =
+                WholePath(row.result_.aad_) && row.jitMs_ > 0.0 ? FmtSpeedup(row.aadetMs_ / row.jitMs_) : std::string("-");
+            table.AddRow({row.label_, std::to_string(row.paths_), ExampleFloat(row.pv_, 8), FmtSci(row.maxRiskDiff_, 2),
+                          FmtMs(row.aadetMs_), FmtMs(row.jitMs_), speedup, Execution(row.result_.aad_)});
+        }
+        table.Print(out);
+    }
+
+    inline Script::SimResults_ CompareFirstOrder(const String_& label,
+                                                 const Script::ScriptProductData_& product,
+                                                 const Handle_<ModelData_>& model,
+                                                 size_t paths,
+                                                 const Script::ScriptValuationSettings_& valuation = {},
+                                                 Script::MonteCarloSettings_ simulation = {}) {
+        const auto row = MeasureFirstOrder(label, product, model, paths, valuation, simulation);
+        PrintFirstOrderComparisonTable({row});
+        return row.result_;
     }
 } // namespace Dal::Examples

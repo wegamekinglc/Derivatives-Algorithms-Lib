@@ -40,6 +40,12 @@ TEST(ScriptAmericanCashflowRiskTest, TestFrozenSwaptionReplaysCouponCurvature) {
     ASSERT_NEAR(risk["K"], 2.0 * fixed * discount, 1e-12);
     ASSERT_NEAR(risk.SecondOrder("K"), 2.0 * discount, 1e-12);
 
+    simulation.fullHessian_ = true;
+    const auto cross = MCSimulation<AAD::Number_>(option, model, paths, valuation, simulation);
+    ASSERT_NEAR(cross.Hessian("K", "K"), risk.SecondOrder("K"), 1e-12);
+    ASSERT_NEAR(cross.Hessian("K", "logdf:OIS:2028-10-01"), risk["K"], 1e-10);
+    ASSERT_NEAR(cross.Hessian("logdf:OIS:2028-10-01", "K"), risk["K"], 1e-10);
+    simulation.fullHessian_ = false;
     simulation.secondOrderInputs_.clear();
     const auto first = MCSimulation<AAD::Number_>(option, model, paths, valuation, simulation);
     ASSERT_NEAR(first.aggregated_, risk.aggregated_, 1e-12);
@@ -323,4 +329,39 @@ TEST(ScriptAmericanCashflowRiskTest, TestUnequalThreeBucketFrozenRiskMatchesSame
         const auto model = CreateModel<double>(data);
         ASSERT_NO_FATAL_FAILURE(CheckFixedExerciseSlopeBumps(model.get(), timeline, definitions, simulation, frozen, training, paths, bump, false));
     }
+}
+
+TEST(ScriptAmericanCashflowRiskTest, TestJitAmcSecondOrderMatchesAadetAcrossFullHessianAndRqmc) {
+    const Date_ valuationDate(2026, 10, 1), ex1(2027, 10, 1), ex2(2028, 10, 1), pay1(2028, 10, 1), pay2(2029, 10, 1), end(2030, 10, 1);
+    const Handle_<GSRCurveData_> curve(
+        new GSRCurveData_("curve", valuationDate, "USD", {valuationDate, pay1, pay2, end}, {0.0, -0.04, -0.09, -0.14}, {}, Matrix_<>(0, 0)));
+    const Handle_<GSRVolData_> volatility(new GSRVolData_("volatility", {valuationDate}, {0.012}, {valuationDate}, {1.0}));
+    const Handle_<ModelData_> model(new GSRModelData_("gsr", curve, volatility));
+    const ScriptProductData_ option("amc-jit-so",
+                                    {Cell_("K"), Cell_("STREAM S1"), Cell_("STREAM S2"), Cell_(ex1), Cell_(ex2), Cell_(pay1), Cell_(pay2)},
+                                    {"0.03", "USD", "USD", "EXERCISE INTO S1", "EXERCISE INTO S2",
+                                     "S1 PAYS 1.0 - (1.0 + K) * FIX(IR[USD,DF,2030-10-01])",
+                                     "S2 PAYS 0.8 + K * K - 0.5 * FIX(IR[USD,DF,2030-10-01])"});
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = valuationDate;
+    MonteCarloSettings_ sim;
+    sim.smooth_ = 0.005;
+    sim.lsmcTrainingPaths_ = 256;
+    sim.lsmcRqmcReplicates_ = 2;
+    sim.lsmcTrainingSeed_ = 11;
+    sim.lsmcPricingSeed_ = 19;
+    sim.secondOrderInputs_ = {"K", "logdf:OIS:2029-10-01"};
+    sim.fullHessian_ = true;
+
+    sim.aadEngine_ = "AADET";
+    const auto aadet = MCSimulation<AAD::Number_>(option, model, 257, valuation, sim);
+    sim.aadEngine_ = "JIT";
+    const auto jit = MCSimulation<AAD::Number_>(option, model, 257, valuation, sim);
+    if (AAD::JitAvailable())
+        ASSERT_TRUE(jit.aad_.WholePath()) << jit.aad_.fallback_.c_str();
+    ASSERT_NEAR(jit.aggregated_, aadet.aggregated_, 1e-10);
+    for (size_t i = 0; i < aadet.risks_.size(); ++i)
+        ASSERT_NEAR(jit.risks_[i], aadet.risks_[i], 1e-9 * (1.0 + std::abs(aadet.risks_[i])));
+    for (size_t i = 0; i < aadet.secondOrderRisks_.size(); ++i)
+        ASSERT_NEAR(jit.secondOrderRisks_[i], aadet.secondOrderRisks_[i], 1e-8 * (1.0 + std::abs(aadet.secondOrderRisks_[i])));
 }

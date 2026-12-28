@@ -91,6 +91,7 @@ namespace Dal {
         template class DiscountPWC_<AAD::Number_>;
         template class DiscountPWC_<AAD::Number_, DiscountCurve_<AAD::Number_>>;
         template class DiscountPWC_<AAD::Jit::RecordNumber_>;
+        template class DiscountPWC_<AAD::Jit::RecordNumber_, DiscountCurve_<AAD::Jit::RecordNumber_>>;
     } // namespace Tape
 
     std::unique_ptr<DiscountCurve_> NewDiscountPWC(const String_& name,

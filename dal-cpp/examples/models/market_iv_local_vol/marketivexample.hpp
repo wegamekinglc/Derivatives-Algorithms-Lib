@@ -1,13 +1,14 @@
 #pragma once
 
 #include <cmath>
-#include <iomanip>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include <dal/model/marketivlocalvol.hpp>
 #include <dal/script/event.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 namespace Dal::MarketIvExample {
     inline Date_ Today() { return {2026, 11, 16}; }
@@ -59,36 +60,47 @@ namespace Dal::MarketIvExample {
     inline Script::ScriptProductData_ Product(const String_& name, const String_& event) { return {name, {Cell_(Today().AddDays(365))}, {event}}; }
 
     template <class Price_, class Inspect_>
-    void Run(const MarketIvFitResult_& fit, const Handle_<MarketIvLocalVolModelData_>& model, Price_ price, Inspect_ inspect) {
-        std::cout << "Calibration (decimal IV)\n"
-                  << std::left << std::setw(12) << "Quote" << std::setw(16) << "Market" << std::setw(16) << "Fitted" << "Residual\n"
-                  << std::string(60, '-') << '\n';
+    void Run(const MarketIvFitResult_& fit,
+             const Handle_<MarketIvLocalVolModelData_>& model,
+             Price_ price,
+             Inspect_ inspect,
+             double setupMs = 0.0) {
+        Examples::Table_ calTable("Market IV calibration (decimal IV)",
+                                  {Examples::LeftCol("Quote", 10), Examples::RightCol("Market", 14), Examples::RightCol("Fitted", 14),
+                                   Examples::RightCol("Residual", 14)});
         for (size_t i = 0; i < fit.Quotes().size(); ++i) {
             const auto& row = fit.Quotes()[i];
-            std::cout << std::setw(12) << fit.Request().quotes_[i].id_ << std::setw(16) << ExampleFloat(fit.Request().quotes_[i].mid_)
-                      << std::setw(16) << ExampleFloat(*row.nativeFitted_) << ExampleFloat(*row.nativeResidual_) << '\n';
+            calTable.AddRow({fit.Request().quotes_[i].id_.c_str(), ExampleFloat(fit.Request().quotes_[i].mid_, 6),
+                             ExampleFloat(*row.nativeFitted_, 6), ExampleFloat(*row.nativeResidual_, 6)});
         }
+        calTable.Print(std::cout, true);
         std::cout << "Fit status=" << fit.Status() << " rho=" << ExampleFloat(fit.Snapshot().Rho()) << " eta=" << ExampleFloat(fit.Snapshot().Eta())
-                  << " certified=" << fit.Snapshot().Certificate().certified_ << '\n';
-        std::cout << "source=" << model->SourceIdentity() << "\nmodel=" << model->ModelIdentity() << '\n';
-        std::cout << "Valuation (USD, 16384 paths; smoke tolerances)\n"
-                  << std::setw(16) << "Product" << std::setw(18) << "Method" << std::setw(16) << "PV" << "Reference / error\n"
-                  << std::string(74, '-') << '\n';
+                  << " certified=" << fit.Snapshot().Certificate().certified_ << '\n'
+                  << "source=" << model->SourceIdentity() << "\nmodel=" << model->ModelIdentity() << '\n';
+
         const auto call = Product("call", "pay PAYS MAX(FIX(EQ[A]) - 100, 0)");
-        const double callPv = price(call);
+        const auto [callPv, callMs] = Examples::TimedMedian([&] { return price(call); }, 1, 3);
         const double reference = *EvaluateMarketIvSurface(fit.Snapshot(), {100., 1.}).CallPrice();
         REQUIRE(std::isfinite(callPv) && callPv > 0. && std::fabs(callPv - reference) < .5, "Call smoke check failed");
-        std::cout << std::setw(16) << "Call" << std::setw(18) << "Local-vol MC" << std::setw(16) << ExampleFloat(callPv) << ExampleFloat(reference)
-                  << " / " << ExampleFloat(callPv - reference) << '\n';
-        const double forwardPv = price(Product("forward", "pay PAYS FIX(EQ[A])"));
+
+        const auto [forwardPv, fwdMs] = Examples::TimedMedian([&] { return price(Product("forward", "pay PAYS FIX(EQ[A])")); }, 1, 3);
         const double expectedForward = 100. * std::exp(.03) * std::exp(-.025);
         REQUIRE(std::fabs(forwardPv - expectedForward) < .8, "Forward smoke check failed");
-        std::cout << std::setw(16) << "Forward claim" << std::setw(18) << "Local-vol MC" << std::setw(16) << ExampleFloat(forwardPv)
-                  << ExampleFloat(expectedForward) << " / " << ExampleFloat(forwardPv - expectedForward) << '\n';
-        const double df = price(Product("df", "pay PAYS 1"));
+
+        const auto [df, dfMs] = Examples::TimedMedian([&] { return price(Product("df", "pay PAYS 1")); }, 1, 3);
         REQUIRE(std::fabs(df - std::exp(-.025)) < 2e-12, "DF check failed");
-        std::cout << std::setw(16) << "Unit payment" << std::setw(18) << "Deterministic DF" << std::setw(16) << ExampleFloat(df)
-                  << ExampleFloat(std::exp(-.025)) << " / " << ExampleFloat(df - std::exp(-.025)) << '\n';
+
+        Examples::Table_ valTable("Valuation (USD, 16384 paths; smoke tolerances)",
+                                  {Examples::LeftCol("Product", 16), Examples::LeftCol("Method", 18), Examples::RightCol("PV", 14),
+                                   Examples::RightCol("Reference", 14), Examples::RightCol("Error", 14), Examples::RightCol("Median (ms)", 12)});
+        valTable.AddRow({"Call", "Local-vol MC", ExampleFloat(callPv, 6), ExampleFloat(reference, 6), Examples::FmtSignedFixed(callPv - reference, 6),
+                         Examples::FmtMs(callMs)});
+        valTable.AddRow({"Forward claim", "Local-vol MC", ExampleFloat(forwardPv, 6), ExampleFloat(expectedForward, 6),
+                         Examples::FmtSignedFixed(forwardPv - expectedForward, 6), Examples::FmtMs(fwdMs)});
+        valTable.AddRow({"Unit payment", "Deterministic DF", ExampleFloat(df, 6), ExampleFloat(std::exp(-.025), 6),
+                         Examples::FmtSignedFixed(df - std::exp(-.025), 6), Examples::FmtMs(dfMs)});
+        valTable.Print();
+
         const auto report = inspect(call);
         REQUIRE(report.perPathMarketQueries_ == 0 && report.preparedColumns_ == report.internalSteps_, "Preparation check failed");
         REQUIRE(!model->Capabilities().aad_ && !model->Capabilities().archive_, "Capability check failed");
@@ -96,6 +108,13 @@ namespace Dal::MarketIvExample {
                   << " workspace_bytes=" << report.peakWorkspaceBytes_ << " per_path_market_queries=" << report.perPathMarketQueries_ << '\n';
         for (const auto& warning : model->Warnings())
             std::cout << warning.code_ << ": " << warning.message_ << '\n';
+
+        std::vector<Examples::PerfRow_> perf;
+        if (setupMs > 0.0)
+            perf.push_back({"SSVI fit + Dupire grid", "scalar", "12 quotes, 21x13", setupMs, ""});
+        perf.push_back({"Local-vol MC Call", "MRG32", "16384 paths", callMs, "median of 3"});
+        perf.push_back({"Local-vol MC Forward", "MRG32", "16384 paths", fwdMs, "median of 3"});
+        Examples::PrintPerformanceTable(perf);
         std::cout << "Market-grid checks passed\n";
     }
 } // namespace Dal::MarketIvExample

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <type_traits>
 
+#include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/ycconst.hpp>
 #include <dal/curve/yclogdf.hpp>
@@ -188,41 +189,53 @@ namespace Dal {
         return result;
     }
 
+    namespace {
+        template <class T_, class B_>
+        std::unique_ptr<Tape::DiscountCurve_<T_>>
+        BuildRawDiscountCurveUniqueT(const CurveDefinition_& definition, const Vector_<T_>& parameters, const Handle_<B_>& base) {
+            const CurveParameterLayout_ layout = BuildCurveParameterLayout(definition);
+            REQUIRE(static_cast<int>(parameters.size()) == layout.parameterCount_,
+                    "BuildDiscountCurveT: parameter count does not match the curve layout");
+
+            switch (definition.parameterization_.Switch()) {
+            case CurveParameterization_::Value_::LOG_DISCOUNT: {
+                Vector_<T_> logDf(definition.nodeDates_.size());
+                logDf[0] = T_(0.0);
+                std::copy(parameters.begin(), parameters.end(), logDf.begin() + 1);
+                return std::make_unique<Tape::DiscountLogDF_<T_, B_>>(definition.name_, definition.ccy_, definition.nodeDates_, logDf,
+                                                                      definition.dayCount_, definition.logDfScheme_, base);
+            }
+            case CurveParameterization_::Value_::PIECEWISE_CONSTANT_FWD:
+                return std::make_unique<Tape::DiscountPWC_<T_, B_>>(definition.name_, definition.ccy_, definition.nodeDates_, parameters, base);
+            case CurveParameterization_::Value_::PIECEWISE_LINEAR_FWD: {
+                Vector_<T_> left(definition.nodeDates_.size());
+                Vector_<T_> right(definition.nodeDates_.size());
+                for (int i = 0; i < static_cast<int>(definition.nodeDates_.size()); ++i) {
+                    left[i] = parameters[2 * i];
+                    right[i] = parameters[2 * i + 1];
+                }
+                return std::make_unique<Tape::DiscountPWLF_<T_, B_>>(definition.name_, definition.ccy_, definition.nodeDates_, left, right, base);
+            }
+            case CurveParameterization_::Value_::ZERO_RATE: {
+                const Vector_<Date_> maturities(definition.nodeDates_.begin() + 1, definition.nodeDates_.end());
+                return std::make_unique<Tape::DiscountZeroRate_<T_, B_>>(
+                    definition.name_, definition.ccy_, definition.anchorDate_, maturities, parameters, definition.dayCount_,
+                    definition.logDfScheme_, base);
+            }
+            default:
+                REQUIRE(false, "Unknown curve parameterization");
+                return nullptr;
+            }
+        }
+    } // namespace
+
     template <class T_, class B_>
     std::unique_ptr<Tape::DiscountCurve_<T_>>
     BuildDiscountCurveUniqueT(const CurveDefinition_& definition, const Vector_<T_>& parameters, const Handle_<B_>& base) {
-        const CurveParameterLayout_ layout = BuildCurveParameterLayout(definition);
-        REQUIRE(static_cast<int>(parameters.size()) == layout.parameterCount_,
-                "BuildDiscountCurveT: parameter count does not match the curve layout");
-
-        switch (definition.parameterization_.Switch()) {
-        case CurveParameterization_::Value_::LOG_DISCOUNT: {
-            Vector_<T_> logDf(definition.nodeDates_.size());
-            logDf[0] = T_(0.0);
-            std::copy(parameters.begin(), parameters.end(), logDf.begin() + 1);
-            return std::make_unique<Tape::DiscountLogDF_<T_, B_>>(definition.name_, definition.ccy_, definition.nodeDates_, logDf,
-                                                                  definition.dayCount_, definition.logDfScheme_, base);
-        }
-        case CurveParameterization_::Value_::PIECEWISE_CONSTANT_FWD:
-            return std::make_unique<Tape::DiscountPWC_<T_, B_>>(definition.name_, definition.ccy_, definition.nodeDates_, parameters, base);
-        case CurveParameterization_::Value_::PIECEWISE_LINEAR_FWD: {
-            Vector_<T_> left(definition.nodeDates_.size());
-            Vector_<T_> right(definition.nodeDates_.size());
-            for (int i = 0; i < static_cast<int>(definition.nodeDates_.size()); ++i) {
-                left[i] = parameters[2 * i];
-                right[i] = parameters[2 * i + 1];
-            }
-            return std::make_unique<Tape::DiscountPWLF_<T_, B_>>(definition.name_, definition.ccy_, definition.nodeDates_, left, right, base);
-        }
-        case CurveParameterization_::Value_::ZERO_RATE: {
-            return std::make_unique<Tape::DiscountZeroRate_<T_, B_>>(definition.name_, definition.ccy_, definition.anchorDate_,
-                                                                     Vector_<Date_>(definition.nodeDates_.begin() + 1, definition.nodeDates_.end()),
-                                                                     parameters, definition.dayCount_, definition.logDfScheme_, base);
-        }
-        default:
-            REQUIRE(false, "Unknown curve parameterization");
-            return nullptr;
-        }
+        auto curve = BuildRawDiscountCurveUniqueT<T_, B_>(definition, parameters, base);
+        if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>)
+            return std::make_unique<MemoizedRecordDiscountCurve_>(std::move(curve), definition.anchorDate_);
+        return curve;
     }
 
     template <class T_, class B_>
@@ -241,6 +254,9 @@ namespace Dal {
     BuildDiscountCurveUniqueT<AAD::Jit::RecordNumber_, Tape::DiscountCurve_<double>>(const CurveDefinition_&,
                                                                                      const Vector_<AAD::Jit::RecordNumber_>&,
                                                                                      const Handle_<Tape::DiscountCurve_<double>>&);
+    template std::unique_ptr<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>
+    BuildDiscountCurveUniqueT<AAD::Jit::RecordNumber_, Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>(
+        const CurveDefinition_&, const Vector_<AAD::Jit::RecordNumber_>&, const Handle_<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>&);
 
     template std::shared_ptr<Tape::DiscountCurve_<double>> BuildDiscountCurveT<double, Tape::DiscountCurve_<double>>(
         const CurveDefinition_&, const Vector_<double>&, const Handle_<Tape::DiscountCurve_<double>>&);
@@ -248,4 +264,10 @@ namespace Dal {
         const CurveDefinition_&, const Vector_<AAD::Number_>&, const Handle_<Tape::DiscountCurve_<double>>&);
     template std::shared_ptr<Tape::DiscountCurve_<AAD::Number_>> BuildDiscountCurveT<AAD::Number_, Tape::DiscountCurve_<AAD::Number_>>(
         const CurveDefinition_&, const Vector_<AAD::Number_>&, const Handle_<Tape::DiscountCurve_<AAD::Number_>>&);
+    template std::shared_ptr<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>
+    BuildDiscountCurveT<AAD::Jit::RecordNumber_, Tape::DiscountCurve_<double>>(
+        const CurveDefinition_&, const Vector_<AAD::Jit::RecordNumber_>&, const Handle_<Tape::DiscountCurve_<double>>&);
+    template std::shared_ptr<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>
+    BuildDiscountCurveT<AAD::Jit::RecordNumber_, Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>(
+        const CurveDefinition_&, const Vector_<AAD::Jit::RecordNumber_>&, const Handle_<Tape::DiscountCurve_<AAD::Jit::RecordNumber_>>&);
 } // namespace Dal

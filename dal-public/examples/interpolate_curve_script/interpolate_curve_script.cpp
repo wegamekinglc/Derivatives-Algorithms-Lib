@@ -8,6 +8,7 @@
 #include <dal-public/src/calibrationinstrument.hpp>
 #include <dal-public/src/global.hpp>
 #include <dal/curve/yclogdf.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/interp/interp.hpp>
 #include <dal/math/interp/interplinear.hpp>
 #include <dal/platform/platform.hpp>
@@ -20,7 +21,7 @@
 #include <dal/time/periodlength.hpp>
 #include <dal/time/schedules.hpp>
 
-#include "../../../dal-cpp/examples/floatformat.hpp"
+#include "../../../dal-cpp/examples/exampletable.hpp"
 
 using namespace Dal;
 
@@ -140,20 +141,14 @@ namespace {
         }
     }
 
-    void PrintHeader(const char* title) { std::cout << "\n" << std::string(70, '=') << "\n  " << title << "\n" << std::string(70, '=') << "\n\n"; }
-
     void PrintDfTable(const Vector_<Date_>& dates, const Vector_<>& dfLinear, const Vector_<>& dfCubic, const Vector_<>& dfMixed) {
-        PrintHeader("Solved node discount factors (rateslib Table 6.2, 6 dp)");
-        const Vector_<int> w = {13, 13, 13, 13};
-        std::cout << std::left << std::setw(w[0]) << "Node date" << std::right << std::setw(w[1]) << "log-linear" << std::setw(w[2]) << "log-cubic"
-                  << std::setw(w[3]) << "mixed" << '\n';
-        std::cout << std::string(52, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
-        for (int i = 0; i < static_cast<int>(dates.size()); ++i) {
-            std::cout << std::left << std::setw(w[0]) << Date::ToString(dates[i]) << std::right << std::setw(w[1]) << dfLinear[i] << std::setw(w[2])
-                      << dfCubic[i] << std::setw(w[3]) << dfMixed[i] << '\n';
-        }
-        std::cout << std::string(52, '-') << "\n\n";
+        Examples::Table_ table("Solved node discount factors (rateslib Table 6.2, 6 dp)",
+                               {Examples::LeftCol("Node date", 10), Examples::RightCol("log-linear", 10), Examples::RightCol("log-cubic", 10),
+                                Examples::RightCol("mixed", 10)});
+        for (int i = 0; i < static_cast<int>(dates.size()); ++i)
+            table.AddRow({Date::ToString(dates[i]).c_str(), Examples::FmtFixed(dfLinear[i], 6), Examples::FmtFixed(dfCubic[i], 6),
+                          Examples::FmtFixed(dfMixed[i], 6)});
+        table.Print();
     }
 
     double AnnualForward(const DiscountCurve_& curve, const Date_& from, const DayBasis_& basis) {
@@ -165,34 +160,30 @@ namespace {
 
     void PrintForwardTable(
         const Vector_<Date_>& dates, const DiscountCurve_& linear, const DiscountCurve_& cubic, const DiscountCurve_& mixed, const DayBasis_& basis) {
-        PrintHeader("1y forward rates at node dates (%)");
-        const Vector_<int> w = {13, 13, 13, 13};
-        std::cout << std::left << std::setw(w[0]) << "Node date" << std::right << std::setw(w[1]) << "log-linear" << std::setw(w[2]) << "log-cubic"
-                  << std::setw(w[3]) << "mixed" << '\n';
-        std::cout << std::string(52, '-') << '\n';
-        std::cout << std::fixed << std::setprecision(6);
+        Examples::Table_ table("1y forward rates at node dates (%)",
+                               {Examples::LeftCol("Node date", 10), Examples::RightCol("log-linear", 10), Examples::RightCol("log-cubic", 10),
+                                Examples::RightCol("mixed", 10)});
         for (int i = 0; i + 1 < static_cast<int>(dates.size()); ++i) {
             const auto& d = dates[i];
-            std::cout << std::left << std::setw(w[0]) << Date::ToString(d) << std::right << std::setw(w[1]) << AnnualForward(linear, d, basis) * 100.0
-                      << std::setw(w[2]) << AnnualForward(cubic, d, basis) * 100.0 << std::setw(w[3]) << AnnualForward(mixed, d, basis) * 100.0
-                      << '\n';
+            table.AddRow({Date::ToString(d).c_str(), Examples::FmtFixed(AnnualForward(linear, d, basis) * 100.0, 6),
+                          Examples::FmtFixed(AnnualForward(cubic, d, basis) * 100.0, 6),
+                          Examples::FmtFixed(AnnualForward(mixed, d, basis) * 100.0, 6)});
         }
-        std::cout << std::string(52, '-') << "\n\n";
+        table.Print();
     }
 
-    void PrintResiduals(const CurveInstrumentCalibrationResult_& result, LogDfScheme_::Value_ scheme, double elapsedMs) {
+    void AddResidualRow(Examples::Table_* table, const CurveInstrumentCalibrationResult_& result, LogDfScheme_::Value_ scheme, double elapsedMs) {
         double maxAbs = 0.0;
         for (double residual : result.rawResiduals_)
             maxAbs = std::max(maxAbs, std::abs(residual));
         const double rms = result.rawNorm_ / std::sqrt(static_cast<double>(result.rawResiduals_.size()));
-        std::cout << std::left << std::setw(14) << SchemeName(scheme) << std::right << std::setw(20) << ExampleFloat(maxAbs, 3) << std::setw(20)
-                  << ExampleFloat(rms, 3) << std::setw(16) << (result.solveMode_ == CurveSolveMode_::Value_::EXACT ? "exact solve" : "approx fit")
-                  << std::setw(14) << ExampleFloat(elapsedMs, 3) << '\n';
+        table->AddRow({SchemeName(scheme), ExampleFloat(maxAbs, 3), ExampleFloat(rms, 3),
+                       result.solveMode_ == CurveSolveMode_::Value_::EXACT ? "exact solve" : "approx fit", Examples::FmtMs(elapsedMs)});
     }
 } // namespace
 
 int main() {
-    InitGlobalData(1);
+    InitGlobalData();
 
     const Date_ today(2022, 1, 1);
     const DayBasis_ basis("ACT_365F");
@@ -230,14 +221,16 @@ int main() {
     PrintDfTable(dates, cLin->NodeDF(), cCub->NodeDF(), cMix->NodeDF());
     PrintForwardTable(dates, *cLin, *cCub, *cMix, basis);
 
-    PrintHeader("Repricing residuals and calibration time (per scheme)");
-    std::cout << std::left << std::setw(14) << "Scheme" << std::right << std::setw(20) << "Max abs residual" << std::setw(20) << "RMS residual"
-              << std::setw(16) << "Fit" << std::setw(14) << "Time(ms)" << '\n'
-              << std::string(84, '-') << '\n';
-    PrintResiduals(rLin, LogDfScheme_::Value_::LOG_LINEAR, msLin);
-    PrintResiduals(rCub, LogDfScheme_::Value_::LOG_CUBIC_NATURAL, msCub);
-    PrintResiduals(rMix, LogDfScheme_::Value_::MIXED, msMix);
-    std::cout << std::string(84, '-') << "\n\n";
+    Examples::Table_ resTable("Repricing residuals and calibration time (per scheme)",
+                              {Examples::LeftCol("Scheme", 12), Examples::RightCol("Max abs residual", 18), Examples::RightCol("RMS residual", 18),
+                               Examples::LeftCol("Fit", 12), Examples::RightCol("Time (ms)", 10)});
+    AddResidualRow(&resTable, rLin, LogDfScheme_::Value_::LOG_LINEAR, msLin);
+    AddResidualRow(&resTable, rCub, LogDfScheme_::Value_::LOG_CUBIC_NATURAL, msCub);
+    AddResidualRow(&resTable, rMix, LogDfScheme_::Value_::MIXED, msMix);
+    resTable.Print();
+    Examples::PrintPerformanceTable({{"log-linear script AAD", AAD::CurrentEngine().c_str(), "14 nodes, 13 swaps", msLin, ""},
+                                     {"log-cubic script AAD", AAD::CurrentEngine().c_str(), "14 nodes, 13 swaps", msCub, ""},
+                                     {"mixed script AAD", AAD::CurrentEngine().c_str(), "14 nodes, 13 swaps", msMix, ""}});
 
     return 0;
 }

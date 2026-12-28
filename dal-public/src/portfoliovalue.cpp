@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 #include <dal-public/src/portfolioplaninternal.hpp>
 #include <dal-public/src/portfolioreplayinternal.hpp>
 #include <dal-public/src/riskvalueinternal.hpp>
 #include <dal-public/src/value.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/storage/json.hpp>
 
 namespace Dal {
     namespace {
@@ -43,10 +45,15 @@ namespace Dal {
             result.evaluationDate_ = *prepared.Valuation().evaluationDate_;
             result.tradeIds_ = prepared.Portfolio()->TradeIds();
             result.modelOwners_ = prepared.Portfolio()->ModelOwners();
+            const auto& models = prepared.Portfolio()->Models();
+            std::vector<String_> modelSnapshots(models.size());
+            for (size_t owner = 0; owner < models.size(); ++owner)
+                modelSnapshots[owner] = JSON::WriteString(*models[owner]);
+            result.trades_.reserve(prepared.Trades().size());
             for (size_t trade = 0; trade < prepared.Trades().size(); ++trade) {
                 const auto owner = prepared.Portfolio()->ModelOwners()[trade];
                 result.trades_.push_back(Detail::CaptureScriptRiskProvenance(prepared.Trades()[trade], *prepared.Portfolio()->Products()[trade],
-                                                                             *prepared.Portfolio()->Models()[owner], prepared.PathCount()));
+                                                                             *models[owner], prepared.PathCount(), &modelSnapshots[owner]));
                 result.trades_.back().engine_ = result.engine_;
             }
             return result;

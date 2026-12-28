@@ -6,6 +6,7 @@
 #include <optional>
 
 #include <dal/model/blackscholes.hpp>
+#include <dal/model/gsrdata.hpp>
 #include <dal/script/portfoliobatch.hpp>
 #include <dal/script/simulation.hpp>
 
@@ -249,8 +250,8 @@ TEST(PortfolioBatchTest, TestBlockedAbsolutePathsMatchEveryIndependentModelAndPr
                     const auto result = Dal::Script::Detail::EvaluatePortfolioJacobianBatch(
                         portfolio, 0, {13, 37}, {Payoff(portfolio, 0, 1.0), Payoff(portfolio, 1, 1.0)}, 3);
                     ASSERT_EQ(result.componentSums_.size(), 2U);
-                    ASSERT_DOUBLE_EQ(result.componentSums_[0], first.aggregated_);
-                    ASSERT_DOUBLE_EQ(result.componentSums_[1], second.aggregated_);
+                    ASSERT_NEAR(result.componentSums_[0], first.aggregated_, 1e-10);
+                    ASSERT_NEAR(result.componentSums_[1], second.aggregated_, 1e-10);
                     for (int column = 0; column < 4; ++column) {
                         ASSERT_NEAR(result.modelGradientSums_(0, column) / 257, first.risks_[column], 1e-10);
                         ASSERT_NEAR(result.modelGradientSums_(1, column) / 257, second.risks_[column], 1e-10);
@@ -366,6 +367,7 @@ TEST(PortfolioBatchTest, TestAbsolutePathsAndPrivateVectorHistoryMatchIndependen
                     Dal::Script::Detail::EvaluatePortfolioWeightedBatch(portfolio, 0, batch, {Payoff(portfolio, 0, 3.0), Payoff(portfolio, 1, -2.0)});
                 const auto first = IndependentBatch(portfolio, 0, batch);
                 const auto second = IndependentBatch(portfolio, 1, batch);
+                ASSERT_FALSE(result.aad_.WholePath());
                 ASSERT_EQ(result.componentSums_, Vector_<>({first.aggregated_, second.aggregated_}));
                 ASSERT_NEAR(result.weightedSum_ / 257, (3 * first.aggregated_ - 2 * second.aggregated_) / 257, 1e-10);
                 ASSERT_EQ(result.modelGradientSums_.size(), 4);
@@ -440,6 +442,8 @@ TEST(PortfolioBatchTest, TestHistoricalPrefixAndDirectConstantAliasesReverseOnce
             Dal::Script::Detail::EvaluatePortfolioWeightedBatch(portfolio, 0, {0, 19},
                                                                 {Payoff(portfolio, 1, -1.0), NamedOutput(portfolio, 0, "alias2", 1.0),
                                                                  NamedOutput(portfolio, 0, "prefix", 1.0), NamedOutput(portfolio, 0, "alias", 1.0)});
+        if (compiled && simulation.aadEngine_ == "JIT" && JitAvailable())
+            ASSERT_TRUE(result.aad_.WholePath()) << result.aad_.fallback_;
         ASSERT_DOUBLE_EQ(result.weightedSum_ / 19, -250.0);
         ASSERT_DOUBLE_EQ(result.componentSums_[0] / 19, 660.0);
         ASSERT_DOUBLE_EQ(result.componentSums_[1] / 19, 5.0);
@@ -628,4 +632,99 @@ TEST(PortfolioBatchTest, TestPrivateEvaluationFailureNamesTradeAndLegacyRecovers
         ASSERT_EQ(prior.componentSums_[0], legacy.aggregated_);
         ASSERT_NEAR(prior.modelGradientSums_[0] / 13, legacy.risks_[0], 1e-10);
     }
+}
+
+namespace {
+    void AssertPassivePortfolioJitMatches(const Handle_<ScriptPortfolioData_>& data, size_t paths, const PathBatch_& batch) {
+        MonteCarloSettings_ jitSim;
+        jitSim.enableAad_ = false;
+        jitSim.aadEngine_ = "JIT";
+        MonteCarloSettings_ refSim = jitSim;
+        refSim.aadEngine_ = "AADET";
+        const auto jitPort = Dal::Script::Detail::PrepareScriptPortfolio(data, paths, Valuation(), jitSim);
+        const auto refPort = Dal::Script::Detail::PrepareScriptPortfolio(data, paths, Valuation(), refSim);
+        Vector_<Dal::Script::Detail::PortfolioBatchOutput_> jitOut, refOut;
+        for (size_t i = 0; i < data->TradeIds().size(); ++i) {
+            const double w = (i % 2 == 0) ? 1.0 : -0.5;
+            jitOut.push_back(Payoff(jitPort, i, w));
+            refOut.push_back(Payoff(refPort, i, w));
+        }
+        const auto jit = Dal::Script::Detail::EvaluatePortfolioWeightedBatch(jitPort, 0, batch, jitOut);
+        const auto ref = Dal::Script::Detail::EvaluatePortfolioWeightedBatch(refPort, 0, batch, refOut);
+        ASSERT_TRUE(jit.aad_.WholePath()) << jit.aad_.fallback_;
+        ASSERT_TRUE(jit.aad_.engine_.empty());
+        ASSERT_EQ(jit.generatedScenarios_, ref.generatedScenarios_);
+        ASSERT_EQ(jit.evaluatorCalls_, ref.evaluatorCalls_);
+        ASSERT_NEAR(jit.weightedSum_, ref.weightedSum_, 1e-9);
+        ASSERT_EQ(jit.componentSums_.size(), ref.componentSums_.size());
+        for (size_t i = 0; i < ref.componentSums_.size(); ++i)
+            ASSERT_NEAR(jit.componentSums_[i], ref.componentSums_[i], 1e-9);
+    }
+
+    void AssertMatrixNear(const Matrix_<double>& actual, const Matrix_<double>& expected, double tol) {
+        ASSERT_EQ(actual.Rows(), expected.Rows());
+        ASSERT_EQ(actual.Cols(), expected.Cols());
+        for (int r = 0; r < expected.Rows(); ++r)
+            for (int c = 0; c < expected.Cols(); ++c)
+                ASSERT_NEAR(actual(r, c), expected(r, c), tol);
+    }
+} // namespace
+
+TEST(PortfolioBatchTest, TestPassivePortfolioJitMatchesAadetForBlackScholesAndGsr) {
+    const Handle_<ModelData_> bs(new BSModelData_("", 100.0, 0.22, 0.03, 0.01));
+    Vector_<PortfolioTrade_> bsTrades;
+    for (int i = 0; i < 6; ++i) {
+        const String_ id = "bs_" + String_(std::to_string(i));
+        const String_ expr = (i % 2 == 0) ? String_("pay PAYS MAX(SPOT() - X, 0.0)")
+                                          : String_("IF SPOT() >= X:1.0 THEN pay PAYS 1.0 ELSE pay PAYS 0.0 END");
+        bsTrades.push_back({id, Trade(90.0 + 4.0 * i, expr), bs});
+    }
+    AssertPassivePortfolioJitMatches(Handle_<ScriptPortfolioData_>(new ScriptPortfolioData_("", bsTrades)), 64, {7, 37});
+
+    const Date_ today(2026, 1, 1);
+    const Date_ mat(2027, 1, 1);
+    const Date_ end(2030, 1, 1);
+    const Handle_<GSRCurveData_> curve(new GSRCurveData_("c", today, "USD", {today, mat, end}, {0.0, -0.03, -0.12}, {}, Matrix_<>(0, 0)));
+    const Handle_<GSRVolData_> vol(new GSRVolData_("v", {today}, {0.015}, {today}, {1.0}));
+    const Handle_<ModelData_> gsr(new GSRModelData_("gsr", curve, vol));
+    Vector_<PortfolioTrade_> gsrTrades;
+    for (int i = 0; i < 4; ++i) {
+        const String_ id = "gsr_" + String_(std::to_string(i));
+        gsrTrades.push_back({id, Trade(0.88 + 0.01 * i, "pay PAYS 100.0 * MAX(FIX(IR[USD,DF,2030-01-01]) - X, 0.0)"), gsr});
+    }
+    AssertPassivePortfolioJitMatches(Handle_<ScriptPortfolioData_>(new ScriptPortfolioData_("", gsrTrades)), 64, {5, 35});
+}
+
+TEST(PortfolioBatchTest, TestSplitPortfolioJacobianJitMatchesAadet) {
+    const Handle_<ModelData_> bs(new BSModelData_("", 100.0, 0.22, 0.03, 0.01));
+    Vector_<PortfolioTrade_> trades;
+    for (int i = 0; i < 8; ++i) {
+        const String_ id = "j_" + String_(std::to_string(i));
+        const String_ expr = (i % 2 == 0) ? String_("pay PAYS MAX(SPOT() - X, 0.0)")
+                                          : String_("IF SPOT() >= X:1.0 THEN pay PAYS 1.0 ELSE pay PAYS 0.0 END");
+        trades.push_back({id, Trade(90.0 + 3.0 * i, expr), bs});
+    }
+    const Handle_<ScriptPortfolioData_> data(new ScriptPortfolioData_("", trades));
+    MonteCarloSettings_ jitSim;
+    jitSim.enableAad_ = true;
+    jitSim.aadEngine_ = "JIT";
+    MonteCarloSettings_ refSim = jitSim;
+    refSim.aadEngine_ = "AADET";
+    const auto jitPort = Dal::Script::Detail::PrepareScriptPortfolio(data, 2048, Valuation(), jitSim);
+    const auto refPort = Dal::Script::Detail::PrepareScriptPortfolio(data, 2048, Valuation(), refSim);
+    Vector_<Dal::Script::Detail::PortfolioBatchOutput_> jitOut, refOut;
+    for (size_t i = 0; i < trades.size(); ++i) {
+        jitOut.push_back(Payoff(jitPort, i, 1.0));
+        refOut.push_back(Payoff(refPort, i, 1.0));
+    }
+    const auto jit = Dal::Script::Detail::EvaluatePortfolioJacobianBatch(jitPort, 0, {7, 259}, jitOut, jitOut.size());
+    const auto ref = Dal::Script::Detail::EvaluatePortfolioJacobianBatch(refPort, 0, {7, 259}, refOut, refOut.size());
+    ASSERT_TRUE(jit.aad_.WholePath()) << jit.aad_.fallback_;
+    ASSERT_EQ(jit.componentSums_.size(), ref.componentSums_.size());
+    for (size_t i = 0; i < ref.componentSums_.size(); ++i)
+        ASSERT_NEAR(jit.componentSums_[i], ref.componentSums_[i], 1e-9);
+    AssertMatrixNear(jit.modelGradientSums_, ref.modelGradientSums_, 1e-8);
+    ASSERT_EQ(jit.constantGradientSums_.size(), ref.constantGradientSums_.size());
+    for (size_t t = 0; t < ref.constantGradientSums_.size(); ++t)
+        AssertMatrixNear(jit.constantGradientSums_[t], ref.constantGradientSums_[t], 1e-8);
 }

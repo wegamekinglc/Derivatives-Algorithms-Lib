@@ -365,13 +365,17 @@ namespace {
             });
         } else {
             double pv = 0.;
+            bool wholePath = true;
             Measure(name + " " + mode + " valuation", [&] {
                 const Handle_<ModelData_> model =
                     mode == "cold" ? Handle_<ModelData_>(BuildMarketIvLocalVolModelData("market", grid, settings)) : Handle_<ModelData_>(data);
-                pv = Script::MCSimulation<double>(product, model, paths, valuation, simulation).aggregated_ / paths;
+                const auto result = Script::MCSimulation<double>(product, model, paths, valuation, simulation);
+                wholePath &= result.aad_.WholePath();
+                pv = result.aggregated_ / paths;
                 REQUIRE(std::isfinite(pv) && pv > 0., "Invalid valuation checksum");
                 Bench::DoNotOptimize(&pv);
             });
+            std::cout << "backend=" << (wholePath ? "JIT" : "DOUBLE") << '\n';
             std::cout << "PV=" << pv << '\n';
         }
     }

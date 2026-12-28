@@ -2,6 +2,7 @@
 
 import dal
 from compare_aad import first_order
+from table_format import current_aad_engine, measure_median_ms, print_performance_table, print_table
 
 
 def bermudan_put():
@@ -41,23 +42,34 @@ def bermudan_swaption():
     return product, model, today, 2e-4, ["g:2026-09-28", "logdf:OIS:2034-09-28", "K"]
 
 
-def show(label, fixture):
+def show(label, fixture, perf):
     product, model, today, width, axes = fixture
     valuation = dal.ScriptValuationSettings_(evaluation_date=today)
     simulation = dal.MonteCarloSettings_(
-        compiled=True, lsmc_policy_risk_mode="Frozen", smooth=width,
+        enable_aad=True, compiled=True, lsmc_policy_risk_mode="Frozen", smooth=width,
         lsmc_training_paths=4096, second_order_inputs=axes,
     )
     first_order(label, product, model, 4096, valuation=valuation, smooth=width, lsmc_training_paths=4096)
-    result = dal.MonteCarlo_ValueWithRisk(product, model, 4096, valuation=valuation, simulation=simulation)
-    print(f"{label}   PV {result.legacy_values['PV']:.12g}")
-    print(f"{'Risk coordinate':<26}{'First derivative':>18}{'Second derivative':>20}")
-    print("-" * 64)
-    for axis, curvature in zip(result.second_order_names, result.second_order_values):
-        print(f"{axis:<26}{result.legacy_values['d_' + axis]:>18.12g}{curvature:>20.12g}")
+    result, ms = measure_median_ms(
+        lambda: dal.MonteCarlo_ValueWithRisk(product, model, 4096, valuation=valuation, simulation=simulation),
+        warmup=1,
+        rounds=3,
+    )
+    print_table(
+        f"{label}  (PV={result.legacy_values['PV']:.12g})",
+        ["Risk coordinate", "First derivative", "Second derivative"],
+        [
+            [axis, f"{result.legacy_values['d_' + axis]:.12g}", f"{curvature:.12g}"]
+            for axis, curvature in zip(result.second_order_names, result.second_order_values)
+        ],
+        alignments=["<", ">", ">"],
+        min_widths=[24, 18, 18],
+    )
+    perf.append((f"{label} (2nd-order LSMC)", current_aad_engine(), "4096-path LSMC", ms, "median of 3"))
 
 
 if __name__ == "__main__":
-    show("Black-Scholes Bermudan put", bermudan_put())
-    # Whole-path exercise requires Black-Scholes and the default regression features.
-    show("One-factor GSR Bermudan swaption (no path JIT)", bermudan_swaption())
+    perf_rows = []
+    show("Black-Scholes Bermudan put", bermudan_put(), perf_rows)
+    show("One-factor GSR Bermudan swaption", bermudan_swaption(), perf_rows)
+    print_performance_table(perf_rows)

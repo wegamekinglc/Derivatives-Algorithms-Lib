@@ -48,4 +48,37 @@ namespace Dal::LinearSolveDetail {
         }
         return std::min(1.0, std::abs(residual.Value()) / denominator);
     }
+    inline bool IsSafeNormal(double value) noexcept {
+        const double mag = std::abs(value);
+        return mag == 0.0 || (mag >= 0x1p-450 && mag <= 0x1p450);
+    }
+
+    inline bool RowInSafeNormalRange(double rhs, int entries, const double* coeffs, const double* values) noexcept {
+        if (!IsSafeNormal(rhs))
+            return false;
+        for (int i = 0; i < entries; ++i)
+            if (!IsSafeNormal(coeffs[i]) || !IsSafeNormal(values[i]))
+                return false;
+        return true;
+    }
+
+    inline double PhysicalRowBackwardErrorFast(double rhs, int entries, const double* coeffs, const double* values) {
+        if (RowInSafeNormalRange(rhs, entries, coeffs, values)) {
+            Dal::Detail::CompensatedSum_ residual;
+            residual.Add(-rhs);
+            double denominator = std::abs(rhs);
+            for (int i = 0; i < entries; ++i) {
+                const double product = coeffs[i] * values[i];
+                const double roundoff = std::fma(coeffs[i], values[i], -product);
+                residual.Add(product);
+                residual.Add(roundoff);
+                denominator += std::abs(product);
+            }
+            if (denominator == 0.0)
+                return 0.0;
+            if (denominator >= 0x1p-400 && denominator <= 0x1p400)
+                return std::min(1.0, std::abs(residual.Value()) / denominator);
+        }
+        return PhysicalRowBackwardError(rhs, entries, [&](int i) { return ScaledProduct_(coeffs[i], values[i]); });
+    }
 } // namespace Dal::LinearSolveDetail

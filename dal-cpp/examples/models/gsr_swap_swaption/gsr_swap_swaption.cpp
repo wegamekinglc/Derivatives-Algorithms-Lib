@@ -1,9 +1,9 @@
 #include <array>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <dal/platform/platform.hpp>
 
@@ -18,6 +18,7 @@
 #include <dal/storage/globals.hpp>
 #include <dal/time/dateincrement.hpp>
 
+#include "../../exampletable.hpp"
 #include "../../mccomparison.hpp"
 
 using namespace Dal;
@@ -38,19 +39,7 @@ namespace {
         valuation.evaluationDate_ = TODAY;
         Script::MonteCarloSettings_ simulation;
         simulation.compiled_ = true;
-        const auto result = Script::MCSimulation<double>(product, model, PATHS, valuation, simulation);
-        return result.aggregated_ / PATHS;
-    }
-
-    Script::SimResults_ PriceWithSecondOrder(const Script::ScriptProductData_& product, const Handle_<ModelData_>& model) {
-        Script::ScriptValuationSettings_ valuation;
-        valuation.evaluationDate_ = TODAY;
-        Script::MonteCarloSettings_ simulation;
-        simulation.compiled_ = true;
-        simulation.smooth_ = 0.0001;
-        Examples::CompareFirstOrder("Payer swaption", product, model, PATHS, valuation, simulation);
-        simulation.secondOrderInputs_ = {"STRIKE"};
-        return Script::MCSimulation<AAD::Number_>(product, model, PATHS, valuation, simulation);
+        return Script::MCSimulation<double>(product, model, PATHS, valuation, simulation).aggregated_ / PATHS;
     }
 
     void PrintScript(const char* name, const Script::ScriptProductData_& product) {
@@ -62,7 +51,7 @@ namespace {
         std::string tree = out.str();
         while (!tree.empty() && tree.back() == '\n')
             tree.pop_back();
-        std::cout << "### " << name << "\n\n```text\n" << tree << "\n```\n\n";
+        std::cout << "\n### " << name << "\n\n```text\n" << tree << "\n```\n";
     }
 
     Script::ScriptProductData_ StandardPayerSwap() {
@@ -129,29 +118,26 @@ int main() {
     const Handle_<GSRVolData_> vol(new GSRVolData_("gsr_vol", {TODAY}, {0.02}, {TODAY}, {1.0}));
     const Handle_<ModelData_> model(new GSRModelData_("gsr", curve, vol));
 
-    std::cout << "# GSR swap and swaption example\n\n"
-              << "The GSR curve snapshots the input USD OIS yield curve; g and H are supplied, not calibrated.\n\n"
-              << std::left << std::setw(15) << "Curve node" << std::right << std::setw(17) << "Input DF" << std::setw(17) << "GSR P(0,T)" << '\n'
-              << std::string(49, '-') << '\n';
-    std::cout << std::fixed << std::setprecision(9);
+    Examples::Table_ fitTable("GSR curve snapshot fit (USD OIS)",
+                              {Examples::LeftCol("Curve node", 14), Examples::RightCol("Input DF", 14), Examples::RightCol("GSR P(0,T)", 14),
+                               Examples::RightCol("Diff", 12)});
     for (size_t i = 1; i < nodes.size(); ++i) {
         const String_ maturity = Date::ToString(nodes[i]);
         const Script::ScriptProductData_ bond("bond", {Cell_(TODAY)}, {"pay PAYS FIX(IR[USD,DF," + maturity + "])"});
         const double inputDf = (*discountCurve)(TODAY, nodes[i]);
         const double modelDf = Price(bond, model);
         REQUIRE(std::abs(modelDf - inputDf) < 1e-10, "GSR did not fit the input discount curve at a node");
-        std::cout << std::left << std::setw(15) << maturity.c_str() << std::right << std::setw(17) << inputDf << std::setw(17) << modelDf << '\n';
+        fitTable.AddRow({maturity.c_str(), Examples::FmtFixed(inputDf, 9), Examples::FmtFixed(modelDf, 9),
+                         Examples::FmtSci(modelDf - inputDf, 2)});
     }
+    fitTable.Print(std::cout, true);
 
-    std::cout << std::string(49, '-') << "\n\n"
-              << std::left << std::setw(15) << "g knot" << std::right << std::setw(12) << "g" << "  " << std::left << std::setw(15) << "H knot"
-              << std::right << std::setw(12) << "H" << '\n'
-              << std::string(56, '-') << '\n'
-              << std::left << std::setw(15) << Date::ToString(TODAY).c_str() << std::right << std::setw(12) << "0.020000" << "  " << std::left
-              << std::setw(15) << Date::ToString(TODAY).c_str() << std::right << std::setw(12) << "1.000000" << '\n'
-              << std::string(56, '-') << "\n\n";
+    Examples::Table_ volTable("GSR volatility parameters (supplied)",
+                              {Examples::LeftCol("g knot", 14), Examples::RightCol("g", 10), Examples::LeftCol("H knot", 14),
+                               Examples::RightCol("H", 10)});
+    volTable.AddRow({Date::ToString(TODAY).c_str(), "0.020000", Date::ToString(TODAY).c_str(), "1.000000"});
+    volTable.Print();
 
-    // The delivered swap pays four 3M ACT/360 Libor coupons and two 6M 30/360 fixed coupons.
     const String_ annuity = "0.5 * FIX(IR[USD,DF,2028-03-28]) + 0.5 * FIX(IR[USD,DF,2028-09-28])";
     const String_ swapValue = "(FIX(IR[USD,SWAP,1Y,2027-09-28]) - STRIKE) * (" + annuity + ")";
     const auto swap = StandardPayerSwap();
@@ -160,27 +146,45 @@ int main() {
     PrintScript("Standard forward payer swap", swap);
     PrintScript("Cash-settled European payer swaption", swaption);
 
-    const double swapPv = Price(swap, model);
     Script::ScriptValuationSettings_ valuation;
     valuation.evaluationDate_ = TODAY;
-    Examples::CompareFirstOrder("Payer swap", swap, model, PATHS, valuation);
-    const auto swaptionRisk = PriceWithSecondOrder(swaption, model);
+    Script::MonteCarloSettings_ swaptionSim;
+    swaptionSim.compiled_ = true;
+    swaptionSim.smooth_ = 0.0001;
+
+    const auto [swapPv, swapPlainMs] = Examples::TimedMedian([&] { return Price(swap, model); }, 1, 3);
+    const auto swapFirst = Examples::MeasureFirstOrder("Payer swap", swap, model, PATHS, valuation);
+    const auto swaptionFirst = Examples::MeasureFirstOrder("Payer swaption", swaption, model, PATHS, valuation, swaptionSim);
+
+    swaptionSim.secondOrderInputs_ = {"STRIKE"};
+    const auto [swaptionRisk, swaption2ndMs] =
+        Examples::TimedMedian([&] { return Script::MCSimulation<AAD::Number_>(swaption, model, PATHS, valuation, swaptionSim); }, 1, 3);
     const double swaptionPv = swaptionRisk.aggregated_ / PATHS;
     REQUIRE(std::isfinite(swapPv) && swapPv < 0.0 && swaptionPv > 0.0, "Unexpected GSR swap or swaption price");
+
     const double staticSwapPv = StaticSwapPrice(discountCurve);
     const double curveIdentity = (*discountCurve)(TODAY, EXPIRY) - (*discountCurve)(TODAY, MATURITY) -
                                  STRIKE * 0.5 * ((*discountCurve)(TODAY, FIRST_COUPON) + (*discountCurve)(TODAY, MATURITY));
     REQUIRE(std::abs(staticSwapPv - curveIdentity) < 1e-10, "Static IRS PV differs from the yield-curve identity");
     REQUIRE(std::abs(swapPv - staticSwapPv) < 2e-4, "Standard swap GSR PV differs from its input-curve PV");
-    std::cout << "Forward start " << Date::ToString(EXPIRY).c_str() << "; unit notional; fixed rate " << std::setprecision(2) << STRIKE
-              << std::setprecision(9) << ". The swap pays coupons on their scheduled dates; the swaption settles in cash at expiry.\n\n"
-              << std::left << std::setw(41) << "Product" << std::right << std::setw(23) << "GSR Monte Carlo PV" << std::setw(23)
-              << "Static YieldCurve PV" << std::setw(18) << "Difference" << '\n'
-              << std::string(105, '-') << '\n'
-              << std::left << std::setw(41) << "Standard forward payer swap" << std::right << std::setw(23) << swapPv << std::setw(23) << staticSwapPv
-              << std::setw(18) << swapPv - staticSwapPv << '\n'
-              << std::left << std::setw(41) << "Cash-settled European payer swaption" << std::right << std::setw(23) << swaptionPv << std::setw(23)
-              << "N/A" << std::setw(18) << "N/A" << '\n'
-              << std::string(105, '-') << '\n'
-              << "Swaption second-order risk: d2_STRIKE=" << swaptionRisk.SecondOrder("STRIKE") << '\n';
+
+    Examples::Table_ prodTable("GSR swap and swaption valuation (forward start " + std::string(Date::ToString(EXPIRY).c_str()) +
+                                   ", fixed rate 0.03, " + std::to_string(PATHS) + " paths)",
+                               {Examples::LeftCol("Product", 38), Examples::RightCol("GSR MC PV", 14), Examples::RightCol("Static Curve PV", 16),
+                                Examples::RightCol("Difference", 14), Examples::RightCol("d2_STRIKE", 14)});
+    prodTable.AddRow({"Standard forward payer swap", Examples::FmtFixed(swapPv, 9), Examples::FmtFixed(staticSwapPv, 9),
+                      Examples::FmtSignedFixed(swapPv - staticSwapPv, 9), "-"});
+    prodTable.AddRow({"Cash-settled European payer swaption", Examples::FmtFixed(swaptionPv, 9), "N/A", "N/A",
+                      Examples::FmtFixed(swaptionRisk.SecondOrder("STRIKE"), 6)});
+    prodTable.Print();
+
+    Examples::PrintFirstOrderComparisonTable({swapFirst, swaptionFirst});
+    Examples::PrintPerformanceTable({{"Swap MC plain double", "scalar", std::to_string(PATHS) + " paths", swapPlainMs, "median of 3"},
+                                     {"Swap 1st-order AAD", swapFirst.result_.aad_.engine_.c_str(), std::to_string(PATHS) + " paths",
+                                      swapFirst.jitMs_, Examples::Execution(swapFirst.result_.aad_)},
+                                     {"Swaption 1st-order AAD", swaptionFirst.result_.aad_.engine_.c_str(), std::to_string(PATHS) + " paths",
+                                      swaptionFirst.jitMs_, Examples::Execution(swaptionFirst.result_.aad_)},
+                                     {"Swaption 2nd-order AAD", Examples::EngineLabel(swaptionRisk.aad_), std::to_string(PATHS) + " paths", swaption2ndMs,
+                                      "median of 3 (d2_STRIKE)"}});
+    return 0;
 }

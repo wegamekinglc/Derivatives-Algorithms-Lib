@@ -17,6 +17,9 @@ namespace Dal {
         // Optional fast path: fill `nPacks` groups of 4 paths into SoA layout
         // dst[(pack * NDim() + dim) * 4 + lane]. Returns false when unsupported.
         virtual bool FillNormalPacks(double* /*dst*/, size_t /*nPacks*/) { return false; }
+        // Optional fast path: fill `nPacks` groups of 8 paths into SoA layout
+        // dst[(pack * NDim() + dim) * 8 + lane]. Returns false when unsupported.
+        virtual bool FillNormalPacks8(double* /*dst*/, size_t /*nPacks*/) { return false; }
         virtual void SkipTo(size_t nPoints) = 0;
         virtual void SkipNormalTo(size_t nPoints) { SkipTo(nPoints); }
         [[nodiscard]] virtual std::unique_ptr<Random_> Clone() const = 0;

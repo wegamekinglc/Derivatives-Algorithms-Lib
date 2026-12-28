@@ -6,6 +6,7 @@
 #include <optional>
 #include <type_traits>
 
+#include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/passivediscountcurve_internal.hpp>
 #include <dal/curve/xccyrfrcalibration.hpp>
 #include <dal/curve/xccyswitch.hpp>
@@ -51,7 +52,13 @@ namespace Dal {
                 const auto& swap = spec.instruments_.front();
                 const auto pair = swap.Pair();
                 const Vector_<Date_> starts(inputs.starts_.begin(), inputs.starts_.begin() + rates.size());
-                const Handle_<Tape::DiscountCurve_<T_>> foreign(new Tape::DiscountPWC_<T_>("RFR", pair.foreign_.String(), starts, rates));
+                Handle_<Tape::DiscountCurve_<T_>> foreign;
+                if constexpr (std::is_same_v<T_, AAD::Jit::RecordNumber_>) {
+                    foreign = Handle_<Tape::DiscountCurve_<T_>>(new MemoizedRecordDiscountCurve_(
+                        std::make_unique<Tape::DiscountPWC_<T_>>("RFR", pair.foreign_.String(), starts, rates), spec.valuation_.Date()));
+                } else {
+                    foreign = Handle_<Tape::DiscountCurve_<T_>>(new Tape::DiscountPWC_<T_>("RFR", pair.foreign_.String(), starts, rates));
+                }
                 for (const auto& [agreement, curve] : spec.domesticDiscounts_) {
                     REQUIRE(curve && curve->ccy_ == pair.domestic_, "Expected an RFR discount curve in the domestic currency");
                     book_.AddDiscount(agreement, Fixed<T_>(curve));
@@ -90,12 +97,24 @@ namespace Dal {
             }
             THROW("RFR forward calibration failed to converge");
         }
+        std::optional<CompiledResidualKernel_>
+        CompileRfrKernel(const Inputs_& inputs, const Vector_<PreparedXccyRfr_>& plans, const Vector_<>& probe) {
+            return CompiledResidualKernel_::TryCompile(probe, [&](const Vector_<AAD::Jit::RecordNumber_>& active) {
+                const BoundMarket_<AAD::Jit::RecordNumber_> market(inputs, active);
+                Vector_<AAD::Jit::RecordNumber_> spreads;
+                spreads.reserve(plans.size());
+                for (const auto& plan : plans)
+                    spreads.push_back(plan.Evaluate(market.market_, AAD::Jit::RecordNumber_(0.)).ParSpread());
+                return spreads;
+            });
+        }
     } // namespace
 
     struct PreparedXccyRfrCalibration_::Data_ {
         std::shared_ptr<const Inputs_> inputs_;
         Vector_<PreparedXccyRfr_> plans_;
         Vector_<> quotes_;
+        std::optional<CompiledResidualKernel_> kernel_;
 
         explicit Data_(const XccyRfrCalibrationSpec_& spec) {
             const MarketFixingSnapshot_ empty;
@@ -116,10 +135,34 @@ namespace Dal {
                 quotes_.push_back(trade.spread_);
             }
             inputs_ = std::move(inputs);
+            kernel_ = CompileRfrKernel(*inputs_, plans_, Vector_<>(plans_.size(), 0.));
         }
     };
 
     namespace {
+        void CopyJacobian(const Matrix_<>& src, SquareMatrix_<>* dst) {
+            for (int i = 0; i < dst->Rows(); ++i)
+                for (int j = 0; j < dst->Cols(); ++j)
+                    (*dst)(i, j) = src(i, j);
+        }
+
+        bool FillCompiledRfrJacobian(const Inputs_& inputs,
+                                     const Vector_<PreparedXccyRfr_>& plans,
+                                     const std::optional<CompiledResidualKernel_>& cached,
+                                     const Vector_<>& rates,
+                                     SquareMatrix_<>* jacobian) {
+            Matrix_<> jac;
+            if (cached && cached->TryEvalJacobianMatrix(rates, &jac)) {
+                CopyJacobian(jac, jacobian);
+                return true;
+            }
+            const auto compiled = CompileRfrKernel(inputs, plans, rates);
+            if (!compiled || !compiled->TryEvalJacobianMatrix(rates, &jac))
+                return false;
+            CopyJacobian(jac, jacobian);
+            return true;
+        }
+
         Vector_<> Derivatives(const Inputs_& inputs, const Vector_<>& rates, const PreparedXccyRfr_& plan) {
             AAD::RecordingScope_ recording;
             recording.EnablePassiveConstants();
@@ -191,14 +234,17 @@ namespace Dal {
             rates.push_back(Solve(*data_->inputs_, plans[i], rates, quotes[i]));
         const auto& inputs = data_->inputs_;
         auto result = std::make_shared<XccyRfrCalibrationResult_::Data_>(inputs, rates, quotes);
+        const bool compiledJac = FillCompiledRfrJacobian(*inputs, plans, data_->kernel_, rates, &result->equation_.parameterJacobian_);
         for (int i = 0; i < result->equation_.parameterJacobian_.Rows(); ++i) {
             const double model = plans[i].Evaluate(result->bound_.market_, 0.).ParSpread();
             result->model_.push_back(model);
             result->equation_.residuals_.push_back(model - quotes[i]);
             result->equation_.inputJacobian_(i, i) = -1.;
-            const auto row = Derivatives(*inputs, rates, plans[i]);
-            for (int j = 0; j < result->equation_.parameterJacobian_.Cols(); ++j)
-                result->equation_.parameterJacobian_(i, j) = row[j];
+            if (!compiledJac) {
+                const auto row = Derivatives(*inputs, rates, plans[i]);
+                for (int j = 0; j < result->equation_.parameterJacobian_.Cols(); ++j)
+                    result->equation_.parameterJacobian_(i, j) = row[j];
+            }
         }
         const ImplicitRootLinearization_ checked(*result, rates, quotes, result->policy_);
         REQUIRE(checked.ReciprocalJacobianConditionInfinity() > 1.e-12, "Ill-conditioned RFR calibration Jacobian");

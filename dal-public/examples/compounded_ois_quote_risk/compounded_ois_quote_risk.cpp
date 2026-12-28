@@ -1,12 +1,14 @@
 #include <cmath>
-#include <iomanip>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include <dal-public/src/calibrationinstrument.hpp>
 #include <dal-public/src/global.hpp>
 #include <dal-public/src/scriptcurvequoterisk.hpp>
+#include <dal/math/aad/engine.hpp>
 
-#include "../../../dal-cpp/examples/floatformat.hpp"
+#include "../../../dal-cpp/examples/exampletable.hpp"
 
 using namespace Dal;
 
@@ -80,27 +82,29 @@ namespace {
     }
     void PrintSchedule(const Handle_<PreparedCompoundedOis_>& prepared) {
         REQUIRE(CompoundedOisObservationScheduleTable(prepared).Cols() == 22, "prepared facade audit");
-        std::cout << "Frozen schedule (zero-based rows, ACT/360 weights)\n"
-                  << std::left << std::setw(8) << "Row" << std::setw(14) << "Actual start" << std::setw(14) << "Rate start" << std::setw(16)
-                  << "Weight"
-                  << "Source key\n"
-                  << std::string(86, '-') << '\n';
+        Examples::Table_ table("Frozen schedule (zero-based rows, ACT/360 weights)",
+                               {Examples::RightCol("Row", 4), Examples::LeftCol("Actual start", 12), Examples::LeftCol("Rate start", 12),
+                                Examples::RightCol("Weight", 14), Examples::LeftCol("Source key", 28)});
         for (const auto& row : prepared->ObservationSchedule())
-            std::cout << std::setw(8) << row.row_ << std::setw(14) << Date::ToString(row.accrualStart_) << std::setw(14)
-                      << Date::ToString(row.rateStart_) << std::setw(16) << ExampleFloat(row.compoundingAccrual_, 10) << row.sourceKey_ << '\n';
+            table.AddRow({std::to_string(row.row_), Date::ToString(row.accrualStart_).c_str(), Date::ToString(row.rateStart_).c_str(),
+                          ExampleFloat(row.compoundingAccrual_, 10), row.sourceKey_.c_str()});
+        table.Print();
     }
     struct OwnedDemo_ {
         ScriptCurveQuoteRiskResult_ full_, rejected_;
         double reference_ = 0.;
+        double fitMs_ = 0.;
+        double riskMs_ = 0.;
     };
     OwnedDemo_ Run(const String_& mode) {
         const auto spec = Context(mode);
         PrintSchedule(spec.compoundedOis_[0]);
-        const auto fit = Fit(spec);
+        const auto [fit, fitMs] = Examples::TimedMedian([&] { return Fit(spec); }, 1, 3);
         ScriptCurveQuoteRiskAccuracy_ accuracy{{1e-12}, 1e-10, 1e-12};
         const auto snapshot = NewScriptCurveQuoteRiskSnapshot(fit, accuracy);
         REQUIRE(snapshot.RiskAvailable() && snapshot.MappingAvailable(), "full native quote risk required");
-        const auto full = ValueCalibrationInstrumentWithQuoteRisk(spec.observations_[0]->Instrument(), snapshot, spec);
+        const auto [full, riskMs] = Examples::TimedMedian(
+            [&] { return ValueCalibrationInstrumentWithQuoteRisk(spec.observations_[0]->Instrument(), snapshot, spec); }, 1, 3);
         accuracy.pvOnly_ = true;
         const auto lean = NewScriptCurveQuoteRiskSnapshot(fit, accuracy);
         REQUIRE(lean.RiskAvailable() && !lean.MappingAvailable(), "PV-only admission required");
@@ -113,30 +117,35 @@ namespace {
             REQUIRE(std::abs(full.RawSensitivity()[0] - reference) / 100. <= 1e-7 + 1e-5 * std::abs(reference / 100.), "fixed-contract quote FD");
         }
         REQUIRE(full.DV01()[0] == full.RawSensitivity()[0] * 1e-4, "signed decimal DV01 units");
-        std::cout << "\nEXACT calibration: q=0.025, fixed K=0.02, N=100 USD\n"
+        std::cout << "EXACT calibration: q=0.025, fixed K=0.02, N=100 USD\n"
                   << "Fitted ParRate=" << ExampleFloat(fit.modelMeasures_[0], 10) << " residual=" << ExampleFloat(fit.rawResiduals_[0])
                   << " theta=" << ExampleFloat(fit.parameters_[0], 10) << '\n';
         ScriptCurveQuoteRiskRequest_ unsupported;
         unsupported.liveQuotePayoff_ = true;
-        return {full, ValueCalibrationInstrumentWithQuoteRisk(spec.observations_[0]->Instrument(), snapshot, spec, unsupported), reference};
+        return {full, ValueCalibrationInstrumentWithQuoteRisk(spec.observations_[0]->Instrument(), snapshot, spec, unsupported), reference, fitMs,
+                riskMs};
     }
 } // namespace
 
 int main() {
-    InitGlobalData(1);
+    InitGlobalData();
+    std::vector<Examples::PerfRow_> perf;
     for (const String_ mode : {"None", "Lookback", "ObservationShift", "Lockout"}) {
         std::cout << "\nObservation mode: " << mode << '\n';
         const auto owned = Run(mode);
-        std::cout << "\nOwning results after calibration inputs leave scope\n"
-                  << std::left << std::setw(20) << "PV (USD)" << std::setw(24) << "Raw USD/decimal rate" << std::setw(24) << "Signed DV01 USD/+1bp"
-                  << "Recalibration FD\n"
-                  << std::string(92, '-') << '\n'
-                  << std::setw(20) << ExampleFloat(owned.full_.PV(), 10) << std::setw(24) << ExampleFloat(owned.full_.RawSensitivity()[0], 10)
-                  << std::setw(24) << ExampleFloat(owned.full_.DV01()[0], 10) << ExampleFloat(owned.reference_, 10) << '\n';
+        Examples::Table_ table("Owning results after calibration inputs leave scope",
+                               {Examples::RightCol("PV (USD)", 16), Examples::RightCol("Raw USD/decimal rate", 20),
+                                Examples::RightCol("Signed DV01 USD/+1bp", 20), Examples::RightCol("Recalibration FD", 20)});
+        table.AddRow({ExampleFloat(owned.full_.PV(), 10), ExampleFloat(owned.full_.RawSensitivity()[0], 10),
+                      ExampleFloat(owned.full_.DV01()[0], 10), ExampleFloat(owned.reference_, 10)});
+        table.Print();
         REQUIRE(!owned.rejected_.Available(), "live-quote payoff must remain unavailable");
         REQUIRE(!owned.rejected_.Diagnostics().empty() && owned.rejected_.Diagnostics()[0].code_ == "ScriptCurveQuoteRiskLiveQuoteUnsupported",
                 "expected live-quote diagnostic");
         for (const auto& diagnostic : owned.rejected_.Diagnostics())
             std::cout << diagnostic.code_ << " / " << diagnostic.field_.value_or("") << " / " << diagnostic.message_ << '\n';
+        perf.push_back({std::string(mode.c_str()) + " calibration", AAD::CurrentEngine().c_str(), "1 OIS quote", owned.fitMs_, "median of 3"});
+        perf.push_back({std::string(mode.c_str()) + " quote risk", AAD::CurrentEngine().c_str(), "1 OIS quote", owned.riskMs_, "median of 3"});
     }
+    Examples::PrintPerformanceTable(perf);
 }

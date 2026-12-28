@@ -7,6 +7,7 @@
 #include <dal/curve/compoundedois_internal.hpp>
 #include <dal/curve/jointrate.hpp>
 #include <dal/curve/xccyrfr_internal.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 
 namespace Dal::XccyRfrInternal {
     namespace {
@@ -246,6 +247,7 @@ namespace Dal::XccyRfrInternal {
 
     template class Inputs_<double>;
     template class Inputs_<AAD::Number_>;
+    template class Inputs_<AAD::Jit::RecordNumber_>;
 } // namespace Dal::XccyRfrInternal
 
 namespace Dal {
@@ -307,6 +309,9 @@ namespace Dal {
 
     template struct XccyRfrResult_<double>;
     template struct XccyRfrResult_<AAD::Number_>;
+    template struct XccyRfrResult_<AAD::Jit::RecordNumber_>;
     template XccyRfrResult_<double> PreparedXccyRfr_::Evaluate(const XccyRfrMarket_<double>&, const double&) const;
     template XccyRfrResult_<AAD::Number_> PreparedXccyRfr_::Evaluate(const XccyRfrMarket_<AAD::Number_>&, const AAD::Number_&) const;
+    template XccyRfrResult_<AAD::Jit::RecordNumber_>
+    PreparedXccyRfr_::Evaluate(const XccyRfrMarket_<AAD::Jit::RecordNumber_>&, const AAD::Jit::RecordNumber_&) const;
 } // namespace Dal

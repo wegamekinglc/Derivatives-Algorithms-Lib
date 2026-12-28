@@ -120,6 +120,12 @@ namespace Dal {
         return result;
     }
 
+    Matrix_<> LinearSolvePullback_::SolveRhs(const Matrix_<>& rhs) const {
+        REQUIRE(rhs.Rows() == factors_.Rows() && rhs.Cols() > 0, "Linear solve RHS must have matrix-size rows and at least one column");
+        ValidateFinite(rhs, "Linear solve RHS entries must be finite");
+        return Solve(rhs, false);
+    }
+
     Matrix_<> LinearSolvePullback_::ReverseRhs(const Matrix_<>& solutionAdjoints) const {
         REQUIRE(solutionAdjoints.Rows() == solution_.Rows() && solutionAdjoints.Cols() == solution_.Cols(),
                 "Linear solve seed shape must match the solution shape");

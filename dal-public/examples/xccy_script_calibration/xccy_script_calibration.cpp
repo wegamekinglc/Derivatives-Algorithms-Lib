@@ -1,12 +1,12 @@
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 
-#include "../../../dal-cpp/examples/floatformat.hpp"
+#include "../../../dal-cpp/examples/exampletable.hpp"
 #include <dal-public/src/calibrationinstrument.hpp>
 #include <dal-public/src/global.hpp>
 #include <dal-public/src/xccycalibration.hpp>
 #include <dal/currency/currencydata.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/script/instrument.hpp>
 
 namespace {
@@ -39,7 +39,7 @@ namespace {
 
 int main() {
     using namespace Dal;
-    InitGlobalData(1);
+    InitGlobalData();
     const Date_ today(2026, 10, 21), end(2027, 11, 4);
     const auto instrument = NewScriptCalibrationInstrument({"eur-usd", NewScriptInstrumentDefinition(XccyScriptDefinition()), {}, end});
     const auto quote = NewCalibrationMarketQuote("eur-usd-basis", -.002983490837363863, CalibrationValueUnit_::Parse("BasisSpread"));
@@ -60,22 +60,25 @@ int main() {
     CurveInstrumentCalibrationOptions_ options;
     options.jacobianMode_ = CalibrationDerivative_::Value_::AAD;
     options.computeQuoteJacobian_ = true;
-    const auto fit = CalibrateXccyInstrumentMarket(spec, options);
+    const auto [fit, calMs] = Examples::TimedMedian([&] { return CalibrateXccyInstrumentMarket(spec, options); }, 1, 5);
     REQUIRE(fit.fitWithinTolerance_, "XCCY example fit must pass");
     const auto priceQuote = NewCalibrationMarketQuote("contract-price", 0., CalibrationValueUnit_::Parse("Price:USD"));
     spec.observations_ = {NewCalibrationObservation("price", instrument, "Price", priceQuote, 1e-8)};
-    const auto price = PreparedXccyInstruments_(spec, options).Evaluate(fit.parameters_);
+    const PreparedXccyInstruments_ prepared(spec, options);
+    const auto [price, priceMs] = Examples::TimedMedian([&] { return prepared.Evaluate(fit.parameters_); }, 1, 5);
     REQUIRE(std::abs(fit.parameters_[0] - .003) < 1e-10, "XCCY basis parameter differs from the original fixture");
     REQUIRE(std::abs(price.modelMeasures_[0] - -.22000103820950934) < 1e-10, "XCCY price differs from the original fixture");
-    std::cout << "XCCY script calibration (decimal spread; basis forward in Rate)\n"
-              << std::left << std::setw(18) << "Observation" << std::right << std::setw(18) << "Market" << std::setw(18) << "Fitted" << std::setw(26)
-              << "Raw residual" << '\n'
-              << std::string(80, '-') << '\n'
-              << std::left << std::setw(18) << "fit-basis" << std::right << std::setw(18) << ExampleFloat(quote->Value()) << std::setw(18)
-              << ExampleFloat(fit.modelMeasures_[0]) << std::setw(26) << ExampleFloat(fit.rawResiduals_[0]) << '\n'
-              << "Basis forward: " << ExampleFloat(fit.parameters_[0]) << "; fit accepted: " << fit.fitWithinTolerance_ << '\n'
+
+    Examples::Table_ table("XCCY script calibration (decimal spread; basis forward in Rate)",
+                           {Examples::LeftCol("Observation", 14), Examples::RightCol("Market", 16), Examples::RightCol("Fitted", 16),
+                            Examples::RightCol("Raw residual", 18)});
+    table.AddRow({"fit-basis", ExampleFloat(quote->Value()), ExampleFloat(fit.modelMeasures_[0]), ExampleFloat(fit.rawResiduals_[0])});
+    table.Print();
+    std::cout << "Basis forward: " << ExampleFloat(fit.parameters_[0]) << "; fit accepted: " << std::boolalpha << fit.fitWithinTolerance_ << '\n'
               << "Same bound Price:USD: " << ExampleFloat(price.modelMeasures_[0])
               << "; raw dPrice/dBasisForward: " << ExampleFloat(price.quoteJacobian_(0, 0)) << '\n';
     const auto capabilities = XccyInstrumentCapabilities(instrument, "Price", spec.context_);
     std::cout << "MC capability: " << capabilities->Data().plans_.back().reasonCode_.value_or("") << '\n';
+    Examples::PrintPerformanceTable({{"XCCY script calibration (AAD)", AAD::CurrentEngine().c_str(), "1 basis node", calMs, "median of 5"},
+                                     {"XCCY script Price + AAD", AAD::CurrentEngine().c_str(), "1 basis node", priceMs, "median of 5"}});
 }

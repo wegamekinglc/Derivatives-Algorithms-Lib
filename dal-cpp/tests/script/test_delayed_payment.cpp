@@ -17,6 +17,7 @@
 #include <dal/model/gsrdata.hpp>
 #include <dal/model/hybriddata.hpp>
 #include <dal/protocol/optiontype.hpp>
+#include <dal/script/parser.hpp>
 #include <dal/script/simulation.hpp>
 #include <dal/storage/globals.hpp>
 
@@ -61,6 +62,100 @@ TEST(ScriptDelayedPaymentTest, TestParserAcceptsOnDateLiteral) {
     ASSERT_EQ(prepared.Plan().DefLine().size(), 1u);
     ASSERT_EQ(prepared.Plan().DefLine()[0].discountMats_.size(), 1u);
     ASSERT_NEAR(prepared.Plan().DefLine()[0].discountMats_[0], YearFraction(evalDate, Date_(2023, 8, 28)), 1e-10);
+}
+
+TEST(ScriptDelayedPaymentTest, TestPaymentLagUsesEventDateAndSharesDiscountSlot) {
+    const Date_ today(2023, 7, 1), friday(2023, 7, 28), tuesday(2023, 8, 1);
+    const ScriptProductData_ product("", {Cell_(friday)}, {"pay PAYS 1 ON T+2BD pay PAYS 2 ON 2023-08-01"});
+    auto model = AAD::BlackScholes_<double>(100.0, 0.0, RATE, 0.0);
+    const auto prepared = PrepareScript(product, &model, ValuationOn(today), {});
+    const auto& samples = prepared.Plan().DefLine();
+    ASSERT_EQ(samples.size(), 1u);
+    ASSERT_EQ(samples[0].discountMats_.size(), 1u);
+    ASSERT_NEAR(samples[0].discountMats_[0], YearFraction(today, tuesday), 1e-10);
+    ASSERT_NEAR(MeanValue(product, FlatBsModel(), 64, today), 3.0 * std::exp(-RATE * YearFraction(today, tuesday)), 1e-12);
+}
+
+TEST(ScriptDelayedPaymentTest, TestPaymentLagCalendarAndRoll) {
+    const Date_ friday(2023, 9, 29), saturday(2023, 9, 30), wednesday(2020, 9, 30);
+    const struct {
+        Date_ event_;
+        String_ clause_;
+        Date_ expected_;
+    } cases[] = {
+        {friday, "T+2", Date_(2023, 10, 3)},
+        {friday, "5D", Date_(2023, 10, 4)},
+        {friday, "T + 1CD", saturday},
+        {friday, "1D BIZRULE: Following", Date_(2023, 10, 2)},
+        {friday, "T+1D BizRule: ModifiedFollowing", friday},
+        {saturday, "T+0BD Calendar: CN.SSE", saturday},
+        {saturday, "T+0BD BizRule: Following", Date_(2023, 10, 2)},
+        {saturday, "1BD", Date_(2023, 10, 2)},
+        {wednesday, "t + 2bd calendar:cn.sse", Date_(2020, 10, 12)},
+        {wednesday, "2BD CALENDAR: CN.IB", Date_(2020, 10, 10)},
+        {wednesday, "T+1D BIZRULE: Following CALENDAR: CN.SSE", Date_(2020, 10, 9)},
+        {wednesday, "2020-10-10 BizRule: Preceding", Date_(2020, 10, 9)},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.clause_.c_str());
+        const ScriptProduct_ product({Cell_(test.event_)}, {"pay PAYS 1 ON " + test.clause_});
+        ASSERT_EQ(product.Events().size(), 1u);
+        ASSERT_EQ(product.Events()[0].size(), 1u);
+        const auto* pays = dynamic_cast<const NodePays_*>(product.Events()[0][0].get());
+        ASSERT_NE(pays, nullptr);
+        ASSERT_EQ(pays->paymentDate_, test.expected_);
+    }
+}
+
+TEST(ScriptDelayedPaymentTest, TestPaymentLagUsesEachExpandedPeriodEnd) {
+    const Cell_ schedule("START: 2023-06-28 END: 2023-08-28 FREQ: 1M FIXING: BEGIN");
+    const ScriptProductData_ product("", {Cell_("DELAY"), schedule}, {"2BD", "pay PAYS 10 ON PeriodEnd + DELAY"});
+    const Date_ today(2023, 6, 1);
+    const double expected = 10.0 * (std::exp(-RATE * YearFraction(today, Date_(2023, 8, 1))) +
+                                    std::exp(-RATE * YearFraction(today, Date_(2023, 8, 30))));
+    ASSERT_NEAR(MeanValue(product, FlatBsModel(), 64, today), expected, 1e-12);
+}
+
+TEST(ScriptDelayedPaymentTest, TestPaymentLagHistoryAndRateRisk) {
+    const Date_ friday(2023, 7, 28), today(2023, 7, 31), payment(2023, 8, 1);
+    const ScriptProductData_ product("", {Cell_(friday)},
+                                     {"Calendar = 1 BizRule = 2 T = 3 IF T > 0 THEN pay PAYS T ON T+2BD Calendar = 2 ELSE pay PAYS 9 ON T+5D END"});
+    for (bool compiled : {false, true}) {
+        MonteCarloSettings_ simulation;
+        simulation.compiled_ = compiled;
+        simulation.enableAad_ = true;
+        const auto result = MCSimulation<AAD::Number_>(product, FlatBsModel(), 64, ValuationOn(today), simulation);
+        const double t = YearFraction(today, payment);
+        const double expected = 3.0 * std::exp(-RATE * t);
+        ASSERT_NEAR(result.aggregated_ / 64.0, expected, 1e-12);
+        ASSERT_EQ(result.risks_.size(), 4u);
+        ASSERT_NEAR(result.risks_[2], -t * expected, 1e-12);
+    }
+    ASSERT_DOUBLE_EQ(MeanValue(product, FlatBsModel(), 64, payment), 3.0);
+    ASSERT_DOUBLE_EQ(MeanValue(product, FlatBsModel(), 64, payment.AddDays(1)), 0.0);
+}
+
+TEST(ScriptDelayedPaymentTest, TestPaymentLagRejectsInvalidInputWithSource) {
+    const Date_ date(2023, 7, 28);
+    for (const char* clause : {"T-1BD", "T+", "T+-2D", "T+1.5D", "T+1M", "T+N", "2", "T+999999999999BD", "T+65535BD", "T+1BD+2D",
+                               "T+1BD CALENDAR: UNKNOWN", "1D BIZRULE: Unknown", "1D CALENDAR:", "1D BIZRULE: Following BIZRULE: Preceding",
+                               "1BD CALENDAR: TARGET CALENDAR: CN.SSE", "1D FREQ: 1M", "2023-02-29+2BD", "2023-08 -28", "2023-08-28 + 1"}) {
+        SCOPED_TRACE(clause);
+        try {
+            const ScriptProduct_ product({Cell_(date), Cell_(date)}, {"x = 1", String_("pay PAYS x ON ") + clause});
+            FAIL() << "expected InvalidPaymentDate";
+        } catch (const ScriptError_& error) {
+            const String_ message(error.what());
+            ASSERT_NE(message.find("InvalidPaymentDate"), String_::npos);
+            ASSERT_NE(message.find("row=2"), String_::npos);
+        }
+    }
+    Parser_ parser;
+    ASSERT_THROW(parser.Parse("pay PAYS 1 ON T+2BD"), ScriptError_);
+    ASSERT_THROW(parser.Parse("pay PAYS 1 ON 1D", {{0, 1, Date::Maximum()}}), ScriptError_);
+    const Date_ sunday(2023, 7, 30);
+    const ScriptProductData_ early("", {Cell_(sunday)}, {"pay PAYS 1 ON T+0D BIZRULE: Preceding"});
+    ASSERT_THROW(MeanValue(early, FlatBsModel(), 64, date), ScriptError_);
 }
 
 TEST(ScriptDelayedPaymentTest, TestParserRejectsMalformedOnClause) {

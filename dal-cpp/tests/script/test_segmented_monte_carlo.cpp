@@ -489,3 +489,46 @@ TEST(SegmentedMonteCarloTest, TestConcurrentCallersAndDetachedResults) {
     ASSERT_EQ(detached.MeanGradient(), expected.MeanGradient());
     ASSERT_EQ(detached.ParameterLabels(), expected.ParameterLabels());
 }
+
+namespace {
+    void AssertSegmentedJitMatchesAadet(const Script::BlackScholesSegmentedPath_& kernel,
+                                        const Vector_<>& parameters,
+                                        size_t paths,
+                                        const Script::SegmentedMonteCarloSettings_& settings) {
+        const auto jit = Script::EvaluateBlackScholesSegmentedMonteCarlo(kernel, parameters, paths, settings);
+        Script::SegmentedMonteCarloResult_ ref = [&] {
+            const AAD::EngineScope_ forceAadet("AADET");
+            return Script::EvaluateBlackScholesSegmentedMonteCarlo(kernel, parameters, paths, settings);
+        }();
+        ASSERT_NEAR(jit.MeanValue(), ref.MeanValue(), 1e-10);
+        ASSERT_EQ(jit.MeanGradient().size(), ref.MeanGradient().size());
+        for (size_t i = 0; i < ref.MeanGradient().size(); ++i)
+            ASSERT_NEAR(jit.MeanGradient()[i], ref.MeanGradient()[i], 1e-9);
+        ASSERT_GT(jit.Execution().maxPathTapeBytes_, 0);
+        ASSERT_GT(jit.Execution().maxPathCheckpointBytes_, 0);
+        ASSERT_LE(jit.Execution().maxPathCleanupReserveBytes_, jit.Execution().maxPathTapeBytes_);
+    }
+} // namespace
+
+TEST(SegmentedMonteCarloTest, TestJitMatchesAadetForStraightLineAndLoopedWithRuntimeParameters) {
+    const ScopedThreads_ threads(2);
+    Script::SegmentedMonteCarloSettings_ settings;
+    settings.firstPath_ = 7;
+    settings.path_.segmentSteps_ = 3;
+
+    const auto straight = PrepareMonteCarlo();
+    const Script::BlackScholesSegmentedPath_ straightKernel(straight);
+    AssertSegmentedJitMatchesAadet(straightKernel, {105.0, 0.25, 0.04, 0.015, 3.5}, 37, settings);
+
+    const Date_ today(2026, 10, 1);
+    Vector_<Cell_> dates{Cell_("K"), Cell_("B"), Cell_(today)};
+    Vector_<Dal::String_> events{"100.0", "130.0", "alive = 1"};
+    for (int s = 1; s <= 12; ++s) {
+        dates.push_back(Cell_(today.AddDays(s * 15)));
+        events.push_back(s < 12 ? Dal::String_("IF SPOT() >= B:0.5 THEN alive = 0 END")
+                                : Dal::String_("IF SPOT() >= B:0.5 THEN alive = 0 END pay PAYS alive * MAX(SPOT() - K, 0.0)"));
+    }
+    const auto looped = PrepareMonteCarloProduct(Script::ScriptProductData_("looped_barrier", dates, events));
+    const Script::BlackScholesSegmentedPath_ loopedKernel(looped);
+    AssertSegmentedJitMatchesAadet(loopedKernel, {102.0, 0.24, 0.03, 0.01, 95.0, 138.0}, 45, settings);
+}

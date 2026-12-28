@@ -68,6 +68,16 @@ namespace Dal::AAD::Jit {
         }
 #endif
 
+        template <Op_ OP_> void UnaryKernel8(double* values) {
+            for (size_t i = 0; i < 8; ++i)
+                values[i] = EvalUnary<OP_>(values[i]);
+        }
+
+        void BinaryPow8(double* lhs, const double* rhs) {
+            for (size_t i = 0; i < 8; ++i)
+                lhs[i] = std::pow(lhs[i], rhs[i]);
+        }
+
         void PowLeftDeriv(double* valueAndOut, const double* base, const double* exponent) {
             for (size_t i = 0; i < 4; ++i)
                 valueAndOut[i] = PowLeftDerivScalar(base[i], exponent[i], valueAndOut[i]);
@@ -75,6 +85,16 @@ namespace Dal::AAD::Jit {
 
         void PowRightDeriv(double* valueAndOut, const double* base, const double* exponent) {
             for (size_t i = 0; i < 4; ++i)
+                valueAndOut[i] = PowRightDerivScalar(base[i], exponent[i], valueAndOut[i]);
+        }
+
+        void PowLeftDeriv8(double* valueAndOut, const double* base, const double* exponent) {
+            for (size_t i = 0; i < 8; ++i)
+                valueAndOut[i] = PowLeftDerivScalar(base[i], exponent[i], valueAndOut[i]);
+        }
+
+        void PowRightDeriv8(double* valueAndOut, const double* base, const double* exponent) {
+            for (size_t i = 0; i < 8; ++i)
                 valueAndOut[i] = PowRightDerivScalar(base[i], exponent[i], valueAndOut[i]);
         }
     } // namespace
@@ -102,5 +122,29 @@ namespace Dal::AAD::Jit {
     }
 
     std::uintptr_t PowDerivAddress(bool right) { return reinterpret_cast<std::uintptr_t>(right ? &PowRightDeriv : &PowLeftDeriv); }
+
+    std::uintptr_t UnaryAddress8(Op_ op) {
+        switch (op) {
+        case Op_::EXP:
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel8<Op_::EXP>);
+        case Op_::LOG:
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel8<Op_::LOG>);
+        case Op_::NCDF:
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel8<Op_::NCDF>);
+        case Op_::NPDF:
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel8<Op_::NPDF>);
+        case Op_::ERFC:
+            return reinterpret_cast<std::uintptr_t>(&UnaryKernel8<Op_::ERFC>);
+        default:
+            throw Unsupported_{"Unsupported JIT unary fallback"};
+        }
+    }
+
+    std::uintptr_t BinaryAddress8(Op_ op) {
+        Admit(op == Op_::POW, "Unsupported JIT binary fallback");
+        return reinterpret_cast<std::uintptr_t>(&BinaryPow8);
+    }
+
+    std::uintptr_t PowDerivAddress8(bool right) { return reinterpret_cast<std::uintptr_t>(right ? &PowRightDeriv8 : &PowLeftDeriv8); }
 } // namespace Dal::AAD::Jit
 #endif

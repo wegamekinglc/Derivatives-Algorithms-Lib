@@ -3,6 +3,7 @@ import math
 import dal
 
 from float_format import format_float
+from table_format import current_aad_engine, measure_ms, print_performance_table, print_table as shared_print_table
 
 
 TODAY = dal.Date_(2026, 10, 3)
@@ -23,24 +24,8 @@ def diagnostic_value(value):
     return format_float(0.0 if abs(value) < 1e-12 else value)
 
 
-def print_row(row, widths):
-    print("".join(f"{value:<{width}}" if i == 0 else f"{value:>{width}}"
-                  for i, (value, width) in enumerate(zip(row, widths))))
-
-
 def print_table(title, headers, rows):
-    rows = [[str(value) for value in row] for row in rows]
-    widths = [max(len(header), *(len(row[i]) for row in rows)) + 2 for i, header in enumerate(headers)]
-    line = "-" * sum(widths)
-    heading = "=" * max(70, sum(widths), len(title))
-    print("\n" + heading)
-    print(title)
-    print(heading)
-    print_row(headers, widths)
-    print(line)
-    for row in rows:
-        print_row(row, widths)
-    print(line)
+    shared_print_table(title, headers, rows, banner=True)
 
 
 def curve_instruments(knots, rates):
@@ -225,22 +210,27 @@ def product_contracts(discount):
 
 
 def value_script(name, product, model, price, paths):
-    values = []
-    for aad in [False, True]:
-        execution = dal.MonteCarloSettings_(method="sobol", compiled=True, enable_aad=aad, use_bb=True, smooth=1e-8)
-        if aad:
-            execution.second_order_inputs = ["STRIKE", "volOfVol"]
-        values.append(dal.MonteCarlo_ValueWithSettings(
-            product, model, paths,
-            valuation=dal.ScriptValuationSettings_(evaluation_date=TODAY), simulation=execution))
-    plain, adjoint = values
+    plain_exec = dal.MonteCarloSettings_(method="sobol", compiled=True, enable_aad=False, use_bb=True, smooth=1e-8)
+    aad_exec = dal.MonteCarloSettings_(
+        method="sobol", compiled=True, enable_aad=True, use_bb=True, smooth=1e-8, second_order_inputs=["STRIKE", "volOfVol"]
+    )
+    plain, plain_ms = measure_ms(
+        lambda: dal.MonteCarlo_ValueWithSettings(
+            product, model, paths, valuation=dal.ScriptValuationSettings_(evaluation_date=TODAY), simulation=plain_exec
+        )
+    )
+    adjoint, aad_ms = measure_ms(
+        lambda: dal.MonteCarlo_ValueWithSettings(
+            product, model, paths, valuation=dal.ScriptValuationSettings_(evaluation_date=TODAY), simulation=aad_exec
+        )
+    )
     if not math.isclose(plain["PV"], adjoint["PV"], rel_tol=0.0, abs_tol=1e-10):
         raise RuntimeError(f"AAD and plain PV differ for {name}")
     if abs(adjoint["PV"] - price.price) > 5 * price.standard_error + 0.0001:
         raise RuntimeError(f"Script and European pricer differ for {name}")
     if not all(math.isfinite(value) for value in adjoint.values()):
         raise RuntimeError(f"Non-finite AAD result for {name}")
-    return plain["PV"], adjoint
+    return plain["PV"], adjoint, plain_ms, aad_ms
 
 
 def validate_risks(risks, expiry):
@@ -258,18 +248,21 @@ def report_risks(risks, expiry):
                 [[label, diagnostic_value(risks[0][label]), diagnostic_value(risks[1][label])] for label in labels])
 
 
-def price_products(discount, model):
+def price_products(discount, model, perf):
     expiry, contracts = product_contracts(discount)
     settings = dal.GSRMonteCarloSettings_()
     settings.paths = 16384
     settings.seed = 27183
-    prices = dal.GSRSLV_EuropeanOptionPrices(model, [option for _, option, _ in contracts], settings)
+    prices, eur_ms = measure_ms(lambda: dal.GSRSLV_EuropeanOptionPrices(model, [option for _, option, _ in contracts], settings))
+    perf.append(("GSR-SLV European MC", "MRG32", "2 products, 16384 paths", eur_ms, ""))
     rows, risks = [], []
     for (name, _, product), price in zip(contracts, prices):
-        plain, adjoint = value_script(name, product, model, price, settings.paths)
+        plain, adjoint, plain_ms, aad_ms = value_script(name, product, model, price, settings.paths)
         rows.append([name, format_float(price.price), format_float(price.standard_error),
                      format_float(plain), format_float(adjoint["PV"]), diagnostic_value(adjoint["PV"] - plain)])
         risks.append(adjoint)
+        perf.append((f"{name} script primal", "Primal", "16384 Sobol paths", plain_ms, ""))
+        perf.append((f"{name} script AAD + d2", current_aad_engine(), "16384 Sobol paths", aad_ms, "STRIKE, volOfVol"))
     print_table("Product values: unit notional; identical contracts",
                 ["Product", "MRG32 PV", "Pair SE", "Sobol PV", "AAD PV", "AAD-plain"], rows)
     report_risks(risks, expiry)
@@ -278,10 +271,15 @@ def price_products(discount, model):
 def main():
     dal.EvaluationDate_Set(TODAY)
     print("Three-factor GSR + SLV: calibrated yield curve, illustrative Normal volatility quotes")
-    discount, snapshot = calibrate_curve()
-    gaussian = calibrate_gaussian(discount, snapshot)
-    smile = calibrate_slv(discount, snapshot, gaussian)
-    price_products(discount, smile)
+    perf = []
+    (discount, snapshot), curve_ms = measure_ms(calibrate_curve)
+    perf.append(("OIS curve calibration", current_aad_engine(), "9 quotes (AAD J)", curve_ms, ""))
+    gaussian, gauss_ms = measure_ms(lambda: calibrate_gaussian(discount, snapshot))
+    perf.append(("Gaussian vol calibration", "Analytic", "15 ATM caplets", gauss_ms, ""))
+    smile, slv_ms = measure_ms(lambda: calibrate_slv(discount, snapshot, gaussian))
+    perf.append(("SLV leverage calibration", "MC", "15 smile + 1 held-out", slv_ms, ""))
+    price_products(discount, smile, perf)
+    print_performance_table(perf)
     return 0
 
 

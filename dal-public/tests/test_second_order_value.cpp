@@ -21,6 +21,20 @@ TEST(RiskValueTest, TestMonteCarloSecondOrderUsesOrdinaryPricingSettings) {
     ASSERT_DOUBLE_EQ(result.at("d2_spot"), 4.0);
     ASSERT_DOUBLE_EQ(result.at("d2_SCALE"), 0.0);
     ASSERT_EQ(result.count("d2_vol"), 0);
+    ASSERT_EQ(result.count("d2[spot,SCALE]"), 0);
+    settings.fullHessian_ = true;
+    const auto full = ValueByMonteCarlo(product, model, 16, valuation, settings);
+    ASSERT_DOUBLE_EQ(full.at("d2[spot,SCALE]"), 200.0);
+    ASSERT_DOUBLE_EQ(full.at("d2[SCALE,spot]"), 200.0);
+    const auto structured = ValueByMonteCarloWithRisk(product, model, 16, {}, valuation, settings);
+    ASSERT_EQ(structured.LegacyValues(), full);
+    const auto matrix = structured.Hessian();
+    ASSERT_EQ(matrix.Rows(), 2);
+    ASSERT_EQ(matrix.Cols(), 2);
+    ASSERT_DOUBLE_EQ(matrix(0, 0), 4.0);
+    ASSERT_DOUBLE_EQ(matrix(0, 1), 200.0);
+    ASSERT_DOUBLE_EQ(matrix(1, 0), 200.0);
+    ASSERT_DOUBLE_EQ(matrix(1, 1), 0.0);
 }
 
 TEST(RiskValueTest, TestStructuredRiskRetainsSecondOrderSelection) {

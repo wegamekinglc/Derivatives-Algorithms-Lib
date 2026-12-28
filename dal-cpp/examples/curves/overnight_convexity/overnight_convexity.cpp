@@ -1,18 +1,20 @@
 #include <dal/platform/platform.hpp>
 
 #include <cmath>
-#include <iomanip>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include <dal/curve/overnightfuture.hpp>
 #include <dal/curve/ycconst.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/rootfind.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/storage/json.hpp>
 #include <dal/time/holidays.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -64,30 +66,39 @@ namespace {
                 const PreparedOvernightFuture_& future,
                 const PreparedOvernightFutureScript_& script,
                 const DiscountCurve_& curve,
-                double sigma) {
+                double sigma,
+                Examples::Table_* table,
+                std::vector<Examples::PerfRow_>* perf) {
         const OvernightFutureHullWhite_<double> params{REVERSION, sigma};
         const auto native = future.EvaluateHullWhite(curve, params);
         const auto interpreted = script.EvaluateHullWhite(curve, false, params);
         REQUIRE(std::abs(native.margin_ - interpreted.margin_) < 1.e-6, "Interpreted margin mismatch");
 
-        AAD::RecordingScope_ recording;
-        AAD::Number_ rate;
-        OvernightFutureHullWhite_<AAD::Number_> model;
-        recording.RegisterInput(rate, .03);
-        recording.RegisterInput(model.meanReversion_, REVERSION);
-        recording.RegisterInput(model.volatility_, sigma);
-        recording.StartRecording();
-        const Tape::DiscountPWC_<AAD::Number_> active("forecast", "GBP", {TODAY}, {rate});
-        auto result = script.EvaluateHullWhite(active, true, model);
-        recording.FinishRecording();
-        AAD::Adjoint(result.margin_) = 1.;
-        recording.Reverse();
-        REQUIRE(std::abs(AAD::Value(result.margin_) - native.margin_) < 1.e-6, "Compiled margin mismatch");
-        const double vega = AAD::AdjointValue(model.volatility_);
-        std::cout << std::left << std::setw(12) << name << std::right << std::setw(14) << ExampleFloat(native.price_, 8) << std::setw(14)
-                  << ExampleFloat(AAD::Value(result.price_), 8) << std::setw(13) << ExampleFloat(native.adjustment_ * 1.e4, 6) << std::setw(14)
-                  << ExampleFloat(AAD::AdjointValue(rate) * 1.e-4, 6) << std::setw(14)
-                  << ExampleFloat(AAD::AdjointValue(model.meanReversion_) * 1.e-4, 6) << std::setw(14) << ExampleFloat(vega * 1.e-4, 6) << '\n';
+        double aadPrice = 0.0, dRate = 0.0, dRev = 0.0, vega = 0.0;
+        const double aadMs = Examples::MeasureMedianMs(
+            [&] {
+                AAD::RecordingScope_ recording;
+                AAD::Number_ rate;
+                OvernightFutureHullWhite_<AAD::Number_> model;
+                recording.RegisterInput(rate, .03);
+                recording.RegisterInput(model.meanReversion_, REVERSION);
+                recording.RegisterInput(model.volatility_, sigma);
+                recording.StartRecording();
+                const Tape::DiscountPWC_<AAD::Number_> active("forecast", "GBP", {TODAY}, {rate});
+                auto result = script.EvaluateHullWhite(active, true, model);
+                recording.FinishRecording();
+                AAD::Adjoint(result.margin_) = 1.;
+                recording.Reverse();
+                REQUIRE(std::abs(AAD::Value(result.margin_) - native.margin_) < 1.e-6, "Compiled margin mismatch");
+                aadPrice = AAD::Value(result.price_);
+                dRate = AAD::AdjointValue(rate) * 1.e-4;
+                dRev = AAD::AdjointValue(model.meanReversion_) * 1.e-4;
+                vega = AAD::AdjointValue(model.volatility_);
+            },
+            1, 5);
+        table->AddRow({name, ExampleFloat(native.price_, 8), ExampleFloat(aadPrice, 8), ExampleFloat(native.adjustment_ * 1.e4, 6),
+                       ExampleFloat(dRate, 6), ExampleFloat(dRev, 6), ExampleFloat(vega * 1.e-4, 6), Examples::FmtMs(aadMs)});
+        perf->push_back({std::string(name) + " HW AAD", AAD::CurrentEngine().c_str(), "91D future", aadMs, "median of 5"});
         return vega;
     }
 } // namespace
@@ -97,21 +108,37 @@ int main() {
     const Tape::DiscountPWC_<double> curve("forecast", "GBP", {TODAY}, {.03});
     const auto compound = Contract("Compound"), average = Contract("Arithmetic");
     const auto calibration = Reload(compound, curve), trade = Reload(average, curve);
-    const double sigma = FitVolatility(calibration, curve, MARKET);
+    const auto [sigma, fitMs] = Examples::TimedMedian([&] { return FitVolatility(calibration, curve, MARKET); }, 1, 5);
     const double fitted = calibration.EvaluateHullWhite(curve, true, {REVERSION, sigma}).price_;
     REQUIRE(std::abs(sigma - .0065) < 1.e-10, "Incorrect implied volatility");
-    std::cout << "Compound quote (points)   market " << ExampleFloat(MARKET, 8) << "   fitted " << ExampleFloat(fitted, 8) << "   residual "
-              << ExampleFloat(fitted - MARKET, 8) << "   volatility " << ExampleFloat(sigma * 1.e4) << " bp\n"
-              << "Method         Native (pt)      AAD (pt)       c (bp)   Curve GBP/bp      a GBP/bp  Sigma GBP/bp\n";
-    const double calibrationVega = Show("Compound", compound, calibration, curve, sigma);
-    const double tradeVega = Show("Arithmetic", average, trade, curve, sigma);
+
+    std::cout << "\nCompound quote (points): market=" << ExampleFloat(MARKET, 8) << ", fitted=" << ExampleFloat(fitted, 8)
+              << ", residual=" << ExampleFloat(fitted - MARKET, 8) << ", volatility=" << ExampleFloat(sigma * 1.e4) << " bp\n";
+
+    Examples::Table_ table("Hull-White overnight futures convexity & AAD risk",
+                           {Examples::LeftCol("Method", 12), Examples::RightCol("Native (pt)", 13), Examples::RightCol("AAD (pt)", 13),
+                            Examples::RightCol("c (bp)", 11), Examples::RightCol("Curve GBP/bp", 13), Examples::RightCol("a GBP/bp", 11),
+                            Examples::RightCol("Sigma GBP/bp", 13), Examples::RightCol("AAD (ms)", 10)});
+    std::vector<Examples::PerfRow_> perf{{"HW volatility Brent fit", "bytecode", "compound future", fitMs, "median of 5"}};
+    const double calibrationVega = Show("Compound", compound, calibration, curve, sigma, &table, &perf);
+    const double tradeVega = Show("Arithmetic", average, trade, curve, sigma, &table, &perf);
+    table.Print(std::cout, true);
+
     const double quoteRisk = tradeVega / calibrationVega * 5000.;
     const auto reprice = [&](double quote) {
         return trade.EvaluateHullWhite(curve, true, {REVERSION, FitVolatility(calibration, curve, quote)}).margin_;
     };
     const double h = 1.e-5;
-    const double bumped = (reprice(MARKET + h) - reprice(MARKET - h)) / (2. * h);
+    const auto [bumped, refitMs] = Examples::TimedOnce([&] { return (reprice(MARKET + h) - reprice(MARKET - h)) / (2. * h); });
     REQUIRE(std::abs(quoteRisk - bumped) < .001, "Quote sensitivity mismatch");
-    std::cout << "Arithmetic margin sensitivity (GBP per compound price point)     AAD " << ExampleFloat(quoteRisk, 4) << "   refit "
-              << ExampleFloat(bumped, 4) << '\n';
+
+    Examples::Table_ qTable("Arithmetic margin sensitivity (GBP per compound price point)",
+                            {Examples::LeftCol("Method", 18), Examples::RightCol("Sensitivity", 14), Examples::RightCol("Abs diff", 12)});
+    qTable.AddRow({"AAD chain rule", ExampleFloat(quoteRisk, 4), Examples::FmtSci(std::abs(quoteRisk - bumped), 2)});
+    qTable.AddRow({"Bump and refit", ExampleFloat(bumped, 4), "0.00e+00"});
+    qTable.Print();
+
+    perf.push_back({"Bump-and-refit check", "bytecode", "2 vol refits", refitMs, ""});
+    Examples::PrintPerformanceTable(perf);
+    return 0;
 }

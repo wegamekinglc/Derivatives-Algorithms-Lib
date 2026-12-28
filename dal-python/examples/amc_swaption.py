@@ -3,6 +3,7 @@
 import argparse
 
 import dal
+from table_format import format_ms, measure_median_ms, print_performance_table, print_table
 
 
 TODAY = dal.Date_(2026, 9, 28)
@@ -35,29 +36,37 @@ def gsr_model():
     return dal.GSRModelData_New("USD GSR", curve, volatility)
 
 
-def show(label, rows, model, paths, show_cashflows):
+def show(label, rows, model, paths, show_cashflows, summary_rows, perf_rows):
     dates, events = zip(*rows)
     product = dal.Product_New(list(dates), list(events))
     valuation = dal.ScriptValuationSettings_(evaluation_date=TODAY)
-    simulation = dal.MonteCarloSettings_(lsmc_training_paths=paths)
-    pv = dal.MonteCarlo_ValueWithSettings(
-        product, model, paths, valuation=valuation, simulation=simulation,
-    )["PV"]
-    print(f"## {label}\n\nPV per unit notional = {pv:.8f}\n")
-    print("| Date or definition | Script |")
-    print("|---|---|")
-    for date, event in rows:
-        print(f"| `{date}` | `{event}` |")
-    print()
+    simulation = dal.MonteCarloSettings_(compiled=True, lsmc_training_paths=paths)
+    res, ms = measure_median_ms(
+        lambda: dal.MonteCarlo_ValueWithSettings(product, model, paths, valuation=valuation, simulation=simulation),
+        warmup=1,
+        rounds=3,
+    )
+    pv = res["PV"]
+    summary_rows.append([label, str(paths), f"{pv:.8f}", format_ms(ms)])
+    perf_rows.append((label, "PhysicalAMC", f"{paths} paths", ms, "median of 3"))
+    print_table(
+        f"{label} event table (PV per unit notional = {pv:.8f})",
+        ["Date or definition", "Script"],
+        [[str(date), str(event)] for date, event in rows],
+        alignments=["<", "<"],
+        min_widths=[20, 44],
+    )
     if show_cashflows:
-        print("| Stream | Amount date | Payment date | Amount expression |")
-        print("|---|---|---|---|")
-        for coupon in dal.Product_Describe(product)["coupons"]:
-            print(
-                f"| {coupon['stream']} | {coupon['amount_date']} | {coupon['payment_date']}"
-                f" | `{coupon['amount_expression']}` |"
-            )
-        print()
+        print_table(
+            f"{label} expanded swap cash flows",
+            ["Stream", "Amount date", "Payment date", "Amount expression"],
+            [
+                [c["stream"], str(c["amount_date"]), str(c["payment_date"]), c["amount_expression"]]
+                for c in dal.Product_Describe(product)["coupons"]
+            ],
+            alignments=["<", "<", "<", "<"],
+            min_widths=[10, 12, 12, 32],
+        )
 
 
 def main():
@@ -66,8 +75,18 @@ def main():
     parser.add_argument("--cashflows", action="store_true", help="show expanded swap cash flows")
     args = parser.parse_args()
     model = gsr_model()
+    summary_rows = []
+    perf_rows = []
     for label, bermudan in (("European payer swaption", False), ("Bermudan payer swaption", True)):
-        show(label, exercise_table(bermudan), model, args.paths, args.cashflows)
+        show(label, exercise_table(bermudan), model, args.paths, args.cashflows, summary_rows, perf_rows)
+    print_table(
+        "Physical swaption AMC valuation summary",
+        ["Contract", "Paths", "PV (per notional)", "Median (ms)"],
+        summary_rows,
+        alignments=["<", ">", ">", ">"],
+        min_widths=[26, 8, 18, 12],
+    )
+    print_performance_table(perf_rows)
 
 
 if __name__ == "__main__":

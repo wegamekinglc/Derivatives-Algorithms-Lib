@@ -14,7 +14,7 @@
 #include <dal/platform/initall.hpp>
 #include <dal/time/holidays.hpp>
 
-#include "../../floatformat.hpp"
+#include "../../exampletable.hpp"
 
 using namespace Dal;
 
@@ -76,7 +76,8 @@ int main() {
     const CurveCalibrationSpec_ spec = CalibrationSpec();
     CurveCalibrationOptions_ options;
     options.computeForwardJacobian_ = false;
-    const auto calibration = std::make_shared<CurveCalibrationResult_>(CalibrateYieldCurve(spec, options));
+    const auto [calibration, calMs] = Examples::TimedMedian(
+        [&] { return std::make_shared<CurveCalibrationResult_>(CalibrateYieldCurve(spec, options)); }, 1, 5);
 
     RatePricingMarket_ market;
     market.valuationTime_ = DateTime_(spec.today_, 9, 0);
@@ -87,9 +88,11 @@ int main() {
     RateQuoteRiskProvenanceConfig_ config;
     config.calibrationId_ = "usd-ois";
     config.componentKeyByParameterBlock_[spec.curveName_] = "discount";
-    const auto provenance = BuildSingleCurveQuoteRiskProvenance(spec, *calibration, options, market, config);
+    const auto [provenance, provMs] =
+        Examples::TimedMedian([&] { return BuildSingleCurveQuoteRiskProvenance(spec, *calibration, options, market, config); }, 1, 5);
     REQUIRE(provenance.Available(), provenance.Reason());
-    const auto risk = AggregateRatePortfolioQuoteRisk({Trade(spec)}, market, {provenance});
+    const auto trade = Trade(spec);
+    const auto [risk, aggMs] = Examples::TimedMedian([&] { return AggregateRatePortfolioQuoteRisk({trade}, market, {provenance}); }, 1, 5);
     REQUIRE(risk.provenanceFailures_.empty(), "Quote-risk aggregation reported a provenance failure");
     REQUIRE(risk.policy_ == "UnconvertedByActualPvCcy", "Unexpected quote-risk currency policy");
 
@@ -98,15 +101,15 @@ int main() {
     std::cout << "state scheme: " << provenance.State().scheme_ << '\n';
     std::cout << "state fingerprint: " << provenance.State().fingerprint_ << '\n';
     std::cout << "policy: " << risk.policy_ << '\n';
-    std::cout << '\n' << std::string(70, '=') << "\n  Quote risk by market instrument\n"
-              << std::string(70, '=') << "\n\n";
-    const Vector_<int> w = {34, 10, 26, 22};
-    std::cout << std::left << std::setw(w[0]) << "Quote key" << std::setw(w[1]) << "Currency"
-              << std::right << std::setw(w[2]) << "dPV/dDecimalQuote" << std::setw(w[3]) << "DV01" << '\n';
-    std::cout << std::string(92, '-') << '\n';
+    Examples::Table_ table("Quote risk by market instrument",
+                           {Examples::LeftCol("Quote key", 28), Examples::LeftCol("Currency", 8), Examples::RightCol("dPV/dDecimalQuote", 18),
+                            Examples::RightCol("DV01", 16)});
     for (const auto& bucket : risk.buckets_)
-        std::cout << std::left << std::setw(w[0]) << bucket.quoteKey_ << std::setw(w[1]) << bucket.actualPvCcy_.String() << std::right
-                  << std::setw(w[2]) << ExampleFloat(bucket.dPvDDecimalQuote_, 6) << std::setw(w[3]) << ExampleFloat(bucket.dv01_, 6) << '\n';
-    std::cout << std::string(92, '-') << "\n\n";
+        table.AddRow({bucket.quoteKey_.c_str(), bucket.actualPvCcy_.String(), ExampleFloat(bucket.dPvDDecimalQuote_, 6),
+                      ExampleFloat(bucket.dv01_, 6)});
+    table.Print();
+    Examples::PrintPerformanceTable({{"Curve calibration", "Native C++", "3 deposits", calMs, "median of 5"},
+                                     {"Quote-risk provenance", "Native C++", "1 curve", provMs, "median of 5"},
+                                     {"Portfolio quote-risk aggregation", "Native C++", "1 trade, 3 buckets", aggMs, "median of 5"}});
     return 0;
 }

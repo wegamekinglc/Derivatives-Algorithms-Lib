@@ -146,5 +146,6 @@ namespace Dal {
         template class DiscountPWLF_<Dal::AAD::Number_>;
         template class DiscountPWLF_<Dal::AAD::Number_, DiscountCurve_<Dal::AAD::Number_>>;
         template class DiscountPWLF_<Dal::AAD::Jit::RecordNumber_>;
+        template class DiscountPWLF_<Dal::AAD::Jit::RecordNumber_, DiscountCurve_<Dal::AAD::Jit::RecordNumber_>>;
     } // namespace Tape
 } // namespace Dal

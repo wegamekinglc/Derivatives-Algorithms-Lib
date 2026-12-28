@@ -209,6 +209,19 @@ namespace Dal::AAD {
         [[nodiscard]] const Vector_<String_>& AssetNames() const override { return assetNames_; }
         [[nodiscard]] size_t SimDim() const override { return steps_.size() * 5; }
         [[nodiscard]] const Vector_<Date_>& Grid() const { return grid_; }
+        [[nodiscard]] size_t StepCount() const { return steps_.size(); }
+        [[nodiscard]] const Matrix_<>& StepFlow(size_t step) const { return steps_[step].transition_.flow_; }
+        [[nodiscard]] const std::array<T_, 5>& StepShift(size_t step) const { return steps_[step].transition_.shift_; }
+        [[nodiscard]] const Matrix_<T_>& StepLower(size_t step) const { return steps_[step].lower_; }
+        [[nodiscard]] bool IsForeignCurrency(const String_& currency) const { return IsForeign(currency); }
+        [[nodiscard]] double CurrencyReversion(const String_& currency) const {
+            return IsForeign(currency) ? dynamics_->foreignA_ : dynamics_->domesticA_;
+        }
+        [[nodiscard]] T_ ZeroStateForwardFactor(
+            const String_& currency, const String_& tenor, const Date_& fixingDate, const Date_& start, const Date_& end) const {
+            const XccyGaussianState_<T_> zero{fixingDate};
+            return ProjectionBond(currency, tenor, zero, start) / ProjectionBond(currency, tenor, zero, end);
+        }
         [[nodiscard]] const Vector_<T_*>& Parameters() const override { return parameters_; }
         [[nodiscard]] const Vector_<String_>& ParameterLabels() const override { return parameterLabels_; }
         [[nodiscard]] bool ValidParameterValue(size_t parameter, double value) const override {

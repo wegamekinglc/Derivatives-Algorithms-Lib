@@ -282,7 +282,9 @@ conventions. `PAYER` pays the fixed rate and receives the floating rate.
 Use `RECEIVER` for the reverse direction. The template requires regular
 floating periods that match the model's index tenor. For explicitly defined
 coupons, put the currency alone on the declaration row and write each coupon
-as `Swap2Y PAYS amount ON yyyy-mm-dd` on its amount determination date.
+on its amount determination date. Use `Swap2Y PAYS amount ON yyyy-mm-dd`
+for a fixed payment date or `Swap2Y PAYS amount ON T+2BD` for a two-business-day
+[payment lag](../methodology/script_engine.md#payment-lag).
 Omitting `ON` sets the payment date to the event date. Each stream pays
 strictly after its final eligible exercise date. Excel uses date cells for
 event dates and text cells for the right column, including `1.0` and `0.03`.
@@ -326,8 +328,10 @@ stream unset if the holder has passed on every processed exercise. A selected
 stream contributes its remaining payments and closes all future exercise
 rights. `MonteCarlo_ValueWithRisk` also supplies first-order AAD with frozen
 regression coefficients and a smooth exercise decision when AAD is enabled.
-With one factor, compiled AAD accepts named frozen diagonal second derivatives
-and `RetrainedBump` adds the common-path secant from retraining the policy.
+With one factor and positive Gaussian pivots, compiled `Frozen` replay
+supports [selected diagonal and cross derivatives](../methodology/aad/monte-carlo-second-order.md).
+For first-order risk, `RetrainedBump` adds the common-path secant from
+retraining the policy.
 
 With two factors, passive pricing and diagnostics accept zero volatility and
 singular correlation. The step covariance integrates the piecewise volatility
