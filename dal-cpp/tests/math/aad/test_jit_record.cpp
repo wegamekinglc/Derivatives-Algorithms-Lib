@@ -2964,6 +2964,80 @@ TEST(JitRecordTest, TestBuildTangentGraphLoopStepInputsAndLookup2DMatchesFiniteD
 }
 
 namespace {
+    struct ScopedKernelCacheRestore_ {
+        Jit::CacheStats_ saved_;
+        ScopedKernelCacheRestore_() : saved_(Jit::KernelCacheStats()) {}
+        ~ScopedKernelCacheRestore_() {
+            Jit::ConfigureKernelCache(saved_.maxEntries_, saved_.maxCodeBytes_);
+            Jit::ClearKernelCache(false);
+        }
+    };
+
+    Jit::Graph_ BuildSizedCacheGraph(size_t depth, double tag) {
+        Jit::Graph_ g{2, 1};
+        const auto x = g.Input(0), y = g.Input(1), z = g.Input(2);
+        auto acc = x * tag + y * z;
+        for (size_t i = 0; i < depth; ++i)
+            acc = Jit::Exp(acc * 0.05 + y * (0.01 * static_cast<double>(i + 1))) + acc * 0.5;
+        g.root_ = acc.slot_;
+        return g;
+    }
+} // namespace
+
+TEST(JitRecordTest, TestKernelCacheGovernanceByteBudgetStatsAndReset) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const ScopedKernelCacheRestore_ restore;
+    Jit::ConfigureKernelCache(64U, 16U * 1024U * 1024U);
+    Jit::ClearKernelCache(true);
+
+    const auto empty = Jit::KernelCacheStats();
+    ASSERT_EQ(empty.entries_, 0U);
+    ASSERT_EQ(empty.codeBytes_, 0U);
+    ASSERT_EQ(empty.hits_, 0U);
+    ASSERT_EQ(empty.misses_, 0U);
+    ASSERT_EQ(empty.evictions_, 0U);
+
+    const auto g1 = BuildSizedCacheGraph(1, 1.1);
+    const auto g2 = BuildSizedCacheGraph(1, 2.2);
+    const auto k1 = Jit::Compile(g1);
+    const auto k2 = Jit::Compile(g2);
+    ASSERT_FALSE(k1.cacheHit_);
+    ASSERT_FALSE(k2.cacheHit_);
+    ASSERT_TRUE(Jit::Compile(g1).cacheHit_); // Promote g1 to MRU; g2 becomes LRU.
+
+    const auto mid = Jit::KernelCacheStats();
+    ASSERT_EQ(mid.entries_, 2U);
+    ASSERT_EQ(mid.codeBytes_, k1.codeBytes_ + k2.codeBytes_);
+    ASSERT_EQ(mid.hits_, 1U);
+    ASSERT_EQ(mid.misses_, 2U);
+    ASSERT_EQ(mid.evictions_, 0U);
+
+    // Tight byte budget evicts LRU (g2) while keeping MRU (g1).
+    Jit::ConfigureKernelCache(64U, k1.codeBytes_ + k2.codeBytes_ - 1U);
+    const auto trimmed = Jit::KernelCacheStats();
+    ASSERT_EQ(trimmed.entries_, 1U);
+    ASSERT_EQ(trimmed.codeBytes_, k1.codeBytes_);
+    ASSERT_EQ(trimmed.evictions_, 1U);
+    ASSERT_TRUE(Jit::Compile(g1).cacheHit_);
+
+    // An oversized kernel compiles and runs uncached without thrashing existing cached entries.
+    const auto gBig = BuildSizedCacheGraph(18, 3.3);
+    const auto kBig = Jit::Compile(gBig);
+    ASSERT_FALSE(kBig.cacheHit_);
+    ASSERT_GT(kBig.codeBytes_, Jit::KernelCacheStats().maxCodeBytes_);
+    ASSERT_EQ(Jit::KernelCacheStats().entries_, 1U);
+    ASSERT_TRUE(Jit::Compile(g1).cacheHit_);
+
+    // Zero capacity disables caching cleanly without failing compilation.
+    Jit::ConfigureKernelCache(0U, 0U);
+    ASSERT_EQ(Jit::KernelCacheStats().entries_, 0U);
+    ASSERT_EQ(Jit::KernelCacheStats().codeBytes_, 0U);
+    ASSERT_FALSE(Jit::Compile(g1).cacheHit_);
+    ASSERT_EQ(Jit::KernelCacheStats().entries_, 0U);
+}
+
+namespace {
     bool ContainsEvexMap3Opcode(const std::uint8_t* code, size_t size, std::uint8_t op) {
         if (!code || size < 5)
             return false;
