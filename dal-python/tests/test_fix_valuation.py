@@ -419,7 +419,7 @@ def test_settings_are_copied_before_gil_release(historical_fix):
     try:
         start.set()
         result = dal.MonteCarlo_ValueWithSettings(
-            product, data, 2**18, valuation=valuation, simulation=simulation
+            product, data, 2**20, valuation=valuation, simulation=simulation
         )
         assert progressed.is_set()
         assert_pv(result, 160.0)
