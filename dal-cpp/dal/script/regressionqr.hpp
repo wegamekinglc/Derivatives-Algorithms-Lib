@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 #include <dal/math/simdkernels.hpp>
@@ -80,12 +81,14 @@ namespace Dal::Script::RegressionQR {
         ws->normsReady_ = true;
     }
 
-    template <size_t N_> std::pair<size_t, double> SelectPivot(const Workspace_<N_>& ws, size_t step) {
+    template <size_t N_> std::pair<size_t, double> SelectPivot(const Workspace_<N_>& ws, size_t step, double minNormSq = 0.0) {
+        // Keep the first eligible column when the dot products differ only by summation roundoff.
+        const double normFactor = 1.0 + ws.rows_ * std::numeric_limits<double>::epsilon();
         size_t pivot = step;
         double best = 0.0;
         for (size_t term = step; term < ws.basis_; ++term) {
             const double squared = ws.colNormSq_[term];
-            if (squared > best) {
+            if (squared > (best < minNormSq ? best : best * normFactor)) {
                 best = squared;
                 pivot = term;
             }
@@ -122,9 +125,10 @@ namespace Dal::Script::RegressionQR {
     template <size_t N_> size_t Factorize(Workspace_<N_>* ws, double rankTolerance) {
         EnsureNorms(ws);
         size_t rank = 0;
+        const double minNormSq = rankTolerance * rankTolerance;
         for (size_t step = 0; step < ws->basis_; ++step) {
-            const auto [pivot, best] = SelectPivot(*ws, step);
-            if (!std::isfinite(best) || best < rankTolerance * rankTolerance)
+            const auto [pivot, best] = SelectPivot(*ws, step, minNormSq);
+            if (!std::isfinite(best) || best < minNormSq)
                 break;
             SwapPivot(ws, step, pivot);
             ws->upper_[step][step] = std::sqrt(best);

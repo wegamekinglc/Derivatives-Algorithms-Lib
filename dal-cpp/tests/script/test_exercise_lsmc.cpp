@@ -518,6 +518,24 @@ TEST(ScriptExerciseLSMCTest, TestThreeStateRegressionRecoversCubicInteraction) {
     ASSERT_NEAR(RegressionPredict(fit, std::array<double, 3>{1.25, -2.5, 3.0}), 7.0 + 0.2 * 1.25 + 0.25 + 0.9 - 0.1875, 1e-9);
 }
 
+TEST(ScriptExerciseLSMCTest, TestQrPivotKeepsFirstEligibleColumnAcrossRoundoff) {
+    constexpr double rankTolerance = 1e-10;
+    const auto check = [&](double first, double second, size_t expected) {
+        RegressionQR::Workspace_<2> ws;
+        ws.rows_ = 4;
+        ws.basis_ = 2;
+        ws.permutation_ = {0, 1};
+        ws.columns_[0] = {first, 0.0, 0.0, 0.0};
+        ws.columns_[1] = {second, 0.0, 0.0, 0.0};
+        ws.targets_ = {1.0, 0.0, 0.0, 0.0};
+        ASSERT_EQ(RegressionQR::Factorize(&ws, rankTolerance), 1U);
+        ASSERT_EQ(ws.permutation_[0], expected);
+    };
+    ASSERT_NO_FATAL_FAILURE(check(1.0, std::nextafter(1.0, 2.0), 0));
+    ASSERT_NO_FATAL_FAILURE(check(0.5, 1.0, 1));
+    ASSERT_NO_FATAL_FAILURE(check(std::nextafter(rankTolerance, 0.0), rankTolerance, 1));
+}
+
 TEST(ScriptExerciseLSMCTest, TestQrNormPreservesVerySmallAndVeryLargeColumns) {
     for (double magnitude : {std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::max() / 4.}) {
         Vector_<> column(4, magnitude);
