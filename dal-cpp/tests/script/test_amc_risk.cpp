@@ -16,6 +16,46 @@
 using namespace Dal;
 using namespace Dal::Script;
 
+TEST(ScriptAmericanCashflowRiskTest, TestFrozenSwaptionRiskMatchesAcrossTrainingEngines) {
+    if (!AAD::JitAvailable())
+        GTEST_SKIP();
+    const Date_ today(2026, 10, 1), first(2027, 10, 1), second(2028, 4, 1), end(2028, 10, 1);
+    const Handle_<GSRCurveData_> curve(new GSRCurveData_("curve", today, "USD", {today, end}, {0., -0.06}, {}, {}));
+    const Handle_<GSRVolData_> vol(new GSRVolData_("vol", {today}, {0.02}, {today}, {1.}));
+    const Handle_<ModelData_> model(new GSRModelData_("gsr", curve, vol));
+    const ScriptProductData_ product(
+        "amc",
+        {Cell_("K"), Cell_("STREAM Swap"), Cell_(first), Cell_(first), Cell_(second), Cell_(second), Cell_(end),
+         Cell_("STREAM Tail"), Cell_(second), Cell_(second), Cell_(end)},
+        {"0.03", "USD", "EXERCISE INTO Swap", "Swap PAYS 0.5 * FIX(IR[USD,LIBOR_6M_LCH,2027-10-01]) ON 2028-04-01",
+         "Swap PAYS -0.5 * K", "Swap PAYS 0.5 * FIX(IR[USD,LIBOR_6M_LCH,2028-04-01]) ON 2028-10-01", "Swap PAYS -0.5 * K",
+         "USD", "EXERCISE INTO Tail", "Tail PAYS 0.5 * FIX(IR[USD,LIBOR_6M_LCH,2028-04-01]) ON 2028-10-01", "Tail PAYS -0.5 * K"});
+    ScriptValuationSettings_ valuation;
+    valuation.evaluationDate_ = today;
+    constexpr size_t PATHS = 16384;
+    for (const auto& [trainingPaths, seed] : {std::pair{4096, 0}, std::pair{1024, 6}, std::pair{256, 11}}) {
+        SCOPED_TRACE(trainingPaths);
+        MonteCarloSettings_ settings;
+        settings.enableAad_ = true;
+        settings.smooth_ = 1.e-3;
+        settings.lsmcTrainingPaths_ = trainingPaths;
+        if (seed != 0) {
+            settings.lsmcRqmcReplicates_ = 2;
+            settings.lsmcTrainingSeed_ = seed;
+            settings.lsmcPricingSeed_ = 542;
+        }
+        settings.aadEngine_ = "AADET";
+        const auto reference = MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
+        settings.aadEngine_ = "JIT";
+        const auto jit = MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
+        ASSERT_EQ(reference.aad_.Backend(), "AADET");
+        ASSERT_EQ(jit.aad_.Backend(), "JIT") << jit.aad_.fallback_.c_str();
+        ASSERT_NEAR(jit.aggregated_ / PATHS, reference.aggregated_ / PATHS, 1.e-10);
+        for (const auto* risk : {"logdf:OIS:2028-10-01", "g:2026-10-01", "H:2026-10-01", "K"})
+            ASSERT_NEAR(jit[risk], reference[risk], 1.e-8) << risk;
+    }
+}
+
 TEST(ScriptAmericanCashflowRiskTest, TestFrozenSwaptionReplaysCouponCurvature) {
     const Date_ valuationDate(2026, 10, 1), exerciseDate(2027, 10, 1), paymentDate(2028, 10, 1);
     constexpr double fixed = 0.3;

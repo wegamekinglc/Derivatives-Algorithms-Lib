@@ -496,7 +496,7 @@ namespace Dal::Script {
             const size_t normalized = RegressionQR::Normalize(&ws, false);
             if (normalized != ws.basis_)
                 return normalized;
-            const size_t rank = RegressionQR::Factorize(&ws, QR_RANK_TOLERANCE);
+            const size_t rank = RegressionQR::Factorize(&ws, QR_RANK_TOLERANCE, 2);
             if (rank == ws.basis_)
                 *coefficients = RegressionQR::Recover(ws, rank);
             return rank;
@@ -978,26 +978,16 @@ namespace Dal::Script {
             }
             if (TryRunJitForwardPhase(ctx, batchPlan, pathOffset))
                 return;
-            ThreadPool_* pool = ThreadPool_::GetInstance();
-            Vector_<std::unique_ptr<ThreadState_>> threadStates(pool->NumThreads());
-            SimulationTaskGroup_ tasks(pool, batchPlan.BatchCount());
-            for (size_t batchIndex = 0; batchIndex < batchPlan.BatchCount(); ++batchIndex) {
-                const PathBatch_ batch = batchPlan.BatchAt(batchIndex);
-                tasks.Spawn([&, batch]() {
-                    AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
-                    auto& local = threadStates[ThreadPool_::ThreadNum()];
-                    if (!local)
-                        local = std::make_unique<ThreadState_>(ctx);
-                    ThreadState_& state = *local;
-                    ctx.storage_.ZeroPaths(batch.firstPath_, batch.pathCount_);
-                    state.random_->SkipTo(pathOffset + batch.firstPath_);
-                    initialize.Finish();
-                    for (size_t i = 0; i < batch.pathCount_; ++i)
-                        EvaluateRecordedPath(state, ctx, batch.firstPath_ + i);
-                    return true;
-                });
-            }
-            tasks.Complete();
+            Detail::RunLsmcBatches<ThreadState_>(batchPlan, [&](size_t, const PathBatch_& batch, auto& state) {
+                AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
+                if (!state)
+                    state = std::make_unique<ThreadState_>(ctx);
+                ctx.storage_.ZeroPaths(batch.firstPath_, batch.pathCount_);
+                state->random_->SkipTo(pathOffset + batch.firstPath_);
+                initialize.Finish();
+                for (size_t i = 0; i < batch.pathCount_; ++i)
+                    EvaluateRecordedPath(*state, ctx, batch.firstPath_ + i);
+            });
         }
 
         // Deterministic-rate models retain the scalar discount-ratio fast path.
@@ -1523,25 +1513,14 @@ namespace Dal::Script {
             for (auto& outcome : outcomes)
                 outcome.exerciseCounts_ = Vector_<size_t>(ctx.scan_.days_.size(), 0);
 
-            ThreadPool_* pool = ThreadPool_::GetInstance();
-            Vector_<std::unique_ptr<ReplayWorkspace_>> workspaces(pool->NumThreads());
-            SimulationTaskGroup_ tasks(pool, batchPlan.BatchCount());
-            for (size_t batchIndex = 0; batchIndex < batchPlan.BatchCount(); ++batchIndex) {
-                const PathBatch_ batch = batchPlan.BatchAt(batchIndex);
-                tasks.Spawn([&, batch, batchIndex]() {
-                    AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
-                    ReplayOutcome_& outcome = outcomes[batchIndex];
-                    auto& local = workspaces[ThreadPool_::ThreadNum()];
-                    if (!local)
-                        local = std::make_unique<ReplayWorkspace_>(ctx, regressions);
-                    auto& state = local->state_;
-                    state.random_->SkipTo(pricingPathOffset + batch.firstPath_);
-                    initialize.Finish();
-                    ReplayPriceChunks(local.get(), batch, chunks, &outcome, &chunkSums);
-                    return true;
-                });
-            }
-            tasks.Complete();
+            Detail::RunLsmcBatches<ReplayWorkspace_>(batchPlan, [&](size_t index, const PathBatch_& batch, auto& local) {
+                AAD::ProfilingSpan_ initialize(AAD::AADProfilingPhase_::Value_::WORKER_INIT);
+                if (!local)
+                    local = std::make_unique<ReplayWorkspace_>(ctx, regressions);
+                local->state_.random_->SkipTo(pricingPathOffset + batch.firstPath_);
+                initialize.Finish();
+                ReplayPriceChunks(local.get(), batch, chunks, &outcomes[index], &chunkSums);
+            });
 
             // Fixed reduction order keeps results independent of worker scheduling.
             AAD::ProfilingSpan_ reduce(AAD::AADProfilingPhase_::Value_::REDUCE);

@@ -108,6 +108,26 @@ def portfolio(start):
     return dal.ScenarioPortfolio_New(market, [swap(start), option])
 
 
+@pytest.mark.parametrize("operation", [dal.RevaluePortfolio, dal.EstimatePortfolioChange])
+def test_scenarios_withhold_only_the_overflowing_currency(operation):
+    market = dal.RatePricingMarket_(
+        valuation_time=dal.DateTime_(TODAY, 9, 0), result_currency="USD",
+        curve_components={"usd": curve(-0.04)}, fixings=dal.MarketFixingSnapshot_New({}),
+    )
+    call = dal.EquityVanilla_New("CALL", 1.0, [EXPIRY])
+    underlying = dal.BSModelData_New(100.0, 0.2, 0.0, 0.0)
+    options = [dal.ScenarioOption_New(name, currency, call, underlying)
+               for name, currency in (("a", "USD"), ("b", "USD"), ("c", "EUR"))]
+    book = dal.ScenarioPortfolio_New(market, options)
+    shifts = [dal.SpotShift_New(name, 1.0, 1.e308) for name in ("a", "b", "c")]
+    result = operation(book, shifts)
+    first, overflow, other = result["trades"]
+    assert first["change"] > 0.0
+    assert overflow["change"] is None and overflow["error"]
+    assert other["change"] == pytest.approx(1.e308)
+    assert result["changes_by_currency"] == {"EUR": other["change"]}
+
+
 def test_scenarios_replay_order_and_withhold_partial_totals():
     book = portfolio(dal.Date_(2026, 10, 1))
     add = dal.SpotShift_New("put", 1.0, 10.0)

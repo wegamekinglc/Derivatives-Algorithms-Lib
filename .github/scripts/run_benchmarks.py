@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -70,12 +71,24 @@ def run_benchmark(test: dict, build_root: Path, results_dir: Path, resource_usag
         except OSError as error:
             output.write(f"Could not run {name}: {error}\n")
             status = 127
-    if properties.get("WILL_FAIL") is True:
+    text = output_file.read_text(encoding="utf-8", errors="replace")
+    print(text, flush=True)
+    required = properties.get("PASS_REGULAR_EXPRESSION", [])
+    skip = properties.get("SKIP_REGULAR_EXPRESSION", [])
+    forbidden = properties.get("FAIL_REGULAR_EXPRESSION", [])
+    if required or skip or forbidden or properties.get("WILL_FAIL"):
         (results_dir / f"{name}.raw.status").write_text(f"{status}\n", encoding="utf-8")
-        if process_completed and status >= 0:
+    if process_completed and status >= 0:
+        if any(re.search(pattern, text) for pattern in skip):
+            (results_dir / f"{name}.status").write_text("skipped\n", encoding="utf-8")
+            return 0
+        if required:
+            status = int(not any(re.search(pattern, text) for pattern in required))
+        if any(re.search(pattern, text) for pattern in forbidden):
+            status = 1
+        if properties.get("WILL_FAIL") is True:
             status = int(status == 0)
     (results_dir / f"{name}.status").write_text(f"{status}\n", encoding="utf-8")
-    print(output_file.read_text(encoding="utf-8", errors="replace"), flush=True)
     return status
 
 

@@ -1183,9 +1183,7 @@ namespace Dal {
         };
 
         class CurveLogDfAdjoint_ {
-            enum class Kind_ { PWC, LOG_LINEAR, CACHED_TAPE };
             const NodeSensitivityPreparation_* prep_ = nullptr;
-            Kind_ kind_ = Kind_::CACHED_TAPE;
             Vector_<Date_> pwcKnots_;
             Vector_<> pwcDt_;
             Date_ logDfAnchor_;
@@ -1272,7 +1270,6 @@ namespace Dal {
         public:
             CurveLogDfAdjoint_(const DiscountCurve_* target, const NodeSensitivityPreparation_* prep) : prep_(prep) {
                 if (const auto* pwc = dynamic_cast<const Tape::DiscountPWC_<double>*>(target)) {
-                    kind_ = Kind_::PWC;
                     pwcKnots_ = pwc->KnotDates();
                     const int n = static_cast<int>(pwcKnots_.size());
                     pwcDt_.Resize(n > 1 ? n - 1 : 0);
@@ -1282,7 +1279,6 @@ namespace Dal {
                 }
                 if (const auto* logDf = dynamic_cast<const Tape::DiscountLogDF_<double>*>(target);
                     logDf && logDf->Scheme() == LogDfScheme_::Value_::LOG_LINEAR) {
-                    kind_ = Kind_::LOG_LINEAR;
                     const auto& dates = logDf->NodeDates();
                     logDfAnchor_ = dates.front();
                     logDfDayCount_ = logDf->DayCount();
@@ -1295,12 +1291,12 @@ namespace Dal {
             void AddLogDfAdjoint(const Date_& from, const Date_& to, double w, Vector_<>* grad) {
                 if (w == 0.0 || from == to)
                     return;
-                if (kind_ == Kind_::PWC) {
+                if (!pwcKnots_.empty()) {
                     AddPwcIntegralTo(to, -w, grad);
                     AddPwcIntegralTo(from, w, grad);
                     return;
                 }
-                if (kind_ == Kind_::LOG_LINEAR) {
+                if (!logDfYf_.empty()) {
                     AddLogLinearAt(to, w, grad);
                     AddLogLinearAt(from, -w, grad);
                     return;

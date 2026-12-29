@@ -1209,9 +1209,7 @@ namespace Dal::AAD::Jit {
         }
 
         // One rounding decision per slot of a shared loop body, across all calls and iterations.
-        ComparisonInputs_ ComparisonArithmetic(const Graph_& g, bool forwardOnly) {
-            if (!forwardOnly)
-                return {};
+        ComparisonInputs_ ComparisonArithmetic(const Graph_& g, bool preserveOutputRounding) {
             ComparisonInputs_ compared;
             compared.bodies_.resize(g.loopBodies_.size());
             std::vector<std::vector<const LoopCall_*>> callers(g.loopBodies_.size());
@@ -1247,6 +1245,10 @@ namespace Dal::AAD::Jit {
                 }
             };
             seed(g, NO_OPERAND);
+            if (preserveOutputRounding) {
+                for (size_t i = 0; i < g.OutputCount(); ++i)
+                    mark(NO_OPERAND, g.OutputAt(i));
+            }
             for (size_t b = 0; b < g.loopBodies_.size(); ++b) {
                 const auto& lb = *g.loopBodies_[b];
                 Admit(lb.body_.loopCalls_.empty() && lb.body_.active_ == lb.invariants_ + lb.stepInputs_ + lb.carries_ &&
@@ -1597,7 +1599,7 @@ namespace Dal::AAD::Jit {
                 if (p == -0.5)
                     return EmitReciprocal(EmitNode(Op_::SQRT, l, NO_OPERAND, NO_OPERAND, isActive_[l], false));
                 if (p == -2.0 || p == -3.0 || p == -4.0)
-                    return EmitReciprocal(TrySimplifyPowSquareChain(l, -p));
+                    return TrySimplifyPowSquareChain(EmitReciprocal(l), -p);
                 return NO_OPERAND;
             }
 
@@ -1618,6 +1620,9 @@ namespace Dal::AAD::Jit {
                 const auto& inner = out_.nodes_[l - out_.Inputs()];
                 if (op == Op_::NEG && inner.op_ == Op_::NEG)
                     return inner.left_;
+                // Each active ABS contributes its own -1 adjoint at zero.
+                if (op == Op_::ABS && !forwardOnly_ && isActive_[l])
+                    return NO_OPERAND;
                 if (op == Op_::ABS && inner.op_ == Op_::ABS)
                     return l;
                 if (op == Op_::ABS && inner.op_ == Op_::NEG)
@@ -7993,12 +7998,12 @@ namespace Dal::AAD::Jit {
         public:
             explicit Code_(const Graph_& raw, bool forwardOnly = false)
                 : CodeGenerator(4096, Xbyak::AutoGrow), forwardOnly_(forwardOnly), fma_(AVX512_ || HasFma()) {
-                const Graph_ graph = Simplify(raw, ComparisonArithmetic(raw, forwardOnly_), NO_OPERAND, true, forwardOnly_);
+                const Graph_ graph = Simplify(raw, ComparisonArithmetic(raw, raw.preserveOutputRounding_), NO_OPERAND, true, forwardOnly_);
                 guards_ = graph.guards_;
                 const auto slots = graph.Slots();
                 Admit(slots <= MAX_SLOTS && graph.root_ < slots, "Invalid JIT graph");
                 // Simplification can expose a multiply or remap the slots and loop body IDs.
-                const auto compared = ComparisonArithmetic(graph, forwardOnly_ && fma_);
+                const auto compared = ComparisonArithmetic(graph, raw.preserveOutputRounding_);
                 const Primals_ plan(graph, &guards_, compared, false, forwardOnly_, fma_, FREG_COUNT);
                 std::vector<Primals_> bodyPlans;
                 std::vector<Primals_> dualBodyPlans;
@@ -8158,7 +8163,7 @@ namespace Dal::AAD::Jit {
             h = Mix64(h, g.normals_);
             h = Mix64(h, g.passiveParams_);
             h = Mix64(h, g.root_);
-            h = Mix64(h, g.portfolio_ | (static_cast<unsigned>(g.checkpoint_) << 1));
+            h = Mix64(h, g.portfolio_ | (static_cast<unsigned>(g.checkpoint_) << 1) | (static_cast<unsigned>(g.preserveOutputRounding_) << 2));
             h = Mix64(h, g.outputs_.size());
             for (const size_t s : g.outputs_)
                 h = Mix64(h, s);

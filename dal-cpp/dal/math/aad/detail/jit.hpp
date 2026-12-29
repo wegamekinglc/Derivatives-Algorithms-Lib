@@ -196,6 +196,7 @@ namespace Dal::AAD::Jit {
         size_t literals_ = 0;
         bool portfolio_ = false;
         bool checkpoint_ = false;
+        bool preserveOutputRounding_ = false;
         Scalar_ Literal(double x) {
             if (x == 1.0 || (x == 0.0 && !std::signbit(x))) {
                 auto& slot = x == 1.0 ? one_ : zero_;
@@ -214,7 +215,7 @@ namespace Dal::AAD::Jit {
             return result;
         }
         bool operator==(const Graph_& other) const {
-            return portfolio_ == other.portfolio_ && checkpoint_ == other.checkpoint_ &&
+            return portfolio_ == other.portfolio_ && checkpoint_ == other.checkpoint_ && preserveOutputRounding_ == other.preserveOutputRounding_ &&
                    std::tie(active_, normals_, passiveParams_, root_, outputs_, nodes_, guards_, tables_, loopCalls_) ==
                        std::tie(other.active_, other.normals_, other.passiveParams_, other.root_, other.outputs_, other.nodes_, other.guards_,
                                 other.tables_, other.loopCalls_) &&

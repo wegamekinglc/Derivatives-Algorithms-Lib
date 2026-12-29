@@ -8,6 +8,7 @@
 #include <dal/platform/strict.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/regressionqr.hpp>
+#include <dal/script/simulation.hpp>
 
 namespace Dal::Script {
     namespace {
@@ -50,7 +51,7 @@ namespace Dal::Script {
             size_t rows_ = 0;
         };
 
-        constexpr size_t TSQR_CHUNK_ROWS = 512;
+        using RegressionQR::TSQR_CHUNK_ROWS;
 
         struct FeaturePowers_ {
             std::array<std::array<Vector_<double>, 4>, 3> data_;
@@ -246,18 +247,16 @@ namespace Dal::Script {
             Vector_<TsqrBlock_> blocks(nChunks);
             ThreadPool_* pool = ThreadPool_::GetInstance();
             if (nChunks >= 4 && pool->NumThreads() > 1) {
-                Vector_<TaskHandle_> handles;
-                handles.reserve(nChunks);
+                SimulationTaskGroup_ tasks(pool, nChunks);
                 for (size_t c = 0; c < nChunks; ++c) {
                     const size_t first = c * TSQR_CHUNK_ROWS;
                     const size_t n = std::min(TSQR_CHUNK_ROWS, compact.rows_ - first);
-                    handles.push_back(pool->SpawnTask([&, c, first, n]() {
+                    tasks.Spawn([&, c, first, n]() {
                         blocks[c] = ReduceTsqrChunk(compact, fit, *preScales, first, n);
                         return true;
-                    }));
+                    });
                 }
-                for (auto& h : handles)
-                    pool->ActiveWait(h);
+                tasks.Complete();
             } else {
                 for (size_t c = 0; c < nChunks; ++c) {
                     const size_t first = c * TSQR_CHUNK_ROWS;
@@ -339,7 +338,7 @@ namespace Dal::Script {
         }
 
         QrWorkspace_ BuildNormalizedWorkspace(const CompactRows_& compact, const ExerciseRegression_& fit) {
-            if (compact.rows_ <= 2 * TSQR_CHUNK_ROWS) {
+            if (compact.rows_ <= RegressionQR::DIRECT_QR_ROWS) {
                 auto ws = MakeDirectWorkspace(compact, fit);
                 REQUIRE2(RegressionQR::Normalize(&ws, true) == ws.basis_, "InvalidRegressionInput: multivariate basis norm overflow", ScriptError_);
                 return ws;
@@ -363,7 +362,7 @@ namespace Dal::Script {
                 fit->basisDegree_ = candidate;
                 fit->powers_ = powers;
                 auto ws = BuildNormalizedWorkspace(compact, *fit);
-                const size_t rank = RegressionQR::Factorize(&ws, RANK_TOLERANCE);
+                const size_t rank = RegressionQR::Factorize(&ws, RANK_TOLERANCE, 2);
                 if (rank <= 1)
                     continue;
                 fit->coefficients_ = RegressionQR::Recover(ws, rank);
