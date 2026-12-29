@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -18,6 +19,7 @@
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/operators.hpp>
 #include <dal/model/blackscholes.hpp>
+#include <dal/script/detail/simulationobserver.hpp>
 #include <dal/script/diagnostics.hpp>
 #include <dal/script/lsmc.hpp>
 #include <dal/script/regressionqr.hpp>
@@ -518,38 +520,50 @@ TEST(ScriptExerciseLSMCTest, TestThreeStateRegressionRecoversCubicInteraction) {
     ASSERT_NEAR(RegressionPredict(fit, std::array<double, 3>{1.25, -2.5, 3.0}), 7.0 + 0.2 * 1.25 + 0.25 + 0.9 - 0.1875, 1e-9);
 }
 
-TEST(ScriptExerciseLSMCTest, TestQrPivotKeepsFirstEligibleColumnAcrossRoundoff) {
-    constexpr double rankTolerance = 1e-10;
-    const auto check = [&](double first, double second, size_t expected) {
-        RegressionQR::Workspace_<2> ws;
-        ws.rows_ = 4;
-        ws.basis_ = 2;
-        ws.permutation_ = {0, 1};
-        ws.columns_[0] = {first, 0.0, 0.0, 0.0};
-        ws.columns_[1] = {second, 0.0, 0.0, 0.0};
-        ws.targets_ = {1.0, 0.0, 0.0, 0.0};
-        ASSERT_EQ(RegressionQR::Factorize(&ws, rankTolerance), 1U);
-        ASSERT_EQ(ws.permutation_[0], expected);
-    };
-    ASSERT_NO_FATAL_FAILURE(check(1.0, std::nextafter(1.0, 2.0), 0));
-    ASSERT_NO_FATAL_FAILURE(check(0.5, 1.0, 1));
-    ASSERT_NO_FATAL_FAILURE(check(std::nextafter(rankTolerance, 0.0), rankTolerance, 1));
-}
+TEST(ScriptExerciseLSMCTest, TestQrAnchorsOnlyInitialNearUnitTies) {
+    RegressionQR::Workspace_<4> ws;
+    ws.basis_ = 4;
+    constexpr double EPS = std::numeric_limits<double>::epsilon();
+    ws.colNormSq_ = {1.0 - EPS, 1.0, 1.0, 1.0 + 15 * EPS};
+    ws.permutation_ = {0, 1, 2, 3};
+    ASSERT_EQ(RegressionQR::SelectPivot(ws, 0).first, 3u);
+    for (size_t step : {0u, 1u}) {
+        const auto pivot = RegressionQR::SelectPivot(ws, step, 2);
+        ASSERT_EQ(pivot.first, step);
+        ASSERT_EQ(pivot.second, ws.colNormSq_[step]);
+    }
+    ASSERT_EQ(RegressionQR::SelectPivot(ws, 2, 2).first, 3u);
+    std::swap(ws.permutation_[0], ws.permutation_[1]);
+    ASSERT_EQ(RegressionQR::SelectPivot(ws, 1, 2).first, 3u);
+    std::swap(ws.permutation_[0], ws.permutation_[1]);
+    ws.colNormSq_[0] = 0.0;
+    ASSERT_EQ(RegressionQR::SelectPivot(ws, 0, 2).first, 3u);
+    ws.colNormSq_[3] = 1.0 + 17 * EPS;
+    ASSERT_EQ(RegressionQR::SelectPivot(ws, 1, 2).first, 3u);
 
-TEST(ScriptExerciseLSMCTest, TestQrPivotUsesLargestRemainingNormForRoundoff) {
-    constexpr double eps = std::numeric_limits<double>::epsilon();
-    constexpr double rankTolerance = 1e-10;
-    RegressionQR::Workspace_<3> ws;
+    // A one-ulp change in the middle residual must not displace the largest of three.
     ws.rows_ = 60;
-    ws.basis_ = 3;
     for (int k : {60, 61}) {
         SCOPED_TRACE(k);
-        // Only the last two columns are within roundoff of the maximum in both cases.
-        ws.colNormSq_ = {0.5, 0.5 * (1.0 + k * eps), 0.5 * (1.0 + 90.0 * eps)};
-        const auto [pivot, squared] = RegressionQR::SelectPivot(ws, 0, rankTolerance * rankTolerance);
-        ASSERT_EQ(pivot, 1U);
-        ASSERT_EQ(squared, ws.colNormSq_[1]);
+        ws.colNormSq_ = {1.0, 0.5, 0.5 * (1.0 + k * EPS), 0.5 * (1.0 + 90 * EPS)};
+        const auto [pivot, squared] = RegressionQR::SelectPivot(ws, 1, 2);
+        ASSERT_EQ(pivot, 3u);
+        ASSERT_EQ(squared, ws.colNormSq_[pivot]);
     }
+}
+
+TEST(ScriptExerciseLSMCTest, TestQrKeepsLargestResidualAtRankThreshold) {
+    RegressionQR::Workspace_<3> ws;
+    ws.rows_ = ws.basis_ = 3;
+    constexpr double CUTOFF = 1.e-10;
+    ws.columns_[0] = {1., 0., 0.};
+    ws.columns_[1] = {1., std::nextafter(CUTOFF, 0.), 0.};
+    ws.columns_[2] = {1., 0., CUTOFF};
+    ws.permutation_ = {0, 1, 2};
+    ws.targets_ = {1., 2., 3.};
+    ASSERT_EQ(RegressionQR::Normalize(&ws, false), 3u);
+    ASSERT_EQ(RegressionQR::Factorize(&ws, CUTOFF, 2), 2u);
+    ASSERT_EQ(ws.permutation_[1], 2u);
 }
 
 TEST(ScriptExerciseLSMCTest, TestQrNormPreservesVerySmallAndVeryLargeColumns) {
@@ -1271,6 +1285,68 @@ TEST(ScriptExerciseLSMCTest, TestRqmcThreadInvarianceBitwise) {
         ASSERT_EQ(BitsOf(aadOne.aggregated_), BitsOf(aadFour.aggregated_));
         for (size_t i = 0; i < aadOne.risks_.size(); ++i)
             ASSERT_EQ(BitsOf(aadOne.risks_[i]), BitsOf(aadFour.risks_[i]));
+    }
+}
+
+TEST(ScriptExerciseLSMCTest, TestTsqrDrainsAcceptedChunksOnSubmissionFailure) {
+    struct FailSecondSubmission_ : Script::Detail::SimulationObserver_ {
+        size_t count_ = 0;
+        void AfterSubmission() override {
+            if (++count_ == 2)
+                THROW("TSQR submission failure");
+        }
+    } observer;
+    PoolRestore_ pool;
+    pool.pool_->Start(2, true);
+    if (pool.pool_->NumThreads() < 2)
+        GTEST_SKIP();
+    constexpr size_t ROWS = 2048;
+    Vector_<> first(ROWS), second(ROWS), targets(ROWS);
+    Vector_<char> included(ROWS, 1);
+    for (size_t i = 0; i < ROWS; ++i) {
+        first[i] = static_cast<double>(i % 29);
+        second[i] = static_cast<double>(i % 17);
+        targets[i] = 2.0 * first[i] + second[i];
+    }
+    const MultivariateRegressionRows_ rows{{first.data(), second.data(), nullptr}, targets.data(), included.data(), ROWS, 2};
+    {
+        Script::Detail::ScopedSimulationObserver_ scope(&observer);
+        ASSERT_THROW(SolveMultivariateExerciseRegression(rows, 3), Dal::Exception_);
+    }
+    ASSERT_EQ(observer.count_, 2u);
+    const auto fit = SolveMultivariateExerciseRegression(rows, 3);
+    ASSERT_EQ(fit.effectiveRank_, 10u);
+    ASSERT_NEAR(RegressionPredict(fit, std::array<double, 3>{1., 2., 0.}), 4., 1.e-10);
+}
+
+TEST(ScriptExerciseLSMCTest, TestConcurrentExternalExerciseValuationsMatchSerial) {
+    PoolRestore_ pool;
+    pool.pool_->Start(2, true);
+    for (const bool jit : {false, true}) {
+        if (jit && !AAD::JitAvailable())
+            continue;
+        const auto price = [jit]() {
+            ScriptValuationSettings_ valuation;
+            valuation.evaluationDate_ = EvalDate();
+            MonteCarloSettings_ settings;
+            settings.compiled_ = jit;
+            settings.aadEngine_ = jit ? "JIT" : "AADET";
+            settings.lsmcTrainingPaths_ = 32768;
+            const auto product = ExerciseOnlyProduct(WeeklyDates(3));
+            return MCSimulation<double>(product, StandardModel(), 32768, valuation, settings).aggregated_;
+        };
+        const double expected = price();
+        std::promise<void> start;
+        const auto ready = start.get_future().share();
+        std::array<std::future<double>, 4> results;
+        for (auto& result : results)
+            result = std::async(std::launch::async, [ready, price]() {
+                ready.wait();
+                return price();
+            });
+        start.set_value();
+        for (auto& result : results)
+            ASSERT_EQ(BitsOf(result.get()), BitsOf(expected));
     }
 }
 

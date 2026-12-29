@@ -49,11 +49,6 @@ namespace {
     }
 } // namespace
 
-#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && defined(__AVX512F__)
-// GCC inlines the LV loop into main after the AVX-512 input setup.
-// Keep its cache-line offsets stable across changes to linked cold code.
-[[gnu::aligned(64)]]
-#endif
 int main(int argc, char** argv) {
     if (argc > 1)
         return RunActiveInterpolationProfile(argc, argv);

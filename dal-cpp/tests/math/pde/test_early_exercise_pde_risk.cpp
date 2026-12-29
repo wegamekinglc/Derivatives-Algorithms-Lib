@@ -5,6 +5,7 @@
 #include <future>
 #include <limits>
 
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/math/aad/native.hpp>
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/pde/earlyexercisepdeinternal.hpp>
@@ -749,6 +750,68 @@ TEST(EarlyExercisePdeRiskTest, TestUpwindChoicesAreDiagnosticsAndDoNotAutomatica
     }
     ASSERT_TRUE(changed);
     ASSERT_EQ(result.Risks()[2].status_, EarlyExercisePdeRiskAvailability_("AVAILABLE"));
+}
+
+TEST(EarlyExercisePdeRiskTest, TestParallelRollbacksFitAdmittedWorkspace) {
+    namespace I = EarlyExercisePdeRiskInternal;
+    struct RestorePool_ {
+        ThreadPool_* pool_ = ThreadPool_::GetInstance();
+        size_t threads_ = pool_->NumThreads();
+        bool active_ = pool_->IsActive();
+        ~RestorePool_() {
+            pool_->Start(threads_, true);
+            if (!active_)
+                pool_->Stop();
+        }
+    } restore;
+    auto r = RiskRequest();
+    r.valuation_.settings_.gridPoints_ = 101;
+    r.valuation_.settings_.ordinarySteps_ = 100;
+    I::RollbackCounts_ serialCounts, parallelCounts, tightCounts;
+    restore.pool_->Start(1, true);
+    const auto serial = I::Evaluator_::Run(r, nullptr, &serialCounts);
+    restore.pool_->Start(4, true);
+    if (restore.pool_->NumThreads() < 2)
+        GTEST_SKIP();
+    const auto parallel = I::Evaluator_::Run(r, nullptr, &parallelCounts);
+    {
+        restore.pool_->Start(2, true);
+        const auto idle = EvaluateEarlyExercisePdeRisk(r);
+        // Occupy the only background thread so the caller runs both rollback tasks.
+        std::promise<void> started, release;
+        auto blocker = restore.pool_->SpawnTask([&started, resume = release.get_future()] {
+            started.set_value();
+            resume.wait();
+            return true;
+        });
+        started.get_future().get();
+        const auto busy = EvaluateEarlyExercisePdeRisk(r);
+        release.set_value();
+        ASSERT_TRUE(blocker.get());
+        ASSERT_EQ(busy.Scenarios().size(), 17u);
+        const auto& bump = busy.Scenarios()[5];
+        ASSERT_GE(busy.Execution().peakWorkspaceBytes_, 2 * (bump.numericPayloadBytes_ + bump.peakWorkspaceBytes_));
+        ASSERT_EQ(busy.Execution().peakWorkspaceBytes_, idle.Execution().peakWorkspaceBytes_);
+        ASSERT_EQ(busy.Execution().peakNativeBytes_, idle.Execution().peakNativeBytes_);
+    }
+    r.risk_.workspaceBudgetBytes_ = serial.Plan().plannedWorkspaceBytes_;
+    const auto tight = I::Evaluator_::Run(r, nullptr, &tightCounts);
+    ASSERT_GT(parallel.Plan().plannedWorkspaceBytes_, r.risk_.workspaceBudgetBytes_);
+    ASSERT_GT(parallel.Execution().peakWorkspaceBytes_, serial.Execution().peakWorkspaceBytes_);
+    ASSERT_LE(parallel.Execution().peakWorkspaceBytes_, parallel.Plan().plannedWorkspaceBytes_);
+    ASSERT_EQ(tight.Execution().peakWorkspaceBytes_, serial.Execution().peakWorkspaceBytes_);
+    ASSERT_LE(tight.Execution().peakWorkspaceBytes_, r.risk_.workspaceBudgetBytes_);
+    ASSERT_EQ(tight.Execution().workUnits_, parallel.Execution().workUnits_);
+    ASSERT_EQ(parallel.Execution().attemptedScenarios_, 17u);
+    ASSERT_EQ(parallel.Execution().workUnits_, 1700u * 99);
+    for (const auto& counts : {serialCounts, parallelCounts, tightCounts}) {
+        ASSERT_EQ(counts.rollbacks_, 13u);
+        ASSERT_EQ(counts.solves_, 1300u);
+        ASSERT_EQ(counts.workUnits_, 1300u * 99);
+    }
+    ASSERT_EQ(tight.Scenarios().size(), parallel.Scenarios().size());
+    for (size_t i = 0; i < tight.Scenarios().size(); ++i)
+        ASSERT_EQ(tight.Scenarios()[i].price_, parallel.Scenarios()[i].price_);
 }
 
 TEST(EarlyExercisePdeRiskTest, TestParallelAndSpotReuseMatchIndependentRollbacksBitwise) {

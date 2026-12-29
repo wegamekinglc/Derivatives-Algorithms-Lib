@@ -10,6 +10,9 @@
 #include <dal/math/vectors.hpp>
 
 namespace Dal::Script::RegressionQR {
+    constexpr size_t TSQR_CHUNK_ROWS = 512;
+    constexpr size_t DIRECT_QR_ROWS = 2 * TSQR_CHUNK_ROWS;
+
     template <size_t N_> struct Workspace_ {
         size_t rows_ = 0;
         size_t basis_ = 0;
@@ -81,7 +84,7 @@ namespace Dal::Script::RegressionQR {
         ws->normsReady_ = true;
     }
 
-    template <size_t N_> std::pair<size_t, double> SelectPivot(const Workspace_<N_>& ws, size_t step, double minNormSq = 0.0) {
+    template <size_t N_> std::pair<size_t, double> SelectPivot(const Workspace_<N_>& ws, size_t step, size_t preferredUnitColumns = 0) {
         size_t pivot = step;
         double best = 0.0;
         for (size_t term = step; term < ws.basis_; ++term) {
@@ -91,12 +94,12 @@ namespace Dal::Script::RegressionQR {
                 pivot = term;
             }
         }
-        // Near equality is not transitive. Compare earlier eligible columns to the same maximum.
-        const double normFactor = 1.0 + ws.rows_ * std::numeric_limits<double>::epsilon();
-        for (size_t term = step; term < pivot; ++term) {
-            const double squared = ws.colNormSq_[term];
-            if (squared >= minNormSq && squared * normFactor >= best)
-                return {term, squared};
+        // Keep the intercept and first centered feature in order only for normalized ties.
+        if (step < preferredUnitColumns && ws.permutation_[step] == step) {
+            constexpr double BAND = 16.0 * std::numeric_limits<double>::epsilon();
+            const double leading = ws.colNormSq_[step];
+            if (std::abs(leading - 1.0) <= BAND && best - leading <= BAND)
+                return {step, leading};
         }
         return {pivot, best};
     }
@@ -127,13 +130,12 @@ namespace Dal::Script::RegressionQR {
         }
     }
 
-    template <size_t N_> size_t Factorize(Workspace_<N_>* ws, double rankTolerance) {
+    template <size_t N_> size_t Factorize(Workspace_<N_>* ws, double rankTolerance, size_t preferredUnitColumns = 0) {
         EnsureNorms(ws);
         size_t rank = 0;
-        const double minNormSq = rankTolerance * rankTolerance;
         for (size_t step = 0; step < ws->basis_; ++step) {
-            const auto [pivot, best] = SelectPivot(*ws, step, minNormSq);
-            if (!std::isfinite(best) || best < minNormSq)
+            const auto [pivot, best] = SelectPivot(*ws, step, preferredUnitColumns);
+            if (!std::isfinite(best) || best < rankTolerance * rankTolerance)
                 break;
             SwapPivot(ws, step, pivot);
             ws->upper_[step][step] = std::sqrt(best);

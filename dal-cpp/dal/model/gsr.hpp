@@ -310,16 +310,34 @@ namespace Dal::AAD {
                 return Dal::exp(Accumulate<N_>(bond.intercept_, [&](size_t i) { return -(bond.loading_[i] * state[i]); }));
         }
 
-        [[nodiscard]] static T_ Bond(const Bond_& bond, const T_* state) {
-            return WithSmallFactorCount<1, 4>(
-                bond.loading_.size(),
-                [&](auto count) { return SmallBond<decltype(count)::value>(bond, state); },
-                [&]() -> T_ {
-                    T_ exponent = bond.intercept_;
-                    for (size_t i = 0; i < bond.loading_.size(); ++i)
-                        exponent -= bond.loading_[i] * state[i];
-                    return Dal::exp(exponent);
-                });
+        // Round before accumulation so scalar AMC regressors match the JIT on FMA targets.
+#if defined(__GNUC__) && __GNUC__ >= 12
+        static double AmcProduct(double left, double right) { return __builtin_assoc_barrier(left * right); }
+#elif defined(_MSC_VER)
+        __declspec(noinline) static double AmcProduct(double left, double right) { return left * right; }
+#else
+        __attribute__((noinline)) static double AmcProduct(double left, double right) { return left * right; }
+#endif
+
+        template <bool Round_, class R_> static auto PathProduct(const T_& left, const R_& right) {
+            if constexpr (Round_)
+                return AmcProduct(left, right);
+            else
+                return left * right;
+        }
+
+        template <bool Round_ = false> [[nodiscard]] static T_ Bond(const Bond_& bond, const T_* state) {
+            const auto general = [&]() -> T_ {
+                T_ exponent = bond.intercept_;
+                for (size_t i = 0; i < bond.loading_.size(); ++i)
+                    exponent -= PathProduct<Round_>(bond.loading_[i], state[i]);
+                return Dal::exp(exponent);
+            };
+            if constexpr (Round_)
+                return general();
+            else
+                return WithSmallFactorCount<1, 4>(
+                    bond.loading_.size(), [&](auto count) { return SmallBond<decltype(count)::value>(bond, state); }, general);
         }
 
         template <class F_>
@@ -635,14 +653,15 @@ namespace Dal::AAD {
                                  0.5 * Quadratic(step->loading_, StateVariance(0.0, from)) + (2.0 / 3.0) * variance;
         }
 
+        template <bool Round_ = false>
         void AdvancePathGeneral(const Step_& step, const double* gaussian, T_* state, T_* logNumeraire) const {
             T_ logDiscount = step.a_;
             for (size_t i = 0; i < NumFactors(); ++i)
-                logDiscount -= step.loading_[i] * state[i] + step.discountNormals_[i] * gaussian[i];
+                logDiscount -= PathProduct<Round_>(step.loading_[i], state[i]) + PathProduct<Round_>(step.discountNormals_[i], gaussian[i]);
             *logNumeraire -= logDiscount;
             for (size_t i = 0; i < NumFactors(); ++i)
                 for (size_t j = 0; j <= i; ++j)
-                    state[i] += step.lower_(static_cast<int>(i), static_cast<int>(j)) * gaussian[j];
+                    state[i] += PathProduct<Round_>(step.lower_(static_cast<int>(i), static_cast<int>(j)), gaussian[j]);
         }
 
         template <size_t I_> static void AdvanceFactor(const Step_& step, const double* gaussian, T_* state) {
@@ -779,7 +798,7 @@ namespace Dal::AAD {
             return true;
         }
 
-        template <class F_>
+        template <bool Round_, class F_>
         void GeneratePathWithState(const Vector_<>& gaussian, Scenario_<T_>* path, T_* state, size_t statePrefix, const F_& observe) const {
             T_ logNumeraire(0.0);
             const T_ zeroSpot(0.0);
@@ -787,7 +806,10 @@ namespace Dal::AAD {
             for (size_t i = 0; i < productTimeLine_.size(); ++i) {
                 const auto& step = steps_[i];
                 if (step.advances_) {
-                    AdvancePath(step, &gaussian[gaussianSlot], state, &logNumeraire);
+                    if constexpr (Round_)
+                        AdvancePathGeneral<true>(step, &gaussian[gaussianSlot], state, &logNumeraire);
+                    else
+                        AdvancePath(step, &gaussian[gaussianSlot], state, &logNumeraire);
                     gaussianSlot += NumFactors();
                 }
                 observe(i, state);
@@ -799,10 +821,10 @@ namespace Dal::AAD {
                     const size_t prefix = i == 0 ? statePrefix : 0;
                     prices.Resize(prefix + bonds_[i].size());
                     for (const auto& bond : bonds_[i])
-                        prices[prefix + bond.index_] = Bond(bond, state);
+                        prices[prefix + bond.index_] = Bond<Round_>(bond, state);
                     WriteObservations(i, [&](const Bond_& bond) -> const T_& { return prices[prefix + bond.index_]; }, &sample);
                 } else
-                    WriteObservations(i, [&](const Bond_& bond) { return Bond(bond, state); }, &sample);
+                    WriteObservations(i, [&](const Bond_& bond) { return Bond<Round_>(bond, state); }, &sample);
             }
         }
 
@@ -1212,7 +1234,7 @@ namespace Dal::AAD {
             if (path->empty())
                 return;
             size_t slot = 0;
-            GenerateObservedPath(gaussian, path, [&](size_t sample, const T_* state) {
+            GenerateObservedPath<std::is_same_v<T_, double>>(gaussian, path, [&](size_t sample, const T_* state) {
                 while (slot < stateSamples.size() && stateSamples[slot] == sample) {
                     std::copy_n(state, factors, states->begin() + slot * factors);
                     ++slot;
@@ -1221,18 +1243,18 @@ namespace Dal::AAD {
         }
 
     private:
-        template <class F_> void GenerateObservedPath(const Vector_<>& gaussian, Scenario_<T_>* path, const F_& observe) const {
+        template <bool Round_ = false, class F_> void GenerateObservedPath(const Vector_<>& gaussian, Scenario_<T_>* path, const F_& observe) const {
             const size_t factors = NumFactors();
             if (factors == 1) {
                 T_ state(0.0);
-                GeneratePathWithState(gaussian, path, &state, 0, observe);
+                GeneratePathWithState<Round_>(gaussian, path, &state, 0, observe);
             } else {
                 auto& state = (*path)[0].modelScratch_;
                 state.Resize(factors);
                 // First-sample bond caching shares this vector; establish capacity before taking state pointers.
                 state.reserve(factors + (reuseBonds_[0] ? bonds_[0].size() : 0));
                 std::fill(state.begin(), state.end(), T_(0.0));
-                GeneratePathWithState(gaussian, path, &state[0], factors, observe);
+                GeneratePathWithState<Round_>(gaussian, path, &state[0], factors, observe);
             }
         }
     };

@@ -52,21 +52,14 @@ OLD_PRECISE_SOBOL_CASE = "Sobol FillNormal precise (100K x 10D)"
 PRECISE_SOBOL_CASE = "Sobol FillNormal precise opt-in (100K x 10D)"
 GENERIC_JOINT_OVERHEAD_LIMIT_PERCENT = 20.0
 UNIT_TO_NS = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
-NUMBER = r"[0-9]+(?:\.[0-9]+)?"
+NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|(?i:inf(?:inity)?|nan))"
 ROW = re.compile(
     rf"^(?P<name>\S(?:.*?\S)?)\s+"
     rf"(?P<median>{NUMBER})\s+(?P<median_unit>ns|us|ms|s)\s+"
     rf"(?P<minimum>{NUMBER})\s+(?P<minimum_unit>ns|us|ms|s)\s+"
     rf"(?P<maximum>{NUMBER})\s+(?P<maximum_unit>ns|us|ms|s)\s+"
-    r"(?P<reps>[0-9]+)\s*$"
+    r"(?P<reps>[+-]?[0-9]+)\s*$"
 )
-
-
-def validate_parser_sample(name: str, value: float, reps: int, results: dict[str, float]) -> None:
-    if name in results:
-        raise ValueError(f"duplicate parser benchmark: {name}")
-    if not math.isfinite(value) or value <= 0 or reps < 10:
-        raise ValueError(f"invalid parser benchmark sample: {name}")
 
 
 def parse_benchmark_output(output: str, *, parser_suite: bool = False) -> dict[str, float]:
@@ -75,12 +68,19 @@ def parse_benchmark_output(output: str, *, parser_suite: bool = False) -> dict[s
     for line in output.splitlines():
         match = ROW.match(line)
         if match:
-            minimum = Decimal(match.group("minimum"))
             name = match.group("name")
-            value = float(minimum * UNIT_TO_NS[match.group("minimum_unit")])
-            if parser_suite:
-                validate_parser_sample(name, value, int(match.group("reps")), results)
-            results[name] = value
+            kind = "parser " if parser_suite else ""
+            if name in results:
+                raise ValueError(f"duplicate {kind}benchmark: {name}")
+            times = {
+                field: float(Decimal(match.group(field)) * UNIT_TO_NS[match.group(field + "_unit")])
+                for field in ("median", "minimum", "maximum")
+            }
+            if int(match.group("reps")) < (10 if parser_suite else 1) or any(
+                not math.isfinite(value) or value <= 0 for value in times.values()
+            ):
+                raise ValueError(f"invalid {kind}benchmark sample: {name}")
+            results[name] = times["minimum"]
     if parser_suite and (missing := PARSER_CASES - results.keys()):
         raise ValueError(f"missing parser benchmarks: {sorted(missing)}")
     if not results:

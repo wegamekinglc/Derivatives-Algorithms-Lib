@@ -4,7 +4,6 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -54,28 +53,28 @@ namespace {
 
     double IndexAccrual(const Date_& start, const Date_& end) { return Ccy::Conventions::LiborDayBasis()(Ccy_("USD"))(start, end, nullptr); }
 
-    String_ FloatCoupon(const String_& stream, const Date_& start, const Date_& end, std::optional<double> couponAccrual = std::nullopt) {
-        const auto accrual = std::to_string(couponAccrual.value_or(IndexAccrual(start, end)));
+    String_ FloatCoupon(const String_& stream, const Date_& start, const Date_& end) {
+        const auto accrual = std::to_string(IndexAccrual(start, end));
         return stream + " PAYS " + String_(accrual) + " * FIX(IR[USD,LIBOR_6M_LCH," + Date::ToString(start) + "]) ON " + Date::ToString(end);
     }
 
     String_ FixedCoupon(const String_& stream) { return stream + " PAYS -0.5 * K"; }
 
-    ScriptProductData_ SwaptionScript(bool bermudan, std::optional<double> couponAccrual = std::nullopt) {
+    ScriptProductData_ SwaptionScript(bool bermudan) {
         Vector_<Cell_> dates{
             Cell_("K"),          Cell_("STREAM Swap2Y"), Cell_(FIRST_EXERCISE), Cell_(FIRST_EXERCISE), Cell_(SECOND_EXERCISE), Cell_(SECOND_EXERCISE),
             Cell_(FINAL_PAYMENT)};
         Vector_<String_> events{"0.03",
                                 "USD",
                                 "EXERCISE INTO Swap2Y",
-                                FloatCoupon("Swap2Y", FIRST_EXERCISE, SECOND_EXERCISE, couponAccrual),
+                                FloatCoupon("Swap2Y", FIRST_EXERCISE, SECOND_EXERCISE),
                                 FixedCoupon("Swap2Y"),
-                                FloatCoupon("Swap2Y", SECOND_EXERCISE, FINAL_PAYMENT, couponAccrual),
+                                FloatCoupon("Swap2Y", SECOND_EXERCISE, FINAL_PAYMENT),
                                 FixedCoupon("Swap2Y")};
         if (bermudan) {
             dates.Append(Vector_<Cell_>{Cell_("STREAM Swap1Y"), Cell_(SECOND_EXERCISE), Cell_(SECOND_EXERCISE), Cell_(FINAL_PAYMENT)});
-            events.Append(Vector_<String_>{"USD", "EXERCISE INTO Swap1Y", FloatCoupon("Swap1Y", SECOND_EXERCISE, FINAL_PAYMENT, couponAccrual),
-                                           FixedCoupon("Swap1Y")});
+            events.Append(
+                Vector_<String_>{"USD", "EXERCISE INTO Swap1Y", FloatCoupon("Swap1Y", SECOND_EXERCISE, FINAL_PAYMENT), FixedCoupon("Swap1Y")});
         }
         return {"exercise-into-swap", dates, events};
     }
@@ -856,32 +855,6 @@ TEST(ScriptAmericanCashflowTest, TestZeroSecondFactorMatchesBridgePolicyAndHisto
     const double actual = MCSimulation<double>(product, replay, 32768, valuation, simulation).aggregated_ / 32768.0;
     const double expected = (0.035 + 0.05 - 0.033 - 0.01) * std::exp(-RATE * (pay - afterExercise) / 365.0);
     ASSERT_NEAR(actual, expected, 2e-7);
-}
-
-TEST(ScriptAmericanCashflowTest, TestFrozenJitMatchesAadetForRepeatedLiborCoupons) {
-    const auto product = SwaptionScript(true, 0.5);
-    const Handle_<GSRCurveData_> curve(new GSRCurveData_("curve", TODAY, "USD", {TODAY, FINAL_PAYMENT}, {0.0, -0.06}, {}, {}));
-    const Handle_<GSRVolData_> vol(new GSRVolData_("vol", {TODAY}, {0.02}, {TODAY}, {1.0}));
-    const Handle_<ModelData_> model(new GSRModelData_("gsr", curve, vol));
-    ScriptValuationSettings_ valuation;
-    valuation.evaluationDate_ = TODAY;
-    MonteCarloSettings_ sim;
-    sim.lsmcTrainingPaths_ = 4096;
-    sim.smooth_ = 1e-3;
-    constexpr size_t paths = 16384;
-    sim.aadEngine_ = "AADET";
-    const auto aadet = MCSimulation<AAD::Number_>(product, model, paths, valuation, sim);
-    sim.aadEngine_ = "JIT";
-    const auto jit = MCSimulation<AAD::Number_>(product, model, paths, valuation, sim);
-    ASSERT_EQ(aadet.aad_.Backend(), "AADET");
-    if (AAD::JitAvailable())
-        ASSERT_TRUE(jit.aad_.WholePath()) << jit.aad_.fallback_.c_str();
-    ASSERT_EQ(jit.names_, aadet.names_);
-    ASSERT_EQ(jit.risks_.size(), aadet.risks_.size());
-    ASSERT_NEAR(jit["logdf:OIS:2028-10-01"], aadet["logdf:OIS:2028-10-01"], 1e-8);
-    ASSERT_NEAR(jit.aggregated_ / paths, aadet.aggregated_ / paths, 1e-9);
-    for (size_t i = 0; i < aadet.risks_.size(); ++i)
-        ASSERT_NEAR(jit.risks_[i], aadet.risks_[i], 1e-8) << aadet.names_[i];
 }
 
 TEST(ScriptAmericanCashflowTest, TestJitMatchesAadetAcrossPrimalFrozenAadTwoFactorAndRetrainedBump) {

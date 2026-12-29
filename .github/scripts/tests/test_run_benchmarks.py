@@ -19,7 +19,7 @@ PROFILE_ARGS = ["--compiled-soa", "weekly", "32", "65", "1", "steady"]
 
 @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest"), "requires CMake and CTest")
 class RunBenchmarksTest(unittest.TestCase):
-    def configure(self, root, build, failure=False, empty=False, negative=False, negative_succeeds=False):
+    def configure(self, root, build, failure=False, empty=False, negative=False, negative_succeeds=False, properties=""):
         source = root / "fixture source"
         source.mkdir()
         working = root / "case working directory"
@@ -54,7 +54,7 @@ set_tests_properties(negative_perf PROPERTIES
             "cmake_minimum_required(VERSION 3.20)\n"
             "project(BenchmarkRunnerFixture LANGUAGES NONE)\n"
             "enable_testing()\n"
-            f"add_test(NAME excluded COMMAND {command} --fail)\n" + cases,
+            f"add_test(NAME excluded COMMAND {command} --fail)\n" + cases + properties,
             encoding="utf-8",
         )
         subprocess.run(
@@ -71,6 +71,37 @@ set_tests_properties(negative_perf PROPERTIES
             cwd=root, env={**os.environ, "DAL_NUM_THREADS": "4"},
             capture_output=True, text=True, check=False, shell=False,
         )
+
+    def test_output_requirements_and_skips_follow_ctest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            self.configure(root, build, properties="""
+set_tests_properties(ordinary_perf PROPERTIES PASS_REGULAR_EXPRESSION "missing;absent")
+set_tests_properties(script_mc_compiled_soa_profile PROPERTIES
+    PASS_REGULAR_EXPRESSION "missing" SKIP_REGULAR_EXPRESSION "absent;fixture stderr")
+""")
+            completed = self.run_cli(root, build)
+            self.assertNotEqual(completed.returncode, 0)
+            results = root / "results"
+            self.assertEqual((results / "ordinary_perf.raw.status").read_text(), "0\n")
+            self.assertEqual((results / "ordinary_perf.status").read_text(), "1\n")
+            self.assertEqual((results / "script_mc_compiled_soa_profile.status").read_text(), "skipped\n")
+            self.assertIn("Skipped: `script_mc_compiled_soa_profile`", completed.stdout)
+            self.assertNotIn("All benchmarks exited cleanly", completed.stdout)
+
+    def test_match_passes_nonzero_exit_and_skip_does_not_fail_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            self.configure(root, build, failure=True, properties="""
+set_tests_properties(ordinary_perf PROPERTIES PASS_REGULAR_EXPRESSION "absent;Fixture case")
+set_tests_properties(script_mc_compiled_soa_profile PROPERTIES SKIP_REGULAR_EXPRESSION "fixture stderr")
+""")
+            completed = self.run_cli(root, build)
+            self.assertEqual(completed.returncode, 0, completed.stdout)
+            self.assertIn("Skipped: `script_mc_compiled_soa_profile`", completed.stdout)
+            self.assertNotIn("All benchmarks exited cleanly", completed.stdout)
 
     def assert_profile(self, results, working):
         output = (results / "script_mc_compiled_soa_profile.txt").read_text()

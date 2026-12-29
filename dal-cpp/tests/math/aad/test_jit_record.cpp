@@ -1240,6 +1240,81 @@ TEST(JitRecordTest, TestPassiveParamsShareKernelAndHoistMarketDivToPrepare) {
     }
 }
 
+TEST(JitRecordTest, TestForwardPreservesRequestedOutputRoundingAcrossCacheLookups) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::Graph_ g{1, 0};
+    g.AddOutput(g.Input(0).slot_);
+    g.AddOutput((g.Input(0) / 10.0).slot_);
+    const auto fast = Jit::CompileForward(g);
+    g.preserveOutputRounding_ = true;
+    const auto exact = Jit::CompileForward(g);
+    ASSERT_NE(exact.forward_, fast.forward_);
+    std::vector<Jit::Pack_> space(exact.workspacePacks_);
+    space[0].fill(3.0);
+    exact.Prepare(space.data());
+    exact.Forward(space.data());
+    ASSERT_EQ(space[exact.outputs_[1]][0], 3.0 / 10.0);
+}
+
+TEST(JitRecordTest, TestReversePreservesComparisonRounding) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    Jit::Graph_ g{1, 0};
+    const auto x = g.Input(0);
+    g.root_ = Jit::Select(Jit::CmpGt(x / 10.0, g.Literal(0.3)), x * 2.0, x).slot_;
+    const auto kernel = Jit::Compile(g);
+    std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+    for (double value : {3.0, std::nextafter(3.0, 4.0)}) {
+        space[0].fill(value);
+        kernel.Prepare(space.data());
+        kernel.ClearAdjoints(space.data());
+        space[kernel.outputSeeds_[0]].fill(1.0);
+        kernel.Run(space.data());
+        const double slope = value / 10.0 > 0.3 ? 2.0 : 1.0;
+        ASSERT_EQ(space[kernel.payoff_][0], slope * value);
+        ASSERT_EQ(space[kernel.primalPacks_][0], slope);
+    }
+}
+
+TEST(JitRecordTest, TestNestedAbsPreservesZeroAdjoint) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    for (bool nested : {false, true}) {
+        Jit::Graph_ g{1, 0};
+        const auto x = g.Input(0);
+        g.root_ = (nested ? Jit::Abs(Jit::Abs(x)) : Jit::Abs(-x)).slot_;
+        const auto kernel = Jit::Compile(g);
+        std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+        for (double value : {0.0, -0.0, -1.0, 1.0}) {
+            space[0].fill(value);
+            kernel.Prepare(space.data());
+            kernel.ClearAdjoints(space.data());
+            space[kernel.outputSeeds_[0]].fill(1.0);
+            kernel.Run(space.data());
+            ASSERT_EQ(space[kernel.payoff_][0], std::abs(value));
+            ASSERT_EQ(space[kernel.primalPacks_][0], value < 0.0 ? -1.0 : 1.0);
+        }
+    }
+}
+
+TEST(JitRecordTest, TestNegativeIntegerPowerPreservesSubnormalResult) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    for (int n : {2, 3, 4}) {
+        const double value = std::pow(10.0, 310.0 / n);
+        Jit::Graph_ g{1, 0};
+        g.root_ = (Jit::Pow(g.Input(0), g.Literal(-n)) * 1.e300).slot_;
+        for (const auto& kernel : {Jit::CompileForward(g), Jit::Compile(g)}) {
+            std::vector<Jit::Pack_> space(kernel.workspacePacks_);
+            space[0].fill(value);
+            kernel.Prepare(space.data());
+            kernel.Forward(space.data());
+            ASSERT_NEAR(space[kernel.payoff_][0], std::pow(value, -n) * 1.e300, 1.e-22);
+        }
+    }
+}
+
 TEST(JitRecordTest, TestCompileForwardSharedLoopComparisonRounding) {
     if (!Jit::Available())
         GTEST_SKIP();

@@ -268,6 +268,25 @@ Optional held-out paths select the polynomial degree with the one-standard-error
 rule, using paths disjoint from both fitting and final pricing. The scalar
 single-state path retains its existing degree limit and fast solver.
 
+The scalar QR fallback and multivariate fits normalize each design column.
+At the first two pivots they prefer the intercept and first centered feature
+in their original positions when the squared norm differs from both one and
+the largest remaining squared norm by at most 16 double-precision machine
+epsilons. Each pivot uses its own norm. All later steps and small residuals
+use the strict maximum, preserving the rank cutoff. Multivariate fits with
+more than 1,024 eligible paths reduce blocks of 512 rows before pivoting.
+Failure in any block aborts the fit after the submitted tasks finish.
+
+For `EXERCISE INTO` training or validation with at most 1,024 paths,
+the JIT preserves the rounding of output expressions when several factors
+or known exercise variables can enter the fit. It avoids reciprocal and
+fused multiply-add rewrites and uses scalar library functions for exp,
+log and pow along those dependencies. Scalar GSR paths for AMC round
+products before accumulating state increments, log discounts and bond
+exponents. This limits rounding differences in nearly dependent columns
+on CPUs with fused multiply-add instructions. JIT pricing and risk
+replay use the frozen policy with their usual execution settings.
+
 The runnable example in [`dal-cpp/examples/models/hybrid_script/`](../../../dal-cpp/examples/models/hybrid_script)
 and [Python equivalent](../../../dal-python/examples/hybrid_script.py) compare
 one-state and two-state fits on the same two-equity Bermudan. Both payoffs use

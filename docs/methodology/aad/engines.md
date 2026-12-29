@@ -94,10 +94,11 @@ that exchange settings or simulation results across binary boundaries.
   Check the [phase diagnostics](#observing-execution) for the kernel
   used at each stage.
 
-  Rounding can change which branch a hard `IF` selects. The forward-only
-  JIT traces comparison inputs through nested functions and across event
-  dates. For each use of a shared loop body, this includes initial values,
-  state carried between iterations and loop outputs.
+  Rounding can change which branch a hard `IF` selects. Both forward-only
+  and reverse-mode JIT kernels trace comparison inputs through nested
+  functions and across event dates. For each use of a shared loop body,
+  this includes initial values, state carried between iterations and
+  loop outputs.
 
   In these expressions, the JIT preserves division and rounds products
   before addition or subtraction. It evaluates `POW`, `EXP` and `LOG`
@@ -131,8 +132,15 @@ that exchange settings or simulation results across binary boundaries.
   Looped paths keep a date-indexed sample array only when an inline event
   requires it, including cross-date observations.
 
-  A shared 64-entry LRU cache matches the graph, instruction set and
-  execution mode. Eligible passive script literals are bound at execution,
+  The shared LRU cache matches the graph, instruction set and execution
+  mode. Its default limits are 64 entries and 16 MiB of generated code.
+  Set `DAL_JIT_CACHE_MAX_ENTRIES` and `DAL_JIT_CACHE_MAX_CODE_BYTES` before
+  first use, or call `AAD::Jit::ConfigureKernelCache(entries, bytes)` to
+  resize the cache and evict excess entries. Either limit set to zero
+  disables retention. A kernel exceeding the byte limit can still run
+  for the current request.
+
+  Eligible passive script literals are bound at execution,
   so changing a strike or barrier can reuse a kernel. Literals embedded in
   the graph remain part of the cache key.
 

@@ -8,9 +8,12 @@ namespace Dal::PDE::EarlyExercisePdeRiskInternal {
         bool failFirstSolve_ = false, extraFirstSolve_ = false, nonfinitePrice_ = false;
         size_t* rollbacksStarted_ = nullptr;
     };
+    struct RollbackCounts_ {
+        size_t rollbacks_ = 0, solves_ = 0, workUnits_ = 0;
+    };
     struct Evaluator_ {
         struct State_;
-        static EarlyExercisePdeRiskResult_ Run(const EarlyExercisePdeRiskRequest_&, const TestControl_*);
+        static EarlyExercisePdeRiskResult_ Run(const EarlyExercisePdeRiskRequest_&, const TestControl_*, RollbackCounts_* = nullptr);
         static void Initialize(EarlyExercisePdeRiskResult_*, const State_&);
         static void RunScenario(EarlyExercisePdeRiskResult_*, State_*, size_t);
         static void RunAll(EarlyExercisePdeRiskResult_*, State_*);
