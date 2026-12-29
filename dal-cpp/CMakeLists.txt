@@ -192,9 +192,7 @@ set(strict_fp_sources
     dal/math/analytics/spotcallrisk.cpp
     dal/math/analytics/conditionalbasketcallrisk.cpp
     dal/math/aad/sharedsecondorder.cpp
-    dal/model/dupirequotesecondorder.cpp
-    # Keep scalar AMC training aligned with the JIT's unfused regression inputs.
-    dal/script/amc.cpp)
+    dal/model/dupirequotesecondorder.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
     set_source_files_properties(dal/math/inversenormal.cpp dal/math/inversenormalavx2.cpp dal/math/inversenormalfma.cpp dal/math/inversenormalavx512.cpp ${strict_fp_sources}
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
