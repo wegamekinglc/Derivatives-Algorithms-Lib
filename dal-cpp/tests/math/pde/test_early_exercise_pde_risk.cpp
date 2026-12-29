@@ -774,6 +774,26 @@ TEST(EarlyExercisePdeRiskTest, TestParallelRollbacksFitAdmittedWorkspace) {
     if (restore.pool_->NumThreads() < 2)
         GTEST_SKIP();
     const auto parallel = I::Evaluator_::Run(r, nullptr, &parallelCounts);
+    {
+        restore.pool_->Start(2, true);
+        const auto idle = EvaluateEarlyExercisePdeRisk(r);
+        // Occupy the only background thread so the caller runs both rollback tasks.
+        std::promise<void> started, release;
+        auto blocker = restore.pool_->SpawnTask([&started, resume = release.get_future()] {
+            started.set_value();
+            resume.wait();
+            return true;
+        });
+        started.get_future().get();
+        const auto busy = EvaluateEarlyExercisePdeRisk(r);
+        release.set_value();
+        ASSERT_TRUE(blocker.get());
+        ASSERT_EQ(busy.Scenarios().size(), 17u);
+        const auto& bump = busy.Scenarios()[5];
+        ASSERT_GE(busy.Execution().peakWorkspaceBytes_, 2 * (bump.numericPayloadBytes_ + bump.peakWorkspaceBytes_));
+        ASSERT_EQ(busy.Execution().peakWorkspaceBytes_, idle.Execution().peakWorkspaceBytes_);
+        ASSERT_EQ(busy.Execution().peakNativeBytes_, idle.Execution().peakNativeBytes_);
+    }
     r.risk_.workspaceBudgetBytes_ = serial.Plan().plannedWorkspaceBytes_;
     const auto tight = I::Evaluator_::Run(r, nullptr, &tightCounts);
     ASSERT_GT(parallel.Plan().plannedWorkspaceBytes_, r.risk_.workspaceBudgetBytes_);

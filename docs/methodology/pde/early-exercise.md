@@ -477,9 +477,11 @@ base counts once per reused spot scenario. The benchmark command
 
 Count and byte envelopes are checked before rollback. Zero is a real cap.
 The shared plan is charged once. Each worker summarizes and releases the
-current bump before claiming another. Parallel peak reporting conservatively
-sums the workers' largest request, result and scratch footprints for that
-phase. It compares this with the planning and base phases separately.
+current bump before claiming another. For the parallel phase, the engine
+multiplies the largest observed combined request, result and scratch
+footprint by the admitted worker count. This gives the same conservative
+bound regardless of which worker claims each bump. The engine compares
+it with the planning and base phases separately.
 Allocator bookkeeping, process RSS and caller-owned copies are outside
 these byte budgets.
 

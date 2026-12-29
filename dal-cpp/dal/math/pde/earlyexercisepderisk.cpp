@@ -1005,9 +1005,10 @@ namespace Dal::PDE {
                 throw;
             }
             // Reduce in scenario order after releasing every full bump result.
-            size_t temporary = Add(Add(state.setupBytes_, state.plan_.StorageBytes()), Add(Bytes(tasks), Bytes(peaks)));
-            for (size_t peak : peaks)
-                temporary = Add(temporary, peak);
+            // Any admitted worker can claim the largest bump, even if one task drains the queue.
+            const size_t rollbacks = Mul(workers, *std::max_element(peaks.begin(), peaks.end()));
+            const size_t shared = Add(Add(state.setupBytes_, state.plan_.StorageBytes()), Add(Bytes(tasks), Bytes(peaks)));
+            const size_t temporary = Add(shared, rollbacks);
             e->peakWorkspaceBytes_ = std::max(e->peakWorkspaceBytes_, temporary);
             for (size_t i = 1; i < scenarios->size(); ++i) {
                 auto& row = (*scenarios)[i];
