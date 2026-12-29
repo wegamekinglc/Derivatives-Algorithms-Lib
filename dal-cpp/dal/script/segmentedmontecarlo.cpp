@@ -128,7 +128,7 @@ namespace Dal::Script {
                                                                                    const Vector_<>& inputs,
                                                                                    size_t pathCount,
                                                                                    const SegmentedMonteCarloSettings_& request) {
-            if (pathCount < 4 || kernel.SimDim() == 0 || request.rsg_ == "irn")
+            if (pathCount < 4 || kernel.SimDim() == 0)
                 return nullptr;
             if (request.path_.recordingCapacityBudgetBytes_.has_value() || request.path_.checkpointCapacityBudgetBytes_.has_value())
                 return nullptr;

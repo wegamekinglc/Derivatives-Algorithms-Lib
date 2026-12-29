@@ -123,6 +123,38 @@ namespace Dal {
                 nDraws_ += deviates->size();
             }
 
+            template <size_t LANES_> void FillUniformPacks(double* dst, size_t nPacks, size_t nDim) {
+                int position = irl_;
+                for (size_t pack = 0; pack < nPacks; ++pack) {
+                    double* const base = dst + pack * nDim * LANES_;
+                    for (size_t lane = 0; lane < LANES_; ++lane)
+                        for (size_t d = 0; d < nDim; ++d)
+                            base[d * LANES_ + lane] = DrawUniform(position);
+                }
+                irl_ = position;
+                nDraws_ += nPacks * nDim * LANES_;
+            }
+
+            template <size_t LANES_> bool FillNormalPacksImpl(double* dst, size_t nPacks) {
+                if (nPacks == 0)
+                    return false;
+                const size_t nDim = NDim();
+                if (nDim == 0)
+                    return true;
+                FillUniformPacks<LANES_>(dst, nPacks, nDim);
+                const size_t total = nPacks * nDim * LANES_;
+                if (!precise_ && total >= 32) {
+                    Math::InverseNCDFBlock(dst, total);
+                    return true;
+                }
+                for (size_t i = 0; i < total; ++i)
+                    dst[i] = InverseNCDF(dst[i], precise_, precise_);
+                return true;
+            }
+
+            bool FillNormalPacks(double* dst, size_t nPacks) override { return FillNormalPacksImpl<4>(dst, nPacks); }
+            bool FillNormalPacks8(double* dst, size_t nPacks) override { return FillNormalPacksImpl<8>(dst, nPacks); }
+
             explicit ShuffledIRN_(int seed, size_t nDim = 1, bool precise = false)
                 : PseudoRandom_(nDim, precise), state_(1), seed_(seed), irl_(0) {
                 Reset();

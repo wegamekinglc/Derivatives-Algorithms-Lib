@@ -145,10 +145,14 @@ TEST(ScriptJitTest, TestFallbackAndInvalidSettings) {
     ASSERT_FALSE(tree.aad_.fallback_.empty());
     ASSERT_EQ(tree.aad_.codeBytes_, 0U);
     settings.compiled_ = true;
-    const Script::ScriptProductData_ product("unsupported", {Cell_(TODAY.AddDays(365))}, {"IF SPOT() > 110 OR SPOT() < 90 THEN pay PAYS 1 END"});
+    const Script::ScriptProductData_ fuzzyOr("fuzzy_or", {Cell_(TODAY.AddDays(365))}, {"IF SPOT() > 110 OR SPOT() < 90 THEN pay PAYS 1 END"});
+    const auto jitOr = Script::MCSimulation<Number_>(fuzzyOr, Cases::Model("call"), 129, Cases::Valuation(), settings);
+    auto aadetSettings = settings;
+    aadetSettings.aadEngine_ = "AADET";
+    Check(jitOr, Script::MCSimulation<Number_>(fuzzyOr, Cases::Model("call"), 129, Cases::Valuation(), aadetSettings), 129);
+    const Script::ScriptProductData_ product("unsupported", {Cell_(TODAY.AddDays(365))}, {"IF SPOT() > 110 THEN APPEND(v, 1) END pay PAYS SUM(v)"});
     const auto fallback = Script::MCSimulation<Number_>(product, Cases::Model("call"), 129, Cases::Valuation(), settings);
-    settings.aadEngine_ = "AADET";
-    const auto native = Script::MCSimulation<Number_>(product, Cases::Model("call"), 129, Cases::Valuation(), settings);
+    const auto native = Script::MCSimulation<Number_>(product, Cases::Model("call"), 129, Cases::Valuation(), aadetSettings);
     CheckRecordedReplay(fallback, native);
     ASSERT_THROW(Call(Cases::Settings("JIT"), 0), Dal::ScriptError_);
     ASSERT_THROW(Call(Cases::Settings("JIT"), 100, -1.0), Dal::Exception_);
@@ -303,7 +307,7 @@ TEST(ScriptJitTest, TestConcurrentRatesAndNativeRecordingKeepTheirOwnTapes) {
 
 TEST(ScriptJitTest, TestGsrUnsupportedOperationPreservesRiskAndNextRecording) {
     const Script::ScriptProductData_ data("fallback", {Cell_(TODAY.AddDays(365))},
-                                          {"IF FIX(IR[USD,DF,2028-01-03]) > 0.9 OR FIX(IR[USD,DF,2028-01-03]) < 0.8 THEN pay PAYS 1 END"});
+                                          {"IF FIX(IR[USD,DF,2028-01-03]) > 0.9 THEN APPEND(v, 1) END pay PAYS SUM(v)"});
     const auto run = [&](const String_& engine) {
         return Script::MCSimulation<Number_>(data, Cases::Model("gsr"), 257, Cases::Valuation(), Cases::Settings(engine));
     };
@@ -1676,12 +1680,16 @@ TEST(ScriptJitTest, TestHardBranchAppendDistinctOperandsExceedGraphLimit) {
 TEST(ScriptJitTest, TestHardBranchAppendUnequalLengthsFallBack) {
     const Cell_ date(TODAY.AddDays(1));
     const Script::ScriptProductData_ oneSided("one_sided", {date}, {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 7) END pay PAYS AVERAGE(v)"});
-    CheckHardAppend(oneSided, ConstantSpot(), 5, 5.5, false);
-    CheckHardAppend(oneSided, ConstantSpot(80.0), 5, 4.0, false);
+    CheckHardAppend(oneSided, ConstantSpot(), 5, 5.5, true);
+    CheckHardAppend(oneSided, ConstantSpot(80.0), 5, 4.0, true);
     const Script::ScriptProductData_ different("different_vectors", {date},
                                                {"IF SPOT() > 90 THEN APPEND(v, 7) ELSE APPEND(w, 2) END pay PAYS 100 * SUM(v) + SUM(w)"});
-    CheckHardAppend(different, ConstantSpot(), 5, 700.0, false);
-    CheckHardAppend(different, ConstantSpot(80.0), 5, 2.0, false);
+    CheckHardAppend(different, ConstantSpot(), 5, 700.0, true);
+    CheckHardAppend(different, ConstantSpot(80.0), 5, 2.0, true);
+    const Script::ScriptProductData_ indexed("indexed_unequal", {date},
+                                             {"APPEND(v, 4) IF SPOT() > 90 THEN APPEND(v, 7) END pay PAYS v[0] + SUM(v)"});
+    CheckHardAppend(indexed, ConstantSpot(), 5, 15.0, false);
+    CheckHardAppend(indexed, ConstantSpot(80.0), 5, 8.0, false);
 }
 
 namespace {
@@ -2372,4 +2380,231 @@ TEST(ScriptJitTest, TestEquityMaturityAndScheduleGeneralizationReusesKernel) {
     ASSERT_TRUE(jB2.aad_.cacheHit_);
     Check(jB1, Script::MCSimulation<Number_>(bar1, model, 515, Cases::Valuation(), refSet), 515);
     Check(jB2, Script::MCSimulation<Number_>(bar2, model, 515, Cases::Valuation(), refSet), 515);
+}
+
+TEST(ScriptJitTest, TestIrnUsesJitAcrossSecondOrderAndPortfolio) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    constexpr size_t paths = 515;
+
+    // 1. Second-order MC with IRN (diagonal and full Hessian).
+    {
+        const auto product = Cases::Product("call");
+        const auto model = Cases::Model("call");
+        auto makeSet = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.rsg_ = "irn";
+            s.secondOrderInputs_ = {"spot", "vol"};
+            s.fullHessian_ = true;
+            return s;
+        };
+        const auto ref = Script::MCSimulation<Number_>(product, model, paths, Cases::Valuation(), makeSet("AADET"));
+        const auto jit = Script::MCSimulation<Number_>(product, model, paths, Cases::Valuation(), makeSet("JIT"));
+        ASSERT_TRUE(jit.aad_.WholePath()) << jit.aad_.fallback_.c_str();
+        Check(jit, ref, paths);
+        ASSERT_EQ(jit.secondOrderRisks_.size(), ref.secondOrderRisks_.size());
+        for (size_t i = 0; i < ref.secondOrderRisks_.size(); ++i)
+            ASSERT_NEAR(jit.secondOrderRisks_[i], ref.secondOrderRisks_[i], 1e-7);
+    }
+
+    // 2. Portfolio weighted & Jacobian with IRN.
+    {
+        const auto model = Cases::Model("call");
+        Dal::Vector_<Script::PortfolioTrade_> trades;
+        for (const auto* name : {"irn_c1", "irn_c2"}) {
+            const Handle_<Script::ScriptProductData_> prod(
+                new Script::ScriptProductData_(name, {Cell_(TODAY.AddDays(365))}, {"pay PAYS MAX(SPOT() - 100, 0)"}));
+            trades.push_back({name, prod, model});
+        }
+        const Handle_<Script::ScriptPortfolioData_> data(new Script::ScriptPortfolioData_("irn_port", trades));
+        auto prep = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.rsg_ = "irn";
+            s.usePassiveConstants_ = false;
+            return Script::Detail::PrepareScriptPortfolio(data, static_cast<int>(paths), Cases::Valuation(), s);
+        };
+        const auto refPort = prep("AADET");
+        const auto jitPort = prep("JIT");
+        const Dal::Vector_<Script::Detail::PortfolioBatchOutput_> refOut{PortfolioPayoff(refPort, 0, 1.0), PortfolioPayoff(refPort, 1, 0.5)};
+        const Dal::Vector_<Script::Detail::PortfolioBatchOutput_> jitOut{PortfolioPayoff(jitPort, 0, 1.0), PortfolioPayoff(jitPort, 1, 0.5)};
+        const auto refW = Script::Detail::EvaluatePortfolioWeightedBatch(refPort, 0, {0, paths}, refOut);
+        const auto jitW = Script::Detail::EvaluatePortfolioWeightedBatch(jitPort, 0, {0, paths}, jitOut);
+        ASSERT_TRUE(jitW.aad_.WholePath()) << jitW.aad_.fallback_.c_str();
+        ASSERT_NO_FATAL_FAILURE(CheckWeightedPortfolioParity(jitW, refW, paths));
+        const auto refJ = Script::Detail::EvaluatePortfolioJacobianBatch(refPort, 0, {0, paths}, refOut, 2);
+        const auto jitJ = Script::Detail::EvaluatePortfolioJacobianBatch(jitPort, 0, {0, paths}, jitOut, 2);
+        ASSERT_TRUE(jitJ.aad_.WholePath()) << jitJ.aad_.fallback_.c_str();
+        ASSERT_NO_FATAL_FAILURE(CheckJacobianPortfolioParity(jitJ, refJ, jitW.componentSums_, paths, 2));
+    }
+}
+
+TEST(ScriptJitTest, TestHistoricalEventsUseJitAcrossLoopLsmcAmcAndSecondOrder) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    constexpr size_t paths = 515;
+    const auto model = Cases::Model("call");
+
+    // 1. Long-path (70-step) looped BS Asian with historical event prefix.
+    {
+        Dal::Vector_<Cell_> dates{Cell_("K"), Cell_(TODAY.AddDays(-10))};
+        Dal::Vector_<String_> events{"98.0", "acc = 102.0"};
+        for (int i = 1; i <= 70; ++i) {
+            dates.push_back(Cell_(TODAY.AddDays(5 * i)));
+            events.push_back(i < 70 ? String_("acc = acc + SPOT()")
+                                    : String_("acc = (acc + SPOT()) / 71.0 pay PAYS MAX(acc - K, 0)"));
+        }
+        const Script::ScriptProductData_ prod("hist_loop_asian", dates, events);
+        const auto ref = Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), Cases::Settings("AADET"));
+        const auto jit = Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), Cases::Settings("JIT"));
+        ASSERT_TRUE(jit.aad_.WholePath()) << jit.aad_.fallback_.c_str();
+        Check(jit, ref, paths);
+    }
+
+    // 2. Historical LSMC Bermudan put (hard + frozen AAD + training).
+    {
+        const Script::ScriptProductData_ prod(
+            "hist_lsmc",
+            {Cell_("K"), Cell_(TODAY.AddDays(-5)), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+            {"102.0", "scale = 1.05", "EXERCISE scale * MAX(K - SPOT(), 0)", "EXERCISE scale * MAX(K - SPOT(), 0)"});
+        auto makeSet = [&](const String_& engine, bool aad) {
+            auto s = Cases::Settings(engine, "bermput");
+            s.enableAad_ = aad;
+            s.lsmcTrainingPaths_ = 515;
+            return s;
+        };
+        for (bool aad : {false, true}) {
+            const auto ref = aad ? Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), makeSet("AADET", true))
+                                 : Script::MCSimulation<double>(prod, model, paths, Cases::Valuation(), makeSet("AADET", false));
+            Script::JitDiagnostics_ trace;
+            const Script::ScopedJitDiagnostics_ observe(&trace);
+            const auto jit = aad ? Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), makeSet("JIT", true))
+                                 : Script::MCSimulation<double>(prod, model, paths, Cases::Valuation(), makeSet("JIT", false));
+            ASSERT_FALSE(trace.empty());
+            for (const auto& ev : trace)
+                ASSERT_TRUE(ev.execution_.WholePath()) << ev.phase_.c_str() << " " << ev.execution_.fallback_.c_str();
+            ASSERT_NEAR(jit.aggregated_ / paths, ref.aggregated_ / paths, 1e-9);
+            if (aad)
+                Check(jit, ref, paths);
+        }
+    }
+
+    // 3. Historical second-order MC with active script constant carried from past event.
+    {
+        const Script::ScriptProductData_ prod(
+            "hist_so",
+            {Cell_("K"), Cell_(TODAY.AddDays(-5)), Cell_(TODAY.AddDays(365))},
+            {"100.0", "shift = 0.5 * K", "pay PAYS MAX(SPOT() - shift - 50.0, 0)"});
+        auto makeSet = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.secondOrderInputs_ = {"spot", "K"};
+            s.fullHessian_ = true;
+            return s;
+        };
+        const auto ref = Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), makeSet("AADET"));
+        const auto jit = Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), makeSet("JIT"));
+        ASSERT_TRUE(jit.aad_.WholePath()) << jit.aad_.fallback_.c_str();
+        Check(jit, ref, paths);
+        for (size_t i = 0; i < ref.secondOrderRisks_.size(); ++i)
+            ASSERT_NEAR(jit.secondOrderRisks_[i], ref.secondOrderRisks_[i], 1e-7);
+    }
+
+    // 4. Historical AMC GSR swaption with a coupon fixed prior to valuation and paid after exercise.
+    {
+        const Date_ past = TODAY.AddDays(-5), first = TODAY.AddDays(365), end = TODAY.AddDays(730), curveEnd = TODAY.AddDays(1200);
+        const Handle_<Dal::GSRCurveData_> curve(new Dal::GSRCurveData_("curve", TODAY, "USD", {TODAY, curveEnd}, {0.0, -0.09}, {}, {}));
+        const Handle_<Dal::GSRVolData_> vol(new Dal::GSRVolData_("vol", {TODAY}, {0.02}, {TODAY}, {1.0}));
+        const Handle_<ModelData_> gsr(new Dal::GSRModelData_("gsr_amc_hist", curve, vol));
+        const Script::ScriptProductData_ prod(
+            "hist_amc",
+            {Cell_("K"), Cell_("STREAM Swap"), Cell_(past), Cell_(first), Cell_(end)},
+            {"0.03", "USD", "Swap PAYS 0.5 * K ON 2026-01-01", "EXERCISE INTO Swap", "Swap PAYS 2.0 * (FIX(IR[USD,LIBOR_6M_LCH]) - K)"});
+        auto makeSet = [&](const String_& engine) {
+            auto s = Cases::Settings(engine);
+            s.smooth_ = 1e-3;
+            s.lsmcTrainingPaths_ = 515;
+            return s;
+        };
+        const auto ref = Script::MCSimulation<Number_>(prod, gsr, paths, Cases::Valuation(), makeSet("AADET"));
+        Script::JitDiagnostics_ trace;
+        const Script::ScopedJitDiagnostics_ observe(&trace);
+        const auto jit = Script::MCSimulation<Number_>(prod, gsr, paths, Cases::Valuation(), makeSet("JIT"));
+        ASSERT_FALSE(trace.empty());
+        for (const auto& ev : trace)
+            ASSERT_TRUE(ev.execution_.WholePath()) << ev.phase_.c_str() << " " << ev.execution_.fallback_.c_str();
+        Check(jit, ref, paths);
+    }
+}
+
+TEST(ScriptJitTest, TestConditionalLsmcExerciseUsesJit) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    constexpr size_t paths = 1027;
+    const auto model = Cases::Model("bermput");
+    const Script::ScriptProductData_ prod(
+        "cond_berm",
+        {Cell_("K"), Cell_("B"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"105.0", "110.0", "EXERCISE MAX(K - SPOT(), 0) IF SPOT() < B", "EXERCISE MAX(K - SPOT(), 0) IF SPOT() < B"});
+    auto makeSet = [&](const String_& engine, bool aad, bool retrained) {
+        auto s = Cases::Settings(engine, "bermput");
+        s.enableAad_ = aad;
+        s.lsmcTrainingPaths_ = 1027;
+        s.lsmcPolicyRiskMode_ = retrained ? "RetrainedBump" : "Frozen";
+        return s;
+    };
+    for (bool aad : {false, true}) {
+        const auto ref = aad ? Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), makeSet("AADET", true, true))
+                             : Script::MCSimulation<double>(prod, model, paths, Cases::Valuation(), makeSet("AADET", false, false));
+        Script::JitDiagnostics_ trace;
+        const Script::ScopedJitDiagnostics_ observe(&trace);
+        const auto jit = aad ? Script::MCSimulation<Number_>(prod, model, paths, Cases::Valuation(), makeSet("JIT", true, true))
+                             : Script::MCSimulation<double>(prod, model, paths, Cases::Valuation(), makeSet("JIT", false, false));
+        ASSERT_FALSE(trace.empty());
+        for (const auto& ev : trace)
+            ASSERT_TRUE(ev.execution_.WholePath()) << ev.phase_.c_str() << " " << ev.execution_.fallback_.c_str();
+        ASSERT_NEAR(jit.aggregated_ / paths, ref.aggregated_ / paths, 1e-9);
+        if (aad)
+            Check(jit, ref, paths);
+    }
+}
+
+TEST(ScriptJitTest, TestAsymmetricConditionalVectorAppendUsesJit) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    constexpr size_t paths = 515;
+    const auto model = Cases::Model("call");
+    const Script::ScriptProductData_ sumProd(
+        "asym_vec_sum",
+        {Cell_(TODAY.AddDays(90)), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"IF SPOT() > 95 THEN APPEND(v, SPOT() - 95) END",
+         "IF SPOT() > 95 THEN APPEND(v, SPOT() - 95) END",
+         "IF SPOT() > 95 THEN APPEND(v, SPOT() - 95) END pay PAYS SUM(v)"});
+    auto fwdSet = Cases::Settings("JIT");
+    fwdSet.enableAad_ = false;
+    auto refSet = Cases::Settings("AADET");
+    refSet.enableAad_ = false;
+    const auto jitSum = Script::MCSimulation<double>(sumProd, model, paths, Cases::Valuation(), fwdSet);
+    const auto refSum = Script::MCSimulation<double>(sumProd, model, paths, Cases::Valuation(), refSet);
+    ASSERT_TRUE(jitSum.aad_.WholePath()) << jitSum.aad_.fallback_.c_str();
+    ASSERT_NEAR(jitSum.aggregated_ / paths, refSum.aggregated_ / paths, 1e-10);
+
+    const Script::ScriptProductData_ avgProd(
+        "asym_vec_avg",
+        {Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"APPEND(v, SPOT()) IF SPOT() > 95 THEN APPEND(v, SPOT()) END",
+         "IF SPOT() > 105 THEN APPEND(v, SPOT()) END pay PAYS AVERAGE(v) + MAX(v) + MIN(v)"});
+    const auto jitAvg = Script::MCSimulation<double>(avgProd, model, paths, Cases::Valuation(), fwdSet);
+    const auto refAvg = Script::MCSimulation<double>(avgProd, model, paths, Cases::Valuation(), refSet);
+    ASSERT_TRUE(jitAvg.aad_.WholePath()) << jitAvg.aad_.fallback_.c_str();
+    ASSERT_NEAR(jitAvg.aggregated_ / paths, refAvg.aggregated_ / paths, 1e-10);
+
+    // Empty-vector reduction must trigger the JIT denominator guard and fall back to the interpreter's error.
+    const Script::ScriptProductData_ emptyAvgProd(
+        "asym_vec_empty_avg",
+        {Cell_(TODAY.AddDays(365))},
+        {"IF SPOT() > 100000 THEN APPEND(v, SPOT()) END pay PAYS AVERAGE(v)"});
+    ASSERT_THROW(Script::MCSimulation<double>(emptyAvgProd, model, paths, Cases::Valuation(), fwdSet), Dal::ScriptError_);
 }
