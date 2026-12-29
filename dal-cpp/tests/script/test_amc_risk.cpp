@@ -48,6 +48,7 @@ TEST(ScriptAmericanCashflowRiskTest, TestFrozenSwaptionRiskMatchesAcrossTraining
         const auto reference = MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
         settings.aadEngine_ = "JIT";
         const auto jit = MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
+        ASSERT_EQ(reference.aad_.Backend(), "AADET");
         ASSERT_EQ(jit.aad_.Backend(), "JIT") << jit.aad_.fallback_.c_str();
         ASSERT_NEAR(jit.aggregated_ / PATHS, reference.aggregated_ / PATHS, 1.e-10);
         for (const auto* risk : {"logdf:OIS:2028-10-01", "g:2026-10-01", "H:2026-10-01", "K"})
