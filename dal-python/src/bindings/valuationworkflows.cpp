@@ -1,5 +1,9 @@
 #include "bindings.h"
 
+#include <cstdint>
+#include <limits>
+#include <vector>
+
 #include <pybind11/stl.h>
 
 #include <dal-public/src/gsrtermsnapshot.hpp>
@@ -10,6 +14,48 @@ using namespace pybind11::literals;
 
 namespace {
     using ProductPtr_ = std::shared_ptr<Script::ScriptProductData_>;
+
+    struct ScenarioBuffer_ {
+        std::vector<double> data_;
+        std::vector<py::ssize_t> shape_;
+
+        ScenarioBuffer_(std::vector<double> data, std::vector<py::ssize_t> shape) : data_(std::move(data)), shape_(std::move(shape)) {}
+
+        py::buffer_info BufferInfo() {
+            std::vector<py::ssize_t> strides(shape_.size(), static_cast<py::ssize_t>(sizeof(double)));
+            for (size_t i = shape_.size(); i-- > 1;)
+                strides[i - 1] = strides[i] * shape_[i];
+            return py::buffer_info(data_.data(), sizeof(double), py::format_descriptor<double>::format(),
+                                   static_cast<py::ssize_t>(shape_.size()), shape_, strides);
+        }
+
+        py::tuple Shape() const {
+            py::tuple t(shape_.size());
+            for (size_t i = 0; i < shape_.size(); ++i)
+                t[i] = shape_[i];
+            return t;
+        }
+
+        py::list ToList() const {
+            py::list out;
+            if (shape_.size() == 1) {
+                for (double v : data_)
+                    out.append(v);
+                return out;
+            }
+            const size_t rows = static_cast<size_t>(shape_[0]);
+            const size_t cols = static_cast<size_t>(shape_[1]);
+            for (size_t r = 0; r < rows; ++r) {
+                py::list row;
+                for (size_t c = 0; c < cols; ++c)
+                    row.append(data_[r * cols + c]);
+                out.append(std::move(row));
+            }
+            return out;
+        }
+
+        std::uintptr_t DataPtr() const { return reinterpret_cast<std::uintptr_t>(data_.data()); }
+    };
 
     template <class T_> Vector_<T_> Items(const py::iterable& items) {
         Vector_<T_> result;
@@ -108,7 +154,67 @@ namespace {
                         "changes_by_currency"_a = Numbers(report.changesByCurrency_));
     }
 
+    Vector_<Vector_<ScenarioShift_>> ScenarioBatches(const py::iterable& scenarios) {
+        Vector_<Vector_<ScenarioShift_>> result;
+        for (const auto& scenario : scenarios)
+            result.push_back(Items<ScenarioShift_>(py::reinterpret_borrow<py::iterable>(scenario)));
+        return result;
+    }
+
+    py::list ReportList(Vector_<ScenarioReport_> reports) {
+        py::list out;
+        for (auto& report : reports)
+            out.append(Report(std::move(report)));
+        return out;
+    }
+
+    py::dict BatchMatrix(const ScenarioPortfolio_& portfolio, const Vector_<ScenarioReport_>& reports, bool firstOrder) {
+        const size_t nScenarios = reports.size();
+        const size_t nTrades = portfolio.swaps_.size() + portfolio.options_.size();
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        std::vector<double> baseVals(nTrades, qnan);
+        std::vector<double> vals(nScenarios * nTrades, qnan);
+        std::vector<double> chgs(nScenarios * nTrades, qnan);
+        py::list tradeIds, currencies, errors, totalsByScenario;
+        for (const auto& swap : portfolio.swaps_) {
+            tradeIds.append(swap.instrumentId_.c_str());
+            currencies.append(swap.currencyOrPair_.String());
+        }
+        for (const auto& opt : portfolio.options_) {
+            tradeIds.append(opt.id_.c_str());
+            currencies.append(opt.currency_.String());
+        }
+        for (size_t s = 0; s < nScenarios; ++s) {
+            const auto& r = reports[s];
+            py::list rowErrs;
+            for (size_t t = 0; t < r.trades_.size() && t < nTrades; ++t) {
+                const auto& tr = r.trades_[t];
+                if (s == 0 && tr.base_)
+                    baseVals[t] = *tr.base_;
+                if (tr.value_)
+                    vals[s * nTrades + t] = *tr.value_;
+                if (tr.change_)
+                    chgs[s * nTrades + t] = *tr.change_;
+                rowErrs.append(tr.error_.c_str());
+            }
+            errors.append(std::move(rowErrs));
+            totalsByScenario.append(Numbers(r.changesByCurrency_));
+        }
+        const auto sRows = static_cast<py::ssize_t>(nScenarios);
+        const auto sCols = static_cast<py::ssize_t>(nTrades);
+        return py::dict("first_order"_a = firstOrder, "trade_ids"_a = std::move(tradeIds), "currencies"_a = std::move(currencies),
+                        "base"_a = ScenarioBuffer_(std::move(baseVals), {sCols}),
+                        "values"_a = ScenarioBuffer_(std::move(vals), {sRows, sCols}),
+                        "changes"_a = ScenarioBuffer_(std::move(chgs), {sRows, sCols}), "errors"_a = std::move(errors),
+                        "changes_by_currency"_a = std::move(totalsByScenario));
+    }
+
     void BindScenarios(py::module_& m) {
+        py::class_<ScenarioBuffer_>(m, "ScenarioBuffer_", py::buffer_protocol())
+            .def_buffer(&ScenarioBuffer_::BufferInfo)
+            .def_property_readonly("shape", &ScenarioBuffer_::Shape)
+            .def_property_readonly("data_ptr", &ScenarioBuffer_::DataPtr)
+            .def("tolist", &ScenarioBuffer_::ToList);
         py::class_<ScenarioOption_>(m, "ScenarioOption_");
         py::class_<ScenarioPortfolio_>(m, "ScenarioPortfolio_");
         py::class_<SpotShift_>(m, "SpotShift_");
@@ -144,6 +250,46 @@ namespace {
                   return Report(std::move(report));
               },
               "portfolio"_a, "shifts"_a);
+        m.def("EstimatePortfolioChangeBatch",
+              [](const ScenarioPortfolio_& portfolio, const py::iterable& scenarios) {
+                  auto batch = ScenarioBatches(scenarios);
+                  auto reports = [&]() {
+                      py::gil_scoped_release release;
+                      return EstimatePortfolioChangeBatch(portfolio, batch);
+                  }();
+                  return ReportList(std::move(reports));
+              },
+              "portfolio"_a, "scenarios"_a);
+        m.def("RevaluePortfolioBatch",
+              [](const ScenarioPortfolio_& portfolio, const py::iterable& scenarios) {
+                  auto batch = ScenarioBatches(scenarios);
+                  auto reports = [&]() {
+                      py::gil_scoped_release release;
+                      return RevaluePortfolioBatch(portfolio, batch);
+                  }();
+                  return ReportList(std::move(reports));
+              },
+              "portfolio"_a, "scenarios"_a);
+        m.def("EstimatePortfolioChangeBatchMatrix",
+              [](const ScenarioPortfolio_& portfolio, const py::iterable& scenarios) {
+                  auto batch = ScenarioBatches(scenarios);
+                  auto reports = [&]() {
+                      py::gil_scoped_release release;
+                      return EstimatePortfolioChangeBatch(portfolio, batch);
+                  }();
+                  return BatchMatrix(portfolio, reports, true);
+              },
+              "portfolio"_a, "scenarios"_a);
+        m.def("RevaluePortfolioBatchMatrix",
+              [](const ScenarioPortfolio_& portfolio, const py::iterable& scenarios) {
+                  auto batch = ScenarioBatches(scenarios);
+                  auto reports = [&]() {
+                      py::gil_scoped_release release;
+                      return RevaluePortfolioBatch(portfolio, batch);
+                  }();
+                  return BatchMatrix(portfolio, reports, false);
+              },
+              "portfolio"_a, "scenarios"_a);
     }
 
     void BindTermCurves(py::module_& m) {

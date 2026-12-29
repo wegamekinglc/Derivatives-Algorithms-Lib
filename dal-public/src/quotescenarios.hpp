@@ -63,4 +63,6 @@ namespace Dal {
     };
 
     [[nodiscard]] QuoteScenarioReport_ RevaluePortfolioWithRefit(const QuoteScenarioPortfolio_& portfolio, const Vector_<QuoteShift_>& shifts);
+    [[nodiscard]] Vector_<QuoteScenarioReport_> RevaluePortfolioWithRefitBatch(const QuoteScenarioPortfolio_& portfolio,
+                                                                               const Vector_<Vector_<QuoteShift_>>& scenarios);
 } // namespace Dal

@@ -53,4 +53,8 @@ namespace Dal {
 
     [[nodiscard]] ScenarioReport_ EstimatePortfolioChange(const ScenarioPortfolio_& portfolio, const Vector_<ScenarioShift_>& shifts);
     [[nodiscard]] ScenarioReport_ RevaluePortfolio(const ScenarioPortfolio_& portfolio, const Vector_<ScenarioShift_>& shifts);
+    [[nodiscard]] Vector_<ScenarioReport_> EstimatePortfolioChangeBatch(const ScenarioPortfolio_& portfolio,
+                                                                        const Vector_<Vector_<ScenarioShift_>>& scenarios);
+    [[nodiscard]] Vector_<ScenarioReport_> RevaluePortfolioBatch(const ScenarioPortfolio_& portfolio,
+                                                                 const Vector_<Vector_<ScenarioShift_>>& scenarios);
 } // namespace Dal

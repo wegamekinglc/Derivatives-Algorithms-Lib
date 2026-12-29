@@ -47,4 +47,25 @@ void init_bindings_global(py::module_& m) {
         py::gil_scoped_release release;
         return IsEvaluationDateMutationAvailable();
     });
+
+    m.def("Jit_Available", []() { return JitAvailable(); });
+    m.def("Jit_Avx512Available", []() { return JitAvx512Available(); });
+    m.def("Jit_KernelCacheStats", []() {
+        const auto stats = JitKernelCacheStats();
+        py::dict out;
+        out["entries"] = stats.entries_;
+        out["code_bytes"] = stats.codeBytes_;
+        out["max_entries"] = stats.maxEntries_;
+        out["max_code_bytes"] = stats.maxCodeBytes_;
+        out["hits"] = stats.hits_;
+        out["misses"] = stats.misses_;
+        out["evictions"] = stats.evictions_;
+        return out;
+    });
+    m.def("Jit_ConfigureKernelCache",
+          [](size_t maxEntries, size_t maxCodeBytes) { ConfigureJitKernelCache(maxEntries, maxCodeBytes); },
+          py::arg("max_entries"), py::arg("max_code_bytes"));
+    m.def("Jit_ClearKernelCache",
+          [](bool resetStats) { ClearJitKernelCache(resetStats); },
+          py::arg("reset_stats") = true);
 }

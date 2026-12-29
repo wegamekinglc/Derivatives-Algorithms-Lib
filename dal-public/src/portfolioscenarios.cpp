@@ -3,6 +3,7 @@
 
 #include <dal-public/src/portfolioscenarios.hpp>
 #include <dal-public/src/scenariodetail.hpp>
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/yclogdf.hpp>
 
 namespace Dal {
@@ -129,6 +130,208 @@ namespace Dal {
             ScenarioDetail::RemoveIncompleteTotals(&report);
             return report;
         }
+
+        struct CachedSwapRisk_ {
+            bool ok_ = false;
+            Vector_<> gradient_;
+            String_ error_;
+        };
+
+        struct CachedBaseSwap_ {
+            bool ok_ = false;
+            double pv_ = 0.0;
+            Vector_<String_> dependencies_;
+            std::map<String_, CachedSwapRisk_> risks_;
+            String_ error_;
+        };
+
+        struct CachedBaseOption_ {
+            bool ok_ = false;
+            double price_ = 0.0;
+            double delta_ = 0.0;
+            double spot_ = 0.0;
+            String_ error_;
+        };
+
+        struct BasePortfolioCache_ {
+            Vector_<CachedBaseSwap_> swaps_;
+            Vector_<CachedBaseOption_> options_;
+        };
+
+        BasePortfolioCache_ BuildBaseCache(const ScenarioPortfolio_& portfolio, const std::set<String_>& shiftedCurves, bool firstOrder) {
+            BasePortfolioCache_ cache;
+            cache.swaps_.Resize(portfolio.swaps_.size());
+            for (size_t i = 0; i < portfolio.swaps_.size(); ++i) {
+                const auto& trade = portfolio.swaps_[i];
+                auto& entry = cache.swaps_[i];
+                try {
+                    REQUIRE(std::holds_alternative<IrsTradeTerms_>(trade.terms_), "Portfolio scenarios require IRS terms");
+                    const auto base = PriceRateTrade(trade, portfolio.market_);
+                    REQUIRE(base.succeeded_, base.error_);
+                    entry.ok_ = true;
+                    entry.pv_ = base.pv_;
+                    entry.dependencies_ = base.dependencyComponentKeys_;
+                    if (firstOrder) {
+                        for (const auto& key : entry.dependencies_) {
+                            if (!shiftedCurves.count(key))
+                                continue;
+                            auto& riskEntry = entry.risks_[key];
+                            try {
+                                const auto risk = RateTradeNodeSensitivities(trade, portfolio.market_, key);
+                                REQUIRE(risk.eligible_, risk.reason_);
+                                riskEntry.ok_ = true;
+                                riskEntry.gradient_ = risk.gradient_;
+                            } catch (const Exception_& error) {
+                                riskEntry.error_ = error.what();
+                            }
+                        }
+                    }
+                } catch (const Exception_& error) {
+                    entry.error_ = error.what();
+                }
+            }
+            cache.options_.Resize(portfolio.options_.size());
+            const Date_ evalDate = portfolio.market_.valuationTime_.Date();
+            for (size_t i = 0; i < portfolio.options_.size(); ++i) {
+                const auto& option = portfolio.options_[i];
+                auto& entry = cache.options_[i];
+                try {
+                    PricingRequest_ request;
+                    request.evaluationDate_ = evalDate;
+                    request.contract_ = option.contract_;
+                    request.method_ = "Analytic";
+                    request.model_ = option.model_;
+                    request.riskOrder_ = firstOrder ? 1 : 0;
+                    const auto base = ValueByPricingMethod(request);
+                    entry.ok_ = true;
+                    entry.price_ = base.price_;
+                    if (firstOrder) {
+                        entry.delta_ = base.risks_.at("Delta");
+                        entry.spot_ = BlackScholes(option).spot_;
+                    }
+                } catch (const Exception_& error) {
+                    entry.error_ = error.what();
+                }
+            }
+            return cache;
+        }
+
+        void PriceSwapCached(const RateTradeDefinition_& trade,
+                             const CachedBaseSwap_& base,
+                             const RatePricingMarket_& market,
+                             const std::set<String_>& changedCurves,
+                             const CurveMoves_& moves,
+                             bool firstOrder,
+                             ScenarioTradeResult_* row) {
+            REQUIRE(base.ok_, base.error_);
+            row->base_ = base.pv_;
+            if (firstOrder) {
+                double change = 0.0;
+                for (const auto& key : base.dependencies_) {
+                    const auto move = moves.find(key);
+                    if (move == moves.end())
+                        continue;
+                    const auto& risk = base.risks_.at(key);
+                    REQUIRE(risk.ok_, risk.error_);
+                    REQUIRE(move->second.size() == risk.gradient_.size(), "Log discount risk axis mismatch");
+                    for (size_t k = 0; k < risk.gradient_.size(); ++k)
+                        change += risk.gradient_[k] * move->second[k];
+                }
+                row->change_ = change;
+                row->value_ = base.pv_ + change;
+                return;
+            }
+            const bool dependsOnChanged = std::any_of(base.dependencies_.begin(), base.dependencies_.end(),
+                                                      [&](const String_& key) { return changedCurves.count(key) > 0; });
+            if (!dependsOnChanged) {
+                row->value_ = base.pv_;
+                row->change_ = 0.0;
+                return;
+            }
+            const auto shifted = PriceRateTrade(trade, market);
+            REQUIRE(shifted.succeeded_, shifted.error_);
+            row->value_ = shifted.pv_;
+            row->change_ = shifted.pv_ - base.pv_;
+        }
+
+        void PriceOptionCached(const ScenarioOption_& option,
+                               const ScenarioOption_& shifted,
+                               const CachedBaseOption_& base,
+                               const Date_& evalDate,
+                               bool firstOrder,
+                               ScenarioTradeResult_* row) {
+            REQUIRE(base.ok_, base.error_);
+            row->base_ = base.price_;
+            if (firstOrder) {
+                const double dSpot = option.model_ == shifted.model_ ? 0.0 : (BlackScholes(shifted).spot_ - base.spot_);
+                row->change_ = base.delta_ * dSpot;
+                row->value_ = base.price_ + *row->change_;
+                return;
+            }
+            if (option.model_ == shifted.model_) {
+                row->value_ = base.price_;
+                row->change_ = 0.0;
+                return;
+            }
+            PricingRequest_ request;
+            request.evaluationDate_ = evalDate;
+            request.contract_ = option.contract_;
+            request.method_ = "Analytic";
+            request.model_ = shifted.model_;
+            request.riskOrder_ = 0;
+            row->value_ = ValueByPricingMethod(request).price_;
+            row->change_ = *row->value_ - base.price_;
+        }
+
+        Vector_<ScenarioReport_> EvaluateBatch(const ScenarioPortfolio_& portfolio,
+                                               const Vector_<Vector_<ScenarioShift_>>& scenarios,
+                                               bool firstOrder) {
+            ScenarioDetail::ValidatePortfolio(portfolio);
+            if (scenarios.empty())
+                return {};
+            if (scenarios.size() == 1)
+                return {Evaluate(portfolio, scenarios.front(), firstOrder)};
+            const size_t n = scenarios.size();
+            Vector_<ScenarioReport_> reports(n);
+            Vector_<ScenarioPortfolio_> states(n);
+            Vector_<std::set<String_>> changedCurves(n);
+            std::set<String_> allShiftedCurves;
+            for (size_t s = 0; s < n; ++s) {
+                reports[s].base_ = portfolio;
+                reports[s].firstOrder_ = firstOrder;
+                states[s] = portfolio;
+                for (const auto& shift : scenarios[s]) {
+                    reports[s].steps_.push_back(std::visit([&](const auto& change) { return Apply(change, &states[s]); }, shift));
+                    if (const auto* curveShift = std::get_if<LogDiscountShift_>(&shift)) {
+                        changedCurves[s].insert(curveShift->componentKey_);
+                        allShiftedCurves.insert(curveShift->componentKey_);
+                    }
+                }
+            }
+            const auto baseCache = BuildBaseCache(portfolio, allShiftedCurves, firstOrder);
+            const Date_ evalDate = portfolio.market_.valuationTime_.Date();
+            ThreadPool_::GetInstance()->ParallelFor(n, [&](size_t begin, size_t end) {
+                for (size_t s = begin; s < end; ++s) {
+                    auto& report = reports[s];
+                    const auto& state = states[s];
+                    const auto moves = firstOrder ? CurveMoves(report, state.market_) : CurveMoves_();
+                    for (size_t i = 0; i < portfolio.swaps_.size(); ++i) {
+                        const auto& trade = portfolio.swaps_[i];
+                        AddTrade(trade.instrumentId_, trade.currencyOrPair_,
+                                 [&](auto* row) { PriceSwapCached(trade, baseCache.swaps_[i], state.market_, changedCurves[s], moves, firstOrder, row); },
+                                 &report);
+                    }
+                    for (size_t i = 0; i < portfolio.options_.size(); ++i) {
+                        const auto& option = portfolio.options_[i];
+                        AddTrade(option.id_, option.currency_,
+                                 [&](auto* row) { PriceOptionCached(option, state.options_[i], baseCache.options_[i], evalDate, firstOrder, row); },
+                                 &report);
+                    }
+                    ScenarioDetail::RemoveIncompleteTotals(&report);
+                }
+            });
+            return reports;
+        }
     } // namespace
 
     ScenarioReport_ EstimatePortfolioChange(const ScenarioPortfolio_& portfolio, const Vector_<ScenarioShift_>& shifts) {
@@ -137,5 +340,15 @@ namespace Dal {
 
     ScenarioReport_ RevaluePortfolio(const ScenarioPortfolio_& portfolio, const Vector_<ScenarioShift_>& shifts) {
         return Evaluate(portfolio, shifts, false);
+    }
+
+    Vector_<ScenarioReport_> EstimatePortfolioChangeBatch(const ScenarioPortfolio_& portfolio,
+                                                          const Vector_<Vector_<ScenarioShift_>>& scenarios) {
+        return EvaluateBatch(portfolio, scenarios, true);
+    }
+
+    Vector_<ScenarioReport_> RevaluePortfolioBatch(const ScenarioPortfolio_& portfolio,
+                                                   const Vector_<Vector_<ScenarioShift_>>& scenarios) {
+        return EvaluateBatch(portfolio, scenarios, false);
     }
 } // namespace Dal

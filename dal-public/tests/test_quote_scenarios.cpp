@@ -228,3 +228,58 @@ TEST(QuoteScenarioTest, TestUnsupportedExerciseReportsTradeFailureWithoutRetrain
     ASSERT_FALSE(report.trades_[2].error_.empty());
     ASSERT_EQ(report.changesByCurrency_.count("USD"), 0u);
 }
+
+TEST(QuoteScenarioTest, TestBatchRefitMatchesSingleScenarioAndReusesJitKernelCache) {
+    InitGlobalData(4);
+    auto book = Book();
+    book.surfaces_.push_back(Surface(0.20));
+    const auto product = NewScriptProduct("call", {Cell_(EXPIRY)}, {"pay PAYS MAX(SPOT() - 100, 0)"});
+    book.scripts_.push_back({"call", "surface", product});
+
+    const Vector_<Vector_<QuoteShift_>> scenarios{
+        {RateQuoteShift_{"usd", "2Y", 0.001}},
+        {SurfaceQuoteShift_{"surface", "atm", 0.01}},
+        {SurfaceQuoteShift_{"surface", "atm", -0.01}, SpotShift_{"bermudan", 0.95, 0.0}},
+        {RateQuoteShift_{"usd", "2Y", -0.001}, SurfaceQuoteShift_{"surface", "atm", 0.02}, VolatilityShift_{"bermudan", 0.02}},
+        {},
+    };
+
+    ASSERT_TRUE(RevaluePortfolioWithRefitBatch(book, {}).empty());
+
+    ClearJitKernelCache(true);
+    const auto batch = RevaluePortfolioWithRefitBatch(book, scenarios);
+    const auto cacheAfterBatch = JitKernelCacheStats();
+    ASSERT_EQ(batch.size(), scenarios.size());
+    if (JitAvailable())
+        ASSERT_GT(cacheAfterBatch.hits_, 0u);
+
+    for (size_t s = 0; s < scenarios.size(); ++s) {
+        const auto single = RevaluePortfolioWithRefit(book, scenarios[s]);
+        ASSERT_EQ(batch[s].recalibrated_, single.recalibrated_) << "s=" << s;
+        ASSERT_EQ(batch[s].retrained_, single.retrained_) << "s=" << s;
+        ASSERT_EQ(batch[s].refittedCurves_, single.refittedCurves_) << "s=" << s;
+        ASSERT_EQ(batch[s].refittedSurfaces_, single.refittedSurfaces_) << "s=" << s;
+        ASSERT_EQ(batch[s].retrainedTrades_, single.retrainedTrades_) << "s=" << s;
+        ASSERT_EQ(batch[s].trades_.size(), single.trades_.size()) << "s=" << s;
+        for (size_t t = 0; t < single.trades_.size(); ++t) {
+            ASSERT_EQ(batch[s].trades_[t].change_.has_value(), single.trades_[t].change_.has_value()) << "s=" << s << " t=" << t;
+            if (single.trades_[t].change_) {
+                ASSERT_NEAR(*batch[s].trades_[t].base_, *single.trades_[t].base_, 1e-10) << "s=" << s << " t=" << t;
+                ASSERT_NEAR(*batch[s].trades_[t].value_, *single.trades_[t].value_, 1e-10) << "s=" << s << " t=" << t;
+                ASSERT_NEAR(*batch[s].trades_[t].change_, *single.trades_[t].change_, 1e-10) << "s=" << s << " t=" << t;
+            }
+        }
+        ASSERT_NEAR(batch[s].changesByCurrency_.at("USD"), single.changesByCurrency_.at("USD"), 1e-9) << "s=" << s;
+    }
+
+    // Verify public JIT cache governance APIs work end-to-end.
+    const auto prev = JitKernelCacheStats();
+    ConfigureJitKernelCache(16, 4U * 1024U * 1024U);
+    const auto configured = JitKernelCacheStats();
+    ASSERT_EQ(configured.maxEntries_, 16u);
+    ASSERT_EQ(configured.maxCodeBytes_, 4U * 1024U * 1024U);
+    ClearJitKernelCache(true);
+    ASSERT_EQ(JitKernelCacheStats().entries_, 0u);
+    ASSERT_EQ(JitKernelCacheStats().hits_, 0u);
+    ConfigureJitKernelCache(prev.maxEntries_, prev.maxCodeBytes_);
+}
