@@ -32,16 +32,16 @@ TEST(ScriptAmericanCashflowRiskTest, TestFrozenSwaptionRiskMatchesAcrossTraining
          "USD", "EXERCISE INTO Tail", "Tail PAYS 0.5 * FIX(IR[USD,LIBOR_6M_LCH,2028-04-01]) ON 2028-10-01", "Tail PAYS -0.5 * K"});
     ScriptValuationSettings_ valuation;
     valuation.evaluationDate_ = today;
-    MonteCarloSettings_ settings;
-    settings.enableAad_ = true;
-    settings.smooth_ = 1.e-3;
-    settings.lsmcTrainingPaths_ = 4096;
     constexpr size_t PATHS = 16384;
-    for (bool randomized : {false, true}) {
-        if (randomized) {
-            settings.lsmcTrainingPaths_ = 256;
+    for (const auto& [trainingPaths, seed] : {std::pair{4096, 0}, std::pair{1024, 6}, std::pair{256, 11}}) {
+        SCOPED_TRACE(trainingPaths);
+        MonteCarloSettings_ settings;
+        settings.enableAad_ = true;
+        settings.smooth_ = 1.e-3;
+        settings.lsmcTrainingPaths_ = trainingPaths;
+        if (seed != 0) {
             settings.lsmcRqmcReplicates_ = 2;
-            settings.lsmcTrainingSeed_ = 11;
+            settings.lsmcTrainingSeed_ = seed;
             settings.lsmcPricingSeed_ = 542;
         }
         settings.aadEngine_ = "AADET";
@@ -50,7 +50,8 @@ TEST(ScriptAmericanCashflowRiskTest, TestFrozenSwaptionRiskMatchesAcrossTraining
         const auto jit = MCSimulation<AAD::Number_>(product, model, PATHS, valuation, settings);
         ASSERT_EQ(jit.aad_.Backend(), "JIT") << jit.aad_.fallback_.c_str();
         ASSERT_NEAR(jit.aggregated_ / PATHS, reference.aggregated_ / PATHS, 1.e-10);
-        ASSERT_NEAR(jit["logdf:OIS:2028-10-01"], reference["logdf:OIS:2028-10-01"], 1.e-8);
+        for (const auto* risk : {"logdf:OIS:2028-10-01", "g:2026-10-01", "H:2026-10-01", "K"})
+            ASSERT_NEAR(jit[risk], reference[risk], 1.e-8) << risk;
     }
 }
 

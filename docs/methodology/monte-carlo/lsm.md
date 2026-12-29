@@ -281,9 +281,11 @@ For `EXERCISE INTO` training or validation with at most 1,024 paths,
 the JIT preserves the rounding of output expressions when several factors
 or known exercise variables can enter the fit. It avoids reciprocal and
 fused multiply-add rewrites and uses scalar library functions for exp,
-log and pow along those dependencies. This limits rounding differences
-in nearly dependent columns. Pricing and risk replay use the frozen
-policy with their usual execution settings.
+log and pow along those dependencies. The scalar AMC implementation
+also disables multiply-add contraction to keep the training values
+aligned on CPUs with FMA. This limits rounding differences in nearly
+dependent columns. JIT pricing and risk replay use the frozen policy
+with their usual execution settings.
 
 The runnable example in [`dal-cpp/examples/models/hybrid_script/`](../../../dal-cpp/examples/models/hybrid_script)
 and [Python equivalent](../../../dal-python/examples/hybrid_script.py) compare
