@@ -95,7 +95,7 @@ namespace Dal {
             if (!slot.accepting_)
                 return false;
             slot.tasks_.push_back(std::move(task));
-            slot.size_.store(slot.tasks_.size(), std::memory_order_release);
+            slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
             notify = slot.sleeping_;
             if (notify)
                 MarkSleeping(slotIdx, false);
@@ -128,48 +128,66 @@ namespace Dal {
         }
     }
 
-    bool ThreadPool_::PopFromSlotLocked(WorkerSlot_& slot, std::unique_lock<std::mutex>& lock, Task_* task) {
+    ThreadPool_::WorkKind_
+    ThreadPool_::PopFromSlotLocked(WorkerSlot_& slot, std::unique_lock<std::mutex>& lock, Task_* task, ParallelJob_** job) {
+        if (slot.jobCount_ > 0) {
+            *job = slot.jobs_[slot.jobHead_];
+            slot.jobHead_ = (slot.jobHead_ + 1) % WorkerSlot_::MAX_PARALLEL_JOBS;
+            --slot.jobCount_;
+            slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
+            return WorkKind_::PARALLEL_JOB;
+        }
         const auto beforeClaim = beforeWorkerClaimHookForTesting_.load(std::memory_order_acquire);
         if (beforeClaim != nullptr) {
             lock.unlock();
             beforeClaim();
             lock.lock();
-            if (slot.stopping_ || slot.tasks_.empty())
-                return false;
+            if (slot.stopping_)
+                return WorkKind_::NONE;
+            if (slot.jobCount_ > 0) {
+                *job = slot.jobs_[slot.jobHead_];
+                slot.jobHead_ = (slot.jobHead_ + 1) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                --slot.jobCount_;
+                slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
+                return WorkKind_::PARALLEL_JOB;
+            }
+            if (slot.tasks_.empty())
+                return WorkKind_::NONE;
         }
         *task = std::move(slot.tasks_.front());
         slot.tasks_.pop_front();
-        slot.size_.store(slot.tasks_.size(), std::memory_order_release);
-        return true;
+        slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
+        return WorkKind_::TASK;
     }
 
-    bool ThreadPool_::TryStealFromSlot(WorkerSlot_& peer, Task_* task) {
+    ThreadPool_::WorkKind_ ThreadPool_::TryStealFromSlot(WorkerSlot_& peer, Task_* task, ParallelJob_** job) {
         if (peer.size_.load(std::memory_order_acquire) == 0)
-            return false;
+            return WorkKind_::NONE;
         std::unique_lock<std::mutex> lock(peer.mutex_, std::try_to_lock);
-        if (!lock.owns_lock() || peer.stopping_ || peer.tasks_.empty())
-            return false;
-        return PopFromSlotLocked(peer, lock, task);
+        if (!lock.owns_lock() || peer.stopping_ || (peer.tasks_.empty() && peer.jobCount_ == 0))
+            return WorkKind_::NONE;
+        return PopFromSlotLocked(peer, lock, task, job);
     }
 
-    bool ThreadPool_::TryStealTask(size_t workerIdx, Task_* task) {
+    ThreadPool_::WorkKind_ ThreadPool_::TryStealWork(size_t workerIdx, Task_* task, ParallelJob_** job) {
         const size_t nSlots = activeSlots_.load(std::memory_order_acquire);
         for (size_t offset = 1; offset < nSlots; ++offset) {
-            if (TryStealFromSlot(slots_[(workerIdx + offset) % nSlots], task))
-                return true;
+            const WorkKind_ kind = TryStealFromSlot(slots_[(workerIdx + offset) % nSlots], task, job);
+            if (kind != WorkKind_::NONE)
+                return kind;
         }
-        return false;
+        return WorkKind_::NONE;
     }
 
-    bool ThreadPool_::PreClaimFastPath(size_t workerIdx, WorkerSlot_& own, Task_* task) {
+    ThreadPool_::WorkKind_ ThreadPool_::PreClaimFastPath(size_t workerIdx, WorkerSlot_& own, Task_* task, ParallelJob_** job) {
         if (beforeWorkerClaimHookForTesting_.load(std::memory_order_relaxed) != nullptr)
-            return false;
+            return WorkKind_::NONE;
         if (own.size_.load(std::memory_order_acquire) != 0)
-            return false;
+            return WorkKind_::NONE;
         SpinWaitSlot(own);
         if (own.size_.load(std::memory_order_acquire) != 0)
-            return false;
-        return TryStealTask(workerIdx, task);
+            return WorkKind_::NONE;
+        return TryStealWork(workerIdx, task, job);
     }
 
     void ThreadPool_::WaitForSlotWorkLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock) {
@@ -180,38 +198,174 @@ namespace Dal {
         MarkSleeping(workerIdx, false);
     }
 
-    bool ThreadPool_::WaitOrStealLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock, Task_* task) {
+    ThreadPool_::WorkKind_
+    ThreadPool_::WaitOrStealLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock, Task_* task, ParallelJob_** job) {
         lock.unlock();
-        if (TryStealTask(workerIdx, task))
-            return true;
+        const WorkKind_ stolen = TryStealWork(workerIdx, task, job);
+        if (stolen != WorkKind_::NONE)
+            return stolen;
         lock.lock();
-        if (!own.stopping_ && own.tasks_.empty())
+        if (!own.stopping_ && own.tasks_.empty() && own.jobCount_ == 0)
             WaitForSlotWorkLocked(workerIdx, own, lock);
-        return false;
+        return WorkKind_::NONE;
     }
 
-    bool ThreadPool_::ClaimNextTask(size_t workerIdx, Task_* task) {
+    ThreadPool_::WorkKind_ ThreadPool_::ClaimNextWork(size_t workerIdx, Task_* task, ParallelJob_** job) {
         WorkerSlot_& own = slots_[workerIdx];
-        if (PreClaimFastPath(workerIdx, own, task))
-            return true;
+        if (const WorkKind_ stolen = PreClaimFastPath(workerIdx, own, task, job); stolen != WorkKind_::NONE)
+            return stolen;
         std::unique_lock<std::mutex> lock(own.mutex_);
         while (!own.stopping_) {
-            if (!own.tasks_.empty()) {
-                if (PopFromSlotLocked(own, lock, task))
-                    return true;
+            if (!own.tasks_.empty() || own.jobCount_ > 0) {
+                if (const WorkKind_ kind = PopFromSlotLocked(own, lock, task, job); kind != WorkKind_::NONE)
+                    return kind;
                 continue;
             }
-            if (WaitOrStealLocked(workerIdx, own, lock, task))
-                return true;
+            if (const WorkKind_ stolen = WaitOrStealLocked(workerIdx, own, lock, task, job); stolen != WorkKind_::NONE)
+                return stolen;
         }
-        return false;
+        return WorkKind_::NONE;
+    }
+
+    void ThreadPool_::ReleaseParallelJobRef(ParallelJob_* job) noexcept {
+        if (job->unfinished_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+            if (job->callerWaiting_.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lock(job->waitMutex_);
+                job->waitCv_.notify_one();
+            }
+        }
+        job->refs_.fetch_sub(1, std::memory_order_release);
+    }
+
+    void ThreadPool_::RunParallelJob(ParallelJob_* job, bool worker) {
+        const auto drain = [job]() {
+            while (!job->failed_.load(std::memory_order_relaxed)) {
+                const size_t begin = job->next_.fetch_add(job->grain_, std::memory_order_relaxed);
+                if (begin >= job->count_)
+                    break;
+                const size_t end = std::min(begin + job->grain_, job->count_);
+                try {
+                    job->invoke_(job->ctx_, begin, end);
+                } catch (...) {
+                    job->failed_.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(job->errorMutex_);
+                    if (!job->error_)
+                        job->error_ = std::current_exception();
+                    break;
+                }
+            }
+        };
+        const bool wasExecuting = tlsExecutingTask_;
+        tlsExecutingTask_ = true;
+        try {
+            if (worker) {
+                const AAD::EngineScope_ scope(job->engine_);
+                drain();
+            } else {
+                drain();
+            }
+        } catch (...) {
+            tlsExecutingTask_ = wasExecuting;
+            if (worker)
+                ReleaseParallelJobRef(job);
+            throw;
+        }
+        tlsExecutingTask_ = wasExecuting;
+        if (worker)
+            ReleaseParallelJobRef(job);
+    }
+
+    void ThreadPool_::ExecuteParallelFor(ParallelJob_::InvokeFn_ invoke, const void* ctx, size_t count, size_t grain) {
+        if (count == 0)
+            return;
+        if (count == 1 || tlsExecutingTask_) {
+            invoke(ctx, 0, count);
+            return;
+        }
+        const size_t nThreads = NumThreads();
+        if (nThreads <= 1) {
+            invoke(ctx, 0, count);
+            return;
+        }
+        const size_t effGrain = grain == 0 ? std::max<size_t>(1, (count + 4 * nThreads - 1) / (4 * nThreads)) : grain;
+        if (effGrain >= count) {
+            invoke(ctx, 0, count);
+            return;
+        }
+        size_t nSlots = 0;
+        if (cachedActive_.load(std::memory_order_acquire)) {
+            nSlots = activeSlots_.load(std::memory_order_acquire);
+        } else {
+            std::unique_lock<std::mutex> lock(lifecycleMutex_);
+            REQUIRE(!stopping_, "cannot execute ParallelFor while the thread pool is stopping");
+            if (!active_)
+                StartLocked(lock, threadCount_);
+            nSlots = activeSlots_.load(std::memory_order_relaxed);
+        }
+        if (nSlots == 0) {
+            invoke(ctx, 0, count);
+            return;
+        }
+        ParallelJob_ job;
+        job.invoke_ = invoke;
+        job.ctx_ = ctx;
+        job.count_ = count;
+        job.grain_ = effGrain;
+        job.engine_ = AAD::CaptureEngine();
+
+        const size_t maxChunks = (count + effGrain - 1) / effGrain;
+        const size_t helpers = std::min(nSlots, maxChunks - 1);
+        const size_t baseSlot = (tlsSubmitCursor_++) % nSlots;
+        for (size_t i = 0; i < helpers; ++i) {
+            const size_t slotIdx = (baseSlot + i) % nSlots;
+            WorkerSlot_& slot = slots_[slotIdx];
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(slot.mutex_);
+                if (!slot.accepting_ || slot.jobCount_ >= WorkerSlot_::MAX_PARALLEL_JOBS)
+                    continue;
+                job.unfinished_.fetch_add(1, std::memory_order_relaxed);
+                job.refs_.fetch_add(1, std::memory_order_relaxed);
+                const size_t tail = (slot.jobHead_ + slot.jobCount_) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                slot.jobs_[tail] = &job;
+                ++slot.jobCount_;
+                slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
+                notify = slot.sleeping_;
+                if (notify)
+                    MarkSleeping(slotIdx, false);
+            }
+            if (notify)
+                slot.cv_.notify_one();
+        }
+
+        RunParallelJob(&job, false);
+
+        for (int spin = 0; spin < 2048 && job.unfinished_.load(std::memory_order_acquire) != 0; ++spin)
+            CpuRelax();
+        if (job.unfinished_.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lock(job.waitMutex_);
+            job.callerWaiting_.store(true, std::memory_order_seq_cst);
+            job.waitCv_.wait(lock, [&]() { return job.unfinished_.load(std::memory_order_seq_cst) == 0; });
+        }
+        while (job.refs_.load(std::memory_order_acquire) != 1)
+            CpuRelax();
+        if (job.error_)
+            std::rethrow_exception(job.error_);
     }
 
     void ThreadPool_::ThreadFunc(const size_t& num) {
         tlsNum_ = num;
         Task_ task;
-        while (ClaimNextTask(num - 1, &task))
-            RunTask(task);
+        ParallelJob_* job = nullptr;
+        for (;;) {
+            const WorkKind_ kind = ClaimNextWork(num - 1, &task, &job);
+            if (kind == WorkKind_::NONE)
+                break;
+            if (kind == WorkKind_::PARALLEL_JOB)
+                RunParallelJob(job, true);
+            else
+                RunTask(task);
+        }
         tlsNum_ = 0;
     }
 
@@ -259,17 +413,25 @@ namespace Dal {
         std::vector<std::thread> threads;
         threads.swap(threads_);
         std::vector<std::deque<Task_>> cancelled(maxSlots_);
+        std::vector<ParallelJob_*> cancelledJobs;
         for (size_t i = 0; i < maxSlots_; ++i) {
             std::lock_guard<std::mutex> slotLock(slots_[i].mutex_);
             slots_[i].accepting_ = false;
             slots_[i].stopping_ = true;
             slots_[i].tasks_.swap(cancelled[i]);
+            while (slots_[i].jobCount_ > 0) {
+                cancelledJobs.push_back(slots_[i].jobs_[slots_[i].jobHead_]);
+                slots_[i].jobHead_ = (slots_[i].jobHead_ + 1) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                --slots_[i].jobCount_;
+            }
             slots_[i].size_.store(0, std::memory_order_release);
             slots_[i].cv_.notify_all();
         }
         sleepingMask_.store(0, std::memory_order_release);
         lock.unlock();
         cancelled.clear();
+        for (ParallelJob_* job : cancelledJobs)
+            ReleaseParallelJobRef(job);
         std::for_each(threads.begin(), threads.end(), std::mem_fn(&std::thread::join));
         lock.lock();
         if (waitForCallers)
@@ -325,7 +487,7 @@ namespace Dal {
                 continue;
             *task = std::move(slots_[i].tasks_.front());
             slots_[i].tasks_.pop_front();
-            slots_[i].size_.store(slots_[i].tasks_.size(), std::memory_order_release);
+            slots_[i].size_.store(slots_[i].tasks_.size() + slots_[i].jobCount_, std::memory_order_release);
             *generation = generation_;
             ++activeCallers_;
             return true;

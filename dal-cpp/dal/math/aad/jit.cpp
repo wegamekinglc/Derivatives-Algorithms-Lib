@@ -2070,6 +2070,7 @@ namespace Dal::AAD::Jit {
                 Admit(rawSlots <= MAX_SLOTS, "Invalid JIT graph");
                 ValidateOutputs(rawSlots);
                 out_.tables_ = raw_.tables_;
+                out_.runtimeStepParams_ = raw_.runtimeStepParams_;
                 out_.nodes_.reserve(raw_.nodes_.size());
                 constMap_.reserve(64);
                 cse_.reserve(raw_.nodes_.size() + 16);
@@ -2809,6 +2810,9 @@ namespace Dal::AAD::Jit {
             size_t primalPacks_ = 0, payoff_ = 0, activeInputs_ = 0;
             size_t forwardSpills_ = 0, reverseSpills_ = 0;
             size_t passiveParams_ = 0, passiveOffset_ = 0;
+            size_t loopStepParamCount_ = 0, loopStepParamOffset_ = 0;
+            bool runtimeStepParams_ = false;
+            EntryProfile_ profile_ = EntryProfile_::ALL;
             bool forwardOnly_ = false;
             bool fma_ = false;
             std::vector<size_t> outputs_;
@@ -2831,7 +2835,21 @@ namespace Dal::AAD::Jit {
             std::vector<std::pair<const std::vector<double>*, Xbyak::Label>> stepParamPool_;
             std::vector<std::pair<std::vector<std::uint32_t>, Xbyak::Label>> stepU32Pool_;
             std::vector<size_t> callParamIndex_;
+            std::vector<size_t> callStepParamByteOff_;
             std::vector<size_t> callStepInIndex_;
+
+            static bool IsForwardProfile(EntryProfile_ p) {
+                return p == EntryProfile_::FORWARD_ALL || p == EntryProfile_::FORWARD_BATCH || p == EntryProfile_::FORWARD_BATCH_SUM;
+            }
+            [[nodiscard]] bool EmitAadBatch() const { return profile_ == EntryProfile_::ALL || profile_ == EntryProfile_::AAD_BATCH; }
+            [[nodiscard]] bool EmitStandaloneReverse() const { return profile_ == EntryProfile_::ALL; }
+            [[nodiscard]] bool EmitForwardSingle() const { return profile_ == EntryProfile_::ALL || profile_ == EntryProfile_::FORWARD_ALL; }
+            [[nodiscard]] bool EmitForwardBatch() const {
+                return profile_ == EntryProfile_::ALL || profile_ == EntryProfile_::FORWARD_ALL || profile_ == EntryProfile_::FORWARD_BATCH;
+            }
+            [[nodiscard]] bool EmitForwardBatchSum() const {
+                return profile_ == EntryProfile_::ALL || profile_ == EntryProfile_::FORWARD_ALL || profile_ == EntryProfile_::FORWARD_BATCH_SUM;
+            }
             struct DualLane_ {
                 bool active_ = false;
                 bool packB_ = false;
@@ -3904,10 +3922,14 @@ namespace Dal::AAD::Jit {
                 else
                     xor_(esi, esi);
                 lea(rdx, ptr[rbx + loopInvOffset_ * PACK_BYTES]);
-                if (cb.stepParams_)
-                    lea(rcx, ptr[rip + stepParamPool_[callParamIndex_[callId]].second]);
-                else
+                if (cb.stepParams_) {
+                    if (runtimeStepParams_)
+                        lea(rcx, ptr[rbx + static_cast<std::int32_t>(callStepParamByteOff_[callId])]);
+                    else
+                        lea(rcx, ptr[rip + stepParamPool_[callParamIndex_[callId]].second]);
+                } else {
                     xor_(ecx, ecx);
+                }
                 mov(r8, loopCall.steps_);
                 lea(r9, ptr[rbx + loopFailOffset_ * PACK_BYTES]);
                 if (batchFail)
@@ -4662,9 +4684,13 @@ namespace Dal::AAD::Jit {
                     xor_(esi, esi);
                 }
                 if (cb.stepParams_) {
-                    lea(rcx, ptr[rip + stepParamPool_[callParamIndex_[callId]].second]);
-                    if (last > 0)
-                        add(rcx, static_cast<std::int32_t>(last * cb.stepParams_ * sizeof(double)));
+                    if (runtimeStepParams_) {
+                        lea(rcx, ptr[rbx + static_cast<std::int32_t>(callStepParamByteOff_[callId] + last * cb.stepParams_ * sizeof(double))]);
+                    } else {
+                        lea(rcx, ptr[rip + stepParamPool_[callParamIndex_[callId]].second]);
+                        if (last > 0)
+                            add(rcx, static_cast<std::int32_t>(last * cb.stepParams_ * sizeof(double)));
+                    }
                 } else {
                     xor_(ecx, ecx);
                 }
@@ -5105,6 +5131,7 @@ namespace Dal::AAD::Jit {
                 release(bodyTableMap_);
                 release(callStepInIndex_);
                 release(callParamIndex_);
+                release(callStepParamByteOff_);
                 release(loopCarrySeedOffset_);
                 release(loopTapeOffset_);
                 release(frontierMarket_);
@@ -7029,7 +7056,7 @@ namespace Dal::AAD::Jit {
             }
 
             void RegisterLoopCallAux(size_t callIdx, const LoopCall_& call, const CompiledBody_& cb, const Primals_& plan) {
-                if (!call.stepParams_.empty()) {
+                if (!runtimeStepParams_ && !call.stepParams_.empty()) {
                     callParamIndex_[callIdx] = stepParamPool_.size();
                     stepParamPool_.emplace_back(&call.stepParams_, Xbyak::Label{});
                 }
@@ -7054,10 +7081,31 @@ namespace Dal::AAD::Jit {
                 loopAdjOffset_ = loopInvOffset_ + mul * maxInv;
                 size_t cursor = loopAdjOffset_ + mul * maxAdj;
                 const size_t nCalls = graph.loopCalls_.size();
+                runtimeStepParams_ = graph.runtimeStepParams_;
                 loopCarrySeedOffset_.resize(nCalls);
                 loopTapeOffset_.resize(nCalls);
                 callParamIndex_.assign(nCalls, NO_OPERAND);
+                callStepParamByteOff_.assign(nCalls, NO_OPERAND);
                 callStepInIndex_.assign(nCalls, NO_OPERAND);
+                if (runtimeStepParams_) {
+                    size_t totalDoubles = 0;
+                    for (size_t c = 0; c < nCalls; ++c) {
+                        if (!graph.loopCalls_[c].stepParams_.empty()) {
+                            callStepParamByteOff_[c] = totalDoubles * sizeof(double);
+                            totalDoubles += graph.loopCalls_[c].stepParams_.size();
+                        }
+                    }
+                    loopStepParamCount_ = totalDoubles;
+                    if (totalDoubles > 0) {
+                        loopStepParamOffset_ = cursor;
+                        const size_t paramPacks = (totalDoubles + LANES - 1) / LANES;
+                        Admit(cursor + paramPacks <= (size_t{1} << 25), "JIT workspace offset limit");
+                        cursor += paramPacks;
+                        for (size_t c = 0; c < nCalls; ++c)
+                            if (callStepParamByteOff_[c] != NO_OPERAND)
+                                callStepParamByteOff_[c] += loopStepParamOffset_ * PACK_BYTES;
+                    }
+                }
                 for (size_t c = 0; c < nCalls; ++c) {
                     const auto& call = graph.loopCalls_[c];
                     const auto& cb = compiledBodies_[call.bodyId_];
@@ -7087,11 +7135,12 @@ namespace Dal::AAD::Jit {
             }
 
             [[nodiscard]] bool UseSharedForwardSub(const Graph_& graph, const Primals_& plan) const {
-                return !graph.loopCalls_.empty() || (!useDualPack_ && plan.path_.size() >= 128);
+                return !graph.loopCalls_.empty() || (useDualPack_ && !EmitForwardBatch()) || (!useDualPack_ && plan.path_.size() >= 128);
             }
 
             [[nodiscard]] bool UseSharedLoopReverse(const Graph_& raw, const Graph_& graph, const Primals_& plan) const {
-                return UseSharedForwardSub(graph, plan) && (raw.IsMultiOutput() || graph.root_ >= graph.active_);
+                return EmitStandaloneReverse() && (!graph.loopCalls_.empty() || (!useDualPack_ && plan.path_.size() >= 128)) &&
+                       (raw.IsMultiOutput() || graph.root_ >= graph.active_);
             }
 
             void EmitForwardPathSub(const Graph_& graph, const Primals_& plan) {
@@ -7340,6 +7389,12 @@ namespace Dal::AAD::Jit {
             }
 
             void EmitDualFailRecompute(Xbyak::Label* forwardBatchBody, Xbyak::Label* batchFail) {
+                if (!EmitForwardBatch()) {
+                    xor_(r11d, r11d);
+                    call(forwardSubLabel_);
+                    jmp(*batchFail, T_NEAR);
+                    return;
+                }
 #ifdef _WIN32
                 sub(rsp, 32);
                 mov(rcx, rbx);
@@ -7781,7 +7836,8 @@ namespace Dal::AAD::Jit {
                 EmitEpilogue();
                 L(batchFail);
                 EmitBatchFailure(graph);
-                EmitReverseEntry(raw, graph, plan);
+                if (EmitStandaloneReverse())
+                    EmitReverseEntry(raw, graph, plan);
             }
 
             [[nodiscard]] size_t CountDualMathStubs(const Graph_& graph, const Primals_& plan) const {
@@ -7979,14 +8035,15 @@ namespace Dal::AAD::Jit {
             template <class E_, class B_, class FB_>
             void BindEntryPtrs(std::uint8_t* base, E_* prep, E_* run, E_* fwd, E_* rev, B_* runB, FB_* fwdB, B_* fwdSum) const {
                 *prep = hasPrepare_ ? reinterpret_cast<E_>(base) : nullptr;
-                *fwd = reinterpret_cast<E_>(base + forwardOffset_);
-                *fwdB = reinterpret_cast<FB_>(base + forwardBatchOffset_);
-                *fwdSum = reinterpret_cast<B_>(base + forwardBatchSumOffset_);
-                if (!forwardOnly_) {
+                *fwd = EmitForwardSingle() ? reinterpret_cast<E_>(base + forwardOffset_) : nullptr;
+                *fwdB = EmitForwardBatch() ? reinterpret_cast<FB_>(base + forwardBatchOffset_) : nullptr;
+                *fwdSum = EmitForwardBatchSum() ? reinterpret_cast<B_>(base + forwardBatchSumOffset_) : nullptr;
+                if (EmitAadBatch()) {
                     *run = reinterpret_cast<E_>(base + runOffset_);
-                    *rev = reinterpret_cast<E_>(base + reverseOffset_);
                     *runB = reinterpret_cast<B_>(base + batchOffset_);
                 }
+                if (EmitStandaloneReverse())
+                    *rev = reinterpret_cast<E_>(base + reverseOffset_);
             }
 
             bool ShouldCheckpoint(const Graph_& raw, const Graph_& graph) const {
@@ -7996,8 +8053,8 @@ namespace Dal::AAD::Jit {
             }
 
         public:
-            explicit Code_(const Graph_& raw, bool forwardOnly = false)
-                : CodeGenerator(4096, Xbyak::AutoGrow), forwardOnly_(forwardOnly), fma_(AVX512_ || HasFma()) {
+            explicit Code_(const Graph_& raw, EntryProfile_ profile = EntryProfile_::ALL)
+                : CodeGenerator(4096, Xbyak::AutoGrow), profile_(profile), forwardOnly_(IsForwardProfile(profile)), fma_(AVX512_ || HasFma()) {
                 const Graph_ graph = Simplify(raw, ComparisonArithmetic(raw, raw.preserveOutputRounding_), NO_OPERAND, true, forwardOnly_);
                 guards_ = graph.guards_;
                 const auto slots = graph.Slots();
@@ -8033,12 +8090,15 @@ namespace Dal::AAD::Jit {
 
                 Xbyak::Label forwardBatchBody;
                 EmitForwardPathSub(graph, plan);
-                if (!forwardOnly_)
+                if (EmitAadBatch())
                     EmitFullAadEntries(raw, graph, plan, &forwardBatchBody);
 
-                EmitForwardEntry(graph, &forwardBatchBody);
-                EmitForwardBatchEntry(graph, plan, &forwardBatchBody);
-                EmitForwardBatchSumEntry(graph, plan, &forwardBatchBody);
+                if (EmitForwardSingle())
+                    EmitForwardEntry(graph, &forwardBatchBody);
+                if (EmitForwardBatch())
+                    EmitForwardBatchEntry(graph, plan, &forwardBatchBody);
+                if (EmitForwardBatchSum())
+                    EmitForwardBatchSumEntry(graph, plan, &forwardBatchBody);
 
                 EmitLookup2DSubroutines();
                 EmitConstPool();
@@ -8083,7 +8143,9 @@ namespace Dal::AAD::Jit {
                           nullptr,
                           nullptr,
                           passiveParams_,
-                          passiveOffset_};
+                          passiveOffset_,
+                          loopStepParamCount_,
+                          loopStepParamOffset_};
                 if constexpr (AVX512_) {
                     BindEntryPtrs(base, &k.prepare512_, &k.run512_, &k.forward512_, &k.reverse512_, &k.runBatch512_, &k.forwardBatch512_,
                                   &k.forwardBatchSum512_);
@@ -8126,10 +8188,12 @@ namespace Dal::AAD::Jit {
                 for (const size_t s : c.stepInputs_)
                     h = Mix64(h, s);
                 h = Mix64(h, c.stepParams_.size());
-                for (double v : c.stepParams_) {
-                    std::uint64_t bits;
-                    std::memcpy(&bits, &v, sizeof(bits));
-                    h = Mix64(h, bits);
+                if (!g.runtimeStepParams_) {
+                    for (double v : c.stepParams_) {
+                        std::uint64_t bits;
+                        std::memcpy(&bits, &v, sizeof(bits));
+                        h = Mix64(h, bits);
+                    }
                 }
             }
             return h;
@@ -8163,7 +8227,8 @@ namespace Dal::AAD::Jit {
             h = Mix64(h, g.normals_);
             h = Mix64(h, g.passiveParams_);
             h = Mix64(h, g.root_);
-            h = Mix64(h, g.portfolio_ | (static_cast<unsigned>(g.checkpoint_) << 1) | (static_cast<unsigned>(g.preserveOutputRounding_) << 2));
+            h = Mix64(h, g.portfolio_ | (static_cast<unsigned>(g.checkpoint_) << 1) | (static_cast<unsigned>(g.preserveOutputRounding_) << 2) |
+                             (static_cast<unsigned>(g.runtimeStepParams_) << 3));
             h = Mix64(h, g.outputs_.size());
             for (const size_t s : g.outputs_)
                 h = Mix64(h, s);
@@ -8205,7 +8270,7 @@ namespace Dal::AAD::Jit {
             struct Entry_ {
                 std::uint64_t hash_;
                 Isa_ isa_;
-                bool forwardOnly_;
+                EntryProfile_ profile_;
                 size_t codeBytes_;
                 Graph_ graph_;
                 std::shared_ptr<const CompiledCode_> code_;
@@ -8239,10 +8304,10 @@ namespace Dal::AAD::Jit {
                 return false;
             }
 
-            std::shared_ptr<const CompiledCode_> FindLocked(std::uint64_t hash, Isa_ isa, bool forwardOnly, const Graph_& graph) {
+            std::shared_ptr<const CompiledCode_> FindLocked(std::uint64_t hash, Isa_ isa, EntryProfile_ profile, const Graph_& graph) {
                 const auto range = index_.equal_range(hash);
                 for (auto it = range.first; it != range.second; ++it) {
-                    if (it->second->isa_ == isa && it->second->forwardOnly_ == forwardOnly && it->second->graph_ == graph) {
+                    if (it->second->isa_ == isa && it->second->profile_ == profile && it->second->graph_ == graph) {
                         lru_.splice(lru_.begin(), lru_, it->second);
                         return it->second->code_;
                     }
@@ -8270,11 +8335,11 @@ namespace Dal::AAD::Jit {
                     EvictOldestLocked();
             }
 
-            static std::shared_ptr<const CompiledCode_> BuildCode(const Graph_& graph, Isa_ isa, bool forwardOnly) {
+            static std::shared_ptr<const CompiledCode_> BuildCode(const Graph_& graph, Isa_ isa, EntryProfile_ profile) {
                 try {
                     if (isa == Isa_::AVX512)
-                        return std::make_shared<Code_<true>>(graph, forwardOnly);
-                    return std::make_shared<Code_<false>>(graph, forwardOnly);
+                        return std::make_shared<Code_<true>>(graph, profile);
+                    return std::make_shared<Code_<false>>(graph, profile);
                 } catch (const Xbyak::Error&) {
                     throw Unsupported_{"Native code allocation or emission failed"};
                 }
@@ -8311,30 +8376,30 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            Kernel_ GetOrCompile(const Graph_& graph, Isa_ isa, bool forwardOnly, size_t adaptivePaths) {
+            Kernel_ GetOrCompile(const Graph_& graph, Isa_ isa, EntryProfile_ profile, size_t adaptivePaths) {
                 const std::uint64_t hash =
-                    Mix64(Mix64(HashGraph(graph), static_cast<std::uint64_t>(isa)), static_cast<std::uint64_t>(forwardOnly));
+                    Mix64(Mix64(HashGraph(graph), static_cast<std::uint64_t>(isa)), static_cast<std::uint64_t>(profile));
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (auto existing = FindLocked(hash, isa, forwardOnly, graph)) {
+                    if (auto existing = FindLocked(hash, isa, profile, graph)) {
                         ++hits_;
                         return existing->Kernel(existing, true);
                     }
                     if (adaptivePaths)
                         Admit(ReadyToCompileLocked(hash, graph.nodes_.size(), adaptivePaths), "Adaptive JIT: small uncached request");
                 }
-                auto compiled = BuildCode(graph, isa, forwardOnly);
+                auto compiled = BuildCode(graph, isa, profile);
                 const size_t codeBytes = compiled->CodeBytes();
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (auto existing = FindLocked(hash, isa, forwardOnly, graph)) {
+                    if (auto existing = FindLocked(hash, isa, profile, graph)) {
                         ++hits_;
                         return existing->Kernel(existing, true);
                     }
                     ++misses_;
                     if (maxEntries_ > 0 && codeBytes <= maxCodeBytes_) {
                         TrimToBudgetLocked(1, codeBytes);
-                        lru_.push_front(Entry_{hash, isa, forwardOnly, codeBytes, graph, compiled});
+                        lru_.push_front(Entry_{hash, isa, profile, codeBytes, graph, compiled});
                         index_.emplace(hash, lru_.begin());
                         totalCodeBytes_ += codeBytes;
                     }
@@ -8383,7 +8448,7 @@ namespace Dal::AAD::Jit {
             }
             return mask;
         }
-        Kernel_ CompileImpl(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport, bool forwardOnly, size_t adaptivePaths = 0) {
+        Kernel_ CompileImpl(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport, EntryProfile_ profile, size_t adaptivePaths = 0) {
             const Isa_ resolved = isa == Isa_::AUTO ? ActiveIsa() : isa;
             if (requireRuntimeSupport) {
                 Admit(resolved == Isa_::AVX512 ? HasAvx512() : HasAvx2(),
@@ -8391,7 +8456,7 @@ namespace Dal::AAD::Jit {
             } else {
                 Admit(resolved == Isa_::AVX2 || resolved == Isa_::AVX512, "Unsupported JIT ISA");
             }
-            return KernelCache_::Instance().GetOrCompile(graph, resolved, forwardOnly, adaptivePaths);
+            return KernelCache_::Instance().GetOrCompile(graph, resolved, profile, adaptivePaths);
         }
     } // namespace
 
@@ -8461,18 +8526,28 @@ namespace Dal::AAD::Jit {
         }
     }
 
-    Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport) {
-        return CompileImpl(graph, isa, requireRuntimeSupport, false);
+    Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport, EntryProfile_ profile) {
+        return CompileImpl(graph, isa, requireRuntimeSupport, profile);
     }
 
-    Kernel_ Compile(const Graph_& graph) { return CompileImpl(graph, Isa_::AVX2, true, false); }
+    Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport) {
+        return CompileImpl(graph, isa, requireRuntimeSupport, EntryProfile_::ALL);
+    }
 
-    Kernel_ CompileWide(const Graph_& graph) { return CompileImpl(graph, Isa_::AUTO, true, false); }
-    Kernel_ CompileAdaptive(const Graph_& graph, size_t paths, bool forwardOnly) { return CompileImpl(graph, Isa_::AUTO, true, forwardOnly, paths); }
+    Kernel_ Compile(const Graph_& graph) { return CompileImpl(graph, Isa_::AVX2, true, EntryProfile_::ALL); }
 
-    Kernel_ CompileForward(const Graph_& graph) { return CompileImpl(graph, Isa_::AVX2, true, true); }
+    Kernel_ CompileWide(const Graph_& graph, EntryProfile_ profile) { return CompileImpl(graph, Isa_::AUTO, true, profile); }
+    Kernel_ CompileWide(const Graph_& graph) { return CompileImpl(graph, Isa_::AUTO, true, EntryProfile_::ALL); }
+    Kernel_ CompileAdaptive(const Graph_& graph, size_t paths, EntryProfile_ profile) {
+        return CompileImpl(graph, Isa_::AUTO, true, profile, paths);
+    }
+    Kernel_ CompileAdaptive(const Graph_& graph, size_t paths, bool forwardOnly) {
+        return CompileImpl(graph, Isa_::AUTO, true, forwardOnly ? EntryProfile_::FORWARD_ALL : EntryProfile_::ALL, paths);
+    }
 
-    Kernel_ CompileForwardWide(const Graph_& graph) { return CompileImpl(graph, Isa_::AUTO, true, true); }
+    Kernel_ CompileForward(const Graph_& graph) { return CompileImpl(graph, Isa_::AVX2, true, EntryProfile_::FORWARD_ALL); }
+
+    Kernel_ CompileForwardWide(const Graph_& graph) { return CompileImpl(graph, Isa_::AUTO, true, EntryProfile_::FORWARD_ALL); }
 #else
     bool Available() { return false; }
     bool Avx512Available() { return false; }
@@ -8484,8 +8559,11 @@ namespace Dal::AAD::Jit {
     void Kernel_::Validate(const Pack512_*, size_t) const { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ Compile(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ Compile(const Graph_&, Isa_, bool) { throw Unsupported_{"Native JIT disabled"}; }
+    Kernel_ Compile(const Graph_&, Isa_, bool, EntryProfile_) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ CompileWide(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
+    Kernel_ CompileWide(const Graph_&, EntryProfile_) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ CompileAdaptive(const Graph_&, size_t, bool) { throw Unsupported_{"Native JIT disabled"}; }
+    Kernel_ CompileAdaptive(const Graph_&, size_t, EntryProfile_) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ CompileForward(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
     Kernel_ CompileForwardWide(const Graph_&) { throw Unsupported_{"Native JIT disabled"}; }
 #endif

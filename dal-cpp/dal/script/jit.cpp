@@ -1959,6 +1959,7 @@ namespace Dal::Script {
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
+                const auto loopStepParams = CollectLoopStepParams(graph);
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, stream.scrambleKey_, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
@@ -1972,6 +1973,7 @@ namespace Dal::Script {
                     for (size_t i = 0; i < graph.active_; ++i)
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.BindLoopStepParams(tls.space_.data(), loopStepParams);
                     kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, AADBatchValues_* values, std::unique_ptr<Random_> positioned) {
                         std::fill(tls.risks_.begin(), tls.risks_.end(), 0.0);
@@ -5897,10 +5899,10 @@ namespace Dal::Script {
                 bool Finish(bool success) { return success ? Publish(true) : Fallback("JIT runtime guard"); }
             };
 
-            Kernel_ CompileScriptPath(const Graph_& graph, const PreparedScript_* prepared, size_t paths, bool forwardOnly) {
+            Kernel_ CompileScriptPath(const Graph_& graph, const PreparedScript_* prepared, size_t paths, EntryProfile_ profile) {
                 if (prepared && prepared->Simulation().adaptiveJit_)
-                    return AAD::Jit::CompileAdaptive(graph, paths, forwardOnly);
-                return forwardOnly ? AAD::Jit::CompileForwardWide(graph) : AAD::Jit::CompileWide(graph);
+                    return AAD::Jit::CompileAdaptive(graph, paths, profile);
+                return AAD::Jit::CompileWide(graph, profile);
             }
             void EvaluateExerciseReplicates(const Path_& path,
                                             const Kernel_& code,
@@ -5953,12 +5955,13 @@ namespace Dal::Script {
                 }
                 auto& path = *looped;
                 path.graph_.checkpoint_ = prepared->Simulation().jitCheckpoint_ && !path.graph_.loopCalls_.empty();
+                path.graph_.runtimeStepParams_ = !path.graph_.loopCalls_.empty();
                 const bool direct = path.pullback_ != PullbackKind_::NONE;
                 if (direct)
                     inputs = std::move(path.directInputs_);
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
-                const auto code = CompileScriptPath(graph, prepared, settings.nPaths_, false);
+                const auto code = CompileScriptPath(graph, prepared, settings.nPaths_, EntryProfile_::AAD_BATCH);
                 const size_t packBytes = code.lanes_ * sizeof(double);
                 const auto bytes =
                     (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * packBytes + graph.active_ * sizeof(double);
@@ -6760,6 +6763,7 @@ namespace Dal::Script {
                 const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), sizeof(double));
                 OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
                 std::atomic<bool> failed{false};
+                const auto loopStepParams = CollectLoopStepParams(graph);
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
@@ -6770,6 +6774,7 @@ namespace Dal::Script {
                     for (size_t i = 0; i < graph.active_; ++i)
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.BindLoopStepParams(tls.space_.data(), loopStepParams);
                     kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_> positioned) {
                         if (failed.load(std::memory_order_relaxed))
@@ -6884,7 +6889,7 @@ namespace Dal::Script {
                     for (double value : values)
                         inputs.push_back(value);
                 }
-                const auto kernel = CompileScriptPath(path.graph_, &first, pathsPerBlock * result->blockMeans_.size(), true);
+                const auto kernel = CompileScriptPath(path.graph_, &first, pathsPerBlock * result->blockMeans_.size(), EntryProfile_::FORWARD_BATCH);
                 const size_t bytes =
                     ((kernel.workspacePacks_ + model.SimDim() + trades.size()) * kernel.lanes_ + inputs.size() + model.SimDim()) * sizeof(double);
                 Admit(bytes <= MarketJit_::WorkspaceRemaining(model), "Market IV JIT workspace limit");
@@ -6925,8 +6930,9 @@ namespace Dal::Script {
                     path->forwardConsts_ = &product.ConstVarValues();
                     Record(product, prepared, data, *program, settings, nullptr, &*path);
                 }
+                path->graph_.runtimeStepParams_ = !path->graph_.loopCalls_.empty();
                 const auto& graph = path->graph_;
-                const auto kernel = CompileScriptPath(graph, prepared, settings.nPaths_, true);
+                const auto kernel = CompileScriptPath(graph, prepared, settings.nPaths_, EntryProfile_::FORWARD_BATCH_SUM);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const size_t packBytes = kernel.lanes_ * sizeof(double);
                 const size_t bytes =
@@ -7649,7 +7655,7 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
                 RecordLsmcHardReplay(req, settings, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = graph.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(graph.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), std::max<size_t>(1, req.batchPlan_.BatchCount()));
@@ -7682,7 +7688,7 @@ namespace Dal::Script {
                 path.graph_.preserveOutputRounding_ =
                     req.nPaths_ <= RegressionQR::DIRECT_QR_ROWS &&
                     (req.factors_ > 1 || std::any_of(req.days_.begin(), req.days_.end(), [](const auto& day) { return !day.knownSlots_.empty(); }));
-                const auto kernel = CompileForwardWide(path.graph_);
+                const auto kernel = CompileWide(path.graph_, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = path.graph_.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(path.graph_.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), BatchPlan_(req.nPaths_, 1).BatchCount());
@@ -7714,7 +7720,7 @@ namespace Dal::Script {
                 const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(false), settings, &path);
                 LowerAmcHardOutputs(req, state, &path);
                 const auto& g = path.graph_;
-                const auto kernel = CompileForwardWide(g);
+                const auto kernel = CompileWide(g, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = g.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(g.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), BatchPlan_(req.nPaths_, 1).BatchCount());
@@ -7765,7 +7771,7 @@ namespace Dal::Script {
                 path.graph_.root_ =
                     LowerAmcSmoothValue(&path, state, req.days_, req.policy_, req.selectedSlot_, req.factors_, req.smoothing_).slot_;
                 const auto& graph = path.graph_;
-                const auto kernel = CompileWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::AAD_BATCH);
                 if (!kernel.cacheHit_)
                     AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(req.nPaths_).BatchCount());
@@ -7812,7 +7818,7 @@ namespace Dal::Script {
                 const auto frozen = LowerAmcSmoothValue(&path, state, req.days_, req.frozen_, req.selectedSlot_, req.factors_, req.smoothing_);
                 path.graph_.root_ = (retrained - frozen).slot_;
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH_SUM);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(req.nPaths_).BatchCount());
                 const size_t bytes =
                     (kernel.workspacePacks_ + MaxTilePacks(graph.normals_) * std::max<size_t>(1, graph.normals_)) * kernel.lanes_ * sizeof(double);
@@ -7892,7 +7898,7 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
                 RecordLsmcTraining(req, settings, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = graph.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(graph.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), std::max<size_t>(1, req.batchPlan_.BatchCount()));
@@ -7936,7 +7942,7 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, &req.modelData_, rates, inputs, consts);
                 Record(product, &req.prepared_, &req.modelData_, *req.compiled_, settings, &req.exercise_, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const size_t packBytes = kernel.lanes_ * sizeof(double);
@@ -8126,7 +8132,8 @@ namespace Dal::Script {
                 const size_t modelActive = path.graph_.active_ - totalConsts;
                 LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, passive, &path);
                 path.graph_.portfolio_ = !passive;
-                const auto kernel = passive ? CompileForwardWide(path.graph_) : CompileWide(path.graph_);
+                const EntryProfile_ profile = passive ? EntryProfile_::FORWARD_BATCH_SUM : EntryProfile_::ALL;
+                const auto kernel = CompileWide(path.graph_, profile);
                 const size_t maxTilePacks = MaxTilePacks(path.graph_.normals_);
                 PortfolioRows_ unique(kernel, jacobian, sel.outputEvaluators_, constOffsets, constCounts);
                 const size_t totalBytes = CheckPortfolioWorkerMemory(kernel, path.graph_, maxTilePacks, unique.seeds_.size(), jacobian, passive);
@@ -8629,7 +8636,7 @@ namespace Dal::Script {
                     }
                     graph.root_ = st.vars_.at(outSlot).slot_;
                 }
-                const auto kernel = CompileWide(path->graph_);
+                const auto kernel = CompileWide(path->graph_, EntryProfile_::AAD_BATCH);
                 AppendActiveInputs(model, rates != nullptr, cv, path->graph_.active_, &inputs);
                 stats->totalCodeBytes_ += kernel.codeBytes_;
                 stats->totalWorkspacePacks_ += kernel.workspacePacks_;
@@ -8885,6 +8892,7 @@ namespace Dal::Script {
                 Kernel_ kernel_;
                 Vector_<> inputs_;
                 std::vector<double> passiveValues_;
+                std::vector<double> loopStepParams_;
                 size_t active_ = 0;
                 size_t normals_ = 0;
                 size_t maxTilePacks_ = 1;
@@ -8934,9 +8942,14 @@ namespace Dal::Script {
                 }
 
             public:
-                SegmentedJitKernelImpl_(Kernel_ kernel, Vector_<> inputs, std::vector<double> passiveValues, size_t active, size_t normals)
-                    : kernel_(kernel), inputs_(std::move(inputs)), passiveValues_(std::move(passiveValues)), active_(active), normals_(normals),
-                      maxTilePacks_(MaxTilePacks(normals)) {}
+                SegmentedJitKernelImpl_(Kernel_ kernel,
+                                        Vector_<> inputs,
+                                        std::vector<double> passiveValues,
+                                        std::vector<double> loopStepParams,
+                                        size_t active,
+                                        size_t normals)
+                    : kernel_(kernel), inputs_(std::move(inputs)), passiveValues_(std::move(passiveValues)),
+                      loopStepParams_(std::move(loopStepParams)), active_(active), normals_(normals), maxTilePacks_(MaxTilePacks(normals)) {}
 
                 [[nodiscard]] std::unique_ptr<SegmentedJitWorkspace_> CreateWorkspace() const override {
                     auto ws = std::make_unique<SegmentedJitWorkspaceImpl_<PackT_>>();
@@ -8945,6 +8958,7 @@ namespace Dal::Script {
                     for (size_t i = 0; i < active_; ++i)
                         ws->space_[i].fill(inputs_[i]);
                     kernel_.BindPassiveParams(ws->space_.data(), passiveValues_);
+                    kernel_.BindLoopStepParams(ws->space_.data(), loopStepParams_);
                     kernel_.Prepare(ws->space_.data());
                     ws->space_[kernel_.outputSeeds_[0]].fill(1.0);
                     return ws;
@@ -9018,12 +9032,14 @@ namespace Dal::Script {
                 }
                 auto& path = *looped;
                 path.graph_.checkpoint_ = !path.graph_.loopCalls_.empty();
-                const auto kernel = CompileWide(path.graph_);
+                path.graph_.runtimeStepParams_ = !path.graph_.loopCalls_.empty();
+                auto loopStepParams = CollectLoopStepParams(path.graph_);
+                const auto kernel = CompileWide(path.graph_, EntryProfile_::AAD_BATCH);
                 if (kernel.lanes_ == 8)
                     return std::make_shared<SegmentedJitKernelImpl_<AAD::Jit::Pack512_>>(
-                        kernel, parameters, std::move(path.passiveValues_), path.graph_.active_, path.graph_.normals_);
+                        kernel, parameters, std::move(path.passiveValues_), std::move(loopStepParams), path.graph_.active_, path.graph_.normals_);
                 return std::make_shared<SegmentedJitKernelImpl_<AAD::Jit::Pack_>>(
-                    kernel, parameters, std::move(path.passiveValues_), path.graph_.active_, path.graph_.normals_);
+                    kernel, parameters, std::move(path.passiveValues_), std::move(loopStepParams), path.graph_.active_, path.graph_.normals_);
             } catch (const Unsupported_&) {
                 return nullptr;
             }
@@ -9174,7 +9190,7 @@ namespace Dal::CalibrationMcInternal {
                 Record(script.Product(), &script, data.get(), program, bs, nullptr, &*looped);
             }
             const auto& graph = looped->graph_;
-            auto kernel = settings.aad_ ? CompileWide(graph) : CompileForwardWide(graph);
+            auto kernel = CompileWide(graph, settings.aad_ ? EntryProfile_::AAD_BATCH : EntryProfile_::FORWARD_BATCH_SUM);
             const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             if (!kernel.cacheHit_)
                 AAD::Jit::CountCompile(kernel.codeBytes_, elapsed);

@@ -15,6 +15,7 @@ namespace Dal::AAD::Jit {
     constexpr size_t NO_OPERAND = std::numeric_limits<size_t>::max();
     constexpr size_t MAX_SLOTS = 32768;
     enum class Isa_ : std::uint8_t { AUTO, AVX2, AVX512 };
+    enum class EntryProfile_ : std::uint8_t { ALL, AAD_BATCH, FORWARD_BATCH, FORWARD_BATCH_SUM, FORWARD_ALL };
 
     struct alignas(32) Pack_ : std::array<double, 4> {};
     static_assert(sizeof(Pack_) == 32 && alignof(Pack_) == 32);
@@ -105,13 +106,24 @@ namespace Dal::AAD::Jit {
         std::vector<size_t> outSlots_;
         std::vector<size_t> stepInputs_;
 
-        bool operator==(const LoopCall_& other) const {
+        bool SameStructure(const LoopCall_& other, bool ignoreStepParamValues) const {
             return std::tie(bodyId_, steps_, normalOffset_, invariants_, initCarries_, outSlots_, stepInputs_) ==
                        std::tie(other.bodyId_, other.steps_, other.normalOffset_, other.invariants_, other.initCarries_, other.outSlots_,
                                 other.stepInputs_) &&
-                   SameDoubleBytes(stepParams_, other.stepParams_);
+                   (ignoreStepParamValues ? stepParams_.size() == other.stepParams_.size() : SameDoubleBytes(stepParams_, other.stepParams_));
         }
+
+        bool operator==(const LoopCall_& other) const { return SameStructure(other, false); }
     };
+
+    inline bool SameLoopCalls(const std::vector<LoopCall_>& lhs, const std::vector<LoopCall_>& rhs, bool ignoreStepParamValues) {
+        if (lhs.size() != rhs.size())
+            return false;
+        for (size_t i = 0; i < lhs.size(); ++i)
+            if (!lhs[i].SameStructure(rhs[i], ignoreStepParamValues))
+                return false;
+        return true;
+    }
 
     struct Table2D_ {
         size_t baseSlot_ = 0;
@@ -197,6 +209,7 @@ namespace Dal::AAD::Jit {
         bool portfolio_ = false;
         bool checkpoint_ = false;
         bool preserveOutputRounding_ = false;
+        bool runtimeStepParams_ = false;
         Scalar_ Literal(double x) {
             if (x == 1.0 || (x == 0.0 && !std::signbit(x))) {
                 auto& slot = x == 1.0 ? one_ : zero_;
@@ -215,11 +228,12 @@ namespace Dal::AAD::Jit {
             return result;
         }
         bool operator==(const Graph_& other) const {
-            return portfolio_ == other.portfolio_ && checkpoint_ == other.checkpoint_ && preserveOutputRounding_ == other.preserveOutputRounding_ &&
-                   std::tie(active_, normals_, passiveParams_, root_, outputs_, nodes_, guards_, tables_, loopCalls_) ==
+            return portfolio_ == other.portfolio_ && checkpoint_ == other.checkpoint_ &&
+                   preserveOutputRounding_ == other.preserveOutputRounding_ && runtimeStepParams_ == other.runtimeStepParams_ &&
+                   std::tie(active_, normals_, passiveParams_, root_, outputs_, nodes_, guards_, tables_) ==
                        std::tie(other.active_, other.normals_, other.passiveParams_, other.root_, other.outputs_, other.nodes_, other.guards_,
-                                other.tables_, other.loopCalls_) &&
-                   SameLoopBodies(loopBodies_, other.loopBodies_);
+                                other.tables_) &&
+                   SameLoopCalls(loopCalls_, other.loopCalls_, runtimeStepParams_) && SameLoopBodies(loopBodies_, other.loopBodies_);
         }
     };
 
@@ -381,11 +395,19 @@ namespace Dal::AAD::Jit {
         BatchEntry512_ forwardBatchSum512_ = nullptr;
         size_t passiveParams_ = 0;
         size_t passiveOffset_ = 0;
+        size_t loopStepParamCount_ = 0;
+        size_t loopStepParamOffset_ = 0;
 
         template <class PackT_> void BindPassiveParams(PackT_* space, const std::vector<double>& values) const {
             Admit(values.size() == passiveParams_, "Inconsistent JIT passive parameter count");
             for (size_t p = 0; p < passiveParams_; ++p)
                 space[passiveOffset_ + p].fill(values[p]);
+        }
+
+        template <class PackT_> void BindLoopStepParams(PackT_* space, const std::vector<double>& values) const {
+            Admit(values.size() == loopStepParamCount_, "Inconsistent JIT loop step parameter count");
+            if (!values.empty())
+                std::memcpy(space + loopStepParamOffset_, values.data(), values.size() * sizeof(double));
         }
 
         void Prepare(Pack_* space) const {
@@ -450,6 +472,19 @@ namespace Dal::AAD::Jit {
         size_t evictions_ = 0;
     };
 
+    inline std::vector<double> CollectLoopStepParams(const Graph_& graph) {
+        std::vector<double> out;
+        if (!graph.runtimeStepParams_)
+            return out;
+        size_t total = 0;
+        for (const auto& c : graph.loopCalls_)
+            total += c.stepParams_.size();
+        out.reserve(total);
+        for (const auto& c : graph.loopCalls_)
+            out.insert(out.end(), c.stepParams_.begin(), c.stepParams_.end());
+        return out;
+    }
+
     [[nodiscard]] bool Available();
     [[nodiscard]] bool Avx512Available();
     [[nodiscard]] Isa_ ActiveIsa();
@@ -458,8 +493,11 @@ namespace Dal::AAD::Jit {
     void ClearKernelCache(bool resetStats = true);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport = true);
+    [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport, EntryProfile_ profile);
     [[nodiscard]] Kernel_ CompileWide(const Graph_& graph);
+    [[nodiscard]] Kernel_ CompileWide(const Graph_& graph, EntryProfile_ profile);
     [[nodiscard]] Kernel_ CompileAdaptive(const Graph_& graph, size_t paths, bool forwardOnly);
+    [[nodiscard]] Kernel_ CompileAdaptive(const Graph_& graph, size_t paths, EntryProfile_ profile);
     [[nodiscard]] Kernel_ CompileForward(const Graph_& graph);
     [[nodiscard]] Kernel_ CompileForwardWide(const Graph_& graph);
     [[nodiscard]] Graph_ BuildTangentGraph(const Graph_& primal, const std::vector<size_t>& tangentInputs);

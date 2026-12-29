@@ -2608,3 +2608,34 @@ TEST(ScriptJitTest, TestAsymmetricConditionalVectorAppendUsesJit) {
         {"IF SPOT() > 100000 THEN APPEND(v, SPOT()) END pay PAYS AVERAGE(v)"});
     ASSERT_THROW(Script::MCSimulation<double>(emptyAvgProd, model, paths, Cases::Valuation(), fwdSet), Dal::ScriptError_);
 }
+
+TEST(ScriptJitTest, TestLoopedNonUniformCalendarSchedulesShareCompiledKernel) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    const auto model = Cases::Model("call");
+    const auto makeLoopedNonUniform = [&](const String_& name, int baseStep, int jitterMod, double strike) {
+        Dal::Vector_<Cell_> dates{Cell_("K")};
+        Dal::Vector_<String_> events{String_(std::to_string(strike))};
+        int day = 0;
+        for (int i = 1; i <= 80; ++i) {
+            day += baseStep + (i % jitterMod);
+            dates.push_back(Cell_(TODAY.AddDays(day)));
+            events.push_back(i < 80 ? String_("acc = acc + SPOT()")
+                                    : String_("acc = (acc + SPOT()) / 80.0 pay PAYS MAX(acc - K, 0)"));
+        }
+        return Script::ScriptProductData_(name, dates, events);
+    };
+    const auto prodA = makeLoopedNonUniform("loop_nonunif_a", 3, 4, 98.0);
+    const auto prodB = makeLoopedNonUniform("loop_nonunif_b", 4, 5, 105.0);
+    auto jitSet = Cases::Settings("JIT");
+    auto refSet = Cases::Settings("AADET");
+    Dal::AAD::Jit::ClearKernelCache(true);
+    const auto jitA = Script::MCSimulation<Number_>(prodA, model, 515, Cases::Valuation(), jitSet);
+    const auto jitB = Script::MCSimulation<Number_>(prodB, model, 515, Cases::Valuation(), jitSet);
+    ASSERT_TRUE(jitA.aad_.WholePath()) << jitA.aad_.fallback_.c_str();
+    ASSERT_TRUE(jitB.aad_.WholePath()) << jitB.aad_.fallback_.c_str();
+    ASSERT_TRUE(jitB.aad_.cacheHit_);
+    Check(jitA, Script::MCSimulation<Number_>(prodA, model, 515, Cases::Valuation(), refSet), 515);
+    Check(jitB, Script::MCSimulation<Number_>(prodB, model, 515, Cases::Valuation(), refSet), 515);
+}

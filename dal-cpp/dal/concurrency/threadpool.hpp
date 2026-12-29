@@ -12,12 +12,14 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <dal/math/aad/engine.hpp>
 #include <dal/utilities/exceptions.hpp>
 #include <deque>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -32,10 +34,34 @@ namespace Dal {
     class ThreadPoolTestAccess_;
 
     class ThreadPool_ {
+        struct ParallelJob_ {
+            using InvokeFn_ = void (*)(const void* ctx, size_t begin, size_t end);
+            InvokeFn_ invoke_ = nullptr;
+            const void* ctx_ = nullptr;
+            size_t count_ = 0;
+            size_t grain_ = 1;
+            AAD::EngineSelection_ engine_{};
+            std::atomic<size_t> next_{0};
+            std::atomic<size_t> unfinished_{0};
+            std::atomic<size_t> refs_{1};
+            std::atomic<bool> failed_{false};
+            std::atomic<bool> callerWaiting_{false};
+            std::mutex errorMutex_;
+            std::exception_ptr error_;
+            std::mutex waitMutex_;
+            std::condition_variable waitCv_;
+        };
+
+        enum class WorkKind_ : std::uint8_t { NONE, TASK, PARALLEL_JOB };
+
         struct alignas(64) WorkerSlot_ {
+            static constexpr size_t MAX_PARALLEL_JOBS = 32;
             std::mutex mutex_;
             std::condition_variable cv_;
             std::deque<Task_> tasks_;
+            std::array<ParallelJob_*, MAX_PARALLEL_JOBS> jobs_{};
+            size_t jobHead_{0};
+            size_t jobCount_{0};
             std::atomic<size_t> size_{0};
             bool accepting_{false};
             bool stopping_{false};
@@ -70,15 +96,18 @@ namespace Dal {
         bool TryPushSlot(size_t slotIdx, Task_& task);
         void SubmitTask(Task_ task);
         void SpinWaitSlot(const WorkerSlot_& slot) const noexcept;
-        bool PopFromSlotLocked(WorkerSlot_& slot, std::unique_lock<std::mutex>& lock, Task_* task);
-        bool TryStealFromSlot(WorkerSlot_& peer, Task_* task);
-        bool TryStealTask(size_t workerIdx, Task_* task);
-        bool PreClaimFastPath(size_t workerIdx, WorkerSlot_& own, Task_* task);
+        WorkKind_ PopFromSlotLocked(WorkerSlot_& slot, std::unique_lock<std::mutex>& lock, Task_* task, ParallelJob_** job);
+        WorkKind_ TryStealFromSlot(WorkerSlot_& peer, Task_* task, ParallelJob_** job);
+        WorkKind_ TryStealWork(size_t workerIdx, Task_* task, ParallelJob_** job);
+        WorkKind_ PreClaimFastPath(size_t workerIdx, WorkerSlot_& own, Task_* task, ParallelJob_** job);
         void WaitForSlotWorkLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock);
-        bool WaitOrStealLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock, Task_* task);
-        bool ClaimNextTask(size_t workerIdx, Task_* task);
+        WorkKind_ WaitOrStealLocked(size_t workerIdx, WorkerSlot_& own, std::unique_lock<std::mutex>& lock, Task_* task, ParallelJob_** job);
+        WorkKind_ ClaimNextWork(size_t workerIdx, Task_* task, ParallelJob_** job);
         bool TryPopForCaller(Task_* task, size_t* generation);
         void MarkSleeping(size_t workerIdx, bool sleeping) noexcept;
+        static void RunParallelJob(ParallelJob_* job, bool worker);
+        static void ReleaseParallelJobRef(ParallelJob_* job) noexcept;
+        void ExecuteParallelFor(ParallelJob_::InvokeFn_ invoke, const void* ctx, size_t count, size_t grain);
 
         class ActiveCallerGuard_ {
             ThreadPool_* owner_;
@@ -130,6 +159,14 @@ namespace Dal {
             TaskHandle_ f = t.get_future();
             SubmitTask(std::move(t));
             return f;
+        }
+
+        template <class Fn_> void ParallelFor(size_t count, Fn_&& fn, size_t grain = 0) {
+            using RawFn_ = std::remove_reference_t<Fn_>;
+            auto* ptr = std::addressof(fn);
+            ExecuteParallelFor(
+                [](const void* ctx, size_t begin, size_t end) { (*static_cast<const RawFn_*>(ctx))(begin, end); },
+                static_cast<const void*>(ptr), count, grain);
         }
 
         bool ActiveWait(const TaskHandle_& f);

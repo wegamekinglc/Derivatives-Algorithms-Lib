@@ -3388,3 +3388,146 @@ TEST(JitRecordTest, TestLargeHoistedMultiOutputSharedSubroutineParity) {
             ASSERT_NEAR(sp[k.primalPacks_ + i][0], ref.grad_[i], std::max(1e-10, 1e-10 * std::abs(ref.grad_[i]))) << row << "/" << i;
     }
 }
+
+TEST(JitRecordTest, TestRuntimeLoopStepParamsShareCompiledKernelAndMatchAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t STEPS = 120;
+    const auto makeGraph = [&](const std::vector<double>& schedule) {
+        Jit::Graph_ g{4, STEPS};
+        g.runtimeStepParams_ = true;
+        const auto spot0 = g.Input(0), vol = g.Input(1), rate = g.Input(2), barrier = g.Input(3);
+        const auto drift = rate - vol * vol * 0.5;
+        const size_t bodyId = Jit::AddLoopBody(&g, BuildGbmBarrierStepBody());
+        const auto out = Jit::AddLoop(&g, {bodyId, STEPS, 0, {drift.slot_, vol.slot_, barrier.slot_},
+                                           {Jit::Log(spot0).slot_, g.Literal(0.0).slot_, g.Literal(1.0).slot_}, schedule, {}});
+        g.root_ = (out[2] * (out[1] / static_cast<double>(STEPS))).slot_;
+        return g;
+    };
+
+    const auto schedA = MakeStepSchedule(STEPS);
+    std::vector<double> schedB(STEPS * 2);
+    for (size_t s = 0; s < STEPS; ++s) {
+        const double dt = (0.6 + 0.008 * static_cast<double>(s % 11)) / static_cast<double>(STEPS);
+        schedB[2 * s] = dt;
+        schedB[2 * s + 1] = std::sqrt(dt);
+    }
+
+    Jit::ClearKernelCache(true);
+    const auto gA = makeGraph(schedA);
+    const auto gB = makeGraph(schedB);
+    const auto kA = Jit::Compile(gA);
+    const auto kB = Jit::Compile(gB);
+    ASSERT_FALSE(kA.cacheHit_);
+    ASSERT_TRUE(kB.cacheHit_);
+    ASSERT_EQ(kA.loopStepParamCount_, STEPS * 2);
+    ASSERT_GT(Jit::Compile(gA, Jit::Isa_::AVX512, false).codeBytes_, 0U);
+
+    const std::vector<double> x{100.0, 0.22, 0.04, 150.0};
+    for (const auto* sched : std::array<const std::vector<double>*, 2>{&schedA, &schedB}) {
+        for (const size_t packs : {size_t{1}, size_t{2}, size_t{3}}) {
+            std::vector<Jit::Pack_> sp(kA.workspacePacks_);
+            for (size_t i = 0; i < x.size(); ++i)
+                sp[i].fill(x[i]);
+            kA.BindLoopStepParams(sp.data(), *sched);
+            kA.Prepare(sp.data());
+            kA.ClearAdjoints(sp.data());
+            sp[kA.outputSeeds_[0]].fill(1.0);
+            std::vector<Jit::Pack_> normals(packs * STEPS);
+            double refVal = 0.0;
+            std::array<double, 4> refGrad{0.0, 0.0, 0.0, 0.0};
+            for (size_t p = 0; p < packs; ++p) {
+                for (size_t l = 0; l < 4; ++l) {
+                    std::vector<double> zs(STEPS);
+                    for (size_t s = 0; s < STEPS; ++s) {
+                        const double z = 0.25 * std::sin(0.31 * static_cast<double>(s + 1) + 0.9 * static_cast<double>(p * 4 + l));
+                        normals[p * STEPS + s][l] = z;
+                        zs[s] = z;
+                    }
+                    const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) {
+                        const AAD::Number_ drift = in[2] - 0.5 * in[1] * in[1];
+                        AAD::Number_ logS = Dal::log(in[0]), sumS = 0.0, alive = 1.0;
+                        for (size_t s = 0; s < STEPS; ++s) {
+                            logS = logS + drift * (*sched)[2 * s] + in[1] * (*sched)[2 * s + 1] * zs[s];
+                            const AAD::Number_ spot = Dal::exp(logS);
+                            sumS = sumS + spot;
+                            const AAD::Number_ t = Dal::min(Dal::max((spot - in[3] + 1.0) * 0.5, AAD::Number_(0.0)), AAD::Number_(1.0));
+                            alive = alive * (1.0 - t);
+                        }
+                        return alive * (sumS / static_cast<double>(STEPS));
+                    });
+                    refVal += ref.value_;
+                    for (size_t i = 0; i < 4; ++i)
+                        refGrad[i] += ref.grad_[i];
+                }
+            }
+            Jit::Pack_ acc{};
+            acc.fill(0.0);
+            ASSERT_EQ(kA.RunBatch(sp.data(), normals.data(), packs, &acc), 0U);
+            const double gotVal = acc[0] + acc[1] + acc[2] + acc[3];
+            ASSERT_NEAR(gotVal, refVal, std::max(1e-9, 1e-10 * std::abs(refVal))) << "packs=" << packs;
+            for (size_t i = 0; i < 4; ++i) {
+                const auto& gPack = sp[kA.primalPacks_ + i];
+                const double gotGrad = gPack[0] + gPack[1] + gPack[2] + gPack[3];
+                ASSERT_NEAR(gotGrad, refGrad[i], std::max(1e-8, 1e-9 * std::abs(refGrad[i]))) << "packs=" << packs << " i=" << i;
+            }
+        }
+    }
+}
+
+TEST(JitRecordTest, TestEntryProfilesReduceCodeSizeAndEmitRequestedEntries) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    const auto g = BuildHoistedMarketDualGraph();
+    const auto kAll = Jit::Compile(g, Jit::Isa_::AVX2, true, Jit::EntryProfile_::ALL);
+    const auto kAad = Jit::Compile(g, Jit::Isa_::AVX2, true, Jit::EntryProfile_::AAD_BATCH);
+    const auto kFwdAll = Jit::Compile(g, Jit::Isa_::AVX2, true, Jit::EntryProfile_::FORWARD_ALL);
+    const auto kFwdBatch = Jit::Compile(g, Jit::Isa_::AVX2, true, Jit::EntryProfile_::FORWARD_BATCH);
+    const auto kFwdSum = Jit::Compile(g, Jit::Isa_::AVX2, true, Jit::EntryProfile_::FORWARD_BATCH_SUM);
+
+    ASSERT_LT(kAad.codeBytes_, kAll.codeBytes_);
+    ASSERT_NE(kAad.runBatch_, nullptr);
+    ASSERT_EQ(kAad.forwardBatch_, nullptr);
+    ASSERT_EQ(kAad.forwardBatchSum_, nullptr);
+
+    ASSERT_LT(kFwdBatch.codeBytes_, kFwdAll.codeBytes_);
+    ASSERT_NE(kFwdBatch.forwardBatch_, nullptr);
+    ASSERT_EQ(kFwdBatch.forwardBatchSum_, nullptr);
+    ASSERT_EQ(kFwdBatch.runBatch_, nullptr);
+
+    ASSERT_LT(kFwdSum.codeBytes_, kFwdAll.codeBytes_);
+    ASSERT_NE(kFwdSum.forwardBatchSum_, nullptr);
+    ASSERT_EQ(kFwdSum.forwardBatch_, nullptr);
+    ASSERT_EQ(kFwdSum.runBatch_, nullptr);
+
+    // Verify AVX-512 emission across specialized profiles too.
+    const auto kAll512 = Jit::Compile(g, Jit::Isa_::AVX512, false, Jit::EntryProfile_::ALL);
+    const auto kAad512 = Jit::Compile(g, Jit::Isa_::AVX512, false, Jit::EntryProfile_::AAD_BATCH);
+    const auto kSum512 = Jit::Compile(g, Jit::Isa_::AVX512, false, Jit::EntryProfile_::FORWARD_BATCH_SUM);
+    ASSERT_LT(kAad512.codeBytes_, kAll512.codeBytes_);
+    ASSERT_GT(kSum512.codeBytes_, 0U);
+
+    // Verify numerical parity for AAD_BATCH, FORWARD_BATCH, and FORWARD_BATCH_SUM.
+    const std::vector<double> x{1.1, 0.8, 1.7, 0.6};
+    ASSERT_NO_FATAL_FAILURE(CheckHoistedDualBatchCount(kAad, x, 3));
+
+    std::vector<Jit::Pack_> spB(kFwdBatch.workspacePacks_), spS(kFwdSum.workspacePacks_);
+    for (size_t i = 0; i < x.size(); ++i) {
+        spB[i].fill(x[i]);
+        spS[i].fill(x[i]);
+    }
+    kFwdBatch.Prepare(spB.data());
+    kFwdSum.Prepare(spS.data());
+    std::vector<Jit::Pack_> normals(3 * 3);
+    for (size_t p = 0; p < 3; ++p)
+        for (size_t l = 0; l < 4; ++l)
+            for (size_t d = 0; d < 3; ++d)
+                normals[p * 3 + d][l] = 0.15 * std::sin(0.5 * static_cast<double>(p * 12 + l * 3 + d + 1));
+    std::vector<Jit::Pack_> outBuf(3);
+    kFwdBatch.ForwardBatch(spB.data(), normals.data(), 3, outBuf.data());
+    Jit::Pack_ sumAcc{};
+    sumAcc.fill(0.0);
+    ASSERT_EQ(kFwdSum.ForwardBatchSum(spS.data(), normals.data(), 3, &sumAcc), 0U);
+    for (size_t l = 0; l < 4; ++l)
+        ASSERT_NEAR(sumAcc[l], outBuf[0][l] + outBuf[1][l] + outBuf[2][l], 1e-12) << l;
+}
