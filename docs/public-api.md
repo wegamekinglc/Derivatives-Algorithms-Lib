@@ -268,8 +268,9 @@ curve recalibration and exercise-policy training are outside this interface.
 gradients to the net input moves. `RevaluePortfolio` prices the shifted
 contracts in full. Both reports keep the base portfolio, ordered shifts,
 before and after values, calculation mode and per-trade results. An invalid
-shock rejects the request. A pricing failure leaves the affected trade's
-change absent and excludes that currency's total. Other currencies remain
+shock rejects the request. A pricing failure or overflow when adding a trade
+to its currency total leaves that trade's change absent and excludes the
+affected currency's total. Other currencies remain
 available without FX conversion.
 
 ### Revaluing market quotes

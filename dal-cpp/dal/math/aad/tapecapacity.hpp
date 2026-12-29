@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <map>
 #include <mutex>
@@ -15,11 +16,12 @@ namespace Dal::AAD {
     class TapeCapacityBudget_ {
         using Sizes_ = std::array<size_t, 4>;
         const size_t limitBytes_;
-        size_t capacityBytes_ = 0;
-        size_t peakBytes_ = 0;
+        std::atomic<size_t> capacityBytes_{0};
+        std::atomic<size_t> peakBytes_{0};
         size_t activeScopes_ = 0;
         size_t cleanupBytes_ = 0;
-        mutable std::mutex mutex_;
+        std::mutex mutex_;
+        void SetCapacity(size_t bytes) noexcept;
         // Keep the first worker inline. Additional entries need stable addresses during concurrent admission.
         const Tape_* firstTape_ = nullptr;
         Sizes_ firstSizes_{};

@@ -73,12 +73,13 @@ def escape_cell(text: str) -> str:
     return text.replace("|", "\\|")
 
 
-def read_status(results_dir: Path, benchmark: str) -> int | None:
+def read_status(results_dir: Path, benchmark: str) -> int | str | None:
     status_file = results_dir / f"{benchmark}.status"
     if not status_file.is_file():
         return None
     try:
-        return int(status_file.read_text(encoding="utf-8").strip())
+        status = status_file.read_text(encoding="utf-8").strip()
+        return status if status == "skipped" else int(status)
     except (OSError, ValueError):
         return None
 
@@ -116,8 +117,12 @@ def build_report(benchmarks: list[str], results_dir: Path, configuration: str) -
         "|---|---|---:|---:|---:|---:|",
     ]
     failures = []
+    skipped = []
     for benchmark in benchmarks:
         status = read_status(results_dir, benchmark)
+        if status == "skipped":
+            skipped.append(f"`{benchmark}`")
+            continue
         if status:
             failures.append((benchmark, status))
         for row in benchmark_rows(benchmark, results_dir):
@@ -125,10 +130,12 @@ def build_report(benchmarks: list[str], results_dir: Path, configuration: str) -
                 f"| {escape_cell(benchmark)} | {escape_cell(row['case'])} | {row['median']} | "
                 f"{row['minimum']} | {row['maximum']} | {row['reps']} |"
             )
+    if skipped:
+        lines.extend(["", "Skipped: " + ", ".join(skipped) + "."])
     if failures:
         formatted = ", ".join(f"`{name}` (exit code {status})" for name, status in failures)
         lines.extend(["", f"Benchmarks that did not exit cleanly: {formatted}."])
-    else:
+    elif not skipped:
         lines.extend(["", "All benchmarks exited cleanly."])
     return "\n".join(lines) + "\n"
 

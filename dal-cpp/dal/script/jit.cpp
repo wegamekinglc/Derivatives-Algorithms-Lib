@@ -27,6 +27,7 @@
 #include <dal/script/detail/jitsegmented.hpp>
 #include <dal/script/detail/jittraining.hpp>
 #include <dal/script/marketivscriptrefitinternal.hpp>
+#include <dal/script/regressionqr.hpp>
 #include <dal/script/simulation.hpp>
 
 namespace Dal::AAD {
@@ -6327,24 +6328,15 @@ namespace Dal::Script {
                                          size_t normals,
                                          size_t maxTilePacks,
                                          size_t outCount) {
-                ThreadPool_* pool = ThreadPool_::GetInstance();
-                Vector_<std::unique_ptr<TrainingWorker_<PackT_>>> states(pool->NumThreads());
                 std::atomic<bool> failed{false};
-                SimulationTaskGroup_ tasks(pool, req.batchPlan_.BatchCount());
-                for (size_t batchIndex = 0; batchIndex < req.batchPlan_.BatchCount(); ++batchIndex) {
-                    const PathBatch_ batch = req.batchPlan_.BatchAt(batchIndex);
-                    tasks.Spawn([&, batch]() {
-                        if (failed.load(std::memory_order_relaxed))
-                            return true;
-                        auto& local = states[ThreadPool_::ThreadNum()];
-                        if (!local)
-                            local = std::make_unique<TrainingWorker_<PackT_>>(req, kernel, inputs, passiveValues, normals, maxTilePacks, outCount);
-                        if (!RunTrainingBatch(req, kernel, normals, maxTilePacks, batch, local.get()))
-                            failed.store(true, std::memory_order_relaxed);
-                        return true;
-                    });
-                }
-                tasks.Complete();
+                RunLsmcBatches<TrainingWorker_<PackT_>>(req.batchPlan_, [&](size_t, const PathBatch_& batch, auto& local) {
+                    if (failed.load(std::memory_order_relaxed))
+                        return;
+                    if (!local)
+                        local = std::make_unique<TrainingWorker_<PackT_>>(req, kernel, inputs, passiveValues, normals, maxTilePacks, outCount);
+                    if (!RunTrainingBatch(req, kernel, normals, maxTilePacks, batch, local.get()))
+                        failed.store(true, std::memory_order_relaxed);
+                });
                 return !failed.load(std::memory_order_relaxed);
             }
 
@@ -7433,6 +7425,10 @@ namespace Dal::Script {
                 auto path = BuildAmcBasePath(req.prepared_, req.model_, settings, consts, &inputs);
                 const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(false), settings, &path);
                 AppendAmcRecordOutputs(req, state, &path);
+                // Nearly dependent columns can amplify a single rounding difference in direct QR.
+                path.graph_.preserveOutputRounding_ =
+                    req.nPaths_ <= RegressionQR::DIRECT_QR_ROWS &&
+                    (req.factors_ > 1 || std::any_of(req.days_.begin(), req.days_.end(), [](const auto& day) { return !day.knownSlots_.empty(); }));
                 const auto kernel = CompileForwardWide(path.graph_);
                 const size_t outCount = path.graph_.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(path.graph_.normals_, outCount));
