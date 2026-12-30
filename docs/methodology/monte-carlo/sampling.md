@@ -194,17 +194,18 @@ $j = 0$ branch when the left bracket is the origin.
 
 ### Variation Normalization
 
-The recurrence above produces the *cumulative* Brownian values $W_0, \ldots,
-W_{N-1}$. Most simulators consume path *increments*, not cumulative values, so
-`FillNormal` finishes by differencing consecutive entries and dividing by
-$\sqrt{\Delta t_i}$ to return unit-variance increments:
+The recurrence produces the cumulative Brownian values $W_0, \ldots, W_{N-1}$.
+`FillNormal` returns unit-variance increments defined by
 
 $$
 \Delta W_i = \frac{W_i - W_{i-1}}{\sqrt{t_i - t_{i-1}}}, \quad i = 1, \ldots, N-1,
 \qquad \Delta W_0 = \frac{W_0}{\sqrt{t_0}}.
 $$
 
-The pre-computed `sqrtdt_` holds these per-step square-root increments of time.
+The transform takes consecutive differences in reverse order. On the unit
+grid, every scale in `sqrtdt_` equals one, so scalar and packed paths skip
+division and leave the first value unchanged. On a non-unit grid, both
+paths divide every increment by its own scale, including the first.
 After this transform, the output of `FillNormal` is statistically identical to
 a vector of $N$ independent standard normals, but its components have been
 assembled so that the *order* in which the underlying generator's variates
