@@ -3739,3 +3739,81 @@ TEST(JitRecordTest, TestLoopLookup2DScalarTableAndPreResolvedStepBracketsMatchAa
     ASSERT_NO_FATAL_FAILURE(checkCase(MakeMonotonicGrid(15, -1.0, 1.0, true), 24, true, false));
     ASSERT_NO_FATAL_FAILURE(checkCase(MakeMonotonicGrid(30, -1.0, 1.0, false), 72, true, true));
 }
+
+TEST(JitRecordTest, TestRecordScopeRecordLoopMatchesAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t steps = 12;
+    Jit::RecordScope_ scope;
+    const auto kappa = scope.MarkInput(0.45);
+    const auto sigma = scope.MarkInput(0.30);
+    const auto x0 = scope.MarkInput(0.15);
+    std::vector<Jit::RecordNumber_> normals;
+    normals.reserve(steps);
+    for (size_t s = 0; s < steps; ++s)
+        normals.push_back(scope.MarkInputNoDiff(0.0));
+
+    // Loop body: invariants={kappa, sigma}, carries={x, acc}, stepParams={dt, sqrtDt}, stepNormals={z}
+    Jit::Graph_ bg{4, 3};
+    const auto bKappa = bg.Input(0), bSigma = bg.Input(1), bX = bg.Input(2), bAcc = bg.Input(3);
+    const auto bDt = bg.Input(4), bSqrtDt = bg.Input(5), bZ = bg.Input(6);
+    const auto nextX = bX + bDt * bKappa * (bg.Literal(1.0) - bX) + bSigma * bSqrtDt * bZ;
+    const auto nextAcc = bAcc + bDt * nextX * nextX;
+    bg.AddOutput(nextX.slot_);
+    bg.AddOutput(nextAcc.slot_);
+    const size_t bodyId = scope.AddLoopBody({2U, 2U, 2U, 1U, std::move(bg), 0U});
+
+    std::vector<double> stepParams;
+    stepParams.reserve(2U * steps);
+    for (size_t s = 0; s < steps; ++s) {
+        const double dt = 0.05 + 0.004 * static_cast<double>(s);
+        stepParams.push_back(dt);
+        stepParams.push_back(std::sqrt(dt));
+    }
+    const auto outs = scope.RecordLoop(bodyId, steps, scope.VaryingIndexOf(normals[0]), {kappa, sigma}, {x0, Jit::RecordNumber_(0.0)},
+                                       std::move(stepParams), {0.15, 0.0});
+    scope.MarkOutput(outs[0] + 0.5 * outs[1]);
+    const auto graph = scope.BuildGraph();
+    ASSERT_EQ(graph.loopCalls_.size(), 1U);
+
+    const auto kernel = Jit::Compile(graph);
+    std::vector<Jit::Pack_> sp(kernel.workspacePacks_);
+    const std::array<double, 4> kVals{0.35, 0.45, 0.55, 0.65};
+    const std::array<double, 4> sVals{0.20, 0.30, 0.40, 0.25};
+    const std::array<double, 4> xVals{0.10, 0.15, 0.25, -0.05};
+    for (size_t l = 0; l < 4; ++l) {
+        sp[0][l] = kVals[l];
+        sp[1][l] = sVals[l];
+        sp[2][l] = xVals[l];
+    }
+    std::array<std::vector<double>, 4> zDraws;
+    for (size_t l = 0; l < 4; ++l) {
+        zDraws[l].resize(steps);
+        for (size_t s = 0; s < steps; ++s) {
+            const double z = 0.7 * std::sin(0.37 * static_cast<double>(s + 1) + 0.9 * static_cast<double>(l));
+            sp[3 + s][l] = z;
+            zDraws[l][s] = z;
+        }
+    }
+    kernel.Prepare(sp.data());
+    kernel.Forward(sp.data());
+    kernel.ClearAdjoints(sp.data());
+    kernel.ClearSeeds(sp.data());
+    sp[kernel.outputSeeds_[0]].fill(1.0);
+    kernel.Reverse(sp.data());
+
+    for (size_t l = 0; l < 4; ++l) {
+        const auto ref = EvalWithAad({kVals[l], sVals[l], xVals[l]}, [&](const std::vector<AAD::Number_>& in) {
+            AAD::Number_ x = in[2], acc(0.0);
+            for (size_t s = 0; s < steps; ++s) {
+                const double dt = 0.05 + 0.004 * static_cast<double>(s);
+                x = x + dt * in[0] * (1.0 - x) + in[1] * std::sqrt(dt) * zDraws[l][s];
+                acc = acc + dt * x * x;
+            }
+            return x + 0.5 * acc;
+        });
+        ASSERT_NEAR(sp[kernel.outputs_[0]][l], ref.value_, 1e-12) << l;
+        for (size_t i = 0; i < 3; ++i)
+            ASSERT_NEAR(sp[kernel.primalPacks_ + i][l], ref.grad_[i], 1e-12) << l << ":" << i;
+    }
+}

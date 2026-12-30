@@ -92,6 +92,15 @@ namespace Dal {
             const GSRSLVCalibrationSettings_& settings_;
             const GSRCurveQuoteRisk_* curveRisk_;
             const Vector_<VolQuote_>* marketQuotes_;
+            GSRSLVPricingInternal::PreparedPricer_ fitPricer_;
+            GSRSLVPricingInternal::PreparedPricer_ targetPricer_;
+
+            static Vector_<EuropeanRateOption_> QuoteOptions(const Vector_<CalibrationQuote_>& quotes) {
+                Vector_<EuropeanRateOption_> options;
+                for (const auto& quote : quotes)
+                    options.push_back(quote.option_);
+                return options;
+            }
 
             BumpedInputs_ Inputs(size_t col, double bump) const {
                 BumpedInputs_ inputs{quotes_, quotes_, {}, {}, 2.0 * bump};
@@ -125,9 +134,15 @@ namespace Dal {
             }
 
             GSRSLVCalibrationResult_ Fit(const Handle_<GSRSLVModelData_>& overrideInitial, const Vector_<CalibrationQuote_>& quotes) const {
-                auto fit = GSRSLVCalibrationInternal::FitModel(overrideInitial ? *overrideInitial : initial_, quotes, parameters_, settings_);
+                auto fit = overrideInitial
+                               ? GSRSLVCalibrationInternal::FitModel(*overrideInitial, quotes, parameters_, settings_)
+                               : GSRSLVCalibrationInternal::FitModelWithPricer(initial_, quotes, parameters_, settings_, fitPricer_);
                 REQUIRE(fit.converged_, "InvalidGSRSLVQuoteRisk: bumped calibration did not converge");
                 return fit;
+            }
+
+            Vector_<GSRMonteCarloPrice_> PriceTargets(const GSRSLVModelData_& model, bool curveChanged) const {
+                return curveChanged ? PriceGSRSLVEuropeanOptions(model, targets_, settings_.pricing_) : targetPricer_.Price(model);
             }
 
         public:
@@ -139,13 +154,15 @@ namespace Dal {
                          const GSRCurveQuoteRisk_* curveRisk,
                          const Vector_<VolQuote_>* marketQuotes)
                 : initial_(initial), quotes_(quotes), parameters_(parameters), targets_(targets), settings_(settings), curveRisk_(curveRisk),
-                  marketQuotes_(marketQuotes) {}
+                  marketQuotes_(marketQuotes), fitPricer_(initial, QuoteOptions(quotes), settings.pricing_, true),
+                  targetPricer_(initial, targets, settings.pricing_, true) {}
 
             BumpedRisk_ Bump(size_t col, double step, const Vector_<bool>& baseBounds) const {
                 const auto inputs = Inputs(col, step);
+                const bool curveChanged = static_cast<bool>(inputs.highInitial_);
                 const auto high = Fit(inputs.highInitial_, inputs.up_), low = Fit(inputs.lowInitial_, inputs.down_);
-                const auto highPrices = PriceGSRSLVEuropeanOptions(*high.model_, targets_, settings_.pricing_);
-                const auto lowPrices = PriceGSRSLVEuropeanOptions(*low.model_, targets_, settings_.pricing_);
+                const auto highPrices = PriceTargets(*high.model_, curveChanged);
+                const auto lowPrices = PriceTargets(*low.model_, curveChanged);
                 BumpedRisk_ result{{}, high.activeBounds_ == baseBounds && low.activeBounds_ == baseBounds};
                 for (size_t row = 0; row < targets_.size(); ++row) {
                     const double sensitivity = (highPrices[row].price_ - lowPrices[row].price_) / inputs.denominator_;

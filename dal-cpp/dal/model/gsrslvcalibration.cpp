@@ -163,9 +163,10 @@ namespace Dal {
             Problem_(const GSRSLVModelData_& initial,
                      const Vector_<CalibrationQuote_>& quotes,
                      const Vector_<GSRSLVCalibrationParameter_>& parameters,
-                     const GSRSLVCalibrationSettings_& settings)
+                     const GSRSLVCalibrationSettings_& settings,
+                     const GSRSLVPricingInternal::PreparedPricer_* sharedPricer = nullptr)
                 : initial_(initial), quotes_(quotes), parameters_(parameters), settings_(settings),
-                  pricer_(initial, Options(quotes), settings.pricing_),
+                  pricer_(sharedPricer ? *sharedPricer : GSRSLVPricingInternal::PreparedPricer_(initial, Options(quotes), settings.pricing_)),
                   nodeScales_(initial.leverage_->values_.Rows(), initial.leverage_->values_.Cols(), 1.0) {
                 REQUIRE(!parameters.empty(), "InvalidGSRSLVCalibration: selected parameters must be nonempty");
                 std::set<String_> labels;
@@ -316,10 +317,11 @@ namespace Dal {
                                          const Vector_<CalibrationQuote_>& quotes,
                                          const Vector_<GSRSLVCalibrationParameter_>& parameters,
                                          const GSRSLVCalibrationSettings_& settings,
-                                         bool diagnostics) {
+                                         bool diagnostics,
+                                         const GSRSLVPricingInternal::PreparedPricer_* sharedPricer = nullptr) {
             ValidateSettings(settings);
             ValidateQuotes(quotes);
-            const Problem_ problem(initial, quotes, parameters, settings);
+            const Problem_ problem(initial, quotes, parameters, settings, sharedPricer);
             auto x = problem.Guess();
             GSRSLVCalibrationResult_ result;
             const int warmIterations = WarmStart(problem, settings, &x, &result);
@@ -388,6 +390,14 @@ namespace Dal {
                                           const Vector_<GSRSLVCalibrationParameter_>& parameters,
                                           const GSRSLVCalibrationSettings_& settings) {
             return FitOnly(initial, quotes, parameters, settings, false);
+        }
+
+        GSRSLVCalibrationResult_ FitModelWithPricer(const GSRSLVModelData_& initial,
+                                                    const Vector_<CalibrationQuote_>& quotes,
+                                                    const Vector_<GSRSLVCalibrationParameter_>& parameters,
+                                                    const GSRSLVCalibrationSettings_& settings,
+                                                    const GSRSLVPricingInternal::PreparedPricer_& pricer) {
+            return FitOnly(initial, quotes, parameters, settings, false, &pricer);
         }
     } // namespace GSRSLVCalibrationInternal
 
