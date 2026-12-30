@@ -445,9 +445,18 @@ namespace Dal::Script {
             const P_& plan_;
             OrderedChunkResults_<B_>* results_;
             std::unique_ptr<Random_> positioner_;
+            size_t positionOffset_;
+            bool useSkipTo_;
             bool reusesSlots_;
             std::atomic<size_t> next_{0};
             std::mutex positioning_;
+
+            void AdvancePositioner(size_t firstPath) {
+                if (useSkipTo_)
+                    positioner_->SkipTo(positionOffset_ + firstPath);
+                else
+                    positioner_->SkipNormalTo(positionOffset_ + firstPath);
+            }
 
         public:
             struct Claim_ {
@@ -457,8 +466,13 @@ namespace Dal::Script {
                 std::unique_ptr<Random_> random_;
             };
 
-            ChunkDispatcher_(const P_& plan, OrderedChunkResults_<B_>* results, std::unique_ptr<Random_> positioner)
-                : plan_(plan), results_(results), positioner_(std::move(positioner)), reusesSlots_(plan.BatchCount() > results->Partials().size()) {}
+            ChunkDispatcher_(const P_& plan,
+                             OrderedChunkResults_<B_>* results,
+                             std::unique_ptr<Random_> positioner,
+                             size_t positionOffset = 0,
+                             bool useSkipTo = false)
+                : plan_(plan), results_(results), positioner_(std::move(positioner)), positionOffset_(positionOffset), useSkipTo_(useSkipTo),
+                  reusesSlots_(plan.BatchCount() > results->Partials().size()) {}
 
             template <class R_> void Publish(size_t index, const R_& reduce) {
                 if (reusesSlots_)
@@ -483,7 +497,7 @@ namespace Dal::Script {
                     return std::nullopt;
                 Claim_ claim{index, plan_.BatchAt(index), partial, nullptr};
                 if (positioner_) {
-                    positioner_->SkipNormalTo(claim.batch_.firstPath_);
+                    AdvancePositioner(claim.batch_.firstPath_);
                     Dal::Detail::BufferCapacitySuspension_ suspension;
                     claim.random_ = positioner_->Clone();
                 }
@@ -607,24 +621,38 @@ namespace Dal::Script {
     };
 
     namespace Detail {
+        inline bool UseSimulationParallelFor(const ThreadPool_* pool, size_t items) noexcept {
+            return items > 1 && pool->NumThreads() > 1 && Detail::SimulationObserver() == nullptr && !AAD::ProfilingActive();
+        }
+
         // External callers can run pool tasks while waiting and share the same thread number.
         // Keep one private state per submitted worker, reused only by its own batches.
         template <class State_, class F_> void RunLsmcBatches(const BatchPlan_& plan, const F_& work) {
             auto* pool = ThreadPool_::GetInstance();
             const size_t workers = std::min(pool->NumThreads(), plan.BatchCount());
             std::atomic<size_t> next{0};
-            SimulationTaskGroup_ tasks(pool, workers);
-            for (size_t i = 0; i < workers; ++i) {
-                tasks.Spawn([&]() {
-                    std::unique_ptr<State_> state;
-                    for (;;) {
-                        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
-                        if (index >= plan.BatchCount())
-                            return true;
-                        work(index, plan.BatchAt(index), state);
-                    }
-                });
+            const auto runWorker = [&]() {
+                std::unique_ptr<State_> state;
+                for (;;) {
+                    const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= plan.BatchCount())
+                        return true;
+                    work(index, plan.BatchAt(index), state);
+                }
+            };
+            if (UseSimulationParallelFor(pool, workers)) {
+                pool->ParallelFor(
+                    workers,
+                    [&](size_t begin, size_t end) {
+                        for (size_t i = begin; i < end; ++i)
+                            runWorker();
+                    },
+                    1U);
+                return;
             }
+            SimulationTaskGroup_ tasks(pool, workers);
+            for (size_t i = 0; i < workers; ++i)
+                tasks.Spawn(runWorker);
             tasks.Complete();
         }
 
@@ -634,8 +662,10 @@ namespace Dal::Script {
                              OrderedChunkResults_<B_>* results,
                              std::unique_ptr<Random_> positioner,
                              const F_& worker,
-                             const R_& reduce) {
-            ChunkDispatcher_<B_, P_> dispatcher(plan, results, std::move(positioner));
+                             const R_& reduce,
+                             size_t positionOffset = 0,
+                             bool useSkipTo = false) {
+            ChunkDispatcher_<B_, P_> dispatcher(plan, results, std::move(positioner), positionOffset, useSkipTo);
             const size_t workers = std::min(pool->NumThreads(), plan.BatchCount());
             const auto run = [&](const auto& evaluate) {
                 while (!results->Cancelled()) {
@@ -646,21 +676,21 @@ namespace Dal::Script {
                     dispatcher.Publish(claim->index_, reduce);
                 }
             };
-            // Drain accepted tasks before their captured callback leaves scope.
-            SimulationTaskGroup_ tasks(pool, workers);
-            try {
-                for (size_t i = 0; i < workers; ++i) {
-                    tasks.Spawn([&] {
-                        try {
-                            if (!results->Cancelled())
-                                worker(run);
-                        } catch (...) {
-                            results->Cancel();
-                            throw;
-                        }
-                        return true;
-                    });
+            const auto execWorker = [&]() {
+                try {
+                    if (!results->Cancelled())
+                        worker(run);
+                } catch (...) {
+                    results->Cancel();
+                    throw;
                 }
+                return true;
+            };
+            try {
+                // Keep chunk workers on SimulationTaskGroup_ so external ActiveWait callers can help drain chunks.
+                SimulationTaskGroup_ tasks(pool, workers);
+                for (size_t i = 0; i < workers; ++i)
+                    tasks.Spawn(execWorker);
                 tasks.Complete();
                 dispatcher.Complete(reduce);
             } catch (...) {
@@ -669,8 +699,25 @@ namespace Dal::Script {
             }
         }
 
+        template <class F_> void RunSimulationBatchesUnpositioned(ThreadPool_* pool, const BatchPlan_& plan, const F_& work) {
+            pool->ParallelFor(
+                plan.BatchCount(),
+                [&](size_t begin, size_t end) {
+                    for (size_t index = begin; index < end; ++index)
+                        work(index, plan.BatchAt(index), std::unique_ptr<Random_>());
+                },
+                1U);
+        }
+
+        inline std::unique_ptr<Random_> ClonePositionedBatchRng(Random_* positioner, size_t firstPath) {
+            positioner->SkipNormalTo(firstPath);
+            // Workers do not inherit the caller's request-buffer accounting.
+            Dal::Detail::BufferCapacitySuspension_ suspension;
+            return positioner->Clone();
+        }
+
         template <class F_>
-        void RunSimulationBatches(ThreadPool_* pool, const BatchPlan_& plan, std::unique_ptr<Random_> positioner, const F_& work) {
+        void RunSimulationBatchesTaskGroup(ThreadPool_* pool, const BatchPlan_& plan, std::unique_ptr<Random_> positioner, const F_& work) {
             const bool positioned = static_cast<bool>(positioner);
             const size_t capacity = 2 * pool->NumThreads();
             std::atomic<bool> cancelled{false};
@@ -684,12 +731,7 @@ namespace Dal::Script {
                         tasks.WaitForCapacity(capacity);
                         if (cancelled.load(std::memory_order_acquire))
                             break;
-                        positioner->SkipNormalTo(batch.firstPath_);
-                        {
-                            // Workers do not inherit the caller's request-buffer accounting.
-                            Dal::Detail::BufferCapacitySuspension_ suspension;
-                            random = positioner->Clone();
-                        }
+                        random = ClonePositionedBatchRng(positioner.get(), batch.firstPath_);
                     }
                     tasks.Spawn([&, index, batch, random = std::move(random)]() mutable {
                         if (positioned && cancelled.load(std::memory_order_acquire)) {
@@ -711,6 +753,15 @@ namespace Dal::Script {
                 cancelled.store(true, std::memory_order_release);
                 throw;
             }
+        }
+
+        template <class F_>
+        void RunSimulationBatches(ThreadPool_* pool, const BatchPlan_& plan, std::unique_ptr<Random_> positioner, const F_& work) {
+            if (!positioner && UseSimulationParallelFor(pool, plan.BatchCount())) {
+                RunSimulationBatchesUnpositioned(pool, plan, work);
+                return;
+            }
+            RunSimulationBatchesTaskGroup(pool, plan, std::move(positioner), work);
         }
     } // namespace Detail
 

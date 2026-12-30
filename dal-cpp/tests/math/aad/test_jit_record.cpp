@@ -3955,3 +3955,93 @@ TEST(JitRecordTest, TestLoopResidentCarriesWithAllGuardCategoriesMatchAad) {
     kernel.Prepare(sp.data());
     ASSERT_NE(kernel.RunBatch(sp.data(), normals.data(), 1, &acc), 0U);
 }
+
+namespace {
+    Jit::Graph_ BuildReversePinnedLoopGraph(size_t steps, bool checkpoint) {
+        Jit::Graph_ g{6, steps};
+        g.checkpoint_ = checkpoint;
+        const auto r = g.Input(0), vol = g.Input(1), decay = g.Input(2);
+        const auto a0 = g.Input(3), b0 = g.Input(4), c0 = g.Input(5);
+
+        Jit::Graph_ bg{6, 1}; // inv: r, vol, decay; carries: a, b, c; stepNormal: z
+        const auto bR = bg.Input(0), bVol = bg.Input(1), bDecay = bg.Input(2);
+        const auto bA = bg.Input(3), bB = bg.Input(4), bC = bg.Input(5), bZ = bg.Input(6);
+        const auto shock = Jit::Exp(bR * bg.Literal(0.01) + bVol * bZ * bg.Literal(0.05));
+        const auto nextA = bB * shock;
+        const auto nextB = bA;
+        const auto nextC = bC * bDecay + nextA * bR + bB * bVol;
+        bg.AddOutput(nextA.slot_);
+        bg.AddOutput(nextB.slot_);
+        bg.AddOutput(nextC.slot_);
+        const size_t bodyId = Jit::AddLoopBody(&g, {3U, 3U, 0U, 1U, std::move(bg), 0U});
+        const auto outs = Jit::AddLoop(&g, {bodyId, steps, 0U, {r.slot_, vol.slot_, decay.slot_}, {a0.slot_, b0.slot_, c0.slot_}, {}, {}});
+        g.root_ = (outs[0] + outs[1] * 0.5 + outs[2] * 0.25).slot_;
+        return g;
+    }
+
+    std::vector<Jit::Pack_> FillPinnedLoopNormals(size_t packs, size_t steps) {
+        std::vector<Jit::Pack_> normals(packs * steps);
+        for (size_t p = 0; p < packs; ++p)
+            for (size_t s = 0; s < steps; ++s)
+                for (size_t l = 0; l < 4; ++l)
+                    normals[p * steps + s][l] = 0.4 * std::sin(0.23 * static_cast<double>(s + 1) + 0.9 * static_cast<double>(p * 4 + l));
+        return normals;
+    }
+
+    AAD::Number_ EvalPinnedLoopLane(const std::vector<AAD::Number_>& in, const std::vector<Jit::Pack_>& normals, size_t pack, size_t lane, size_t steps) {
+        AAD::Number_ a = in[3], b = in[4], c = in[5];
+        for (size_t s = 0; s < steps; ++s) {
+            const AAD::Number_ nextA = b * Dal::exp(in[0] * 0.01 + in[1] * normals[pack * steps + s][lane] * 0.05);
+            const AAD::Number_ nextB = a;
+            const AAD::Number_ nextC = c * in[2] + nextA * in[0] + b * in[1];
+            a = nextA;
+            b = nextB;
+            c = nextC;
+        }
+        return a + 0.5 * b + 0.25 * c;
+    }
+
+    void AccumulatePinnedLoopRef(
+        const std::vector<double>& x, const std::vector<Jit::Pack_>& normals, size_t packs, size_t steps, double* refSum, std::array<double, 6>* refGrad) {
+        for (size_t p = 0; p < packs; ++p) {
+            for (size_t l = 0; l < 4; ++l) {
+                const auto ref = EvalWithAad(x, [&](const std::vector<AAD::Number_>& in) { return EvalPinnedLoopLane(in, normals, p, l, steps); });
+                *refSum += ref.value_;
+                for (size_t i = 0; i < 6; ++i)
+                    (*refGrad)[i] += ref.grad_[i];
+            }
+        }
+    }
+
+    void CheckReversePinnedLoop(bool checkpoint) {
+        constexpr size_t STEPS = 70;
+        constexpr size_t PACKS = 2;
+        const std::vector<double> x{0.03, 0.22, 0.995, 1.2, 0.9, 0.1};
+        const auto kernel = Jit::Compile(BuildReversePinnedLoopGraph(STEPS, checkpoint));
+        std::vector<Jit::Pack_> sp(kernel.workspacePacks_);
+        for (size_t i = 0; i < x.size(); ++i)
+            sp[i].fill(x[i]);
+        kernel.Prepare(sp.data());
+        kernel.ClearAdjoints(sp.data());
+        sp[kernel.outputSeeds_[0]].fill(1.0);
+        const auto normals = FillPinnedLoopNormals(PACKS, STEPS);
+        Jit::Pack_ acc{};
+        acc.fill(0.0);
+        ASSERT_EQ(kernel.RunBatch(sp.data(), normals.data(), PACKS, &acc), 0U);
+        std::array<double, 6> refGrad{};
+        double refSum = 0.0;
+        AccumulatePinnedLoopRef(x, normals, PACKS, STEPS, &refSum, &refGrad);
+        ASSERT_NEAR(acc[0] + acc[1] + acc[2] + acc[3], refSum, 1e-10);
+        for (size_t i = 0; i < 6; ++i) {
+            const auto& gPack = sp[kernel.primalPacks_ + i];
+            ASSERT_NEAR(gPack[0] + gPack[1] + gPack[2] + gPack[3], refGrad[i], 1e-9) << "checkpoint=" << checkpoint << " i=" << i;
+        }
+    }
+} // namespace
+
+TEST(JitRecordTest, TestLoopReversePinnedCarriesAndInvariantsCheckpointAndDual) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    ASSERT_NO_FATAL_FAILURE(CheckReversePinnedLoop(false));
+    ASSERT_NO_FATAL_FAILURE(CheckReversePinnedLoop(true));
+}

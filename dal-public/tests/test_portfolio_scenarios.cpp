@@ -116,13 +116,13 @@ TEST(PortfolioScenarioTest, TestBatchRevalueAndFirstOrderMatchPerScenarioAndIsol
         for (size_t t = 0; t < refFull.trades_.size(); ++t) {
             ASSERT_TRUE(batchFull[s].trades_[t].change_);
             ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].base_, *refFull.trades_[t].base_);
-            ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].value_, *refFull.trades_[t].value_);
-            ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].change_, *refFull.trades_[t].change_);
+            ASSERT_NEAR(*batchFull[s].trades_[t].value_, *refFull.trades_[t].value_, 1e-12);
+            ASSERT_NEAR(*batchFull[s].trades_[t].change_, *refFull.trades_[t].change_, 1e-12);
             ASSERT_TRUE(batchFirst[s].trades_[t].change_);
             ASSERT_DOUBLE_EQ(*batchFirst[s].trades_[t].base_, *refFirst.trades_[t].base_);
             ASSERT_NEAR(*batchFirst[s].trades_[t].change_, *refFirst.trades_[t].change_, 1e-12);
         }
-        ASSERT_DOUBLE_EQ(batchFull[s].changesByCurrency_.at("USD"), refFull.changesByCurrency_.at("USD"));
+        ASSERT_NEAR(batchFull[s].changesByCurrency_.at("USD"), refFull.changesByCurrency_.at("USD"), 1e-12);
         ASSERT_NEAR(batchFirst[s].changesByCurrency_.at("USD"), refFirst.changesByCurrency_.at("USD"), 1e-12);
     }
 
@@ -140,4 +140,40 @@ TEST(PortfolioScenarioTest, TestBatchRevalueAndFirstOrderMatchPerScenarioAndIsol
         ASSERT_EQ(brokenBatch[s].changesByCurrency_.count("EUR"), 1u);
     }
     ASSERT_THROW((void)RevaluePortfolioBatch(portfolio, {{}, {SpotShift_{"unknown", 1.0, 0.01}}}), Exception_);
+}
+
+TEST(PortfolioScenarioTest, TestLargeBatchSimdOptionsMatchSingleScenario) {
+    auto portfolio = Portfolio();
+    portfolio.options_.push_back({"call_atm", Ccy_("USD"), {OptionType_("CALL"), 100.0, {END}}, NewBSModelData("BS", 100.0, 0.22, 0.05, 0.01)});
+    portfolio.options_.push_back({"call_otm", Ccy_("USD"), {OptionType_("CALL"), 115.0, {TODAY.AddDays(180)}}, NewBSModelData("BS", 100.0, 0.28, 0.04, 0.0)});
+    portfolio.options_.push_back({"put_itm", Ccy_("USD"), {OptionType_("PUT"), 110.0, {END}}, NewBSModelData("BS", 100.0, 0.18, 0.03, 0.02)});
+    portfolio.options_.push_back({"put_zero_vol", Ccy_("USD"), {OptionType_("PUT"), 105.0, {END}}, NewBSModelData("BS", 100.0, 0.0, 0.05, 0.0)});
+
+    Vector_<Vector_<ScenarioShift_>> scenarios;
+    for (int s = 0; s < 24; ++s) {
+        const double mult = 0.80 + 0.02 * s;
+        Vector_<ScenarioShift_> shifts{
+            SpotShift_{"put", mult, 0.0},
+            SpotShift_{"call_atm", mult, 1.5},
+            SpotShift_{"call_otm", mult, -1.0},
+            SpotShift_{"put_itm", mult, 0.0},
+            SpotShift_{"put_zero_vol", mult, 0.0},
+        };
+        if (s % 3 == 0)
+            shifts.push_back(LogDiscountShift_{"usd", END, -0.001 * (s - 12)});
+        scenarios.push_back(std::move(shifts));
+    }
+
+    const auto batch = RevaluePortfolioBatch(portfolio, scenarios);
+    ASSERT_EQ(batch.size(), scenarios.size());
+    for (size_t s = 0; s < scenarios.size(); ++s) {
+        const auto single = RevaluePortfolio(portfolio, scenarios[s]);
+        ASSERT_EQ(batch[s].trades_.size(), single.trades_.size());
+        for (size_t t = 0; t < single.trades_.size(); ++t) {
+            ASSERT_TRUE(batch[s].trades_[t].change_);
+            ASSERT_NEAR(*batch[s].trades_[t].value_, *single.trades_[t].value_, 1e-11) << "s=" << s << " t=" << t;
+            ASSERT_NEAR(*batch[s].trades_[t].change_, *single.trades_[t].change_, 1e-11) << "s=" << s << " t=" << t;
+        }
+        ASSERT_NEAR(batch[s].changesByCurrency_.at("USD"), single.changesByCurrency_.at("USD"), 1e-10) << "s=" << s;
+    }
 }

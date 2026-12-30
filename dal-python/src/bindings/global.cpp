@@ -68,4 +68,18 @@ void init_bindings_global(py::module_& m) {
     m.def("Jit_ClearKernelCache",
           [](bool resetStats) { ClearJitKernelCache(resetStats); },
           py::arg("reset_stats") = true);
+    m.def("Jit_ExecutionStats", []() {
+        const auto stats = JitExecutionStats();
+        py::dict out;
+        out["hits"] = stats.hits_;
+        out["fallbacks"] = stats.fallbacks_;
+        out["compilations"] = stats.compilations_;
+        out["total_compile_seconds"] = stats.totalCompileSeconds_;
+        py::dict reasons;
+        for (const auto& [reason, count] : stats.fallbacksByReason_)
+            reasons[py::str(reason.c_str(), reason.size())] = count;
+        out["fallbacks_by_reason"] = std::move(reasons);
+        return out;
+    });
+    m.def("Jit_ResetExecutionStats", []() { ResetJitExecutionStats(); });
 }

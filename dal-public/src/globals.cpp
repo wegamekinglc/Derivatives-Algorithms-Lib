@@ -39,4 +39,14 @@ namespace Dal {
     void ConfigureJitKernelCache(size_t maxEntries, size_t maxCodeBytes) { AAD::Jit::ConfigureKernelCache(maxEntries, maxCodeBytes); }
 
     void ClearJitKernelCache(bool resetStats) { AAD::Jit::ClearKernelCache(resetStats); }
+
+    JitExecutionStats_ JitExecutionStats() {
+        const auto stats = AAD::Jit::KernelExecutionStats();
+        JitExecutionStats_ out{stats.hits_, stats.fallbacks_, stats.compilations_, stats.totalCompileSeconds_, {}};
+        for (const auto& [reason, count] : stats.fallbacksByReason_)
+            out.fallbacksByReason_[String_(reason)] = count;
+        return out;
+    }
+
+    void ResetJitExecutionStats() { AAD::Jit::ResetKernelExecutionStats(); }
 } // namespace Dal
