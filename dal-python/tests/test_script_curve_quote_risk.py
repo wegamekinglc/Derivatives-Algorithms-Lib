@@ -1,6 +1,7 @@
 import gc
 import threading
 
+import numpy as np
 import pytest
 import dal
 
@@ -336,7 +337,15 @@ def test_batch_value_calibration_instruments_matches_single_and_exposes_zero_cop
     mv_dv01 = memoryview(mat["dv01"])
     assert mv_pv.format == "d" and mv_pv.c_contiguous
     assert mv_dv01.format == "d" and mv_dv01.c_contiguous
+    np_pv = np.asarray(mat["pv"], copy=False)
+    np_dv01 = np.asarray(mat["dv01"], copy=False)
+    assert np_pv.dtype == np.float64 and np_pv.shape == (len(instruments),)
+    assert np_dv01.dtype == np.float64 and np_dv01.shape == (len(instruments), 2)
+    assert np_pv.__array_interface__["data"][0] == mat["pv"].data_ptr
+    assert np_dv01.__array_interface__["data"][0] == mat["dv01"].data_ptr
     for i in range(len(instruments)):
         assert mv_pv[i] == pytest.approx(batch[i].pv, abs=1e-12)
+        assert np_pv[i] == pytest.approx(batch[i].pv, abs=1e-12)
         for q in range(2):
             assert mv_dv01[i, q] == pytest.approx(batch[i].dv01[q], abs=1e-16)
+            assert np_dv01[i, q] == pytest.approx(batch[i].dv01[q], abs=1e-16)

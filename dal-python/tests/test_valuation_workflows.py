@@ -3,6 +3,7 @@
 import math
 
 import dal
+import numpy as np
 import pytest
 
 
@@ -179,9 +180,13 @@ def test_batch_scenarios_matrix_buffer_and_jit_cache_controls():
     assert mv.format == "d"
     assert mv.shape == (4, 2)
     assert mv.c_contiguous
+    arr = np.asarray(mat["changes"], copy=False)
+    assert arr.dtype == np.float64 and arr.shape == (4, 2) and arr.flags["C_CONTIGUOUS"]
+    assert arr.__array_interface__["data"][0] == mat["changes"].data_ptr
     for s in range(4):
         for t in range(2):
             assert mv[s, t] == pytest.approx(batch_full[s]["trades"][t]["change"], abs=1e-12)
+            assert arr[s, t] == pytest.approx(batch_full[s]["trades"][t]["change"], abs=1e-12)
 
     prev = dal.Jit_KernelCacheStats()
     assert isinstance(dal.Jit_Available(), bool)
@@ -216,6 +221,10 @@ def test_quote_scenario_refit_batch_and_zero_copy_matrix():
     assert mat["changes"].shape == (4, 2)
     mv = memoryview(mat["changes"])
     assert mv.format == "d" and mv.c_contiguous
+    arr = np.asarray(mat["changes"], copy=False)
+    assert arr.dtype == np.float64 and arr.shape == (4, 2) and arr.flags["C_CONTIGUOUS"]
+    assert arr.__array_interface__["data"][0] == mat["changes"].data_ptr
     for s in range(4):
         for t in range(2):
             assert mv[s, t] == pytest.approx(batch[s]["trades"][t]["change"], abs=1e-12)
+            assert arr[s, t] == pytest.approx(batch[s]["trades"][t]["change"], abs=1e-12)
