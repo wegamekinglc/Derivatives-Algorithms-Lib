@@ -2725,6 +2725,71 @@ namespace Dal::AAD::Jit {
                 Assign(g, last, useCount, allowYmm0, separatePathSlots);
                 guards->Visit([&](size_t& slot) { slot = address_[slot]; });
             }
+
+            void PinLoopInputRegs(const LoopBody_& lb, std::uint8_t minFreeReg) {
+                if (minFreeReg >= fregCount_)
+                    return;
+                std::array<bool, 32> used{};
+                for (const auto i : path_)
+                    if (freg_[i] != NO_REG)
+                        used[freg_[i]] = true;
+                std::vector<std::uint8_t> avail;
+                avail.reserve(fregCount_ - minFreeReg);
+                for (std::uint8_t r = minFreeReg; r < fregCount_; ++r)
+                    if (!used[r])
+                        avail.push_back(r);
+                if (avail.empty())
+                    return;
+                const size_t first = lb.body_.Inputs();
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                std::vector<std::uint32_t> uses(lb.body_.active_, 0);
+                const auto countArg = [&](Slot_ s) {
+                    if (s != NO_SLOT && s < lb.body_.active_)
+                        ++uses[s];
+                };
+                for (const auto i : path_) {
+                    const auto& n = lb.body_.nodes_[i - first];
+                    if (fusedMul_[i] != NO_SLOT) {
+                        const auto& mul = lb.body_.nodes_[fusedMul_[i] - first];
+                        const Slot_ other = n.left_ == fusedMul_[i] ? n.right_ : n.left_;
+                        countArg(mul.left_);
+                        countArg(mul.right_);
+                        countArg(other);
+                        continue;
+                    }
+                    if (n.op_ == Op_::LOOKUP2D) {
+                        countArg(n.left_);
+                        countArg(n.right_);
+                    } else {
+                        countArg(n.left_);
+                        countArg(n.right_);
+                        countArg(n.third_);
+                    }
+                }
+                size_t nextAvail = 0;
+                std::vector<size_t> carryOrder;
+                carryOrder.reserve(lb.carries_);
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (uses[carryBase + k] > 0)
+                        carryOrder.push_back(carryBase + k);
+                std::stable_sort(carryOrder.begin(), carryOrder.end(), [&](size_t a, size_t b) { return uses[a] > uses[b]; });
+                for (const size_t slot : carryOrder) {
+                    if (nextAvail >= avail.size())
+                        return;
+                    freg_[slot] = avail[nextAvail++];
+                }
+                std::vector<size_t> invOrder;
+                invOrder.reserve(lb.invariants_);
+                for (size_t j = 0; j < lb.invariants_; ++j)
+                    if (uses[j] > 0)
+                        invOrder.push_back(j);
+                std::stable_sort(invOrder.begin(), invOrder.end(), [&](size_t a, size_t b) { return uses[a] > uses[b]; });
+                for (const size_t slot : invOrder) {
+                    if (nextAvail >= avail.size())
+                        return;
+                    freg_[slot] = avail[nextAvail++];
+                }
+            }
         };
 
         struct CompiledCode_ {
@@ -5343,33 +5408,21 @@ namespace Dal::AAD::Jit {
                 }
             }
 
-            void EmitLoopStepGuardChecks(const CompiledBody_& cb, const Guards_& guards) {
-                for (const auto slot : guards.spots_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vandpd(V(0), V(6), V(0));
-                    vcmppd(V(0), V(0), V(7), _CMP_NLT_UQ);
-                    vorpd(V(5), V(5), V(0));
+            void EmitLoopGuardFailureCommit(size_t maskIdx, Xbyak::Label* failRet) {
+                Xbyak::Label clean;
+                vmovmskpd(eax, V(5));
+                test(eax, eax);
+                jz(clean, T_NEAR);
+                if (maskIdx == 0) {
+                    vorpd(V(5), V(5), ptr[rbp]);
+                    vmovapd(ptr[rbp], V(5));
+                } else {
+                    vorpd(V(5), V(5), ptr[rbp + maskIdx * PACK_BYTES]);
+                    vmovapd(ptr[rbp + maskIdx * PACK_BYTES], V(5));
                 }
-                for (const auto slot : guards.denominators_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vandpd(V(1), V(6), V(0));
-                    vcmppd(V(1), V(1), V(7), _CMP_NLT_UQ);
-                    vcmppd(V(2), V(0), V(8), _CMP_EQ_OQ);
-                    vorpd(V(1), V(1), V(2));
-                    vorpd(V(13), V(13), V(1));
-                }
-                for (const auto slot : guards.degrees_) {
-                    LoadLoopGuardValue(V(0), slot, cb);
-                    vcmppd(V(1), V(0), V(9), _CMP_GE_OQ);
-                    vcmppd(V(2), V(0), V(10), _CMP_LE_OQ);
-                    vandpd(V(1), V(1), V(2));
-                    vcmppd(V(2), V(0), V(8), _CMP_EQ_OQ);
-                    vorpd(V(1), V(1), V(2));
-                    vcmppd(V(2), V(0), V(11), _CMP_EQ_OQ);
-                    vorpd(V(1), V(1), V(2));
-                    vandnpd(V(1), V(1), V(12));
-                    vorpd(V(14), V(14), V(1));
-                }
+                cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
+                jne(*failRet, T_NEAR);
+                L(clean);
             }
 
             void EmitLoopStepGuards(const CompiledBody_& cb, const Guards_& guards, Xbyak::Label* failRet) {
@@ -5377,35 +5430,56 @@ namespace Dal::AAD::Jit {
                     EmitLoopStepGuardsAvx512(cb, guards, failRet);
                     return;
                 }
-                vxorpd(V(5), V(5), V(5));
-                vxorpd(V(13), V(13), V(13));
-                vxorpd(V(14), V(14), V(14));
-                vbroadcastsd(V(6), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
-                vbroadcastsd(V(7), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
-                if (!guards.denominators_.empty() || !guards.degrees_.empty())
-                    vxorpd(V(8), V(8), V(8));
-                if (!guards.degrees_.empty()) {
-                    vbroadcastsd(V(9), ptr[rip + ConstLabel(EPSILON)]);
-                    vbroadcastsd(V(10), ptr[rip + ConstLabel(1.0 - EPSILON)]);
-                    vbroadcastsd(V(11), ptr[rip + ConstLabel(1.0)]);
-                    EmitAllOnes(V(12));
+                // Keep all guard temporaries in V(0..5) so resident loop carries/invariants in FRegs (V(6..15)) survive untouched.
+                const bool needAbsInf = !guards.spots_.empty() || !guards.denominators_.empty();
+                if (needAbsInf) {
+                    vbroadcastsd(V(3), ptr[rip + ConstLabelBits(0x7fffffffffffffffULL)]);
+                    vbroadcastsd(V(4), ptr[rip + ConstLabelBits(0x7ff0000000000000ULL)]);
                 }
-                EmitLoopStepGuardChecks(cb, guards);
-                Xbyak::Label clean;
-                vorpd(V(0), V(5), V(13));
-                vorpd(V(0), V(0), V(14));
-                vmovmskpd(eax, V(0));
-                test(eax, eax);
-                jz(clean, T_NEAR);
-                vorpd(V(5), V(5), ptr[rbp]);
-                vmovapd(ptr[rbp], V(5));
-                vorpd(V(13), V(13), ptr[rbp + PACK_BYTES]);
-                vmovapd(ptr[rbp + PACK_BYTES], V(13));
-                vorpd(V(14), V(14), ptr[rbp + 2 * PACK_BYTES]);
-                vmovapd(ptr[rbp + 2 * PACK_BYTES], V(14));
-                cmp(qword[rsp + LOOP_FWD_FLAG_OFF], 0);
-                jne(*failRet, T_NEAR);
-                L(clean);
+                if (!guards.spots_.empty()) {
+                    vxorpd(V(5), V(5), V(5));
+                    for (const auto slot : guards.spots_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        vandpd(V(0), V(3), V(0));
+                        vcmppd(V(0), V(0), V(4), _CMP_NLT_UQ);
+                        vorpd(V(5), V(5), V(0));
+                    }
+                    EmitLoopGuardFailureCommit(0U, failRet);
+                }
+                if (!guards.denominators_.empty()) {
+                    vxorpd(V(5), V(5), V(5));
+                    vxorpd(V(2), V(2), V(2));
+                    for (const auto slot : guards.denominators_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        vandpd(V(1), V(3), V(0));
+                        vcmppd(V(1), V(1), V(4), _CMP_NLT_UQ);
+                        vorpd(V(5), V(5), V(1));
+                        vcmppd(V(1), V(0), V(2), _CMP_EQ_OQ);
+                        vorpd(V(5), V(5), V(1));
+                    }
+                    EmitLoopGuardFailureCommit(1U, failRet);
+                }
+                if (!guards.degrees_.empty()) {
+                    vxorpd(V(5), V(5), V(5));
+                    EmitAllOnes(V(4));
+                    for (const auto slot : guards.degrees_) {
+                        LoadLoopGuardValue(V(0), slot, cb);
+                        vbroadcastsd(V(3), ptr[rip + ConstLabel(EPSILON)]);
+                        vcmppd(V(1), V(0), V(3), _CMP_GE_OQ);
+                        vbroadcastsd(V(3), ptr[rip + ConstLabel(1.0 - EPSILON)]);
+                        vcmppd(V(2), V(0), V(3), _CMP_LE_OQ);
+                        vandpd(V(1), V(1), V(2));
+                        vxorpd(V(3), V(3), V(3));
+                        vcmppd(V(2), V(0), V(3), _CMP_EQ_OQ);
+                        vorpd(V(1), V(1), V(2));
+                        vbroadcastsd(V(3), ptr[rip + ConstLabel(1.0)]);
+                        vcmppd(V(2), V(0), V(3), _CMP_EQ_OQ);
+                        vorpd(V(1), V(1), V(2));
+                        vandnpd(V(1), V(1), V(4));
+                        vorpd(V(5), V(5), V(1));
+                    }
+                    EmitLoopGuardFailureCommit(2U, failRet);
+                }
             }
 
             static bool GuardsContainCarry(const CompiledBody_& cb, const Guards_& guards) {
@@ -5504,10 +5578,10 @@ namespace Dal::AAD::Jit {
                     vxorpd(V(5), V(5), V(5));
                     dual_.SetPackA();
                     EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_, V(5));
-                    vxorpd(V(12), V(12), V(12));
+                    vxorpd(V(9), V(9), V(9));
                     dual_.SetPackB();
-                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_, V(12));
-                    vorpd(V(0), V(5), V(12));
+                    EmitLoopDualGuardChecksAvx2(cb, cb.dualGuards_, V(9));
+                    vorpd(V(0), V(5), V(9));
                     vmovmskpd(eax, V(0));
                     test(eax, eax);
                     jz(done);
@@ -5542,17 +5616,78 @@ namespace Dal::AAD::Jit {
                     add(qword[rsp + LOOP_FWD_BRACKET_OFF], static_cast<std::int32_t>(cb.stepLookups_.size() * sizeof(StepBracket_)));
             }
 
+            static bool HasCarryOutputAlias(const LoopBody_& lb) {
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    for (size_t j = k + 1; j < lb.carries_; ++j)
+                        if (lb.body_.outputs_[j] == carryBase + k)
+                            return true;
+                return false;
+            }
+
+            void LoadSingleLoopResidentInputs(const LoopBody_& lb, const Primals_& bPlan) {
+                for (size_t j = 0; j < lb.invariants_; ++j)
+                    if (bPlan.freg_[j] != Primals_::NO_REG)
+                        vmovapd(FReg(bPlan.freg_[j]), ptr[r13 + j * PACK_BYTES]);
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                        vmovapd(FReg(bPlan.freg_[carryBase + k]), ptr[rbx + k * PACK_BYTES]);
+            }
+
+            void FlushSingleLoopResidentCarries(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
+                if (!CanDirectForwardCarries(lb, cb, cb.guards_))
+                    return;
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                        vmovapd(ptr[rbx + k * PACK_BYTES], FReg(bPlan.freg_[carryBase + k]));
+            }
+
             void StoreSingleLoopCarries(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                const bool aliased = HasCarryOutputAlias(lb);
                 if (CanDirectForwardCarries(lb, cb, cb.guards_)) {
+                    if (!aliased) {
+                        for (size_t k = 0; k < lb.carries_; ++k) {
+                            const Slot_ out = static_cast<Slot_>(lb.body_.outputs_[k]);
+                            const std::uint8_t cReg = bPlan.freg_[carryBase + k];
+                            if (cReg != Primals_::NO_REG) {
+                                LoadOperandInto(FReg(cReg), out, lb.body_, bPlan, NO_OPERAND, true);
+                            } else {
+                                LoadOperandInto(V(0), out, lb.body_, bPlan, NO_OPERAND, true);
+                                vmovapd(ptr[rbx + k * PACK_BYTES], V(0));
+                            }
+                        }
+                        return;
+                    }
                     for (size_t k = 0; k < lb.carries_; ++k)
                         LoadOperandInto(V(static_cast<int>(k)), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
-                    for (size_t k = 0; k < lb.carries_; ++k)
-                        vmovapd(ptr[rbx + k * PACK_BYTES], V(static_cast<int>(k)));
+                    for (size_t k = 0; k < lb.carries_; ++k) {
+                        const std::uint8_t cReg = bPlan.freg_[carryBase + k];
+                        if (cReg != Primals_::NO_REG)
+                            vmovapd(FReg(cReg), V(static_cast<int>(k)));
+                        else
+                            vmovapd(ptr[rbx + k * PACK_BYTES], V(static_cast<int>(k)));
+                    }
                     return;
                 }
                 for (size_t k = 0; k < lb.carries_; ++k) {
-                    LoadOperandInto(V(0), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
-                    vmovapd(ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES], V(0));
+                    const Slot_ out = static_cast<Slot_>(lb.body_.outputs_[k]);
+                    const std::uint8_t cReg = bPlan.freg_[carryBase + k];
+                    if (!aliased && cReg != Primals_::NO_REG) {
+                        const VReg reg = FReg(cReg);
+                        LoadOperandInto(reg, out, lb.body_, bPlan, NO_OPERAND, true);
+                        vmovapd(ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES], reg);
+                    } else {
+                        LoadOperandInto(V(0), out, lb.body_, bPlan, NO_OPERAND, true);
+                        vmovapd(ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES], V(0));
+                    }
+                }
+                if (aliased) {
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                            vmovapd(FReg(bPlan.freg_[carryBase + k]), ptr[rbx + (cb.framePacks_ + k) * PACK_BYTES]);
                 }
             }
 
@@ -5595,31 +5730,100 @@ namespace Dal::AAD::Jit {
                 return fma_ && (node.op_ == Op_::EXP || node.op_ == Op_::LOG) && plan.fusedMul_[idx] == NO_SLOT && !plan.compared_.Contains(idx);
             }
 
-            void StoreLoopDualCarries(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
+            void LoadDualLoopResidentInputs(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
                 const size_t df = cb.dualFramePacks_;
-                if (CanDirectForwardCarries(lb, cb, cb.dualGuards_)) {
-                    dual_.SetPackA();
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                dual_.SetPackA();
+                for (size_t j = 0; j < lb.invariants_; ++j)
+                    if (bPlan.freg_[j] != Primals_::NO_REG)
+                        vmovapd(FReg(bPlan.freg_[j]), ptr[r13 + j * PACK_BYTES]);
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                        vmovapd(FReg(bPlan.freg_[carryBase + k]), ptr[rbx + k * PACK_BYTES]);
+                dual_.SetPackB();
+                for (size_t j = 0; j < lb.invariants_; ++j)
+                    if (bPlan.freg_[j] != Primals_::NO_REG)
+                        vmovapd(FReg(bPlan.freg_[j]), ptr[r13 + (dual_.loopInvStride_ + j) * PACK_BYTES]);
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                        vmovapd(FReg(bPlan.freg_[carryBase + k]), ptr[rbx + (df + k) * PACK_BYTES]);
+            }
+
+            void FlushDualLoopResidentCarries(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
+                if (!CanDirectForwardCarries(lb, cb, cb.dualGuards_))
+                    return;
+                const size_t df = cb.dualFramePacks_;
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                dual_.SetPackA();
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                        vmovapd(ptr[rbx + k * PACK_BYTES], FReg(bPlan.freg_[carryBase + k]));
+                dual_.SetPackB();
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                        vmovapd(ptr[rbx + (df + k) * PACK_BYTES], FReg(bPlan.freg_[carryBase + k]));
+            }
+
+            void StoreLoopDualCarriesForPack(const LoopBody_& lb,
+                                             const Primals_& bPlan,
+                                             size_t memBase,
+                                             bool direct,
+                                             bool aliased) {
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                if (direct) {
+                    if (!aliased) {
+                        for (size_t k = 0; k < lb.carries_; ++k) {
+                            const Slot_ out = static_cast<Slot_>(lb.body_.outputs_[k]);
+                            const std::uint8_t cReg = bPlan.freg_[carryBase + k];
+                            if (cReg != Primals_::NO_REG) {
+                                LoadOperandInto(FReg(cReg), out, lb.body_, bPlan, NO_OPERAND, true);
+                            } else {
+                                LoadOperandInto(V(0), out, lb.body_, bPlan, NO_OPERAND, true);
+                                vmovapd(ptr[rbx + (memBase + k) * PACK_BYTES], V(0));
+                            }
+                        }
+                        return;
+                    }
                     for (size_t k = 0; k < lb.carries_; ++k)
                         LoadOperandInto(V(static_cast<int>(k)), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
-                    for (size_t k = 0; k < lb.carries_; ++k)
-                        vmovapd(ptr[rbx + k * PACK_BYTES], V(static_cast<int>(k)));
-                    dual_.SetPackB();
-                    for (size_t k = 0; k < lb.carries_; ++k)
-                        LoadOperandInto(V(static_cast<int>(k)), static_cast<Slot_>(lb.body_.outputs_[k]), lb.body_, bPlan, NO_OPERAND, true);
-                    for (size_t k = 0; k < lb.carries_; ++k)
-                        vmovapd(ptr[rbx + (df + k) * PACK_BYTES], V(static_cast<int>(k)));
+                    for (size_t k = 0; k < lb.carries_; ++k) {
+                        const std::uint8_t cReg = bPlan.freg_[carryBase + k];
+                        if (cReg != Primals_::NO_REG)
+                            vmovapd(FReg(cReg), V(static_cast<int>(k)));
+                        else
+                            vmovapd(ptr[rbx + (memBase + k) * PACK_BYTES], V(static_cast<int>(k)));
+                    }
                     return;
                 }
-                const size_t nextBBase = forwardOnly_ ? (2 * df + lb.carries_) : (3 * df);
                 for (size_t k = 0; k < lb.carries_; ++k) {
                     const Slot_ out = static_cast<Slot_>(lb.body_.outputs_[k]);
-                    dual_.SetPackA();
-                    LoadOperandInto(V(0), out, lb.body_, bPlan, NO_OPERAND, true);
-                    vmovapd(ptr[rbx + (2 * df + k) * PACK_BYTES], V(0));
-                    dual_.SetPackB();
-                    LoadOperandInto(V(1), out, lb.body_, bPlan, NO_OPERAND, true);
-                    vmovapd(ptr[rbx + (nextBBase + k) * PACK_BYTES], V(1));
+                    const std::uint8_t cReg = bPlan.freg_[carryBase + k];
+                    if (!aliased && cReg != Primals_::NO_REG) {
+                        const VReg reg = FReg(cReg);
+                        LoadOperandInto(reg, out, lb.body_, bPlan, NO_OPERAND, true);
+                        vmovapd(ptr[rbx + (memBase + k) * PACK_BYTES], reg);
+                    } else {
+                        LoadOperandInto(V(0), out, lb.body_, bPlan, NO_OPERAND, true);
+                        vmovapd(ptr[rbx + (memBase + k) * PACK_BYTES], V(0));
+                    }
                 }
+                if (aliased) {
+                    for (size_t k = 0; k < lb.carries_; ++k)
+                        if (bPlan.freg_[carryBase + k] != Primals_::NO_REG)
+                            vmovapd(FReg(bPlan.freg_[carryBase + k]), ptr[rbx + (memBase + k) * PACK_BYTES]);
+                }
+            }
+
+            void StoreLoopDualCarries(const LoopBody_& lb, const Primals_& bPlan, const CompiledBody_& cb) {
+                const size_t df = cb.dualFramePacks_;
+                const bool direct = CanDirectForwardCarries(lb, cb, cb.dualGuards_);
+                const bool aliased = HasCarryOutputAlias(lb);
+                const size_t baseA = direct ? 0U : (2U * df);
+                const size_t baseB = direct ? df : (forwardOnly_ ? (2U * df + lb.carries_) : (3U * df));
+                dual_.SetPackA();
+                StoreLoopDualCarriesForPack(lb, bPlan, baseA, direct, aliased);
+                dual_.SetPackB();
+                StoreLoopDualCarriesForPack(lb, bPlan, baseB, direct, aliased);
             }
 
             void EmitLoopDualForwardStep(const LoopBody_& lb,
@@ -5667,15 +5871,11 @@ namespace Dal::AAD::Jit {
                 return maxEnd;
             }
 
-            static int BodyForwardClobberEnd(const Primals_& bPlan, const Guards_& guards) {
+            static int BodyForwardClobberEnd(const Primals_& bPlan) {
                 int maxEnd = static_cast<int>(Primals_::FREG_BASE);
-                for (const auto i : bPlan.path_) {
-                    const std::uint8_t r = bPlan.freg_[i];
+                for (const std::uint8_t r : bPlan.freg_)
                     if (r != Primals_::NO_REG)
                         maxEnd = std::max(maxEnd, static_cast<int>(Primals_::FREG_BASE) + static_cast<int>(r) + 1);
-                }
-                if (!AVX512_ && !guards.Empty())
-                    maxEnd = std::max(maxEnd, 15);
                 return maxEnd;
             }
 
@@ -5725,6 +5925,7 @@ namespace Dal::AAD::Jit {
                 sub(rsp, stackBytes);
                 EmitLoopFRegPrologue(saveEnd);
                 InitLoopForwardState(lb, *cb);
+                LoadDualLoopResidentInputs(lb, bPlan, *cb);
                 L(fwdLoop);
                 EmitLoopDualForwardStep(lb, bPlan, *cb, &failRetA, &failRetB);
                 if (cb->directStepIn_)
@@ -5732,6 +5933,7 @@ namespace Dal::AAD::Jit {
                 else
                     dec(r15);
                 jnz(fwdLoop, T_NEAR);
+                FlushDualLoopResidentCarries(lb, bPlan, *cb);
                 xor_(eax, eax);
 
                 L(doneRet);
@@ -5798,7 +6000,7 @@ namespace Dal::AAD::Jit {
             void EmitLoopForwardBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb, int outerLiveFRegEnd) {
                 Xbyak::Label fwdLoop, doneRet, failRet;
                 const int stackBytes = cb->needsOuter_ ? (LOOP_FWD_FLAG_OFF + 40) : (LOOP_FWD_FLAG_OFF + 8);
-                const int saveEnd = std::min(outerLiveFRegEnd, BodyForwardClobberEnd(bPlan, cb->guards_));
+                const int saveEnd = std::min(outerLiveFRegEnd, BodyForwardClobberEnd(bPlan));
                 L(cb->fwdLabel_);
                 push(rbx);
                 push(rbp);
@@ -5809,6 +6011,7 @@ namespace Dal::AAD::Jit {
                 sub(rsp, stackBytes);
                 EmitLoopFRegPrologue(saveEnd);
                 InitLoopForwardState(lb, *cb);
+                LoadSingleLoopResidentInputs(lb, bPlan);
 
                 L(fwdLoop);
                 if (lb.stepInputs_ && !cb->directStepIn_)
@@ -5819,6 +6022,7 @@ namespace Dal::AAD::Jit {
                 else
                     dec(r15);
                 jnz(fwdLoop, T_NEAR);
+                FlushSingleLoopResidentCarries(lb, bPlan, *cb);
                 xor_(eax, eax);
 
                 L(doneRet);
@@ -7196,6 +7400,7 @@ namespace Dal::AAD::Jit {
                     cb.directStepIn_ = CanUseDirectStepInputs(b, lb, graph);
                     cb.guards_ = lb.body_.guards_;
                     bodyPlans->emplace_back(lb.body_, &cb.guards_, compared.Body(b), true, forwardOnly_, fma_, FREG_COUNT);
+                    bodyPlans->back().PinLoopInputRegs(lb, 0U);
                     forwardSpills_ += bodyPlans->back().spills_;
                     cb.framePacks_ = lb.carries_ + (bodyPlans->back().count_ - lb.body_.Inputs());
                     cb.adjPacks_ = forwardOnly_ ? 0 : (lb.body_.Slots() + lb.carries_);
@@ -8220,6 +8425,7 @@ namespace Dal::AAD::Jit {
                                                 false);
                     if (!DualBodyMeetsBudget(lb, cb, bodyPlans[b], dualBodyPlans->back()))
                         return false;
+                    dualBodyPlans->back().PinLoopInputRegs(lb, 0U);
                     totalMath += CountDualMathStubs(lb.body_, dualBodyPlans->back());
                     cb.dualFramePacks_ = lb.carries_ + (dualBodyPlans->back().count_ - lb.body_.Inputs());
                     cb.dualAdjPacks_ = forwardOnly_ ? 0 : (lb.body_.Slots() + lb.carries_);

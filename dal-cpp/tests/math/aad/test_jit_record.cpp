@@ -3817,3 +3817,141 @@ TEST(JitRecordTest, TestRecordScopeRecordLoopMatchesAad) {
             ASSERT_NEAR(sp[kernel.primalPacks_ + i][l], ref.grad_[i], 1e-12) << l << ":" << i;
     }
 }
+
+TEST(JitRecordTest, TestLoopCarrySwapAliasingAndResidentInputsMatchAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t steps = 11; // Odd step count verifies carry swap order across single-pack, dual-pack, and forward-only loops.
+    Jit::Graph_ g{3, steps};
+    const auto rate = g.Input(0), a0 = g.Input(1), b0 = g.Input(2);
+
+    // Body has EXP to enable dual-pack loop codegen and swaps carries: next_a = b * exp(dt * rate + 0.05 * z), next_b = a (aliased carry!)
+    Jit::Graph_ bg{3, 2}; // inv: rate; carries: a, b; stepParam: dt; stepNormal: z
+    const auto bRate = bg.Input(0), bA = bg.Input(1), bB = bg.Input(2), bDt = bg.Input(3), bZ = bg.Input(4);
+    const auto nextA = bB * Jit::Exp(bDt * bRate + bg.Literal(0.05) * bZ);
+    bg.AddOutput(nextA.slot_);
+    bg.AddOutput(bA.slot_); // Directly references carry 0 while carry 0 is updated first!
+    const size_t bodyId = Jit::AddLoopBody(&g, {1U, 2U, 1U, 1U, std::move(bg), 0U});
+
+    std::vector<double> dts(steps);
+    for (size_t s = 0; s < steps; ++s)
+        dts[s] = 0.04 + 0.005 * static_cast<double>(s);
+    const auto outs = Jit::AddLoop(&g, {bodyId, steps, 0U, {rate.slot_}, {a0.slot_, b0.slot_}, dts, {}});
+    g.root_ = (outs[0] + 2.0 * outs[1]).slot_;
+
+    const auto full = Jit::Compile(g);
+    const auto fwd = Jit::CompileForward(g);
+    const auto k512 = Jit::Compile(g, Jit::Isa_::AVX512, false);
+    ASSERT_GT(k512.codeBytes_, 0U);
+
+    // Run 2 packs (8 lanes) through RunBatch and ForwardBatch to exercise dual-pack loop execution too.
+    std::vector<Jit::Pack_> spFull(full.workspacePacks_), spFwd(fwd.workspacePacks_);
+    const std::array<double, 3> x{0.05, 1.25, 0.85};
+    for (size_t i = 0; i < 3; ++i) {
+        spFull[i].fill(x[i]);
+        spFwd[i].fill(x[i]);
+    }
+    full.Prepare(spFull.data());
+    full.ClearAdjoints(spFull.data());
+    spFull[full.outputSeeds_[0]].fill(1.0);
+    fwd.Prepare(spFwd.data());
+
+    std::vector<Jit::Pack_> normals(2 * steps);
+    for (size_t p = 0; p < 2; ++p)
+        for (size_t s = 0; s < steps; ++s)
+            for (size_t l = 0; l < 4; ++l)
+                normals[p * steps + s][l] = 0.6 * std::cos(0.31 * static_cast<double>(s + 1) + 0.7 * static_cast<double>(p * 4 + l));
+
+    Jit::Pack_ accFull{};
+    accFull.fill(0.0);
+    ASSERT_EQ(full.RunBatch(spFull.data(), normals.data(), 2, &accFull), 0U);
+    std::vector<Jit::Pack_> fwdOut(2);
+    fwd.ForwardBatch(spFwd.data(), normals.data(), 2, fwdOut.data());
+
+    std::array<double, 3> refGrad{0.0, 0.0, 0.0};
+    double refSum = 0.0;
+    for (size_t p = 0; p < 2; ++p) {
+        for (size_t l = 0; l < 4; ++l) {
+            const auto ref = EvalWithAad({x[0], x[1], x[2]}, [&](const std::vector<AAD::Number_>& in) {
+                AAD::Number_ a = in[1], b = in[2];
+                for (size_t s = 0; s < steps; ++s) {
+                    const AAD::Number_ nextA = b * Dal::exp(dts[s] * in[0] + 0.05 * normals[p * steps + s][l]);
+                    const AAD::Number_ nextB = a;
+                    a = nextA;
+                    b = nextB;
+                }
+                return a + 2.0 * b;
+            });
+            ASSERT_NEAR(fwdOut[p][l], ref.value_, 1e-12) << p << ":" << l;
+            refSum += ref.value_;
+            for (size_t i = 0; i < 3; ++i)
+                refGrad[i] += ref.grad_[i];
+        }
+    }
+    const double jitSum = accFull[0] + accFull[1] + accFull[2] + accFull[3];
+    ASSERT_NEAR(jitSum, refSum, 1e-11);
+    for (size_t i = 0; i < 3; ++i) {
+        const auto& gPack = spFull[full.primalPacks_ + i];
+        const double jitG = gPack[0] + gPack[1] + gPack[2] + gPack[3];
+        ASSERT_NEAR(jitG, refGrad[i], 1e-11) << i;
+    }
+}
+
+TEST(JitRecordTest, TestLoopResidentCarriesWithAllGuardCategoriesMatchAad) {
+    if (!Jit::Available())
+        GTEST_SKIP();
+    constexpr size_t steps = 8;
+    Jit::Graph_ g{3, steps};
+    const auto rate = g.Input(0), s0 = g.Input(1), denom = g.Input(2);
+
+    Jit::Graph_ bg{3, 1}; // inv: rate, denom; carry: spot; stepNormal: z
+    const auto bRate = bg.Input(0), bDenom = bg.Input(1), bSpot = bg.Input(2), bZ = bg.Input(3);
+    const auto nextSpot = bSpot * Jit::Exp(bRate * bg.Literal(0.05) + bg.Literal(0.1) * bZ);
+    const auto deg = Jit::Min(bg.Literal(1.0), Jit::Max(bg.Literal(0.0), (nextSpot - bg.Literal(100.0)) / bDenom));
+    bg.guards_.spots_.push_back(nextSpot.slot_);
+    bg.guards_.denominators_.push_back(bDenom.slot_);
+    bg.guards_.degrees_.push_back(deg.slot_);
+    bg.AddOutput(nextSpot.slot_);
+    const size_t bodyId = Jit::AddLoopBody(&g, {2U, 1U, 0U, 1U, std::move(bg), 0U});
+
+    const auto outs = Jit::AddLoop(&g, {bodyId, steps, 0U, {rate.slot_, denom.slot_}, {s0.slot_}, {}, {}});
+    g.root_ = outs[0].slot_;
+    const auto kernel = Jit::Compile(g);
+
+    std::vector<Jit::Pack_> sp(kernel.workspacePacks_);
+    sp[0].fill(0.04);
+    sp[1].fill(100.0);
+    sp[2].fill(10.0);
+    kernel.Prepare(sp.data());
+    kernel.ClearAdjoints(sp.data());
+    sp[kernel.outputSeeds_[0]].fill(1.0);
+    std::vector<Jit::Pack_> normals(steps);
+    for (size_t s = 0; s < steps; ++s)
+        normals[s] = {0.1, -0.2, 0.3, -0.1};
+    Jit::Pack_ acc{};
+    acc.fill(0.0);
+    ASSERT_EQ(kernel.RunBatch(sp.data(), normals.data(), 1, &acc), 0U);
+    for (size_t l = 0; l < 4; ++l) {
+        const auto ref = EvalWithAad({0.04, 100.0, 10.0}, [&](const std::vector<AAD::Number_>& in) {
+            AAD::Number_ spot = in[1];
+            for (size_t s = 0; s < steps; ++s)
+                spot = spot * Dal::exp(in[0] * 0.05 + 0.1 * normals[s][l]);
+            return spot;
+        });
+        ASSERT_NEAR(acc[l], ref.value_, 1e-10) << l;
+        ASSERT_NEAR(sp[kernel.primalPacks_ + 1][l], ref.grad_[1], 1e-10) << l;
+    }
+
+    // Trigger denominator guard (denom == 0) -> must fail with non-zero status.
+    sp[2].fill(0.0);
+    kernel.Prepare(sp.data());
+    ASSERT_NE(kernel.RunBatch(sp.data(), normals.data(), 1, &acc), 0U);
+
+    // Trigger degree guard (tiny positive degree in (0, EPSILON) -> unresolved fuzzy boundary).
+    sp[1].fill(100.0);
+    sp[2].fill(1e20);
+    for (size_t s = 0; s < steps; ++s)
+        normals[s].fill(0.5);
+    kernel.Prepare(sp.data());
+    ASSERT_NE(kernel.RunBatch(sp.data(), normals.data(), 1, &acc), 0U);
+}
