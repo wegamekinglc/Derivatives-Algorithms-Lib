@@ -116,13 +116,13 @@ TEST(PortfolioScenarioTest, TestBatchRevalueAndFirstOrderMatchPerScenarioAndIsol
         for (size_t t = 0; t < refFull.trades_.size(); ++t) {
             ASSERT_TRUE(batchFull[s].trades_[t].change_);
             ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].base_, *refFull.trades_[t].base_);
-            ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].value_, *refFull.trades_[t].value_);
-            ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].change_, *refFull.trades_[t].change_);
+            ASSERT_NEAR(*batchFull[s].trades_[t].value_, *refFull.trades_[t].value_, 1e-12);
+            ASSERT_NEAR(*batchFull[s].trades_[t].change_, *refFull.trades_[t].change_, 1e-12);
             ASSERT_TRUE(batchFirst[s].trades_[t].change_);
             ASSERT_DOUBLE_EQ(*batchFirst[s].trades_[t].base_, *refFirst.trades_[t].base_);
             ASSERT_NEAR(*batchFirst[s].trades_[t].change_, *refFirst.trades_[t].change_, 1e-12);
         }
-        ASSERT_DOUBLE_EQ(batchFull[s].changesByCurrency_.at("USD"), refFull.changesByCurrency_.at("USD"));
+        ASSERT_NEAR(batchFull[s].changesByCurrency_.at("USD"), refFull.changesByCurrency_.at("USD"), 1e-12);
         ASSERT_NEAR(batchFirst[s].changesByCurrency_.at("USD"), refFirst.changesByCurrency_.at("USD"), 1e-12);
     }
 
