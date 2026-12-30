@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 
 #include <dal/platform/platform.hpp>
@@ -64,6 +65,17 @@ TEST(RandomTest, TestBridgePseudoSeekingMatchesSequentialPaths) {
             }
         }
     }
+}
+
+TEST(RandomTest, TestTwoStepBridgeReturnsOppositeIncrements) {
+    const BrownianBridgeTransform_ bridge(2);
+    Vector_<> increments;
+    bridge.Apply({0., 1.}, &increments);
+
+    const double midpoint = 1. / std::sqrt(2.);
+    ASSERT_EQ(increments.size(), 2U);
+    ASSERT_DOUBLE_EQ(increments[0], midpoint);
+    ASSERT_DOUBLE_EQ(increments[1], -midpoint);
 }
 
 TEST(RandomTest, TestBrownBridgeFillNormal) {
