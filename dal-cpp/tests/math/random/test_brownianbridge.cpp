@@ -236,7 +236,7 @@ namespace {
 
 TEST(RandomTest, TestBridgeBatchedNormalPacksMatchScalarDraws) {
     for (const bool precise : {false, true}) {
-        for (const size_t nSteps : {size_t{1}, size_t{4}, size_t{12}}) {
+        for (const size_t nSteps : {size_t{1}, size_t{4}, size_t{10}, size_t{12}}) {
             for (const size_t nPacks : {size_t{1}, size_t{4}}) {
                 ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(true, false, precise, nSteps, 1, nPacks));
                 ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(true, true, precise, nSteps, 2, nPacks));
