@@ -156,10 +156,26 @@ namespace Dal::Script {
 
             enum class VecReduceMode_ : std::uint8_t { NONE, SUM, MIN, MAX };
 
+            struct CondVecAcc_ {
+                bool active_ = false;
+                bool hasSum_ = false;
+                bool hasAvg_ = false;
+                bool hasMin_ = false;
+                bool hasMax_ = false;
+                bool knownNonEmpty_ = false;
+                Scalar_ sum_{nullptr, NO_OPERAND};
+                Scalar_ count_{nullptr, NO_OPERAND};
+                Scalar_ minVal_{nullptr, NO_OPERAND};
+                Scalar_ maxVal_{nullptr, NO_OPERAND};
+
+                [[nodiscard]] bool NeedCount() const { return hasAvg_ || ((hasMin_ || hasMax_) && !knownNonEmpty_); }
+            };
+
             struct State_ {
                 Values_ vars_, stack_, boolStack_, vecAcc_;
                 std::vector<size_t> vecCount_;
                 std::vector<Values_> vectors_;
+                std::vector<CondVecAcc_> condVecs_;
                 Scalar_ Pop() {
                     Admit(!stack_.empty(), "Missing script operand");
                     const auto value = stack_.back();
@@ -467,7 +483,10 @@ namespace Dal::Script {
                     }
                 };
 
-                void BuildEquity(const Vector_<>& times, const CorrelatedBSModelData_* correlated, Scalar_ rate) {
+                void BuildEquity(const Vector_<>& times,
+                                 const Vector_<AAD::SampleDef_>* defLine,
+                                 const CorrelatedBSModelData_* correlated,
+                                 Scalar_ rate) {
                     const bool single = correlated == nullptr;
                     const size_t assets = single ? 1U : correlated->indices_.size();
                     auto values = EquityInputs(assets, single, rate);
@@ -475,7 +494,8 @@ namespace Dal::Script {
                     EquityTimeGrid_ grid(this, times);
                     double previous = 0.0;
                     size_t random = graph_.active_;
-                    for (double t : times) {
+                    for (size_t idx = 0; idx < times.size(); ++idx) {
+                        const double t = times[idx];
                         const double dt = t - previous;
                         Admit(ValidTime(t, dt), "Unsupported JIT timeline");
                         Scalar_ dtVal = grid.one_, sqrtDtVal = grid.one_;
@@ -487,6 +507,13 @@ namespace Dal::Script {
                             for (size_t k = 0; k < assets; ++k)
                                 z.push_back(graph_.Input(random++));
                             AdvanceEquityStepScalar(dtVal, sqrtDtVal, single, lower, z, &values, &sample);
+                        }
+                        if (defLine && idx < defLine->size()) {
+                            for (const double mat : (*defLine)[idx].discountMats_) {
+                                const Scalar_ df = AAD::Jit::Exp((-rate) * AddPassiveParam(mat - t));
+                                graph_.guards_.denominators_.push_back(df.slot_);
+                                sample.discounts_.push_back(df);
+                            }
                         }
                         samples_.push_back(std::move(sample));
                         previous = t;
@@ -500,14 +527,17 @@ namespace Dal::Script {
                     return correlated && correlated->indices_.size() >= 2 && typeid(model) == typeid(AAD::CorrelatedBlackScholes_<double>);
                 }
 
-                void
-                BuildEquityPath(const AADBatchSettings_& settings, const AAD::Model_<double>& model, const ModelData_* data, const Vector_<>& times) {
+                void BuildEquityPath(const AADBatchSettings_& settings,
+                                     const AAD::Model_<double>& model,
+                                     const ModelData_* data,
+                                     const Vector_<>& times,
+                                     const Vector_<AAD::SampleDef_>* defLine) {
                     const auto* correlated = data ? dynamic_cast<const CorrelatedBSModelData_*>(data) : nullptr;
                     const bool single = typeid(model) == typeid(AAD::BlackScholes_<double>);
                     Admit(single || SupportedCorrelated(model, correlated), "Unsupported JIT model");
                     const size_t assets = single ? 1U : correlated->indices_.size();
                     Admit(settings.nParams_ == 3 * assets + 1 && graph_.Inputs() <= MAX_SLOTS && times.size() <= 512, "Unsupported JIT dimensions");
-                    BuildEquity(times, single ? nullptr : correlated, graph_.Input(single ? 2 : 3 * assets));
+                    BuildEquity(times, defLine, single ? nullptr : correlated, graph_.Input(single ? 2 : 3 * assets));
                 }
 
                 template <class T_> static std::unique_ptr<AAD::HybridModel_<T_>> MakeHybrid(const HybridModelData_& data) {
@@ -704,7 +734,7 @@ namespace Dal::Script {
                         Admit(prepared != nullptr, "Unprepared GSR-SLV JIT");
                         BuildGsrSlv(*prepared, settings, model, *slv, constValues);
                     } else
-                        BuildEquityPath(settings, model, data, times);
+                        BuildEquityPath(settings, model, data, times, prepared ? &prepared->DefLine() : defLine);
                 }
 
                 Path_(const PreparedScript_& prepared,
@@ -738,6 +768,7 @@ namespace Dal::Script {
                 bool secondOrder_ = false;
                 using BranchKey_ = std::tuple<Op_, size_t, size_t, size_t>;
                 std::optional<std::map<BranchKey_, Scalar_>> branchValues_ = std::nullopt;
+                Scalar_ exerciseCond_{nullptr, NO_OPERAND};
 
                 Scalar_ SampleObservation(size_t sampleId, size_t outputId) const {
                     const auto& sample = sampleId == sampleId_ ? sample_ : path_->samples_.at(sampleId);
@@ -829,6 +860,21 @@ namespace Dal::Script {
                     for (size_t v = 0; v < yes.vectors_.size(); ++v) {
                         Admit(yes.vectors_[v].size() == state->vectors_[v].size(), "Conditional JIT vector append");
                         MergeHardBranchValues(cond, yes.vectors_[v], prefixSizes[v], &state->vectors_[v]);
+                    }
+                    for (size_t v = 0; v < state->condVecs_.size(); ++v) {
+                        auto& no = state->condVecs_[v];
+                        const auto& yv = yes.condVecs_[v];
+                        if (!no.active_)
+                            continue;
+                        if (no.hasSum_ && yv.sum_.slot_ != no.sum_.slot_)
+                            no.sum_ = BranchValue(Op_::SELECT, cond, yv.sum_, no.sum_);
+                        if (no.hasMin_ && yv.minVal_.slot_ != no.minVal_.slot_)
+                            no.minVal_ = BranchValue(Op_::SELECT, cond, yv.minVal_, no.minVal_);
+                        if (no.hasMax_ && yv.maxVal_.slot_ != no.maxVal_.slot_)
+                            no.maxVal_ = BranchValue(Op_::SELECT, cond, yv.maxVal_, no.maxVal_);
+                        if (yv.count_.slot_ != no.count_.slot_)
+                            no.count_ = BranchValue(Op_::SELECT, cond, yv.count_, no.count_);
+                        no.knownNonEmpty_ = yv.knownNonEmpty_ && no.knownNonEmpty_;
                     }
                     MergeHardBranchValues(cond, yes.vars_, 0, &state->vars_);
                     return end;
@@ -1005,7 +1051,14 @@ namespace Dal::Script {
                     if (DelayedPay(op, cursor, state))
                         return true;
                     if (op == LsmcExercise || op == LsmcFuzzyExercise) {
-                        Admit(exercise_ && cursor->Next() == 0, "Conditional exercise");
+                        Admit(exercise_, "Unexpected LSMC exercise");
+                        const int hasCond = cursor->Next();
+                        if (hasCond != 0) {
+                            Admit(!secondOrder_, "Conditional second-order exercise");
+                            exerciseCond_ = op == LsmcExercise ? Select(state->PopBool(), one_, zero_) : state->Pop();
+                        } else {
+                            exerciseCond_ = one_;
+                        }
                         intrinsic_ = state->Pop();
                         CaptureRegressionFeatures(*state);
                         return true;
@@ -1188,6 +1241,12 @@ namespace Dal::Script {
                     case FuzzyNot:
                         stack.back() = one_ - stack.back();
                         return true;
+                    case FuzzyTrue:
+                        stack.push_back(one_);
+                        return true;
+                    case FuzzyFalse:
+                        stack.push_back(zero_);
+                        return true;
                     default:
                         return false;
                     }
@@ -1212,6 +1271,12 @@ namespace Dal::Script {
                 }
 
                 void Combine(int op, State_* state) {
+                    if (op == FuzzyOr) {
+                        const auto b = state->Pop();
+                        auto& a = state->stack_.back();
+                        a = a + b - a * b;
+                        return;
+                    }
                     const auto kind = op == Pow ? Op_::POW : BinaryOp(op);
                     const auto b = state->Pop();
                     if (kind == Op_::DIV)
@@ -1286,12 +1351,38 @@ namespace Dal::Script {
                     return state.vecAcc_[idx];
                 }
 
+                void AppendCondVector(size_t idx, Scalar_ value, State_* state) const {
+                    auto& acc = state->condVecs_[idx];
+                    if (acc.hasSum_)
+                        acc.sum_ = acc.sum_ + value;
+                    if (acc.hasMin_)
+                        acc.minVal_ = acc.knownNonEmpty_ ? Min(acc.minVal_, value) : Select(CmpGt(acc.count_, zero_), Min(acc.minVal_, value), value);
+                    if (acc.hasMax_)
+                        acc.maxVal_ = acc.knownNonEmpty_ ? Max(acc.maxVal_, value) : Select(CmpGt(acc.count_, zero_), Max(acc.maxVal_, value), value);
+                    if (acc.hasAvg_ || acc.hasMin_ || acc.hasMax_)
+                        acc.count_ = acc.count_ + one_;
+                    acc.knownNonEmpty_ = true;
+                }
+
+                Scalar_ ReduceCondVector(size_t idx, NodeVectorReduce_::Kind_ kind, const State_& state) const {
+                    const auto& acc = state.condVecs_[idx];
+                    if (kind == NodeVectorReduce_::Kind_::Sum)
+                        return acc.sum_;
+                    if (!acc.knownNonEmpty_)
+                        path_->graph_.guards_.denominators_.push_back(acc.count_.slot_);
+                    if (kind == NodeVectorReduce_::Kind_::Average)
+                        return acc.sum_ / acc.count_;
+                    return kind == NodeVectorReduce_::Kind_::Minimum ? acc.minVal_ : acc.maxVal_;
+                }
+
                 bool VectorOperation(int op, Cursor_* cursor, State_* state) {
                     auto& stack = state->stack_;
                     if (op == VectorAppend) {
                         const size_t idx = static_cast<size_t>(cursor->Next());
                         const auto val = state->Pop();
-                        if (vecModes_ && (*vecModes_)[idx] != VecReduceMode_::NONE)
+                        if (idx < state->condVecs_.size() && state->condVecs_[idx].active_)
+                            AppendCondVector(idx, val, state);
+                        else if (vecModes_ && (*vecModes_)[idx] != VecReduceMode_::NONE)
                             AppendScalarVector(idx, val, state);
                         else
                             state->vectors_.at(idx).push_back(val);
@@ -1301,7 +1392,9 @@ namespace Dal::Script {
                         const size_t idx = static_cast<size_t>(cursor->Next());
                         const auto kind = static_cast<NodeVectorReduce_::Kind_>(cursor->Next());
                         cursor->pc_ += 3;
-                        if (vecModes_ && (*vecModes_)[idx] != VecReduceMode_::NONE)
+                        if (idx < state->condVecs_.size() && state->condVecs_[idx].active_)
+                            stack.push_back(ReduceCondVector(idx, kind, *state));
+                        else if (vecModes_ && (*vecModes_)[idx] != VecReduceMode_::NONE)
                             stack.push_back(ReduceScalarVector(idx, kind, *state));
                         else
                             stack.push_back(ReduceVector(kind, state->vectors_.at(idx)));
@@ -1410,20 +1503,24 @@ namespace Dal::Script {
                 return t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
             }
 
-            Scalar_ Blend(const Values_& features, Scalar_ h, Scalar_ hold, const ExerciseRegression_& fit, double width, bool secondOrder) {
+            Scalar_
+            Blend(const Values_& features, Scalar_ h, Scalar_ hold, Scalar_ cond, const ExerciseRegression_& fit, double width, bool secondOrder) {
                 Admit(width > 0.0, "Invalid JIT exercise width");
                 auto& g = *h.graph_;
                 const auto zero = g.Literal(0.0), one = g.Literal(1.0);
                 const auto continuation = EvaluateContinuation(features, fit, zero, one);
-                const auto d = secondOrder ? C2ExerciseRampJit(h, 0.0, 1.0 / width, zero, one) *
-                                                 C2ExerciseRampJit(h - continuation, -0.5 * width, 1.0 / width, zero, one)
-                                           : Min(Max((h - continuation + 0.5 * width) / width, zero), one) * Min(Max(h / width, zero), one);
+                auto d = secondOrder ? C2ExerciseRampJit(h, 0.0, 1.0 / width, zero, one) *
+                                           C2ExerciseRampJit(h - continuation, -0.5 * width, 1.0 / width, zero, one)
+                                     : Min(Max((h - continuation + 0.5 * width) / width, zero), one) * Min(Max(h / width, zero), one);
+                if (cond.slot_ != NO_OPERAND && cond.slot_ != one.slot_)
+                    d = d * cond;
                 return d * h + (one - d) * hold;
             }
 
             Scalar_ ExerciseValue(const JitExercise_& exercise,
                                   const Values_& pays,
                                   const Values_& intrinsics,
+                                  const Values_& conds,
                                   const std::vector<Values_>& features,
                                   const Values_& numeraires,
                                   Scalar_ zero,
@@ -1435,9 +1532,118 @@ namespace Dal::Script {
                     value = value + pays[i];
                     const size_t day = exercise.eventToExercise_[i];
                     if (day != NO_OPERAND)
-                        value = Blend(features[i], intrinsics[i], value, exercise.fits_[day], exercise.widths_[day], secondOrder);
+                        value = Blend(features[i], intrinsics[i], value, conds[i], exercise.fits_[day], exercise.widths_[day], secondOrder);
                 }
                 return value / numeraires.front();
+            }
+
+            size_t FixedOperandCount(int op);
+
+            void InitConditionalVectors(const ScriptProduct_& product,
+                                        const ScriptCompiled_& program,
+                                        Scalar_ zero,
+                                        Scalar_ one,
+                                        State_* state) {
+                const size_t nVec = product.VectorValues().size();
+                if (nVec == 0)
+                    return;
+                std::vector<CondVecAcc_> accs(nVec);
+                std::vector<bool> disallowed(nVec, false), hasCondAppend(nVec, false);
+                const auto scan = [&](const Vector_<int>& ops) {
+                    size_t pc = 0;
+                    std::vector<size_t> ifEnds;
+                    while (pc < ops.size()) {
+                        while (!ifEnds.empty() && ifEnds.back() <= pc)
+                            ifEnds.pop_back();
+                        const int op = ops[pc++];
+                        if (op == VectorRead || op == VectorAssign) {
+                            if (pc < ops.size() && static_cast<size_t>(ops[pc]) < nVec)
+                                disallowed[static_cast<size_t>(ops[pc])] = true;
+                            pc += op == VectorRead ? 5U : 5U;
+                            continue;
+                        }
+                        if (op == If || op == IfElse) {
+                            const size_t n = op == If ? 1U : 2U;
+                            if (pc + n > ops.size())
+                                return false;
+                            ifEnds.push_back(static_cast<size_t>(ops[pc + n - 1]));
+                            pc += n;
+                            continue;
+                        }
+                        if (op == VectorAppend) {
+                            if (pc >= ops.size())
+                                return false;
+                            const size_t idx = static_cast<size_t>(ops[pc++]);
+                            if (!ifEnds.empty() && idx < nVec)
+                                hasCondAppend[idx] = true;
+                            continue;
+                        }
+                        if (op == VectorReduce) {
+                            if (pc + 5 > ops.size())
+                                return false;
+                            const size_t idx = static_cast<size_t>(ops[pc]);
+                            const auto kind = static_cast<NodeVectorReduce_::Kind_>(ops[pc + 1]);
+                            if (idx < nVec) {
+                                if (kind == NodeVectorReduce_::Kind_::Sum)
+                                    accs[idx].hasSum_ = true;
+                                else if (kind == NodeVectorReduce_::Kind_::Average)
+                                    accs[idx].hasSum_ = accs[idx].hasAvg_ = true;
+                                else if (kind == NodeVectorReduce_::Kind_::Minimum)
+                                    accs[idx].hasMin_ = true;
+                                else if (kind == NodeVectorReduce_::Kind_::Maximum)
+                                    accs[idx].hasMax_ = true;
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        if (op == FuzzyIf) {
+                            if (pc + 4 > ops.size())
+                                return false;
+                            const size_t nAff = static_cast<size_t>(ops[pc + 2]);
+                            if (pc + 4 + nAff > ops.size())
+                                return false;
+                            const size_t nV = static_cast<size_t>(ops[pc + 3 + nAff]);
+                            for (size_t k = 0; k < nV && pc + 4 + nAff + k < ops.size(); ++k)
+                                if (static_cast<size_t>(ops[pc + 4 + nAff + k]) < nVec)
+                                    disallowed[static_cast<size_t>(ops[pc + 4 + nAff + k])] = true;
+                            pc += 4 + nAff + nV;
+                            continue;
+                        }
+                        pc += FixedOperandCount(op);
+                        if (pc > ops.size())
+                            return false;
+                    }
+                    return true;
+                };
+                for (const auto& ops : program.NodeStreams())
+                    if (!scan(ops))
+                        return;
+                bool any = false;
+                for (size_t v = 0; v < nVec; ++v) {
+                    if (disallowed[v] || !hasCondAppend[v])
+                        continue;
+                    if (!accs[v].hasSum_ && !accs[v].hasAvg_ && !accs[v].hasMin_ && !accs[v].hasMax_)
+                        continue;
+                    accs[v].active_ = true;
+                    accs[v].sum_ = zero;
+                    accs[v].count_ = zero;
+                    accs[v].minVal_ = zero;
+                    accs[v].maxVal_ = zero;
+                    for (const auto& elem : state->vectors_[v]) {
+                        if (accs[v].hasSum_)
+                            accs[v].sum_ = accs[v].sum_ + elem;
+                        if (accs[v].hasMin_)
+                            accs[v].minVal_ = accs[v].knownNonEmpty_ ? Min(accs[v].minVal_, elem) : elem;
+                        if (accs[v].hasMax_)
+                            accs[v].maxVal_ = accs[v].knownNonEmpty_ ? Max(accs[v].maxVal_, elem) : elem;
+                        accs[v].count_ = accs[v].count_ + one;
+                        accs[v].knownNonEmpty_ = true;
+                    }
+                    state->vectors_[v].clear();
+                    any = true;
+                }
+                if (any)
+                    state->condVecs_ = std::move(accs);
             }
 
             State_ InitialEventState(const ScriptProduct_& product,
@@ -1479,11 +1685,13 @@ namespace Dal::Script {
                         std::optional<size_t> firstConstant = std::nullopt) {
                 auto& graph = path->graph_;
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
-                Values_ pays, intrinsics, numeraires;
+                Values_ pays, intrinsics, conds, numeraires;
                 std::vector<Values_> features;
                 const auto* pair = data ? dynamic_cast<const CorrelatedBSModelData_*>(data) : nullptr;
                 const size_t constBase = firstConstant.value_or(graph.active_ - settings.nConstVars_);
                 auto state = InitialEventState(product, prepared, settings, path, constBase, zero, one);
+                if (!exercise && !secondOrder && (!prepared || !prepared->Simulation().enableAad_))
+                    InitConditionalVectors(product, program, zero, one, &state);
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = prepared ? prepared->Plan().EventToSample()[i] : i;
                     const auto& sample = path->samples_.at(sampleId);
@@ -1494,6 +1702,7 @@ namespace Dal::Script {
                     if (exercise) {
                         pays.push_back(event.payment_);
                         intrinsics.push_back(event.intrinsic_);
+                        conds.push_back(event.exerciseCond_);
                         features.push_back(std::move(event.features_));
                         numeraires.push_back(sample.numeraire_);
                     }
@@ -1502,7 +1711,7 @@ namespace Dal::Script {
                     graph.root_ = state.vars_.at(settings.payoffIndex_).slot_;
                     return;
                 }
-                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, features, numeraires, zero, secondOrder).slot_;
+                graph.root_ = ExerciseValue(*exercise, pays, intrinsics, conds, features, numeraires, zero, secondOrder).slot_;
             }
 
             constexpr size_t MAX_TLS_BUFFER_BYTES = 4U * 1024U * 1024U;
@@ -1750,6 +1959,7 @@ namespace Dal::Script {
                 const auto& graph = path.graph_;
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const ChunkPlan_ chunks(settings.nPaths_);
+                const auto loopStepParams = CollectLoopStepParams(graph);
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, stream.scrambleKey_, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
@@ -1763,6 +1973,7 @@ namespace Dal::Script {
                     for (size_t i = 0; i < graph.active_; ++i)
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.BindLoopStepParams(tls.space_.data(), loopStepParams);
                     kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, AADBatchValues_* values, std::unique_ptr<Random_> positioned) {
                         std::fill(tls.risks_.begin(), tls.risks_.end(), 0.0);
@@ -1858,7 +2069,7 @@ namespace Dal::Script {
                 Admit(prepared != nullptr, "Raw script collector order");
                 Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
                 if (exercise)
-                    Admit(product.PastEvents().empty() && SupportsExercise(*prepared), "Unsupported LSMC policy");
+                    Admit(SupportsExercise(*prepared), "Unsupported LSMC policy");
             }
 
             constexpr size_t MIN_LOOP_RUN = 16;
@@ -2504,6 +2715,11 @@ namespace Dal::Script {
                         z.push_back(g.Input(g.active_ + (*normalIdx)++));
                     path->AdvanceEquityStep(dt, ctx.single_, ctx.lower_, z, equity, &sample);
                 }
+                for (const double mat : ctx.prepared_->DefLine()[i].discountMats_) {
+                    const Scalar_ df = AAD::Jit::Exp((-ctx.rate_) * path->AddPassiveParam(mat - t));
+                    g.guards_.denominators_.push_back(df.slot_);
+                    sample.discounts_.push_back(df);
+                }
                 EventProgram_ ev{ctx.prepared_,
                                  ctx.pair_,
                                  ctx.settings_,
@@ -2626,7 +2842,10 @@ namespace Dal::Script {
             }
 
             State_ InitEquityLoopState(const ScriptProduct_& product,
+                                       const PreparedScript_& prepared,
+                                       const AADBatchSettings_& settings,
                                        const std::vector<VecReduceMode_>& vecModes,
+                                       size_t constBase,
                                        Path_* path,
                                        std::vector<size_t>* scalarVecIds) {
                 bool hasRawVec = false;
@@ -2637,13 +2856,26 @@ namespace Dal::Script {
                         hasRawVec = true;
                 }
                 const auto zero = path->graph_.Literal(0.0);
-                State_ state;
-                for (const auto value : product.VarValues())
-                    state.vars_.push_back(path->PassiveLiteral(value));
+                const auto one = path->graph_.Literal(1.0);
+                State_ state = InitialEventState(product, &prepared, settings, path, constBase, zero, one);
                 state.vecAcc_.assign(vecModes.size(), zero);
                 state.vecCount_.assign(vecModes.size(), 0);
-                if (hasRawVec)
-                    state.vectors_.resize(vecModes.size());
+                for (const size_t v : *scalarVecIds) {
+                    for (const auto& elem : state.vectors_[v]) {
+                        if (vecModes[v] == VecReduceMode_::SUM)
+                            state.vecAcc_[v] = state.vecAcc_[v] + elem;
+                        else if (state.vecCount_[v] == 0)
+                            state.vecAcc_[v] = elem;
+                        else if (vecModes[v] == VecReduceMode_::MIN)
+                            state.vecAcc_[v] = Min(state.vecAcc_[v], elem);
+                        else
+                            state.vecAcc_[v] = Max(state.vecAcc_[v], elem);
+                        ++state.vecCount_[v];
+                    }
+                    state.vectors_[v].clear();
+                }
+                if (!hasRawVec)
+                    state.vectors_.clear();
                 return state;
             }
 
@@ -2715,9 +2947,10 @@ namespace Dal::Script {
                 auto equity = path.EquityInputs(assets, single, rate);
                 const Matrix_<> lower = single ? Matrix_<>() : Path_::FactorCorrelations(correlated->correlations_);
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
+                const size_t constBase = path.graph_.active_ - settings.nConstVars_;
+                auto state = InitEquityLoopState(product, prepared, settings, vecModes, constBase, &path, &scalarVecIds);
                 const EquityLoopCtx_ ctx{&prepared,    correlated, &program, settings, vecModes,
-                                         scalarVecIds, lower,      single,   assets,   path.graph_.active_ - settings.nConstVars_,
+                                         scalarVecIds, lower,      single,   assets,   constBase,
                                          rate,         secondOrder, forwardConsts};
                 LowerEquityLoopSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &equity, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
@@ -3385,9 +3618,10 @@ namespace Dal::Script {
                 PrecomputeLocalVolLogDfCarries(&path.graph_, *spec, div, &logDfs, &stepCarries);
                 Scalar_ logSpot = AAD::Jit::Log(spot);
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
+                const size_t constBase = path.graph_.active_ - settings.nConstVars_;
+                auto state = InitEquityLoopState(product, prepared, settings, vecModes, constBase, &path, &scalarVecIds);
                 const LocalVolLoopCtx_ ctx{&prepared,    &program, settings, vecModes, scalarVecIds, *spec, outerTableId,
-                                           path.graph_.active_ - settings.nConstVars_, spot, rate, carryRate, std::move(logDfs),
+                                           constBase, spot, rate, carryRate, std::move(logDfs),
                                            std::move(stepCarries), secondOrder};
                 LowerLocalVolSequence(infos, CountTemplateOccurrences(program, infos), ctx, &path, &logSpot, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
@@ -3915,8 +4149,8 @@ namespace Dal::Script {
                 PrepareLoopSamples(infos, &path);
                 Values_ modelState(model.NumFactors() + 1, path.graph_.Literal(0.0));
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const size_t constBase = secondOrder ? settings.nParams_ : coeffs.size();
+                auto state = InitEquityLoopState(product, prepared, settings, vecModes, constBase, &path, &scalarVecIds);
                 const GsrLoopCtx_ ctx{&prepared, &model,    &program, settings, coeffs, vecModes, scalarVecIds, sigs, model.NumFactors(),
                                       constBase, secondOrder ? &coeffSlots : nullptr, secondOrder};
                 LowerGsrLoopSequence(infos, ctx, &path, &modelState, &state);
@@ -4571,8 +4805,8 @@ namespace Dal::Script {
                 modelState[meta.nFactors_ + meta.symYCount_] = one;
                 modelState[meta.nFactors_ + meta.symYCount_ + 1] = one;
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const size_t constBase = secondOrder ? settings.nParams_ : path.directInputs_.size();
+                auto state = InitEquityLoopState(product, prepared, settings, vecModes, constBase, &path, &scalarVecIds);
                 const GsrSlvLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLevTid, constBase, secondOrder};
                 LowerGsrSlvLoopSequence(infos, ctx, &path, &modelState, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
@@ -5568,8 +5802,8 @@ namespace Dal::Script {
                 const auto outerLvTids = RegisterHybridLvTables(&path.graph_, meta);
                 auto modelState = InitHybridModelState(&path.graph_, meta);
                 std::vector<size_t> scalarVecIds;
-                auto state = InitEquityLoopState(product, vecModes, &path, &scalarVecIds);
                 const size_t constBase = secondOrder ? settings.nParams_ : path.directInputs_.size();
+                auto state = InitEquityLoopState(product, prepared, settings, vecModes, constBase, &path, &scalarVecIds);
                 const GeneralHybridLoopCtx_ ctx{&prepared, &program, settings, vecModes, scalarVecIds, meta, outerLvTids, constBase, secondOrder};
                 LowerGeneralHybridSequence(infos, ctx, &path, &modelState, &state);
                 path.graph_.root_ = state.vars_.at(settings.payoffIndex_).slot_;
@@ -5586,8 +5820,6 @@ namespace Dal::Script {
                                                     const Vector_<>& inputs,
                                                     bool secondOrder = false,
                                                     const Vector_<>* forwardConsts = nullptr) {
-                if (!product.PastEvents().empty())
-                    return std::nullopt;
                 if (rates)
                     return TryBuildGsrLoopPath(product, prepared, *rates, data, program, settings, inputs, secondOrder);
                 if (auto looped = TryBuildEquityLoopPath(product, prepared, model, data, program, settings, secondOrder, forwardConsts))
@@ -5667,10 +5899,10 @@ namespace Dal::Script {
                 bool Finish(bool success) { return success ? Publish(true) : Fallback("JIT runtime guard"); }
             };
 
-            Kernel_ CompileScriptPath(const Graph_& graph, const PreparedScript_* prepared, size_t paths, bool forwardOnly) {
+            Kernel_ CompileScriptPath(const Graph_& graph, const PreparedScript_* prepared, size_t paths, EntryProfile_ profile) {
                 if (prepared && prepared->Simulation().adaptiveJit_)
-                    return AAD::Jit::CompileAdaptive(graph, paths, forwardOnly);
-                return forwardOnly ? AAD::Jit::CompileForwardWide(graph) : AAD::Jit::CompileWide(graph);
+                    return AAD::Jit::CompileAdaptive(graph, paths, profile);
+                return AAD::Jit::CompileWide(graph, profile);
             }
             void EvaluateExerciseReplicates(const Path_& path,
                                             const Kernel_& code,
@@ -5723,12 +5955,13 @@ namespace Dal::Script {
                 }
                 auto& path = *looped;
                 path.graph_.checkpoint_ = prepared->Simulation().jitCheckpoint_ && !path.graph_.loopCalls_.empty();
+                path.graph_.runtimeStepParams_ = !path.graph_.loopCalls_.empty();
                 const bool direct = path.pullback_ != PullbackKind_::NONE;
                 if (direct)
                     inputs = std::move(path.directInputs_);
                 const auto& graph = path.graph_;
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
-                const auto code = CompileScriptPath(graph, prepared, settings.nPaths_, false);
+                const auto code = CompileScriptPath(graph, prepared, settings.nPaths_, EntryProfile_::AAD_BATCH);
                 const size_t packBytes = code.lanes_ * sizeof(double);
                 const auto bytes =
                     (code.workspacePacks_ + MaxTilePacks(graph.normals_) * graph.normals_) * packBytes + graph.active_ * sizeof(double);
@@ -5782,7 +6015,6 @@ namespace Dal::Script {
                 Admit(JitAvailable() && ResolveSweep(false, 1), "Native JIT unavailable");
                 Admit(program != nullptr && settings.nPaths_ > 0 && !cols.empty(), "Unsupported second-order JIT");
                 Admit(!AAD::ProfilingActive() && !AAD::HasCallerRecording() && !AAD::Tape()->multi_, "Native recording context");
-                Admit(settings.rsg_ != "irn" && product.PastEvents().empty(), "Unsupported second-order JIT");
                 if (!exercise) {
                     Admit(!product.ContainsExercise(), "Unsupported second-order JIT");
                     return;
@@ -5837,6 +6069,7 @@ namespace Dal::Script {
                                      bool includePrimal,
                                      const PathBatch_& batch,
                                      Random_* random,
+                                     bool positioned,
                                      Vector_<>* draws,
                                      PackT_* space,
                                      PackT_* normalsBuf,
@@ -5846,7 +6079,7 @@ namespace Dal::Script {
                 double total = 0.0;
                 std::fill(out->risks_.begin(), out->risks_.end(), 0.0);
                 std::fill(out->secondOrderRisks_.begin(), out->secondOrderRisks_.end(), 0.0);
-                if (random)
+                if (random && !positioned)
                     random->SkipNormalTo(axes.stream_.offset_ + batch.firstPath_);
                 const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
@@ -5907,13 +6140,17 @@ namespace Dal::Script {
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), passiveValues);
                     kernel.Prepare(tls.space_.data());
-                    run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_>) {
-                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, axes, includePrimal, batch, random.get(),
+                    run([&](const PathBatch_& batch, SecondOrderChunk_* values, std::unique_ptr<Random_> positioned) {
+                        const bool hasPos = positioned != nullptr;
+                        if (hasPos)
+                            random = std::move(positioned);
+                        RunSecondOrderBatch(graph.active_, graph.normals_, maxTilePacks, kernel, axes, includePrimal, batch, random.get(), hasPos,
                                             &tls.draws_, tls.space_.data(), tls.normalsBuf_.data(), &tls.pack4Buf_, values);
                         NormalizeSecondOrderChunk(invPaths, includePrimal, values);
                     });
                 };
-                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](const SecondOrderChunk_& partial) {
+                auto positioner = axes.stream_.offset_ == 0 ? IrnPositioner(settings, model) : nullptr;
+                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, std::move(positioner), worker, [&](const SecondOrderChunk_& partial) {
                     if (includePrimal) {
                         result->aggregated_ += partial.aggregated_;
                         for (size_t i = 0; i < graph.active_; ++i)
@@ -6079,10 +6316,19 @@ namespace Dal::Script {
             void CheckTrainingRequest(const JitLsmcTrainingRequest_& req) {
                 Admit(JitAvailable(), "Native JIT unavailable");
                 Admit(req.compiled_ != nullptr, "Tree evaluation");
-                Admit(!req.anyConditional_, "Conditional LSMC exercise");
-                Admit(req.prepared_.Product().PastEvents().empty(), "Historical LSMC training");
+                Admit(!req.anyConditional_ || req.condByDay_ != nullptr, "Missing LSMC condition storage");
                 Admit(req.prepared_.Simulation().rsg_ != "irn", "Unsupported JIT RNG");
                 Admit(req.exerciseDayCount_ > 0, "No LSMC exercise days");
+            }
+
+            std::vector<size_t> CollectConditionalDays(const JitLsmcTrainingRequest_& req) {
+                std::vector<size_t> days;
+                if (!req.anyConditional_ || !req.condByDay_)
+                    return days;
+                for (size_t d = 0; d < req.condByDay_->size(); ++d)
+                    if (!(*req.condByDay_)[d].empty())
+                        days.push_back(d);
+                return days;
             }
 
             void AppendGraphOutputs(Graph_* graph, const Values_& values) {
@@ -6111,16 +6357,14 @@ namespace Dal::Script {
                 const auto& program = *req.compiled_;
                 const size_t nFeatures = req.prepared_.Plan().RegressionFeatureCount();
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
-                State_ state;
-                for (const auto value : product.VarValues())
-                    state.vars_.push_back(graph.Literal(value));
-                state.vectors_.resize(product.VectorValues().size());
+                const size_t constBase = graph.active_ - settings.nConstVars_;
+                auto state = InitialEventState(product, &req.prepared_, settings, path, constBase, zero, one);
                 Values_ pays(req.paysEventIds_.size(), zero);
                 Values_ xs(req.exerciseDayCount_ * nFeatures, zero);
                 Values_ hs(req.exerciseDayCount_, zero);
+                Values_ conds(req.exerciseDayCount_, one);
                 Values_ numeraires;
                 const auto* correlated = req.modelData_ ? dynamic_cast<const CorrelatedBSModelData_*>(req.modelData_) : nullptr;
-                const size_t constBase = graph.active_ - settings.nConstVars_;
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = req.prepared_.Plan().EventToSample()[i];
                     const auto& sample = path->samples_.at(sampleId);
@@ -6130,14 +6374,18 @@ namespace Dal::Script {
                     event.Lower(0, event.ops_.size(), &state);
                     if (req.eventToPays_[i] != NO_OPERAND)
                         pays[req.eventToPays_[i]] = event.payment_;
-                    if (const size_t day = req.eventToExercise_[i]; day != NO_OPERAND)
+                    if (const size_t day = req.eventToExercise_[i]; day != NO_OPERAND) {
                         RecordExerciseDayFeatures(event, day, nFeatures, &xs, &hs);
+                        conds[day] = event.exerciseCond_.slot_ != NO_OPERAND ? event.exerciseCond_ : one;
+                    }
                     numeraires.push_back(sample.numeraire_);
                 }
                 AppendGraphOutputs(&graph, pays);
                 AppendGraphOutputs(&graph, xs);
                 AppendGraphOutputs(&graph, hs);
                 RecordTrainingDiscounts(numeraires, req, &graph);
+                for (const size_t day : CollectConditionalDays(req))
+                    graph.AddOutput(conds[day].slot_);
             }
 
             template <class PackT_>
@@ -6231,14 +6479,27 @@ namespace Dal::Script {
                                                   size_t nPays,
                                                   size_t nXs,
                                                   size_t nDays,
-                                                  size_t nDisc) {
+                                                  size_t nDisc,
+                                                  const std::vector<size_t>& condDays) {
                 if (!ScatterRows(src, nPays, lanes, path, req.pays_, false))
                     return false;
                 if (!ScatterRows(src + nPays, nXs, lanes, path, req.xByDay_, false))
                     return false;
                 if (!ScatterRows(src + nPays + nXs, nDays, lanes, path, req.hByDay_, false))
                     return false;
-                return nDisc == 0 || ScatterRows(src + nPays + nXs + nDays, nDisc, lanes, path, req.discountByEvent_, true);
+                if (nDisc != 0 && !ScatterRows(src + nPays + nXs + nDays, nDisc, lanes, path, req.discountByEvent_, true))
+                    return false;
+                const PackT_* condSrc = src + nPays + nXs + nDays + nDisc;
+                for (size_t c = 0; c < condDays.size(); ++c) {
+                    char* dst = &(*req.condByDay_)[condDays[c]][path];
+                    for (size_t lane = 0; lane < lanes; ++lane) {
+                        const double v = condSrc[c][lane];
+                        if (!std::isfinite(v))
+                            return false;
+                        dst[lane] = static_cast<char>(v > 0.5 ? 1 : 0);
+                    }
+                }
+                return true;
             }
 
             template <class PackT_>
@@ -6249,10 +6510,11 @@ namespace Dal::Script {
                 const size_t nXs = req.exerciseDayCount_ * req.prepared_.Plan().RegressionFeatureCount();
                 const size_t nDays = req.exerciseDayCount_;
                 const size_t nDisc = req.discountByEvent_ ? req.discountByEvent_->Rows() : 0;
-                const size_t outCount = nPays + nXs + nDays + nDisc;
+                const auto condDays = CollectConditionalDays(req);
+                const size_t outCount = nPays + nXs + nDays + nDisc + condDays.size();
                 for (size_t pack = 0; pack < packs; ++pack) {
                     const size_t lanes = pack + 1 == packs ? lastLanes : LANES;
-                    if (!ScatterTrainingPack(req, outBuf + pack * outCount, lanes, basePath + pack * LANES, nPays, nXs, nDays, nDisc))
+                    if (!ScatterTrainingPack(req, outBuf + pack * outCount, lanes, basePath + pack * LANES, nPays, nXs, nDays, nDisc, condDays))
                         return false;
                 }
                 return true;
@@ -6501,6 +6763,7 @@ namespace Dal::Script {
                 const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), sizeof(double));
                 OrderedChunkResults_<double> partials(MakeSimulationPartials(capacity, [] { return 0.0; }));
                 std::atomic<bool> failed{false};
+                const auto loopStepParams = CollectLoopStepParams(graph);
                 const auto worker = [&](const auto& run) {
                     auto random = CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
                     TlsJitLease_<PackT_> lease;
@@ -6511,6 +6774,7 @@ namespace Dal::Script {
                     for (size_t i = 0; i < graph.active_; ++i)
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
+                    kernel.BindLoopStepParams(tls.space_.data(), loopStepParams);
                     kernel.Prepare(tls.space_.data());
                     run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_> positioned) {
                         if (failed.load(std::memory_order_relaxed))
@@ -6625,7 +6889,7 @@ namespace Dal::Script {
                     for (double value : values)
                         inputs.push_back(value);
                 }
-                const auto kernel = CompileScriptPath(path.graph_, &first, pathsPerBlock * result->blockMeans_.size(), true);
+                const auto kernel = CompileScriptPath(path.graph_, &first, pathsPerBlock * result->blockMeans_.size(), EntryProfile_::FORWARD_BATCH);
                 const size_t bytes =
                     ((kernel.workspacePacks_ + model.SimDim() + trades.size()) * kernel.lanes_ + inputs.size() + model.SimDim()) * sizeof(double);
                 Admit(bytes <= MarketJit_::WorkspaceRemaining(model), "Market IV JIT workspace limit");
@@ -6666,8 +6930,9 @@ namespace Dal::Script {
                     path->forwardConsts_ = &product.ConstVarValues();
                     Record(product, prepared, data, *program, settings, nullptr, &*path);
                 }
+                path->graph_.runtimeStepParams_ = !path->graph_.loopCalls_.empty();
                 const auto& graph = path->graph_;
-                const auto kernel = CompileScriptPath(graph, prepared, settings.nPaths_, true);
+                const auto kernel = CompileScriptPath(graph, prepared, settings.nPaths_, EntryProfile_::FORWARD_BATCH_SUM);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const size_t packBytes = kernel.lanes_ * sizeof(double);
                 const size_t bytes =
@@ -6693,15 +6958,12 @@ namespace Dal::Script {
                 const auto& product = req.prepared_.Product();
                 const auto& program = *req.compiled_;
                 const auto zero = graph.Literal(0.0), one = graph.Literal(1.0);
-                State_ state;
-                for (const auto value : product.VarValues())
-                    state.vars_.push_back(graph.Literal(value));
-                state.vectors_.resize(product.VectorValues().size());
+                const size_t constBase = graph.active_ - settings.nConstVars_;
+                auto state = InitialEventState(product, &req.prepared_, settings, path, constBase, zero, one);
                 const size_t nDays = req.regressions_.size();
                 Values_ fired(nDays, zero);
                 Scalar_ exercised = zero, pv = zero;
                 const auto* correlated = req.modelData_ ? dynamic_cast<const CorrelatedBSModelData_*>(req.modelData_) : nullptr;
-                const size_t constBase = graph.active_ - settings.nConstVars_;
                 const bool hasPays = product.HasPays();
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const Scalar_ preEx = hasPays ? state.vars_[settings.payoffIndex_] : zero;
@@ -6713,7 +6975,9 @@ namespace Dal::Script {
                     event.Lower(0, event.ops_.size(), &state);
                     if (const size_t day = req.eventToExercise_[i]; day != NO_OPERAND) {
                         const auto cont = EvaluateContinuation(event.features_, req.regressions_[day], zero, one);
-                        const auto want = Select(CmpGt(event.intrinsic_, zero), Select(CmpGt(event.intrinsic_, cont), one, zero), zero);
+                        auto want = Select(CmpGt(event.intrinsic_, zero), Select(CmpGt(event.intrinsic_, cont), one, zero), zero);
+                        if (event.exerciseCond_.slot_ != NO_OPERAND && event.exerciseCond_.slot_ != one.slot_)
+                            want = Select(CmpGt(event.exerciseCond_, zero), want, zero);
                         const auto fire = Select(CmpEq(exercised, zero), want, zero);
                         fired[day] = fire;
                         const auto fireMask = CmpGt(fire, zero);
@@ -6896,7 +7160,6 @@ namespace Dal::Script {
                 Admit(JitAvailable() && AAD::CaptureEngine().jit_, "JIT unavailable");
                 Admit(!AAD::ProfilingActive(), "AAD profiling");
                 Admit(sim.compiled_.value_or(DEFAULT_COMPILED), "Compiled script disabled");
-                Admit(prepared.Product().PastEvents().empty(), "AMC historical events");
                 Admit(sim.rsg_ != "irn", "AMC IRN generator");
                 Admit(!aad || (!AAD::HasCallerRecording() && !AAD::Tape()->multi_), "AMC recording context");
                 Admit(paths > 0, "Empty AMC request");
@@ -6999,11 +7262,8 @@ namespace Dal::Script {
                                   bool secondOrder = false) {
                 auto& g = path->graph_;
                 const auto zero = g.Literal(0.0), one = g.Literal(1.0);
-                State_ state;
-                for (const auto value : prepared.Product().VarValues())
-                    state.vars_.push_back(g.Literal(value));
-                state.vectors_.resize(prepared.Product().VectorValues().size());
                 const size_t constBase = g.active_ - settings.nConstVars_;
+                auto state = InitialEventState(prepared.Product(), &prepared, settings, path, constBase, zero, one);
                 for (size_t i = 0; i < program.NodeStreams().size(); ++i) {
                     const size_t sampleId = prepared.Plan().EventToSample()[i];
                     const auto& sample = path->samples_.at(sampleId);
@@ -7375,9 +7635,8 @@ namespace Dal::Script {
             using namespace AAD::Jit;
             JitAttempt_ attempt("LSMC.HardReplay", req.execution_);
             try {
-                Admit(JitAvailable() && req.compiled_ != nullptr && !req.anyConditional_ && !req.regressions_.empty(),
-                      "Unsupported hard LSMC JIT replay");
-                Admit(req.prepared_.Product().PastEvents().empty() && req.prepared_.Simulation().rsg_ != "irn", "Unsupported hard LSMC JIT replay");
+                Admit(JitAvailable() && req.compiled_ != nullptr && !req.regressions_.empty(), "Unsupported hard LSMC JIT replay");
+                Admit(req.prepared_.Simulation().rsg_ != "irn", "Unsupported hard LSMC JIT replay");
                 const auto& sim = req.prepared_.Simulation();
                 const auto& product = req.prepared_.Product();
                 const auto& consts = product.ConstVarValues();
@@ -7396,7 +7655,7 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
                 RecordLsmcHardReplay(req, settings, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = graph.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(graph.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), std::max<size_t>(1, req.batchPlan_.BatchCount()));
@@ -7429,7 +7688,7 @@ namespace Dal::Script {
                 path.graph_.preserveOutputRounding_ =
                     req.nPaths_ <= RegressionQR::DIRECT_QR_ROWS &&
                     (req.factors_ > 1 || std::any_of(req.days_.begin(), req.days_.end(), [](const auto& day) { return !day.knownSlots_.empty(); }));
-                const auto kernel = CompileForwardWide(path.graph_);
+                const auto kernel = CompileWide(path.graph_, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = path.graph_.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(path.graph_.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), BatchPlan_(req.nPaths_, 1).BatchCount());
@@ -7461,7 +7720,7 @@ namespace Dal::Script {
                 const auto state = LowerAmcEvents(req.prepared_, req.prepared_.CompiledProgram(false), settings, &path);
                 LowerAmcHardOutputs(req, state, &path);
                 const auto& g = path.graph_;
-                const auto kernel = CompileForwardWide(g);
+                const auto kernel = CompileWide(g, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = g.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(g.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), BatchPlan_(req.nPaths_, 1).BatchCount());
@@ -7512,7 +7771,7 @@ namespace Dal::Script {
                 path.graph_.root_ =
                     LowerAmcSmoothValue(&path, state, req.days_, req.policy_, req.selectedSlot_, req.factors_, req.smoothing_).slot_;
                 const auto& graph = path.graph_;
-                const auto kernel = CompileWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::AAD_BATCH);
                 if (!kernel.cacheHit_)
                     AAD::Jit::CountCompile(kernel.codeBytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(req.nPaths_).BatchCount());
@@ -7559,7 +7818,7 @@ namespace Dal::Script {
                 const auto frozen = LowerAmcSmoothValue(&path, state, req.days_, req.frozen_, req.selectedSlot_, req.factors_, req.smoothing_);
                 path.graph_.root_ = (retrained - frozen).slot_;
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH_SUM);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(req.nPaths_).BatchCount());
                 const size_t bytes =
                     (kernel.workspacePacks_ + MaxTilePacks(graph.normals_) * std::max<size_t>(1, graph.normals_)) * kernel.lanes_ * sizeof(double);
@@ -7639,7 +7898,7 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, req.modelData_, rates, inputs, consts);
                 RecordLsmcTraining(req, settings, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH);
                 const size_t outCount = graph.OutputCount();
                 const size_t maxTilePacks = MaxTilePacks(std::max(graph.normals_, outCount));
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), std::max<size_t>(1, req.batchPlan_.BatchCount()));
@@ -7683,7 +7942,7 @@ namespace Dal::Script {
                 Path_ path(req.prepared_, settings, req.model_, &req.modelData_, rates, inputs, consts);
                 Record(product, &req.prepared_, &req.modelData_, *req.compiled_, settings, &req.exercise_, &path);
                 const auto& graph = path.graph_;
-                const auto kernel = CompileForwardWide(graph);
+                const auto kernel = CompileWide(graph, EntryProfile_::FORWARD_BATCH);
                 const size_t workers = std::min(ThreadPool_::GetInstance()->NumThreads(), ChunkPlan_(settings.nPaths_).BatchCount());
                 const size_t maxTilePacks = MaxTilePacks(graph.normals_);
                 const size_t packBytes = kernel.lanes_ * sizeof(double);
@@ -7777,7 +8036,7 @@ namespace Dal::Script {
                 CheckPortfolioContext(sel, passive);
                 const auto& sim = sel.portfolio_.Trades()[sel.tradePositions_.front()].Simulation();
                 const bool aadOk = passive || sim.enableAad_;
-                Admit(aadOk && sim.compiled_.value_or(DEFAULT_COMPILED) && sim.rsg_ != "irn", "Unsupported portfolio JIT settings");
+                Admit(aadOk && sim.compiled_.value_or(DEFAULT_COMPILED), "Unsupported portfolio JIT settings");
                 for (const size_t pos : sel.tradePositions_)
                     CheckPortfolioTrade(sel.portfolio_.Trades()[pos]);
             }
@@ -7873,7 +8132,8 @@ namespace Dal::Script {
                 const size_t modelActive = path.graph_.active_ - totalConsts;
                 LowerPortfolioTrades(sel, *modelData, modelActive, constOffsets, passive, &path);
                 path.graph_.portfolio_ = !passive;
-                const auto kernel = passive ? CompileForwardWide(path.graph_) : CompileWide(path.graph_);
+                const EntryProfile_ profile = passive ? EntryProfile_::FORWARD_BATCH_SUM : EntryProfile_::ALL;
+                const auto kernel = CompileWide(path.graph_, profile);
                 const size_t maxTilePacks = MaxTilePacks(path.graph_.normals_);
                 PortfolioRows_ unique(kernel, jacobian, sel.outputEvaluators_, constOffsets, constCounts);
                 const size_t totalBytes = CheckPortfolioWorkerMemory(kernel, path.graph_, maxTilePacks, unique.seeds_.size(), jacobian, passive);
@@ -8376,7 +8636,7 @@ namespace Dal::Script {
                     }
                     graph.root_ = st.vars_.at(outSlot).slot_;
                 }
-                const auto kernel = CompileWide(path->graph_);
+                const auto kernel = CompileWide(path->graph_, EntryProfile_::AAD_BATCH);
                 AppendActiveInputs(model, rates != nullptr, cv, path->graph_.active_, &inputs);
                 stats->totalCodeBytes_ += kernel.codeBytes_;
                 stats->totalWorkspacePacks_ += kernel.workspacePacks_;
@@ -8632,6 +8892,7 @@ namespace Dal::Script {
                 Kernel_ kernel_;
                 Vector_<> inputs_;
                 std::vector<double> passiveValues_;
+                std::vector<double> loopStepParams_;
                 size_t active_ = 0;
                 size_t normals_ = 0;
                 size_t maxTilePacks_ = 1;
@@ -8681,9 +8942,14 @@ namespace Dal::Script {
                 }
 
             public:
-                SegmentedJitKernelImpl_(Kernel_ kernel, Vector_<> inputs, std::vector<double> passiveValues, size_t active, size_t normals)
-                    : kernel_(kernel), inputs_(std::move(inputs)), passiveValues_(std::move(passiveValues)), active_(active), normals_(normals),
-                      maxTilePacks_(MaxTilePacks(normals)) {}
+                SegmentedJitKernelImpl_(Kernel_ kernel,
+                                        Vector_<> inputs,
+                                        std::vector<double> passiveValues,
+                                        std::vector<double> loopStepParams,
+                                        size_t active,
+                                        size_t normals)
+                    : kernel_(kernel), inputs_(std::move(inputs)), passiveValues_(std::move(passiveValues)),
+                      loopStepParams_(std::move(loopStepParams)), active_(active), normals_(normals), maxTilePacks_(MaxTilePacks(normals)) {}
 
                 [[nodiscard]] std::unique_ptr<SegmentedJitWorkspace_> CreateWorkspace() const override {
                     auto ws = std::make_unique<SegmentedJitWorkspaceImpl_<PackT_>>();
@@ -8692,6 +8958,7 @@ namespace Dal::Script {
                     for (size_t i = 0; i < active_; ++i)
                         ws->space_[i].fill(inputs_[i]);
                     kernel_.BindPassiveParams(ws->space_.data(), passiveValues_);
+                    kernel_.BindLoopStepParams(ws->space_.data(), loopStepParams_);
                     kernel_.Prepare(ws->space_.data());
                     ws->space_[kernel_.outputSeeds_[0]].fill(1.0);
                     return ws;
@@ -8728,7 +8995,7 @@ namespace Dal::Script {
                 if (!JitAvailable() || !AAD::CaptureEngine().jit_ || AAD::ProfilingActive() || AAD::HasCallerRecording())
                     return false;
                 const auto& product = prepared.Product();
-                if (product.ContainsExercise() || prepared.TimeLine().empty() || settings.rsg_ == "irn")
+                if (product.ContainsExercise() || prepared.TimeLine().empty())
                     return false;
                 return parameters.size() == 4 + product.ConstVarNames().size();
             }
@@ -8765,12 +9032,14 @@ namespace Dal::Script {
                 }
                 auto& path = *looped;
                 path.graph_.checkpoint_ = !path.graph_.loopCalls_.empty();
-                const auto kernel = CompileWide(path.graph_);
+                path.graph_.runtimeStepParams_ = !path.graph_.loopCalls_.empty();
+                auto loopStepParams = CollectLoopStepParams(path.graph_);
+                const auto kernel = CompileWide(path.graph_, EntryProfile_::AAD_BATCH);
                 if (kernel.lanes_ == 8)
                     return std::make_shared<SegmentedJitKernelImpl_<AAD::Jit::Pack512_>>(
-                        kernel, parameters, std::move(path.passiveValues_), path.graph_.active_, path.graph_.normals_);
+                        kernel, parameters, std::move(path.passiveValues_), std::move(loopStepParams), path.graph_.active_, path.graph_.normals_);
                 return std::make_shared<SegmentedJitKernelImpl_<AAD::Jit::Pack_>>(
-                    kernel, parameters, std::move(path.passiveValues_), path.graph_.active_, path.graph_.normals_);
+                    kernel, parameters, std::move(path.passiveValues_), std::move(loopStepParams), path.graph_.active_, path.graph_.normals_);
             } catch (const Unsupported_&) {
                 return nullptr;
             }
@@ -8921,7 +9190,7 @@ namespace Dal::CalibrationMcInternal {
                 Record(script.Product(), &script, data.get(), program, bs, nullptr, &*looped);
             }
             const auto& graph = looped->graph_;
-            auto kernel = settings.aad_ ? CompileWide(graph) : CompileForwardWide(graph);
+            auto kernel = CompileWide(graph, settings.aad_ ? EntryProfile_::AAD_BATCH : EntryProfile_::FORWARD_BATCH_SUM);
             const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             if (!kernel.cacheHit_)
                 AAD::Jit::CountCompile(kernel.codeBytes_, elapsed);
@@ -9139,16 +9408,13 @@ namespace Dal::CalibrationMcInternal {
                 worker();
                 return;
             }
-            std::vector<TaskHandle_> tasks;
-            tasks.reserve(nThreads - 1);
-            for (size_t t = 1; t < nThreads; ++t)
-                tasks.push_back(pool->SpawnTask([&] {
-                    worker();
-                    return true;
-                }));
-            worker();
-            for (auto& task : tasks)
-                pool->ActiveWait(task);
+            pool->ParallelFor(
+                nThreads,
+                [&](size_t begin, size_t end) {
+                    for (size_t t = begin; t < end; ++t)
+                        worker();
+                },
+                1U);
         }
 
         template <class PackT_>

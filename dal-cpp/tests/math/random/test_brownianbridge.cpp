@@ -191,13 +191,27 @@ namespace {
     }
 
     void CheckBridgePackRejectionAndExhaustion() {
-        auto irnSingle = NewTestBridge("IRN", false);
-        auto irnFactor = NewTestBridge("IRN", true);
+        for (const bool factor : {false, true}) {
+            auto irnBatched = NewTestBridge("IRN", factor);
+            auto irnScalar = NewTestBridge("IRN", factor);
+            const size_t dim = irnBatched->NDim();
+            Vector_<> buf4(dim * 4);
+            ASSERT_TRUE(Detail::TryFillNormalPacks(irnBatched.get(), buf4.data(), 1));
+            Vector_<> draw(dim);
+            for (size_t lane = 0; lane < 4; ++lane) {
+                irnScalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_NEAR(buf4[k * 4 + lane], draw[k], 1e-13);
+            }
+            Vector_<> buf8(dim * 8);
+            ASSERT_TRUE(Detail::TryFillNormalPacks8(irnBatched.get(), buf8.data(), 1));
+            for (size_t lane = 0; lane < 8; ++lane) {
+                irnScalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_NEAR(buf8[k * 8 + lane], draw[k], 1e-13);
+            }
+        }
         Vector_<> tmp(48);
-        ASSERT_FALSE(Detail::TryFillNormalPacks(irnSingle.get(), tmp.data(), 1));
-        ASSERT_FALSE(Detail::TryFillNormalPacks(irnFactor.get(), tmp.data(), 1));
-        ASSERT_FALSE(Detail::TryFillNormalPacks8(irnSingle.get(), tmp.data(), 1));
-        ASSERT_FALSE(Detail::TryFillNormalPacks8(irnFactor.get(), tmp.data(), 1));
         auto sobolBridge = MakeBridgeForPackTest(true, false, false, 4, 1);
         ASSERT_FALSE(Detail::TryFillNormalPacks(sobolBridge.get(), tmp.data(), 0));
         ASSERT_FALSE(Detail::TryFillNormalPacks8(sobolBridge.get(), tmp.data(), 0));

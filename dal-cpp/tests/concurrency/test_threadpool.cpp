@@ -486,3 +486,167 @@ TEST(ConcurrencyTest, TestThreadPoolWorkerWakesAfterCallerStealsQueuedTask) {
     threadPool->Stop();
     ASSERT_FALSE(threadPool->IsActive());
 }
+
+namespace {
+    void VerifyParallelForRange(ThreadPool_* threadPool, size_t count, size_t grain) {
+        std::vector<std::atomic<int>> hits(count);
+        for (auto& h : hits)
+            h.store(0, std::memory_order_relaxed);
+        threadPool->ParallelFor(
+            count,
+            [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i)
+                    hits[i].fetch_add(1, std::memory_order_relaxed);
+            },
+            grain);
+        for (size_t i = 0; i < count; ++i)
+            ASSERT_EQ(hits[i].load(std::memory_order_relaxed), 1) << "count=" << count << " grain=" << grain << " i=" << i;
+    }
+
+    size_t ParallelRangeSum(ThreadPool_* threadPool, size_t count) {
+        std::atomic<size_t> acc{0};
+        threadPool->ParallelFor(
+            count,
+            [&](size_t b, size_t e) {
+                for (size_t i = b; i < e; ++i)
+                    acc.fetch_add(i + 1, std::memory_order_relaxed);
+            },
+            1);
+        return acc.load();
+    }
+} // namespace
+
+TEST(ConcurrencyTest, TestParallelForCountsAndGrains) {
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Stop();
+
+    // count=0 and count=1 work without forcing pool activation.
+    std::atomic<int> calls{0};
+    threadPool->ParallelFor(0, [&](size_t, size_t) { ++calls; });
+    ASSERT_EQ(calls.load(), 0);
+    ASSERT_FALSE(threadPool->IsActive());
+    threadPool->ParallelFor(1, [&](size_t begin, size_t end) {
+        ASSERT_EQ(begin, 0u);
+        ASSERT_EQ(end, 1u);
+        ++calls;
+    });
+    ASSERT_EQ(calls.load(), 1);
+    ASSERT_FALSE(threadPool->IsActive());
+
+    threadPool->Start(ExpectedThreadCount(4), true);
+
+    // Covers auto-grain and explicit grain sizes across small and large ranges.
+    for (const size_t count : {size_t{2}, size_t{7}, size_t{64}, size_t{4097}})
+        for (const size_t grain : {size_t{0}, size_t{1}, size_t{13}})
+            VerifyParallelForRange(threadPool, count, grain);
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}
+
+TEST(ConcurrencyTest, TestParallelForEngineAndNestedExecution) {
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(ExpectedThreadCount(4), true);
+
+    // Propagates AAD engine selection to every worker.
+    {
+        const AAD::EngineScope_ aadetScope("AADET");
+        std::atomic<int> mismatches{0};
+        threadPool->ParallelFor(
+            256,
+            [&](size_t begin, size_t end) {
+                if (AAD::CurrentEngine() != "AADET")
+                    mismatches.fetch_add(1, std::memory_order_relaxed);
+                (void)begin;
+                (void)end;
+            },
+            1);
+        ASSERT_EQ(mismatches.load(), 0);
+    }
+
+    // Nested ParallelFor inside ParallelFor and inside SpawnTask must never deadlock.
+    std::atomic<size_t> nestedSum{0};
+    threadPool->ParallelFor(
+        16,
+        [&](size_t outerBegin, size_t outerEnd) {
+            for (size_t o = outerBegin; o < outerEnd; ++o) {
+                threadPool->ParallelFor(
+                    8,
+                    [&](size_t innerBegin, size_t innerEnd) {
+                        for (size_t i = innerBegin; i < innerEnd; ++i)
+                            nestedSum.fetch_add(o * 8 + i + 1, std::memory_order_relaxed);
+                    },
+                    1);
+            }
+        },
+        1);
+    ASSERT_EQ(nestedSum.load(), size_t{128 * 129 / 2});
+
+    auto nestedTask = threadPool->SpawnTask([threadPool]() { return ParallelRangeSum(threadPool, 32) == 32 * 33 / 2; });
+    threadPool->ActiveWait(nestedTask);
+    ASSERT_TRUE(nestedTask.get());
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}
+
+TEST(ConcurrencyTest, TestParallelForConcurrentCallersAndExceptions) {
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(ExpectedThreadCount(4), true);
+
+    // Concurrent external callers invoking ParallelFor simultaneously.
+    std::vector<std::future<size_t>> callers;
+    for (int c = 0; c < 4; ++c)
+        callers.push_back(std::async(std::launch::async, [threadPool]() { return ParallelRangeSum(threadPool, 512); }));
+    for (auto& fut : callers)
+        ASSERT_EQ(fut.get(), size_t{512 * 513 / 2});
+
+    // Exceptions propagate cleanly and leave the pool reusable.
+    ASSERT_THROW(threadPool->ParallelFor(
+                     128,
+                     [](size_t b, size_t e) {
+                         for (size_t i = b; i < e; ++i)
+                             if (i == 42)
+                                 THROW("parallel_for boom");
+                     },
+                     1),
+                 Dal::Exception_);
+    std::atomic<size_t> afterErr{0};
+    threadPool->ParallelFor(64, [&](size_t b, size_t e) { afterErr.fetch_add(e - b, std::memory_order_relaxed); }, 1);
+    ASSERT_EQ(afterErr.load(), 64u);
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}
+
+TEST(ConcurrencyTest, TestParallelForCompletesWhenBackgroundWorkersAreBlocked) {
+    if (ExpectedThreadCount(2) < 2)
+        GTEST_SKIP() << "requires one pool worker in addition to the caller";
+
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(2, true);
+    std::promise<void> started, release;
+    auto blocker = threadPool->SpawnTask([&started, resume = release.get_future()]() {
+        started.set_value();
+        resume.wait();
+        return true;
+    });
+    started.get_future().get();
+
+    // The sole background worker is blocked until `release` is signaled AFTER ParallelFor returns;
+    // the caller must reclaim unclaimed job entries and complete without deadlocking.
+    std::atomic<size_t> sum{0};
+    threadPool->ParallelFor(
+        128,
+        [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i)
+                sum.fetch_add(i + 1, std::memory_order_relaxed);
+        },
+        1);
+    release.set_value();
+    ASSERT_TRUE(blocker.get());
+    ASSERT_EQ(sum.load(), size_t{128 * 129 / 2});
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}

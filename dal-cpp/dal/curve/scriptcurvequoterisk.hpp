@@ -18,6 +18,10 @@ namespace Dal {
                                                                         const ScriptCurveQuoteRiskSnapshot_& snapshot,
                                                                         const CurveInstrumentCalibrationSpec_& context,
                                                                         const ScriptCurveQuoteRiskRequest_& request = {});
+    Vector_<ScriptCurveQuoteRiskResult_> ValueCalibrationInstrumentsWithQuoteRiskBatch(const Vector_<Handle_<CalibrationInstrument_>>& instruments,
+                                                                                       const ScriptCurveQuoteRiskSnapshot_& snapshot,
+                                                                                       const CurveInstrumentCalibrationSpec_& context,
+                                                                                       const ScriptCurveQuoteRiskRequest_& request = {});
     struct ScriptCurveQuoteRiskAccuracy_ {
         Vector_<> residualAbsoluteLimits_;
         double minReciprocalCondition_ = 0.;
@@ -99,6 +103,12 @@ namespace Dal {
                                                                                    const ScriptCurveQuoteRiskSnapshot_&,
                                                                                    const CurveInstrumentCalibrationSpec_&,
                                                                                    const ScriptCurveQuoteRiskRequest_&);
+        friend Vector_<ScriptCurveQuoteRiskResult_>
+        ValueCalibrationInstrumentsWithQuoteRiskBatch(const Vector_<Handle_<CalibrationInstrument_>>&,
+                                                      const ScriptCurveQuoteRiskSnapshot_&,
+                                                      const CurveInstrumentCalibrationSpec_&,
+                                                      const ScriptCurveQuoteRiskRequest_&);
+        friend struct ScriptCurveQuoteRiskBatchHelper_;
 
     public:
         [[nodiscard]] bool Available() const { return pv_.has_value(); }
@@ -162,6 +172,11 @@ namespace Dal {
                                                                                    const ScriptCurveQuoteRiskSnapshot_&,
                                                                                    const CurveInstrumentCalibrationSpec_&,
                                                                                    const ScriptCurveQuoteRiskRequest_&);
+        friend Vector_<ScriptCurveQuoteRiskResult_>
+        ValueCalibrationInstrumentsWithQuoteRiskBatch(const Vector_<Handle_<CalibrationInstrument_>>&,
+                                                      const ScriptCurveQuoteRiskSnapshot_&,
+                                                      const CurveInstrumentCalibrationSpec_&,
+                                                      const ScriptCurveQuoteRiskRequest_&);
 
     public:
         [[nodiscard]] bool StructureValid() const;

@@ -380,16 +380,15 @@ namespace Dal {
                                       size_t totalPaths) const {
             ThreadPool_* pool = ThreadPool_::GetInstance();
             if (tasks.size() > 1 && totalPaths >= 32 && pool->NumThreads() > 1) {
-                std::vector<TaskHandle_> futures;
-                futures.reserve(tasks.size());
-                for (const auto& t : tasks) {
-                    futures.push_back(pool->SpawnTask([runner = runners[t.member_], seed = allocation_.seed_, t]() {
-                        runner->RunDirectRange(seed, t.firstCoord_, t.paths_, true, t.dst_);
-                        return true;
-                    }));
-                }
-                for (const auto& f : futures)
-                    pool->ActiveWait(f);
+                pool->ParallelFor(
+                    tasks.size(),
+                    [&](size_t begin, size_t end) {
+                        for (size_t i = begin; i < end; ++i) {
+                            const auto& t = tasks[i];
+                            runners[t.member_]->RunDirectRange(allocation_.seed_, t.firstCoord_, t.paths_, true, t.dst_);
+                        }
+                    },
+                    1U);
                 return;
             }
             for (const auto& t : tasks)

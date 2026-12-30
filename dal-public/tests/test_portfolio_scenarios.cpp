@@ -86,3 +86,58 @@ TEST(PortfolioScenarioTest, TestIsolateFailuresAndRejectInvalidShifts) {
     portfolio.options_[0].id_ = "swap";
     ASSERT_THROW((void)RevaluePortfolio(portfolio, {}), Exception_);
 }
+
+TEST(PortfolioScenarioTest, TestBatchRevalueAndFirstOrderMatchPerScenarioAndIsolateErrors) {
+    const auto portfolio = Portfolio();
+    Vector_<Vector_<ScenarioShift_>> scenarios;
+    for (int i = -4; i <= 4; ++i) {
+        Vector_<ScenarioShift_> shifts;
+        if (i != 0)
+            shifts.push_back(SpotShift_{"put", 1.0 + 0.02 * i, 0.0});
+        if (i % 2 == 0 && i != 0)
+            shifts.push_back(LogDiscountShift_{"usd", END, -0.002 * i});
+        scenarios.push_back(std::move(shifts));
+    }
+
+    ASSERT_TRUE(RevaluePortfolioBatch(portfolio, {}).empty());
+    ASSERT_TRUE(EstimatePortfolioChangeBatch(portfolio, {}).empty());
+
+    const auto batchFull = RevaluePortfolioBatch(portfolio, scenarios);
+    const auto batchFirst = EstimatePortfolioChangeBatch(portfolio, scenarios);
+    ASSERT_EQ(batchFull.size(), scenarios.size());
+    ASSERT_EQ(batchFirst.size(), scenarios.size());
+
+    for (size_t s = 0; s < scenarios.size(); ++s) {
+        const auto refFull = RevaluePortfolio(portfolio, scenarios[s]);
+        const auto refFirst = EstimatePortfolioChange(portfolio, scenarios[s]);
+        ASSERT_EQ(batchFull[s].steps_.size(), refFull.steps_.size());
+        ASSERT_EQ(batchFull[s].trades_.size(), refFull.trades_.size());
+        ASSERT_EQ(batchFirst[s].trades_.size(), refFirst.trades_.size());
+        for (size_t t = 0; t < refFull.trades_.size(); ++t) {
+            ASSERT_TRUE(batchFull[s].trades_[t].change_);
+            ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].base_, *refFull.trades_[t].base_);
+            ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].value_, *refFull.trades_[t].value_);
+            ASSERT_DOUBLE_EQ(*batchFull[s].trades_[t].change_, *refFull.trades_[t].change_);
+            ASSERT_TRUE(batchFirst[s].trades_[t].change_);
+            ASSERT_DOUBLE_EQ(*batchFirst[s].trades_[t].base_, *refFirst.trades_[t].base_);
+            ASSERT_NEAR(*batchFirst[s].trades_[t].change_, *refFirst.trades_[t].change_, 1e-12);
+        }
+        ASSERT_DOUBLE_EQ(batchFull[s].changesByCurrency_.at("USD"), refFull.changesByCurrency_.at("USD"));
+        ASSERT_NEAR(batchFirst[s].changesByCurrency_.at("USD"), refFirst.changesByCurrency_.at("USD"), 1e-12);
+    }
+
+    auto broken = portfolio;
+    broken.options_[0].currency_ = Ccy_("EUR");
+    broken.swaps_[0].startDate_ = Date_(2024, 12, 30);
+    const Vector_<Vector_<ScenarioShift_>> errScenarios = {{SpotShift_{"put", 0.95, 0.0}}, {SpotShift_{"put", 1.05, 0.0}}};
+    const auto brokenBatch = RevaluePortfolioBatch(broken, errScenarios);
+    ASSERT_EQ(brokenBatch.size(), 2u);
+    for (size_t s = 0; s < 2; ++s) {
+        ASSERT_FALSE(brokenBatch[s].trades_[0].change_);
+        ASSERT_FALSE(brokenBatch[s].trades_[0].error_.empty());
+        ASSERT_TRUE(brokenBatch[s].trades_[1].change_);
+        ASSERT_EQ(brokenBatch[s].changesByCurrency_.count("USD"), 0u);
+        ASSERT_EQ(brokenBatch[s].changesByCurrency_.count("EUR"), 1u);
+    }
+    ASSERT_THROW((void)RevaluePortfolioBatch(portfolio, {{}, {SpotShift_{"unknown", 1.0, 0.01}}}), Exception_);
+}

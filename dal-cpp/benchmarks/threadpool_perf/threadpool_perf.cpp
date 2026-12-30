@@ -5,6 +5,7 @@
 // Tracks dispatch/join throughput and Start/drain/Stop lifecycle cost so
 // regressions in the concurrent queue or worker management surface directly.
 
+#include <atomic>
 #include <dal/platform/platform.hpp>
 #include <dal/benchmarks/bench.hpp>
 #include <dal/concurrency/threadpool.hpp>
@@ -38,6 +39,28 @@ int main() {
         }, 3, kRepeats);
         Bench::Print(r);
         Bench::DoNotOptimize(&sink);
+        pool->Stop();
+    }
+
+    // Zero-allocation ParallelFor across kNumTasks items (both grain=1 dynamic claiming and auto-grain).
+    {
+        std::atomic<long> sink{0};
+        pool->Start(kWorkers, true);
+        auto rGrain1 = Bench::Run("ParallelFor 100K items grain=1 (4 workers)", [&]() {
+            pool->ParallelFor(
+                kNumTasks,
+                [&](size_t begin, size_t end) { sink.fetch_add(static_cast<long>(end - begin), std::memory_order_relaxed); },
+                1);
+        }, 3, kRepeats);
+        Bench::Print(rGrain1);
+        auto rAuto = Bench::Run("ParallelFor 100K items auto-grain (4 workers)", [&]() {
+            pool->ParallelFor(
+                kNumTasks,
+                [&](size_t begin, size_t end) { sink.fetch_add(static_cast<long>(end - begin), std::memory_order_relaxed); });
+        }, 3, kRepeats);
+        Bench::Print(rAuto);
+        long total = sink.load(std::memory_order_relaxed);
+        Bench::DoNotOptimize(&total);
         pool->Stop();
     }
 

@@ -36,6 +36,7 @@ namespace Dal::Script::Detail {
         LsmcRows_* xByDay_;
         LsmcRows_* hByDay_;
         LsmcRows_* discountByEvent_;
+        Vector_<Vector_<char>>* condByDay_ = nullptr;
     };
 
     struct JitLsmcValueRequest_ {

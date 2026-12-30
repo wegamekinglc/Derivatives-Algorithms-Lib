@@ -7,6 +7,7 @@
 #include <dal-public/src/quotescenarios.hpp>
 #include <dal-public/src/scenariodetail.hpp>
 #include <dal-public/src/value.hpp>
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/ycinstrument.hpp>
 
 namespace Dal {
@@ -246,6 +247,293 @@ namespace Dal {
                 }, report);
             }
         }
+
+        struct CachedValue_ {
+            bool ok_ = false;
+            double value_ = 0.0;
+            String_ error_;
+        };
+
+        struct CachedTradeOutcome_ {
+            bool ok_ = false;
+            double base_ = 0.0;
+            double value_ = 0.0;
+            String_ error_;
+        };
+
+        struct BaseQuoteCache_ {
+            RatePricingMarket_ market_;
+            Vector_<CachedValue_> swaps_;
+            Vector_<CachedValue_> options_;
+            std::map<String_, std::pair<Ccy_, Handle_<ModelData_>>> surfaces_;
+            Vector_<CachedValue_> scripts_;
+        };
+
+        Vector_<CachedValue_> CacheBaseSwaps(const Vector_<RateTradeDefinition_>& swaps, const RatePricingMarket_& market) {
+            Vector_<CachedValue_> result(swaps.size());
+            for (size_t i = 0; i < swaps.size(); ++i) {
+                const auto& trade = swaps[i];
+                auto& entry = result[i];
+                try {
+                    REQUIRE(std::holds_alternative<IrsTradeTerms_>(trade.terms_), "Portfolio scenarios require IRS terms");
+                    const auto before = PriceRateTrade(trade, market);
+                    REQUIRE(before.succeeded_, before.error_);
+                    entry.ok_ = true;
+                    entry.value_ = before.pv_;
+                } catch (const Exception_& error) {
+                    entry.error_ = error.what();
+                }
+            }
+            return result;
+        }
+
+        Vector_<CachedValue_> CacheBaseOptions(const QuoteScenarioPortfolio_& book, const Date_& evalDate) {
+            Vector_<CachedValue_> result(book.positions_.options_.size());
+            for (size_t i = 0; i < book.positions_.options_.size(); ++i) {
+                const auto& option = book.positions_.options_[i];
+                auto& entry = result[i];
+                try {
+                    PricingRequest_ request;
+                    request.evaluationDate_ = evalDate;
+                    request.contract_ = option.contract_;
+                    request.model_ = option.model_;
+                    request.paths_ = book.paths_;
+                    request.method_ = option.contract_.exerciseDates_.size() > 1 ? "MonteCarlo" : "Analytic";
+                    entry.value_ = ValueByPricingMethod(request).price_;
+                    entry.ok_ = true;
+                } catch (const Exception_& error) {
+                    entry.error_ = error.what();
+                }
+            }
+            return result;
+        }
+
+        Vector_<CachedValue_> CacheBaseScripts(const QuoteScenarioPortfolio_& book,
+                                               const std::map<String_, std::pair<Ccy_, Handle_<ModelData_>>>& surfaces,
+                                               const Date_& evalDate) {
+            ScriptValuationSettings_ valuation;
+            valuation.evaluationDate_ = evalDate;
+            valuation.fixings_ = book.positions_.market_.fixings_;
+            Vector_<CachedValue_> result(book.scripts_.size());
+            for (size_t i = 0; i < book.scripts_.size(); ++i) {
+                const auto& trade = book.scripts_[i];
+                auto& entry = result[i];
+                try {
+                    entry.value_ = ValueByMonteCarlo(trade.product_, surfaces.at(trade.surfaceId_).second, book.paths_, valuation).at("PV");
+                    entry.ok_ = true;
+                } catch (const Exception_& error) {
+                    entry.error_ = error.what();
+                }
+            }
+            return result;
+        }
+
+        BaseQuoteCache_ BuildBaseQuoteCache(const QuoteScenarioPortfolio_& book) {
+            BaseQuoteCache_ cache;
+            cache.market_ = book.positions_.market_;
+            for (const auto& curve : book.curves_)
+                cache.market_.curveComponents_[curve.componentKey_] = CalibrateSingleCurve(curve.spec_).curve_;
+            const Date_ evalDate = book.positions_.market_.valuationTime_.Date();
+            cache.swaps_ = CacheBaseSwaps(book.positions_.swaps_, cache.market_);
+            cache.options_ = CacheBaseOptions(book, evalDate);
+            for (const auto& surface : book.surfaces_)
+                cache.surfaces_[surface.id_] = {Ccy_(surface.settings_.currency_), Fit(surface)};
+            cache.scripts_ = CacheBaseScripts(book, cache.surfaces_, evalDate);
+            return cache;
+        }
+
+        void PrepareQuoteScenarios(const QuoteScenarioPortfolio_& baseBook,
+                                   const Vector_<Vector_<QuoteShift_>>& scenarios,
+                                   Vector_<QuoteScenarioReport_>* reports,
+                                   Vector_<QuoteScenarioPortfolio_>* shiftedBooks) {
+            for (size_t s = 0; s < scenarios.size(); ++s) {
+                (*reports)[s].base_ = baseBook;
+                (*shiftedBooks)[s] = baseBook;
+                for (const auto& shift : scenarios[s])
+                    (*reports)[s].steps_.push_back(std::visit([&](const auto& move) { return Apply(move, &(*shiftedBooks)[s]); }, shift));
+            }
+        }
+
+        RatePricingMarket_ RefitScenarioCurves(const QuoteScenarioPortfolio_& baseBook,
+                                               const QuoteScenarioPortfolio_& shifted,
+                                               const RatePricingMarket_& baseMarket,
+                                               QuoteScenarioReport_* report) {
+            auto market = baseMarket;
+            for (size_t i = 0; i < baseBook.curves_.size(); ++i) {
+                const auto& curve = baseBook.curves_[i];
+                if (Changed(curve, shifted.curves_[i])) {
+                    market.curveComponents_[curve.componentKey_] = CalibrateSingleCurve(shifted.curves_[i].spec_).curve_;
+                    report->refittedCurves_.push_back(curve.componentKey_);
+                }
+            }
+            return market;
+        }
+
+        Vector_<CachedTradeOutcome_> EvaluateScenarioSwaps(const QuoteScenarioPortfolio_& baseBook,
+                                                           const BaseQuoteCache_& baseCache,
+                                                           const RatePricingMarket_& market,
+                                                           bool anyCurveRefitted) {
+            Vector_<CachedTradeOutcome_> swaps(baseBook.positions_.swaps_.size());
+            for (size_t i = 0; i < baseBook.positions_.swaps_.size(); ++i) {
+                const auto& baseSwap = baseCache.swaps_[i];
+                auto& out = swaps[i];
+                if (!baseSwap.ok_) {
+                    out.error_ = baseSwap.error_;
+                    continue;
+                }
+                out.base_ = baseSwap.value_;
+                if (!anyCurveRefitted) {
+                    out.ok_ = true;
+                    out.value_ = baseSwap.value_;
+                    continue;
+                }
+                try {
+                    const auto after = PriceRateTrade(baseBook.positions_.swaps_[i], market);
+                    REQUIRE(after.succeeded_, after.error_);
+                    out.ok_ = true;
+                    out.value_ = after.pv_;
+                } catch (const Exception_& error) {
+                    out.error_ = error.what();
+                }
+            }
+            return swaps;
+        }
+
+        CachedTradeOutcome_ EvaluateSingleAnalyticOption(const ScenarioOption_& baseOption,
+                                                         const ScenarioOption_& shiftedOption,
+                                                         const CachedValue_& baseOpt,
+                                                         const Date_& evalDate,
+                                                         int paths) {
+            CachedTradeOutcome_ out;
+            if (!baseOpt.ok_) {
+                out.error_ = baseOpt.error_;
+                return out;
+            }
+            out.base_ = baseOpt.value_;
+            if (!Changed(baseOption, shiftedOption)) {
+                out.ok_ = true;
+                out.value_ = baseOpt.value_;
+                return out;
+            }
+            try {
+                PricingRequest_ request;
+                request.evaluationDate_ = evalDate;
+                request.contract_ = baseOption.contract_;
+                request.model_ = shiftedOption.model_;
+                request.paths_ = paths;
+                request.method_ = "Analytic";
+                out.value_ = ValueByPricingMethod(request).price_;
+                out.ok_ = true;
+            } catch (const Exception_& error) {
+                out.error_ = error.what();
+            }
+            return out;
+        }
+
+        Vector_<CachedTradeOutcome_> EvaluateScenarioAnalyticOptions(const QuoteScenarioPortfolio_& baseBook,
+                                                                     const QuoteScenarioPortfolio_& shifted,
+                                                                     const BaseQuoteCache_& baseCache,
+                                                                     const Date_& evalDate) {
+            Vector_<CachedTradeOutcome_> opts(baseBook.positions_.options_.size());
+            for (size_t i = 0; i < baseBook.positions_.options_.size(); ++i) {
+                const auto& option = baseBook.positions_.options_[i];
+                if (option.contract_.exerciseDates_.size() <= 1)
+                    opts[i] = EvaluateSingleAnalyticOption(option, shifted.positions_.options_[i], baseCache.options_[i], evalDate, baseBook.paths_);
+            }
+            return opts;
+        }
+
+        std::map<String_, Handle_<ModelData_>> RefitScenarioSurfaces(const QuoteScenarioPortfolio_& baseBook,
+                                                                     const QuoteScenarioPortfolio_& shifted,
+                                                                     const BaseQuoteCache_& baseCache,
+                                                                     QuoteScenarioReport_* report) {
+            std::map<String_, Handle_<ModelData_>> surfaces;
+            for (size_t i = 0; i < baseBook.surfaces_.size(); ++i) {
+                const auto& surface = baseBook.surfaces_[i];
+                if (Changed(surface, shifted.surfaces_[i])) {
+                    surfaces[surface.id_] = Fit(shifted.surfaces_[i]);
+                    report->refittedSurfaces_.push_back(surface.id_);
+                } else {
+                    surfaces[surface.id_] = baseCache.surfaces_.at(surface.id_).second;
+                }
+            }
+            return surfaces;
+        }
+
+        void AssembleScenarioOptionTrade(const QuoteScenarioPortfolio_& baseBook,
+                                         const ScenarioOption_& option,
+                                         const ScenarioOption_& after,
+                                         const CachedValue_& baseOpt,
+                                         const CachedTradeOutcome_& analyticOutcome,
+                                         const Date_& evalDate,
+                                         QuoteScenarioReport_* report) {
+            AddTrade(option.id_, option.currency_, [&](auto* row) {
+                if (option.contract_.exerciseDates_.size() <= 1) {
+                    REQUIRE(analyticOutcome.ok_, analyticOutcome.error_);
+                    row->base_ = analyticOutcome.base_;
+                    row->value_ = analyticOutcome.value_;
+                    row->change_ = analyticOutcome.value_ - analyticOutcome.base_;
+                    return;
+                }
+                REQUIRE(baseOpt.ok_, baseOpt.error_);
+                row->base_ = baseOpt.value_;
+                row->value_ = baseOpt.value_;
+                if (Changed(option, after)) {
+                    PricingRequest_ request;
+                    request.evaluationDate_ = evalDate;
+                    request.contract_ = option.contract_;
+                    request.model_ = after.model_;
+                    request.paths_ = baseBook.paths_;
+                    request.method_ = "MonteCarlo";
+                    const auto value = ValueByPricingMethod(request);
+                    row->value_ = value.price_;
+                    if (value.engine_ == "LSMC")
+                        report->retrainedTrades_.push_back(option.id_);
+                }
+                row->change_ = *row->value_ - *row->base_;
+            }, report);
+        }
+
+        void AssembleQuoteScenarioReport(const QuoteScenarioPortfolio_& baseBook,
+                                         const QuoteScenarioPortfolio_& shifted,
+                                         const BaseQuoteCache_& baseCache,
+                                         const Vector_<CachedTradeOutcome_>& swaps,
+                                         const Vector_<CachedTradeOutcome_>& analyticOpts,
+                                         const std::map<String_, Handle_<ModelData_>>& shiftedSurfaces,
+                                         const ScriptValuationSettings_& valuation,
+                                         const Date_& evalDate,
+                                         QuoteScenarioReport_* report) {
+            for (size_t i = 0; i < baseBook.positions_.swaps_.size(); ++i) {
+                const auto& trade = baseBook.positions_.swaps_[i];
+                const auto& out = swaps[i];
+                AddTrade(trade.instrumentId_, trade.currencyOrPair_, [&](auto* row) {
+                    REQUIRE(out.ok_, out.error_);
+                    row->base_ = out.base_;
+                    row->value_ = out.value_;
+                    row->change_ = out.value_ - out.base_;
+                }, report);
+            }
+            for (size_t i = 0; i < baseBook.positions_.options_.size(); ++i)
+                AssembleScenarioOptionTrade(baseBook, baseBook.positions_.options_[i], shifted.positions_.options_[i], baseCache.options_[i],
+                                            analyticOpts[i], evalDate, report);
+            for (size_t i = 0; i < baseBook.scripts_.size(); ++i) {
+                const auto& trade = baseBook.scripts_[i];
+                const auto& baseSurface = baseCache.surfaces_.at(trade.surfaceId_);
+                const auto& shiftedModel = shiftedSurfaces.at(trade.surfaceId_);
+                const auto& baseScript = baseCache.scripts_[i];
+                AddTrade(trade.id_, baseSurface.first, [&](auto* row) {
+                    REQUIRE(baseScript.ok_, baseScript.error_);
+                    row->base_ = baseScript.value_;
+                    row->value_ = baseSurface.second == shiftedModel
+                                      ? baseScript.value_
+                                      : ValueByMonteCarlo(trade.product_, shiftedModel, baseBook.paths_, valuation).at("PV");
+                    row->change_ = *row->value_ - *row->base_;
+                }, report);
+            }
+            ScenarioDetail::RemoveIncompleteTotals(report);
+            report->recalibrated_ = !report->refittedCurves_.empty() || !report->refittedSurfaces_.empty();
+            report->retrained_ = !report->retrainedTrades_.empty();
+        }
     } // namespace
 
     QuoteScenarioReport_ RevaluePortfolioWithRefit(const QuoteScenarioPortfolio_& portfolio, const Vector_<QuoteShift_>& shifts) {
@@ -265,5 +553,49 @@ namespace Dal {
         report.recalibrated_ = !report.refittedCurves_.empty() || !report.refittedSurfaces_.empty();
         report.retrained_ = !report.retrainedTrades_.empty();
         return report;
+    }
+
+    Vector_<QuoteScenarioReport_> RevaluePortfolioWithRefitBatch(const QuoteScenarioPortfolio_& portfolio,
+                                                                 const Vector_<Vector_<QuoteShift_>>& scenarios) {
+        Validate(portfolio);
+        if (scenarios.empty())
+            return {};
+        if (scenarios.size() == 1)
+            return {RevaluePortfolioWithRefit(portfolio, scenarios.front())};
+
+        QuoteScenarioPortfolio_ baseBook = portfolio;
+        if (!baseBook.positions_.market_.fixings_)
+            baseBook.positions_.market_.fixings_.reset(new MarketFixingSnapshot_());
+
+        const size_t n = scenarios.size();
+        Vector_<QuoteScenarioReport_> reports(n);
+        Vector_<QuoteScenarioPortfolio_> shiftedBooks(n);
+        PrepareQuoteScenarios(baseBook, scenarios, &reports, &shiftedBooks);
+
+        const auto baseCache = BuildBaseQuoteCache(baseBook);
+        const Date_ evalDate = baseBook.positions_.market_.valuationTime_.Date();
+
+        Vector_<Vector_<CachedTradeOutcome_>> swapOutcomes(n);
+        Vector_<Vector_<CachedTradeOutcome_>> analyticOptionOutcomes(n);
+        Vector_<std::map<String_, Handle_<ModelData_>>> shiftedSurfaces(n);
+
+        // Phase 1 (parallel across scenarios): rate curve refits, swap pricing, analytic options, and MarketIV surface fits.
+        ThreadPool_::GetInstance()->ParallelFor(n, [&](size_t begin, size_t end) {
+            for (size_t s = begin; s < end; ++s) {
+                const auto market = RefitScenarioCurves(baseBook, shiftedBooks[s], baseCache.market_, &reports[s]);
+                swapOutcomes[s] = EvaluateScenarioSwaps(baseBook, baseCache, market, !reports[s].refittedCurves_.empty());
+                analyticOptionOutcomes[s] = EvaluateScenarioAnalyticOptions(baseBook, shiftedBooks[s], baseCache, evalDate);
+                shiftedSurfaces[s] = RefitScenarioSurfaces(baseBook, shiftedBooks[s], baseCache, &reports[s]);
+            }
+        });
+
+        // Phase 2: assemble trades in canonical order and run multi-threaded JIT Monte Carlo (Bermudan LSMC & scripts).
+        ScriptValuationSettings_ valuation;
+        valuation.evaluationDate_ = evalDate;
+        valuation.fixings_ = baseBook.positions_.market_.fixings_;
+        for (size_t s = 0; s < n; ++s)
+            AssembleQuoteScenarioReport(baseBook, shiftedBooks[s], baseCache, swapOutcomes[s], analyticOptionOutcomes[s], shiftedSurfaces[s],
+                                        valuation, evalDate, &reports[s]);
+        return reports;
     }
 } // namespace Dal

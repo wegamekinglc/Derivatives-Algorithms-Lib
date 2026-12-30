@@ -4,6 +4,7 @@
 
 #include <dal/platform/platform.hpp>
 #include <dal/platform/strict.hpp>
+#include <dal/math/aad/detail/jit.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/storage/globals.hpp>
 #include <dal-public/src/global.hpp>
@@ -25,4 +26,17 @@ namespace Dal {
         XGLOBAL::ValuationMutationGuard_ probe(std::try_to_lock);
         return probe.OwnsLock();
     }
+
+    bool JitAvailable() { return AAD::Jit::Available(); }
+
+    bool JitAvx512Available() { return AAD::Jit::Avx512Available(); }
+
+    JitKernelCacheStats_ JitKernelCacheStats() {
+        const auto stats = AAD::Jit::KernelCacheStats();
+        return {stats.entries_, stats.codeBytes_, stats.maxEntries_, stats.maxCodeBytes_, stats.hits_, stats.misses_, stats.evictions_};
+    }
+
+    void ConfigureJitKernelCache(size_t maxEntries, size_t maxCodeBytes) { AAD::Jit::ConfigureKernelCache(maxEntries, maxCodeBytes); }
+
+    void ClearJitKernelCache(bool resetStats) { AAD::Jit::ClearKernelCache(resetStats); }
 } // namespace Dal

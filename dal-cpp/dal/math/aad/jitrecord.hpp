@@ -71,6 +71,17 @@ namespace Dal::AAD::Jit {
             Node_ node_;
         };
 
+        struct RawLoopCall_ {
+            size_t bodyId_ = 0;
+            size_t steps_ = 0;
+            size_t normalOffset_ = 0;
+            std::vector<size_t> invariants_;
+            std::vector<size_t> initCarries_;
+            std::vector<double> stepParams_;
+            std::vector<size_t> outSlots_;
+            std::vector<size_t> stepInputs_;
+        };
+
         RecordScope_* previous_;
         std::vector<RawEntry_> entries_;
         std::vector<size_t> activeRawSlots_;
@@ -78,7 +89,10 @@ namespace Dal::AAD::Jit {
         std::vector<size_t> outputRawSlots_;
         Guards_ rawGuards_;
         std::vector<Table2D_> tables2D_;
+        std::vector<std::shared_ptr<const LoopBody_>> loopBodies_;
+        std::vector<RawLoopCall_> rawLoopCalls_;
         std::unordered_map<size_t, size_t> rawToActive_;
+        std::unordered_map<size_t, size_t> rawToVarying_;
         std::unordered_map<std::uint64_t, size_t> constMap_;
         using Operations_ = std::unordered_map<std::uint64_t, size_t>;
         std::unique_ptr<Operations_> operations_;
@@ -126,6 +140,7 @@ namespace Dal::AAD::Jit {
 
         RecordNumber_ MarkInputNoDiff(double value) {
             const size_t raw = PushRaw(EntryKind_::VARYING_INPUT, Node_{Op_::CONSTANT, NO_OPERAND});
+            rawToVarying_.emplace(raw, varyingRawSlots_.size());
             varyingRawSlots_.push_back(raw);
             return RecordNumber_(value, raw, this);
         }
@@ -167,6 +182,70 @@ namespace Dal::AAD::Jit {
                 return NO_OPERAND;
             const auto it = rawToActive_.find(x.slot_);
             return it == rawToActive_.end() ? NO_OPERAND : it->second;
+        }
+
+        [[nodiscard]] size_t VaryingIndexOf(const RecordNumber_& x) const {
+            if (x.scope_ != this || x.slot_ == NO_OPERAND)
+                return NO_OPERAND;
+            const auto it = rawToVarying_.find(x.slot_);
+            return it == rawToVarying_.end() ? NO_OPERAND : it->second;
+        }
+
+        size_t AddLoopBody(LoopBody_ body) {
+            Admit(body.carries_ > 0 && body.body_.active_ == body.invariants_ + body.stepInputs_ + body.carries_, "Invalid JIT loop body");
+            Admit(body.body_.normals_ == body.stepParams_ + body.stepNormals_, "Invalid JIT loop inputs");
+            Admit(body.body_.outputs_.size() == body.carries_ && body.body_.loopCalls_.empty(), "Invalid JIT loop outputs");
+            for (size_t i = 0; i < loopBodies_.size(); ++i)
+                if (*loopBodies_[i] == body)
+                    return i;
+            const size_t id = loopBodies_.size();
+            Admit(id < MAX_SLOTS, "JIT loop body limit");
+            loopBodies_.push_back(std::make_shared<const LoopBody_>(std::move(body)));
+            return id;
+        }
+
+        std::vector<RecordNumber_> RecordLoop(size_t bodyId,
+                                              size_t steps,
+                                              size_t normalOffset,
+                                              const std::vector<RecordNumber_>& invariants,
+                                              const std::vector<RecordNumber_>& initCarries,
+                                              std::vector<double> stepParams,
+                                              const std::vector<double>& outPrimals,
+                                              const std::vector<RecordNumber_>& stepInputs = {}) {
+            Admit(bodyId < loopBodies_.size() && steps > 0, "Invalid JIT loop call");
+            const auto& body = *loopBodies_[bodyId];
+            Admit(invariants.size() == body.invariants_ && initCarries.size() == body.carries_ && outPrimals.size() == body.carries_,
+                  "Invalid JIT loop arity");
+            Admit(stepParams.size() == steps * body.stepParams_, "Invalid JIT loop params");
+            Admit(stepInputs.size() == steps * body.stepInputs_, "Invalid JIT loop step inputs");
+            Admit(normalOffset + steps * body.stepNormals_ <= varyingRawSlots_.size(), "Invalid JIT loop normals");
+            RawLoopCall_ call;
+            call.bodyId_ = bodyId;
+            call.steps_ = steps;
+            call.normalOffset_ = normalOffset;
+            call.stepParams_ = std::move(stepParams);
+            call.invariants_.reserve(invariants.size());
+            for (const auto& inv : invariants)
+                call.invariants_.push_back(Materialize(inv));
+            call.initCarries_.reserve(initCarries.size());
+            for (const auto& carry : initCarries)
+                call.initCarries_.push_back(Materialize(carry));
+            call.stepInputs_.reserve(stepInputs.size());
+            for (const auto& in : stepInputs)
+                call.stepInputs_.push_back(Materialize(in));
+            const size_t callId = rawLoopCalls_.size();
+            Admit(callId < MAX_SLOTS, "JIT loop call limit");
+            const size_t loopRaw = PushRaw(EntryKind_::NODE, Node_{Op_::LOOP, bodyId, callId});
+            call.outSlots_.reserve(body.carries_);
+            std::vector<RecordNumber_> outs;
+            outs.reserve(body.carries_);
+            for (size_t k = 0; k < body.carries_; ++k) {
+                const size_t outRaw = PushRaw(EntryKind_::NODE, Node_{Op_::LOOP_OUT, loopRaw, k});
+                call.outSlots_.push_back(outRaw);
+                outs.emplace_back(outPrimals[k], outRaw, this);
+            }
+            rawLoopCalls_.push_back(std::move(call));
+            return outs;
         }
 
         template <class Access_>
@@ -223,15 +302,45 @@ namespace Dal::AAD::Jit {
             for (size_t j = 0; j < varyingRawSlots_.size(); ++j)
                 remap[varyingRawSlots_[j]] = graph.active_ + j;
             graph.tables_ = tables2D_;
+            graph.loopBodies_ = loopBodies_;
             graph.nodes_.reserve(entries_.size() - graph.Inputs());
             for (size_t r = 0; r < entries_.size(); ++r) {
                 if (entries_[r].kind_ != EntryKind_::NODE)
                     continue;
                 const auto& n = entries_[r].node_;
+                if (n.op_ == Op_::LOOP) {
+                    remap[r] = graph.Push(Node_{Op_::LOOP, n.left_, n.right_}).slot_;
+                    continue;
+                }
+                if (n.op_ == Op_::LOOP_OUT) {
+                    remap[r] = graph.Push(Node_{Op_::LOOP_OUT, remap[n.left_], n.right_}).slot_;
+                    continue;
+                }
                 const size_t l = RemapOperand(n.left_, remap);
                 const size_t ri = RemapOperand(n.right_, remap);
                 const size_t t = n.op_ == Op_::LOOKUP2D ? static_cast<size_t>(n.third_) : RemapOperand(n.third_, remap);
                 remap[r] = graph.Push(Node_{n.op_, l, ri, n.literal_, t}).slot_;
+            }
+            graph.loopCalls_.reserve(rawLoopCalls_.size());
+            for (const auto& rc : rawLoopCalls_) {
+                LoopCall_ lc;
+                lc.bodyId_ = rc.bodyId_;
+                lc.steps_ = rc.steps_;
+                lc.normalOffset_ = rc.normalOffset_;
+                lc.stepParams_ = rc.stepParams_;
+                lc.invariants_.reserve(rc.invariants_.size());
+                for (const size_t s : rc.invariants_)
+                    lc.invariants_.push_back(remap[s]);
+                lc.initCarries_.reserve(rc.initCarries_.size());
+                for (const size_t s : rc.initCarries_)
+                    lc.initCarries_.push_back(remap[s]);
+                lc.outSlots_.reserve(rc.outSlots_.size());
+                for (const size_t s : rc.outSlots_)
+                    lc.outSlots_.push_back(remap[s]);
+                lc.stepInputs_.reserve(rc.stepInputs_.size());
+                for (const size_t s : rc.stepInputs_)
+                    lc.stepInputs_.push_back(remap[s]);
+                graph.loopCalls_.push_back(std::move(lc));
             }
             for (const size_t rawOut : outputRawSlots_)
                 graph.AddOutput(remap[rawOut]);

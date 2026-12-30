@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 
+#include <dal/math/aad/detail/jit.hpp>
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/platform.hpp>
 #include <dal/script/detail/simulationobserver.hpp>
@@ -198,6 +199,11 @@ namespace {
     };
 
     void AssertAppendExecution(const Script::SimResults_& result, const String_& mode) {
+        if (mode == "jit" && Dal::AAD::Jit::Available()) {
+            ASSERT_EQ(result.aad_.Backend(), "JIT");
+            ASSERT_TRUE(result.aad_.fallback_.empty());
+            return;
+        }
         ASSERT_EQ(result.aad_.Backend(), "DOUBLE");
         if (mode == "tree")
             ASSERT_EQ(result.aad_.fallback_, "Compiled script disabled");
@@ -266,18 +272,19 @@ TEST(ScriptTest, TestChunkConcurrentPreparedDoubleRequestsPreserveAppendPayoffs)
     const Date_ today(2024, 1, 2);
     Script::ScriptValuationSettings_ valuation;
     valuation.evaluationDate_ = today;
-    for (const String_ mode : {String_("tree"), String_("AADET"), String_("fallback")}) {
+    for (const String_ mode : {String_("tree"), String_("AADET"), String_("jit"), String_("fallback")}) {
         SCOPED_TRACE(mode.c_str());
         Script::MonteCarloSettings_ settings;
         settings.compiled_ = mode != "tree";
         settings.aadEngine_ = mode == "AADET" ? "AADET" : "JIT";
+        const String_ script = mode == "fallback" ? "APPEND(v, 3) IF SPOT() > 0.5 THEN APPEND(v, 7) END x = v[0] pay PAYS SUM(v)"
+                                                  : "APPEND(v, 3) IF SPOT() > 0.5 THEN APPEND(v, 7) END pay PAYS SUM(v)";
         Vector_<std::future<Script::SimResults_>> calls;
         calls.reserve(4);
         std::promise<void> start;
         const auto ready = start.get_future().share();
         for (size_t caller = 0; caller < 4; ++caller) {
-            const Script::ScriptProductData_ product("append", {Cell_(today.AddDays(1))},
-                                                      {"APPEND(v, 3) IF SPOT() > 0.5 THEN APPEND(v, 7) END pay PAYS SUM(v)"});
+            const Script::ScriptProductData_ product("append", {Cell_(today.AddDays(1))}, {script});
             const Handle_<ModelData_> data(new BSModelData_("bs", caller % 2 ? 0.25 : 1.0, 0.0, 0.0, 0.0));
             auto model = CreateModel<double>(data);
             auto prepared = Script::PrepareScript(product, model.get(), valuation, settings);

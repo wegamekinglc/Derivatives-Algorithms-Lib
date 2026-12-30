@@ -59,6 +59,7 @@ namespace {
     MonteCarloSettings_ CheckpointSettings() {
         MonteCarloSettings_ simulation;
         simulation.compiled_ = true;
+        simulation.aadEngine_ = "AADET";
         simulation.smooth_ = 2.0;
         simulation.lsmcBasisDegree_ = 2;
         simulation.lsmcTrainingPaths_ = 257;

@@ -601,3 +601,15 @@ TEST(GSRSLVCalibrationTest, TestCompiledJitMultiPayoffOtmSkipMatchesAadet) {
     const Vector_<EuropeanRateOption_> basket{Bond(0.95), Bond(1.25), Bond(0.98)};
     VerifyCompiledJitAndAadetParity(model, basket, labels, oddPairs);
 }
+
+TEST(GSRSLVCalibrationTest, TestParallelPrepackedAndLongGridLoopJitMatchAadet) {
+    const auto base = Model(1.05, 0.35);
+    const Vector_<String_> labels{"leverage:0:0", "volOfVol"};
+    const Vector_<EuropeanRateOption_> basket{Bond(0.95), Bond(0.98)};
+    VerifyCompiledJitAndAadetParity(base, basket, labels, {1024, 1729});
+
+    // Long grid (>= 256 steps) exercises RecordScope_::RecordLoop path inside GSRSLV_.
+    GSRSLVSettings_ longSettings{base.kappa_, base.volOfVol_, base.varianceCorrelations_, 1.0 / 300.0};
+    const GSRSLVModelData_ longModel("long", base.gaussian_, base.leverage_, longSettings);
+    VerifyCompiledJitAndAadetParity(longModel, {Bond(0.96)}, labels, {64, 1729});
+}
