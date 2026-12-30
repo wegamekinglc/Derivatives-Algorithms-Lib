@@ -1374,8 +1374,8 @@ TEST(ScriptJitTest, TestHardBranchAppendAcrossEvents) {
     const auto aad = Script::MCSimulation<Number_>(repeated, model, 9, Cases::Valuation(), Cases::Settings("JIT"));
     ASSERT_DOUBLE_EQ(aad.aggregated_ / 9, 21.0);
     if (Script::JitAvailable())
-        ASSERT_EQ(aad.aad_.fallback_, "Unsupported JIT branch");
-    CheckRecordedReplay(aad, Script::MCSimulation<Number_>(repeated, model, 9, Cases::Valuation(), Cases::Settings("AADET")));
+        ASSERT_TRUE(aad.aad_.WholePath()) << aad.aad_.fallback_.c_str();
+    Check(aad, Script::MCSimulation<Number_>(repeated, model, 9, Cases::Valuation(), Cases::Settings("AADET")), 9);
 }
 
 TEST(ScriptJitTest, TestHardBranchAppendLoopFitsJitGraph) {
@@ -2638,4 +2638,73 @@ TEST(ScriptJitTest, TestLoopedNonUniformCalendarSchedulesShareCompiledKernel) {
     ASSERT_TRUE(jitB.aad_.cacheHit_);
     Check(jitA, Script::MCSimulation<Number_>(prodA, model, 515, Cases::Valuation(), refSet), 515);
     Check(jitB, Script::MCSimulation<Number_>(prodB, model, 515, Cases::Valuation(), refSet), 515);
+}
+
+TEST(ScriptJitTest, TestFuzzyBranchWithVectorsUsesJit) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    constexpr size_t paths = 515;
+    const auto model = Cases::Model("call");
+
+    // 1. Vector declared and populated outside a scalar FuzzyIf (nVec == 0).
+    const Script::ScriptProductData_ untouched(
+        "fuzzy_if_vec_untouched", {Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"APPEND(v, SPOT())", "IF SPOT() > 100 THEN bonus = 5 ELSE bonus = 1 END pay PAYS AVERAGE(v) + bonus"});
+    const auto jitUntouched = Script::MCSimulation<Number_>(untouched, model, paths, Cases::Valuation(), Cases::Settings("JIT"));
+    const auto refUntouched = Script::MCSimulation<Number_>(untouched, model, paths, Cases::Valuation(), Cases::Settings("AADET"));
+    ASSERT_TRUE(jitUntouched.aad_.WholePath()) << jitUntouched.aad_.fallback_.c_str();
+    Check(jitUntouched, refUntouched, paths);
+
+    // 2. Symmetric vector append inside a FuzzyIf (nVec > 0).
+    const Script::ScriptProductData_ symmetric(
+        "fuzzy_if_vec_symmetric", {Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"IF SPOT() > 100 THEN APPEND(v, SPOT() - 90) ELSE APPEND(v, 5) END",
+         "IF SPOT() > 95 THEN APPEND(v, SPOT() - 85) ELSE APPEND(v, 3) END pay PAYS SUM(v)"});
+    const auto jitSym = Script::MCSimulation<Number_>(symmetric, model, paths, Cases::Valuation(), Cases::Settings("JIT"));
+    const auto refSym = Script::MCSimulation<Number_>(symmetric, model, paths, Cases::Valuation(), Cases::Settings("AADET"));
+    ASSERT_TRUE(jitSym.aad_.WholePath()) << jitSym.aad_.fallback_.c_str();
+    Check(jitSym, refSym, paths);
+}
+
+TEST(ScriptJitTest, TestParallelForChunkedIrnAndLsmcParity) {
+    if (!Script::JitAvailable())
+        GTEST_SKIP();
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(TODAY);
+    constexpr size_t paths = 8195;
+    const auto model = Cases::Model("call");
+
+    // Multi-chunk IRN forward + AAD + second-order across ParallelFor workers.
+    const Script::ScriptProductData_ vecProd(
+        "parallel_irn_vec", {Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"IF SPOT() > 100 THEN APPEND(v, SPOT() - 90) ELSE APPEND(v, 5) END",
+         "APPEND(v, SPOT() * 0.1) pay PAYS SUM(v)"});
+    auto makeIrn = [](const String_& engine) {
+        auto s = Cases::Settings(engine);
+        s.rsg_ = "irn";
+        return s;
+    };
+    const auto jitIrn = Script::MCSimulation<Number_>(vecProd, model, paths, Cases::Valuation(), makeIrn("JIT"));
+    const auto refIrn = Script::MCSimulation<Number_>(vecProd, model, paths, Cases::Valuation(), makeIrn("AADET"));
+    ASSERT_TRUE(jitIrn.aad_.WholePath()) << jitIrn.aad_.fallback_.c_str();
+    Check(jitIrn, refIrn, paths);
+
+    // Multi-chunk LSMC training + hard replay + AAD replay via ParallelFor fast paths.
+    const Script::ScriptProductData_ berm(
+        "parallel_lsmc_bermudan", {Cell_("K"), Cell_(TODAY.AddDays(180)), Cell_(TODAY.AddDays(365))},
+        {"102.0", "EXERCISE MAX(K - SPOT(), 0)", "EXERCISE MAX(K - SPOT(), 0)"});
+    const auto makeLsmc = [](const String_& engine, bool aad) {
+        auto s = Cases::Settings(engine);
+        s.enableAad_ = aad;
+        s.lsmcTrainingPaths_ = 4096;
+        return s;
+    };
+    const auto jitHard = Script::MCSimulation<double>(berm, model, paths, Cases::Valuation(), makeLsmc("JIT", false));
+    const auto refHard = Script::MCSimulation<double>(berm, model, paths, Cases::Valuation(), makeLsmc("AADET", false));
+    ASSERT_TRUE(jitHard.aad_.WholePath()) << jitHard.aad_.fallback_.c_str();
+    ASSERT_NEAR(jitHard.aggregated_ / paths, refHard.aggregated_ / paths, 1e-10);
+    const auto jitAad = Script::MCSimulation<Number_>(berm, model, paths, Cases::Valuation(), makeLsmc("JIT", true));
+    const auto refAad = Script::MCSimulation<Number_>(berm, model, paths, Cases::Valuation(), makeLsmc("AADET", true));
+    ASSERT_TRUE(jitAad.aad_.WholePath()) << jitAad.aad_.fallback_.c_str();
+    Check(jitAad, refAad, paths);
 }

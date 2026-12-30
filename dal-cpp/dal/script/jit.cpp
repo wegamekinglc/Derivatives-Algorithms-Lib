@@ -919,23 +919,55 @@ namespace Dal::Script {
                     return false;
                 }
 
+                void BlendFuzzyBranchVectors(size_t nVec,
+                                             size_t vecBase,
+                                             const std::vector<size_t>& prefixSizes,
+                                             Scalar_ degree,
+                                             Scalar_ falseDegree,
+                                             const State_& yes,
+                                             State_* state) {
+                    Admit(yes.vecCount_ == state->vecCount_ && yes.vectors_.size() == state->vectors_.size(), "Conditional JIT vector append");
+                    for (size_t v = 0; v < state->vectors_.size(); ++v)
+                        Admit(yes.vectors_[v].size() == state->vectors_[v].size(), "Conditional JIT vector append");
+                    for (size_t k = 0; k < nVec; ++k) {
+                        const size_t idx = static_cast<size_t>(ops_[vecBase + k]);
+                        auto& noVec = state->vectors_.at(idx);
+                        const auto& yesVec = yes.vectors_.at(idx);
+                        for (size_t j = prefixSizes[idx]; j < noVec.size(); ++j)
+                            if (yesVec[j].slot_ != noVec[j].slot_)
+                                noVec[j] = degree * yesVec[j] + falseDegree * noVec[j];
+                    }
+                }
+
+                void BlendFuzzyBranchScalars(size_t count, size_t slotBase, Scalar_ degree, Scalar_ falseDegree, const State_& yes, State_* state) {
+                    for (size_t k = 0; k < count; ++k) {
+                        const auto slot = ops_[slotBase + k];
+                        auto& value = state->vars_.at(slot);
+                        value = degree * yes.vars_.at(slot) + falseDegree * value;
+                    }
+                }
+
                 size_t Branch(size_t pc, State_* state, size_t depth) {
-                    Admit(!exercise_ && depth < 16 && state->vectors_.empty(), "Unsupported JIT branch");
+                    Admit(!exercise_ && depth < 16 && state->condVecs_.empty(), "Unsupported JIT branch");
                     auto degree = state->Pop();
                     const size_t middle = ops_[pc + 1], end = ops_[pc + 2], count = ops_[pc + 3], vectors = pc + 4 + count;
-                    Admit(vectors < middle && middle <= end && end <= ops_.size() && ops_[vectors] == 0, "Unsupported branch layout");
+                    Admit(vectors < middle && middle <= end && end <= ops_.size(), "Unsupported branch layout");
+                    const size_t nVec = static_cast<size_t>(ops_[vectors]);
+                    const size_t bodyStart = vectors + 1 + nVec;
+                    Admit(bodyStart <= middle, "Unsupported branch layout");
+                    std::vector<size_t> prefixSizes(state->vectors_.size());
+                    for (size_t v = 0; v < prefixSizes.size(); ++v)
+                        prefixSizes[v] = state->vectors_[v].size();
                     auto yes = *state;
-                    Lower(vectors + 1, middle, &yes, depth + 1);
+                    Lower(bodyStart, middle, &yes, depth + 1);
                     Lower(middle, end, state, depth + 1);
                     if (!secondOrder_)
                         path_->graph_.guards_.degrees_.push_back(degree.slot_);
                     // At 0 and 1 the interpreter executes only the selected arm.
                     degree = Min(one_, Max(zero_, degree));
-                    for (size_t k = 0; k < count; ++k) {
-                        const auto slot = ops_[pc + 4 + k];
-                        auto& value = state->vars_.at(slot);
-                        value = degree * yes.vars_.at(slot) + (one_ - degree) * value;
-                    }
+                    const auto falseDegree = one_ - degree;
+                    BlendFuzzyBranchScalars(count, pc + 4, degree, falseDegree, yes, state);
+                    BlendFuzzyBranchVectors(nVec, vectors + 1, prefixSizes, degree, falseDegree, yes, state);
                     return end;
                 }
 
@@ -1939,12 +1971,33 @@ namespace Dal::Script {
             struct PricingStream_ {
                 size_t offset_;
                 std::optional<uint64_t> scrambleKey_;
+                bool useSkipTo_ = false;
             };
+
+            void SkipStreamRng(Random_* random, size_t pathIndex, bool useSkipTo) {
+                if (!random)
+                    return;
+                if (useSkipTo)
+                    random->SkipTo(pathIndex);
+                else
+                    random->SkipNormalTo(pathIndex);
+            }
 
             std::unique_ptr<Random_> IrnPositioner(const AADBatchSettings_& settings, const AAD::Model_<double>& model) {
                 if (settings.rsg_ != "irn" || ThreadPool_::GetInstance()->NumThreads() == 1)
                     return nullptr;
                 return CreateRNG(settings.rsg_, model, settings.useBb_, std::nullopt, settings.normalPrecision_);
+            }
+
+            template <class W_, class R_>
+            void EvaluateSingleChunkWorker(size_t nActive, const ChunkPlan_& chunks, const W_& worker, const R_& reduce) {
+                AADBatchValues_ partial(nActive);
+                worker([&](const auto& evaluate) {
+                    for (size_t i = 0; i < chunks.BatchCount(); ++i) {
+                        evaluate(chunks.BatchAt(i), &partial, nullptr);
+                        reduce(partial);
+                    }
+                });
             }
 
             template <class PackT_>
@@ -1979,8 +2032,8 @@ namespace Dal::Script {
                         std::fill(tls.risks_.begin(), tls.risks_.end(), 0.0);
                         if (positioned)
                             random = std::move(positioned);
-                        else if (random)
-                            random->SkipNormalTo(stream.offset_ + batch.firstPath_);
+                        else
+                            SkipStreamRng(random.get(), stream.offset_ + batch.firstPath_, stream.useSkipTo_);
                         double total = RunEvaluateFullPacks(graph, kernel, batch.pathCount_ / LANES, maxTilePacks, random.get(), &tls.draws_,
                                                             tls.space_.data(), adjoints, tls.normalsBuf_.data(), &tls.pack4Buf_, &tls.risks_);
                         total += RunEvaluateTailPack(graph, kernel, batch.pathCount_ % LANES, random.get(), &tls.draws_, tls.space_.data(), adjoints,
@@ -1999,19 +2052,12 @@ namespace Dal::Script {
                 };
                 auto* pool = ThreadPool_::GetInstance();
                 if (pool->NumThreads() == 1 || chunks.BatchCount() == 1) {
-                    // A single worker already produces complete chunks in reduction order.
-                    AADBatchValues_ partial(graph.active_);
-                    worker([&](const auto& evaluate) {
-                        for (size_t i = 0; i < chunks.BatchCount(); ++i) {
-                            evaluate(chunks.BatchAt(i), &partial, nullptr);
-                            reduce(partial);
-                        }
-                    });
+                    EvaluateSingleChunkWorker(graph.active_, chunks, worker, reduce);
                     return;
                 }
                 const size_t capacity = ChunkPartialCapacity(chunks.BatchCount(), (1 + graph.active_) * sizeof(double));
                 OrderedChunkResults_<AADBatchValues_> partials(MakeSimulationPartials(capacity, [&] { return AADBatchValues_(graph.active_); }));
-                RunChunkWorkers(pool, chunks, &partials, IrnPositioner(settings, model), worker, reduce);
+                RunChunkWorkers(pool, chunks, &partials, IrnPositioner(settings, model), worker, reduce, stream.offset_, stream.useSkipTo_);
             }
 
             void Evaluate(const Path_& path,
@@ -2029,7 +2075,7 @@ namespace Dal::Script {
 
             bool SupportsExercise(const PreparedScript_& prepared) {
                 const auto& s = prepared.Simulation();
-                return !s.lsmcTrainingMemoryMb_ && s.rsg_ != "irn";
+                return !s.lsmcTrainingMemoryMb_;
             }
 
             Vector_<> BindCoefficients(const AAD::GSR_<double>* rates, size_t) {
@@ -5921,7 +5967,7 @@ namespace Dal::Script {
                     exercise->replicates_ > 1 ? exercise->replicates_ : static_cast<size_t>(sim.lsmcRqmcReplicates_.value_or(1));
                 const auto seed = exercise->pricingSeed_ ? exercise->pricingSeed_ : sim.lsmcPricingSeed_;
                 for (size_t r = 0; r < replicates; ++r) {
-                    const PricingStream_ stream{exercise->offset_ + r * settings.nPaths_, LsmcPricingScrambleKey(replicates, seed, r)};
+                    const PricingStream_ stream{exercise->offset_ + r * settings.nPaths_, LsmcPricingScrambleKey(replicates, seed, r), true};
                     Evaluate(path, code, model, inputs, settings, stream, totals);
                 }
                 if (replicates > 1) {
@@ -6149,16 +6195,19 @@ namespace Dal::Script {
                         NormalizeSecondOrderChunk(invPaths, includePrimal, values);
                     });
                 };
-                auto positioner = axes.stream_.offset_ == 0 ? IrnPositioner(settings, model) : nullptr;
-                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, std::move(positioner), worker, [&](const SecondOrderChunk_& partial) {
-                    if (includePrimal) {
-                        result->aggregated_ += partial.aggregated_;
-                        for (size_t i = 0; i < graph.active_; ++i)
-                            result->risks_[i] += partial.risks_[i];
-                    }
-                    for (size_t d = 0; d < axes.count_ * axes.width_; ++d)
-                        result->secondOrderRisks_[axes.offset_ * axes.width_ + d] += partial.secondOrderRisks_[d];
-                });
+                auto positioner = IrnPositioner(settings, model);
+                RunChunkWorkers(
+                    ThreadPool_::GetInstance(), chunks, &partials, std::move(positioner), worker,
+                    [&](const SecondOrderChunk_& partial) {
+                        if (includePrimal) {
+                            result->aggregated_ += partial.aggregated_;
+                            for (size_t i = 0; i < graph.active_; ++i)
+                                result->risks_[i] += partial.risks_[i];
+                        }
+                        for (size_t d = 0; d < axes.count_ * axes.width_; ++d)
+                            result->secondOrderRisks_[axes.offset_ * axes.width_ + d] += partial.secondOrderRisks_[d];
+                    },
+                    axes.stream_.offset_, axes.stream_.useSkipTo_);
             }
 
             void EvaluateSecondOrder(const Graph_& graph,
@@ -6317,7 +6366,6 @@ namespace Dal::Script {
                 Admit(JitAvailable(), "Native JIT unavailable");
                 Admit(req.compiled_ != nullptr, "Tree evaluation");
                 Admit(!req.anyConditional_ || req.condByDay_ != nullptr, "Missing LSMC condition storage");
-                Admit(req.prepared_.Simulation().rsg_ != "irn", "Unsupported JIT RNG");
                 Admit(req.exerciseDayCount_ > 0, "No LSMC exercise days");
             }
 
@@ -6545,12 +6593,56 @@ namespace Dal::Script {
                 }
             };
 
+            std::vector<std::unique_ptr<Random_>> PrepositionIrnBatches(const MonteCarloSettings_& sim,
+                                                                        const AAD::Model_<double>& model,
+                                                                        const BatchPlan_& plan,
+                                                                        size_t offset,
+                                                                        std::optional<uint64_t> scrambleKey) {
+                std::vector<std::unique_ptr<Random_>> positioned;
+                if (sim.rsg_ != "irn" || plan.BatchCount() <= 1 || ThreadPool_::GetInstance()->NumThreads() <= 1)
+                    return positioned;
+                auto cursor = CreateRNG(sim.rsg_, model, sim.useBb_, scrambleKey, sim.normalPrecision_);
+                if (!cursor)
+                    return positioned;
+                positioned.resize(plan.BatchCount());
+                for (size_t b = 0; b < plan.BatchCount(); ++b) {
+                    cursor->SkipTo(offset + plan.BatchAt(b).firstPath_);
+                    Dal::Detail::BufferCapacitySuspension_ suspension;
+                    positioned[b] = cursor->Clone();
+                }
+                return positioned;
+            }
+
+            template <class PackT_>
+            bool RunTrainingFullPacks(const JitLsmcTrainingRequest_& req,
+                                      const Kernel_& kernel,
+                                      size_t normals,
+                                      size_t maxTilePacks,
+                                      size_t firstPath,
+                                      size_t fullPacks,
+                                      Random_* rng,
+                                      TlsJitBuffers_<PackT_>* tls,
+                                      TrainingWorker_<PackT_>* worker) {
+                constexpr size_t LANES = PackLanes<PackT_>();
+                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
+                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
+                    const size_t basePath = firstPath + done * LANES;
+                    FillTrainingTile(normals, tilePacks, basePath, rng, req.gaussians_, req.gaussianOffset_, &tls->draws_, tls->normalsBuf_.data(),
+                                     &tls->pack4Buf_);
+                    kernel.ForwardBatch(worker->space_.data(), tls->normalsBuf_.data(), tilePacks, tls->outBuf_.data());
+                    if (!ScatterTrainingOutputs(req, tls->outBuf_.data(), tilePacks, basePath, LANES))
+                        return false;
+                }
+                return true;
+            }
+
             template <class PackT_>
             bool RunTrainingBatch(const JitLsmcTrainingRequest_& req,
                                   const Kernel_& kernel,
                                   size_t normals,
                                   size_t maxTilePacks,
                                   const PathBatch_& batch,
+                                  Random_* positioned,
                                   TrainingWorker_<PackT_>* worker) {
                 constexpr size_t LANES = PackLanes<PackT_>();
                 TlsJitLease_<PackT_> lease;
@@ -6558,26 +6650,18 @@ namespace Dal::Script {
                 tls.draws_.Resize(normals);
                 EnsureAtLeast(&tls.normalsBuf_, maxTilePacks * std::max<size_t>(1, normals));
                 EnsureAtLeast(&tls.outBuf_, maxTilePacks * worker->outCount_);
-                if (worker->random_)
-                    worker->random_->SkipTo(req.pathOffset_ + batch.firstPath_);
+                Random_* rng = positioned ? positioned : worker->random_.get();
+                if (!positioned && rng)
+                    rng->SkipTo(req.pathOffset_ + batch.firstPath_);
                 const size_t fullPacks = batch.pathCount_ / LANES;
-                for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
-                    const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
-                    const size_t basePath = batch.firstPath_ + done * LANES;
-                    FillTrainingTile(normals, tilePacks, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &tls.draws_,
-                                     tls.normalsBuf_.data(), &tls.pack4Buf_);
-                    kernel.ForwardBatch(worker->space_.data(), tls.normalsBuf_.data(), tilePacks, tls.outBuf_.data());
-                    if (!ScatterTrainingOutputs(req, tls.outBuf_.data(), tilePacks, basePath, LANES))
-                        return false;
-                }
+                if (!RunTrainingFullPacks(req, kernel, normals, maxTilePacks, batch.firstPath_, fullPacks, rng, &tls, worker))
+                    return false;
                 const size_t tail = batch.pathCount_ % LANES;
                 if (tail > 0) {
                     const size_t basePath = batch.firstPath_ + fullPacks * LANES;
-                    FillTrainingTail(normals, tail, basePath, worker->random_.get(), req.gaussians_, req.gaussianOffset_, &tls.draws_,
-                                     tls.normalsBuf_.data());
+                    FillTrainingTail(normals, tail, basePath, rng, req.gaussians_, req.gaussianOffset_, &tls.draws_, tls.normalsBuf_.data());
                     kernel.ForwardBatch(worker->space_.data(), tls.normalsBuf_.data(), 1, tls.outBuf_.data());
-                    if (!ScatterTrainingOutputs(req, tls.outBuf_.data(), 1, basePath, tail))
-                        return false;
+                    return ScatterTrainingOutputs(req, tls.outBuf_.data(), 1, basePath, tail);
                 }
                 return true;
             }
@@ -6590,13 +6674,17 @@ namespace Dal::Script {
                                          size_t normals,
                                          size_t maxTilePacks,
                                          size_t outCount) {
+                auto positioned = req.gaussians_
+                                      ? std::vector<std::unique_ptr<Random_>>()
+                                      : PrepositionIrnBatches(req.prepared_.Simulation(), req.model_, req.batchPlan_, req.pathOffset_, req.scrambleKey_);
                 std::atomic<bool> failed{false};
-                RunLsmcBatches<TrainingWorker_<PackT_>>(req.batchPlan_, [&](size_t, const PathBatch_& batch, auto& local) {
+                RunLsmcBatches<TrainingWorker_<PackT_>>(req.batchPlan_, [&](size_t index, const PathBatch_& batch, auto& local) {
                     if (failed.load(std::memory_order_relaxed))
                         return;
                     if (!local)
                         local = std::make_unique<TrainingWorker_<PackT_>>(req, kernel, inputs, passiveValues, normals, maxTilePacks, outCount);
-                    if (!RunTrainingBatch(req, kernel, normals, maxTilePacks, batch, local.get()))
+                    Random_* batchRng = index < positioned.size() ? positioned[index].get() : nullptr;
+                    if (!RunTrainingBatch(req, kernel, normals, maxTilePacks, batch, batchRng, local.get()))
                         failed.store(true, std::memory_order_relaxed);
                 });
                 return !failed.load(std::memory_order_relaxed);
@@ -6620,9 +6708,10 @@ namespace Dal::Script {
             bool RunForwardValueBatch(size_t normals,
                                       const Kernel_& kernel,
                                       size_t maxTilePacks,
-                                      size_t offset,
+                                      const PricingStream_& stream,
                                       const PathBatch_& batch,
                                       Random_* random,
+                                      bool positioned,
                                       Vector_<>* draws,
                                       PackT_* space,
                                       PackT_* normalsBuf,
@@ -6631,8 +6720,8 @@ namespace Dal::Script {
                                       double* sumOut) {
                 constexpr size_t LANES = PackLanes<PackT_>();
                 double sum = 0.0;
-                if (random)
-                    random->SkipNormalTo(offset + batch.firstPath_);
+                if (!positioned)
+                    SkipStreamRng(random, stream.offset_ + batch.firstPath_, stream.useSkipTo_);
                 const size_t fullPacks = batch.pathCount_ / LANES;
                 for (size_t done = 0; done < fullPacks; done += maxTilePacks) {
                     const size_t tilePacks = std::min(maxTilePacks, fullPacks - done);
@@ -6677,16 +6766,21 @@ namespace Dal::Script {
                         tls.space_[i].fill(inputs[i]);
                     kernel.BindPassiveParams(tls.space_.data(), path.passiveValues_);
                     kernel.Prepare(tls.space_.data());
-                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_>) {
+                    run([&](const PathBatch_& batch, double* value, std::unique_ptr<Random_> positioned) {
                         if (failed.load(std::memory_order_relaxed))
                             return;
-                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, stream.offset_, batch, random.get(), &tls.draws_,
+                        const bool hasPos = positioned != nullptr;
+                        if (hasPos)
+                            random = std::move(positioned);
+                        if (!RunForwardValueBatch(graph.normals_, kernel, maxTilePacks, stream, batch, random.get(), hasPos, &tls.draws_,
                                                   tls.space_.data(), tls.normalsBuf_.data(), tls.outBuf_.data(), &tls.pack4Buf_, value))
                             failed.store(true, std::memory_order_relaxed);
                     });
                 };
                 double sum = 0.0;
-                RunChunkWorkers(ThreadPool_::GetInstance(), chunks, &partials, nullptr, worker, [&](double partial) { sum += partial; });
+                RunChunkWorkers(
+                    ThreadPool_::GetInstance(), chunks, &partials, IrnPositioner(settings, model), worker, [&](double partial) { sum += partial; },
+                    stream.offset_, stream.useSkipTo_);
                 if (failed.load(std::memory_order_relaxed))
                     return false;
                 *totalOut = sum;
@@ -7068,11 +7162,19 @@ namespace Dal::Script {
                                     size_t pricingOffset,
                                     std::optional<uint64_t> scrambleKey,
                                     const PathBatch_& batch,
+                                    Random_* positioned,
                                     const ChunkPlan_& chunks,
                                     Vector_<>* chunkSums,
                                     HardReplayBatchOut_* out) {
                 const auto& sim = req.prepared_.Simulation();
-                auto random = CreateRNG(sim.rsg_, req.model_, sim.useBb_, scrambleKey, sim.normalPrecision_);
+                std::unique_ptr<Random_> ownedRng;
+                Random_* random = positioned;
+                if (!random) {
+                    ownedRng = CreateRNG(sim.rsg_, req.model_, sim.useBb_, scrambleKey, sim.normalPrecision_);
+                    random = ownedRng.get();
+                    if (random)
+                        random->SkipTo(pricingOffset + batch.firstPath_);
+                }
                 TlsJitLease_<PackT_> lease;
                 auto& tls = lease.Get();
                 const size_t nDays = req.regressions_.size();
@@ -7084,12 +7186,10 @@ namespace Dal::Script {
                     tls.space_[i].fill(inputs[i]);
                 kernel.BindPassiveParams(tls.space_.data(), passiveValues);
                 kernel.Prepare(tls.space_.data());
-                if (random)
-                    random->SkipTo(pricingOffset + batch.firstPath_);
                 for (size_t first = 0; first < batch.pathCount_; first += chunks.BatchSize()) {
                     const size_t count = std::min(chunks.BatchSize(), batch.pathCount_ - first);
                     double cSum = 0.0;
-                    if (!RunHardReplayChunk(kernel, normals, nDays, maxTilePacks, count, random.get(), &tls.draws_, tls.space_.data(),
+                    if (!RunHardReplayChunk(kernel, normals, nDays, maxTilePacks, count, random, &tls.draws_, tls.space_.data(),
                                             tls.normalsBuf_.data(), tls.outBuf_.data(), &tls.pack4Buf_, &cSum, &out->sumSq_, &out->counts_))
                         return false;
                     (*chunkSums)[(batch.firstPath_ + first) / chunks.BatchSize()] = cSum;
@@ -7116,6 +7216,24 @@ namespace Dal::Script {
                 return std::isfinite(sum) && std::isfinite(sumSq);
             }
 
+            template <class F_> void DispatchIndexedBatches(size_t count, const F_& runBatch) {
+                auto* pool = ThreadPool_::GetInstance();
+                if (UseSimulationParallelFor(pool, count)) {
+                    pool->ParallelFor(
+                        count,
+                        [&](size_t begin, size_t end) {
+                            for (size_t b = begin; b < end; ++b)
+                                runBatch(b);
+                        },
+                        1U);
+                    return;
+                }
+                SimulationTaskGroup_ tasks(pool, count);
+                for (size_t b = 0; b < count; ++b)
+                    tasks.Spawn([&, b]() { return runBatch(b); });
+                tasks.Complete();
+            }
+
             template <class PackT_>
             bool RunHardReplayWorkersTyped(const JitLsmcHardReplayRequest_& req,
                                            const Kernel_& kernel,
@@ -7130,24 +7248,22 @@ namespace Dal::Script {
                                            Vector_<size_t>* countsOut) {
                 const ChunkPlan_ chunks(req.batchPlan_.PathCount());
                 const size_t nDays = req.regressions_.size();
+                const size_t nBatches = req.batchPlan_.BatchCount();
                 Vector_<> chunkSums(chunks.BatchCount(), 0.0);
-                Vector_<HardReplayBatchOut_> outs(req.batchPlan_.BatchCount());
+                Vector_<HardReplayBatchOut_> outs(nBatches);
                 for (auto& o : outs)
                     o.counts_ = Vector_<size_t>(nDays, 0);
+                auto positioned = PrepositionIrnBatches(req.prepared_.Simulation(), req.model_, req.batchPlan_, pricingOffset, scrambleKey);
                 std::atomic<bool> failed{false};
-                SimulationTaskGroup_ tasks(ThreadPool_::GetInstance(), req.batchPlan_.BatchCount());
-                for (size_t b = 0; b < req.batchPlan_.BatchCount(); ++b) {
-                    const PathBatch_ batch = req.batchPlan_.BatchAt(b);
-                    tasks.Spawn([&, b, batch]() {
-                        if (failed.load(std::memory_order_relaxed))
-                            return true;
-                        if (!RunHardReplayBatch<PackT_>(req, kernel, inputs, passiveValues, normals, maxTilePacks, pricingOffset, scrambleKey, batch,
-                                                        chunks, &chunkSums, &outs[b]))
-                            failed.store(true, std::memory_order_relaxed);
+                DispatchIndexedBatches(nBatches, [&](size_t b) {
+                    if (failed.load(std::memory_order_relaxed))
                         return true;
-                    });
-                }
-                tasks.Complete();
+                    Random_* batchRng = b < positioned.size() ? positioned[b].get() : nullptr;
+                    if (!RunHardReplayBatch<PackT_>(req, kernel, inputs, passiveValues, normals, maxTilePacks, pricingOffset, scrambleKey,
+                                                    req.batchPlan_.BatchAt(b), batchRng, chunks, &chunkSums, &outs[b]))
+                        failed.store(true, std::memory_order_relaxed);
+                    return true;
+                });
                 if (failed.load(std::memory_order_relaxed))
                     return false;
                 return ReduceHardReplayOuts(chunkSums, outs, nDays, sumOut, sumSqOut, countsOut);
@@ -7636,7 +7752,6 @@ namespace Dal::Script {
             JitAttempt_ attempt("LSMC.HardReplay", req.execution_);
             try {
                 Admit(JitAvailable() && req.compiled_ != nullptr && !req.regressions_.empty(), "Unsupported hard LSMC JIT replay");
-                Admit(req.prepared_.Simulation().rsg_ != "irn", "Unsupported hard LSMC JIT replay");
                 const auto& sim = req.prepared_.Simulation();
                 const auto& product = req.prepared_.Product();
                 const auto& consts = product.ConstVarValues();
@@ -7955,7 +8070,7 @@ namespace Dal::Script {
                 const auto seed = req.exercise_.pricingSeed_ ? req.exercise_.pricingSeed_ : simulation.lsmcPricingSeed_;
                 double sum = 0.0;
                 for (size_t r = 0; r < count; ++r) {
-                    const PricingStream_ stream{req.exercise_.offset_ + r * req.nPaths_, LsmcPricingScrambleKey(count, seed, r)};
+                    const PricingStream_ stream{req.exercise_.offset_ + r * req.nPaths_, LsmcPricingScrambleKey(count, seed, r), true};
                     double value = 0.0;
                     if (!EvaluateForwardValue(path, kernel, req.model_, inputs, settings, stream, &value))
                         return attempt.Finish(false);
