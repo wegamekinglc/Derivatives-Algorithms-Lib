@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -6,7 +7,9 @@
 #include <initializer_list>
 #include <limits>
 #include <list>
+#include <map>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
@@ -35,6 +38,52 @@
 #endif
 
 namespace Dal::AAD::Jit {
+    namespace {
+        class ExecutionTelemetry_ {
+            std::mutex mutex_;
+            ExecutionStats_ stats_;
+
+        public:
+            static ExecutionTelemetry_& Instance() {
+                static ExecutionTelemetry_ telemetry;
+                return telemetry;
+            }
+
+            void RecordHit() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.hits_;
+            }
+
+            void RecordFallback(const char* reason) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.fallbacks_;
+                const std::string key = (reason && reason[0] != '\0') ? std::string(reason) : std::string("unknown");
+                ++stats_.fallbacksByReason_[key];
+            }
+
+            void RecordCompile(double seconds) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.compilations_;
+                stats_.totalCompileSeconds_ += seconds;
+            }
+
+            [[nodiscard]] ExecutionStats_ Stats() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return stats_;
+            }
+
+            void Reset() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stats_ = {};
+            }
+        };
+    } // namespace
+
+    void RecordExecutionHit() { ExecutionTelemetry_::Instance().RecordHit(); }
+    void RecordExecutionFallback(const char* reason) { ExecutionTelemetry_::Instance().RecordFallback(reason); }
+    ExecutionStats_ KernelExecutionStats() { return ExecutionTelemetry_::Instance().Stats(); }
+    void ResetKernelExecutionStats() { ExecutionTelemetry_::Instance().Reset(); }
+
 #ifdef DAL_AAD_JIT_X64
     namespace {
         enum class Arity_ : std::uint8_t { ZERO, UNARY, BINARY, TERNARY };
@@ -9094,7 +9143,10 @@ namespace Dal::AAD::Jit {
                     if (adaptivePaths)
                         Admit(ReadyToCompileLocked(hash, graph.nodes_.size(), adaptivePaths), "Adaptive JIT: small uncached request");
                 }
+                const auto compileStart = std::chrono::steady_clock::now();
                 auto compiled = BuildCode(graph, isa, profile);
+                const double compileSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - compileStart).count();
+                ExecutionTelemetry_::Instance().RecordCompile(compileSeconds);
                 const size_t codeBytes = compiled->CodeBytes();
                 {
                     std::lock_guard<std::mutex> lock(mutex_);

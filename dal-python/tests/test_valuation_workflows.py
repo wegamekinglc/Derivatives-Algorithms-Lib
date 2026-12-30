@@ -204,6 +204,20 @@ def test_batch_scenarios_matrix_buffer_and_jit_cache_controls():
     assert cleared["entries"] == 0 and cleared["hits"] == 0
     dal.Jit_ConfigureKernelCache(prev["max_entries"], prev["max_code_bytes"])
 
+    dal.Jit_ResetExecutionStats()
+    reset_exec = dal.Jit_ExecutionStats()
+    assert reset_exec["hits"] == 0 and reset_exec["fallbacks"] == 0 and reset_exec["compilations"] == 0
+    assert reset_exec["fallbacks_by_reason"] == {}
+    mc_req = dal.PricingRequest_New(equity(), model(), TODAY, paths=1024)
+    assert dal.ValueByPricingMethod(mc_req, "MonteCarlo")["price"] > 0.0
+    exec_stats = dal.Jit_ExecutionStats()
+    if dal.Jit_Available():
+        assert exec_stats["hits"] >= 1
+        assert exec_stats["compilations"] >= 1
+        assert exec_stats["total_compile_seconds"] >= 0.0
+    dal.Jit_ResetExecutionStats()
+    assert dal.Jit_ExecutionStats()["hits"] == 0
+
 
 def test_quote_scenario_refit_batch_and_zero_copy_matrix():
     today = dal.Date_(2026, 10, 1)

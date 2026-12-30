@@ -5913,6 +5913,10 @@ namespace Dal::Script {
                 AadExecution_ execution_;
 
                 bool Publish(bool success) {
+                    if (success)
+                        AAD::Jit::RecordExecutionHit();
+                    else if (!execution_.fallback_.empty())
+                        AAD::Jit::RecordExecutionFallback(execution_.fallback_.c_str());
                     if (phase_)
                         ReportJit(phase_, execution_);
                     if (result_)
@@ -9170,10 +9174,12 @@ namespace Dal::Script {
                     RunPortfolioPassiveTyped<AAD::Jit::Pack512_>(sel, plan, consume);
                 else
                     RunPortfolioPassiveTyped<AAD::Jit::Pack_>(sel, plan, consume);
+                RecordExecutionHit();
                 return true;
             } catch (const Unsupported_& unsupported) {
                 *sel.execution_ = {};
                 sel.execution_->fallback_ = unsupported.reason_;
+                RecordExecutionFallback(unsupported.reason_);
                 return false;
             }
         }
@@ -9188,10 +9194,12 @@ namespace Dal::Script {
                     RunPortfolioWeightedTyped<AAD::Jit::Pack512_>(sel, plan, consume);
                 else
                     RunPortfolioWeightedTyped<AAD::Jit::Pack_>(sel, plan, consume);
+                RecordExecutionHit();
                 return true;
             } catch (const Unsupported_& unsupported) {
                 *sel.execution_ = {};
                 sel.execution_->fallback_ = unsupported.reason_;
+                RecordExecutionFallback(unsupported.reason_);
                 return false;
             }
         }
@@ -9207,6 +9215,7 @@ namespace Dal::Script {
                         RunSplitJacobianTyped<AAD::Jit::Pack512_>(sel, *split, width, consume);
                     else
                         RunSplitJacobianTyped<AAD::Jit::Pack_>(sel, *split, width, consume);
+                    RecordExecutionHit();
                     return true;
                 }
                 const auto plan = BuildPortfolioPlan(sel, true);
@@ -9214,10 +9223,12 @@ namespace Dal::Script {
                     RunPortfolioJacobianTyped<AAD::Jit::Pack512_>(sel, plan, width, consume);
                 else
                     RunPortfolioJacobianTyped<AAD::Jit::Pack_>(sel, plan, width, consume);
+                RecordExecutionHit();
                 return true;
             } catch (const Unsupported_& unsupported) {
                 *sel.execution_ = {};
                 sel.execution_->fallback_ = unsupported.reason_;
+                RecordExecutionFallback(unsupported.reason_);
                 return false;
             }
         }
@@ -9664,6 +9675,7 @@ namespace Dal::CalibrationMcInternal {
             return false;
         if (const auto* reason = CalibrationJitExclusion(script, settings)) {
             result->aad_.fallback_ = reason;
+            AAD::Jit::RecordExecutionFallback(reason);
             if (settings.aad_)
                 result->aad_.engine_ = Script::Detail::SweepEngine();
             return false;
@@ -9688,11 +9700,14 @@ namespace Dal::CalibrationMcInternal {
                 result->aad_.planReused_ = true;
                 result->aad_.compileSeconds_ = 0.0;
             }
+            AAD::Jit::RecordExecutionHit();
             return true;
         } catch (const Unsupported_& unsupported) {
             result->aad_.fallback_ = unsupported.reason_;
+            AAD::Jit::RecordExecutionFallback(unsupported.reason_);
         } catch (const Exception_&) {
             result->aad_.fallback_ = "CalibrationMC execution failed";
+            AAD::Jit::RecordExecutionFallback("CalibrationMC execution failed");
         }
         if (settings.aad_)
             result->aad_.engine_ = Script::Detail::SweepEngine();
