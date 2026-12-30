@@ -1195,18 +1195,13 @@ namespace Dal {
             const size_t nRanges = reservation_.ranges_.size();
             ThreadPool_* pool = ThreadPool_::GetInstance();
             if (nRanges > 1 && totalPaths >= 32 && pool->NumThreads() > 1) {
-                std::vector<TaskHandle_> futures;
-                futures.reserve(nRanges);
-                for (size_t r = 0; r < nRanges; ++r) {
-                    const size_t firstPath = reservation_.ranges_[r].firstPath_;
-                    const size_t paths = batchPaths[r];
-                    futures.push_back(pool->SpawnTask([runner, seed = settings_.seed_, firstPath, paths, dst = &(*outputs)[r]]() {
-                        runner->RunDirectRange(seed, firstPath, paths, false, dst);
-                        return true;
-                    }));
-                }
-                for (const auto& f : futures)
-                    pool->ActiveWait(f);
+                pool->ParallelFor(
+                    nRanges,
+                    [&](size_t begin, size_t end) {
+                        for (size_t r = begin; r < end; ++r)
+                            runner->RunDirectRange(settings_.seed_, reservation_.ranges_[r].firstPath_, batchPaths[r], false, &(*outputs)[r]);
+                    },
+                    1U);
                 return;
             }
             for (size_t r = 0; r < nRanges; ++r)

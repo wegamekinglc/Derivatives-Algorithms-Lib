@@ -9408,16 +9408,13 @@ namespace Dal::CalibrationMcInternal {
                 worker();
                 return;
             }
-            std::vector<TaskHandle_> tasks;
-            tasks.reserve(nThreads - 1);
-            for (size_t t = 1; t < nThreads; ++t)
-                tasks.push_back(pool->SpawnTask([&] {
-                    worker();
-                    return true;
-                }));
-            worker();
-            for (auto& task : tasks)
-                pool->ActiveWait(task);
+            pool->ParallelFor(
+                nThreads,
+                [&](size_t begin, size_t end) {
+                    for (size_t t = begin; t < end; ++t)
+                        worker();
+                },
+                1U);
         }
 
         template <class PackT_>

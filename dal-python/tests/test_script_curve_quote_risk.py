@@ -312,3 +312,31 @@ def test_basis_spread_uses_decimal_units_and_fixed_background_curves():
     assert result.quote_axis[0].convention.id == "DecimalSpread"
     assert result.raw_sensitivity[0] != 0
     assert result.dv01[0] == result.raw_sensitivity[0] * 1e-4
+
+
+def test_batch_value_calibration_instruments_matches_single_and_exposes_zero_copy_matrix():
+    spec = _spec()
+    fit = dal.Calibrate_CurveInstruments(spec)
+    snapshot = dal.ScriptCurveQuoteRiskSnapshot_New(fit, _accuracy())
+    request = dal.ScriptCurveQuoteRiskRequest_(quote_ids=["last", "first"])
+    instruments = [spec.observations[0].instrument, spec.observations[1].instrument] * 4
+    batch = dal.CalibrationInstruments_ValueWithQuoteRiskBatch(instruments, snapshot, spec, request=request)
+    assert len(batch) == len(instruments)
+    for idx in range(2):
+        ref = dal.CalibrationInstrument_ValueWithQuoteRisk(instruments[idx], snapshot, spec, request=request)
+        assert batch[idx].available
+        assert batch[idx].pv == pytest.approx(ref.pv, abs=1e-12)
+        assert batch[idx].raw_sensitivity == pytest.approx(ref.raw_sensitivity, abs=1e-12)
+        assert batch[idx].dv01 == pytest.approx(ref.dv01, abs=1e-16)
+    mat = dal.CalibrationInstruments_ValueWithQuoteRiskBatchMatrix(instruments, snapshot, spec, request=request)
+    assert mat["quote_ids"] == ["last", "first"]
+    assert mat["pv"].shape == (len(instruments),)
+    assert mat["dv01"].shape == (len(instruments), 2)
+    mv_pv = memoryview(mat["pv"])
+    mv_dv01 = memoryview(mat["dv01"])
+    assert mv_pv.format == "d" and mv_pv.c_contiguous
+    assert mv_dv01.format == "d" and mv_dv01.c_contiguous
+    for i in range(len(instruments)):
+        assert mv_pv[i] == pytest.approx(batch[i].pv, abs=1e-12)
+        for q in range(2):
+            assert mv_dv01[i, q] == pytest.approx(batch[i].dv01[q], abs=1e-16)

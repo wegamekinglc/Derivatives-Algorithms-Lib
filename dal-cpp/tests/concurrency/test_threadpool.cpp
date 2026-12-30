@@ -607,3 +607,35 @@ TEST(ConcurrencyTest, TestParallelForCountsGrainsNestedConcurrentAndExceptions) 
     threadPool->Stop();
     ASSERT_FALSE(threadPool->IsActive());
 }
+
+TEST(ConcurrencyTest, TestParallelForCompletesWhenBackgroundWorkersAreBlocked) {
+    if (ExpectedThreadCount(2) < 2)
+        GTEST_SKIP() << "requires one pool worker in addition to the caller";
+
+    ThreadPool_* threadPool = ThreadPool_::GetInstance();
+    threadPool->Start(2, true);
+    std::promise<void> started, release;
+    auto blocker = threadPool->SpawnTask([&started, resume = release.get_future()]() {
+        started.set_value();
+        resume.wait();
+        return true;
+    });
+    started.get_future().get();
+
+    // The sole background worker is blocked until `release` is signaled AFTER ParallelFor returns;
+    // the caller must reclaim unclaimed job entries and complete without deadlocking.
+    std::atomic<size_t> sum{0};
+    threadPool->ParallelFor(
+        128,
+        [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i)
+                sum.fetch_add(i + 1, std::memory_order_relaxed);
+        },
+        1);
+    release.set_value();
+    ASSERT_TRUE(blocker.get());
+    ASSERT_EQ(sum.load(), size_t{128 * 129 / 2});
+
+    threadPool->Stop();
+    ASSERT_FALSE(threadPool->IsActive());
+}

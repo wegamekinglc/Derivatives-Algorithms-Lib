@@ -122,4 +122,36 @@ namespace Dal {
                       Row("binding_identity", result.BindingIdentity()),
                       Row("reciprocal_condition", Optional(result.Numerics().reciprocalCondition_))});
     }
+
+    Matrix_<Cell_> ScriptCurveQuoteRiskBatchTable(const Vector_<ScriptCurveQuoteRiskResult_>& results, const String_& table) {
+        if (table == "Summary") {
+            Vector_<Row_> rows{Row("index", "status", "currency", "pv", "method", "binding_identity")};
+            for (size_t i = 0; i < results.size(); ++i) {
+                const auto& r = results[i];
+                rows.push_back(Row(static_cast<int>(i), Status(r.Available()), r.Currency().String(), r.Available() ? Cell_(r.PV()) : Cell_(),
+                                   r.Method(), r.BindingIdentity()));
+            }
+            return Cells(rows);
+        }
+        REQUIRE(table == "DV01" || table == "RawSensitivity", "ScriptCurveQuoteRiskBatchTable: expected Summary, DV01 or RawSensitivity");
+        const bool isDv01 = table == "DV01";
+        Row_ header = Row("index", "status", "currency");
+        if (!results.empty())
+            for (const auto& q : results.front().Axes().quotes_)
+                header.push_back(Cell_(q.id_));
+        Vector_<Row_> rows{std::move(header)};
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& r = results[i];
+            Row_ row = Row(static_cast<int>(i), Status(r.Available()), r.Currency().String());
+            const size_t qCount = results.front().Axes().quotes_.size();
+            for (size_t q = 0; q < qCount; ++q) {
+                if (r.Available() && q < (isDv01 ? r.DV01().size() : r.RawSensitivity().size()))
+                    row.push_back(Cell_(isDv01 ? r.DV01()[q] : r.RawSensitivity()[q]));
+                else
+                    row.push_back(Cell_());
+            }
+            rows.push_back(std::move(row));
+        }
+        return Cells(rows);
+    }
 } // namespace Dal

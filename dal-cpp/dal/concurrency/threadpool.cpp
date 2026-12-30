@@ -340,6 +340,35 @@ namespace Dal {
 
         RunParallelJob(&job, false);
 
+        // Reclaim any unclaimed job entries from slots whose workers are busy on unrelated tasks
+        // so ParallelFor never deadlocks when background workers are blocked on caller progress.
+        if (job.unfinished_.load(std::memory_order_acquire) != 0) {
+            size_t reclaimed = 0;
+            for (size_t i = 0; i < helpers; ++i) {
+                const size_t slotIdx = (baseSlot + i) % nSlots;
+                WorkerSlot_& slot = slots_[slotIdx];
+                std::lock_guard<std::mutex> lock(slot.mutex_);
+                for (size_t k = 0; k < slot.jobCount_; ++k) {
+                    const size_t pos = (slot.jobHead_ + k) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                    if (slot.jobs_[pos] == &job) {
+                        for (size_t m = k + 1; m < slot.jobCount_; ++m) {
+                            const size_t dst = (slot.jobHead_ + m - 1) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                            const size_t src = (slot.jobHead_ + m) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                            slot.jobs_[dst] = slot.jobs_[src];
+                        }
+                        --slot.jobCount_;
+                        slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
+                        ++reclaimed;
+                        break;
+                    }
+                }
+            }
+            if (reclaimed > 0) {
+                job.unfinished_.fetch_sub(reclaimed, std::memory_order_seq_cst);
+                job.refs_.fetch_sub(reclaimed, std::memory_order_release);
+            }
+        }
+
         for (int spin = 0; spin < 2048 && job.unfinished_.load(std::memory_order_acquire) != 0; ++spin)
             CpuRelax();
         if (job.unfinished_.load(std::memory_order_acquire) != 0) {

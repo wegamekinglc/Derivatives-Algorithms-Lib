@@ -8,6 +8,7 @@
 
 #include <dal-public/src/gsrtermsnapshot.hpp>
 #include <dal-public/src/portfolioscenarios.hpp>
+#include <dal-public/src/quotescenarios.hpp>
 
 using namespace Dal;
 using namespace pybind11::literals;
@@ -288,6 +289,178 @@ namespace {
                       return RevaluePortfolioBatch(portfolio, batch);
                   }();
                   return BatchMatrix(portfolio, reports, false);
+              },
+              "portfolio"_a, "scenarios"_a);
+
+        py::class_<ScenarioCurve_>(m, "ScenarioCurve_");
+        py::class_<ScenarioSurface_>(m, "ScenarioSurface_");
+        py::class_<ScenarioScript_>(m, "ScenarioScript_");
+        py::class_<QuoteScenarioPortfolio_>(m, "QuoteScenarioPortfolio_");
+        py::class_<RateQuoteShift_>(m, "RateQuoteShift_");
+        py::class_<SurfaceQuoteShift_>(m, "SurfaceQuoteShift_");
+        py::class_<VolatilityShift_>(m, "VolatilityShift_");
+        m.def("ScenarioCurve_New",
+              [](const std::string& componentKey, const CurveCalibrationSpec_& spec, const py::iterable& quoteIds) {
+                  Vector_<String_> ids;
+                  for (const auto& id : quoteIds)
+                      ids.push_back(String_(py::cast<std::string>(id)));
+                  return ScenarioCurve_{String_(componentKey), spec, std::move(ids)};
+              },
+              "component_key"_a, "spec"_a, "quote_ids"_a);
+        m.def("ScenarioSurface_New",
+              [](const std::string& id, const MarketIvFitRequest_& fit, const MarketIvDupireRequest_& grid,
+                 const MarketIvLocalVolModelSettings_& settings) { return ScenarioSurface_{String_(id), fit, grid, settings}; },
+              "id"_a, "fit"_a, "grid"_a, "settings"_a);
+        m.def("ScenarioScript_New",
+              [](const std::string& id, const std::string& surfaceId, const ProductPtr_& product) {
+                  return ScenarioScript_{String_(id), String_(surfaceId), Handle_<Script::ScriptProductData_>(product)};
+              },
+              "id"_a, "surface_id"_a, py::arg("product").none(false));
+        m.def("QuoteScenarioPortfolio_New",
+              [](const ScenarioPortfolio_& positions, const py::iterable& curves, const py::iterable& surfaces, const py::iterable& scripts,
+                 int paths) {
+                  return QuoteScenarioPortfolio_{positions, Items<ScenarioCurve_>(curves), Items<ScenarioSurface_>(surfaces),
+                                                 Items<ScenarioScript_>(scripts), paths};
+              },
+              "positions"_a, "curves"_a = py::list(), "surfaces"_a = py::list(), "scripts"_a = py::list(), "paths"_a = 65536);
+        m.def("RateQuoteShift_New",
+              [](const std::string& componentKey, const std::string& quoteId, double amount) {
+                  return RateQuoteShift_{String_(componentKey), String_(quoteId), amount};
+              },
+              "component_key"_a, "quote_id"_a, "amount"_a);
+        m.def("SurfaceQuoteShift_New",
+              [](const std::string& surfaceId, const std::string& quoteId, double amount) {
+                  return SurfaceQuoteShift_{String_(surfaceId), String_(quoteId), amount};
+              },
+              "surface_id"_a, "quote_id"_a, "amount"_a);
+        m.def("VolatilityShift_New",
+              [](const std::string& optionId, double amount) { return VolatilityShift_{String_(optionId), amount}; },
+              "option_id"_a, "amount"_a);
+
+        const auto quoteReport = [](QuoteScenarioReport_ report) {
+            py::list steps, trades, refittedCurves, refittedSurfaces, retrainedTrades;
+            for (const auto& step : report.steps_) {
+                py::dict item("unit"_a = step.unit_.c_str(), "before"_a = step.before_, "after"_a = step.after_);
+                if (const auto* rate = std::get_if<RateQuoteShift_>(&step.shift_)) {
+                    item["kind"] = "RateQuote";
+                    item["target"] = rate->componentKey_.c_str();
+                    item["quote_id"] = rate->quoteId_.c_str();
+                    item["amount"] = rate->amount_;
+                } else if (const auto* surf = std::get_if<SurfaceQuoteShift_>(&step.shift_)) {
+                    item["kind"] = "SurfaceQuote";
+                    item["target"] = surf->surfaceId_.c_str();
+                    item["quote_id"] = surf->quoteId_.c_str();
+                    item["amount"] = surf->amount_;
+                } else if (const auto* spot = std::get_if<SpotShift_>(&step.shift_)) {
+                    item["kind"] = "Spot";
+                    item["target"] = spot->optionId_.c_str();
+                    item["multiplier"] = spot->multiplier_;
+                    item["amount"] = spot->amount_;
+                } else {
+                    const auto& vol = std::get<VolatilityShift_>(step.shift_);
+                    item["kind"] = "Volatility";
+                    item["target"] = vol.optionId_.c_str();
+                    item["amount"] = vol.amount_;
+                }
+                steps.append(std::move(item));
+            }
+            for (const auto& trade : report.trades_)
+                trades.append(py::dict("id"_a = trade.id_.c_str(), "currency"_a = trade.currency_.String(), "base"_a = trade.base_,
+                                       "value"_a = trade.value_, "change"_a = trade.change_, "error"_a = trade.error_.c_str()));
+            for (const auto& c : report.refittedCurves_)
+                refittedCurves.append(c.c_str());
+            for (const auto& s : report.refittedSurfaces_)
+                refittedSurfaces.append(s.c_str());
+            for (const auto& t : report.retrainedTrades_)
+                retrainedTrades.append(t.c_str());
+            return py::dict("base"_a = std::move(report.base_), "recalibrated"_a = report.recalibrated_, "retrained"_a = report.retrained_,
+                            "refitted_curves"_a = std::move(refittedCurves), "refitted_surfaces"_a = std::move(refittedSurfaces),
+                            "retrained_trades"_a = std::move(retrainedTrades), "steps"_a = std::move(steps), "trades"_a = std::move(trades),
+                            "changes_by_currency"_a = Numbers(report.changesByCurrency_));
+        };
+        const auto quoteBatches = [](const py::iterable& scenarios) {
+            Vector_<Vector_<QuoteShift_>> result;
+            for (const auto& scenario : scenarios)
+                result.push_back(Items<QuoteShift_>(py::reinterpret_borrow<py::iterable>(scenario)));
+            return result;
+        };
+        m.def("RevaluePortfolioWithRefit",
+              [quoteReport](const QuoteScenarioPortfolio_& portfolio, const py::iterable& shifts) {
+                  auto shiftItems = Items<QuoteShift_>(shifts);
+                  auto report = [&]() {
+                      py::gil_scoped_release release;
+                      return RevaluePortfolioWithRefit(portfolio, shiftItems);
+                  }();
+                  return quoteReport(std::move(report));
+              },
+              "portfolio"_a, "shifts"_a);
+        m.def("RevaluePortfolioWithRefitBatch",
+              [quoteReport, quoteBatches](const QuoteScenarioPortfolio_& portfolio, const py::iterable& scenarios) {
+                  auto batch = quoteBatches(scenarios);
+                  auto reports = [&]() {
+                      py::gil_scoped_release release;
+                      return RevaluePortfolioWithRefitBatch(portfolio, batch);
+                  }();
+                  py::list out;
+                  for (auto& report : reports)
+                      out.append(quoteReport(std::move(report)));
+                  return out;
+              },
+              "portfolio"_a, "scenarios"_a);
+        m.def("RevaluePortfolioWithRefitBatchMatrix",
+              [quoteBatches](const QuoteScenarioPortfolio_& portfolio, const py::iterable& scenarios) {
+                  auto batch = quoteBatches(scenarios);
+                  auto reports = [&]() {
+                      py::gil_scoped_release release;
+                      return RevaluePortfolioWithRefitBatch(portfolio, batch);
+                  }();
+                  const size_t nScenarios = reports.size();
+                  const size_t nTrades = portfolio.positions_.swaps_.size() + portfolio.positions_.options_.size() + portfolio.scripts_.size();
+                  const double qnan = std::numeric_limits<double>::quiet_NaN();
+                  std::vector<double> baseVals(nTrades, qnan);
+                  std::vector<double> vals(nScenarios * nTrades, qnan);
+                  std::vector<double> chgs(nScenarios * nTrades, qnan);
+                  py::list tradeIds, currencies, errors, totalsByScenario, recalibrated, retrained;
+                  for (const auto& swap : portfolio.positions_.swaps_) {
+                      tradeIds.append(swap.instrumentId_.c_str());
+                      currencies.append(swap.currencyOrPair_.String());
+                  }
+                  for (const auto& opt : portfolio.positions_.options_) {
+                      tradeIds.append(opt.id_.c_str());
+                      currencies.append(opt.currency_.String());
+                  }
+                  for (const auto& script : portfolio.scripts_) {
+                      tradeIds.append(script.id_.c_str());
+                      currencies.append("");
+                  }
+                  for (size_t s = 0; s < nScenarios; ++s) {
+                      const auto& r = reports[s];
+                      py::list rowErrs;
+                      for (size_t t = 0; t < r.trades_.size() && t < nTrades; ++t) {
+                          const auto& tr = r.trades_[t];
+                          if (s == 0 && tr.base_)
+                              baseVals[t] = *tr.base_;
+                          if (s == 0 && t >= portfolio.positions_.swaps_.size() + portfolio.positions_.options_.size())
+                              currencies[t] = tr.currency_.String();
+                          if (tr.value_)
+                              vals[s * nTrades + t] = *tr.value_;
+                          if (tr.change_)
+                              chgs[s * nTrades + t] = *tr.change_;
+                          rowErrs.append(tr.error_.c_str());
+                      }
+                      errors.append(std::move(rowErrs));
+                      totalsByScenario.append(Numbers(r.changesByCurrency_));
+                      recalibrated.append(r.recalibrated_);
+                      retrained.append(r.retrained_);
+                  }
+                  const auto sRows = static_cast<py::ssize_t>(nScenarios);
+                  const auto sCols = static_cast<py::ssize_t>(nTrades);
+                  return py::dict("trade_ids"_a = std::move(tradeIds), "currencies"_a = std::move(currencies),
+                                  "base"_a = ScenarioBuffer_(std::move(baseVals), {sCols}),
+                                  "values"_a = ScenarioBuffer_(std::move(vals), {sRows, sCols}),
+                                  "changes"_a = ScenarioBuffer_(std::move(chgs), {sRows, sCols}), "errors"_a = std::move(errors),
+                                  "recalibrated"_a = std::move(recalibrated), "retrained"_a = std::move(retrained),
+                                  "changes_by_currency"_a = std::move(totalsByScenario));
               },
               "portfolio"_a, "scenarios"_a);
     }

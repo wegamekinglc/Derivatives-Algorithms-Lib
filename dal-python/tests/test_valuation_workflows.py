@@ -194,3 +194,28 @@ def test_batch_scenarios_matrix_buffer_and_jit_cache_controls():
     cleared = dal.Jit_KernelCacheStats()
     assert cleared["entries"] == 0 and cleared["hits"] == 0
     dal.Jit_ConfigureKernelCache(prev["max_entries"], prev["max_code_bytes"])
+
+
+def test_quote_scenario_refit_batch_and_zero_copy_matrix():
+    today = dal.Date_(2026, 10, 1)
+    book = portfolio(today)
+    qbook = dal.QuoteScenarioPortfolio_New(book, [], [], [], 1024)
+    scenarios = [
+        [dal.SpotShift_New("put", 0.95, 0.0)],
+        [dal.VolatilityShift_New("put", 0.02)],
+        [dal.SpotShift_New("put", 1.05, 0.0), dal.VolatilityShift_New("put", -0.01)],
+        [],
+    ]
+    batch = dal.RevaluePortfolioWithRefitBatch(qbook, scenarios)
+    assert len(batch) == len(scenarios)
+    for idx, shifts in enumerate(scenarios):
+        ref = dal.RevaluePortfolioWithRefit(qbook, shifts)
+        assert batch[idx]["changes_by_currency"]["USD"] == pytest.approx(ref["changes_by_currency"]["USD"], abs=1e-12)
+    mat = dal.RevaluePortfolioWithRefitBatchMatrix(qbook, scenarios)
+    assert mat["values"].shape == (4, 2)
+    assert mat["changes"].shape == (4, 2)
+    mv = memoryview(mat["changes"])
+    assert mv.format == "d" and mv.c_contiguous
+    for s in range(4):
+        for t in range(2):
+            assert mv[s, t] == pytest.approx(batch[s]["trades"][t]["change"], abs=1e-12)

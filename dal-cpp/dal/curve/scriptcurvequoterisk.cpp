@@ -3,6 +3,7 @@
 #include <set>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/compoundedoisscript_internal.hpp>
 #include <dal/curve/curveinstrumentcontext_internal.hpp>
 #include <dal/curve/curveinstrumentevaluation_internal.hpp>
@@ -567,6 +568,148 @@ namespace Dal {
             result.diagnostics_.push_back(std::move(d));
         }
         return result;
+    }
+
+    Vector_<ScriptCurveQuoteRiskResult_> ValueCalibrationInstrumentsWithQuoteRiskBatch(const Vector_<Handle_<CalibrationInstrument_>>& instruments,
+                                                                                       const ScriptCurveQuoteRiskSnapshot_& snapshot,
+                                                                                       const CurveInstrumentCalibrationSpec_& context,
+                                                                                       const ScriptCurveQuoteRiskRequest_& request) {
+        const size_t n = instruments.size();
+        for (size_t k = 0; k < n; ++k)
+            Check(bool(instruments[k]), INPUT_ERROR, "/instruments/" + OrdinalText(k), "bound calibration instrument");
+        Vector_<ScriptCurveQuoteRiskResult_> results(n);
+        if (n == 0)
+            return results;
+        const auto& data = *snapshot.data_;
+        for (size_t k = 0; k < n; ++k) {
+            auto& r = results[k];
+            r.axes_ = *data.axes_;
+            r.numerics_ = data.numerics_;
+            r.snapshotIdentity_ = data.identity_;
+            r.contextIdentity_ = data.contextIdentity_;
+            r.sourceIdentity_ = instruments[k]->Definition()->SourceIdentity();
+            r.definitionIdentity_ = instruments[k]->Definition()->DefinitionIdentity();
+            r.bindingIdentity_ = instruments[k]->BindingIdentity();
+            r.currency_ = instruments[k]->Definition()->Spec().header_.resultCurrency_;
+        }
+        const auto validation = snapshot.ValidateContext(context);
+        if (!validation.Passed()) {
+            for (auto& r : results)
+                r.diagnostics_ = validation.Diagnostics();
+            return results;
+        }
+        if (!snapshot.RiskAvailable()) {
+            for (auto& r : results)
+                r.diagnostics_ = data.diagnostics_;
+            return results;
+        }
+        Vector_<int> selected;
+        try {
+            RequireFixedContract(request.liveQuotePayoff_);
+            Check(Bytes(request.measureId_) == "Price", "ScriptCurveQuoteRiskUnsupportedMeasure", "/request/measure_id", "Price", request.measureId_);
+            selected = SelectedQuotes(request.quoteIds_, *data.axes_);
+        } catch (const CalibrationError_& error) {
+            for (size_t k = 0; k < n; ++k) {
+                auto d = error.Failure().diagnostic_;
+                d.instrumentId_ = instruments[k]->Id();
+                d.measureId_ = request.measureId_;
+                results[k].diagnostics_.push_back(std::move(d));
+            }
+            return results;
+        } catch (const std::exception& error) {
+            for (size_t k = 0; k < n; ++k) {
+                auto d = Diagnostic("ScriptCurveQuoteRiskEvaluationUnavailable", "/pv", "independent finite deterministic Price and checked response",
+                                    error.what());
+                d.instrumentId_ = instruments[k]->Id();
+                d.measureId_ = request.measureId_;
+                results[k].diagnostics_.push_back(std::move(d));
+            }
+            return results;
+        }
+
+        std::vector<std::optional<NativeMeasure_>> measures(n);
+        const auto evalOne = [&](size_t k) {
+            try {
+                const auto prepared = PrepareCurvePrice(data.priceContext_, instruments[k], request.measureId_);
+                AdmitQuoteRiskPlan(prepared.plan_, *data.spec_, "/instrument");
+                Check(prepared.plan_.Measure().kind_ == CalibrationMeasureKind_::Value_::Price, "ScriptCurveQuoteRiskUnsupportedMeasure",
+                      "/request/measure_id", "Price kind", request.measureId_);
+                measures[k] = NativeMeasure(prepared, data.parameters_, data.spec_->geometry_.today_, "/pv");
+            } catch (const CalibrationError_& error) {
+                auto d = error.Failure().diagnostic_;
+                d.instrumentId_ = instruments[k]->Id();
+                d.measureId_ = request.measureId_;
+                results[k].diagnostics_.push_back(std::move(d));
+            } catch (const std::exception& error) {
+                auto d = Diagnostic("ScriptCurveQuoteRiskEvaluationUnavailable", "/pv", "independent finite deterministic Price and checked response",
+                                    error.what());
+                d.instrumentId_ = instruments[k]->Id();
+                d.measureId_ = request.measureId_;
+                results[k].diagnostics_.push_back(std::move(d));
+            }
+        };
+        auto* pool = ThreadPool_::GetInstance();
+        if (n >= 2 && pool->NumThreads() > 1) {
+            pool->ParallelFor(
+                n,
+                [&](size_t begin, size_t end) {
+                    for (size_t k = begin; k < end; ++k)
+                        evalOne(k);
+                },
+                1U);
+        } else {
+            for (size_t k = 0; k < n; ++k)
+                evalOne(k);
+        }
+
+        std::vector<size_t> valid;
+        valid.reserve(n);
+        for (size_t k = 0; k < n; ++k)
+            if (measures[k].has_value())
+                valid.push_back(k);
+        if (valid.empty())
+            return results;
+
+        const int nParams = static_cast<int>(data.parameters_.size());
+        Matrix_<> seed(nParams, static_cast<int>(valid.size()));
+        for (size_t col = 0; col < valid.size(); ++col) {
+            const auto& grad = measures[valid[col]]->gradient_;
+            for (int row = 0; row < nParams; ++row)
+                seed(row, static_cast<int>(col)) = grad[row];
+        }
+        const auto reverse = data.linearization_->Reverse(seed);
+        for (size_t col = 0; col < valid.size(); ++col) {
+            const size_t k = valid[col];
+            auto& result = results[k];
+            try {
+                const double error = reverse.transposeBackwardErrors_[col];
+                Check(std::isfinite(error) && error <= data.accuracy_.responseBackwardErrorLimit_, "ScriptCurveQuoteRiskResponseAccuracy",
+                      "/pv/transpose_error", NumberText(data.accuracy_.responseBackwardErrorLimit_), NumberText(error));
+                result.numerics_.transposeBackwardErrors_ = {error};
+                result.axes_.quotes_.clear();
+                for (const int i : selected) {
+                    const double raw = reverse.inputs_(i, static_cast<int>(col)), dv01 = raw * 1e-4;
+                    Check(std::isfinite(raw) && std::isfinite(dv01), "ScriptCurveQuoteRiskNonFinite", "/pv/raw", "finite quote risk");
+                    result.axes_.quotes_.push_back(data.axes_->quotes_[i]);
+                    result.raw_.push_back(raw);
+                    result.dv01_.push_back(dv01);
+                }
+                result.nativeGradient_ = std::move(measures[k]->gradient_);
+                result.pv_ = measures[k]->value_;
+            } catch (const CalibrationError_& error) {
+                auto d = error.Failure().diagnostic_;
+                d.instrumentId_ = instruments[k]->Id();
+                d.measureId_ = request.measureId_;
+                result.diagnostics_.push_back(std::move(d));
+            } catch (const std::exception& error) {
+                auto d = Diagnostic("ScriptCurveQuoteRiskEvaluationUnavailable", "/pv", "independent finite deterministic Price and checked response",
+                                    error.what());
+                d.instrumentId_ = instruments[k]->Id();
+                d.measureId_ = request.measureId_;
+                result.diagnostics_.push_back(std::move(d));
+            }
+        }
+        return results;
     }
     CompoundedOisParRateResolution_ ScriptCurveQuoteRiskSnapshot_::ResolveCompoundedOisParRate(const Handle_<CalibrationInstrument_>& instrument,
                                                                                                const Handle_<PreparedCompoundedOis_>& tables,
