@@ -540,6 +540,16 @@ TEST(ScriptExerciseLSMCTest, TestQrAnchorsOnlyInitialNearUnitTies) {
     ASSERT_EQ(RegressionQR::SelectPivot(ws, 0, 2).first, 3u);
     ws.colNormSq_[3] = 1.0 + 17 * EPS;
     ASSERT_EQ(RegressionQR::SelectPivot(ws, 1, 2).first, 3u);
+
+    // A one-ulp change in the middle residual must not displace the largest of three.
+    ws.rows_ = 60;
+    for (int k : {60, 61}) {
+        SCOPED_TRACE(k);
+        ws.colNormSq_ = {1.0, 0.5, 0.5 * (1.0 + k * EPS), 0.5 * (1.0 + 90 * EPS)};
+        const auto [pivot, squared] = RegressionQR::SelectPivot(ws, 1, 2);
+        ASSERT_EQ(pivot, 3u);
+        ASSERT_EQ(squared, ws.colNormSq_[pivot]);
+    }
 }
 
 TEST(ScriptExerciseLSMCTest, TestQrKeepsLargestResidualAtRankThreshold) {
