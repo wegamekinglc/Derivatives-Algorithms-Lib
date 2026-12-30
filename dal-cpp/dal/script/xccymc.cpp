@@ -1243,6 +1243,8 @@ namespace Dal {
             }
             DispatchDirectRanges(runner, batchPaths, totalPaths, &outputs);
             CommitDirectRanges(data, &outputs, batchPaths, result);
+            if (!settings_.parameterLabels_.empty())
+                AAD::Jit::CountSweep(true);
             return true;
         }
         [[nodiscard]] XccyMcResult_ Run(const Handle_<XccyGaussianModelData_>& data) const {

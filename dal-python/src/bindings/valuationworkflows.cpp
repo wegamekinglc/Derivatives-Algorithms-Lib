@@ -169,6 +169,38 @@ namespace {
         return out;
     }
 
+    void AppendPortfolioTradeMeta(const ScenarioPortfolio_& portfolio, py::list* tradeIds, py::list* currencies) {
+        for (const auto& swap : portfolio.swaps_) {
+            tradeIds->append(swap.instrumentId_.c_str());
+            currencies->append(swap.currencyOrPair_.String());
+        }
+        for (const auto& opt : portfolio.options_) {
+            tradeIds->append(opt.id_.c_str());
+            currencies->append(opt.currency_.String());
+        }
+    }
+
+    py::list FillBatchMatrixRow(const ScenarioReport_& report,
+                                size_t row,
+                                size_t nTrades,
+                                std::vector<double>* baseVals,
+                                std::vector<double>* vals,
+                                std::vector<double>* chgs) {
+        py::list rowErrs;
+        const size_t limit = std::min(report.trades_.size(), nTrades);
+        for (size_t t = 0; t < limit; ++t) {
+            const auto& tr = report.trades_[t];
+            if (row == 0 && tr.base_)
+                (*baseVals)[t] = *tr.base_;
+            if (tr.value_)
+                (*vals)[row * nTrades + t] = *tr.value_;
+            if (tr.change_)
+                (*chgs)[row * nTrades + t] = *tr.change_;
+            rowErrs.append(tr.error_.c_str());
+        }
+        return rowErrs;
+    }
+
     py::dict BatchMatrix(const ScenarioPortfolio_& portfolio, const Vector_<ScenarioReport_>& reports, bool firstOrder) {
         const size_t nScenarios = reports.size();
         const size_t nTrades = portfolio.swaps_.size() + portfolio.options_.size();
@@ -177,37 +209,23 @@ namespace {
         std::vector<double> vals(nScenarios * nTrades, qnan);
         std::vector<double> chgs(nScenarios * nTrades, qnan);
         py::list tradeIds, currencies, errors, totalsByScenario;
-        for (const auto& swap : portfolio.swaps_) {
-            tradeIds.append(swap.instrumentId_.c_str());
-            currencies.append(swap.currencyOrPair_.String());
-        }
-        for (const auto& opt : portfolio.options_) {
-            tradeIds.append(opt.id_.c_str());
-            currencies.append(opt.currency_.String());
-        }
+        AppendPortfolioTradeMeta(portfolio, &tradeIds, &currencies);
         for (size_t s = 0; s < nScenarios; ++s) {
-            const auto& r = reports[s];
-            py::list rowErrs;
-            for (size_t t = 0; t < r.trades_.size() && t < nTrades; ++t) {
-                const auto& tr = r.trades_[t];
-                if (s == 0 && tr.base_)
-                    baseVals[t] = *tr.base_;
-                if (tr.value_)
-                    vals[s * nTrades + t] = *tr.value_;
-                if (tr.change_)
-                    chgs[s * nTrades + t] = *tr.change_;
-                rowErrs.append(tr.error_.c_str());
-            }
-            errors.append(std::move(rowErrs));
-            totalsByScenario.append(Numbers(r.changesByCurrency_));
+            errors.append(FillBatchMatrixRow(reports[s], s, nTrades, &baseVals, &vals, &chgs));
+            totalsByScenario.append(Numbers(reports[s].changesByCurrency_));
         }
         const auto sRows = static_cast<py::ssize_t>(nScenarios);
         const auto sCols = static_cast<py::ssize_t>(nTrades);
-        return py::dict("first_order"_a = firstOrder, "trade_ids"_a = std::move(tradeIds), "currencies"_a = std::move(currencies),
-                        "base"_a = ScenarioBuffer_(std::move(baseVals), {sCols}),
-                        "values"_a = ScenarioBuffer_(std::move(vals), {sRows, sCols}),
-                        "changes"_a = ScenarioBuffer_(std::move(chgs), {sRows, sCols}), "errors"_a = std::move(errors),
-                        "changes_by_currency"_a = std::move(totalsByScenario));
+        py::dict result;
+        result["first_order"] = firstOrder;
+        result["trade_ids"] = std::move(tradeIds);
+        result["currencies"] = std::move(currencies);
+        result["base"] = ScenarioBuffer_(std::move(baseVals), {sCols});
+        result["values"] = ScenarioBuffer_(std::move(vals), {sRows, sCols});
+        result["changes"] = ScenarioBuffer_(std::move(chgs), {sRows, sCols});
+        result["errors"] = std::move(errors);
+        result["changes_by_currency"] = std::move(totalsByScenario);
+        return result;
     }
 
     void BindScenarios(py::module_& m) {

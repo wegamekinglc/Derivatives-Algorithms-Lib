@@ -276,8 +276,13 @@ TEST(QuoteScenarioTest, TestBatchRefitMatchesSingleScenarioAndReusesJitKernelCac
     const auto prev = JitKernelCacheStats();
     ConfigureJitKernelCache(16, 4U * 1024U * 1024U);
     const auto configured = JitKernelCacheStats();
-    ASSERT_EQ(configured.maxEntries_, 16u);
-    ASSERT_EQ(configured.maxCodeBytes_, 4U * 1024U * 1024U);
+    if (JitAvailable()) {
+        ASSERT_EQ(configured.maxEntries_, 16u);
+        ASSERT_EQ(configured.maxCodeBytes_, 4U * 1024U * 1024U);
+    } else {
+        ASSERT_EQ(configured.maxEntries_, 0u);
+        ASSERT_EQ(configured.maxCodeBytes_, 0u);
+    }
     ClearJitKernelCache(true);
     ASSERT_EQ(JitKernelCacheStats().entries_, 0u);
     ASSERT_EQ(JitKernelCacheStats().hits_, 0u);

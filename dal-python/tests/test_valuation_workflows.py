@@ -193,8 +193,12 @@ def test_batch_scenarios_matrix_buffer_and_jit_cache_controls():
     assert isinstance(dal.Jit_Avx512Available(), bool)
     dal.Jit_ConfigureKernelCache(32, 8 * 1024 * 1024)
     stats = dal.Jit_KernelCacheStats()
-    assert stats["max_entries"] == 32
-    assert stats["max_code_bytes"] == 8 * 1024 * 1024
+    if dal.Jit_Available():
+        assert stats["max_entries"] == 32
+        assert stats["max_code_bytes"] == 8 * 1024 * 1024
+    else:
+        assert stats["max_entries"] == 0
+        assert stats["max_code_bytes"] == 0
     dal.Jit_ClearKernelCache(True)
     cleared = dal.Jit_KernelCacheStats()
     assert cleared["entries"] == 0 and cleared["hits"] == 0

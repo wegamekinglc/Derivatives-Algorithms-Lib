@@ -359,6 +359,49 @@ namespace Dal {
         }
 
         template <class PackT_>
+        void ScatterAntitheticQuad(const double* r, size_t q, size_t d, size_t dim, PackT_* dst) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            if constexpr (LANES == 4) {
+                PackT_& p0 = dst[(2U * q) * dim + d];
+                p0[0] = r[0];
+                p0[1] = -r[0];
+                p0[2] = r[1];
+                p0[3] = -r[1];
+                PackT_& p1 = dst[(2U * q + 1U) * dim + d];
+                p1[0] = r[2];
+                p1[1] = -r[2];
+                p1[2] = r[3];
+                p1[3] = -r[3];
+            } else {
+                PackT_& p0 = dst[q * dim + d];
+                p0[0] = r[0];
+                p0[1] = -r[0];
+                p0[2] = r[1];
+                p0[3] = -r[1];
+                p0[4] = r[2];
+                p0[5] = -r[2];
+                p0[6] = r[3];
+                p0[7] = -r[3];
+            }
+        }
+
+        template <class PackT_>
+        size_t PackAntitheticFullQuads(size_t dim, size_t fullQuads, PseudoRandom_* generator, std::vector<double>* rawBuf, PackT_* dst) {
+            if (fullQuads == 0)
+                return 0;
+            const size_t need = fullQuads * dim * 4U;
+            if (rawBuf->size() < need)
+                rawBuf->resize(need);
+            if (!Detail::TryFillNormalPacks(generator, rawBuf->data(), fullQuads))
+                return 0;
+            for (size_t q = 0; q < fullQuads; ++q)
+                for (size_t d = 0; d < dim; ++d)
+                    ScatterAntitheticQuad(rawBuf->data() + (q * dim + d) * 4U, q, d, dim, dst);
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            return LANES == 4 ? (2U * fullQuads) : fullQuads;
+        }
+
+        template <class PackT_>
         void PackAntitheticTileFromGenerator(size_t dim,
                                              int pairCount,
                                              PseudoRandom_* generator,
@@ -367,45 +410,8 @@ namespace Dal {
                                              PackT_* dst) {
             if (dim == 0 || pairCount <= 0)
                 return;
-            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
-            constexpr int PAIRS_PER_PACK = static_cast<int>(LANES / 2);
-            const size_t fullQuads = static_cast<size_t>(pairCount / 4);
-            size_t packCursor = 0;
-            if (fullQuads > 0) {
-                const size_t need = fullQuads * dim * 4U;
-                if (rawBuf->size() < need)
-                    rawBuf->resize(need);
-                if (Detail::TryFillNormalPacks(generator, rawBuf->data(), fullQuads)) {
-                    for (size_t q = 0; q < fullQuads; ++q) {
-                        for (size_t d = 0; d < dim; ++d) {
-                            const double* r = rawBuf->data() + (q * dim + d) * 4U;
-                            if constexpr (LANES == 4) {
-                                PackT_& p0 = dst[(2U * q) * dim + d];
-                                p0[0] = r[0];
-                                p0[1] = -r[0];
-                                p0[2] = r[1];
-                                p0[3] = -r[1];
-                                PackT_& p1 = dst[(2U * q + 1U) * dim + d];
-                                p1[0] = r[2];
-                                p1[1] = -r[2];
-                                p1[2] = r[3];
-                                p1[3] = -r[3];
-                            } else {
-                                PackT_& p0 = dst[q * dim + d];
-                                p0[0] = r[0];
-                                p0[1] = -r[0];
-                                p0[2] = r[1];
-                                p0[3] = -r[1];
-                                p0[4] = r[2];
-                                p0[5] = -r[2];
-                                p0[6] = r[3];
-                                p0[7] = -r[3];
-                            }
-                        }
-                    }
-                    packCursor = LANES == 4 ? (2U * fullQuads) : fullQuads;
-                }
-            }
+            constexpr int PAIRS_PER_PACK = static_cast<int>((sizeof(PackT_) / sizeof(double)) / 2);
+            size_t packCursor = PackAntitheticFullQuads(dim, static_cast<size_t>(pairCount / 4), generator, rawBuf, dst);
             int donePairs = static_cast<int>(packCursor * static_cast<size_t>(PAIRS_PER_PACK));
             static const Vector_<> emptyFlat;
             while (donePairs < pairCount) {
@@ -728,6 +734,52 @@ namespace Dal {
                 return res;
             }
 
+            static bool MergePricePartials(const std::vector<PriceChunkResult_>& partials,
+                                           size_t payoffs,
+                                           Vector_<>* means,
+                                           Vector_<>* squares) {
+                int totalCount = 0;
+                for (const auto& part : partials) {
+                    if (!part.ok_)
+                        return false;
+                    if (totalCount == 0) {
+                        *means = part.means_;
+                        *squares = part.squares_;
+                        totalCount = part.count_;
+                        continue;
+                    }
+                    const double nA = static_cast<double>(totalCount);
+                    const double nB = static_cast<double>(part.count_);
+                    const double nAB = nA + nB;
+                    for (size_t i = 0; i < payoffs; ++i) {
+                        const double delta = part.means_[i] - (*means)[i];
+                        (*means)[i] += delta * (nB / nAB);
+                        (*squares)[i] += part.squares_[i] + delta * delta * (nA * nB / nAB);
+                    }
+                    totalCount += part.count_;
+                }
+                return true;
+            }
+
+            template <class PackT_>
+            std::vector<PriceChunkResult_> EvalPriceParallelChunks(const Vector_<>& params,
+                                                                   int pairs,
+                                                                   int chunkPairs,
+                                                                   int seed,
+                                                                   const PackT_* prepacked,
+                                                                   const Vector_<>& flatNormals) const {
+                const size_t nChunks = static_cast<size_t>((pairs + chunkPairs - 1) / chunkPairs);
+                std::vector<PriceChunkResult_> partials(nChunks);
+                ThreadPool_::GetInstance()->ParallelFor(nChunks, [&](size_t begin, size_t end) {
+                    for (size_t c = begin; c < end; ++c) {
+                        const int p0 = static_cast<int>(c) * chunkPairs;
+                        const int p1 = std::min(pairs, p0 + chunkPairs);
+                        partials[c] = EvalPriceChunkTyped<PackT_>(params, p0, p1, seed, prepacked, flatNormals);
+                    }
+                });
+                return partials;
+            }
+
             template <class PackT_>
             bool EvalPriceTyped(const GSRSLVModelData_& data,
                                 int pairs,
@@ -739,8 +791,7 @@ namespace Dal {
                 Vector_<> params;
                 CopySlvParameters(data, &params);
                 const size_t totalPacks = static_cast<size_t>((pairs + PAIRS_PER_PACK - 1) / PAIRS_PER_PACK);
-                auto* pool = ThreadPool_::GetInstance();
-                const size_t nThreads = pool->NumThreads();
+                const size_t nThreads = ThreadPool_::GetInstance()->NumThreads();
                 Vector_<> conditional(payoffs_, 0.0);
                 if (totalPacks < 32 || nThreads <= 1) {
                     const auto res = EvalPriceChunkTyped<PackT_>(params, 0, pairs, seed, prepacked, flatNormals);
@@ -750,38 +801,11 @@ namespace Dal {
                     return true;
                 }
                 const size_t rawChunk = std::max<size_t>(16, (totalPacks + 4 * nThreads - 1) / (4 * nThreads));
-                const size_t chunkPacks = (rawChunk + 1U) & ~size_t{1};
-                const int chunkPairs = static_cast<int>(chunkPacks) * PAIRS_PER_PACK;
-                const size_t nChunks = static_cast<size_t>((pairs + chunkPairs - 1) / chunkPairs);
-                std::vector<PriceChunkResult_> partials(nChunks);
-                pool->ParallelFor(nChunks, [&](size_t begin, size_t end) {
-                    for (size_t c = begin; c < end; ++c) {
-                        const int p0 = static_cast<int>(c) * chunkPairs;
-                        const int p1 = std::min(pairs, p0 + chunkPairs);
-                        partials[c] = EvalPriceChunkTyped<PackT_>(params, p0, p1, seed, prepacked, flatNormals);
-                    }
-                });
+                const int chunkPairs = static_cast<int>((rawChunk + 1U) & ~size_t{1}) * PAIRS_PER_PACK;
+                const auto partials = EvalPriceParallelChunks(params, pairs, chunkPairs, seed, prepacked, flatNormals);
                 Vector_<> means(payoffs_, 0.0), squares(payoffs_, 0.0);
-                int totalCount = 0;
-                for (const auto& part : partials) {
-                    if (!part.ok_)
-                        return false;
-                    if (totalCount == 0) {
-                        means = part.means_;
-                        squares = part.squares_;
-                        totalCount = part.count_;
-                        continue;
-                    }
-                    const double nA = static_cast<double>(totalCount);
-                    const double nB = static_cast<double>(part.count_);
-                    const double nAB = nA + nB;
-                    for (size_t i = 0; i < payoffs_; ++i) {
-                        const double delta = part.means_[i] - means[i];
-                        means[i] += delta * (nB / nAB);
-                        squares[i] += part.squares_[i] + delta * delta * (nA * nB / nAB);
-                    }
-                    totalCount += part.count_;
-                }
+                if (!MergePricePartials(partials, payoffs_, &means, &squares))
+                    return false;
                 *out = SamplingPrices(means, squares, conditional, pairs);
                 return true;
             }
@@ -874,6 +898,53 @@ namespace Dal {
                 return true;
             }
 
+            static std::unique_ptr<PseudoRandom_> MakeChunkGenerator(bool hasPrepacked,
+                                                                     const Vector_<>& flatNormals,
+                                                                     int seed,
+                                                                     size_t dim,
+                                                                     int firstPair) {
+                if (hasPrepacked || !flatNormals.empty())
+                    return nullptr;
+                return Generator(seed, dim, static_cast<size_t>(firstPair));
+            }
+
+            template <class PackT_>
+            bool EvalMultiPayoffPack(const AAD::Jit::Kernel_& kernel,
+                                     const Vector_<size_t>& cols,
+                                     const PackT_* src,
+                                     int count,
+                                     SlvTlsWorkspace_<PackT_>* ws,
+                                     Matrix_<>* acc,
+                                     size_t* sweeps) const {
+                for (size_t d = 0; d < dim_; ++d)
+                    ws->space_[slvCount_ + d] = src[d];
+                kernel.Forward(ws->space_.data());
+                for (size_t row = 0; row < payoffs_; ++row)
+                    if (!AccumulateJacobianRow(kernel, row, static_cast<size_t>(2 * count), cols, ws->space_.data(), acc, sweeps))
+                        return false;
+                return true;
+            }
+
+            template <class PackT_>
+            bool EvalMultiPayoffTile(const AAD::Jit::Kernel_& kernel,
+                                     const Vector_<size_t>& cols,
+                                     const PackT_* normalsPtr,
+                                     size_t packs,
+                                     int lastPair,
+                                     int* pairIdx,
+                                     SlvTlsWorkspace_<PackT_>* ws,
+                                     Matrix_<>* acc,
+                                     size_t* sweeps) const {
+                constexpr int PAIRS_PER_PACK = static_cast<int>((sizeof(PackT_) / sizeof(double)) / 2);
+                for (size_t p = 0; p < packs; ++p) {
+                    const int count = std::min(PAIRS_PER_PACK, lastPair - *pairIdx);
+                    if (!EvalMultiPayoffPack(kernel, cols, normalsPtr + p * dim_, count, ws, acc, sweeps))
+                        return false;
+                    *pairIdx += count;
+                }
+                return true;
+            }
+
             template <class PackT_>
             bool EvalMultiPayoffChunkTyped(const AAD::Jit::Kernel_& kernel,
                                            const Vector_<size_t>& cols,
@@ -884,10 +955,9 @@ namespace Dal {
                                            const Vector_<>& flatNormals,
                                            SlvTlsWorkspace_<PackT_>* ws,
                                            Matrix_<>* acc) const {
-                constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
-                constexpr int PAIRS_PER_PACK = static_cast<int>(LANES / 2);
+                constexpr int PAIRS_PER_PACK = static_cast<int>((sizeof(PackT_) / sizeof(double)) / 2);
                 const size_t tilePacks = 32;
-                auto generator = (!prepacked && flatNormals.empty()) ? Generator(seed, dim_, static_cast<size_t>(firstPair)) : nullptr;
+                auto generator = MakeChunkGenerator(prepacked != nullptr, flatNormals, seed, dim_, firstPair);
                 kernel.ClearSeeds(ws->space_.data());
                 size_t sweeps = 0;
                 int pairIdx = firstPair;
@@ -895,21 +965,14 @@ namespace Dal {
                 while (pairIdx < lastPair) {
                     const int batchPairs = std::min(lastPair - pairIdx, static_cast<int>(tilePacks) * PAIRS_PER_PACK);
                     const size_t packs = static_cast<size_t>((batchPairs + PAIRS_PER_PACK - 1) / PAIRS_PER_PACK);
-                    const PackT_* normalsPtr = prepacked ? (prepacked + packIdx * dim_) : ws->normalsBuf_.data();
-                    if (!prepacked)
+                    const PackT_* normalsPtr = ws->normalsBuf_.data();
+                    if (prepacked)
+                        normalsPtr = prepacked + packIdx * dim_;
+                    else
                         FillPriceTileNormals(dim_, pairIdx, pairIdx + batchPairs, packs, flatNormals, generator.get(), &ws->draw_, &ws->rawPacks_,
                                              ws->normalsBuf_.data());
-                    for (size_t p = 0; p < packs; ++p) {
-                        const int count = std::min(PAIRS_PER_PACK, lastPair - pairIdx);
-                        const PackT_* src = normalsPtr + p * dim_;
-                        for (size_t d = 0; d < dim_; ++d)
-                            ws->space_[slvCount_ + d] = src[d];
-                        kernel.Forward(ws->space_.data());
-                        for (size_t row = 0; row < payoffs_; ++row)
-                            if (!AccumulateJacobianRow(kernel, row, static_cast<size_t>(2 * count), cols, ws->space_.data(), acc, &sweeps))
-                                return false;
-                        pairIdx += count;
-                    }
+                    if (!EvalMultiPayoffTile(kernel, cols, normalsPtr, packs, lastPair, &pairIdx, ws, acc, &sweeps))
+                        return false;
                     packIdx += packs;
                 }
                 if (sweeps == 0)
@@ -937,6 +1000,47 @@ namespace Dal {
                            : EvalMultiPayoffChunkTyped(kernel, cols, firstPair, lastPair, seed, prepacked, flatNormals, &ws, acc);
             }
 
+            static void AddMatrixInPlace(const Matrix_<>& src, Matrix_<>* dst) {
+                for (int r = 0; r < dst->Rows(); ++r)
+                    for (int k = 0; k < dst->Cols(); ++k)
+                        (*dst)(r, k) += src(r, k);
+            }
+
+            static void ScaleMatrixInPlace(double scale, Matrix_<>* dst) {
+                for (int r = 0; r < dst->Rows(); ++r)
+                    for (int c = 0; c < dst->Cols(); ++c)
+                        (*dst)(r, c) *= scale;
+            }
+
+            template <class PackT_>
+            bool EvalJacobianParallelChunks(const AAD::Jit::Kernel_& kernel,
+                                            const Vector_<>& params,
+                                            const Vector_<size_t>& cols,
+                                            int pairs,
+                                            int chunkPairs,
+                                            int seed,
+                                            const PackT_* prepacked,
+                                            const Vector_<>& flatNormals,
+                                            Matrix_<>* acc) const {
+                const size_t nChunks = static_cast<size_t>((pairs + chunkPairs - 1) / chunkPairs);
+                std::vector<Matrix_<>> partials(nChunks, Matrix_<>(static_cast<int>(payoffs_), static_cast<int>(cols.size()), 0.0));
+                std::vector<std::uint8_t> okFlags(nChunks, 0);
+                ThreadPool_::GetInstance()->ParallelFor(nChunks, [&](size_t begin, size_t end) {
+                    for (size_t c = begin; c < end; ++c) {
+                        const int p0 = static_cast<int>(c) * chunkPairs;
+                        const int p1 = std::min(pairs, p0 + chunkPairs);
+                        okFlags[c] =
+                            EvalJacobianChunkTyped<PackT_>(kernel, params, cols, p0, p1, seed, prepacked, flatNormals, &partials[c]) ? 1 : 0;
+                    }
+                });
+                for (size_t c = 0; c < nChunks; ++c) {
+                    if (!okFlags[c])
+                        return false;
+                    AddMatrixInPlace(partials[c], acc);
+                }
+                return true;
+            }
+
             template <class PackT_>
             bool EvalJacobianTyped(const GSRSLVModelData_& data,
                                    const Vector_<size_t>& cols,
@@ -953,38 +1057,20 @@ namespace Dal {
                 CopySlvParameters(data, &params);
                 Matrix_<> acc(static_cast<int>(payoffs_), static_cast<int>(cols.size()), 0.0);
                 const size_t totalPacks = static_cast<size_t>((pairs + PAIRS_PER_PACK - 1) / PAIRS_PER_PACK);
-                auto* pool = ThreadPool_::GetInstance();
-                const size_t nThreads = pool->NumThreads();
+                const size_t nThreads = ThreadPool_::GetInstance()->NumThreads();
+                bool ok = false;
                 if (totalPacks < 32 || nThreads <= 1) {
-                    if (!EvalJacobianChunkTyped<PackT_>(*kernel, params, cols, 0, pairs, seed, prepacked, flatNormals, &acc))
-                        return false;
+                    ok = EvalJacobianChunkTyped<PackT_>(*kernel, params, cols, 0, pairs, seed, prepacked, flatNormals, &acc);
                 } else {
                     const size_t rawChunk = std::max<size_t>(16, (totalPacks + 4 * nThreads - 1) / (4 * nThreads));
-                    const size_t chunkPacks = (rawChunk + 1U) & ~size_t{1};
-                    const int chunkPairs = static_cast<int>(chunkPacks) * PAIRS_PER_PACK;
-                    const size_t nChunks = static_cast<size_t>((pairs + chunkPairs - 1) / chunkPairs);
-                    std::vector<Matrix_<>> partials(nChunks, Matrix_<>(static_cast<int>(payoffs_), static_cast<int>(cols.size()), 0.0));
-                    std::vector<std::uint8_t> okFlags(nChunks, 0);
-                    pool->ParallelFor(nChunks, [&](size_t begin, size_t end) {
-                        for (size_t c = begin; c < end; ++c) {
-                            const int p0 = static_cast<int>(c) * chunkPairs;
-                            const int p1 = std::min(pairs, p0 + chunkPairs);
-                            okFlags[c] =
-                                EvalJacobianChunkTyped<PackT_>(*kernel, params, cols, p0, p1, seed, prepacked, flatNormals, &partials[c]) ? 1 : 0;
-                        }
-                    });
-                    for (size_t c = 0; c < nChunks; ++c) {
-                        if (!okFlags[c])
-                            return false;
-                        for (int r = 0; r < acc.Rows(); ++r)
-                            for (int k = 0; k < acc.Cols(); ++k)
-                                acc(r, k) += partials[c](r, k);
-                    }
+                    const int chunkPairs = static_cast<int>((rawChunk + 1U) & ~size_t{1}) * PAIRS_PER_PACK;
+                    ok = EvalJacobianParallelChunks(*kernel, params, cols, pairs, chunkPairs, seed, prepacked, flatNormals, &acc);
                 }
-                const double invPaths = 1.0 / static_cast<double>(2 * pairs);
-                for (int r = 0; r < acc.Rows(); ++r)
-                    for (int c = 0; c < acc.Cols(); ++c)
-                        acc(r, c) *= invPaths;
+                if (!ok)
+                    return false;
+                // Record at least one JIT sweep on the caller thread so thread-local SweepStatistics observes parallel chunks.
+                AAD::Jit::CountSweep(true);
+                ScaleMatrixInPlace(1.0 / static_cast<double>(2 * pairs), &acc);
                 *result = std::move(acc);
                 return true;
             }

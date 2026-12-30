@@ -123,8 +123,8 @@ namespace Dal {
                       Row("reciprocal_condition", Optional(result.Numerics().reciprocalCondition_))});
     }
 
-    Matrix_<Cell_> ScriptCurveQuoteRiskBatchTable(const Vector_<ScriptCurveQuoteRiskResult_>& results, const String_& table) {
-        if (table == "Summary") {
+    namespace {
+        Matrix_<Cell_> ScriptCurveQuoteRiskBatchSummaryTable(const Vector_<ScriptCurveQuoteRiskResult_>& results) {
             Vector_<Row_> rows{Row("index", "status", "currency", "pv", "method", "binding_identity")};
             for (size_t i = 0; i < results.size(); ++i) {
                 const auto& r = results[i];
@@ -133,25 +133,36 @@ namespace Dal {
             }
             return Cells(rows);
         }
-        REQUIRE(table == "DV01" || table == "RawSensitivity", "ScriptCurveQuoteRiskBatchTable: expected Summary, DV01 or RawSensitivity");
-        const bool isDv01 = table == "DV01";
-        Row_ header = Row("index", "status", "currency");
-        if (!results.empty())
-            for (const auto& q : results.front().Axes().quotes_)
-                header.push_back(Cell_(q.id_));
-        Vector_<Row_> rows{std::move(header)};
-        for (size_t i = 0; i < results.size(); ++i) {
-            const auto& r = results[i];
-            Row_ row = Row(static_cast<int>(i), Status(r.Available()), r.Currency().String());
-            const size_t qCount = results.front().Axes().quotes_.size();
-            for (size_t q = 0; q < qCount; ++q) {
-                if (r.Available() && q < (isDv01 ? r.DV01().size() : r.RawSensitivity().size()))
-                    row.push_back(Cell_(isDv01 ? r.DV01()[q] : r.RawSensitivity()[q]));
-                else
-                    row.push_back(Cell_());
-            }
-            rows.push_back(std::move(row));
+
+        Cell_ BatchSensitivityCell(const ScriptCurveQuoteRiskResult_& result, size_t quoteIndex, bool isDv01) {
+            const auto& values = isDv01 ? result.DV01() : result.RawSensitivity();
+            if (result.Available() && quoteIndex < values.size())
+                return Cell_(values[quoteIndex]);
+            return Cell_();
         }
-        return Cells(rows);
+
+        Matrix_<Cell_> ScriptCurveQuoteRiskBatchSensitivityTable(const Vector_<ScriptCurveQuoteRiskResult_>& results, bool isDv01) {
+            Row_ header = Row("index", "status", "currency");
+            if (!results.empty())
+                for (const auto& q : results.front().Axes().quotes_)
+                    header.push_back(Cell_(q.id_));
+            Vector_<Row_> rows{std::move(header)};
+            const size_t qCount = results.empty() ? 0 : results.front().Axes().quotes_.size();
+            for (size_t i = 0; i < results.size(); ++i) {
+                const auto& r = results[i];
+                Row_ row = Row(static_cast<int>(i), Status(r.Available()), r.Currency().String());
+                for (size_t q = 0; q < qCount; ++q)
+                    row.push_back(BatchSensitivityCell(r, q, isDv01));
+                rows.push_back(std::move(row));
+            }
+            return Cells(rows);
+        }
+    } // namespace
+
+    Matrix_<Cell_> ScriptCurveQuoteRiskBatchTable(const Vector_<ScriptCurveQuoteRiskResult_>& results, const String_& table) {
+        if (table == "Summary")
+            return ScriptCurveQuoteRiskBatchSummaryTable(results);
+        REQUIRE(table == "DV01" || table == "RawSensitivity", "ScriptCurveQuoteRiskBatchTable: expected Summary, DV01 or RawSensitivity");
+        return ScriptCurveQuoteRiskBatchSensitivityTable(results, table == "DV01");
     }
 } // namespace Dal

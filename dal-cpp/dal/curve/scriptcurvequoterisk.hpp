@@ -108,6 +108,7 @@ namespace Dal {
                                                       const ScriptCurveQuoteRiskSnapshot_&,
                                                       const CurveInstrumentCalibrationSpec_&,
                                                       const ScriptCurveQuoteRiskRequest_&);
+        friend struct ScriptCurveQuoteRiskBatchHelper_;
 
     public:
         [[nodiscard]] bool Available() const { return pv_.has_value(); }

@@ -105,8 +105,16 @@ namespace Dal {
         WorkKind_ ClaimNextWork(size_t workerIdx, Task_* task, ParallelJob_** job);
         bool TryPopForCaller(Task_* task, size_t* generation);
         void MarkSleeping(size_t workerIdx, bool sleeping) noexcept;
+        static void DrainParallelJob(ParallelJob_* job);
         static void RunParallelJob(ParallelJob_* job, bool worker);
         static void ReleaseParallelJobRef(ParallelJob_* job) noexcept;
+        bool ShouldRunParallelInline(size_t count, size_t grain, size_t* effGrain) const noexcept;
+        size_t EnsureParallelSlots();
+        bool TryEnqueueParallelJob(size_t slotIdx, ParallelJob_* job);
+        void DispatchParallelJob(ParallelJob_* job, size_t nSlots, size_t baseSlot, size_t helpers);
+        static size_t ReclaimParallelJobFromSlot(WorkerSlot_& slot, ParallelJob_* job);
+        void ReclaimUnclaimedParallelJob(ParallelJob_* job, size_t nSlots, size_t baseSlot, size_t helpers);
+        static void WaitForParallelJob(ParallelJob_* job);
         void ExecuteParallelFor(ParallelJob_::InvokeFn_ invoke, const void* ctx, size_t count, size_t grain);
 
         class ActiveCallerGuard_ {

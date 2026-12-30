@@ -291,139 +291,298 @@ namespace Dal::AAD {
                 ValidateGaussian(gaussian, SimDim());
         }
 
+        struct RecordedLoopInputs_ {
+            Jit::Scalar_ kappa_;
+            Jit::Scalar_ volOfVol_;
+            std::vector<Jit::Scalar_> carry_;
+            Jit::Scalar_ time_;
+            Jit::Scalar_ dt_;
+            Jit::Scalar_ sqrtDt_;
+            std::vector<Jit::Scalar_> h_;
+            std::vector<Jit::Scalar_> g_;
+            std::vector<Jit::Scalar_> hg_;
+            std::vector<Jit::Scalar_> covH_;
+            std::vector<Jit::Scalar_> cov_;
+            Jit::Scalar_ bankBase_;
+            Jit::Scalar_ bridgeVar_;
+            Jit::Scalar_ bridgeStd_;
+            std::vector<Jit::Scalar_> rawZ_;
+        };
+
+        [[nodiscard]] static bool IsConstSlot(const Jit::RecordNumber_& value) { return value.Slot() == Jit::NO_OPERAND; }
+
+        [[nodiscard]] static std::vector<Jit::Scalar_> ReadGraphInputs(Jit::Graph_* bg, size_t* cursor, size_t count) {
+            std::vector<Jit::Scalar_> out;
+            out.reserve(count);
+            for (size_t i = 0; i < count; ++i)
+                out.push_back(bg->Input((*cursor)++));
+            return out;
+        }
+
+        static void AppendStepValues(const Vector_<T_>& values, size_t n, std::vector<double>* params) {
+            for (size_t i = 0; i < n; ++i)
+                params->push_back(Value(values[i]));
+        }
+
+        [[nodiscard]] bool HasContiguousRecordedNormals(const Jit::RecordScope_& scope,
+                                                        const Vector_<Jit::RecordNumber_>& gaussian,
+                                                        size_t* baseNorm) const {
+            if (gaussian.empty() || gaussian.size() != steps_.size() * NumFactors())
+                return false;
+            *baseNorm = scope.VaryingIndexOf(gaussian[0]);
+            if (*baseNorm == Jit::NO_OPERAND)
+                return false;
+            for (size_t k = 1; k < gaussian.size(); ++k)
+                if (scope.VaryingIndexOf(gaussian[k]) != *baseNorm + k)
+                    return false;
+            return true;
+        }
+
+        [[nodiscard]] static bool IsRecordedStepVectorsConstant(const Step_& st, size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                if (!IsConstSlot(st.g_[i]) || !IsConstSlot(st.h_[i]))
+                    return false;
+                if (!IsConstSlot(st.hg_[i]) || !IsConstSlot(st.covarianceH_[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        [[nodiscard]] static bool IsRecordedStepCovConstant(const Step_& st, size_t n) {
+            for (size_t i = 0; i < n; ++i)
+                for (size_t j = 0; j <= i; ++j)
+                    if (!IsConstSlot(st.covariance_(static_cast<int>(i), static_cast<int>(j))))
+                        return false;
+            return true;
+        }
+
+        [[nodiscard]] bool HasConstantRecordedSteps(size_t n) const {
+            for (const auto& st : steps_) {
+                if (!IsConstSlot(st.bankBase_) || !IsConstSlot(st.bridgeVariance_) || !IsConstSlot(st.bridgeStd_))
+                    return false;
+                if (!IsRecordedStepVectorsConstant(st, n) || !IsRecordedStepCovConstant(st, n))
+                    return false;
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool ResolveRecordedLeverage(const Jit::RecordScope_& scope, bool* scalarLev, size_t* levBase) const {
+            const size_t rows = static_cast<size_t>(leverage_.Rows());
+            const size_t cols = static_cast<size_t>(leverage_.Cols());
+            if (rows == 0 || cols == 0)
+                return false;
+            *scalarLev = rows == 1 && cols == 1;
+            if (*scalarLev)
+                return true;
+            const auto at = [&](size_t idx) -> const Jit::RecordNumber_& {
+                return leverage_(static_cast<int>(idx / cols), static_cast<int>(idx % cols));
+            };
+            return scope.TryContiguousActiveBase(rows * cols, at, levBase);
+        }
+
+        [[nodiscard]] bool CanGenerateRecordedLoop(const Jit::RecordScope_* scope,
+                                                   const Scenario_<T_>* path,
+                                                   const Vector_<Jit::RecordNumber_>& gaussian,
+                                                   size_t* baseNorm,
+                                                   bool* scalarLev,
+                                                   size_t* levBase) const {
+            // Unrolled graphs fold per-step constants and specialize Table2D time slices; use Op_::LOOP for very long grids.
+            if (!scope || !path || steps_.size() < 256)
+                return false;
+            if (!HasContiguousRecordedNormals(*scope, gaussian, baseNorm))
+                return false;
+            if (!HasConstantRecordedSteps(rates_->NumFactors()))
+                return false;
+            return ResolveRecordedLeverage(*scope, scalarLev, levBase);
+        }
+
+        [[nodiscard]] static RecordedLoopInputs_ ReadRecordedLoopInputs(Jit::Graph_* bg,
+                                                                        size_t nInv,
+                                                                        size_t nCarry,
+                                                                        size_t n,
+                                                                        size_t symY,
+                                                                        size_t nNorm) {
+            RecordedLoopInputs_ in;
+            in.kappa_ = bg->Input(0);
+            in.volOfVol_ = bg->Input(1);
+            size_t carryCur = nInv;
+            in.carry_ = ReadGraphInputs(bg, &carryCur, nCarry);
+            size_t pCur = nInv + nCarry;
+            in.time_ = bg->Input(pCur++);
+            in.dt_ = bg->Input(pCur++);
+            in.sqrtDt_ = bg->Input(pCur++);
+            in.h_ = ReadGraphInputs(bg, &pCur, n);
+            in.g_ = ReadGraphInputs(bg, &pCur, n);
+            in.hg_ = ReadGraphInputs(bg, &pCur, n);
+            in.covH_ = ReadGraphInputs(bg, &pCur, n);
+            in.cov_ = ReadGraphInputs(bg, &pCur, symY);
+            in.bankBase_ = bg->Input(pCur++);
+            in.bridgeVar_ = bg->Input(pCur++);
+            in.bridgeStd_ = bg->Input(pCur++);
+            in.rawZ_ = ReadGraphInputs(bg, &pCur, nNorm);
+            return in;
+        }
+
+        [[nodiscard]] std::vector<Jit::Scalar_> BuildRecordedDrivers(Jit::Graph_* bg,
+                                                                     const std::vector<Jit::Scalar_>& rawZ,
+                                                                     size_t n) const {
+            const auto zero = bg->Literal(0.0);
+            std::vector<Jit::Scalar_> drivers(n + 1, zero);
+            for (int i = 0; i < driverLower_.Rows(); ++i)
+                for (int j = 0; j <= i; ++j)
+                    if (driverLower_(i, j) != 0.0)
+                        drivers[static_cast<size_t>(i)] =
+                            drivers[static_cast<size_t>(i)] + rawZ[static_cast<size_t>(j)] * driverLower_(i, j);
+            return drivers;
+        }
+
+        static Jit::Scalar_ UpdateRecordedRateCarry(const RecordedLoopInputs_& in,
+                                                    const std::vector<Jit::Scalar_>& drivers,
+                                                    size_t n,
+                                                    size_t symY,
+                                                    const Jit::Scalar_& zero,
+                                                    const Jit::Scalar_& halfDt2,
+                                                    const Jit::Scalar_& varScale,
+                                                    const Jit::Scalar_& diff,
+                                                    std::vector<Jit::Scalar_>* carry) {
+            auto yHH = zero;
+            for (size_t i = 0; i < n; ++i) {
+                auto drift = zero;
+                for (size_t j = 0; j < n; ++j) {
+                    const size_t a = std::max(i, j), b = std::min(i, j);
+                    drift = drift + (*carry)[n + (a * (a + 1)) / 2 + b] * in.h_[j];
+                }
+                yHH = yHH + in.h_[i] * drift;
+                (*carry)[i] = (*carry)[i] + in.dt_ * drift + halfDt2 * varScale * in.covH_[i] + diff * in.sqrtDt_ * in.g_[i] * drivers[i];
+            }
+            for (size_t k = 0; k < symY; ++k)
+                (*carry)[n + k] = (*carry)[n + k] + in.dt_ * varScale * in.cov_[k];
+            return yHH;
+        }
+
+        [[nodiscard]] Jit::Graph_ BuildRecordedLoopBody(size_t n, size_t symY, size_t nNorm, bool scalarLev, size_t levBase) const {
+            const size_t nInv = scalarLev ? 3U : 2U;
+            const size_t nCarry = n + symY + 3U;
+            const size_t nStepParams = 3U + 4U * n + symY + 3U;
+            Jit::Graph_ bg{nInv + nCarry, nStepParams + nNorm};
+            const size_t rows = static_cast<size_t>(leverage_.Rows());
+            const size_t cols = static_cast<size_t>(leverage_.Cols());
+            const size_t levTid =
+                scalarLev ? 0U
+                          : Jit::AddTable2D(&bg, {levBase, rows, cols, std::vector<double>(rateShifts_.begin(), rateShifts_.end()),
+                                                  std::vector<double>(leverageTimes_.begin(), leverageTimes_.end())});
+            auto in = ReadRecordedLoopInputs(&bg, nInv, nCarry, n, symY, nNorm);
+            const auto zero = bg.Literal(0.0);
+            const auto drivers = BuildRecordedDrivers(&bg, in.rawZ_, n);
+            auto shift = zero;
+            auto noiseH = zero;
+            for (size_t i = 0; i < n; ++i) {
+                shift = shift + in.h_[i] * in.carry_[i];
+                noiseH = noiseH + in.hg_[i] * drivers[i];
+            }
+            const auto lev = scalarLev ? bg.Input(2) : Jit::Lookup2D(shift, in.time_, levTid);
+            const auto var = in.carry_[n + symY];
+            const auto varScale = (lev * lev) * var;
+            const auto sqrtVar = Jit::Select(Jit::CmpGt(var, zero), Jit::Sqrt(Jit::Max(var, bg.Literal(1e-300))), zero);
+            const auto diff = lev * sqrtVar;
+            const auto halfDt2 = in.dt_ * in.dt_ * 0.5;
+            const auto yHH = UpdateRecordedRateCarry(in, drivers, n, symY, zero, halfDt2, varScale, diff, &in.carry_);
+            const auto dt3Over6 = (in.dt_ * in.dt_ * in.dt_) * (1.0 / 6.0);
+            in.carry_[n + symY + 2] = in.carry_[n + symY + 2] + in.bankBase_ + in.dt_ * shift + halfDt2 * yHH +
+                                      varScale * in.bridgeVar_ * dt3Over6 + diff * (in.dt_ * 0.5 * in.sqrtDt_ * noiseH + in.bridgeStd_ * in.rawZ_[n + 1]);
+            const auto latVar =
+                in.carry_[n + symY + 1] + in.dt_ * in.kappa_ * (bg.Literal(1.0) - var) + in.volOfVol_ * in.sqrtDt_ * sqrtVar * drivers[n];
+            in.carry_[n + symY + 1] = latVar;
+            in.carry_[n + symY] = Jit::Max(latVar, zero);
+            for (const auto& c : in.carry_)
+                bg.AddOutput(c.slot_);
+            return bg;
+        }
+
+        void AppendRecordedStepParams(const Step_& st, size_t n, std::vector<double>* params) const {
+            params->push_back(st.time_);
+            params->push_back(st.width_);
+            params->push_back(st.sqrtWidth_);
+            AppendStepValues(st.h_, n, params);
+            AppendStepValues(st.g_, n, params);
+            AppendStepValues(st.hg_, n, params);
+            AppendStepValues(st.covarianceH_, n, params);
+            for (size_t i = 0; i < n; ++i)
+                for (size_t j = 0; j <= i; ++j)
+                    params->push_back(Value(st.covariance_(static_cast<int>(i), static_cast<int>(j))));
+            params->push_back(Value(st.bankBase_));
+            params->push_back(Value(st.bridgeVariance_));
+            params->push_back(Value(st.bridgeStd_));
+        }
+
+        [[nodiscard]] std::vector<double> PackRecordedIntervalParams(size_t cursor, size_t target, size_t n, size_t nStepParams) const {
+            std::vector<double> params;
+            params.reserve((target - cursor) * nStepParams);
+            for (size_t s = cursor; s < target; ++s)
+                AppendRecordedStepParams(steps_[s], n, &params);
+            return params;
+        }
+
+        static void UnpackRecordedState(const std::vector<Jit::RecordNumber_>& carries, size_t n, size_t symY, State_* state) {
+            for (size_t i = 0; i < n; ++i)
+                state->x_[i] = carries[i];
+            size_t symCur = 0;
+            for (size_t i = 0; i < n; ++i)
+                for (size_t j = 0; j <= i; ++j) {
+                    const auto& v = carries[n + symCur++];
+                    state->y_(static_cast<int>(i), static_cast<int>(j)) = v;
+                    state->y_(static_cast<int>(j), static_cast<int>(i)) = v;
+                }
+            state->variance_ = carries[n + symY];
+            state->latentVariance_ = carries[n + symY + 1];
+            state->logNumeraire_ = carries[n + symY + 2];
+        }
+
+        void RecordLoopSamples(Jit::RecordScope_* scope,
+                               size_t bodyId,
+                               size_t baseNorm,
+                               size_t n,
+                               size_t symY,
+                               size_t nNorm,
+                               size_t nStepParams,
+                               const std::vector<Jit::RecordNumber_>& invs,
+                               std::vector<Jit::RecordNumber_> carries,
+                               const std::vector<double>& outPrimals,
+                               Scenario_<T_>* path) const {
+            size_t cursor = 0;
+            State_ state(n);
+            for (size_t sample = 0; sample < timeline_.size(); ++sample) {
+                const size_t target = sampleEnds_[sample];
+                if (target > cursor) {
+                    auto params = PackRecordedIntervalParams(cursor, target, n, nStepParams);
+                    carries = scope->RecordLoop(bodyId, target - cursor, baseNorm + cursor * nNorm, invs, carries, std::move(params), outPrimals);
+                    cursor = target;
+                }
+                UnpackRecordedState(carries, n, symY, &state);
+                WriteSample(sample, state, path);
+            }
+        }
+
         template <class F_>
         [[nodiscard]] bool TryGenerateRecordedLoop(const Vector_<F_>& gaussian, Scenario_<T_>* path) const {
             if constexpr (!std::is_same_v<T_, Jit::RecordNumber_> || !std::is_same_v<F_, Jit::RecordNumber_>) {
                 return false;
             } else {
                 auto* scope = Jit::RecordScope_::Current();
-                // Unrolled graphs fold per-step constants and specialize Table2D time slices; use Op_::LOOP for very long grids.
-                if (!scope || !path || steps_.size() < 256)
+                size_t baseNorm = 0, levBase = 0;
+                bool scalarLev = false;
+                if (!CanGenerateRecordedLoop(scope, path, gaussian, &baseNorm, &scalarLev, &levBase))
                     return false;
+
                 const size_t n = rates_->NumFactors();
                 const size_t symY = (n * (n + 1)) / 2;
                 const size_t nNorm = NumFactors();
-                if (gaussian.size() != steps_.size() * nNorm || gaussian.empty())
-                    return false;
-                const size_t baseNorm = scope->VaryingIndexOf(gaussian[0]);
-                if (baseNorm == Jit::NO_OPERAND)
-                    return false;
-                for (size_t k = 1; k < gaussian.size(); ++k)
-                    if (scope->VaryingIndexOf(gaussian[k]) != baseNorm + k)
-                        return false;
-                // Require step coefficients to be pure compile-time constants so they pass as scalar stepParams_.
-                for (const auto& st : steps_) {
-                    if (st.bankBase_.Slot() != Jit::NO_OPERAND || st.bridgeVariance_.Slot() != Jit::NO_OPERAND ||
-                        st.bridgeStd_.Slot() != Jit::NO_OPERAND)
-                        return false;
-                    for (size_t i = 0; i < n; ++i) {
-                        if (st.g_[i].Slot() != Jit::NO_OPERAND || st.h_[i].Slot() != Jit::NO_OPERAND ||
-                            st.hg_[i].Slot() != Jit::NO_OPERAND || st.covarianceH_[i].Slot() != Jit::NO_OPERAND)
-                            return false;
-                        for (size_t j = 0; j <= i; ++j)
-                            if (st.covariance_(static_cast<int>(i), static_cast<int>(j)).Slot() != Jit::NO_OPERAND)
-                                return false;
-                    }
-                }
-                const size_t rows = static_cast<size_t>(leverage_.Rows());
-                const size_t cols = static_cast<size_t>(leverage_.Cols());
-                if (rows == 0 || cols == 0)
-                    return false;
-                const bool scalarLev = rows == 1 && cols == 1;
-                size_t levBase = 0;
-                if (!scalarLev) {
-                    const auto at = [&](size_t idx) -> const Jit::RecordNumber_& {
-                        return leverage_(static_cast<int>(idx / cols), static_cast<int>(idx % cols));
-                    };
-                    if (!scope->TryContiguousActiveBase(rows * cols, at, &levBase))
-                        return false;
-                }
-
-                // Build a single compact LoopBody_ reused across all sample intervals.
                 const size_t nInv = scalarLev ? 3U : 2U;
                 const size_t nCarry = n + symY + 3U;
                 const size_t nStepParams = 3U + 4U * n + symY + 3U;
-                const size_t bodyActive = nInv + nCarry;
-                Jit::Graph_ bg{bodyActive, nStepParams + nNorm};
-                const size_t levTid =
-                    scalarLev ? 0U
-                              : Jit::AddTable2D(&bg, {levBase, rows, cols, std::vector<double>(rateShifts_.begin(), rateShifts_.end()),
-                                                      std::vector<double>(leverageTimes_.begin(), leverageTimes_.end())});
-                const auto bKappa = bg.Input(0);
-                const auto bVolOfVol = bg.Input(1);
-                std::vector<Jit::Scalar_> stCarry;
-                stCarry.reserve(nCarry);
-                for (size_t k = 0; k < nCarry; ++k)
-                    stCarry.push_back(bg.Input(nInv + k));
-                size_t pCur = bodyActive;
-                const auto bTime = bg.Input(pCur++);
-                const auto bDt = bg.Input(pCur++);
-                const auto bSqrtDt = bg.Input(pCur++);
-                std::vector<Jit::Scalar_> bH, bG, bHg, bCovH, bCov;
-                bH.reserve(n);
-                bG.reserve(n);
-                bHg.reserve(n);
-                bCovH.reserve(n);
-                bCov.reserve(symY);
-                for (size_t i = 0; i < n; ++i)
-                    bH.push_back(bg.Input(pCur++));
-                for (size_t i = 0; i < n; ++i)
-                    bG.push_back(bg.Input(pCur++));
-                for (size_t i = 0; i < n; ++i)
-                    bHg.push_back(bg.Input(pCur++));
-                for (size_t i = 0; i < n; ++i)
-                    bCovH.push_back(bg.Input(pCur++));
-                for (size_t k = 0; k < symY; ++k)
-                    bCov.push_back(bg.Input(pCur++));
-                const auto bBankBase = bg.Input(pCur++);
-                const auto bBridgeVar = bg.Input(pCur++);
-                const auto bBridgeStd = bg.Input(pCur++);
-                std::vector<Jit::Scalar_> rawZ;
-                rawZ.reserve(nNorm);
-                for (size_t k = 0; k < nNorm; ++k)
-                    rawZ.push_back(bg.Input(pCur++));
+                const size_t bodyId =
+                    scope->AddLoopBody({nInv, nCarry, nStepParams, nNorm, BuildRecordedLoopBody(n, symY, nNorm, scalarLev, levBase), 0U});
 
-                const auto zero = bg.Literal(0.0);
-                std::vector<Jit::Scalar_> drivers(n + 1, zero);
-                for (int i = 0; i < driverLower_.Rows(); ++i)
-                    for (int j = 0; j <= i; ++j)
-                        if (driverLower_(i, j) != 0.0)
-                            drivers[static_cast<size_t>(i)] =
-                                drivers[static_cast<size_t>(i)] + rawZ[static_cast<size_t>(j)] * driverLower_(i, j);
-                auto shift = zero;
-                auto noiseH = zero;
-                for (size_t i = 0; i < n; ++i) {
-                    shift = shift + bH[i] * stCarry[i];
-                    noiseH = noiseH + bHg[i] * drivers[i];
-                }
-                const auto lev = scalarLev ? bg.Input(2) : Jit::Lookup2D(shift, bTime, levTid);
-                const auto var = stCarry[n + symY];
-                const auto varScale = (lev * lev) * var;
-                const auto sqrtVar = Jit::Select(Jit::CmpGt(var, zero), Jit::Sqrt(Jit::Max(var, bg.Literal(1e-300))), zero);
-                const auto diff = lev * sqrtVar;
-                const auto halfDt2 = bDt * bDt * 0.5;
-                auto yHH = zero;
-                for (size_t i = 0; i < n; ++i) {
-                    auto drift = zero;
-                    for (size_t j = 0; j < n; ++j) {
-                        const size_t a = std::max(i, j), b = std::min(i, j);
-                        drift = drift + stCarry[n + (a * (a + 1)) / 2 + b] * bH[j];
-                    }
-                    yHH = yHH + bH[i] * drift;
-                    stCarry[i] = stCarry[i] + bDt * drift + halfDt2 * varScale * bCovH[i] + diff * bSqrtDt * bG[i] * drivers[i];
-                }
-                for (size_t k = 0; k < symY; ++k)
-                    stCarry[n + k] = stCarry[n + k] + bDt * varScale * bCov[k];
-                const auto dt3Over6 = (bDt * bDt * bDt) * (1.0 / 6.0);
-                stCarry[n + symY + 2] = stCarry[n + symY + 2] + bBankBase + bDt * shift + halfDt2 * yHH +
-                                        varScale * bBridgeVar * dt3Over6 + diff * (bDt * 0.5 * bSqrtDt * noiseH + bBridgeStd * rawZ[n + 1]);
-                const auto latVar = stCarry[n + symY + 1] + bDt * bKappa * (bg.Literal(1.0) - var) + bVolOfVol * bSqrtDt * sqrtVar * drivers[n];
-                stCarry[n + symY + 1] = latVar;
-                stCarry[n + symY] = Jit::Max(latVar, zero);
-                for (const auto& c : stCarry)
-                    bg.AddOutput(c.slot_);
-
-                const size_t bodyId = scope->AddLoopBody({nInv, nCarry, nStepParams, nNorm, std::move(bg), 0U});
                 std::vector<Jit::RecordNumber_> invs{kappa_, volOfVol_};
                 if (scalarLev)
                     invs.push_back(leverage_(0, 0));
@@ -433,52 +592,7 @@ namespace Dal::AAD {
                 std::vector<double> outPrimals(nCarry, 0.0);
                 outPrimals[n + symY] = 1.0;
                 outPrimals[n + symY + 1] = 1.0;
-
-                size_t cursor = 0;
-                State_ state(n);
-                for (size_t sample = 0; sample < timeline_.size(); ++sample) {
-                    const size_t target = sampleEnds_[sample];
-                    if (target > cursor) {
-                        const size_t count = target - cursor;
-                        std::vector<double> params;
-                        params.reserve(count * nStepParams);
-                        for (size_t s = cursor; s < target; ++s) {
-                            const auto& st = steps_[s];
-                            params.push_back(st.time_);
-                            params.push_back(st.width_);
-                            params.push_back(st.sqrtWidth_);
-                            for (size_t i = 0; i < n; ++i)
-                                params.push_back(Value(st.h_[i]));
-                            for (size_t i = 0; i < n; ++i)
-                                params.push_back(Value(st.g_[i]));
-                            for (size_t i = 0; i < n; ++i)
-                                params.push_back(Value(st.hg_[i]));
-                            for (size_t i = 0; i < n; ++i)
-                                params.push_back(Value(st.covarianceH_[i]));
-                            for (size_t i = 0; i < n; ++i)
-                                for (size_t j = 0; j <= i; ++j)
-                                    params.push_back(Value(st.covariance_(static_cast<int>(i), static_cast<int>(j))));
-                            params.push_back(Value(st.bankBase_));
-                            params.push_back(Value(st.bridgeVariance_));
-                            params.push_back(Value(st.bridgeStd_));
-                        }
-                        carries = scope->RecordLoop(bodyId, count, baseNorm + cursor * nNorm, invs, carries, std::move(params), outPrimals);
-                        cursor = target;
-                    }
-                    for (size_t i = 0; i < n; ++i)
-                        state.x_[i] = carries[i];
-                    size_t symCur = 0;
-                    for (size_t i = 0; i < n; ++i)
-                        for (size_t j = 0; j <= i; ++j) {
-                            const auto& v = carries[n + symCur++];
-                            state.y_(static_cast<int>(i), static_cast<int>(j)) = v;
-                            state.y_(static_cast<int>(j), static_cast<int>(i)) = v;
-                        }
-                    state.variance_ = carries[n + symY];
-                    state.latentVariance_ = carries[n + symY + 1];
-                    state.logNumeraire_ = carries[n + symY + 2];
-                    WriteSample(sample, state, path);
-                }
+                RecordLoopSamples(scope, bodyId, baseNorm, n, symY, nNorm, nStepParams, invs, std::move(carries), outPrimals, path);
                 return true;
             }
         }

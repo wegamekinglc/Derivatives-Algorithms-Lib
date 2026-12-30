@@ -237,32 +237,33 @@ namespace Dal {
         job->refs_.fetch_sub(1, std::memory_order_release);
     }
 
-    void ThreadPool_::RunParallelJob(ParallelJob_* job, bool worker) {
-        const auto drain = [job]() {
-            while (!job->failed_.load(std::memory_order_relaxed)) {
-                const size_t begin = job->next_.fetch_add(job->grain_, std::memory_order_relaxed);
-                if (begin >= job->count_)
-                    break;
-                const size_t end = std::min(begin + job->grain_, job->count_);
-                try {
-                    job->invoke_(job->ctx_, begin, end);
-                } catch (...) {
-                    job->failed_.store(true, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(job->errorMutex_);
-                    if (!job->error_)
-                        job->error_ = std::current_exception();
-                    break;
-                }
+    void ThreadPool_::DrainParallelJob(ParallelJob_* job) {
+        while (!job->failed_.load(std::memory_order_relaxed)) {
+            const size_t begin = job->next_.fetch_add(job->grain_, std::memory_order_relaxed);
+            if (begin >= job->count_)
+                break;
+            const size_t end = std::min(begin + job->grain_, job->count_);
+            try {
+                job->invoke_(job->ctx_, begin, end);
+            } catch (...) {
+                job->failed_.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lock(job->errorMutex_);
+                if (!job->error_)
+                    job->error_ = std::current_exception();
+                break;
             }
-        };
+        }
+    }
+
+    void ThreadPool_::RunParallelJob(ParallelJob_* job, bool worker) {
         const bool wasExecuting = tlsExecutingTask_;
         tlsExecutingTask_ = true;
         try {
             if (worker) {
                 const AAD::EngineScope_ scope(job->engine_);
-                drain();
+                DrainParallelJob(job);
             } else {
-                drain();
+                DrainParallelJob(job);
             }
         } catch (...) {
             tlsExecutingTask_ = wasExecuting;
@@ -275,33 +276,108 @@ namespace Dal {
             ReleaseParallelJobRef(job);
     }
 
+    bool ThreadPool_::ShouldRunParallelInline(size_t count, size_t grain, size_t* effGrain) const noexcept {
+        if (count <= 1 || tlsExecutingTask_)
+            return true;
+        const size_t nThreads = NumThreads();
+        if (nThreads <= 1)
+            return true;
+        *effGrain = grain == 0 ? std::max<size_t>(1, (count + 4 * nThreads - 1) / (4 * nThreads)) : grain;
+        return *effGrain >= count;
+    }
+
+    size_t ThreadPool_::EnsureParallelSlots() {
+        if (cachedActive_.load(std::memory_order_acquire))
+            return activeSlots_.load(std::memory_order_acquire);
+        std::unique_lock<std::mutex> lock(lifecycleMutex_);
+        REQUIRE(!stopping_, "cannot execute ParallelFor while the thread pool is stopping");
+        if (!active_)
+            StartLocked(lock, threadCount_);
+        return activeSlots_.load(std::memory_order_relaxed);
+    }
+
+    bool ThreadPool_::TryEnqueueParallelJob(size_t slotIdx, ParallelJob_* job) {
+        WorkerSlot_& slot = slots_[slotIdx];
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lock(slot.mutex_);
+            if (!slot.accepting_ || slot.jobCount_ >= WorkerSlot_::MAX_PARALLEL_JOBS)
+                return false;
+            job->unfinished_.fetch_add(1, std::memory_order_relaxed);
+            job->refs_.fetch_add(1, std::memory_order_relaxed);
+            const size_t tail = (slot.jobHead_ + slot.jobCount_) % WorkerSlot_::MAX_PARALLEL_JOBS;
+            slot.jobs_[tail] = job;
+            ++slot.jobCount_;
+            slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
+            notify = slot.sleeping_;
+            if (notify)
+                MarkSleeping(slotIdx, false);
+        }
+        if (notify)
+            slot.cv_.notify_one();
+        return true;
+    }
+
+    void ThreadPool_::DispatchParallelJob(ParallelJob_* job, size_t nSlots, size_t baseSlot, size_t helpers) {
+        for (size_t i = 0; i < helpers; ++i)
+            TryEnqueueParallelJob((baseSlot + i) % nSlots, job);
+    }
+
+    size_t ThreadPool_::ReclaimParallelJobFromSlot(WorkerSlot_& slot, ParallelJob_* job) {
+        std::lock_guard<std::mutex> lock(slot.mutex_);
+        for (size_t k = 0; k < slot.jobCount_; ++k) {
+            const size_t pos = (slot.jobHead_ + k) % WorkerSlot_::MAX_PARALLEL_JOBS;
+            if (slot.jobs_[pos] == job) {
+                for (size_t m = k + 1; m < slot.jobCount_; ++m) {
+                    const size_t dst = (slot.jobHead_ + m - 1) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                    const size_t src = (slot.jobHead_ + m) % WorkerSlot_::MAX_PARALLEL_JOBS;
+                    slot.jobs_[dst] = slot.jobs_[src];
+                }
+                --slot.jobCount_;
+                slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    void ThreadPool_::ReclaimUnclaimedParallelJob(ParallelJob_* job, size_t nSlots, size_t baseSlot, size_t helpers) {
+        // Reclaim any unclaimed job entries from slots whose workers are busy on unrelated tasks
+        // so ParallelFor never deadlocks when background workers are blocked on caller progress.
+        if (job->unfinished_.load(std::memory_order_acquire) == 0)
+            return;
+        size_t reclaimed = 0;
+        for (size_t i = 0; i < helpers; ++i)
+            reclaimed += ReclaimParallelJobFromSlot(slots_[(baseSlot + i) % nSlots], job);
+        if (reclaimed > 0) {
+            job->unfinished_.fetch_sub(reclaimed, std::memory_order_seq_cst);
+            job->refs_.fetch_sub(reclaimed, std::memory_order_release);
+        }
+    }
+
+    void ThreadPool_::WaitForParallelJob(ParallelJob_* job) {
+        for (int spin = 0; spin < 2048 && job->unfinished_.load(std::memory_order_acquire) != 0; ++spin)
+            CpuRelax();
+        if (job->unfinished_.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lock(job->waitMutex_);
+            job->callerWaiting_.store(true, std::memory_order_seq_cst);
+            job->waitCv_.wait(lock, [job]() { return job->unfinished_.load(std::memory_order_seq_cst) == 0; });
+        }
+        while (job->refs_.load(std::memory_order_acquire) != 1)
+            CpuRelax();
+        if (job->error_)
+            std::rethrow_exception(job->error_);
+    }
+
     void ThreadPool_::ExecuteParallelFor(ParallelJob_::InvokeFn_ invoke, const void* ctx, size_t count, size_t grain) {
         if (count == 0)
             return;
-        if (count == 1 || tlsExecutingTask_) {
+        size_t effGrain = 0;
+        if (ShouldRunParallelInline(count, grain, &effGrain)) {
             invoke(ctx, 0, count);
             return;
         }
-        const size_t nThreads = NumThreads();
-        if (nThreads <= 1) {
-            invoke(ctx, 0, count);
-            return;
-        }
-        const size_t effGrain = grain == 0 ? std::max<size_t>(1, (count + 4 * nThreads - 1) / (4 * nThreads)) : grain;
-        if (effGrain >= count) {
-            invoke(ctx, 0, count);
-            return;
-        }
-        size_t nSlots = 0;
-        if (cachedActive_.load(std::memory_order_acquire)) {
-            nSlots = activeSlots_.load(std::memory_order_acquire);
-        } else {
-            std::unique_lock<std::mutex> lock(lifecycleMutex_);
-            REQUIRE(!stopping_, "cannot execute ParallelFor while the thread pool is stopping");
-            if (!active_)
-                StartLocked(lock, threadCount_);
-            nSlots = activeSlots_.load(std::memory_order_relaxed);
-        }
+        const size_t nSlots = EnsureParallelSlots();
         if (nSlots == 0) {
             invoke(ctx, 0, count);
             return;
@@ -316,70 +392,10 @@ namespace Dal {
         const size_t maxChunks = (count + effGrain - 1) / effGrain;
         const size_t helpers = std::min(nSlots, maxChunks - 1);
         const size_t baseSlot = (tlsSubmitCursor_++) % nSlots;
-        for (size_t i = 0; i < helpers; ++i) {
-            const size_t slotIdx = (baseSlot + i) % nSlots;
-            WorkerSlot_& slot = slots_[slotIdx];
-            bool notify = false;
-            {
-                std::lock_guard<std::mutex> lock(slot.mutex_);
-                if (!slot.accepting_ || slot.jobCount_ >= WorkerSlot_::MAX_PARALLEL_JOBS)
-                    continue;
-                job.unfinished_.fetch_add(1, std::memory_order_relaxed);
-                job.refs_.fetch_add(1, std::memory_order_relaxed);
-                const size_t tail = (slot.jobHead_ + slot.jobCount_) % WorkerSlot_::MAX_PARALLEL_JOBS;
-                slot.jobs_[tail] = &job;
-                ++slot.jobCount_;
-                slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
-                notify = slot.sleeping_;
-                if (notify)
-                    MarkSleeping(slotIdx, false);
-            }
-            if (notify)
-                slot.cv_.notify_one();
-        }
-
+        DispatchParallelJob(&job, nSlots, baseSlot, helpers);
         RunParallelJob(&job, false);
-
-        // Reclaim any unclaimed job entries from slots whose workers are busy on unrelated tasks
-        // so ParallelFor never deadlocks when background workers are blocked on caller progress.
-        if (job.unfinished_.load(std::memory_order_acquire) != 0) {
-            size_t reclaimed = 0;
-            for (size_t i = 0; i < helpers; ++i) {
-                const size_t slotIdx = (baseSlot + i) % nSlots;
-                WorkerSlot_& slot = slots_[slotIdx];
-                std::lock_guard<std::mutex> lock(slot.mutex_);
-                for (size_t k = 0; k < slot.jobCount_; ++k) {
-                    const size_t pos = (slot.jobHead_ + k) % WorkerSlot_::MAX_PARALLEL_JOBS;
-                    if (slot.jobs_[pos] == &job) {
-                        for (size_t m = k + 1; m < slot.jobCount_; ++m) {
-                            const size_t dst = (slot.jobHead_ + m - 1) % WorkerSlot_::MAX_PARALLEL_JOBS;
-                            const size_t src = (slot.jobHead_ + m) % WorkerSlot_::MAX_PARALLEL_JOBS;
-                            slot.jobs_[dst] = slot.jobs_[src];
-                        }
-                        --slot.jobCount_;
-                        slot.size_.store(slot.tasks_.size() + slot.jobCount_, std::memory_order_release);
-                        ++reclaimed;
-                        break;
-                    }
-                }
-            }
-            if (reclaimed > 0) {
-                job.unfinished_.fetch_sub(reclaimed, std::memory_order_seq_cst);
-                job.refs_.fetch_sub(reclaimed, std::memory_order_release);
-            }
-        }
-
-        for (int spin = 0; spin < 2048 && job.unfinished_.load(std::memory_order_acquire) != 0; ++spin)
-            CpuRelax();
-        if (job.unfinished_.load(std::memory_order_acquire) != 0) {
-            std::unique_lock<std::mutex> lock(job.waitMutex_);
-            job.callerWaiting_.store(true, std::memory_order_seq_cst);
-            job.waitCv_.wait(lock, [&]() { return job.unfinished_.load(std::memory_order_seq_cst) == 0; });
-        }
-        while (job.refs_.load(std::memory_order_acquire) != 1)
-            CpuRelax();
-        if (job.error_)
-            std::rethrow_exception(job.error_);
+        ReclaimUnclaimedParallelJob(&job, nSlots, baseSlot, helpers);
+        WaitForParallelJob(&job);
     }
 
     void ThreadPool_::ThreadFunc(const size_t& num) {
