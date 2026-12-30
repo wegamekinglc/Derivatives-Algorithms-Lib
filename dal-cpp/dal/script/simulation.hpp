@@ -656,24 +656,6 @@ namespace Dal::Script {
             tasks.Complete();
         }
 
-        template <class F_> void DispatchSimulationWorkers(ThreadPool_* pool, size_t workers, const F_& execWorker) {
-            if (UseSimulationParallelFor(pool, workers)) {
-                pool->ParallelFor(
-                    workers,
-                    [&](size_t begin, size_t end) {
-                        for (size_t i = begin; i < end; ++i)
-                            execWorker();
-                    },
-                    1U);
-                return;
-            }
-            // Drain accepted tasks before their captured callback leaves scope.
-            SimulationTaskGroup_ tasks(pool, workers);
-            for (size_t i = 0; i < workers; ++i)
-                tasks.Spawn(execWorker);
-            tasks.Complete();
-        }
-
         template <class B_, class F_, class R_, class P_>
         void RunChunkWorkers(ThreadPool_* pool,
                              const P_& plan,
@@ -705,7 +687,11 @@ namespace Dal::Script {
                 return true;
             };
             try {
-                DispatchSimulationWorkers(pool, workers, execWorker);
+                // Keep chunk workers on SimulationTaskGroup_ so external ActiveWait callers can help drain chunks.
+                SimulationTaskGroup_ tasks(pool, workers);
+                for (size_t i = 0; i < workers; ++i)
+                    tasks.Spawn(execWorker);
+                tasks.Complete();
                 dispatcher.Complete(reduce);
             } catch (...) {
                 results->Cancel();
