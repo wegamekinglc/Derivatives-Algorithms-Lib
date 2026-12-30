@@ -298,6 +298,22 @@ namespace Dal {
             row->change_ = *row->value_ - base.price_;
         }
 
+        void PrepareSingleScenarioState(const ScenarioPortfolio_& portfolio,
+                                        const Vector_<ScenarioShift_>& shifts,
+                                        bool firstOrder,
+                                        ScenarioReport_* report,
+                                        ScenarioPortfolio_* state,
+                                        std::set<String_>* changed) {
+            report->base_ = portfolio;
+            report->firstOrder_ = firstOrder;
+            *state = portfolio;
+            for (const auto& shift : shifts) {
+                report->steps_.push_back(std::visit([&](const auto& change) { return Apply(change, state); }, shift));
+                if (const auto* curveShift = std::get_if<LogDiscountShift_>(&shift))
+                    changed->insert(curveShift->componentKey_);
+            }
+        }
+
         void PrepareScenarioStates(const ScenarioPortfolio_& portfolio,
                                    const Vector_<Vector_<ScenarioShift_>>& scenarios,
                                    bool firstOrder,
@@ -305,18 +321,70 @@ namespace Dal {
                                    Vector_<ScenarioPortfolio_>* states,
                                    Vector_<std::set<String_>>* changedCurves,
                                    std::set<String_>* allShiftedCurves) {
-            for (size_t s = 0; s < scenarios.size(); ++s) {
-                (*reports)[s].base_ = portfolio;
-                (*reports)[s].firstOrder_ = firstOrder;
-                (*states)[s] = portfolio;
-                for (const auto& shift : scenarios[s]) {
-                    (*reports)[s].steps_.push_back(std::visit([&](const auto& change) { return Apply(change, &(*states)[s]); }, shift));
-                    if (const auto* curveShift = std::get_if<LogDiscountShift_>(&shift)) {
-                        (*changedCurves)[s].insert(curveShift->componentKey_);
-                        allShiftedCurves->insert(curveShift->componentKey_);
+            const size_t n = scenarios.size();
+            ThreadPool_::GetInstance()->ParallelFor(n, [&](size_t begin, size_t end) {
+                for (size_t s = begin; s < end; ++s)
+                    PrepareSingleScenarioState(portfolio, scenarios[s], firstOrder, &(*reports)[s], &(*states)[s], &(*changedCurves)[s]);
+            });
+            for (const auto& changed : *changedCurves)
+                allShiftedCurves->insert(changed.begin(), changed.end());
+        }
+
+        struct SimdOptionPrices_ {
+            std::vector<double> values_;
+            std::vector<std::uint8_t> valid_;
+            size_t nOpts_ = 0;
+        };
+
+        SimdOptionPrices_ EvaluateChunkOptionsSimd(const ScenarioPortfolio_& portfolio,
+                                                   const BasePortfolioCache_& baseCache,
+                                                   const Vector_<ScenarioPortfolio_>& states,
+                                                   size_t begin,
+                                                   size_t end,
+                                                   const Date_& evalDate) {
+            const size_t nOpts = portfolio.options_.size();
+            const size_t span = end - begin;
+            SimdOptionPrices_ out{std::vector<double>(span * nOpts, 0.0), std::vector<std::uint8_t>(span * nOpts, 0), nOpts};
+            std::vector<ScenarioDetail::BlackScenarioItem_> batch;
+            std::vector<size_t> slots;
+            batch.reserve(span * nOpts);
+            slots.reserve(span * nOpts);
+            for (size_t s = begin; s < end; ++s) {
+                for (size_t i = 0; i < nOpts; ++i) {
+                    const auto& baseOpt = baseCache.options_[i];
+                    const auto& shifted = states[s].options_[i];
+                    if (!baseOpt.ok_ || portfolio.options_[i].model_ == shifted.model_)
+                        continue;
+                    ScenarioDetail::BlackScenarioItem_ item;
+                    if (ScenarioDetail::TryPrepareEuropeanBlack(portfolio.options_[i], shifted.model_, evalDate, &item)) {
+                        batch.push_back(item);
+                        slots.push_back((s - begin) * nOpts + i);
                     }
                 }
             }
+            std::vector<double> prices;
+            ScenarioDetail::EvalBlackBatchSimd(batch, &prices);
+            for (size_t k = 0; k < slots.size(); ++k) {
+                out.values_[slots[k]] = prices[k];
+                out.valid_[slots[k]] = 1;
+            }
+            return out;
+        }
+
+        void PriceOptionCachedOrSimd(const ScenarioOption_& option,
+                                     const ScenarioOption_& shifted,
+                                     const CachedBaseOption_& base,
+                                     const Date_& evalDate,
+                                     bool firstOrder,
+                                     const std::optional<double>& simdPrice,
+                                     ScenarioTradeResult_* row) {
+            if (simdPrice) {
+                row->base_ = base.price_;
+                row->value_ = *simdPrice;
+                row->change_ = *simdPrice - base.price_;
+                return;
+            }
+            PriceOptionCached(option, shifted, base, evalDate, firstOrder, row);
         }
 
         void EvaluateScenarioFromCache(const ScenarioPortfolio_& portfolio,
@@ -325,6 +393,8 @@ namespace Dal {
                                        const std::set<String_>& changedCurves,
                                        const Date_& evalDate,
                                        bool firstOrder,
+                                       const SimdOptionPrices_* simd,
+                                       size_t localRow,
                                        ScenarioReport_* report) {
             const auto moves = firstOrder ? CurveMoves(*report, state.market_) : CurveMoves_();
             for (size_t i = 0; i < portfolio.swaps_.size(); ++i) {
@@ -335,8 +405,13 @@ namespace Dal {
             }
             for (size_t i = 0; i < portfolio.options_.size(); ++i) {
                 const auto& option = portfolio.options_[i];
+                std::optional<double> simdPrice;
+                if (simd && simd->valid_[localRow * simd->nOpts_ + i])
+                    simdPrice = simd->values_[localRow * simd->nOpts_ + i];
                 AddTrade(option.id_, option.currency_,
-                         [&](auto* row) { PriceOptionCached(option, state.options_[i], baseCache.options_[i], evalDate, firstOrder, row); },
+                         [&](auto* row) {
+                             PriceOptionCachedOrSimd(option, state.options_[i], baseCache.options_[i], evalDate, firstOrder, simdPrice, row);
+                         },
                          report);
             }
             ScenarioDetail::RemoveIncompleteTotals(report);
@@ -359,8 +434,12 @@ namespace Dal {
             const auto baseCache = BuildBaseCache(portfolio, allShiftedCurves, firstOrder);
             const Date_ evalDate = portfolio.market_.valuationTime_.Date();
             ThreadPool_::GetInstance()->ParallelFor(n, [&](size_t begin, size_t end) {
+                std::optional<SimdOptionPrices_> simd;
+                if (!firstOrder && !portfolio.options_.empty())
+                    simd = EvaluateChunkOptionsSimd(portfolio, baseCache, states, begin, end, evalDate);
                 for (size_t s = begin; s < end; ++s)
-                    EvaluateScenarioFromCache(portfolio, baseCache, states[s], changedCurves[s], evalDate, firstOrder, &reports[s]);
+                    EvaluateScenarioFromCache(portfolio, baseCache, states[s], changedCurves[s], evalDate, firstOrder, simd ? &*simd : nullptr,
+                                              s - begin, &reports[s]);
             });
             return reports;
         }

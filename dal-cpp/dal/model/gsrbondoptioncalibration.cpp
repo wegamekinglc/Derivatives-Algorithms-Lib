@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include <dal/calibration/validation_internal.hpp>
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/math/optimization/boundedgn.hpp>
 #include <dal/model/gsr.hpp>
 #include <dal/model/gsrbondoption.hpp>
@@ -81,41 +82,52 @@ namespace Dal {
             [[nodiscard]] double Bound(size_t i, bool upper) const {
                 return (upper ? parameters_[i].upper_ : parameters_[i].lower_) / settings_.parameterScale_;
             }
-            [[nodiscard]] Handle_<MultiFactorGSRModelData_> Model(const Vector_<>& x) const {
+            [[nodiscard]] Handle_<MultiFactorGSRModelData_> BuildModel(const Vector_<>& x, GaussianBondOptionCosts_* costs) const {
                 const auto& v = *initial_.vol_;
                 auto g = v.gValues_;
                 for (size_t i = 0; i < x.size(); ++i)
                     g(parameters_[i].factor_, parameters_[i].knot_) = x[i] * settings_.parameterScale_;
                 Handle_<MultiFactorGSRVolData_> vol(
                     new MultiFactorGSRVolData_(v.name_, v.factorNames_, v.gKnotDates_, g, v.hKnotDates_, v.hValues_, v.correlations_));
-                ++costs_->models_;
+                ++costs->models_;
                 return Handle_<MultiFactorGSRModelData_>(new MultiFactorGSRModelData_(initial_.name_, initial_.curve_, vol));
             }
+            [[nodiscard]] Handle_<MultiFactorGSRModelData_> Model(const Vector_<>& x) const { return BuildModel(x, costs_); }
             [[nodiscard]] CalibrationPreparationContext_ Context(const Handle_<MultiFactorGSRModelData_>& model) const {
                 auto c = context_;
                 c.model_ = Handle_<ModelData_>(model);
                 return c;
             }
-            [[nodiscard]] PreparedCalibrationInstrument_ Plan(const CalibrationObservation_& row, const CalibrationPreparationContext_& c) const {
+            [[nodiscard]] PreparedCalibrationInstrument_
+            PlanWithCosts(const CalibrationObservation_& row, const CalibrationPreparationContext_& c, GaussianBondOptionCosts_* costs) const {
                 CalibrationEvaluationOptions_ options;
                 options.evaluation_ = CalibrationEvaluation_::Value_::RequireFast;
                 auto plan = PrepareCalibrationInstrument(row.Instrument(), row.MeasureId(), c, options);
                 Check(plan.Capability().backend_ == CalibrationBackend_::Value_::FastGaussian, "UnsupportedFastEvaluator", "/observations",
                       "only complete Gaussian BondOption Price rows");
-                ++costs_->preparations_;
+                ++costs->preparations_;
                 return plan;
+            }
+            [[nodiscard]] PreparedCalibrationInstrument_ Plan(const CalibrationObservation_& row, const CalibrationPreparationContext_& c) const {
+                return PlanWithCosts(row, c, costs_);
+            }
+            [[nodiscard]] GSRPriceResult_ PriceWithCosts(const CalibrationObservation_& row,
+                                                         const PreparedCalibrationInstrument_& plan,
+                                                         const CalibrationPreparationContext_& c,
+                                                         GaussianBondOptionCosts_* costs) const {
+                ++costs->fastPrices_;
+                return PriceGaussianBondOption(plan, row.Instrument(), c);
             }
             [[nodiscard]] GSRPriceResult_
             Price(const CalibrationObservation_& row, const PreparedCalibrationInstrument_& plan, const CalibrationPreparationContext_& c) const {
-                ++costs_->fastPrices_;
-                return PriceGaussianBondOption(plan, row.Instrument(), c);
+                return PriceWithCosts(row, plan, c, costs_);
             }
-            [[nodiscard]] Vector_<> Residuals(const Vector_<>& x) const {
-                const auto c = Context(Model(x));
+            [[nodiscard]] Vector_<> ResidualsWithCosts(const Vector_<>& x, GaussianBondOptionCosts_* costs) const {
+                const auto c = Context(BuildModel(x, costs));
                 Vector_<> result;
                 for (const auto& row : rows_) {
-                    const auto plan = Plan(*row, c);
-                    result.push_back((Price(*row, plan, c).price_ - row->Quote()->Value()) / row->ErrorScale());
+                    const auto plan = PlanWithCosts(*row, c, costs);
+                    result.push_back((PriceWithCosts(*row, plan, c, costs).price_ - row->Quote()->Value()) / row->ErrorScale());
                 }
                 if (settings_.priorWeight_ > 0.)
                     for (size_t i = 0; i < x.size(); ++i)
@@ -129,9 +141,37 @@ namespace Dal {
                 }
                 return result;
             }
+            [[nodiscard]] Vector_<> Residuals(const Vector_<>& x) const { return ResidualsWithCosts(x, costs_); }
             [[nodiscard]] int JacobianEvaluations(size_t columns) const { return 2 * static_cast<int>(columns); }
             [[nodiscard]] Matrix_<> Jacobian(const Vector_<>& x, size_t rows) const {
-                return DifferenceJacobian(*this, x, rows, settings_.finiteDifferenceStep_);
+                auto* pool = ThreadPool_::GetInstance();
+                if (x.size() < 2 || pool->NumThreads() <= 1)
+                    return DifferenceJacobian(*this, x, rows, settings_.finiteDifferenceStep_);
+                Matrix_<> result(rows, x.size(), 0.0);
+                std::vector<GaussianBondOptionCosts_> localCosts(x.size());
+                pool->ParallelFor(
+                    x.size(),
+                    [&](size_t begin, size_t end) {
+                        for (size_t col = begin; col < end; ++col) {
+                            auto up = x, down = x;
+                            const double step = settings_.finiteDifferenceStep_ * std::max(1.0, std::abs(x[col]));
+                            up[col] = std::min(Bound(col, true), x[col] + step);
+                            down[col] = std::max(Bound(col, false), x[col] - step);
+                            REQUIRE(std::isfinite(step) && up[col] > down[col],
+                                    "InvalidBoundedGaussNewton: difference step is unresolved or nonfinite");
+                            const auto high = ResidualsWithCosts(up, &localCosts[col]);
+                            const auto low = ResidualsWithCosts(down, &localCosts[col]);
+                            for (size_t row = 0; row < rows; ++row)
+                                result(row, col) = (high[row] - low[row]) / (up[col] - down[col]);
+                        }
+                    },
+                    1U);
+                for (const auto& c : localCosts) {
+                    costs_->models_ += c.models_;
+                    costs_->preparations_ += c.preparations_;
+                    costs_->fastPrices_ += c.fastPrices_;
+                }
+                return result;
             }
         };
 
