@@ -178,7 +178,10 @@ namespace {
             const size_t rowSize = static_cast<size_t>(py::len(row));
             SetOrValidateColumnCount(values.size(), rowSize, &nCols);
             ValidateMatrixDimensions(values.size() + 1, nCols);
-            values.push_back(ConvertDoubles(row, rowSize));
+            auto& converted = values.emplace_back();
+            converted.reserve(rowSize);
+            for (size_t j = 0; j < rowSize; ++j)
+                converted.push_back(row[j].cast<double>());
         }
 
         return MatrixFromValues(values, ValidateMatrixDimensions(values.size(), nCols));
