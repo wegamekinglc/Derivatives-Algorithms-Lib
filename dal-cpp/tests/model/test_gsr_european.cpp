@@ -28,6 +28,18 @@ namespace {
         return MultiFactorGSRModelData_("model", curve, Handle_<MultiFactorGSRVolData_>(new MultiFactorGSRVolData_("vol", settings)));
     }
 
+    constexpr double OFFSETTING_G = 1.0 / 16384.0;
+
+    MultiFactorGSRModelData_ OffsettingFactors(double firstG) {
+        Matrix_<> g(2, 3, OFFSETTING_G), h(2, 1, 1.0);
+        g(0, 0) = firstG;
+        h(1, 0) = -1.0;
+        const Handle_<MultiFactorGSRVolData_> vol(new MultiFactorGSRVolData_(
+            "vol", {"one", "two"}, {TODAY, TODAY.AddDays(365), TODAY.AddDays(730)}, g, {TODAY}, h, Matrix_<>(2, 2, 1.0)));
+        const Handle_<GSRCurveData_> curve(new GSRCurveData_("flat", TODAY, "USD", {TODAY, TODAY.AddDays(730)}, {0.0, 0.0}, {}, Matrix_<>(0, 0)));
+        return MultiFactorGSRModelData_("initial", curve, vol);
+    }
+
     Swaption_ Swaption() {
         Swaption_ option;
         option.expiry_ = TODAY.AddDays(365);
@@ -387,6 +399,39 @@ TEST(GSRCalibrationTest, TestJacobianFallbackCount) {
     ASSERT_EQ(0u, AAD::SweepStatistics().jit_ - before);
     // One initial basket and four bumped baskets for each of the two Jacobians.
     ASSERT_EQ(9, result.evaluations_);
+}
+
+TEST(GSRCalibrationTest, TestJacobianFallbackAfterForward) {
+    // The recording probe bumps only the first factor. At the actual input the loadings cancel exactly.
+    const auto initial = OffsettingFactors(OFFSETTING_G);
+    for (double strike : {0.97, 1.0}) {
+        const BondOption_ option{TODAY.AddDays(365), TODAY.AddDays(730), strike, OptionType_("CALL")};
+        const double price = PriceGSREuropeanOption(initial, option).price_;
+        const auto before = AAD::SweepStatistics().jit_;
+        const auto result = CalibrateGSRVolatility(initial, {{"bond", option, price, 1e-6}}, {{0, 0, 0.0, 0.1}});
+        ASSERT_TRUE(result.converged_);
+        ASSERT_TRUE(result.fitWithinTolerance_);
+        ASSERT_EQ(1, result.iterations_);
+        ASSERT_EQ(0u, AAD::SweepStatistics().jit_ - before);
+        // Both Jacobians discard a forward. At the money the initial residual also needs repricing.
+        const int jitEvaluations = strike == 1.0 ? 8 : 7;
+        ASSERT_EQ(AAD::Jit::Available() ? jitEvaluations : 5, result.evaluations_) << strike;
+    }
+}
+
+TEST(GSRCalibrationTest, TestJacobianFallbackAtTrialBound) {
+    const auto initial = OffsettingFactors(0.2);
+    const BondOption_ option{TODAY.AddDays(365), TODAY.AddDays(730), 1.0, OptionType_("CALL")};
+    const Vector_<GSRCalibrationParameter_> parameters{{0, 0, OFFSETTING_G, 0.5}, {0, 1, 0.0, 0.5}, {0, 2, 0.0, 0.5}};
+    GSRCalibrationSettings_ settings;
+    settings.maxIterations_ = 1;
+    const auto result = CalibrateGSRVolatility(initial, {{"bond", option, 0.0, 1e-6}}, parameters, settings);
+    ASSERT_EQ(1, result.iterations_);
+    ASSERT_TRUE(result.activeBounds_[0]);
+    ASSERT_DOUBLE_EQ(OFFSETTING_G, result.parameters_[0]);
+    ASSERT_TRUE(result.fitWithinTolerance_);
+    // The trial, the clamped down bump and all four bumps at or after expiry need repricing.
+    ASSERT_EQ(AAD::Jit::Available() ? 16 : 14, result.evaluations_);
 }
 
 TEST(GSRCalibrationTest, TestJacobianAcrossQuoteBatches) {
