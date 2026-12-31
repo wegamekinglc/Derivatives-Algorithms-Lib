@@ -108,6 +108,10 @@ namespace {
         return info.itemsize == static_cast<py::ssize_t>(sizeof(double)) && info.format == py::format_descriptor<double>::format();
     }
 
+    bool IsDoubleVectorBuffer(const py::buffer_info& info) {
+        return info.ndim == 1 && IsDoubleBuffer(info) && info.strides[0] % static_cast<py::ssize_t>(sizeof(double)) == 0;
+    }
+
     void CopyDoubleBuffer(const py::buffer_info& info, py::ssize_t rows, py::ssize_t cols, double* result) {
         if (rows == 0 || cols == 0)
             return;
@@ -130,7 +134,7 @@ namespace {
         const bool bufferOnly = !Py_TYPE(source.ptr())->tp_iter && !PySequence_Check(source.ptr());
         if (PyObject_CheckBuffer(source.ptr()) && (bufferOnly || IsPlainArray<std::vector<double>>(source))) {
             const auto info = py::reinterpret_borrow<py::buffer>(source).request();
-            if (info.ndim == 1 && IsDoubleBuffer(info) && info.strides[0] % static_cast<py::ssize_t>(sizeof(double)) == 0) {
+            if (IsDoubleVectorBuffer(info)) {
                 std::vector<double> result(static_cast<size_t>(info.shape[0]));
                 CopyDoubleBuffer(info, 1, info.shape[0], result.data());
                 return result;
