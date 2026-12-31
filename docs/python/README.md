@@ -861,7 +861,7 @@ python dal-python/examples/024.lsmc_second_order.py
 
 ## Matrix and local-volatility surface input
 
-`DoubleMatrix_` supports all of the following:
+Create a `DoubleMatrix_` from dimensions and a fill value or from rows.
 
 ```python
 surface = dal.DoubleMatrix_(3, 2, 0.20)
@@ -877,6 +877,49 @@ surface = dal.DoubleMatrix_([
 Rows must be rectangular numeric sequences. `LocalVolSurfaceData_New` expects a
 spots-by-times matrix, so its shape must be
 `len(spots) × len(times)`.
+
+## Vector and matrix inputs and views
+
+`dal.DoubleVector(values)` and `dal.DoubleMatrix_(rows)` copy numbers into
+independent storage. With NumPy, pass a one-dimensional array for a vector
+or a two-dimensional array for a matrix. Both constructors convert `int64`,
+`float32` and `float64` values to doubles and preserve the logical order of
+slices, transposes and broadcasts.
+
+For array subclasses, `DoubleVector` copies the values yielded by the iterator.
+`DoubleMatrix_` iterates over rows and reads each row by column index. If
+iteration, indexing or conversion fails, construction stops without falling
+back to the raw buffer.
+
+For inputs that only export a buffer, `DoubleVector` requires a one-dimensional
+native double buffer (format `d`) with a stride of whole elements.
+`DoubleMatrix_` rejects non-iterable buffer exporters.
+
+Pass a NumPy masked array directly. Masked elements convert to `NaN` by
+default, regardless of the hidden value or `fill_value`. NumPy may warn,
+and treating warnings as errors can stop construction. For a matrix with
+non-finite entries, `to_rows()` raises `ValueError`. If `g_values` contains
+a `NaN`, `dal.MultiFactorGSRVolData_New` raises `RuntimeError` (`InvalidGSRVol`)
+before pricing.
+
+```python
+import dal
+import numpy as np
+
+source = np.ma.array([[0.02, 0.20]], mask=[[False, True]])
+matrix = dal.DoubleMatrix_(source)
+source[0, 0] = 0.03
+assert matrix[0, 0] == 0.02 and np.isnan(matrix[0, 1])
+
+view = np.asarray(matrix)
+view[0, 1] = 0.04
+assert matrix.to_rows() == [[0.02, 0.04]]
+```
+
+`np.asarray(obj)` gives a writable, C-contiguous `float64` view of either DAL
+container without copying. Changes through either object are visible in both.
+Without NumPy, use `memoryview(obj)` for the same shared storage. Keep the
+vector length fixed while any view exists.
 
 ## Python curve calibration
 
