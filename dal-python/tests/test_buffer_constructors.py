@@ -1,6 +1,7 @@
 """Logical input values take precedence over an exporter's raw storage."""
 
 from array import array
+import gc
 from pickle import PickleBuffer
 import warnings
 
@@ -114,6 +115,52 @@ def test_matrix_uses_sequence_indices_and_checks_row_width():
         dal.DoubleMatrix_(_custom_array(dal.DoubleMatrix_, lambda self: iter([BrokenRow()])))
     with pytest.raises(ValueError, match="rectangular"):
         dal.DoubleMatrix_(_custom_array(dal.DoubleMatrix_, lambda self: iter([[7.0], [8.0, 9.0]])))
+
+
+def test_matrix_row_keeps_temporary_scalar_alive_during_conversion():
+    finalized = []
+
+    class Scalar:
+        def __float__(self):
+            return -1.0 if gc.is_finalized(self) else 7.0
+
+        def __del__(self):
+            # Keep a prematurely finalized scalar safe to inspect on the failing path.
+            finalized.append(self)
+
+    class Row:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index != 0:
+                raise IndexError(index)
+            return Scalar()
+
+    data = _custom_array(dal.DoubleMatrix_, lambda self: iter([Row()]))
+    assert dal.DoubleMatrix_(data).to_rows() == [[7.0]]
+
+
+def test_matrix_row_reads_only_the_validated_width():
+    class Row:
+        def __init__(self):
+            self.length_calls = 0
+            self.indices = []
+
+        def __len__(self):
+            self.length_calls += 1
+            return self.length_calls
+
+        def __getitem__(self, index):
+            self.indices.append(index)
+            return (7.0, 8.0)[index]
+
+    rows = [Row(), Row()]
+    data = _custom_array(dal.DoubleMatrix_, lambda self: iter(rows))
+    assert dal.DoubleMatrix_(data).to_rows() == [[7.0], [7.0]]
+    for row in rows:
+        assert row.length_calls == 1
+        assert row.indices == [0]
 
 
 @pytest.mark.parametrize("buffer_only", [False, True])
