@@ -5,6 +5,7 @@
 #include <dal/curve/aadjacobian.hpp>
 #include <dal/curve/curveparameterization.hpp>
 #include <dal/curve/tapeguard.hpp>
+#include <dal/math/aad/native.hpp>
 #include <dal/math/aad/reverseevent.hpp>
 #include <dal/math/aad/statistics.hpp>
 #include <dal/math/aad/tapecapacity.hpp>
@@ -148,6 +149,59 @@ TEST(AadJacobianTest, TestScalarHarvestReadsAliasesBeforeClearingEveryColumn) {
     const auto full = HarvestCurveJacobian(*tape, columns, outputs);
     ASSERT_DOUBLE_EQ(full(0, 2), 3.);
     ASSERT_DOUBLE_EQ(full(2, 2), 3.);
+    AAD::Clear(*tape);
+}
+
+TEST(AadJacobianTest, TestScalarHarvestConsumesInitialSeedsAndSkipsLeafSweeps) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    auto inputs = RegisterCurveParameters({2., 3.});
+    AAD::NewRecording(*tape);
+    const AAD::Number_ product = inputs[0] * inputs[1];
+    const AAD::Number_ later = 5. * product + inputs[1];
+    Vector_<AAD::Number_> outputs{product, inputs[1], later, product};
+    AAD::Adjoint(later) = 2.;
+
+    const auto before = AAD::SweepStatistics();
+    const auto result = HarvestCurveJacobian(*tape, inputs, outputs);
+    const auto after = AAD::SweepStatistics();
+    ASSERT_EQ(result(0, 0), 33.);
+    ASSERT_EQ(result(0, 1), 24.);
+    ASSERT_EQ(result(1, 0), 0.);
+    ASSERT_EQ(result(1, 1), 1.);
+    ASSERT_EQ(result(2, 0), 15.);
+    ASSERT_EQ(result(2, 1), 11.);
+    ASSERT_EQ(result(3, 0), 3.);
+    ASSERT_EQ(result(3, 1), 2.);
+    for (const auto& input : inputs)
+        ASSERT_EQ(AAD::AdjointValue(input), 0.);
+    ASSERT_EQ(AAD::AdjointValue(product), 0.);
+    ASSERT_EQ(AAD::AdjointValue(later), 0.);
+    AAD::Clear(*tape);
+    const auto sweeps = (after.jit_ - before.jit_) + (after.aadet_ - before.aadet_);
+    ASSERT_EQ(sweeps, AAD::NativeOperations_::Capabilities().numberLifetimeDiagnosticsEnabled_ ? 4U : 3U);
+}
+
+TEST(AadJacobianTest, TestScalarHarvestCrossesNodeBlocksInResidualOrder) {
+    auto* tape = AAD::Tape();
+    AAD::Clear(*tape);
+    auto inputs = RegisterCurveParameters({2., 3.});
+    AAD::NewRecording(*tape);
+    const AAD::Number_ first = inputs[0] * inputs[1];
+    AAD::Number_ last = first;
+    for (size_t i = 0; i < AAD::BLOCK_SIZE; ++i)
+        last += inputs[1];
+    Vector_<AAD::Number_> outputs{last, first, last};
+    const auto shortened = HarvestCurveJacobian(*tape, inputs, outputs, {0, 1, 2});
+    ASSERT_EQ(shortened(0, 0), 0.);
+    ASSERT_EQ(shortened(1, 0), 3.);
+    ASSERT_EQ(shortened(1, 1), 0.);
+    ASSERT_EQ(shortened(2, 0), 3.);
+    ASSERT_EQ(shortened(2, 1), 2. + AAD::BLOCK_SIZE);
+    const auto repeated = HarvestCurveJacobian(*tape, inputs, outputs);
+    ASSERT_EQ(repeated(0, 1), 2. + AAD::BLOCK_SIZE);
+    ASSERT_EQ(repeated(1, 1), 2.);
+    ASSERT_EQ(repeated(2, 1), 2. + AAD::BLOCK_SIZE);
     AAD::Clear(*tape);
 }
 

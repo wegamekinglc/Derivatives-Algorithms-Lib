@@ -79,11 +79,7 @@ namespace Dal {
             else
                 (*deviates)[l] = rightWeight_[i] * (*deviates)[k] + stdDev_[i] * innerDeviates[i];
         }
-        for (int i = ndim_ - 1; i >= 1; --i) {
-            (*deviates)[i] -= (*deviates)[i - 1];
-            (*deviates)[i] /= sqrtdt_[i];
-        }
-        (*deviates)[0] /= sqrtdt_[0];
+        ApplyDifferences<1>(deviates->data());
     }
 
     template <size_t LANES_> void BrownianBridgeTransform_::ApplyBridgeStep(int i, const double* src, double* dst) const {
