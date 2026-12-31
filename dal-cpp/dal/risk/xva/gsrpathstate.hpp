@@ -96,6 +96,7 @@ namespace Dal::Xva {
         [[nodiscard]] const Date_& EvaluationDate() const { return evaluationDate_; }
         [[nodiscard]] const String_& Currency() const { return kernel_.Currency(); }
         [[nodiscard]] size_t NumFactors() const { return kernel_.NumFactors(); }
+        [[nodiscard]] const Matrix_<>& FactorCorrelations() const { return kernel_.FactorCorrelations(); }
         [[nodiscard]] const Vector_<Date_>& SimDates() const { return simDates_; }
         [[nodiscard]] const Vector_<>& SimTimes() const { return simTimes_; }
         [[nodiscard]] const XvaSimulationSettings_& Settings() const { return settings_; }

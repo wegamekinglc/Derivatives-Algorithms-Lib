@@ -22,7 +22,14 @@ namespace Dal::Xva {
         const size_t nObs = observationDates_.size();
         const size_t nTrades = tradeIds_.size();
         REQUIRE(mtm_.size() == nPaths * nObs * nTrades, "InvalidTradeExposureChunk: mtm buffer size mismatch");
+        if (!marginMtm_.empty())
+            REQUIRE(marginMtm_.size() == mtm_.size(), "InvalidTradeExposureChunk: marginMtm buffer size mismatch");
         REQUIRE(discountFactors_.size() == nPaths * nObs, "InvalidTradeExposureChunk: discount factor buffer size mismatch");
+        for (const auto& [nsId, fx] : csaFxRates_) {
+            REQUIRE(!nsId.empty() && fx.size() == nPaths * nObs, "InvalidTradeExposureChunk: csaFxRates size mismatch");
+            for (const double rate : fx)
+                REQUIRE(std::isfinite(rate) && rate > 0.0, "InvalidTradeExposureChunk: FX spot must be finite and positive");
+        }
     }
 
     Vector_<NettingSetGrouping_> BuildNettingSetGroupings(const Vector_<String_>& tradeIds, const Vector_<String_>& nettingSetIds) {

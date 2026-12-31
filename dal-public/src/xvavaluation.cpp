@@ -19,6 +19,18 @@ namespace Dal {
             return Xva::EvaluateGsrPortfolioXva(*gsr1f, trades, config);
         if (const auto* gsrmf = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
             return Xva::EvaluateGsrPortfolioXva(*gsrmf, trades, config);
-        THROW("UnsupportedXvaModel: Phase 1 xVA requires a single- or multi-factor GSR model");
+        THROW("UnsupportedXvaModel: xVA requires a single- or multi-factor GSR model");
+    }
+
+    IncrementalXvaResult_ EvaluateIncrementalGsrPortfolioXva(const Handle_<ModelData_>& model,
+                                                             const Vector_<XvaTrade_>& baseTrades,
+                                                             const Vector_<XvaTrade_>& incrementalTrades,
+                                                             const XvaEvaluationConfig_& config) {
+        REQUIRE(bool(model), "InvalidXvaModel: null model handle");
+        if (const auto* gsr1f = dynamic_cast<const GSRModelData_*>(model.get()))
+            return Xva::EvaluateIncrementalGsrPortfolioXva(*gsr1f, baseTrades, incrementalTrades, config);
+        if (const auto* gsrmf = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
+            return Xva::EvaluateIncrementalGsrPortfolioXva(*gsrmf, baseTrades, incrementalTrades, config);
+        THROW("UnsupportedXvaModel: incremental xVA requires a single- or multi-factor GSR model");
     }
 } // namespace Dal

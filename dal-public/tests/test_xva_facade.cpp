@@ -49,3 +49,44 @@ TEST(XvaFacadeTest, TestCdsBootstrapToGsrXvaPipeline) {
     ASSERT_NEAR(res.nettingSets_[0].tradeCvaAllocation_[0], res.totalCva_, 1e-12);
     ASSERT_THROW(static_cast<void>(EvaluateGsrPortfolioXva(Handle_<ModelData_>(), {swap}, cfg)), Exception_);
 }
+
+TEST(XvaFacadeTest, TestBilateralCsaAndIncrementalPipeline) {
+    const Date_ today(2026, 1, 5);
+    const Date_ y1 = today.AddDays(365);
+    const Date_ y2 = today.AddDays(730);
+    const Date_ y3 = today.AddDays(1095);
+    const Date_ tail = y3.AddDays(14);
+
+    Handle_<GSRCurveData_> curve(
+        new GSRCurveData_("curve", today, "EUR", {today, y1, y2, y3, tail}, {0.0, -0.02, -0.04, -0.06, -0.06 * (1109.0 / 1095.0)},
+                          Vector_<String_>(), Matrix_<>()));
+    Handle_<GSRVolData_> vol(new GSRVolData_("vol", {today}, {0.01}, {today}, {1.0}));
+    Handle_<ModelData_> model(new GSRModelData_("gsr1f", curve, vol));
+
+    const double kAtm = std::expm1(0.02);
+    XvaTrade_ swapA;
+    swapA.tradeId_ = "A";
+    swapA.nettingSetId_ = "NS_CSA";
+    swapA.fixedCoupons_.push_back({y3, -10.0e6 * kAtm});
+    swapA.floatCoupons_.push_back({y2, y2, y3, y3, 10.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+
+    XvaTrade_ swapB;
+    swapB.tradeId_ = "B";
+    swapB.nettingSetId_ = "NS_CSA";
+    swapB.fixedCoupons_.push_back({y3, 8.0e6 * (kAtm - 0.001)});
+    swapB.floatCoupons_.push_back({y2, y2, y3, y3, -8.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+
+    XvaEvaluationConfig_ cfg;
+    cfg.clockGrid_ = ExposureClockGrid_::WithMpor(today, {today, y1, y2, y3}, 14);
+    cfg.simulation_ = {2048, 512, 0, "mrg32", 101};
+    cfg.paymentBoundary_ = PaymentBoundary_::Value_::PostPayment;
+    cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
+    cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
+    cfg.csaAgreements_.push_back(CsaTerms_::Symmetric("NS_CSA", 5000.0, 1000.0, 14));
+
+    const auto incr = EvaluateIncrementalGsrPortfolioXva(model, {swapA}, {swapB}, cfg);
+    ASSERT_TRUE(incr.combined_.nettingSets_[0].hasCsa_);
+    ASSERT_NEAR(incr.incrementalCva_, incr.combined_.totalCva_ - incr.base_.totalCva_, 1e-12);
+    const auto& ns = incr.combined_.nettingSets_[0];
+    ASSERT_NEAR(ns.tradeCvaAllocation_[0] + ns.tradeCvaAllocation_[1] + ns.collateralCvaAllocation_, ns.cva_, 1e-10);
+}

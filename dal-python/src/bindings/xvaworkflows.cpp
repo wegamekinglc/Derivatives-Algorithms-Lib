@@ -115,6 +115,81 @@ namespace {
         return out;
     }
 
+    CsaTerms_ ReadCsaTerms(const py::dict& src) {
+        CsaTerms_ terms;
+        terms.nettingSetId_ = String_(py::cast<std::string>(src["netting_set_id"]));
+        if (src.contains("collateral_ccy"))
+            terms.collateralCcy_ = String_(py::cast<std::string>(src["collateral_ccy"]));
+        if (src.contains("threshold")) {
+            const double h = py::cast<double>(src["threshold"]);
+            terms.counterpartyThreshold_ = h;
+            terms.ownThreshold_ = h;
+        }
+        if (src.contains("counterparty_threshold"))
+            terms.counterpartyThreshold_ = py::cast<double>(src["counterparty_threshold"]);
+        if (src.contains("own_threshold"))
+            terms.ownThreshold_ = py::cast<double>(src["own_threshold"]);
+        if (src.contains("mta")) {
+            const double m = py::cast<double>(src["mta"]);
+            terms.counterpartyMta_ = m;
+            terms.ownMta_ = m;
+        }
+        if (src.contains("counterparty_mta"))
+            terms.counterpartyMta_ = py::cast<double>(src["counterparty_mta"]);
+        if (src.contains("own_mta"))
+            terms.ownMta_ = py::cast<double>(src["own_mta"]);
+        if (src.contains("independent_amount"))
+            terms.independentAmount_ = py::cast<double>(src["independent_amount"]);
+        if (src.contains("initial_balance"))
+            terms.initialBalance_ = py::cast<double>(src["initial_balance"]);
+        if (src.contains("rounding_increment"))
+            terms.roundingIncrement_ = py::cast<double>(src["rounding_increment"]);
+        if (src.contains("rounding_mode")) {
+            if (py::isinstance<CollateralRoundingMode_>(src["rounding_mode"]))
+                terms.roundingMode_ = py::cast<CollateralRoundingMode_>(src["rounding_mode"]);
+            else
+                terms.roundingMode_ = CollateralRoundingMode_(String_(py::cast<std::string>(src["rounding_mode"])));
+        }
+        if (src.contains("inside_threshold_policy")) {
+            if (py::isinstance<InsideThresholdPolicy_>(src["inside_threshold_policy"]))
+                terms.insideThresholdPolicy_ = py::cast<InsideThresholdPolicy_>(src["inside_threshold_policy"]);
+            else
+                terms.insideThresholdPolicy_ = InsideThresholdPolicy_(String_(py::cast<std::string>(src["inside_threshold_policy"])));
+        }
+        if (src.contains("waive_mta_on_maturity_release"))
+            terms.waiveMtaOnMaturityRelease_ = py::cast<bool>(src["waive_mta_on_maturity_release"]);
+        if (src.contains("clamp_effective_date_to_valuation"))
+            terms.clampEffectiveDateToValuation_ = py::cast<bool>(src["clamp_effective_date_to_valuation"]);
+        if (src.contains("margin_call_boundary")) {
+            if (py::isinstance<PaymentBoundary_>(src["margin_call_boundary"]))
+                terms.marginCallBoundary_ = py::cast<PaymentBoundary_>(src["margin_call_boundary"]);
+            else
+                terms.marginCallBoundary_ = PaymentBoundary_(String_(py::cast<std::string>(src["margin_call_boundary"])));
+        }
+        if (src.contains("mpor_days"))
+            terms.mporDays_ = py::cast<int>(src["mpor_days"]);
+        if (src.contains("final_maturity_date") && !src["final_maturity_date"].is_none())
+            terms.finalMaturityDate_ = py::cast<Date_>(src["final_maturity_date"]);
+        if (src.contains("fx_spec") && !src["fx_spec"].is_none()) {
+            const auto fxDict = py::cast<py::dict>(src["fx_spec"]);
+            CollateralFxSpec_ fx;
+            if (fxDict.contains("spot"))
+                fx.spot_ = py::cast<double>(fxDict["spot"]);
+            if (fxDict.contains("foreign_flat_rate"))
+                fx.foreignFlatRate_ = py::cast<double>(fxDict["foreign_flat_rate"]);
+            if (fxDict.contains("volatility"))
+                fx.volatility_ = py::cast<double>(fxDict["volatility"]);
+            if (fxDict.contains("rate_correlations")) {
+                for (const auto& r : fxDict["rate_correlations"])
+                    fx.rateCorrelations_.push_back(py::cast<double>(r));
+            }
+            if (fxDict.contains("seed_offset"))
+                fx.seedOffset_ = py::cast<int>(fxDict["seed_offset"]);
+            terms.fxSpec_ = std::move(fx);
+        }
+        return terms;
+    }
+
     XvaTrade_ ReadTrade(const py::dict& src) {
         const String_ tradeId(py::cast<std::string>(src["trade_id"]));
         const String_ nettingSetId(py::cast<std::string>(src["netting_set_id"]));
@@ -212,16 +287,21 @@ namespace {
         XvaEvaluationConfig_ cfg;
         const Date_ valuationDate = py::cast<Date_>(src["valuation_date"]);
         const auto obsDates = ReadDates(src["observation_dates"]);
-        if (src.contains("default_grid")) {
+        if (src.contains("default_grid") && src.contains("closeout_indices")) {
             cfg.clockGrid_.valuationDate_ = valuationDate;
             cfg.clockGrid_.observationDates_ = obsDates;
             cfg.clockGrid_.defaultGrid_ = ReadDates(src["default_grid"]);
             for (const auto& idx : src["closeout_indices"])
                 cfg.clockGrid_.closeoutDateIndex_.push_back(py::cast<size_t>(idx));
+        } else if (src.contains("default_grid") && src.contains("mpor_days")) {
+            Vector_<Date_> extraCalls;
+            if (src.contains("margin_call_dates"))
+                extraCalls = ReadDates(src["margin_call_dates"]);
+            cfg.clockGrid_ = ExposureClockGrid_::WithMpor(valuationDate, ReadDates(src["default_grid"]), py::cast<int>(src["mpor_days"]), extraCalls);
         } else {
             cfg.clockGrid_ = ExposureClockGrid_::Uniform(valuationDate, obsDates);
         }
-        if (src.contains("margin_call_dates"))
+        if (src.contains("margin_call_dates") && !(src.contains("default_grid") && src.contains("mpor_days")))
             cfg.clockGrid_.marginCallDates_ = ReadDates(src["margin_call_dates"]);
         if (src.contains("n_paths"))
             cfg.simulation_.nPaths_ = py::cast<size_t>(src["n_paths"]);
@@ -259,6 +339,10 @@ namespace {
             cfg.counterpartyCredit_ = ReadCreditParty(valuationDate, py::cast<py::dict>(src["counterparty_credit"]));
         if (src.contains("own_credit") && !src["own_credit"].is_none())
             cfg.ownCredit_ = ReadCreditParty(valuationDate, py::cast<py::dict>(src["own_credit"]));
+        if (src.contains("csa_agreements") && !src["csa_agreements"].is_none()) {
+            for (const auto& item : src["csa_agreements"])
+                cfg.csaAgreements_.push_back(ReadCsaTerms(py::cast<py::dict>(item)));
+        }
         return cfg;
     }
 
@@ -266,12 +350,14 @@ namespace {
         const auto sObs = static_cast<py::ssize_t>(nObs);
         py::dict out;
         out["netting_set_id"] = std::string(ns.nettingSetId_.c_str());
+        out["has_csa"] = ns.hasCsa_;
         out["trade_ids"] = StringList(ns.tradeIds_);
         out["ee"] = XvaBuffer_(ns.ee_, {sObs});
         out["ene"] = XvaBuffer_(ns.ene_, {sObs});
         out["discounted_ee"] = XvaBuffer_(ns.discountedEe_, {sObs});
         out["discounted_ene"] = XvaBuffer_(ns.discountedEne_, {sObs});
         out["pfe"] = XvaBuffer_(ns.pfe_, {sObs});
+        out["expected_collateral_balance"] = XvaBuffer_(ns.expectedCollateralBalance_, {sObs});
         out["cva_period_contributions"] = XvaBuffer_(ns.cvaPeriodContributions_, {static_cast<py::ssize_t>(ns.cvaPeriodContributions_.size())});
         out["dva_period_contributions"] = XvaBuffer_(ns.dvaPeriodContributions_, {static_cast<py::ssize_t>(ns.dvaPeriodContributions_.size())});
         out["cva"] = ns.cva_;
@@ -283,8 +369,12 @@ namespace {
         out["total_value_impact"] = ns.TotalValueImpact();
         out["trade_cva_allocation"] = XvaBuffer_(ns.tradeCvaAllocation_, {static_cast<py::ssize_t>(ns.tradeCvaAllocation_.size())});
         out["trade_dva_allocation"] = XvaBuffer_(ns.tradeDvaAllocation_, {static_cast<py::ssize_t>(ns.tradeDvaAllocation_.size())});
+        out["collateral_cva_allocation"] = ns.collateralCvaAllocation_;
+        out["collateral_dva_allocation"] = ns.collateralDvaAllocation_;
         if (!ns.retainedNettingSetMtm_.empty())
             out["retained_netting_set_mtm"] = XvaBuffer_(ns.retainedNettingSetMtm_, {static_cast<py::ssize_t>(nPaths), sObs});
+        if (!ns.retainedCollateralBalance_.empty())
+            out["retained_collateral_balance"] = XvaBuffer_(ns.retainedCollateralBalance_, {static_cast<py::ssize_t>(nPaths), sObs});
         return out;
     }
 
@@ -324,6 +414,39 @@ namespace {
             out["retained_discount_factors"] = XvaBuffer_(res.retainedDiscountFactors_, {static_cast<py::ssize_t>(nPaths), sObs});
         return out;
     }
+    py::dict IncrementalResultDict(const IncrementalXvaResult_& res) {
+        const auto sObs = static_cast<py::ssize_t>(res.combined_.observationDates_.size());
+        py::list nsList;
+        for (const auto& ns : res.nettingSets_) {
+            py::dict row;
+            row["netting_set_id"] = std::string(ns.nettingSetId_.c_str());
+            row["base_cva"] = ns.baseCva_;
+            row["combined_cva"] = ns.combinedCva_;
+            row["incremental_cva"] = ns.incrementalCva_;
+            row["incremental_cva_std_error"] = ns.incrementalCvaStdError_;
+            row["base_dva"] = ns.baseDva_;
+            row["combined_dva"] = ns.combinedDva_;
+            row["incremental_dva"] = ns.incrementalDva_;
+            row["incremental_dva_std_error"] = ns.incrementalDvaStdError_;
+            row["incremental_ee"] = XvaBuffer_(ns.incrementalEe_, {sObs});
+            row["incremental_pfe"] = XvaBuffer_(ns.incrementalPfe_, {sObs});
+            nsList.append(std::move(row));
+        }
+        py::dict out;
+        out["base"] = ResultDict(res.base_);
+        out["combined"] = ResultDict(res.combined_);
+        out["incremental_cva"] = res.incrementalCva_;
+        out["incremental_cva_std_error"] = res.incrementalCvaStdError_;
+        out["incremental_dva"] = res.incrementalDva_;
+        out["incremental_dva_std_error"] = res.incrementalDvaStdError_;
+        out["incremental_cva_charge"] = res.IncrementalCvaCharge();
+        out["incremental_dva_benefit"] = res.IncrementalDvaBenefit();
+        out["incremental_value_impact"] = res.IncrementalValueImpact();
+        out["incremental_ee"] = XvaBuffer_(res.incrementalEe_, {sObs});
+        out["incremental_pfe"] = XvaBuffer_(res.incrementalPfe_, {sObs});
+        out["netting_sets"] = std::move(nsList);
+        return out;
+    }
 } // namespace
 
 void init_bindings_xvaworkflows(py::module_& m) {
@@ -346,6 +469,16 @@ void init_bindings_xvaworkflows(py::module_& m) {
     m.def("CubeRetentionPolicy_NettingSetOnly", []() { return CubeRetentionPolicy_(CubeRetentionPolicy_::Value_::NettingSetOnly); });
     m.def("CubeRetentionPolicy_FullTradeCube", []() { return CubeRetentionPolicy_(CubeRetentionPolicy_::Value_::FullTradeCube); });
 
+    py::class_<InsideThresholdPolicy_>(m, "InsideThresholdPolicy_").def("String", &InsideThresholdPolicy_::String);
+    m.def("InsideThresholdPolicy_RespectMta", []() { return InsideThresholdPolicy_(InsideThresholdPolicy_::Value_::RespectMta); });
+    m.def("InsideThresholdPolicy_ZeroInsideThreshold", []() { return InsideThresholdPolicy_(InsideThresholdPolicy_::Value_::ZeroInsideThreshold); });
+
+    py::class_<CollateralRoundingMode_>(m, "CollateralRoundingMode_").def("String", &CollateralRoundingMode_::String);
+    m.def("CollateralRoundingMode_None", []() { return CollateralRoundingMode_(CollateralRoundingMode_::Value_::None); });
+    m.def("CollateralRoundingMode_Nearest", []() { return CollateralRoundingMode_(CollateralRoundingMode_::Value_::Nearest); });
+    m.def("CollateralRoundingMode_Up", []() { return CollateralRoundingMode_(CollateralRoundingMode_::Value_::Up); });
+    m.def("CollateralRoundingMode_Down", []() { return CollateralRoundingMode_(CollateralRoundingMode_::Value_::Down); });
+
     m.def(
         "EvaluateGsrPortfolioXva",
         [](const std::shared_ptr<ModelData_>& model, const py::iterable& trades, const py::dict& config) {
@@ -362,4 +495,24 @@ void init_bindings_xvaworkflows(py::module_& m) {
             return ResultDict(result);
         },
         "model"_a, "trades"_a, "config"_a);
+
+    m.def(
+        "EvaluateIncrementalGsrPortfolioXva",
+        [](const std::shared_ptr<ModelData_>& model, const py::iterable& baseTrades, const py::iterable& incrementalTrades, const py::dict& config) {
+            Vector_<XvaTrade_> baseList;
+            for (const auto& item : baseTrades)
+                baseList.push_back(ReadTrade(py::cast<py::dict>(item)));
+            Vector_<XvaTrade_> incrList;
+            for (const auto& item : incrementalTrades)
+                incrList.push_back(ReadTrade(py::cast<py::dict>(item)));
+            const auto cfg = ReadConfig(config);
+            const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+            IncrementalXvaResult_ result;
+            {
+                py::gil_scoped_release release;
+                result = EvaluateIncrementalGsrPortfolioXva(handle, baseList, incrList, cfg);
+            }
+            return IncrementalResultDict(result);
+        },
+        "model"_a, "base_trades"_a, "incremental_trades"_a, "config"_a);
 }

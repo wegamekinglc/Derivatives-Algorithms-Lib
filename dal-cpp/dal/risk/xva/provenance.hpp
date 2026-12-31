@@ -61,6 +61,10 @@ namespace Dal {
 
             void Validate() const;
             [[nodiscard]] static ExposureClockGrid_ Uniform(const Date_& valuationDate, const Vector_<Date_>& observationDates);
+            [[nodiscard]] static ExposureClockGrid_ WithMpor(const Date_& valuationDate,
+                                                             const Vector_<Date_>& defaultGrid,
+                                                             int mporDays,
+                                                             const Vector_<Date_>& extraMarginCallDates = {});
         };
 
         [[nodiscard]] String_ ComputeModelDigest(const GSRModelData_& model);

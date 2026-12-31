@@ -150,6 +150,52 @@ namespace Dal {
             return grid;
         }
 
+        ExposureClockGrid_ ExposureClockGrid_::WithMpor(const Date_& valuationDate,
+                                                        const Vector_<Date_>& defaultGrid,
+                                                        int mporDays,
+                                                        const Vector_<Date_>& extraMarginCallDates) {
+            REQUIRE(valuationDate.IsValid(), "InvalidExposureClockGrid: invalid valuation date");
+            REQUIRE(mporDays >= 0, "InvalidExposureClockGrid: mporDays must be non-negative");
+            REQUIRE(DatesStrictlyIncreasing(defaultGrid, valuationDate),
+                    "InvalidExposureClockGrid: default grid must be valid, strictly increasing, and on or after valuation date");
+
+            Vector_<Date_> obsDates;
+            obsDates.reserve(defaultGrid.size() * 2 + extraMarginCallDates.size());
+            Vector_<Date_> callDates;
+            callDates.reserve(defaultGrid.size() + extraMarginCallDates.size());
+
+            for (const auto& d : defaultGrid) {
+                obsDates.push_back(d);
+                obsDates.push_back(d.AddDays(mporDays));
+                callDates.push_back(d);
+            }
+            for (const auto& d : extraMarginCallDates) {
+                REQUIRE(d.IsValid() && d >= valuationDate, "InvalidExposureClockGrid: margin call date precedes valuation date");
+                obsDates.push_back(d);
+                callDates.push_back(d);
+            }
+
+            std::sort(obsDates.begin(), obsDates.end());
+            obsDates.erase(std::unique(obsDates.begin(), obsDates.end()), obsDates.end());
+            std::sort(callDates.begin(), callDates.end());
+            callDates.erase(std::unique(callDates.begin(), callDates.end()), callDates.end());
+
+            ExposureClockGrid_ grid;
+            grid.valuationDate_ = valuationDate;
+            grid.observationDates_ = std::move(obsDates);
+            grid.marginCallDates_ = std::move(callDates);
+            grid.defaultGrid_ = defaultGrid;
+            grid.closeoutDateIndex_.Resize(defaultGrid.size());
+            for (size_t i = 0; i < defaultGrid.size(); ++i) {
+                const Date_ closeout = defaultGrid[i].AddDays(mporDays);
+                const auto it = std::lower_bound(grid.observationDates_.begin(), grid.observationDates_.end(), closeout);
+                REQUIRE(it != grid.observationDates_.end() && *it == closeout, "InvalidExposureClockGrid: missing closeout date");
+                grid.closeoutDateIndex_[i] = static_cast<size_t>(it - grid.observationDates_.begin());
+            }
+            grid.Validate();
+            return grid;
+        }
+
         String_ ComputeModelDigest(const GSRModelData_& model) {
             REQUIRE(model.curve_ && model.vol_, "InvalidGSRModelData: missing curve or vol");
             DigestBuilder_ builder;
