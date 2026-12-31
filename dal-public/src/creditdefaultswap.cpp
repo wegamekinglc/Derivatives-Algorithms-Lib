@@ -7,12 +7,8 @@ namespace Dal {
     namespace {
         void ValidateCreditInputs(const CdsSchedule_& schedule, const Vector_<HazardPillar_>& hazards, double notional, double spread) {
             REQUIRE(std::isfinite(notional) && notional > 0. && std::isfinite(spread) && spread >= 0., "Invalid CDS notional or spread");
-            auto previous = schedule.valuationDate_;
-            for (const auto& pillar : hazards) {
-                REQUIRE(pillar.through_ > previous && std::isfinite(pillar.hazard_) && pillar.hazard_ >= 0., "Invalid hazard pillar");
-                previous = pillar.through_;
-            }
-            REQUIRE(!schedule.premiumDates_.empty() && previous >= schedule.premiumDates_.back(), "Missing hazard coverage");
+            ValidateHazardPillars(schedule.valuationDate_, hazards);
+            REQUIRE(!schedule.premiumDates_.empty() && hazards.back().through_ >= schedule.premiumDates_.back(), "Missing hazard coverage");
         }
 
         struct Day_ {

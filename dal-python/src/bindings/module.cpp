@@ -112,4 +112,5 @@ PYBIND11_MODULE(_dal, m) {
     init_bindings_earlyexercisepderisk(m);
     init_bindings_marketivlocalvol(m);
     init_bindings_valuationworkflows(m);
+    init_bindings_xvaworkflows(m);
 }

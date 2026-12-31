@@ -3,6 +3,7 @@
 #include <optional>
 
 #include <dal/curve/discount.hpp>
+#include <dal/curve/survival.hpp>
 #include <dal/time/datetime.hpp>
 
 namespace Dal {
@@ -12,11 +13,6 @@ namespace Dal {
         double recovery_ = 0.4;
         bool accrueOnDefault_ = true;
         int settlementDays_ = 0;
-    };
-
-    struct HazardPillar_ {
-        Date_ through_;
-        double hazard_;
     };
 
     struct CdsQuote_ {
