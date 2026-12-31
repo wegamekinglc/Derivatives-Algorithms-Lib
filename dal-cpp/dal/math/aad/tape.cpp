@@ -2,10 +2,12 @@
 // Created by wegam on 2023/2/18.
 //
 
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <dal/math/aad/detail/scalarsweep.hpp>
 #include <dal/math/aad/detail/tapejit.hpp>
 #include <dal/math/aad/expr.hpp>
 #include <dal/math/aad/reverseevent.hpp>
@@ -308,6 +310,22 @@ namespace Dal::AAD {
             tape.PropagateEventWindow(End(tape), Begin(tape), false, false, &PropagateWindow);
         else
             PropagateWindow(tape, End(tape), Begin(tape));
+    }
+
+    void TapeDetail::PropagateSingleSeed(Tape_& tape, const TapNode_* root) {
+        if (root->NumArguments() == 0)
+            return;
+        const auto begin = Begin(tape);
+        auto end = End(tape);
+        // A reverse edge can only reach earlier nodes. Avoid searching across blocks.
+        if (begin.currBlock_ == end.currBlock_) {
+            const auto* first = begin.currBlock_->data();
+            const auto* last = first + (end.currSpace_ - begin.currSpace_);
+            const std::less<const TapNode_*> less;
+            if (!less(root, first) && less(root, last))
+                end.currSpace_ = begin.currSpace_ + (root - first) + 1;
+        }
+        PropagateWindow(tape, end, begin);
     }
 
     void PropagateToMark(Tape_& tape) {
