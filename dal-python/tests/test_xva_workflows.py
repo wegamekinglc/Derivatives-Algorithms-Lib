@@ -272,3 +272,90 @@ def test_gsr_xva_phase3_credit_market_risk_ftd_and_bermudan():
     port_res = dal.EvaluateGsrPortfolioWithBermudansXva(model, [trade], [berm], cfg)
     assert len(port_res["bermudan_diagnostics"]) == 1
     assert port_res["xva"]["total_cva"] < 0.0
+
+
+def test_gsr_xva_phase4_multiccy_and_funding_capital():
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+
+    eur_c = dal.GSRCurveData_New("eurc", today, "EUR", [today, y1, y2], [0.0, -0.02, -0.04], [], dal.DoubleMatrix_(0, 0))
+    eur_v = dal.GSRVolData_New("eurv", [today], [0.01], [today], [1.0])
+    eur_m = dal.GSRModelData_New("eur", eur_c, eur_v)
+
+    usd_c = dal.GSRCurveData_New("usdc", today, "USD", [today, y1, y2], [0.0, -0.04, -0.08], [], dal.DoubleMatrix_(0, 0))
+    usd_v = dal.GSRVolData_New("usdv", [today], [0.011], [today], [1.0])
+    usd_m = dal.GSRModelData_New("usd", usd_c, usd_v)
+
+    corr = dal.DoubleMatrix_(3, 3)
+    for i in range(3):
+        for j in range(3):
+            corr[i, j] = 1.0 if i == j else (0.3 if {i, j} == {0, 1} else 0.0)
+
+    mc_model = {
+        "name": "eur_usd",
+        "domestic_model": eur_m,
+        "foreign_currencies": [
+            {
+                "currency": "USD",
+                "rates_model": usd_m,
+                "fx_spot": 0.90,
+                "fx_vol_knot_dates": [today],
+                "fx_vol_values": [0.10],
+            }
+        ],
+        "joint_correlation": corr,
+    }
+    fwd_trade = {
+        "trade_id": "FX_FWD_2Y",
+        "netting_set_id": "NS_MC",
+        "fx_forwards": [
+            {
+                "foreign_currency": "USD",
+                "maturity_date": y2,
+                "foreign_notional": 1.0e6,
+                "domestic_notional": -0.90e6,
+            }
+        ],
+    }
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2],
+        "n_paths": 1024,
+        "chunk_size": 512,
+        "rsg": "mrg32",
+        "seed": 42,
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+    }
+
+    mc_res = dal.EvaluateMultiCcyPortfolioXva(mc_model, [fwd_trade], cfg)
+    assert mc_res["total_cva"] < 0.0
+    assert mc_res["multiccy_diagnostics"]["foreign_currencies"] == ["USD"]
+
+    fc_cfg = {
+        "fva": {
+            "borrowing_spread": 0.01,
+            "lending_spread": 0.005,
+            "stopping_rule": dal.FundingStoppingRule_FirstToDefault(),
+        },
+        "mva": {
+            "im_funding_spread": 0.008,
+            "mode": dal.MvaModelMode_StaticScalarScale(),
+            "im_scale_factor": 0.25,
+        },
+        "kva": {
+            "hurdle_rate": 0.10,
+            "mode": dal.KvaCapitalMode_ExposureProfileProxy(),
+        },
+    }
+    full = dal.EvaluateFundingAndCapitalXva(mc_res, cfg, fc_cfg, 0.0)
+    assert full["fca"] < 0.0
+    assert full["mva"] < 0.0
+    assert full["kva"] < 0.0
+    assert math.isclose(
+        full["total_xva_value_impact"],
+        full["cva"] + full["dva"] + full["fva"] + full["colva"] + full["mva"] + full["kva"],
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )

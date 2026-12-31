@@ -199,6 +199,7 @@ namespace Dal::Xva {
             acc.sumDiscEe_.Resize(numObs_);
             acc.sumDiscEne_.Resize(numObs_);
             acc.sumCollateral_.Resize(numObs_);
+            acc.sumDiscCollateral_.Resize(numObs_);
             acc.sumCvaPeriod_.Resize(nIntervals);
             acc.sumDvaPeriod_.Resize(nIntervals);
             std::fill(acc.sumEe_.begin(), acc.sumEe_.end(), 0.0);
@@ -206,6 +207,7 @@ namespace Dal::Xva {
             std::fill(acc.sumDiscEe_.begin(), acc.sumDiscEe_.end(), 0.0);
             std::fill(acc.sumDiscEne_.begin(), acc.sumDiscEne_.end(), 0.0);
             std::fill(acc.sumCollateral_.begin(), acc.sumCollateral_.end(), 0.0);
+            std::fill(acc.sumDiscCollateral_.begin(), acc.sumDiscCollateral_.end(), 0.0);
             std::fill(acc.sumCvaPeriod_.begin(), acc.sumCvaPeriod_.end(), 0.0);
             std::fill(acc.sumDvaPeriod_.begin(), acc.sumDvaPeriod_.end(), 0.0);
 
@@ -226,6 +228,8 @@ namespace Dal::Xva {
             }
         }
 
+        sumDiscountFactors_.Resize(numObs_);
+        std::fill(sumDiscountFactors_.begin(), sumDiscountFactors_.end(), 0.0);
         portfolioPosExposureByObs_.Resize(numObs_);
         for (size_t o = 0; o < numObs_; ++o)
             portfolioPosExposureByObs_[o].reserve(totalPaths_);
@@ -310,6 +314,8 @@ namespace Dal::Xva {
         for (size_t p = 0; p < chunkPaths; ++p) {
             const size_t globalPath = pathsProcessed_ + p;
             std::fill(pathPortfolioPos.begin(), pathPortfolioPos.end(), 0.0);
+            for (size_t o = 0; o < numObs_; ++o)
+                sumDiscountFactors_[o] += discountFactors[p * numObs_ + o];
 
             if (usePathwiseCva) {
                 std::fill(pathCvaObsW.begin(), pathCvaObsW.end(), 0.0);
@@ -404,6 +410,7 @@ namespace Dal::Xva {
                     acc.sumDiscEe_[o] += pathDiscPos[o];
                     acc.sumDiscEne_[o] += pathDiscNeg[o];
                     acc.sumCollateral_[o] += effColl;
+                    acc.sumDiscCollateral_[o] += df * effColl;
                     acc.posExposureByObs_[o].push_back(pos);
 
                     const double cvaW = activeCvaObsW[o];
@@ -495,10 +502,13 @@ namespace Dal::Xva {
         result.portfolioDiscountedEe_.Resize(numObs_);
         result.portfolioDiscountedEne_.Resize(numObs_);
         result.portfolioPfe_.Resize(numObs_);
+        result.meanDiscountFactors_.Resize(numObs_);
         std::fill(result.portfolioEe_.begin(), result.portfolioEe_.end(), 0.0);
         std::fill(result.portfolioEne_.begin(), result.portfolioEne_.end(), 0.0);
         std::fill(result.portfolioDiscountedEe_.begin(), result.portfolioDiscountedEe_.end(), 0.0);
         std::fill(result.portfolioDiscountedEne_.begin(), result.portfolioDiscountedEne_.end(), 0.0);
+        for (size_t o = 0; o < numObs_; ++o)
+            result.meanDiscountFactors_[o] = sumDiscountFactors_[o] * invPaths;
 
         result.nettingSets_.Resize(groupings_.size());
         for (size_t g = 0; g < groupings_.size(); ++g) {
@@ -517,12 +527,14 @@ namespace Dal::Xva {
             ns.discountedEne_.Resize(numObs_);
             ns.pfe_.Resize(numObs_);
             ns.expectedCollateralBalance_.Resize(numObs_);
+            ns.discountedExpectedCollateralBalance_.Resize(numObs_);
             for (size_t o = 0; o < numObs_; ++o) {
                 ns.ee_[o] = acc.sumEe_[o] * invPaths;
                 ns.ene_[o] = acc.sumEne_[o] * invPaths;
                 ns.discountedEe_[o] = acc.sumDiscEe_[o] * invPaths;
                 ns.discountedEne_[o] = acc.sumDiscEne_[o] * invPaths;
                 ns.expectedCollateralBalance_[o] = acc.sumCollateral_[o] * invPaths;
+                ns.discountedExpectedCollateralBalance_[o] = acc.sumDiscCollateral_[o] * invPaths;
                 ns.pfe_[o] = LinearQuantile(&acc.posExposureByObs_[o], config_.pfeQuantile_);
 
                 result.portfolioEe_[o] += ns.ee_[o];

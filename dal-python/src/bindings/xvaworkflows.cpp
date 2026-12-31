@@ -365,6 +365,7 @@ namespace {
         out["discounted_ene"] = XvaBuffer_(ns.discountedEne_, {sObs});
         out["pfe"] = XvaBuffer_(ns.pfe_, {sObs});
         out["expected_collateral_balance"] = XvaBuffer_(ns.expectedCollateralBalance_, {sObs});
+        out["discounted_expected_collateral_balance"] = XvaBuffer_(ns.discountedExpectedCollateralBalance_, {sObs});
         out["cva_period_contributions"] = XvaBuffer_(ns.cvaPeriodContributions_, {static_cast<py::ssize_t>(ns.cvaPeriodContributions_.size())});
         out["dva_period_contributions"] = XvaBuffer_(ns.dvaPeriodContributions_, {static_cast<py::ssize_t>(ns.dvaPeriodContributions_.size())});
         out["cva"] = ns.cva_;
@@ -407,6 +408,7 @@ namespace {
         out["portfolio_discounted_ee"] = XvaBuffer_(res.portfolioDiscountedEe_, {sObs});
         out["portfolio_discounted_ene"] = XvaBuffer_(res.portfolioDiscountedEne_, {sObs});
         out["portfolio_pfe"] = XvaBuffer_(res.portfolioPfe_, {sObs});
+        out["mean_discount_factors"] = XvaBuffer_(res.meanDiscountFactors_, {sObs});
         out["total_cva"] = res.totalCva_;
         out["total_cva_std_error"] = res.totalCvaStdError_;
         out["total_dva"] = res.totalDva_;
@@ -561,6 +563,205 @@ namespace {
         out["pricing_paths"] = diag.pricingPaths_;
         return out;
     }
+
+    SpreadCurve_ ReadSpreadCurve(const Date_& valDate, const py::object& src) {
+        if (py::isinstance<py::float_>(src) || py::isinstance<py::int_>(src))
+            return SpreadCurve_::Flat(valDate, py::cast<double>(src));
+        const auto d = py::cast<py::dict>(src);
+        if (d.contains("flat_rate"))
+            return SpreadCurve_::Flat(valDate, py::cast<double>(d["flat_rate"]));
+        SpreadCurve_ c;
+        c.valuationDate_ = valDate;
+        c.pillarDates_ = ReadDates(d["pillar_dates"]);
+        c.rates_ = ReadDoubleVector(d["rates"]);
+        return c;
+    }
+
+    FundingStoppingRule_ ReadStoppingRule(const py::object& obj) {
+        if (py::isinstance<FundingStoppingRule_>(obj))
+            return py::cast<FundingStoppingRule_>(obj);
+        return FundingStoppingRule_(String_(py::cast<std::string>(obj)));
+    }
+
+    FundingCapitalConfig_ ReadFundingCapitalConfig(const Date_& valDate, const py::dict& src) {
+        FundingCapitalConfig_ fc;
+        if (src.contains("fva") && !src["fva"].is_none()) {
+            const auto d = py::cast<py::dict>(src["fva"]);
+            fc.fva_.enabled_ = !d.contains("enabled") || py::cast<bool>(d["enabled"]);
+            fc.fva_.borrowingSpread_ =
+                d.contains("borrowing_spread") ? ReadSpreadCurve(valDate, d["borrowing_spread"]) : SpreadCurve_::Flat(valDate, 0.0);
+            fc.fva_.lendingSpread_ =
+                d.contains("lending_spread") ? ReadSpreadCurve(valDate, d["lending_spread"]) : SpreadCurve_::Flat(valDate, 0.0);
+            if (d.contains("stopping_rule"))
+                fc.fva_.stoppingRule_ = ReadStoppingRule(d["stopping_rule"]);
+            if (d.contains("base_discount_includes_funding"))
+                fc.fva_.baseDiscountIncludesFunding_ = py::cast<bool>(d["base_discount_includes_funding"]);
+            if (d.contains("allow_double_count_override"))
+                fc.fva_.allowDoubleCountOverride_ = py::cast<bool>(d["allow_double_count_override"]);
+        }
+        if (src.contains("colva") && !src["colva"].is_none()) {
+            const auto d = py::cast<py::dict>(src["colva"]);
+            fc.colva_.enabled_ = !d.contains("enabled") || py::cast<bool>(d["enabled"]);
+            if (d.contains("default_spread") && !d["default_spread"].is_none())
+                fc.colva_.defaultSpread_ = ReadSpreadCurve(valDate, d["default_spread"]);
+            if (d.contains("spread_by_netting_set") && !d["spread_by_netting_set"].is_none()) {
+                for (const auto& kv : py::cast<py::dict>(d["spread_by_netting_set"]))
+                    fc.colva_.spreadByNettingSet_.emplace(String_(py::cast<std::string>(kv.first)),
+                                                          ReadSpreadCurve(valDate, py::reinterpret_borrow<py::object>(kv.second)));
+            }
+            if (d.contains("stopping_rule"))
+                fc.colva_.stoppingRule_ = ReadStoppingRule(d["stopping_rule"]);
+            if (d.contains("base_discount_is_collateral_curve"))
+                fc.colva_.baseDiscountIsCollateralCurve_ = py::cast<bool>(d["base_discount_is_collateral_curve"]);
+            if (d.contains("allow_double_count_override"))
+                fc.colva_.allowDoubleCountOverride_ = py::cast<bool>(d["allow_double_count_override"]);
+        }
+        if (src.contains("mva") && !src["mva"].is_none()) {
+            const auto d = py::cast<py::dict>(src["mva"]);
+            fc.mva_.enabled_ = !d.contains("enabled") || py::cast<bool>(d["enabled"]);
+            fc.mva_.imFundingSpread_ =
+                d.contains("im_funding_spread") ? ReadSpreadCurve(valDate, d["im_funding_spread"]) : SpreadCurve_::Flat(valDate, 0.0);
+            if (d.contains("stopping_rule"))
+                fc.mva_.stoppingRule_ = ReadStoppingRule(d["stopping_rule"]);
+            if (d.contains("mode")) {
+                if (py::isinstance<MvaModelMode_>(d["mode"]))
+                    fc.mva_.mode_ = py::cast<MvaModelMode_>(d["mode"]);
+                else
+                    fc.mva_.mode_ = MvaModelMode_(String_(py::cast<std::string>(d["mode"])));
+            }
+            if (d.contains("im_scale_factor"))
+                fc.mva_.imScaleFactor_ = py::cast<double>(d["im_scale_factor"]);
+            if (d.contains("use_pfe_for_static_scale"))
+                fc.mva_.usePfeForStaticScale_ = py::cast<bool>(d["use_pfe_for_static_scale"]);
+            if (d.contains("static_im_floor"))
+                fc.mva_.staticImFloor_ = py::cast<double>(d["static_im_floor"]);
+            if (d.contains("initial_dv01"))
+                fc.mva_.initialDv01_ = py::cast<double>(d["initial_dv01"]);
+            if (d.contains("simm_risk_weight"))
+                fc.mva_.simmRiskWeight_ = py::cast<double>(d["simm_risk_weight"]);
+            if (d.contains("mpor_days"))
+                fc.mva_.mporDays_ = py::cast<int>(d["mpor_days"]);
+            if (d.contains("sensitivity_dv01_profile") && !d["sensitivity_dv01_profile"].is_none())
+                fc.mva_.sensitivityDv01Profile_ = ReadDoubleVector(d["sensitivity_dv01_profile"]);
+        }
+        if (src.contains("kva") && !src["kva"].is_none()) {
+            const auto d = py::cast<py::dict>(src["kva"]);
+            fc.kva_.enabled_ = !d.contains("enabled") || py::cast<bool>(d["enabled"]);
+            fc.kva_.hurdleRate_ =
+                d.contains("hurdle_rate") ? ReadSpreadCurve(valDate, d["hurdle_rate"]) : SpreadCurve_::Flat(valDate, 0.0);
+            if (d.contains("stopping_rule"))
+                fc.kva_.stoppingRule_ = ReadStoppingRule(d["stopping_rule"]);
+            if (d.contains("mode")) {
+                if (py::isinstance<KvaCapitalMode_>(d["mode"]))
+                    fc.kva_.mode_ = py::cast<KvaCapitalMode_>(d["mode"]);
+                else
+                    fc.kva_.mode_ = KvaCapitalMode_(String_(py::cast<std::string>(d["mode"])));
+            }
+            if (d.contains("capital_ratio"))
+                fc.kva_.capitalRatio_ = py::cast<double>(d["capital_ratio"]);
+            if (d.contains("alpha_multiplier"))
+                fc.kva_.alphaMultiplier_ = py::cast<double>(d["alpha_multiplier"]);
+            if (d.contains("rwa_weight"))
+                fc.kva_.rwaWeight_ = py::cast<double>(d["rwa_weight"]);
+            if (d.contains("custom_capital_profile") && !d["custom_capital_profile"].is_none())
+                fc.kva_.customCapitalProfile_ = ReadDoubleVector(d["custom_capital_profile"]);
+        }
+        return fc;
+    }
+
+    MultiCcyGsrFxModel_ ReadMultiCcyModel(const py::dict& src) {
+        MultiCcyGsrFxModel_ m;
+        m.name_ = src.contains("name") ? String_(py::cast<std::string>(src["name"])) : String_("multiccy");
+        m.domesticModel_ = Handle_<ModelData_>{std::shared_ptr<const ModelData_>(py::cast<std::shared_ptr<ModelData_>>(src["domestic_model"]))};
+        for (const auto& item : src["foreign_currencies"]) {
+            const auto row = py::cast<py::dict>(item);
+            ForeignCcySpec_ fc;
+            fc.currency_ = String_(py::cast<std::string>(row["currency"]));
+            fc.ratesModel_ = Handle_<ModelData_>{std::shared_ptr<const ModelData_>(py::cast<std::shared_ptr<ModelData_>>(row["rates_model"]))};
+            fc.fxSpot_ = py::cast<double>(row["fx_spot"]);
+            fc.fxVolKnotDates_ = ReadDates(row["fx_vol_knot_dates"]);
+            fc.fxVolValues_ = ReadDoubleVector(row["fx_vol_values"]);
+            if (row.contains("xccy_basis_log_df") && !row["xccy_basis_log_df"].is_none())
+                fc.xccyBasisLogDf_ = ReadDoubleVector(row["xccy_basis_log_df"]);
+            m.foreignCurrencies_.push_back(std::move(fc));
+        }
+        m.jointCorrelation_ = py::cast<Matrix_<>>(src["joint_correlation"]);
+        return m;
+    }
+
+    MultiCcyXvaTrade_ ReadMultiCcyTrade(const py::dict& src) {
+        MultiCcyXvaTrade_ tr;
+        tr.tradeId_ = String_(py::cast<std::string>(src["trade_id"]));
+        tr.nettingSetId_ = String_(py::cast<std::string>(src["netting_set_id"]));
+        if (src.contains("currency_legs") && !src["currency_legs"].is_none()) {
+            for (const auto& item : src["currency_legs"]) {
+                const auto row = py::cast<py::dict>(item);
+                const String_ ccy(py::cast<std::string>(row["currency"]));
+                tr.currencyLegs_.push_back({ccy, ReadTrade(py::cast<py::dict>(row["leg"]))});
+            }
+        }
+        if (src.contains("fx_forwards") && !src["fx_forwards"].is_none()) {
+            for (const auto& item : src["fx_forwards"]) {
+                const auto row = py::cast<py::dict>(item);
+                tr.fxForwards_.push_back({String_(py::cast<std::string>(row["foreign_currency"])), py::cast<Date_>(row["maturity_date"]),
+                                          py::cast<double>(row["foreign_notional"]), py::cast<double>(row["domestic_notional"])});
+            }
+        }
+        if (src.contains("resetting_foreign_currency") && !src["resetting_foreign_currency"].is_none())
+            tr.resettingForeignCurrency_ = String_(py::cast<std::string>(src["resetting_foreign_currency"]));
+        if (src.contains("resetting_domestic_coupons") && !src["resetting_domestic_coupons"].is_none()) {
+            for (const auto& item : src["resetting_domestic_coupons"]) {
+                const auto row = py::cast<py::dict>(item);
+                XccyResettingCouponSpec_ rc;
+                rc.fxResetDate_ = py::cast<Date_>(row["fx_reset_date"]);
+                rc.paymentDate_ = py::cast<Date_>(row["payment_date"]);
+                rc.foreignNotionalScale_ = py::cast<double>(row["foreign_notional_scale"]);
+                if (row.contains("is_principal_exchange"))
+                    rc.isPrincipalExchange_ = py::cast<bool>(row["is_principal_exchange"]);
+                if (row.contains("is_floating"))
+                    rc.isFloating_ = py::cast<bool>(row["is_floating"]);
+                if (row.contains("fixing_date"))
+                    rc.fixingDate_ = py::cast<Date_>(row["fixing_date"]);
+                if (row.contains("accrual_start"))
+                    rc.accrualStart_ = py::cast<Date_>(row["accrual_start"]);
+                if (row.contains("accrual_end"))
+                    rc.accrualEnd_ = py::cast<Date_>(row["accrual_end"]);
+                if (row.contains("fixed_rate_or_spread"))
+                    rc.fixedRateOrSpread_ = py::cast<double>(row["fixed_rate_or_spread"]);
+                if (row.contains("rate_accrual"))
+                    rc.rateAccrual_ = py::cast<double>(row["rate_accrual"]);
+                if (row.contains("pay_accrual"))
+                    rc.payAccrual_ = py::cast<double>(row["pay_accrual"]);
+                if (row.contains("projection_tenor"))
+                    rc.projectionTenor_ = String_(py::cast<std::string>(row["projection_tenor"]));
+                if (row.contains("historical_reset_fx") && !row["historical_reset_fx"].is_none())
+                    rc.historicalResetFx_ = py::cast<double>(row["historical_reset_fx"]);
+                if (row.contains("historical_rate_fixing") && !row["historical_rate_fixing"].is_none())
+                    rc.historicalRateFixing_ = py::cast<double>(row["historical_rate_fixing"]);
+                tr.resettingDomesticCoupons_.push_back(std::move(rc));
+            }
+        }
+        return tr;
+    }
+
+    py::dict FullXvaSummaryDict(const FullXvaSummary_& s) {
+        py::dict out;
+        out["sign_convention"] = std::string(s.signConvention_.String());
+        out["base_risk_free_pv"] = s.baseRiskFreePv_;
+        out["cva"] = s.cva_;
+        out["dva"] = s.dva_;
+        out["fca"] = s.fca_;
+        out["fba"] = s.fba_;
+        out["fva"] = s.fva_;
+        out["colva"] = s.colva_;
+        out["mva"] = s.mva_;
+        out["kva"] = s.kva_;
+        out["total_xva_value_impact"] = s.TotalXvaValueImpact();
+        out["adjusted_portfolio_value"] = s.AdjustedPortfolioValue();
+        out["im_profile"] = XvaBuffer_(s.imProfile_, {static_cast<py::ssize_t>(s.imProfile_.size())});
+        out["capital_profile"] = XvaBuffer_(s.capitalProfile_, {static_cast<py::ssize_t>(s.capitalProfile_.size())});
+        return out;
+    }
 } // namespace
 
 void init_bindings_xvaworkflows(py::module_& m) {
@@ -596,6 +797,20 @@ void init_bindings_xvaworkflows(py::module_& m) {
     py::class_<DefaultWeightMode_>(m, "DefaultWeightMode_").def("String", &DefaultWeightMode_::String);
     m.def("DefaultWeightMode_Unilateral", []() { return DefaultWeightMode_(DefaultWeightMode_::Value_::Unilateral); });
     m.def("DefaultWeightMode_BilateralFirstToDefault", []() { return DefaultWeightMode_(DefaultWeightMode_::Value_::BilateralFirstToDefault); });
+
+    py::class_<FundingStoppingRule_>(m, "FundingStoppingRule_").def("String", &FundingStoppingRule_::String);
+    m.def("FundingStoppingRule_NoDefault", []() { return FundingStoppingRule_(FundingStoppingRule_::Value_::NoDefault); });
+    m.def("FundingStoppingRule_CounterpartyDefault", []() { return FundingStoppingRule_(FundingStoppingRule_::Value_::CounterpartyDefault); });
+    m.def("FundingStoppingRule_OwnDefault", []() { return FundingStoppingRule_(FundingStoppingRule_::Value_::OwnDefault); });
+    m.def("FundingStoppingRule_FirstToDefault", []() { return FundingStoppingRule_(FundingStoppingRule_::Value_::FirstToDefault); });
+
+    py::class_<MvaModelMode_>(m, "MvaModelMode_").def("String", &MvaModelMode_::String);
+    m.def("MvaModelMode_StaticScalarScale", []() { return MvaModelMode_(MvaModelMode_::Value_::StaticScalarScale); });
+    m.def("MvaModelMode_SensitivitySimmProxy", []() { return MvaModelMode_(MvaModelMode_::Value_::SensitivitySimmProxy); });
+
+    py::class_<KvaCapitalMode_>(m, "KvaCapitalMode_").def("String", &KvaCapitalMode_::String);
+    m.def("KvaCapitalMode_ExposureProfileProxy", []() { return KvaCapitalMode_(KvaCapitalMode_::Value_::ExposureProfileProxy); });
+    m.def("KvaCapitalMode_CustomProfile", []() { return KvaCapitalMode_(KvaCapitalMode_::Value_::CustomProfile); });
 
     m.def(
         "EvaluateGsrPortfolioXva",
@@ -737,4 +952,73 @@ void init_bindings_xvaworkflows(py::module_& m) {
             return out;
         },
         "model"_a, "linear_trades"_a, "bermudans"_a, "config"_a);
+
+    m.def(
+        "EvaluateMultiCcyPortfolioXva",
+        [](const py::dict& multiCcyModel, const py::iterable& trades, const py::dict& config) {
+            const auto mdl = ReadMultiCcyModel(multiCcyModel);
+            Vector_<MultiCcyXvaTrade_> tradeList;
+            for (const auto& item : trades)
+                tradeList.push_back(ReadMultiCcyTrade(py::cast<py::dict>(item)));
+            const auto cfg = ReadConfig(config);
+            PortfolioXvaResult_ result;
+            MultiCcyDiagnostics_ diag;
+            {
+                py::gil_scoped_release release;
+                result = EvaluateMultiCcyPortfolioXva(mdl, tradeList, cfg, &diag);
+            }
+            py::dict out = ResultDict(result);
+            py::dict dOut;
+            dOut["foreign_currencies"] = StringList(diag.foreignCurrencies_);
+            py::list meanFx, anaFx, meanBank;
+            for (size_t i = 0; i < diag.foreignCurrencies_.size(); ++i) {
+                const auto sObs = static_cast<py::ssize_t>(diag.observationDates_.size());
+                meanFx.append(XvaBuffer_(diag.meanDiscountedFx_[i], {sObs}));
+                anaFx.append(XvaBuffer_(diag.analyticDiscountedFx_[i], {sObs}));
+                meanBank.append(XvaBuffer_(diag.meanDiscountedForeignBankAccount_[i], {sObs}));
+            }
+            dOut["mean_discounted_fx"] = std::move(meanFx);
+            dOut["analytic_discounted_fx"] = std::move(anaFx);
+            dOut["mean_discounted_foreign_bank_account"] = std::move(meanBank);
+            out["multiccy_diagnostics"] = std::move(dOut);
+            return out;
+        },
+        "model"_a, "trades"_a, "config"_a);
+
+    m.def(
+        "EvaluateFundingAndCapitalXva",
+        [](const py::dict& creditResult, const py::dict& creditConfig, const py::dict& fcConfig, double baseRiskFreePv) {
+            const auto cfg = ReadConfig(creditConfig);
+            const auto fc = ReadFundingCapitalConfig(cfg.clockGrid_.valuationDate_, fcConfig);
+            PortfolioXvaResult_ res;
+            res.signConvention_ = cfg.signConvention_;
+            res.observationDates_ = ReadDates(creditResult["observation_dates"]);
+            res.portfolioEe_ = ReadDoubleVector(creditResult["portfolio_ee"]);
+            res.portfolioEne_ = ReadDoubleVector(creditResult["portfolio_ene"]);
+            res.portfolioDiscountedEe_ = ReadDoubleVector(creditResult["portfolio_discounted_ee"]);
+            res.portfolioDiscountedEne_ = ReadDoubleVector(creditResult["portfolio_discounted_ene"]);
+            res.portfolioPfe_ = ReadDoubleVector(creditResult["portfolio_pfe"]);
+            if (creditResult.contains("mean_discount_factors"))
+                res.meanDiscountFactors_ = ReadDoubleVector(creditResult["mean_discount_factors"]);
+            res.totalCva_ = py::cast<double>(creditResult["total_cva"]);
+            res.totalDva_ = py::cast<double>(creditResult["total_dva"]);
+            if (creditResult.contains("netting_sets")) {
+                for (const auto& item : creditResult["netting_sets"]) {
+                    const auto nsDict = py::cast<py::dict>(item);
+                    NettingSetResult_ ns;
+                    ns.nettingSetId_ = String_(py::cast<std::string>(nsDict["netting_set_id"]));
+                    ns.hasCsa_ = py::cast<bool>(nsDict["has_csa"]);
+                    if (nsDict.contains("discounted_expected_collateral_balance"))
+                        ns.discountedExpectedCollateralBalance_ = ReadDoubleVector(nsDict["discounted_expected_collateral_balance"]);
+                    res.nettingSets_.push_back(std::move(ns));
+                }
+            }
+            FullXvaSummary_ summary;
+            {
+                py::gil_scoped_release release;
+                summary = EvaluateFundingAndCapitalXva(res, cfg, fc, baseRiskFreePv);
+            }
+            return FullXvaSummaryDict(summary);
+        },
+        "credit_result"_a, "credit_config"_a, "fc_config"_a, "base_risk_free_pv"_a = 0.0);
 }

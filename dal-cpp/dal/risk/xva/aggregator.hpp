@@ -48,6 +48,7 @@ namespace Dal::Xva {
         Vector_<> discountedEne_;
         Vector_<> pfe_;
         Vector_<> expectedCollateralBalance_;
+        Vector_<> discountedExpectedCollateralBalance_;
         Vector_<> cvaPeriodContributions_;
         Vector_<> dvaPeriodContributions_;
         double cva_ = 0.0;
@@ -80,6 +81,7 @@ namespace Dal::Xva {
         Vector_<> portfolioDiscountedEe_;
         Vector_<> portfolioDiscountedEne_;
         Vector_<> portfolioPfe_;
+        Vector_<> meanDiscountFactors_;
         double totalCva_ = 0.0;
         double totalCvaStdError_ = 0.0;
         double totalDva_ = 0.0;
@@ -116,6 +118,7 @@ namespace Dal::Xva {
             Vector_<> sumDiscEe_;
             Vector_<> sumDiscEne_;
             Vector_<> sumCollateral_;
+            Vector_<> sumDiscCollateral_;
             Vector_<> sumCvaPeriod_;
             Vector_<> sumDvaPeriod_;
             Vector_<> sumTradeCva_;
@@ -140,6 +143,7 @@ namespace Dal::Xva {
         Vector_<> cvaObsWeights_;
         Vector_<> dvaObsWeights_;
         Vector_<NsAccumulator_> nsAcc_;
+        Vector_<> sumDiscountFactors_;
         Vector_<Vector_<>> portfolioPosExposureByObs_;
         RunningStats_ portfolioCvaStats_;
         RunningStats_ portfolioDvaStats_;

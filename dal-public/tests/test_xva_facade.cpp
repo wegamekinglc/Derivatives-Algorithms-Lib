@@ -158,3 +158,57 @@ TEST(XvaFacadeTest, TestPhase3CreditMarketRiskFtdAndBermudanPipeline) {
     ASSERT_GT(portRes.bermudanDiagnostics_[0].pv_, 0.0);
     ASSERT_EQ(portRes.xva_.tradeIds_.size(), 2);
 }
+
+TEST(XvaFacadeTest, TestPhase4MultiCcyAndFullFundingCapitalPipeline) {
+    const Date_ today(2026, 1, 5);
+    const Date_ y1 = today.AddDays(365);
+    const Date_ y2 = today.AddDays(730);
+
+    Handle_<GSRCurveData_> eurC(new GSRCurveData_("eurc", today, "EUR", {today, y1, y2}, {0.0, -0.02, -0.04}, Vector_<String_>(), Matrix_<>()));
+    Handle_<GSRVolData_> eurV(new GSRVolData_("eurv", {today}, {0.01}, {today}, {1.0}));
+    Handle_<ModelData_> eurM(new GSRModelData_("eur", eurC, eurV));
+
+    Handle_<GSRCurveData_> usdC(new GSRCurveData_("usdc", today, "USD", {today, y1, y2}, {0.0, -0.04, -0.08}, Vector_<String_>(), Matrix_<>()));
+    Handle_<GSRVolData_> usdV(new GSRVolData_("usdv", {today}, {0.011}, {today}, {1.0}));
+    Handle_<ModelData_> usdM(new GSRModelData_("usd", usdC, usdV));
+
+    MultiCcyGsrFxModel_ mcModel;
+    mcModel.name_ = "eur_usd";
+    mcModel.domesticModel_ = eurM;
+    mcModel.foreignCurrencies_.push_back({"USD", usdM, 0.90, {today}, {0.10}, {}});
+    mcModel.jointCorrelation_ = Matrix_<>(3, 3, 0.0);
+    mcModel.jointCorrelation_(0, 0) = mcModel.jointCorrelation_(1, 1) = mcModel.jointCorrelation_(2, 2) = 1.0;
+    mcModel.jointCorrelation_(0, 1) = mcModel.jointCorrelation_(1, 0) = 0.30;
+
+    MultiCcyXvaTrade_ fwd;
+    fwd.tradeId_ = "FX_2Y";
+    fwd.nettingSetId_ = "NS_MC";
+    fwd.fxForwards_.push_back({"USD", y2, 1.0e6, -0.90e6});
+
+    XvaEvaluationConfig_ cfg;
+    cfg.clockGrid_ = ExposureClockGrid_::Uniform(today, {today, y1, y2});
+    cfg.simulation_ = {1024, 512, 0, "mrg32", 42};
+    cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
+    cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
+
+    MultiCcyDiagnostics_ diag;
+    const auto mcRes = EvaluateMultiCcyPortfolioXva(mcModel, {fwd}, cfg, &diag);
+    ASSERT_EQ(diag.foreignCurrencies_.size(), 1);
+    ASSERT_LT(mcRes.totalCva_, 0.0);
+
+    FundingCapitalConfig_ fc;
+    fc.fva_.enabled_ = true;
+    fc.fva_.borrowingSpread_ = SpreadCurve_::Flat(today, 0.01);
+    fc.fva_.lendingSpread_ = SpreadCurve_::Flat(today, 0.005);
+    fc.mva_.enabled_ = true;
+    fc.mva_.imFundingSpread_ = SpreadCurve_::Flat(today, 0.008);
+    fc.mva_.imScaleFactor_ = 0.25;
+    fc.kva_.enabled_ = true;
+    fc.kva_.hurdleRate_ = SpreadCurve_::Flat(today, 0.10);
+
+    const auto full = EvaluateFundingAndCapitalXva(mcRes, cfg, fc, 0.0);
+    ASSERT_LT(full.fca_, 0.0);
+    ASSERT_LT(full.mva_, 0.0);
+    ASSERT_LT(full.kva_, 0.0);
+    ASSERT_NEAR(full.AdjustedPortfolioValue(), full.TotalXvaValueImpact(), 1e-12);
+}
