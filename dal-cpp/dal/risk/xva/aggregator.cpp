@@ -28,15 +28,19 @@ namespace Dal::Xva {
             return vLo + (pos - static_cast<double>(lo)) * (vHi - vLo);
         }
 
-        Vector_<> BuildCreditIntervalWeights(const std::optional<CreditPartyInput_>& party, const Vector_<Date_>& defaultGrid) {
+        Vector_<> BuildCreditIntervalWeights(const std::optional<CreditPartyInput_>& party,
+                                             const std::optional<CreditPartyInput_>& otherParty,
+                                             const Vector_<Date_>& defaultGrid,
+                                             DefaultWeightMode_ mode) {
             const size_t m = defaultGrid.size();
             if (!party.has_value() || m < 2)
                 return {};
             const double lgd = 1.0 - party->recoveryRate_;
-            Vector_<> weights(m - 1, 0.0);
-            for (size_t k = 1; k < m; ++k)
-                weights[k - 1] = lgd * party->survivalCurve_.DefaultProbability(defaultGrid[k - 1], defaultGrid[k]);
-            return weights;
+            const SurvivalCurve_* otherPtr = otherParty.has_value() ? &otherParty->survivalCurve_ : nullptr;
+            auto probs = ComputeIntervalDefaultProbabilities<double>(party->survivalCurve_, otherPtr, defaultGrid, mode);
+            for (double& p : probs)
+                p *= lgd;
+            return probs;
         }
 
         PortfolioXvaResult_ RunEngineXva(const GsrPathEngine_& engine, const Vector_<XvaTrade_>& trades, const XvaEvaluationConfig_& config) {
@@ -144,8 +148,10 @@ namespace Dal::Xva {
                                                      const Vector_<std::optional<Date_>>& inferredFinalMaturities)
         : config_(config), groupings_(std::move(groupings)), totalPaths_(totalPaths), numObs_(config.clockGrid_.observationDates_.size()),
           numTrades_(numTrades) {
-        cvaIntervalWeights_ = BuildCreditIntervalWeights(config_.counterpartyCredit_, config_.clockGrid_.defaultGrid_);
-        dvaIntervalWeights_ = BuildCreditIntervalWeights(config_.ownCredit_, config_.clockGrid_.defaultGrid_);
+        cvaIntervalWeights_ =
+            BuildCreditIntervalWeights(config_.counterpartyCredit_, config_.ownCredit_, config_.clockGrid_.defaultGrid_, config_.defaultWeightMode_);
+        dvaIntervalWeights_ =
+            BuildCreditIntervalWeights(config_.ownCredit_, config_.counterpartyCredit_, config_.clockGrid_.defaultGrid_, config_.defaultWeightMode_);
 
         const double rho = config_.integrationRightWeight_;
         const auto& co = config_.clockGrid_.closeoutDateIndex_;
@@ -193,11 +199,15 @@ namespace Dal::Xva {
             acc.sumDiscEe_.Resize(numObs_);
             acc.sumDiscEne_.Resize(numObs_);
             acc.sumCollateral_.Resize(numObs_);
+            acc.sumCvaPeriod_.Resize(nIntervals);
+            acc.sumDvaPeriod_.Resize(nIntervals);
             std::fill(acc.sumEe_.begin(), acc.sumEe_.end(), 0.0);
             std::fill(acc.sumEne_.begin(), acc.sumEne_.end(), 0.0);
             std::fill(acc.sumDiscEe_.begin(), acc.sumDiscEe_.end(), 0.0);
             std::fill(acc.sumDiscEne_.begin(), acc.sumDiscEne_.end(), 0.0);
             std::fill(acc.sumCollateral_.begin(), acc.sumCollateral_.end(), 0.0);
+            std::fill(acc.sumCvaPeriod_.begin(), acc.sumCvaPeriod_.end(), 0.0);
+            std::fill(acc.sumDvaPeriod_.begin(), acc.sumDvaPeriod_.end(), 0.0);
 
             const size_t nt = groupings_[g].tradeIndices_.size();
             acc.sumTradeCva_.Resize(nt);
@@ -246,12 +256,22 @@ namespace Dal::Xva {
                                                Vector_<double>* outPathPortfolioCva,
                                                Vector_<double>* outPathPortfolioDva,
                                                Vector_<Vector_<double>>* outPathNsCva,
-                                               Vector_<Vector_<double>>* outPathNsDva) {
+                                               Vector_<Vector_<double>>* outPathNsDva,
+                                               const PathwiseCreditWeights_* pathwiseWeights) {
         const bool retainNs = config_.cubeRetention_ == CubeRetentionPolicy_::Value_::NettingSetOnly ||
                               config_.cubeRetention_ == CubeRetentionPolicy_::Value_::FullTradeCube;
         const bool retainTrade = config_.cubeRetention_ == CubeRetentionPolicy_::Value_::FullTradeCube;
-        const bool hasCva = !cvaIntervalWeights_.empty();
-        const bool hasDva = !dvaIntervalWeights_.empty();
+        const size_t nIntervals = config_.clockGrid_.defaultGrid_.size() > 1 ? config_.clockGrid_.defaultGrid_.size() - 1 : 0;
+        const bool usePathwiseCva = pathwiseWeights != nullptr && !pathwiseWeights->counterpartyIntervalProb_.empty();
+        const bool usePathwiseDva = pathwiseWeights != nullptr && !pathwiseWeights->ownIntervalProb_.empty();
+        if (pathwiseWeights != nullptr)
+            pathwiseWeights->Validate(chunkPaths, nIntervals);
+        const bool hasCva = (!cvaIntervalWeights_.empty() || (usePathwiseCva && config_.counterpartyCredit_.has_value())) && nIntervals > 0;
+        const bool hasDva = (!dvaIntervalWeights_.empty() || (usePathwiseDva && config_.ownCredit_.has_value())) && nIntervals > 0;
+        const double cvaLgd = config_.counterpartyCredit_.has_value() ? (1.0 - config_.counterpartyCredit_->recoveryRate_) : 0.0;
+        const double dvaLgd = config_.ownCredit_.has_value() ? (1.0 - config_.ownCredit_->recoveryRate_) : 0.0;
+        const double rho = config_.integrationRightWeight_;
+        const auto& co = config_.clockGrid_.closeoutDateIndex_;
         const size_t numNs = groupings_.size();
 
         if (outPathPortfolioCva != nullptr) {
@@ -282,10 +302,33 @@ namespace Dal::Xva {
         Vector_<> settledBalanceCsa(numObs_, 0.0);
         Vector_<> effCollateralRep(numObs_, 0.0);
         Vector_<> pathPortfolioPos(numObs_, 0.0);
+        Vector_<> pathDiscPos(numObs_, 0.0);
+        Vector_<> pathDiscNeg(numObs_, 0.0);
+        Vector_<> pathCvaObsW(numObs_, 0.0);
+        Vector_<> pathDvaObsW(numObs_, 0.0);
 
         for (size_t p = 0; p < chunkPaths; ++p) {
             const size_t globalPath = pathsProcessed_ + p;
             std::fill(pathPortfolioPos.begin(), pathPortfolioPos.end(), 0.0);
+
+            if (usePathwiseCva) {
+                std::fill(pathCvaObsW.begin(), pathCvaObsW.end(), 0.0);
+                for (size_t k = 0; k < nIntervals; ++k) {
+                    const double w = cvaLgd * pathwiseWeights->counterpartyIntervalProb_[p * nIntervals + k];
+                    pathCvaObsW[co[k]] += (1.0 - rho) * w;
+                    pathCvaObsW[co[k + 1]] += rho * w;
+                }
+            }
+            if (usePathwiseDva) {
+                std::fill(pathDvaObsW.begin(), pathDvaObsW.end(), 0.0);
+                for (size_t k = 0; k < nIntervals; ++k) {
+                    const double w = dvaLgd * pathwiseWeights->ownIntervalProb_[p * nIntervals + k];
+                    pathDvaObsW[co[k]] += (1.0 - rho) * w;
+                    pathDvaObsW[co[k + 1]] += rho * w;
+                }
+            }
+            const Vector_<>& activeCvaObsW = usePathwiseCva ? pathCvaObsW : cvaObsWeights_;
+            const Vector_<>& activeDvaObsW = usePathwiseDva ? pathDvaObsW : dvaObsWeights_;
 
             if (retainNs) {
                 for (size_t o = 0; o < numObs_; ++o)
@@ -353,16 +396,18 @@ namespace Dal::Xva {
                     const double pos = netExposure > 0.0 ? netExposure : 0.0;
                     const double neg = netExposure < 0.0 ? netExposure : 0.0;
                     pathPortfolioPos[o] += pos;
+                    pathDiscPos[o] = df * pos;
+                    pathDiscNeg[o] = df * neg;
 
                     acc.sumEe_[o] += pos;
                     acc.sumEne_[o] += neg;
-                    acc.sumDiscEe_[o] += df * pos;
-                    acc.sumDiscEne_[o] += df * neg;
+                    acc.sumDiscEe_[o] += pathDiscPos[o];
+                    acc.sumDiscEne_[o] += pathDiscNeg[o];
                     acc.sumCollateral_[o] += effColl;
                     acc.posExposureByObs_[o].push_back(pos);
 
-                    const double cvaW = cvaObsWeights_[o];
-                    const double dvaW = dvaObsWeights_[o];
+                    const double cvaW = activeCvaObsW[o];
+                    const double dvaW = activeDvaObsW[o];
                     const double* tradeMtm = &mtmBuffer[(p * numObs_ + o) * tradeBufferStride];
 
                     if (hasCva && pos > 0.0 && cvaW != 0.0) {
@@ -380,6 +425,20 @@ namespace Dal::Xva {
                             acc.sumTradeDva_[localT] += wDf * tradeMtm[indices[localT]];
                         if (acc.hasCsa_)
                             acc.sumCollateralDva_ += wDf * (-effColl);
+                    }
+                }
+
+                if (hasCva) {
+                    for (size_t k = 0; k < nIntervals; ++k) {
+                        const double w = usePathwiseCva ? (cvaLgd * pathwiseWeights->counterpartyIntervalProb_[p * nIntervals + k])
+                                                        : cvaIntervalWeights_[k];
+                        acc.sumCvaPeriod_[k] += w * ((1.0 - rho) * pathDiscPos[co[k]] + rho * pathDiscPos[co[k + 1]]);
+                    }
+                }
+                if (hasDva) {
+                    for (size_t k = 0; k < nIntervals; ++k) {
+                        const double w = usePathwiseDva ? (dvaLgd * pathwiseWeights->ownIntervalProb_[p * nIntervals + k]) : dvaIntervalWeights_[k];
+                        acc.sumDvaPeriod_[k] += w * ((1.0 - rho) * pathDiscNeg[co[k]] + rho * pathDiscNeg[co[k + 1]]);
                     }
                 }
 
@@ -472,13 +531,11 @@ namespace Dal::Xva {
                 result.portfolioDiscountedEne_[o] += ns.discountedEne_[o];
             }
 
-            if (!cvaIntervalWeights_.empty()) {
+            if (config_.counterpartyCredit_.has_value() && nIntervals > 0) {
                 ns.cvaPeriodContributions_.Resize(nIntervals);
                 double total = 0.0;
                 for (size_t k = 0; k < nIntervals; ++k) {
-                    const double aPrev = ns.discountedEe_[co[k]];
-                    const double aCurr = ns.discountedEe_[co[k + 1]];
-                    const double contrib = cvaSign * cvaIntervalWeights_[k] * ((1.0 - rho) * aPrev + rho * aCurr);
+                    const double contrib = cvaSign * acc.sumCvaPeriod_[k] * invPaths;
                     ns.cvaPeriodContributions_[k] = contrib;
                     total += contrib;
                 }
@@ -490,13 +547,11 @@ namespace Dal::Xva {
                 ns.collateralCvaAllocation_ = cvaSign * acc.sumCollateralCva_ * invPaths;
             }
 
-            if (!dvaIntervalWeights_.empty()) {
+            if (config_.ownCredit_.has_value() && nIntervals > 0) {
                 ns.dvaPeriodContributions_.Resize(nIntervals);
                 double total = 0.0;
                 for (size_t k = 0; k < nIntervals; ++k) {
-                    const double aPrev = ns.discountedEne_[co[k]];
-                    const double aCurr = ns.discountedEne_[co[k + 1]];
-                    const double contrib = dvaSign * dvaIntervalWeights_[k] * ((1.0 - rho) * aPrev + rho * aCurr);
+                    const double contrib = dvaSign * acc.sumDvaPeriod_[k] * invPaths;
                     ns.dvaPeriodContributions_[k] = contrib;
                     total += contrib;
                 }
@@ -533,6 +588,7 @@ namespace Dal::Xva {
         REQUIRE(paymentBoundary_ != PaymentBoundary_::Value_::_NOT_SET, "InvalidXvaConfig: payment boundary must be set");
         REQUIRE(signConvention_ != XvaSignConvention_::Value_::_NOT_SET, "InvalidXvaConfig: sign convention must be set");
         REQUIRE(cubeRetention_ != CubeRetentionPolicy_::Value_::_NOT_SET, "InvalidXvaConfig: cube retention policy must be set");
+        REQUIRE(defaultWeightMode_ != DefaultWeightMode_::Value_::_NOT_SET, "InvalidXvaConfig: defaultWeightMode must be set");
         REQUIRE(std::isfinite(pfeQuantile_) && pfeQuantile_ > 0.0 && pfeQuantile_ < 1.0, "InvalidXvaConfig: pfeQuantile must lie in (0, 1)");
         REQUIRE(std::isfinite(integrationRightWeight_) && integrationRightWeight_ >= 0.0 && integrationRightWeight_ <= 1.0,
                 "InvalidXvaConfig: integrationRightWeight must lie in [0, 1]");
@@ -593,7 +649,9 @@ namespace Dal::Xva {
         }
         StreamingXvaAggregator_ aggregator(config, std::move(groupings), exposures.NumPaths(), exposures.NumTrades());
         const Vector_<>& marginMtm = exposures.marginMtm_.empty() ? exposures.mtm_ : exposures.marginMtm_;
-        aggregator.ConsumeChunk(exposures.NumPaths(), exposures.NumTrades(), exposures.mtm_, marginMtm, exposures.discountFactors_, fxPtrs);
+        const PathwiseCreditWeights_* pw = exposures.pathwiseCreditWeights_.has_value() ? &(*exposures.pathwiseCreditWeights_) : nullptr;
+        aggregator.ConsumeChunk(exposures.NumPaths(), exposures.NumTrades(), exposures.mtm_, marginMtm, exposures.discountFactors_, fxPtrs, nullptr,
+                                nullptr, nullptr, nullptr, pw);
         return aggregator.Finalize(exposures.identity_, exposures.tradeIds_);
     }
 } // namespace Dal::Xva

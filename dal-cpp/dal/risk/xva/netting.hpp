@@ -1,8 +1,10 @@
 #pragma once
 
 #include <map>
+#include <optional>
 
 #include <dal/math/vectors.hpp>
+#include <dal/risk/xva/creditweights.hpp>
 #include <dal/risk/xva/linearrevaluator.hpp>
 #include <dal/risk/xva/provenance.hpp>
 #include <dal/string/strings.hpp>
@@ -27,6 +29,8 @@ namespace Dal::Xva {
         Vector_<> discountFactors_;
         // Optional FX spot paths per nettingSetId (reporting ccy per 1 CSA ccy): flat [localPath * numObs + obsIdx].
         std::map<String_, Vector_<>> csaFxRates_;
+        // Optional pathwise interval default probabilities for wrong-way risk (WWR).
+        std::optional<PathwiseCreditWeights_> pathwiseCreditWeights_;
 
         [[nodiscard]] size_t NumPaths() const { return identity_.pathCount_; }
         [[nodiscard]] size_t NumObservationDates() const { return observationDates_.size(); }

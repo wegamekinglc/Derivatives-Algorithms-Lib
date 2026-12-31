@@ -104,6 +104,51 @@ namespace Dal::Xva {
                     dst[nL + i] = srcR[i];
             }
         }
+        if (!lhs.marginMtm_.empty() || !rhs.marginMtm_.empty()) {
+            const Vector_<>& lhsMargin = lhs.marginMtm_.empty() ? lhs.mtm_ : lhs.marginMtm_;
+            const Vector_<>& rhsMargin = rhs.marginMtm_.empty() ? rhs.mtm_ : rhs.marginMtm_;
+            merged.marginMtm_.Resize(nPaths * nObs * nTotal);
+            for (size_t p = 0; p < nPaths; ++p) {
+                for (size_t o = 0; o < nObs; ++o) {
+                    const double* srcL = &lhsMargin[(p * nObs + o) * nL];
+                    const double* srcR = &rhsMargin[(p * nObs + o) * nR];
+                    double* dst = &merged.marginMtm_[(p * nObs + o) * nTotal];
+                    for (size_t i = 0; i < nL; ++i)
+                        dst[i] = srcL[i];
+                    for (size_t i = 0; i < nR; ++i)
+                        dst[nL + i] = srcR[i];
+                }
+            }
+        }
+        merged.csaFxRates_ = lhs.csaFxRates_;
+        for (const auto& [nsId, fx] : rhs.csaFxRates_) {
+            const auto it = merged.csaFxRates_.find(nsId);
+            if (it == merged.csaFxRates_.end()) {
+                merged.csaFxRates_.emplace(nsId, fx);
+            } else {
+                for (size_t i = 0; i < fx.size(); ++i)
+                    REQUIRE(std::abs(it->second[i] - fx[i]) <= 1e-12 * std::max(1.0, std::abs(it->second[i])),
+                            "ScenarioIdentityMismatch: csaFxRates diverge between merged chunks for '" + nsId + "'");
+            }
+        }
+        if (lhs.pathwiseCreditWeights_.has_value() && rhs.pathwiseCreditWeights_.has_value()) {
+            const auto& lw = *lhs.pathwiseCreditWeights_;
+            const auto& rw = *rhs.pathwiseCreditWeights_;
+            REQUIRE(lw.counterpartyIntervalProb_.size() == rw.counterpartyIntervalProb_.size() &&
+                        lw.ownIntervalProb_.size() == rw.ownIntervalProb_.size(),
+                    "ScenarioIdentityMismatch: pathwise credit weights size mismatch between merged chunks");
+            for (size_t i = 0; i < lw.counterpartyIntervalProb_.size(); ++i)
+                REQUIRE(std::abs(lw.counterpartyIntervalProb_[i] - rw.counterpartyIntervalProb_[i]) <= 1e-12,
+                        "ScenarioIdentityMismatch: pathwise counterparty credit weights diverge between merged chunks");
+            for (size_t i = 0; i < lw.ownIntervalProb_.size(); ++i)
+                REQUIRE(std::abs(lw.ownIntervalProb_[i] - rw.ownIntervalProb_[i]) <= 1e-12,
+                        "ScenarioIdentityMismatch: pathwise own credit weights diverge between merged chunks");
+            merged.pathwiseCreditWeights_ = lhs.pathwiseCreditWeights_;
+        } else if (lhs.pathwiseCreditWeights_.has_value()) {
+            merged.pathwiseCreditWeights_ = lhs.pathwiseCreditWeights_;
+        } else if (rhs.pathwiseCreditWeights_.has_value()) {
+            merged.pathwiseCreditWeights_ = rhs.pathwiseCreditWeights_;
+        }
         merged.Validate();
         return merged;
     }

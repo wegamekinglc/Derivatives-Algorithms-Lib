@@ -6,6 +6,7 @@
 #include <dal/curve/survival.hpp>
 #include <dal/math/vectors.hpp>
 #include <dal/model/gsrmultidata.hpp>
+#include <dal/risk/xva/creditweights.hpp>
 #include <dal/risk/xva/csa.hpp>
 #include <dal/risk/xva/gsrpathstate.hpp>
 #include <dal/risk/xva/linearrevaluator.hpp>
@@ -28,6 +29,7 @@ namespace Dal::Xva {
         CubeRetentionPolicy_ cubeRetention_ = CubeRetentionPolicy_::Value_::None;
         double pfeQuantile_ = 0.95;
         double integrationRightWeight_ = 0.5;
+        DefaultWeightMode_ defaultWeightMode_ = DefaultWeightMode_::Value_::Unilateral;
         std::optional<CreditPartyInput_> counterpartyCredit_;
         std::optional<CreditPartyInput_> ownCredit_;
         Vector_<CsaTerms_> csaAgreements_;
@@ -114,6 +116,8 @@ namespace Dal::Xva {
             Vector_<> sumDiscEe_;
             Vector_<> sumDiscEne_;
             Vector_<> sumCollateral_;
+            Vector_<> sumCvaPeriod_;
+            Vector_<> sumDvaPeriod_;
             Vector_<> sumTradeCva_;
             Vector_<> sumTradeDva_;
             double sumCollateralCva_ = 0.0;
@@ -163,7 +167,8 @@ namespace Dal::Xva {
                           Vector_<double>* outPathPortfolioCva = nullptr,
                           Vector_<double>* outPathPortfolioDva = nullptr,
                           Vector_<Vector_<double>>* outPathNsCva = nullptr,
-                          Vector_<Vector_<double>>* outPathNsDva = nullptr);
+                          Vector_<Vector_<double>>* outPathNsDva = nullptr,
+                          const PathwiseCreditWeights_* pathwiseWeights = nullptr);
 
         [[nodiscard]] PortfolioXvaResult_ Finalize(const ScenarioIdentity_& identity, const Vector_<String_>& tradeIds);
     };

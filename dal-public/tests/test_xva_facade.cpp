@@ -90,3 +90,71 @@ TEST(XvaFacadeTest, TestBilateralCsaAndIncrementalPipeline) {
     const auto& ns = incr.combined_.nettingSets_[0];
     ASSERT_NEAR(ns.tradeCvaAllocation_[0] + ns.tradeCvaAllocation_[1] + ns.collateralCvaAllocation_, ns.cva_, 1e-10);
 }
+
+TEST(XvaFacadeTest, TestPhase3CreditMarketRiskFtdAndBermudanPipeline) {
+    const Date_ today(2026, 1, 5);
+    const Date_ y1 = today.AddDays(365);
+    const Date_ y2 = today.AddDays(730);
+    const Date_ y3 = today.AddDays(1095);
+
+    Handle_<GSRCurveData_> curve(
+        new GSRCurveData_("curve", today, "EUR", {today, y1, y2, y3}, {0.0, -0.02, -0.04, -0.06}, Vector_<String_>(), Matrix_<>()));
+    Handle_<GSRVolData_> vol(new GSRVolData_("vol", {today}, {0.01}, {today}, {1.0}));
+    Handle_<ModelData_> model(new GSRModelData_("gsr1f", curve, vol));
+
+    const double kAtm = std::expm1(0.02);
+    XvaTrade_ swap;
+    swap.tradeId_ = "EUR_SWAP";
+    swap.nettingSetId_ = "NS_P3";
+    // Slightly off-ATM at t=0 so M(0) does not sit identically on the non-differentiable max(0,0) kink during hard-max FD verification.
+    swap.fixedCoupons_.push_back({y3, -1.0e6 * (kAtm + 0.001)});
+    swap.floatCoupons_.push_back({y2, y2, y3, y3, 1.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+
+    const auto df = DiscountLogDFNew("disc", "EUR", {today, y3}, {0.0, -0.06});
+    const CdsSchedule_ cdsSched{today, {y1, y2, y3}, 0.4, true, 0};
+    const Vector_<CdsQuote_> cQuotes{{y1, 0.015}, {y2, 0.018}, {y3, 0.022}};
+    const auto cSurv = BuildSurvivalCurveFromCdsQuotes(cdsSched, cQuotes, *df);
+
+    XvaEvaluationConfig_ cfg;
+    cfg.clockGrid_ = ExposureClockGrid_::Uniform(today, {today, y1, y2, y3});
+    cfg.simulation_ = {1024, 512, 0, "mrg32", 123};
+    cfg.defaultWeightMode_ = DefaultWeightMode_::Value_::BilateralFirstToDefault;
+    cfg.counterpartyCredit_ = CreditPartyInput_{cSurv, 0.4};
+    cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
+
+    const auto base = EvaluateGsrPortfolioXva(model, {swap}, cfg);
+    const CdsQuoteRiskContext_ cdsCtx{cdsSched, cQuotes, df};
+    const auto creditRisk = ComputeCreditCurveRisk(base, cfg, cdsCtx);
+    ASSERT_NEAR(creditRisk.cva_, base.totalCva_, 1e-11);
+    ASSERT_EQ(creditRisk.cvaCounterpartyCs01_.size(), 3);
+
+    XvaMarketRiskSettings_ rs;
+    rs.verifyWithFiniteDiff_ = true;
+    rs.maxFdChecks_ = 10;
+    const auto mktRisk = EvaluateGsrPortfolioXvaMarketRisk(model, {swap}, cfg, rs);
+    ASSERT_NEAR(mktRisk.cva_, base.totalCva_, 1e-11 * std::max(1.0, std::abs(base.totalCva_)));
+    ASSERT_LT(mktRisk.maxFdCvaRelError_, 1e-5);
+
+    BermudanSwaptionSpec_ berm;
+    berm.tradeId_ = "BERM_3NC1";
+    berm.nettingSetId_ = "NS_P3";
+    berm.trainingPaths_ = 2048;
+    for (int exY = 1; exY <= 2; ++exY) {
+        berm.exerciseDates_.push_back(today.AddDays(exY * 365));
+        XvaTrade_ u;
+        u.tradeId_ = "U_" + String_(std::to_string(exY));
+        u.nettingSetId_ = "NS_P3";
+        for (int y = exY; y < 3; ++y) {
+            const Date_ s = today.AddDays(y * 365);
+            const Date_ e = today.AddDays((y + 1) * 365);
+            u.fixedCoupons_.push_back({e, -1.0e6 * kAtm});
+            u.floatCoupons_.push_back({s, s, e, e, 1.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+        }
+        berm.underlyingSwaps_.push_back(std::move(u));
+    }
+
+    const auto portRes = EvaluateGsrPortfolioWithBermudansXva(model, {swap}, {berm}, cfg);
+    ASSERT_EQ(portRes.bermudanDiagnostics_.size(), 1);
+    ASSERT_GT(portRes.bermudanDiagnostics_[0].pv_, 0.0);
+    ASSERT_EQ(portRes.xva_.tradeIds_.size(), 2);
+}
