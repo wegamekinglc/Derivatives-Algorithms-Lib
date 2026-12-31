@@ -6,6 +6,7 @@
 #include <dal/curve/aadjacobian.hpp>
 #include <dal/curve/calibration_internal.hpp>
 #include <dal/curve/jointrate.hpp>
+#include <dal/math/aad/detail/scalarsweep.hpp>
 #include <dal/math/aad/native.hpp>
 #include <dal/math/bufferallocation.hpp>
 #include <dal/utilities/exceptions.hpp>
@@ -146,7 +147,11 @@ namespace Dal {
         for (int row = 0; row < rows; ++row) {
             const int width = RowWidth(rowWidths, row, columns);
             AAD::Adjoint(residuals[row]) = 1.0;
-            AAD::PropagateToStart(tape);
+            // The first full sweep consumes any pre-existing intermediate seeds.
+            if (row && !slots.empty())
+                AAD::TapeDetail::PropagateSingleSeed(tape, residuals[row].Operand<0>());
+            else
+                AAD::PropagateToStart(tape);
             HarvestScalarRow(independents, row, width, result, slots);
         }
         return result;

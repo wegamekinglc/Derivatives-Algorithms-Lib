@@ -289,14 +289,9 @@ dense bumping). PWC, PWL, log-DF, and zero-rate curves are all built through the
 `CurveDefinition_`, `CurveParameterLayout_`, and scalar-templated factory used by the
 passive residual path.
 
-**TapeGuard.** Each analytic-Jacobian cycle is bracketed by `TapeGuard_`, an RAII
-scope that calls `Dal::AAD::Rewind` on the active tape at construction and (via its
-destructor) at scope exit, even on exception. `Rewind` resets the tape's write
-cursor so the next recording reuses the already-allocated node blocks, avoiding
-the free/re-allocate cycle of `Clear` on every iteration; the reused storage is
-overwritten in place by the next forward pass. The guard does **not** open a
-recording — the recording is opened explicitly by `AnalyticJacobian` after
-`RegisterIndependent` (the native registration order).
+**TapeGuard.** On the tape path, `TapeResidualJacobian` uses `TapeGuard_` to
+rewind the tape on entry and exit, including exceptional exit. The next
+recording can reuse the allocated blocks.
 
 **Eligibility predicate.** `EligibleForAnalyticJacobian()` is a pure query over
 member state: every implemented curve representation is admitted at the curve-method
@@ -318,24 +313,24 @@ Per-instrument eligibility requires the instrument to:
   directly. Spot-started instruments trade before their effective start, so the
   real trade date — not `TimeSpan().first` — must be checked.
 
-**Analytic Jacobian construction.** `AnalyticJacobian` performs one reverse sweep
-per residual row:
+**Analytic Jacobian construction.** Eligible swap strips can use a
+[compiled kernel](../methodology/aad/engines.md#execution-and-limits).
+On the tape path, `AnalyticJacobian` uses one recording for all residuals.
 
 1. Register the flat solver vector in layout order. PWC contributes one right-hand
    forward per knot; PWL contributes interleaved left/right forwards; log-DF contributes
    future-node log DFs; and ZERO_RATE contributes future-node continuously compounded
    decimal rates. Both pinned representations keep their storage anchor fixed at zero.
-2. Open the recording with `Dal::AAD::NewRecording(*tape)`.
-3. Forward pass: build the selected `Tape::Discount*_<Number_>` through
-   `BuildDiscountCurveT`, construct each `Tape::Rate_<Number_>` via
-   `PrecomputeT<Number_>()`, and evaluate residuals.
-4. For each row $i$: seed $\bar r_i = 1$, propagate to start,
-   and harvest every applicable flat parameter adjoint as
-   $\partial r_i / \partial x_j$. `HarvestCurveJacobian` clears independent leaf
-   adjoints after extraction; propagation consumes intermediate adjoints.
+2. Call `StartRecording()` on the recording scope.
+3. Build the active curve with `BuildDiscountCurveUniqueT`, evaluate the
+   residuals and call `FinishRecording()`.
+4. `HarvestCurveJacobian` seeds each residual and reads
+   $\partial r_i / \partial x_j$ for every free parameter. After the first
+   scalar row, propagation can start at the residual or be skipped for a
+   leaf. Vector mode batches rows. See the
+   [recording contract](../methodology/aad/curve-calibration.md#recording-contract-for-the-joint-path).
 
-The native single-result path supports every eligible representation and is
-harvested at full width. Maturity-based truncation is intentionally avoided because
+Calibration uses the full width for every eligible representation because
 payment lags and business-day adjustments can move a curve read beyond an instrument's
 nominal maturity.
 
@@ -347,7 +342,7 @@ pass `nullptr` otherwise so the solver leaves the output empty. The output appea
 on `CurveCalibrationDiagnostics_::jacobian_` (shape $m \times n_{\mathrm{params}}$), unscaled
 — it is the plain $J$ before the solver's `DivideRows(tol_)` row-scaling.
 `CurveCalibrationOptions_::computeForwardJacobian_` defaults to `true`; setting
-it to `false` skips this at-solution sweep and leaves `jacobian_` empty.
+it to `false` skips this at-solution evaluation and leaves `jacobian_` empty.
 
 ## Construction Pipeline
 
@@ -385,14 +380,10 @@ with a backend-neutral reverse-sweep Jacobian. On an eligible spec the solver
 receives an exact analytic Jacobian $J_{ij} = \partial r_i / \partial x_j$
 rather than running $P+1$ dense-bump evaluations.
 
-**Recording contract.** The native AAD contract is:
-
-$$
-\text{Rewind} \rightarrow \text{RegisterIndependent}(x_k) \;\forall k \;
-\rightarrow \text{NewRecording} \rightarrow \text{forward pass} \rightarrow
-\text{per-row } \{\text{ZeroAdjoints},\; \bar{r}_i = 1,\;
-\text{PropagateToStart},\; \text{harvest}\}.
-$$
+**Recording contract.** Joint calibration can also use a compiled kernel.
+Its tape path follows the [single-curve sequence](#single-curve-aad-calibration-internals)
+over the stacked parameter vector. The harvester reads all columns before
+clearing input adjoints for the next row or batch.
 
 Each declaration contributes a flat slice in public declaration order: $K$ PWC values,
 $2K$ interleaved PWL values, $K$ future-node log DFs, or $K$ future-node zero rates.
