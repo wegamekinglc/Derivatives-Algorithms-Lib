@@ -293,6 +293,7 @@ namespace Dal {
             Vector_<> guess_;
             Vector_<std::pair<int, int>> smoothPairs_;
             std::optional<CompiledGsrBlackKernel_> compiled_;
+            int* lastJacobianEvaluations_;
 
             void AppendPenaltyResiduals(const Vector_<>& x, Vector_<>* result) const {
                 if (settings_.priorWeight_ > 0.0) {
@@ -366,8 +367,10 @@ namespace Dal {
             Problem_(const MultiFactorGSRModelData_& initial,
                      const Vector_<CalibrationQuote_>& quotes,
                      const Vector_<GSRCalibrationParameter_>& parameters,
-                     const GSRCalibrationSettings_& settings)
-                : initial_(initial), quotes_(quotes), parameters_(parameters), settings_(settings) {
+                     const GSRCalibrationSettings_& settings,
+                     int* lastJacobianEvaluations)
+                : initial_(initial), quotes_(quotes), parameters_(parameters), settings_(settings),
+                  lastJacobianEvaluations_(lastJacobianEvaluations) {
                 REQUIRE(!parameters.empty(), "InvalidGSRCalibration: selected parameters must be nonempty");
                 options_.reserve(quotes.size());
                 for (const auto& quote : quotes)
@@ -424,16 +427,19 @@ namespace Dal {
                 return result;
             }
 
-            int JacobianEvaluations(size_t columns) const { return compiled_ ? 1 : 2 * static_cast<int>(columns); }
+            [[nodiscard]] int JacobianEvaluations(size_t) const { return *lastJacobianEvaluations_; }
 
+            // Fit queries the cost after each Jacobian because a compiled kernel can still fall back.
             [[nodiscard]] Matrix_<> Jacobian(const Vector_<>& x, size_t rows) const {
                 if (compiled_) {
                     Matrix_<> jac(rows, x.size(), 0.0);
                     if (compiled_->TryJacobian(x, &jac)) {
                         FillPenaltyJacobian(rows, &jac);
+                        *lastJacobianEvaluations_ = 1;
                         return jac;
                     }
                 }
+                *lastJacobianEvaluations_ = 2 * static_cast<int>(x.size());
                 return ParallelDifferenceJacobian(x, rows);
             }
         };
@@ -446,7 +452,8 @@ namespace Dal {
                                                  const GSRCalibrationSettings_& settings) {
         ValidateSettings(settings);
         ValidateQuotes(quotes);
-        const Problem_ problem(initial, quotes, parameters, settings);
+        int lastJacobianEvaluations = 0;
+        const Problem_ problem(initial, quotes, parameters, settings, &lastJacobianEvaluations);
         GSRCalibrationResult_ result;
         auto x = problem.Guess();
         Fit(problem, {settings.maxIterations_, settings.gradientTolerance_, settings.stepTolerance_}, &x, &result);
@@ -472,7 +479,7 @@ namespace Dal {
             result.numericalValidationPassed_ = result.numericalValidationPassed_ && error <= settings.numericalErrorFraction_ * quote.priceScale_;
         }
         const auto jacobian = problem.Jacobian(x, quotes.size());
-        result.evaluations_ += 2 * static_cast<int>(x.size());
+        result.evaluations_ += lastJacobianEvaluations;
         RankDiagnostics(jacobian, &result);
         result.quoteJacobian_ = jacobian;
         for (int row = 0; row < jacobian.Rows(); ++row)

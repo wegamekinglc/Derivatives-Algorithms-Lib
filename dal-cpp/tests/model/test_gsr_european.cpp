@@ -373,6 +373,49 @@ TEST(GSRCalibrationTest, TestBoundsAndNonConvergenceAreExplicit) {
     ASSERT_THROW(CalibrateGSRVolatility(initial, invalid, {{0, 0, 0.0, 0.1}}), Exception_);
 }
 
+TEST(GSRCalibrationTest, TestJacobianFallbackCount) {
+    const Handle_<MultiFactorGSRVolData_> vol(new MultiFactorGSRVolData_(
+        "vol", {"level"}, {TODAY, TODAY.AddDays(365)}, Matrix_<>(1, 2, 0.0), {TODAY}, Matrix_<>(1, 1, 1.0), Matrix_<>(1, 1, 1.0)));
+    const MultiFactorGSRModelData_ initial("initial", EuropeanModel().curve_, vol);
+    const BondOption_ option{TODAY.AddDays(730), TODAY.AddDays(1095), 0.97, OptionType_("CALL")};
+    const double price = PriceGSREuropeanOption(initial, option).price_;
+    const auto before = AAD::SweepStatistics().jit_;
+    const auto result = CalibrateGSRVolatility(initial, {{"bond", option, price, 1e-6}}, {{0, 0, 0.0, 0.1}, {0, 1, 0.0, 0.1}});
+    ASSERT_TRUE(result.converged_);
+    ASSERT_TRUE(result.fitWithinTolerance_);
+    ASSERT_EQ(1, result.iterations_);
+    ASSERT_EQ(0u, AAD::SweepStatistics().jit_ - before);
+    // One initial basket and four bumped baskets for each of the two Jacobians.
+    ASSERT_EQ(9, result.evaluations_);
+}
+
+TEST(GSRCalibrationTest, TestJacobianAcrossQuoteBatches) {
+    const auto initial = EuropeanModel(0.02);
+    Vector_<CalibrationQuote_> quotes;
+    for (int i = 0; i < 9; ++i) {
+        const BondOption_ option{TODAY.AddDays(365), TODAY.AddDays(730), 0.95 + 0.005 * i, OptionType_(i % 2 ? "PUT" : "CALL")};
+        quotes.push_back({"bond" + String::FromInt(i), option, PriceGSREuropeanOption(initial, option).price_, 1e-6});
+    }
+    const auto before = AAD::SweepStatistics().jit_;
+    const auto result = CalibrateGSRVolatility(initial, quotes, {{0, 0, 0.0, 0.1}});
+    ASSERT_TRUE(result.converged_);
+    ASSERT_TRUE(result.fitWithinTolerance_);
+    ASSERT_EQ(1, result.iterations_);
+    const bool jit = AAD::Jit::Available();
+    ASSERT_EQ(jit ? 2u : 0u, AAD::SweepStatistics().jit_ - before);
+    ASSERT_EQ(jit ? 3 : 5, result.evaluations_);
+    ASSERT_EQ(9, result.quoteJacobian_.Rows());
+    ASSERT_EQ(1, result.quoteJacobian_.Cols());
+
+    const double step = 1e-6;
+    const auto up = EuropeanModel(0.02 + step), down = EuropeanModel(0.02 - step);
+    for (int row = 0; row < result.quoteJacobian_.Rows(); ++row) {
+        const auto& option = quotes[row].option_;
+        const double fd = (PriceGSREuropeanOption(up, option).price_ - PriceGSREuropeanOption(down, option).price_) / (2.0 * step);
+        ASSERT_NEAR(result.quoteJacobian_(row, 0), fd, 1e-8) << row;
+    }
+}
+
 TEST(GSRCalibrationTest, TestMultiKnotBondAndCapletCalibrationUsesJitAndMatchesFD) {
     const auto original = EuropeanModel();
     Matrix_<> g(1, 4);
