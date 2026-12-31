@@ -46,15 +46,14 @@ $$
 J_{ik} = \frac{\partial\, \text{modelRate}_i}{\partial\, x_k}(x^\star).
 $$
 
-**AAD reverse sweep.** Recording the free curve parameters as independents on the AAD
-tape, building a `Number_`-typed curve, and running one reverse sweep per
-instrument output harvests a full row of $J$ at the cost of one forward pass plus
-$n$ sweeps — the canonical AAD cost asymmetry. This is the sweep behind the
-library's `CurveJacobianMode_::ANALYTIC` flag (see
-[single-curve AAD calibration internals](construction.md#single-curve-aad-calibration-internals)),
-and `CalibrateYieldCurve` exposes its result on the public diagnostics struct:
-`CurveCalibrationDiagnostics_::jacobian_` (shape `nInstruments × nFreeParams`) is a
-fresh analytic reverse sweep evaluated at the solved $x^\star$. It is the plain
+**Reverse-mode AAD.** Each instrument output supplies one seed for a full
+row of $J$. The rows share the forward calculation and can be processed
+individually or in batches. This is the analytic path behind
+`CurveJacobianMode_::ANALYTIC` (see
+[single-curve AAD calibration internals](construction.md#single-curve-aad-calibration-internals)).
+`CalibrateYieldCurve` exposes the result as
+`CurveCalibrationDiagnostics_::jacobian_` (shape `nInstruments × nFreeParams`),
+evaluated at the solved $x^\star$. It is the plain
 Jacobian before the solver's `DivideRows(tol_)` row-scaling, and it is populated
 iff `jacobianMode_ = ANALYTIC && solveMode_ = EXACT` and the calibration is
 eligible for the AAD-tape Jacobian and
@@ -74,8 +73,8 @@ inverses in their exposed form.
 The forward Jacobian is not re-derived by the consumer; it is captured **once,
 inside the solver, on its convergence branch**. When the solve is eligible for
 the analytic path and `computeForwardJacobian_` is true, the convergence hook issues a single
-`func.Gradient(xNew, fNew)` call at the solved $x^\star$, and the reverse sweep
-that fills `jacobian_` is that one evaluation. The output is the plain Jacobian
+`func.Gradient(xNew, fNew)` call at the solved $x^\star$ to fill `jacobian_`.
+The output is the plain Jacobian
 before the solver's `DivideRows(tol_)` row-scaling, and an independent
 finite-difference bump of the solved nodes reproduces it element-wise.
 
@@ -155,11 +154,10 @@ result is exposed as
 `JointMultiCurveCalibrationOptions_::computeJacobianAtSolution_ == true`,
 `solveMode_ == EXACT`, and the spec is eligible; empty otherwise.
 
-The mechanics mirror the single-curve path — register the stacked free
-parameters on the tape, build `Number_`-typed curves, compute `Number_`-typed
-residuals, run one reverse sweep per residual row — but the routing of a
-discount-factor read now has to choose between multiple curves, and the curve
-types themselves have to carry their parameter dependence through that routing.
+As in single-curve calibration, each residual supplies one seed. Joint
+calibration differentiates with respect to the stacked parameter vector.
+Each discount-factor read must select a curve and preserve its parameter
+dependence through that routing.
 The library encodes this in three templated primitives under `namespace Dal::Tape`
 (see [AAD methodology — Tape-Layer Primitives for Curve Calibration](../methodology/aad/curve-calibration.md#tape-layer-primitives-for-curve-calibration)
 for the type-by-type detail). The methodology that is *specific* to the joint
@@ -195,8 +193,8 @@ byte-for-byte.
 
 Validation constructs every declaration through the shared curve-definition and layout
 layer. ZERO_RATE declarations use future-only knots and an internal pinned anchor. The AAD
-tape is thread-local and each gradient evaluation uses a `TapeGuard_` to rewind its
-recording on normal and exceptional exit.
+tape is thread-local. On the tape path, `TapeGuard_` rewinds the recording
+on normal and exceptional exit.
 
 ### Discount-vs-forward routing, and the OIS post-2008 fallback
 
@@ -286,8 +284,7 @@ The `double` specialisation
 form — its `Write()` override emits the v1 layout, including an optional double
 base curve; every `Number_`-typed specialisation has a `Write()` that throws. The bumped path and any
 persistent result curve use the serializable `double` specialisation; the
-`Number_`-typed curve exists only for the duration of one `Gradient` sweep and is
-discarded with the analytic-Jacobian frame.
+`Number_`-typed curve is needed only while recording the residuals.
 
 ### PWC-forward and mapped log-DF evaluation
 
@@ -310,43 +307,33 @@ and active-base specializations exist only inside a tape frame.
 
 ### Shared definition, factory, and harvester
 
-Both single and joint calibration use `CurveDefinition_`, `CurveParameterLayout_`, and
-`BuildDiscountCurveT` to dispatch once among the four implemented representations.
+Single and joint calibration share `CurveDefinition_`, `CurveParameterLayout_`
+and the typed curve factory for all four implemented representations.
 Joint declarations are flattened in public declaration order and sliced according to the
 layout table above. Discount declarations are built first; forward declarations are then
 built with either an empty/passive base or the active discount curve selected by
 `targetCollateral_`.
 
-`HarvestCurveJacobian` owns the backend-neutral row loop. It clears the appropriate
-adjoints, seeds one residual, propagates to the recording start, harvests columns in flat
-solver order, and clears native leaves before the next row. Joint calibration always
-harvests full width because a residual can reach earlier declarations through routing or
-base composition. Single calibration also harvests full width: an instrument's nominal
-maturity is not a safe truncation boundary because payment lags and business-day
-adjustments can move curve reads beyond it.
+On the tape path,
+[`HarvestCurveJacobian`](../methodology/aad/curve-calibration.md#recording-contract-for-the-joint-path)
+reads all columns in solver order before clearing input adjoints. Shortening
+a scalar sweep or skipping propagation for a leaf preserves the full row.
+A joint residual can reach other declarations through routing or base
+composition. In single-curve calibration, payment lags and business-day
+adjustments can move curve reads beyond the instrument's nominal maturity.
 
 ### Why assembly is sparse-by-row
 
-The reverse sweep produces one row of $J$ at a time. AAD produces **exact
-structural zeros** at every parameter a residual does not touch by any routing
-path. Which cross-declaration entries are nonzero is determined entirely by the
-residual map's routing — a forward-declaration residual touches the OIS
-discount declaration's parameters through the discount leg (OIS fallback) or
-through base layering, and those entries are genuinely nonzero; parameters no
-residual reaches by any route are exactly zero. Storage is dense (in
-`XCurveJacobian_`, `dal-cpp/dal/curve/curvejacobian.hpp`, shared with the
-single-curve path), so the zeros are stored explicitly rather than compressed
-away; the structural sparsity is exploited only at assembly time, by sweeping
-each row independently. The dense storage is what the underdetermined solver's
-`MultiplyLeft` / `MultiplyRight` / `QForm` virtual interface reads; the row-wise
-AAD sweep is what guarantees the untouched entries are exactly zero and not
-numerical noise.
+Each seed identifies a row of $J$. Parameters that the residual cannot
+reach through any routing path have **exact structural zeros** in that row.
+For example, a forward residual can depend on the OIS discount curve through
+discounting or base layering. The dense [`XCurveJacobian_`](../../dal-cpp/dal/curve/curvejacobian.hpp)
+stores zeros explicitly and supplies the solver's `MultiplyLeft`,
+`MultiplyRight` and `QForm` operations.
 
-The pointers in `Tape::JointCurveBlock_<T_>` are non-owning `const
-DiscountCurve_<T_>*` (not `Handle_<...>`) because the curves they reference live
-on the `shared_ptr` storage of the analytic-Jacobian frame for the duration of
-the single sweep and are destroyed when that frame goes out of scope — wrapping
-them in `Handle_<...>` would imply shared ownership the frame does not need.
+`Tape::JointCurveBlock_<T_>` holds non-owning pointers to curves owned by
+`TypedCurveBlockStorage_` during residual evaluation. The reverse sweep
+uses the recorded graph.
 
 The joint smoother is **block-diagonal**: `BuildJointSmoothing` assembles a
 single tridiagonal weight matrix over the stacked parameter vector, but each
@@ -789,13 +776,10 @@ If a result exceeds the current threshold before that review, it fails.
 
 ## Timing: BUMPED vs ANALYTIC
 
-The example also times `CurveJacobianMode_::{BUMPED,ANALYTIC}` calibrations on
-the same EXACT solve. Both modes run the identical Newton solve; the only
-difference is how a refreshed forward Jacobian is obtained — finite-difference
-residual evaluations for each of $n$ parameter columns for `BUMPED`, versus one
-recording and one AAD reverse sweep per residual row for
-`ANALYTIC`. Each `CalibrateYieldCurve` call resets its own tape internally, so
-repeated calls are independent and safe to time.
+The example times complete `CalibrateYieldCurve` calls for the same EXACT
+problem. At each Jacobian refresh, `BUMPED` uses finite-difference residual
+evaluations for each of $n$ parameter columns. `ANALYTIC` uses one seed per
+residual and can batch rows.
 The bumped Jacobian reprices residuals at perturbed parameters; it does not run a
 complete calibration for each column. Both modes can use Broyden updates between
 Jacobian refreshes.
