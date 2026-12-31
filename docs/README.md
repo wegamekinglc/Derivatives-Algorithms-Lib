@@ -17,6 +17,7 @@ the dedicated Python and Excel chapters, examples use C++ by default.
 - [Python interface](python/README.md) — bindings, settings, examples, and package usage.
 - [Excel interface](excel/README.md) — worksheet functions, handles, and examples.
 - [Automatic adjoint differentiation](methodology/aad/README.md) — core recording, numerical operators and financial risk. See the [runnable examples](methodology/aad/examples.md).
+- [Counterparty credit risk and xVA](methodology/xva.md) — streaming GSR and multi-currency exposure, bilateral CSA, two-layer AAD risk, Bermudan AMC exposure, and funding/capital adjustments.
 - [Public C++ examples](../dal-public/README.md#examples) — script curve/GSR/XCCY calibration, phased MC and prepared baskets.
 - [Contributing](../CONTRIBUTING.md) — build, test, and review workflow.
 

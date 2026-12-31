@@ -804,3 +804,37 @@ build/Release-linux/dal-cpp/benchmarks/script_mc_perf/script_mc_perf --gsr-slv
 build/Release-linux/dal-cpp/benchmarks/script_mc_perf/script_mc_perf --gsr-slv-calibration
 build/Release-linux/dal-cpp/benchmarks/script_mc_perf/script_mc_perf --gsr-market-calibration
 ```
+
+## Enhanced GSR-SLV (Andersen QE-M and Per-Factor Leverage)
+
+For regimes with strong Feller-condition violations ($2\kappa < \eta^2$) or
+opposing cross-tenor skews at the same expiry,
+`dal-cpp/dal/model/gsrslvenhanced.hpp` provides `GSRSLVEnhancedModelData_`,
+`PriceGSRSLVEnhanced`, and `CalibrateGSRSLVEnhanced`:
+
+- **Variance discretization (`GSRSLVVarianceScheme_`)**:
+  `AndersenQE` implements the Andersen (2008) quadratic-exponential CIR
+  transition with exact first two conditional moments and Schur-complement
+  correlated rate increments ($R - \rho_v \rho_v^\top$ plus the exact CIR
+  Brownian integral), eliminating coarse-step Feller drift while preserving
+  `FullTruncationEuler` as an explicit comparison mode.
+- **Per-factor leverage (`GSRFactorLeverageData_`)**:
+  supports shared scalar leverage (`FromScalar`, degenerate with
+  `GSRLeverageData_`), per-factor surfaces indexed by the common short-rate
+  shift $L_i(t, H(t)^\top X)$ (decoupling opposing cross-tenor skews without
+  cross-factor correlation collisions), and per-factor surfaces indexed by each
+  factor's own coordinate $L_i(t, H_i(t) X_i)$ (allowing curve-shape twists at
+  zero short-rate shift to alter relative factor volatility).
+- **Pricing and calibration**:
+  `PriceGSRSLVEnhanced` applies an unbiased $C^\infty$ smooth delta control
+  variate across strikes; `CalibrateGSRSLVEnhanced` supports spatial/temporal
+  leverage smoothing (`smoothingWeight_`), prior regularization, staged
+  leverage-first warm starts (`staged_`), and independent-seed half-step
+  numerical validation.
+
+Regression coverage lives in `dal-cpp/tests/model/test_gsr_slv_enhanced.cpp`
+(scalar degeneracy, Feller-violation drift reduction, opposing cross-tenor skew
+calibration, and own-coordinate curve-shape sensitivity) and
+`dal-cpp/tests/model/test_gsr_hjm_parity.cpp` (200-entry one- and two-factor
+GSR–HJM bond log-price covariance parity and 30 European swaption and delayed
+caplet reference checks).

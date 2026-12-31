@@ -23,6 +23,9 @@ C++ implementation. Model and curve-specific mathematics lives in the
   evaluator passes, and diagnostics.
 - [Core script calibration contracts](script_calibration_contract.md) — immutable
   contract data, typed bindings, quote/observation axes and persistence.
+- [Counterparty credit risk and xVA](xva.md) — streaming single- and
+  multi-currency exposure, bilateral CSA, incremental xVA, two-layer AAD risk,
+  Bermudan AMC exposure, and FVA/ColVA/MVA/KVA policies.
 
 ## Numerical Routines
 
