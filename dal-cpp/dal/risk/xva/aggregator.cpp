@@ -378,63 +378,61 @@ namespace Dal::Xva {
             }
         }
 
-        static void AccumulateNsPathObs(NsAccumulator_* acc,
+        struct PathScratch_ {
+            Vector_<> netMtm_, marginMtm_, settledCsa_, effCollRep_, portfolioPos_, discPos_, discNeg_, cvaObsW_, dvaObsW_;
+            explicit PathScratch_(size_t nObs)
+                : netMtm_(nObs, 0.0), marginMtm_(nObs, 0.0), settledCsa_(nObs, 0.0), effCollRep_(nObs, 0.0), portfolioPos_(nObs, 0.0),
+                  discPos_(nObs, 0.0), discNeg_(nObs, 0.0), cvaObsW_(nObs, 0.0), dvaObsW_(nObs, 0.0) {}
+        };
+
+        static void AccumulateNsPathObs(const ChunkContext_& ctx,
+                                        NsAccumulator_* acc,
                                         const Vector_<size_t>& indices,
                                         size_t p,
                                         size_t globalPath,
                                         size_t numObs,
                                         size_t tradeStride,
-                                        bool retainNs,
-                                        bool hasCva,
-                                        bool hasDva,
                                         const Vector_<>& mtmBuffer,
                                         const Vector_<>& discountFactors,
-                                        const Vector_<>& pathNetMtm,
-                                        const Vector_<>& effCollateralRep,
                                         const Vector_<>& activeCvaObsW,
                                         const Vector_<>& activeDvaObsW,
-                                        Vector_<>* pathPortfolioPos,
-                                        Vector_<>* pathDiscPos,
-                                        Vector_<>* pathDiscNeg,
+                                        PathScratch_* sc,
                                         double* pathNsCva,
                                         double* pathNsDva) {
             for (size_t o = 0; o < numObs; ++o) {
                 const double df = discountFactors[p * numObs + o];
-                const double effColl = effCollateralRep[o];
-                const double netExp = pathNetMtm[o] - effColl;
-                if (retainNs) {
-                    acc->retainedMtm_[globalPath * numObs + o] = pathNetMtm[o];
+                const double effColl = sc->effCollRep_[o];
+                const double netExp = sc->netMtm_[o] - effColl;
+                if (ctx.retainNs_) {
+                    acc->retainedMtm_[globalPath * numObs + o] = sc->netMtm_[o];
                     if (acc->hasCsa_)
                         acc->retainedCollateral_[globalPath * numObs + o] = effColl;
                 }
                 const double pos = std::max(netExp, 0.0);
                 const double neg = std::min(netExp, 0.0);
-                (*pathPortfolioPos)[o] += pos;
-                (*pathDiscPos)[o] = df * pos;
-                (*pathDiscNeg)[o] = df * neg;
+                sc->portfolioPos_[o] += pos;
+                sc->discPos_[o] = df * pos;
+                sc->discNeg_[o] = df * neg;
                 acc->sumEe_[o] += pos;
                 acc->sumEne_[o] += neg;
-                acc->sumDiscEe_[o] += (*pathDiscPos)[o];
-                acc->sumDiscEne_[o] += (*pathDiscNeg)[o];
+                acc->sumDiscEe_[o] += sc->discPos_[o];
+                acc->sumDiscEne_[o] += sc->discNeg_[o];
                 acc->sumCollateral_[o] += effColl;
                 acc->sumDiscCollateral_[o] += df * effColl;
                 acc->posExposureByObs_[o].push_back(pos);
 
-                const double cvaScale = (hasCva && pos > 0.0) ? activeCvaObsW[o] * df : 0.0;
-                const double dvaScale = (hasDva && neg < 0.0) ? activeDvaObsW[o] * df : 0.0;
+                const double cvaScale = (ctx.hasCva_ && pos > 0.0) ? activeCvaObsW[o] * df : 0.0;
+                const double dvaScale = (ctx.hasDva_ && neg < 0.0) ? activeDvaObsW[o] * df : 0.0;
                 *pathNsCva += cvaScale * pos;
                 *pathNsDva += dvaScale * neg;
                 AccumulateObsAllocation(indices, &mtmBuffer[(p * numObs + o) * tradeStride], cvaScale, dvaScale, effColl, acc);
             }
         }
 
-        static void UpdateNsPathCredit(bool active,
+        static void UpdateNsPathCredit(const ChunkContext_& ctx,
+                                       bool isCva,
                                        const Vector_<>& pathDiscExp,
                                        const Vector_<size_t>& co,
-                                       size_t nIntervals,
-                                       double rho,
-                                       bool usePathwise,
-                                       double lgd,
                                        const Vector_<>& probs,
                                        size_t p,
                                        const Vector_<>& staticW,
@@ -444,9 +442,12 @@ namespace Dal::Xva {
                                        RunningStats_* stats,
                                        double* totalPathVal,
                                        Vector_<Vector_<double>>* outPathNs) {
+            const bool active = isCva ? ctx.hasCva_ : ctx.hasDva_;
             if (!active)
                 return;
-            AccumulateCreditIntervals(pathDiscExp, co, nIntervals, rho, usePathwise, lgd, probs, p, staticW, sumPeriod);
+            const bool usePathwise = isCva ? ctx.usePathwiseCva_ : ctx.usePathwiseDva_;
+            const double lgd = isCva ? ctx.cvaLgd_ : ctx.dvaLgd_;
+            AccumulateCreditIntervals(pathDiscExp, co, ctx.nIntervals_, ctx.rho_, usePathwise, lgd, probs, p, staticW, sumPeriod);
             stats->Add(pathNsVal);
             *totalPathVal += pathNsVal;
             if (outPathNs != nullptr)
@@ -497,13 +498,6 @@ namespace Dal::Xva {
             return *pathBuf;
         }
 
-        struct PathScratch_ {
-            Vector_<> netMtm_, marginMtm_, settledCsa_, effCollRep_, portfolioPos_, discPos_, discNeg_, cvaObsW_, dvaObsW_;
-            explicit PathScratch_(size_t nObs)
-                : netMtm_(nObs, 0.0), marginMtm_(nObs, 0.0), settledCsa_(nObs, 0.0), effCollRep_(nObs, 0.0), portfolioPos_(nObs, 0.0),
-                  discPos_(nObs, 0.0), discNeg_(nObs, 0.0), cvaObsW_(nObs, 0.0), dvaObsW_(nObs, 0.0) {}
-        };
-
         static void ProcessSinglePath(StreamingXvaAggregator_* self,
                                       const ChunkContext_& ctx,
                                       size_t p,
@@ -536,13 +530,12 @@ namespace Dal::Xva {
                                          &sc->marginMtm_);
                 EvaluateNsEffectiveCollateral(acc, g, p, self->numObs_, csaFxRatesByNs, sc->marginMtm_, &sc->settledCsa_, &sc->effCollRep_);
                 double pathNsCva = 0.0, pathNsDva = 0.0;
-                AccumulateNsPathObs(&acc, indices, p, globalPath, self->numObs_, tradeStride, ctx.retainNs_, ctx.hasCva_, ctx.hasDva_, mtmBuffer,
-                                    discountFactors, sc->netMtm_, sc->effCollRep_, activeCvaW, activeDvaW, &sc->portfolioPos_, &sc->discPos_,
-                                    &sc->discNeg_, &pathNsCva, &pathNsDva);
-                UpdateNsPathCredit(ctx.hasCva_, sc->discPos_, co, ctx.nIntervals_, ctx.rho_, ctx.usePathwiseCva_, ctx.cvaLgd_, cvaProbs, p,
-                                   self->cvaIntervalWeights_, pathNsCva, g, &acc.sumCvaPeriod_, &acc.cvaStats_, &totalPathCva, outPathNsCva);
-                UpdateNsPathCredit(ctx.hasDva_, sc->discNeg_, co, ctx.nIntervals_, ctx.rho_, ctx.usePathwiseDva_, ctx.dvaLgd_, dvaProbs, p,
-                                   self->dvaIntervalWeights_, pathNsDva, g, &acc.sumDvaPeriod_, &acc.dvaStats_, &totalPathDva, outPathNsDva);
+                AccumulateNsPathObs(ctx, &acc, indices, p, globalPath, self->numObs_, tradeStride, mtmBuffer, discountFactors, activeCvaW, activeDvaW,
+                                    sc, &pathNsCva, &pathNsDva);
+                UpdateNsPathCredit(ctx, true, sc->discPos_, co, cvaProbs, p, self->cvaIntervalWeights_, pathNsCva, g, &acc.sumCvaPeriod_,
+                                   &acc.cvaStats_, &totalPathCva, outPathNsCva);
+                UpdateNsPathCredit(ctx, false, sc->discNeg_, co, dvaProbs, p, self->dvaIntervalWeights_, pathNsDva, g, &acc.sumDvaPeriod_,
+                                   &acc.dvaStats_, &totalPathDva, outPathNsDva);
             }
             for (size_t o = 0; o < self->numObs_; ++o)
                 self->portfolioPosExposureByObs_[o].push_back(sc->portfolioPos_[o]);

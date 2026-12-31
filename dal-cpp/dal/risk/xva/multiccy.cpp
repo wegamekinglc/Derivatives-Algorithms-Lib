@@ -1123,39 +1123,6 @@ namespace Dal::Xva {
             }
             return out;
         }
-        void BuildCurrencyStepDynamics(const AAD::GSR_<double>& kernel,
-                                       const Vector_<>& meanFrom,
-                                       size_t c,
-                                       size_t nf,
-                                       size_t globalRateOffset,
-                                       size_t globalFxIdx,
-                                       const Matrix_<>& jointCorr,
-                                       double from,
-                                       double to,
-                                       double dt,
-                                       double sqrtDt,
-                                       double fxVol,
-                                       Vector_<>* loadingOut,
-                                       Vector_<>* stateVolOut,
-                                       Vector_<>* halfLoadVolOut,
-                                       Vector_<>* quantoDriftOut,
-                                       double* rateDriftOut) {
-            *loadingOut = kernel.GaussianBondLoading(from, to);
-            const auto g = kernel.FactorVolatilities(from);
-            stateVolOut->Resize(nf);
-            halfLoadVolOut->Resize(nf);
-            *quantoDriftOut = Vector_<>(nf, 0.0);
-            for (size_t i = 0; i < nf; ++i) {
-                (*stateVolOut)[i] = g[i] * sqrtDt;
-                (*halfLoadVolOut)[i] = 0.5 * (*loadingOut)[i] * (*stateVolOut)[i];
-                if (c > 0)
-                    (*quantoDriftOut)[i] = -g[i] * jointCorr(static_cast<int>(globalRateOffset + i), static_cast<int>(globalFxIdx)) * fxVol * dt;
-            }
-            const double halfVar = Quadratic(*halfLoadVolOut, kernel.FactorCorrelations());
-            *rateDriftOut = kernel.InitialLogDiscount(from) - kernel.InitialLogDiscount(to) - Dot(*loadingOut, meanFrom) +
-                            0.5 * Quadratic(*loadingOut, kernel.GaussianVariance(from)) + (2.0 / 3.0) * halfVar;
-        }
-
         void CollectResettingDates(const Vector_<XccyResettingCouponSpec_>& coupons, const Date_& valDate, Vector_<Date_>* dates) {
             for (const auto& rc : coupons) {
                 if (rc.fxResetDate_ > valDate)
@@ -1190,6 +1157,29 @@ namespace Dal::Xva {
     } // namespace
 
     struct MultiCcyPathEngine_::Detail_ {
+        static void FillCurrencyStep(const MultiCcyPathEngine_& self, size_t c, double from, double to, double fxVol, Step_* step) {
+            const auto& kernel = self.kernels_[c];
+            const auto& meta = self.currencies_[c];
+            const auto meanFrom = self.DiscountedStateMean(c, from);
+            const size_t nf = meta.numFactors_;
+            step->loadings_[c] = kernel.GaussianBondLoading(from, to);
+            const auto g = kernel.FactorVolatilities(from);
+            step->stateVols_[c].Resize(nf);
+            step->halfLoadVols_[c].Resize(nf);
+            step->quantoDrifts_[c] = Vector_<>(nf, 0.0);
+            for (size_t i = 0; i < nf; ++i) {
+                step->stateVols_[c][i] = g[i] * step->sqrtDt_;
+                step->halfLoadVols_[c][i] = 0.5 * step->loadings_[c][i] * step->stateVols_[c][i];
+                if (c > 0) {
+                    const double corr = self.jointCorr_(static_cast<int>(meta.globalRateOffset_ + i), static_cast<int>(meta.globalFxIdx_));
+                    step->quantoDrifts_[c][i] = -g[i] * corr * fxVol * step->dt_;
+                }
+            }
+            const double halfVar = Quadratic(step->halfLoadVols_[c], kernel.FactorCorrelations());
+            step->rateDrifts_[c] = kernel.InitialLogDiscount(from) - kernel.InitialLogDiscount(to) - Dot(step->loadings_[c], meanFrom) +
+                                   0.5 * Quadratic(step->loadings_[c], kernel.GaussianVariance(from)) + (2.0 / 3.0) * halfVar;
+        }
+
         static Step_ BuildStep(const MultiCcyPathEngine_& self,
                                size_t k,
                                const Vector_<size_t>& offVec) {
@@ -1208,10 +1198,7 @@ namespace Dal::Xva {
                 step.fxVols_[m] =
                     LookupPiecewiseRight(self.currencies_[m + 1].fxVolKnotDates_, self.currencies_[m + 1].fxVolValues_, self.simDates_[k - 1]);
             for (size_t c = 0; c < nCcy; ++c)
-                BuildCurrencyStepDynamics(self.kernels_[c], self.DiscountedStateMean(c, from), c, self.currencies_[c].numFactors_,
-                                          self.currencies_[c].globalRateOffset_, self.currencies_[c].globalFxIdx_, self.jointCorr_, from, to, dt,
-                                          sqrtDt, c > 0 ? step.fxVols_[c - 1] : 0.0, &step.loadings_[c], &step.stateVols_[c],
-                                          &step.halfLoadVols_[c], &step.quantoDrifts_[c], &step.rateDrifts_[c]);
+                FillCurrencyStep(self, c, from, to, c > 0 ? step.fxVols_[c - 1] : 0.0, &step);
             step.bridgeLower_ = BuildBridgeLowerCholesky(step.halfLoadVols_, offVec, self.jointCorr_);
             return step;
         }
