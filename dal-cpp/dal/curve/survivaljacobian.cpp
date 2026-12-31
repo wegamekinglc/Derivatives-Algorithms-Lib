@@ -4,9 +4,13 @@
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 #include <dal/curve/survivaljacobian.hpp>
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/detail/tapejit.hpp>
+#include <dal/math/aad/engine.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/operators.hpp>
 #include <dal/utilities/exceptions.hpp>
 
@@ -127,6 +131,213 @@ namespace Dal {
             }
             return (low + high) * 0.5;
         }
+
+        AAD::Jit::LoopBody_ BuildDailyCdsLoopBody(double loss) {
+            // Invariants: [prob]; Carries: [survival, protection, accrued, scheduled]; StepParams: [defaultDf, accrual, scheduled].
+            AAD::Jit::Graph_ bg{5, 3};
+            const auto prob = bg.Input(0);
+            const auto surv = bg.Input(1);
+            const auto prot = bg.Input(2);
+            const auto accr = bg.Input(3);
+            const auto sched = bg.Input(4);
+            const auto defDf = bg.Input(5);
+            const auto dayAccr = bg.Input(6);
+            const auto daySched = bg.Input(7);
+
+            const auto mass = surv * prob;
+            const auto disc = mass * defDf;
+            const auto newSurv = surv - mass;
+            bg.AddOutput(newSurv.slot_);
+            bg.AddOutput((prot + disc * loss).slot_);
+            bg.AddOutput((accr + disc * dayAccr).slot_);
+            bg.AddOutput((sched + newSurv * daySched).slot_);
+
+            AAD::Jit::LoopBody_ lb;
+            lb.invariants_ = 1;
+            lb.carries_ = 4;
+            lb.stepParams_ = 3;
+            lb.stepNormals_ = 0;
+            lb.body_ = std::move(bg);
+            return lb;
+        }
+
+        std::vector<double> PackSegmentDayParams(const Vector_<Day_>& days, int first, int last) {
+            std::vector<double> params;
+            params.reserve(static_cast<size_t>(last - first) * 3U);
+            for (int d = first; d < last; ++d) {
+                params.push_back(days[d].defaultDf_);
+                params.push_back(days[d].accrual_);
+                params.push_back(days[d].scheduled_);
+            }
+            return params;
+        }
+
+        template <class PackT_>
+        bool ExtractCdsJacobianBatch(const AAD::Jit::Kernel_& kernel,
+                                     const std::vector<PackT_>& space,
+                                     size_t baseRow,
+                                     size_t count,
+                                     size_t m,
+                                     Matrix_<>* jLambda) {
+            for (size_t l = 0; l < count; ++l) {
+                const size_t row = baseRow + l;
+                for (size_t col = 0; col <= row && col < m; ++col) {
+                    const double d = space[kernel.primalPacks_ + col][l];
+                    if (!std::isfinite(d))
+                        return false;
+                    (*jLambda)(static_cast<int>(row), static_cast<int>(col)) = d;
+                }
+            }
+            return true;
+        }
+
+        template <class PackT_>
+        bool EvalCompiledCdsJacobianTyped(const AAD::Jit::Kernel_& kernel,
+                                          const Vector_<HazardPillar_>& hazards,
+                                          Matrix_<>* jLambda,
+                                          Vector_<>* annuities) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            const size_t m = hazards.size();
+            std::vector<PackT_> space(kernel.workspacePacks_);
+            for (size_t i = 0; i < m; ++i)
+                space[i].fill(hazards[i].hazard_);
+            kernel.Prepare(space.data());
+            kernel.Forward(space.data());
+            for (size_t i = 0; i < m; ++i) {
+                const double ann = space[kernel.outputs_[m + i]][0];
+                if (!std::isfinite(ann))
+                    return false;
+                (*annuities)[i] = ann;
+            }
+            kernel.ClearSeeds(space.data());
+            for (size_t baseRow = 0; baseRow < m; baseRow += LANES) {
+                const size_t count = std::min(LANES, m - baseRow);
+                for (size_t l = 0; l < count; ++l)
+                    space[kernel.outputSeeds_[baseRow + l]][l] = 1.0;
+                kernel.ClearAdjoints(space.data());
+                kernel.Reverse(space.data());
+                for (size_t l = 0; l < count; ++l)
+                    space[kernel.outputSeeds_[baseRow + l]].fill(0.0);
+                if (!ExtractCdsJacobianBatch(kernel, space, baseRow, count, m, jLambda))
+                    return false;
+            }
+            AAD::Jit::CountSweep(true);
+            AAD::Jit::RecordExecutionHit();
+            return true;
+        }
+
+        void RecordCdsSegmentsJit(const CdsSchedule_& schedule,
+                                  const Vector_<CdsQuote_>& quotes,
+                                  const Vector_<HazardPillar_>& hazards,
+                                  const Vector_<Day_>& days,
+                                  size_t loopBodyId,
+                                  const Vector_<AAD::Jit::RecordNumber_>& activeHazards,
+                                  AAD::Jit::RecordScope_* scope) {
+            using Rec_ = AAD::Jit::RecordNumber_;
+            const size_t m = quotes.size();
+            const double loss = 1.0 - schedule.recovery_;
+            std::vector<Rec_> carry{Rec_(1.0), Rec_(0.0), Rec_(0.0), Rec_(0.0)};
+            Legs_<double> primalLegs;
+            Vector_<Rec_> residuals;
+            Vector_<Rec_> annRecs;
+            residuals.reserve(m);
+            annRecs.reserve(m);
+
+            int segStart = 0;
+            for (size_t j = 0; j < m; ++j) {
+                const int segEnd = quotes[j].maturity_ - schedule.valuationDate_;
+                const Rec_ segStartSurv = carry[0];
+                const Rec_ prob = Rec_(1.0) - Dal::exp(-activeHazards[j] / 365.0);
+                primalLegs = Advance(primalLegs, days, segStart, segEnd, hazards[j].hazard_, loss);
+                const std::vector<double> outPrimals{primalLegs.survival_, primalLegs.protection_, primalLegs.accrued_, primalLegs.scheduled_};
+                carry = scope->RecordLoop(loopBodyId, static_cast<size_t>(segEnd - segStart), 0, {prob}, carry,
+                                          PackSegmentDayParams(days, segStart, segEnd), outPrimals);
+                carry[0] = segStartSurv * Dal::exp(-activeHazards[j] * ((segEnd - segStart) / 365.0));
+                const Rec_ annuity = carry[3] + carry[2];
+                residuals.push_back(carry[1] - Rec_(quotes[j].spread_) * annuity);
+                annRecs.push_back(annuity);
+                segStart = segEnd;
+            }
+            for (size_t i = 0; i < m; ++i)
+                scope->MarkOutput(residuals[i]);
+            for (size_t i = 0; i < m; ++i)
+                scope->MarkOutput(annRecs[i]);
+        }
+
+        bool TryComputeCdsJacobianJit(const CdsSchedule_& schedule,
+                                      const Vector_<CdsQuote_>& quotes,
+                                      const Vector_<HazardPillar_>& hazards,
+                                      const Vector_<Day_>& days,
+                                      Matrix_<>* jLambda,
+                                      Vector_<>* annuities) {
+            if (!AAD::Jit::Available() || AAD::CurrentEngine() != "JIT")
+                return false;
+            try {
+                AAD::Jit::RecordScope_ scope;
+                scope.ShareOperations();
+                const size_t loopBodyId = scope.AddLoopBody(BuildDailyCdsLoopBody(1.0 - schedule.recovery_));
+                Vector_<AAD::Jit::RecordNumber_> activeHazards;
+                activeHazards.reserve(quotes.size());
+                for (size_t j = 0; j < quotes.size(); ++j)
+                    activeHazards.push_back(scope.MarkInput(hazards[j].hazard_));
+                RecordCdsSegmentsJit(schedule, quotes, hazards, days, loopBodyId, activeHazards, &scope);
+                const AAD::Jit::Kernel_ kernel = scope.CompileWide();
+                return kernel.lanes_ == 8 ? EvalCompiledCdsJacobianTyped<AAD::Jit::Pack512_>(kernel, hazards, jLambda, annuities)
+                                          : EvalCompiledCdsJacobianTyped<AAD::Jit::Pack_>(kernel, hazards, jLambda, annuities);
+            } catch (...) {
+                return false;
+            }
+        }
+
+        void ComputeCdsJacobianTapeFallback(const CdsSchedule_& schedule,
+                                            const Vector_<CdsQuote_>& quotes,
+                                            const Vector_<HazardPillar_>& hazards,
+                                            const Vector_<Day_>& days,
+                                            Matrix_<>* jLambda,
+                                            Vector_<>* annuities) {
+            const size_t m = quotes.size();
+            const double loss = 1.0 - schedule.recovery_;
+            for (size_t i = 0; i < m; ++i) {
+                AAD::Clear(*AAD::Tape());
+                Vector_<AAD::Number_> activeHazards;
+                activeHazards.reserve(i + 1);
+                for (size_t j = 0; j <= i; ++j)
+                    activeHazards.emplace_back(hazards[j].hazard_);
+                AAD::PutOnTape(activeHazards.begin(), activeHazards.end());
+                AAD::NewRecording(*AAD::Tape());
+
+                Legs_<AAD::Number_> legs;
+                int segStart = 0;
+                for (size_t j = 0; j <= i; ++j) {
+                    const int segEnd = quotes[j].maturity_ - schedule.valuationDate_;
+                    legs = Advance(legs, days, segStart, segEnd, activeHazards[j], loss);
+                    segStart = segEnd;
+                }
+                const AAD::Number_ annuity = legs.Annuity();
+                const AAD::Number_ residual = legs.protection_ - quotes[i].spread_ * annuity;
+                (*annuities)[i] = AAD::Value(annuity);
+                AAD::Adjoint(residual) = 1.0;
+                AAD::PropagateToStart(*AAD::Tape());
+                for (size_t j = 0; j <= i; ++j)
+                    (*jLambda)(static_cast<int>(i), static_cast<int>(j)) = AAD::Adjoint(activeHazards[j]);
+            }
+        }
+
+        Matrix_<> SolveLowerTriangularInverseColumns(const Matrix_<>& jLambda, const Vector_<>& annuities) {
+            const size_t m = annuities.size();
+            Matrix_<> dHazardDSpread(static_cast<int>(m), static_cast<int>(m), 0.0);
+            for (size_t col = 0; col < m; ++col) {
+                for (size_t row = col; row < m; ++row) {
+                    double rhs = (row == col) ? annuities[row] : 0.0;
+                    for (size_t k = col; k < row; ++k)
+                        rhs -= jLambda(static_cast<int>(row), static_cast<int>(k)) * dHazardDSpread(static_cast<int>(k), static_cast<int>(col));
+                    const double diag = jLambda(static_cast<int>(row), static_cast<int>(row));
+                    REQUIRE(std::isfinite(diag) && std::abs(diag) > 1e-14, "SingularCdsJacobian: zero diagonal sensitivity in CDS bootstrap");
+                    dHazardDSpread(static_cast<int>(row), static_cast<int>(col)) = rhs / diag;
+                }
+            }
+            return dHazardDSpread;
+        }
     } // namespace
 
     CdsValue_ PriceCreditDefaultSwap(const CdsSchedule_& schedule,
@@ -192,52 +403,13 @@ namespace Dal {
         const auto hazards = BootstrapCdsHazards(schedule, quotes, discount);
         const auto days = Days(schedule, discount);
         const size_t m = quotes.size();
-        const double loss = 1.0 - schedule.recovery_;
-
-        // Compute lower-triangular J_lambda(i, j) = dF_i / d(hazard_j) via exact AAD, where
-        // F_i(lambda) = Protection_i(lambda) - spread_i * Annuity_i(lambda) = 0,
-        // and dF_i / d(spread_k) = -Annuity_i * delta_{ik}.
         Matrix_<> jLambda(static_cast<int>(m), static_cast<int>(m), 0.0);
         Vector_<> annuities(m, 0.0);
 
-        for (size_t i = 0; i < m; ++i) {
-            AAD::Clear(*AAD::Tape());
-            Vector_<AAD::Number_> activeHazards;
-            activeHazards.reserve(i + 1);
-            for (size_t j = 0; j <= i; ++j)
-                activeHazards.emplace_back(hazards[j].hazard_);
-            AAD::PutOnTape(activeHazards.begin(), activeHazards.end());
-            AAD::NewRecording(*AAD::Tape());
+        const bool usedJit = TryComputeCdsJacobianJit(schedule, quotes, hazards, days, &jLambda, &annuities);
+        if (!usedJit)
+            ComputeCdsJacobianTapeFallback(schedule, quotes, hazards, days, &jLambda, &annuities);
 
-            Legs_<AAD::Number_> legs;
-            int segStart = 0;
-            for (size_t j = 0; j <= i; ++j) {
-                const int segEnd = quotes[j].maturity_ - schedule.valuationDate_;
-                legs = Advance(legs, days, segStart, segEnd, activeHazards[j], loss);
-                segStart = segEnd;
-            }
-            const AAD::Number_ annuity = legs.Annuity();
-            const AAD::Number_ residual = legs.protection_ - quotes[i].spread_ * annuity;
-            annuities[i] = AAD::Value(annuity);
-
-            AAD::Adjoint(residual) = 1.0;
-            AAD::PropagateToStart(*AAD::Tape());
-            for (size_t j = 0; j <= i; ++j)
-                jLambda(static_cast<int>(i), static_cast<int>(j)) = AAD::Adjoint(activeHazards[j]);
-        }
-
-        // Solve J_lambda * (dHazard / dSpread) = diag(annuities) by lower-triangular forward substitution.
-        Matrix_<> dHazardDSpread(static_cast<int>(m), static_cast<int>(m), 0.0);
-        for (size_t col = 0; col < m; ++col) {
-            for (size_t row = col; row < m; ++row) {
-                double rhs = (row == col) ? annuities[row] : 0.0;
-                for (size_t k = col; k < row; ++k)
-                    rhs -= jLambda(static_cast<int>(row), static_cast<int>(k)) * dHazardDSpread(static_cast<int>(k), static_cast<int>(col));
-                const double diag = jLambda(static_cast<int>(row), static_cast<int>(row));
-                REQUIRE(std::isfinite(diag) && std::abs(diag) > 1e-14, "SingularCdsJacobian: zero diagonal sensitivity in CDS bootstrap");
-                dHazardDSpread(static_cast<int>(row), static_cast<int>(col)) = rhs / diag;
-            }
-        }
-        return {hazards, std::move(dHazardDSpread)};
+        return {hazards, SolveLowerTriangularInverseColumns(jLambda, annuities), usedJit};
     }
 } // namespace Dal

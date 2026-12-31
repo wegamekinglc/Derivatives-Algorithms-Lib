@@ -69,6 +69,7 @@ namespace Dal {
         Vector_<> standardErrors_;
         // Discounted zero-coupon bond martingale error |E[1/N(T)] - P(0, T)| at the latest option expiry.
         double numeraireMartingaleError_ = 0.0;
+        bool usedCompiledJit_ = false;
     };
 
     struct GSRSLVEnhancedCalibrationSettings_ {
@@ -83,6 +84,7 @@ namespace Dal {
         double smoothingWeight_ = 0.0;
         double priorWeight_ = 0.0;
         bool staged_ = true;
+        bool useJitAadJacobian_ = true;
     };
 
     struct GSRSLVEnhancedCalibrationResult_ {
@@ -104,6 +106,7 @@ namespace Dal {
         double maxNumericalErrorBp_ = 0.0;
         bool converged_ = false;
         bool numericalValidationPassed_ = false;
+        bool usedCompiledJit_ = false;
         int iterations_ = 0;
         int evaluations_ = 0;
         int jacobianRank_ = 0;

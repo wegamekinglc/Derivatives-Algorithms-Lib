@@ -43,6 +43,41 @@ namespace Dal {
                             String_("MarginalSurvivalMismatch: ") + label + " pathwise default probabilities do not match target survival curve");
                 }
             }
+            double MeanNextSurvival(const Vector_<double>& surv, const Vector_<double>& rawScale, double dt, double c) {
+                double sum = 0.0;
+                for (size_t p = 0; p < surv.size(); ++p)
+                    sum += surv[p] * std::exp(-c * rawScale[p] * dt);
+                return sum / static_cast<double>(surv.size());
+            }
+
+            double SolveWwrMultiplier(const Vector_<double>& surv, const Vector_<double>& rawScale, double dt, double targetSNext) {
+                const double sCurrMean = MeanNextSurvival(surv, rawScale, dt, 0.0);
+                if (targetSNext >= sCurrMean - 1e-15 || dt <= 0.0)
+                    return 0.0;
+                double lo = 0.0;
+                double hi = std::max(1e-4, -std::log(std::max(targetSNext / sCurrMean, 1e-12)) / dt);
+                while (MeanNextSurvival(surv, rawScale, dt, hi) > targetSNext && hi < 1e6)
+                    hi *= 2.0;
+                for (int iter = 0; iter < 80; ++iter) {
+                    const double mid = 0.5 * (lo + hi);
+                    if (MeanNextSurvival(surv, rawScale, dt, mid) > targetSNext)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                return 0.5 * (lo + hi);
+            }
+
+            void FillFactorScales(const GsrPathChunk_& chunk, size_t simIdx, const Vector_<>& beta, Vector_<double>* rawScale) {
+                const size_t nFactors = beta.size();
+                for (size_t p = 0; p < chunk.pathCount_; ++p) {
+                    const double* state = chunk.State(p, simIdx);
+                    double dot = 0.0;
+                    for (size_t f = 0; f < nFactors; ++f)
+                        dot += beta[f] * state[f];
+                    (*rawScale)[p] = std::exp(std::clamp(dot, -20.0, 20.0));
+                }
+            }
         } // namespace
 
         void PathwiseCreditWeights_::Validate(size_t numPaths, size_t numIntervals) const {
@@ -71,9 +106,8 @@ namespace Dal {
                                                      const SurvivalCurve_& targetSurvival,
                                                      const Vector_<>& factorLoadingsBeta) {
             const size_t nPaths = chunk.pathCount_;
-            const size_t nFactors = engine.NumFactors();
             REQUIRE(defaultGrid.size() >= 2, "InvalidWwrInput: defaultGrid must contain at least 2 dates");
-            REQUIRE(factorLoadingsBeta.size() == nFactors, "InvalidWwrInput: beta size must match GSR factor count");
+            REQUIRE(factorLoadingsBeta.size() == engine.NumFactors(), "InvalidWwrInput: beta size must match GSR factor count");
             const size_t nIntervals = defaultGrid.size() - 1;
             Vector_<> out(nPaths * nIntervals, 0.0);
             if (nPaths == 0)
@@ -81,45 +115,11 @@ namespace Dal {
 
             Vector_<double> surv(nPaths, 1.0);
             Vector_<double> rawScale(nPaths, 1.0);
-
             for (size_t k = 0; k < nIntervals; ++k) {
                 const double dt = (defaultGrid[k + 1] - defaultGrid[k]) / DAYS_PER_YEAR;
                 const double targetSNext = targetSurvival.Survival(defaultGrid[k + 1]);
-                const size_t simIdx = engine.DateIndex(defaultGrid[k + 1]);
-
-                for (size_t p = 0; p < nPaths; ++p) {
-                    const double* state = chunk.State(p, simIdx);
-                    double dot = 0.0;
-                    for (size_t f = 0; f < nFactors; ++f)
-                        dot += factorLoadingsBeta[f] * state[f];
-                    rawScale[p] = std::exp(std::clamp(dot, -20.0, 20.0));
-                }
-
-                // Solve for positive multiplier c >= 0 such that mean_p(surv[p] * exp(-c * rawScale[p] * dt)) == targetSNext.
-                const auto meanSurvNext = [&](double c) {
-                    double sum = 0.0;
-                    for (size_t p = 0; p < nPaths; ++p)
-                        sum += surv[p] * std::exp(-c * rawScale[p] * dt);
-                    return sum / static_cast<double>(nPaths);
-                };
-
-                const double sCurrMean = meanSurvNext(0.0);
-                double c = 0.0;
-                if (targetSNext < sCurrMean - 1e-15 && dt > 0.0) {
-                    double lo = 0.0;
-                    double hi = std::max(1e-4, -std::log(std::max(targetSNext / sCurrMean, 1e-12)) / dt);
-                    while (meanSurvNext(hi) > targetSNext && hi < 1e6)
-                        hi *= 2.0;
-                    for (int iter = 0; iter < 80; ++iter) {
-                        const double mid = 0.5 * (lo + hi);
-                        if (meanSurvNext(mid) > targetSNext)
-                            lo = mid;
-                        else
-                            hi = mid;
-                    }
-                    c = 0.5 * (lo + hi);
-                }
-
+                FillFactorScales(chunk, engine.DateIndex(defaultGrid[k + 1]), factorLoadingsBeta, &rawScale);
+                const double c = SolveWwrMultiplier(surv, rawScale, dt, targetSNext);
                 for (size_t p = 0; p < nPaths; ++p) {
                     const double sNext = surv[p] * std::exp(-c * rawScale[p] * dt);
                     out[p * nIntervals + k] = std::max(0.0, surv[p] - sNext);

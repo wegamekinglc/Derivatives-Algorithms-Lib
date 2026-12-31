@@ -14,28 +14,169 @@ namespace Dal {
 
     namespace Xva {
         namespace {
+            double PartySurvival(const std::optional<CreditPartyInput_>& party, const Date_& d) {
+                return party.has_value() ? party->survivalCurve_.Survival(d) : 1.0;
+            }
+
             double StoppingSurvival(const XvaEvaluationConfig_& cfg, FundingStoppingRule_ rule, const Date_& d) {
-                switch (rule.Switch()) {
-                case FundingStoppingRule_::Value_::NoDefault:
+                if (rule == FundingStoppingRule_::Value_::NoDefault)
                     return 1.0;
-                case FundingStoppingRule_::Value_::CounterpartyDefault:
-                    return cfg.counterpartyCredit_.has_value() ? cfg.counterpartyCredit_->survivalCurve_.Survival(d) : 1.0;
-                case FundingStoppingRule_::Value_::OwnDefault:
-                    return cfg.ownCredit_.has_value() ? cfg.ownCredit_->survivalCurve_.Survival(d) : 1.0;
-                case FundingStoppingRule_::Value_::FirstToDefault: {
-                    const double sc = cfg.counterpartyCredit_.has_value() ? cfg.counterpartyCredit_->survivalCurve_.Survival(d) : 1.0;
-                    const double sb = cfg.ownCredit_.has_value() ? cfg.ownCredit_->survivalCurve_.Survival(d) : 1.0;
-                    return sc * sb;
-                }
-                case FundingStoppingRule_::Value_::_NOT_SET:
-                case FundingStoppingRule_::Value_::_N_VALUES:
-                    break;
-                }
+                if (rule == FundingStoppingRule_::Value_::CounterpartyDefault)
+                    return PartySurvival(cfg.counterpartyCredit_, d);
+                if (rule == FundingStoppingRule_::Value_::OwnDefault)
+                    return PartySurvival(cfg.ownCredit_, d);
+                if (rule == FundingStoppingRule_::Value_::FirstToDefault)
+                    return PartySurvival(cfg.counterpartyCredit_, d) * PartySurvival(cfg.ownCredit_, d);
                 THROW("InvalidFundingStoppingRule: stopping rule must be set");
             }
 
             double IntervalAverage(double leftVal, double rightVal, double rightWeight) {
                 return (1.0 - rightWeight) * leftVal + rightWeight * rightVal;
+            }
+
+            double MeanDfAt(const PortfolioXvaResult_& res, size_t obsIdx) {
+                return obsIdx < res.meanDiscountFactors_.size() ? res.meanDiscountFactors_[obsIdx] : 1.0;
+            }
+
+            void RequireNonNegativeFinite(double val, const char* msg) { REQUIRE(std::isfinite(val) && val >= 0.0, msg); }
+
+            void AccumulateFva(const PortfolioXvaResult_& creditResult,
+                               const XvaEvaluationConfig_& creditConfig,
+                               const FvaConfig_& fva,
+                               double costSign,
+                               FullXvaSummary_* summary) {
+                const auto& defGrid = creditConfig.clockGrid_.defaultGrid_;
+                const auto& co = creditConfig.clockGrid_.closeoutDateIndex_;
+                const size_t nIntervals = defGrid.size() - 1;
+                const double rho = creditConfig.integrationRightWeight_;
+                summary->fcaPeriodContributions_.Resize(nIntervals);
+                summary->fbaPeriodContributions_.Resize(nIntervals);
+                for (size_t k = 0; k < nIntervals; ++k) {
+                    const double dt = (defGrid[k + 1] - defGrid[k]) / DAYS_PER_YEAR;
+                    const double sAvg = 0.5 * (StoppingSurvival(creditConfig, fva.stoppingRule_, defGrid[k]) +
+                                               StoppingSurvival(creditConfig, fva.stoppingRule_, defGrid[k + 1]));
+                    const double discEe =
+                        IntervalAverage(creditResult.portfolioDiscountedEe_[co[k]], creditResult.portfolioDiscountedEe_[co[k + 1]], rho);
+                    const double discEne =
+                        IntervalAverage(creditResult.portfolioDiscountedEne_[co[k]], creditResult.portfolioDiscountedEne_[co[k + 1]], rho);
+                    const double fcaTerm = costSign * dt * fva.borrowingSpread_.Rate(defGrid[k + 1]) * sAvg * discEe;
+                    const double fbaTerm = (-costSign) * dt * fva.lendingSpread_.Rate(defGrid[k + 1]) * sAvg * (-discEne);
+                    summary->fcaPeriodContributions_[k] = fcaTerm;
+                    summary->fbaPeriodContributions_[k] = fbaTerm;
+                    summary->fca_ += fcaTerm;
+                    summary->fba_ += fbaTerm;
+                }
+                summary->fva_ = summary->fca_ + summary->fba_;
+            }
+
+            const SpreadCurve_* ResolveColvaSpreadCurve(const ColvaConfig_& colva, const String_& nsId) {
+                const auto it = colva.spreadByNettingSet_.find(nsId);
+                if (it != colva.spreadByNettingSet_.end())
+                    return &it->second;
+                return colva.defaultSpread_.rates_.empty() ? nullptr : &colva.defaultSpread_;
+            }
+
+            void AccumulateColva(const PortfolioXvaResult_& creditResult,
+                                 const XvaEvaluationConfig_& creditConfig,
+                                 const ColvaConfig_& colva,
+                                 double costSign,
+                                 FullXvaSummary_* summary) {
+                const auto& defGrid = creditConfig.clockGrid_.defaultGrid_;
+                const auto& co = creditConfig.clockGrid_.closeoutDateIndex_;
+                const size_t nObs = creditResult.observationDates_.size();
+                const size_t nIntervals = defGrid.size() - 1;
+                const double rho = creditConfig.integrationRightWeight_;
+                summary->colvaPeriodContributions_.Resize(nIntervals);
+                std::fill(summary->colvaPeriodContributions_.begin(), summary->colvaPeriodContributions_.end(), 0.0);
+                for (const auto& ns : creditResult.nettingSets_) {
+                    const SpreadCurve_* curvePtr =
+                        (ns.hasCsa_ && ns.discountedExpectedCollateralBalance_.size() == nObs) ? ResolveColvaSpreadCurve(colva, ns.nettingSetId_)
+                                                                                               : nullptr;
+                    if (curvePtr == nullptr || curvePtr->IsIdenticallyZero())
+                        continue;
+                    for (size_t k = 0; k < nIntervals; ++k) {
+                        const double dt = (defGrid[k + 1] - defGrid[k]) / DAYS_PER_YEAR;
+                        const double sAvg = 0.5 * (StoppingSurvival(creditConfig, colva.stoppingRule_, defGrid[k]) +
+                                                   StoppingSurvival(creditConfig, colva.stoppingRule_, defGrid[k + 1]));
+                        const double discColl = IntervalAverage(ns.discountedExpectedCollateralBalance_[co[k]],
+                                                                ns.discountedExpectedCollateralBalance_[co[k + 1]], rho);
+                        const double term = costSign * dt * curvePtr->Rate(defGrid[k + 1]) * sAvg * discColl;
+                        summary->colvaPeriodContributions_[k] += term;
+                        summary->colva_ += term;
+                    }
+                }
+            }
+
+            double ComputeObservationIm(const PortfolioXvaResult_& creditResult,
+                                        const MvaConfig_& mva,
+                                        size_t obsIdx,
+                                        double horizonDays,
+                                        double mporScale) {
+                if (mva.mode_ == MvaModelMode_::Value_::StaticScalarScale) {
+                    const double ref = mva.usePfeForStaticScale_ ? creditResult.portfolioPfe_[obsIdx] : creditResult.portfolioEe_[obsIdx];
+                    return std::max(mva.staticImFloor_, mva.imScaleFactor_ * ref);
+                }
+                const auto& obsDates = creditResult.observationDates_;
+                const double dv01 =
+                    !mva.sensitivityDv01Profile_.empty()
+                        ? std::abs(mva.sensitivityDv01Profile_[obsIdx])
+                        : std::abs(mva.initialDv01_) * std::max(0.0, static_cast<double>(obsDates.back() - obsDates[obsIdx]) / horizonDays);
+                return mva.simmRiskWeight_ * dv01 * mporScale;
+            }
+
+            void IntegrateProfileCost(const PortfolioXvaResult_& creditResult,
+                                      const XvaEvaluationConfig_& creditConfig,
+                                      const Vector_<>& profile,
+                                      const SpreadCurve_& spread,
+                                      FundingStoppingRule_ rule,
+                                      double costSign,
+                                      Vector_<>* periodContribs,
+                                      double* totalOut) {
+                const auto& defGrid = creditConfig.clockGrid_.defaultGrid_;
+                const auto& co = creditConfig.clockGrid_.closeoutDateIndex_;
+                const size_t nIntervals = defGrid.size() - 1;
+                const double rho = creditConfig.integrationRightWeight_;
+                periodContribs->Resize(nIntervals);
+                for (size_t k = 0; k < nIntervals; ++k) {
+                    const double dt = (defGrid[k + 1] - defGrid[k]) / DAYS_PER_YEAR;
+                    const double sAvg =
+                        0.5 * (StoppingSurvival(creditConfig, rule, defGrid[k]) + StoppingSurvival(creditConfig, rule, defGrid[k + 1]));
+                    const double discVal =
+                        IntervalAverage(MeanDfAt(creditResult, co[k]) * profile[co[k]], MeanDfAt(creditResult, co[k + 1]) * profile[co[k + 1]], rho);
+                    const double term = costSign * dt * spread.Rate(defGrid[k + 1]) * sAvg * discVal;
+                    (*periodContribs)[k] = term;
+                    *totalOut += term;
+                }
+            }
+
+            void AccumulateMva(const PortfolioXvaResult_& creditResult,
+                               const XvaEvaluationConfig_& creditConfig,
+                               const MvaConfig_& mva,
+                               double costSign,
+                               FullXvaSummary_* summary) {
+                const auto& obsDates = creditResult.observationDates_;
+                summary->imProfile_.Resize(obsDates.size());
+                const double horizonDays = std::max(1.0, static_cast<double>(obsDates.back() - obsDates.front()));
+                const double mporScale = std::sqrt(static_cast<double>(mva.mporDays_) / 10.0);
+                for (size_t o = 0; o < obsDates.size(); ++o)
+                    summary->imProfile_[o] = ComputeObservationIm(creditResult, mva, o, horizonDays, mporScale);
+                IntegrateProfileCost(creditResult, creditConfig, summary->imProfile_, mva.imFundingSpread_, mva.stoppingRule_, costSign,
+                                     &summary->mvaPeriodContributions_, &summary->mva_);
+            }
+
+            void AccumulateKva(const PortfolioXvaResult_& creditResult,
+                               const XvaEvaluationConfig_& creditConfig,
+                               const KvaConfig_& kva,
+                               double costSign,
+                               FullXvaSummary_* summary) {
+                const size_t nObs = creditResult.observationDates_.size();
+                summary->capitalProfile_.Resize(nObs);
+                const double mult = kva.capitalRatio_ * kva.alphaMultiplier_ * kva.rwaWeight_;
+                for (size_t o = 0; o < nObs; ++o)
+                    summary->capitalProfile_[o] = kva.mode_ == KvaCapitalMode_::Value_::CustomProfile ? std::max(0.0, kva.customCapitalProfile_[o])
+                                                                                                      : mult * creditResult.portfolioEe_[o];
+                IntegrateProfileCost(creditResult, creditConfig, summary->capitalProfile_, kva.hurdleRate_, kva.stoppingRule_, costSign,
+                                     &summary->kvaPeriodContributions_, &summary->kva_);
             }
         } // namespace
 
@@ -167,9 +308,9 @@ namespace Dal {
             REQUIRE(mode_ != KvaCapitalMode_::Value_::_NOT_SET, "InvalidKvaConfig: mode must be set");
             for (const double r : hurdleRate_.rates_)
                 REQUIRE(r >= 0.0, "InvalidKvaConfig: hurdleRate must be non-negative");
-            REQUIRE(std::isfinite(capitalRatio_) && capitalRatio_ >= 0.0 && std::isfinite(alphaMultiplier_) && alphaMultiplier_ >= 0.0 &&
-                        std::isfinite(rwaWeight_) && rwaWeight_ >= 0.0,
-                    "InvalidKvaConfig: capital multipliers must be finite and non-negative");
+            RequireNonNegativeFinite(capitalRatio_, "InvalidKvaConfig: capital multipliers must be finite and non-negative");
+            RequireNonNegativeFinite(alphaMultiplier_, "InvalidKvaConfig: capital multipliers must be finite and non-negative");
+            RequireNonNegativeFinite(rwaWeight_, "InvalidKvaConfig: capital multipliers must be finite and non-negative");
             if (mode_ == KvaCapitalMode_::Value_::CustomProfile)
                 REQUIRE(customCapitalProfile_.size() == numObs, "InvalidKvaConfig: customCapitalProfile length must match observationDates");
         }
@@ -183,151 +324,29 @@ namespace Dal {
                     "InvalidFundingCapitalInput: observationDates mismatch between creditResult and creditConfig");
             REQUIRE(std::isfinite(baseRiskFreePv), "InvalidFundingCapitalInput: baseRiskFreePv must be finite");
 
-            const auto& obsDates = creditResult.observationDates_;
-            const size_t nObs = obsDates.size();
-            const auto& defGrid = creditConfig.clockGrid_.defaultGrid_;
-            const auto& co = creditConfig.clockGrid_.closeoutDateIndex_;
-            const size_t nIntervals = defGrid.size() > 1 ? defGrid.size() - 1 : 0;
-            const double rho = creditConfig.integrationRightWeight_;
-
+            const size_t nObs = creditResult.observationDates_.size();
             fcConfig.fva_.Validate();
             fcConfig.colva_.Validate();
             fcConfig.mva_.Validate(nObs);
             fcConfig.kva_.Validate(nObs);
-
-            const double costSign = creditResult.signConvention_ == XvaSignConvention_::Value_::ValueImpact ? -1.0 : 1.0;
 
             FullXvaSummary_ summary;
             summary.signConvention_ = creditResult.signConvention_;
             summary.baseRiskFreePv_ = baseRiskFreePv;
             summary.cva_ = creditResult.totalCva_;
             summary.dva_ = creditResult.totalDva_;
-
-            if (nIntervals == 0)
+            if (creditConfig.clockGrid_.defaultGrid_.size() <= 1)
                 return summary;
 
-            // Mean discount factors fallback to 1.0 if creditResult came from an older synthetic struct without them.
-            const auto dfAt = [&](size_t obsIdx) {
-                return obsIdx < creditResult.meanDiscountFactors_.size() ? creditResult.meanDiscountFactors_[obsIdx] : 1.0;
-            };
-
-            // 1. FVA (FCA + FBA) over uncollateralized discounted exposure.
-            if (fcConfig.fva_.enabled_) {
-                summary.fcaPeriodContributions_.Resize(nIntervals);
-                summary.fbaPeriodContributions_.Resize(nIntervals);
-                for (size_t k = 0; k < nIntervals; ++k) {
-                    const Date_ t0 = defGrid[k];
-                    const Date_ t1 = defGrid[k + 1];
-                    const double dt = (t1 - t0) / DAYS_PER_YEAR;
-                    const double sAvg = 0.5 * (StoppingSurvival(creditConfig, fcConfig.fva_.stoppingRule_, t0) +
-                                               StoppingSurvival(creditConfig, fcConfig.fva_.stoppingRule_, t1));
-                    const double discEe = IntervalAverage(creditResult.portfolioDiscountedEe_[co[k]],
-                                                          creditResult.portfolioDiscountedEe_[co[k + 1]], rho);
-                    const double discEne = IntervalAverage(creditResult.portfolioDiscountedEne_[co[k]],
-                                                           creditResult.portfolioDiscountedEne_[co[k + 1]], rho);
-                    const double fcaTerm = costSign * dt * fcConfig.fva_.borrowingSpread_.Rate(t1) * sAvg * discEe;
-                    // discEne <= 0, so (-discEne) >= 0 is funding benefit; benefit sign is (-costSign).
-                    const double fbaTerm = (-costSign) * dt * fcConfig.fva_.lendingSpread_.Rate(t1) * sAvg * (-discEne);
-                    summary.fcaPeriodContributions_[k] = fcaTerm;
-                    summary.fbaPeriodContributions_[k] = fbaTerm;
-                    summary.fca_ += fcaTerm;
-                    summary.fba_ += fbaTerm;
-                }
-                summary.fva_ = summary.fca_ + summary.fba_;
-            }
-
-            // 2. ColVA over CSA netting sets' discounted collateral balances.
-            if (fcConfig.colva_.enabled_) {
-                summary.colvaPeriodContributions_.Resize(nIntervals);
-                std::fill(summary.colvaPeriodContributions_.begin(), summary.colvaPeriodContributions_.end(), 0.0);
-                for (const auto& ns : creditResult.nettingSets_) {
-                    if (!ns.hasCsa_ || ns.discountedExpectedCollateralBalance_.size() != nObs)
-                        continue;
-                    const SpreadCurve_* curvePtr = nullptr;
-                    const auto it = fcConfig.colva_.spreadByNettingSet_.find(ns.nettingSetId_);
-                    if (it != fcConfig.colva_.spreadByNettingSet_.end())
-                        curvePtr = &it->second;
-                    else if (!fcConfig.colva_.defaultSpread_.rates_.empty())
-                        curvePtr = &fcConfig.colva_.defaultSpread_;
-                    if (curvePtr == nullptr || curvePtr->IsIdenticallyZero())
-                        continue;
-
-                    for (size_t k = 0; k < nIntervals; ++k) {
-                        const Date_ t0 = defGrid[k];
-                        const Date_ t1 = defGrid[k + 1];
-                        const double dt = (t1 - t0) / DAYS_PER_YEAR;
-                        const double sAvg = 0.5 * (StoppingSurvival(creditConfig, fcConfig.colva_.stoppingRule_, t0) +
-                                                   StoppingSurvival(creditConfig, fcConfig.colva_.stoppingRule_, t1));
-                        const double discColl = IntervalAverage(ns.discountedExpectedCollateralBalance_[co[k]],
-                                                                ns.discountedExpectedCollateralBalance_[co[k + 1]], rho);
-                        const double term = costSign * dt * curvePtr->Rate(t1) * sAvg * discColl;
-                        summary.colvaPeriodContributions_[k] += term;
-                        summary.colva_ += term;
-                    }
-                }
-            }
-
-            // 3. MVA over segregated Initial Margin profile.
-            if (fcConfig.mva_.enabled_) {
-                summary.imProfile_.Resize(nObs);
-                const double horizonDays = std::max(1.0, static_cast<double>(obsDates.back() - obsDates.front()));
-                const double mporScale = std::sqrt(static_cast<double>(fcConfig.mva_.mporDays_) / 10.0);
-                for (size_t o = 0; o < nObs; ++o) {
-                    if (fcConfig.mva_.mode_ == MvaModelMode_::Value_::StaticScalarScale) {
-                        const double ref = fcConfig.mva_.usePfeForStaticScale_ ? creditResult.portfolioPfe_[o] : creditResult.portfolioEe_[o];
-                        summary.imProfile_[o] = std::max(fcConfig.mva_.staticImFloor_, fcConfig.mva_.imScaleFactor_ * ref);
-                    } else {
-                        double dv01 = 0.0;
-                        if (!fcConfig.mva_.sensitivityDv01Profile_.empty()) {
-                            dv01 = std::abs(fcConfig.mva_.sensitivityDv01Profile_[o]);
-                        } else {
-                            const double remFrac = std::max(0.0, static_cast<double>(obsDates.back() - obsDates[o]) / horizonDays);
-                            dv01 = std::abs(fcConfig.mva_.initialDv01_) * remFrac;
-                        }
-                        summary.imProfile_[o] = fcConfig.mva_.simmRiskWeight_ * dv01 * mporScale;
-                    }
-                }
-                summary.mvaPeriodContributions_.Resize(nIntervals);
-                for (size_t k = 0; k < nIntervals; ++k) {
-                    const Date_ t0 = defGrid[k];
-                    const Date_ t1 = defGrid[k + 1];
-                    const double dt = (t1 - t0) / DAYS_PER_YEAR;
-                    const double sAvg = 0.5 * (StoppingSurvival(creditConfig, fcConfig.mva_.stoppingRule_, t0) +
-                                               StoppingSurvival(creditConfig, fcConfig.mva_.stoppingRule_, t1));
-                    const double discIm = IntervalAverage(dfAt(co[k]) * summary.imProfile_[co[k]],
-                                                          dfAt(co[k + 1]) * summary.imProfile_[co[k + 1]], rho);
-                    const double term = costSign * dt * fcConfig.mva_.imFundingSpread_.Rate(t1) * sAvg * discIm;
-                    summary.mvaPeriodContributions_[k] = term;
-                    summary.mva_ += term;
-                }
-            }
-
-            // 4. KVA over regulatory / economic capital trajectory.
-            if (fcConfig.kva_.enabled_) {
-                summary.capitalProfile_.Resize(nObs);
-                for (size_t o = 0; o < nObs; ++o) {
-                    if (fcConfig.kva_.mode_ == KvaCapitalMode_::Value_::CustomProfile) {
-                        summary.capitalProfile_[o] = std::max(0.0, fcConfig.kva_.customCapitalProfile_[o]);
-                    } else {
-                        summary.capitalProfile_[o] =
-                            fcConfig.kva_.capitalRatio_ * fcConfig.kva_.alphaMultiplier_ * fcConfig.kva_.rwaWeight_ * creditResult.portfolioEe_[o];
-                    }
-                }
-                summary.kvaPeriodContributions_.Resize(nIntervals);
-                for (size_t k = 0; k < nIntervals; ++k) {
-                    const Date_ t0 = defGrid[k];
-                    const Date_ t1 = defGrid[k + 1];
-                    const double dt = (t1 - t0) / DAYS_PER_YEAR;
-                    const double sAvg = 0.5 * (StoppingSurvival(creditConfig, fcConfig.kva_.stoppingRule_, t0) +
-                                               StoppingSurvival(creditConfig, fcConfig.kva_.stoppingRule_, t1));
-                    const double discK = IntervalAverage(dfAt(co[k]) * summary.capitalProfile_[co[k]],
-                                                         dfAt(co[k + 1]) * summary.capitalProfile_[co[k + 1]], rho);
-                    const double term = costSign * dt * fcConfig.kva_.hurdleRate_.Rate(t1) * sAvg * discK;
-                    summary.kvaPeriodContributions_[k] = term;
-                    summary.kva_ += term;
-                }
-            }
-
+            const double costSign = creditResult.signConvention_ == XvaSignConvention_::Value_::ValueImpact ? -1.0 : 1.0;
+            if (fcConfig.fva_.enabled_)
+                AccumulateFva(creditResult, creditConfig, fcConfig.fva_, costSign, &summary);
+            if (fcConfig.colva_.enabled_)
+                AccumulateColva(creditResult, creditConfig, fcConfig.colva_, costSign, &summary);
+            if (fcConfig.mva_.enabled_)
+                AccumulateMva(creditResult, creditConfig, fcConfig.mva_, costSign, &summary);
+            if (fcConfig.kva_.enabled_)
+                AccumulateKva(creditResult, creditConfig, fcConfig.kva_, costSign, &summary);
             return summary;
         }
     } // namespace Xva

@@ -61,6 +61,157 @@ namespace Dal {
                     return NewDigitallyShiftedSobol(static_cast<int>(dim), absOffset, static_cast<std::uint64_t>(fxSeed), true, false);
                 THROW("InvalidCollateralFxSpec: unsupported rsg '" + settings.rsg_ + "'");
             }
+            bool ShouldWaiveInsideThreshold(double mtmInCsaCcy, const CsaTerms_& terms) {
+                const bool inside = mtmInCsaCcy > -terms.ownThreshold_ && mtmInCsaCcy < terms.counterpartyThreshold_;
+                return inside && terms.insideThresholdPolicy_ == InsideThresholdPolicy_::Value_::ZeroInsideThreshold;
+            }
+
+            void BumpMaxDate(const Date_& candidate, Date_* latest) {
+                if (candidate.IsValid() && (!latest->IsValid() || candidate > *latest))
+                    *latest = candidate;
+            }
+
+            void BumpTradeMaturity(const XvaTrade_& trade, Date_* latest) {
+                for (const auto& c : trade.fixedCoupons_)
+                    BumpMaxDate(c.paymentDate_, latest);
+                for (const auto& c : trade.floatCoupons_)
+                    BumpMaxDate(c.paymentDate_, latest);
+                for (const auto& c : trade.fras_)
+                    BumpMaxDate(c.paymentDate_, latest);
+                for (const auto& c : trade.oisCoupons_)
+                    BumpMaxDate(c.paymentDate_, latest);
+            }
+
+            bool IsPostMaturityCallDate(const Date_& obsDate, const std::optional<Date_>& finalMat, PaymentBoundary_ boundary) {
+                if (!finalMat.has_value() || !finalMat->IsValid())
+                    return false;
+                return boundary == PaymentBoundary_::Value_::PostPayment ? obsDate >= *finalMat : obsDate > *finalMat;
+            }
+
+            std::optional<size_t> LatestCallOnOrBefore(const Vector_<Date_>& obsDates, const Vector_<size_t>& callObsIndices, const Date_& lookup) {
+                std::optional<size_t> effective;
+                for (const size_t cIdx : callObsIndices) {
+                    if (obsDates[cIdx] <= lookup)
+                        effective = cIdx;
+                    else
+                        break;
+                }
+                return effective;
+            }
+
+            struct FxCorrelationDecomp_ {
+                Vector_<> factorWeights_;
+                double orthVolScale_ = 1.0;
+                bool hasCorr_ = false;
+            };
+
+            FxCorrelationDecomp_ DecomposeFxRateCorrelation(const GsrPathEngine_& engine, const CollateralFxSpec_& fxSpec) {
+                const size_t nFactors = engine.NumFactors();
+                FxCorrelationDecomp_ out{Vector_<>(nFactors, 0.0), 1.0, false};
+                if (fxSpec.rateCorrelations_.empty())
+                    return out;
+                REQUIRE(fxSpec.rateCorrelations_.size() == nFactors,
+                        "InvalidCollateralFxSpec: rateCorrelations size must match GSR factor count");
+                const Matrix_<> lower = AAD::CovarianceFactor(engine.FactorCorrelations());
+                Vector_<> u(nFactors, 0.0);
+                double uSqSum = 0.0;
+                for (size_t i = 0; i < nFactors; ++i) {
+                    double rhs = fxSpec.rateCorrelations_[i];
+                    for (size_t j = 0; j < i; ++j)
+                        rhs -= lower(static_cast<int>(i), static_cast<int>(j)) * u[j];
+                    const double diag = lower(static_cast<int>(i), static_cast<int>(i));
+                    if (diag > 1e-14)
+                        u[i] = rhs / diag;
+                    else
+                        REQUIRE(std::abs(rhs) <= 1e-12, "InvalidCollateralFxSpec: correlation inconsistent with singular rate correlation matrix");
+                    uSqSum += u[i] * u[i];
+                }
+                REQUIRE(uSqSum <= 1.0 + 1e-12, "InvalidCollateralFxSpec: joint rate-FX correlation matrix is not positive semi-definite");
+                for (size_t i = nFactors; i-- > 0;) {
+                    double rhs = u[i];
+                    for (size_t j = i + 1; j < nFactors; ++j)
+                        rhs -= lower(static_cast<int>(j), static_cast<int>(i)) * out.factorWeights_[j];
+                    const double diag = lower(static_cast<int>(i), static_cast<int>(i));
+                    out.factorWeights_[i] = diag > 1e-14 ? rhs / diag : 0.0;
+                }
+                out.orthVolScale_ = std::sqrt(std::max(0.0, 1.0 - uSqSum));
+                out.hasCorr_ = uSqSum > 0.0;
+                return out;
+            }
+
+            Vector_<Vector_<>> BuildStepFactorStds(const GsrPathEngine_& engine, const Vector_<>& simTimes, bool hasCorr) {
+                const size_t nSim = simTimes.size();
+                const size_t nFactors = engine.NumFactors();
+                Vector_<Vector_<>> out(nSim);
+                if (!hasCorr)
+                    return out;
+                for (size_t k = 1; k < nSim; ++k) {
+                    const auto vStep = engine.StateVariance(simTimes[k - 1], simTimes[k]);
+                    out[k].Resize(nFactors);
+                    for (size_t f = 0; f < nFactors; ++f)
+                        out[k][f] = std::sqrt(std::max(0.0, vStep(static_cast<int>(f), static_cast<int>(f))));
+                }
+                return out;
+            }
+
+            double ComputeStepFxShock(const GsrPathChunk_& chunk,
+                                      size_t p,
+                                      size_t k,
+                                      const FxCorrelationDecomp_& decomp,
+                                      const Vector_<Vector_<>>& stepFactorStd,
+                                      const Vector_<>& normals,
+                                      bool hasOrthShock) {
+                double zFx = hasOrthShock ? decomp.orthVolScale_ * normals[k - 1] : 0.0;
+                if (!decomp.hasCorr_)
+                    return zFx;
+                const double* prevState = chunk.State(p, k - 1);
+                const double* currState = chunk.State(p, k);
+                for (size_t f = 0; f < decomp.factorWeights_.size(); ++f)
+                    if (stepFactorStd[k][f] > 0.0)
+                        zFx += decomp.factorWeights_[f] * ((currState[f] - prevState[f]) / stepFactorStd[k][f]);
+                return zFx;
+            }
+            void FillEffectiveCallIndices(const Vector_<Date_>& obsDates,
+                                          const Vector_<size_t>& callObsIndices,
+                                          const Date_& valDate,
+                                          const CsaTerms_& terms,
+                                          Vector_<std::optional<size_t>>* effectiveOut) {
+                effectiveOut->Resize(obsDates.size());
+                for (size_t o = 0; o < obsDates.size(); ++o) {
+                    Date_ lookup = obsDates[o].AddDays(-terms.mporDays_);
+                    if (terms.clampEffectiveDateToValuation_ && lookup < valDate)
+                        lookup = valDate;
+                    (*effectiveOut)[o] = LatestCallOnOrBefore(obsDates, callObsIndices, lookup);
+                }
+            }
+
+            void SimulateOneFxPath(const GsrPathChunk_& chunk,
+                                   size_t p,
+                                   const Vector_<>& simTimes,
+                                   const Vector_<size_t>& obsSimIdx,
+                                   const CollateralFxSpec_& fxSpec,
+                                   const FxCorrelationDecomp_& decomp,
+                                   const Vector_<Vector_<>>& stepFactorStd,
+                                   const Vector_<>& normals,
+                                   bool hasOrthShock,
+                                   Vector_<>* pathFxSim,
+                                   Vector_<>* fxRatesOut) {
+                const double halfVolSq = 0.5 * fxSpec.volatility_ * fxSpec.volatility_;
+                double logS = std::log(fxSpec.spot_);
+                (*pathFxSim)[0] = fxSpec.spot_;
+                for (size_t k = 1; k < simTimes.size(); ++k) {
+                    const double dt = simTimes[k] - simTimes[k - 1];
+                    const double dLogNd = chunk.LogNumeraire(p, k) - chunk.LogNumeraire(p, k - 1);
+                    const double zFx = fxSpec.volatility_ > 0.0
+                                           ? ComputeStepFxShock(chunk, p, k, decomp, stepFactorStd, normals, hasOrthShock)
+                                           : 0.0;
+                    logS += dLogNd - (fxSpec.foreignFlatRate_ + halfVolSq) * dt + fxSpec.volatility_ * std::sqrt(dt) * zFx;
+                    (*pathFxSim)[k] = std::exp(logS);
+                }
+                const size_t nObs = obsSimIdx.size();
+                for (size_t o = 0; o < nObs; ++o)
+                    (*fxRatesOut)[p * nObs + o] = (*pathFxSim)[obsSimIdx[o]];
+            }
         } // namespace
 
         void CollateralFxSpec_::Validate() const {
@@ -116,39 +267,20 @@ namespace Dal {
             const double delta = target - previousBalanceInCsaCcy;
             if (delta == 0.0)
                 return previousBalanceInCsaCcy;
-
             if (isPostMaturityRelease && terms.waiveMtaOnMaturityRelease_)
                 return target;
-
-            const bool insideThresholds = mtmInCsaCcy > -terms.ownThreshold_ && mtmInCsaCcy < terms.counterpartyThreshold_;
-            const bool waiveInside =
-                insideThresholds && terms.insideThresholdPolicy_ == InsideThresholdPolicy_::Value_::ZeroInsideThreshold;
-
+            const bool waiveInside = ShouldWaiveInsideThreshold(mtmInCsaCcy, terms);
             const double mta = delta > 0.0 ? terms.counterpartyMta_ : terms.ownMta_;
             if (!waiveInside && std::abs(delta) < mta)
                 return previousBalanceInCsaCcy;
-
             const double transfer = waiveInside ? delta : ApplyRounding(delta, terms.roundingIncrement_, terms.roundingMode_);
             return previousBalanceInCsaCcy + transfer;
         }
 
         Date_ InferNettingSetFinalMaturity(const Vector_<XvaTrade_>& trades, const Vector_<size_t>& tradeIndices) {
             Date_ latest;
-            const auto bump = [&](const Date_& d) {
-                if (d.IsValid() && (!latest.IsValid() || d > latest))
-                    latest = d;
-            };
-            for (const size_t idx : tradeIndices) {
-                const auto& trade = trades[idx];
-                for (const auto& c : trade.fixedCoupons_)
-                    bump(c.paymentDate_);
-                for (const auto& c : trade.floatCoupons_)
-                    bump(c.paymentDate_);
-                for (const auto& c : trade.fras_)
-                    bump(c.paymentDate_);
-                for (const auto& c : trade.oisCoupons_)
-                    bump(c.paymentDate_);
-            }
+            for (const size_t idx : tradeIndices)
+                BumpTradeMaturity(trades[idx], &latest);
             return latest;
         }
 
@@ -161,7 +293,6 @@ namespace Dal {
             const auto& obsDates = clockGrid.observationDates_;
             const size_t nObs = obsDates.size();
             const Vector_<Date_>& callDates = clockGrid.marginCallDates_.empty() ? obsDates : clockGrid.marginCallDates_;
-
             const std::optional<Date_> finalMat = terms.finalMaturityDate_.has_value() ? terms.finalMaturityDate_ : inferredFinalMaturity;
 
             CsaScheduleMap_ map;
@@ -174,34 +305,12 @@ namespace Dal {
             for (size_t o = 0; o < nObs; ++o) {
                 const bool isCall = std::binary_search(callDates.begin(), callDates.end(), obsDates[o]);
                 map.isMarginCallObs_[o] = isCall;
-                bool postMat = false;
-                if (isCall && finalMat.has_value() && finalMat->IsValid()) {
-                    if (terms.marginCallBoundary_ == PaymentBoundary_::Value_::PostPayment)
-                        postMat = obsDates[o] >= *finalMat;
-                    else
-                        postMat = obsDates[o] > *finalMat;
-                }
-                map.isPostMaturityCall_[o] = postMat;
+                map.isPostMaturityCall_[o] = isCall && IsPostMaturityCallDate(obsDates[o], finalMat, terms.marginCallBoundary_);
                 if (isCall)
                     callObsIndices.push_back(o);
             }
 
-            const Date_ valDate = clockGrid.valuationDate_;
-            for (size_t o = 0; o < nObs; ++o) {
-                Date_ lookup = obsDates[o].AddDays(-terms.mporDays_);
-                if (terms.clampEffectiveDateToValuation_ && lookup < valDate)
-                    lookup = valDate;
-
-                // Latest margin call date <= lookup (strictly no interpolation across call dates).
-                std::optional<size_t> effective;
-                for (size_t cIdx : callObsIndices) {
-                    if (obsDates[cIdx] <= lookup)
-                        effective = cIdx;
-                    else
-                        break;
-                }
-                map.effectiveCallObsIndex_[o] = effective;
-            }
+            FillEffectiveCallIndices(obsDates, callObsIndices, clockGrid.valuationDate_, terms, &map.effectiveCallObsIndex_);
             return map;
         }
 
@@ -234,6 +343,20 @@ namespace Dal {
             }
         }
 
+        namespace {
+            std::unique_ptr<Random_> MaybeCreateFxGenerator(const GsrPathEngine_& engine,
+                                                            const CollateralFxSpec_& fxSpec,
+                                                            double orthVolScale,
+                                                            size_t nSteps,
+                                                            size_t pathOffset,
+                                                            Vector_<>* normals) {
+                if (nSteps == 0 || fxSpec.volatility_ <= 0.0 || orthVolScale <= 0.0)
+                    return nullptr;
+                normals->Resize(nSteps);
+                return CreateFxGenerator(engine.Settings(), fxSpec.seedOffset_, nSteps, pathOffset);
+            }
+        } // namespace
+
         void SimulateCollateralFxChunk(const GsrPathEngine_& engine,
                                        const GsrPathChunk_& chunk,
                                        const Vector_<Date_>& observationDates,
@@ -243,7 +366,6 @@ namespace Dal {
             REQUIRE(fxRatesOut != nullptr, "InvalidCollateralFxOutput: null fxRatesOut");
             const size_t nPaths = chunk.pathCount_;
             const size_t nObs = observationDates.size();
-            const size_t nFactors = engine.NumFactors();
             fxRatesOut->Resize(nPaths * nObs);
             if (nPaths == 0 || nObs == 0)
                 return;
@@ -252,94 +374,19 @@ namespace Dal {
             for (size_t o = 0; o < nObs; ++o)
                 obsSimIdx[o] = engine.DateIndex(observationDates[o]);
 
-            const auto& simDates = engine.SimDates();
             const auto& simTimes = engine.SimTimes();
-            const size_t nSim = simDates.size();
-
-            // Decompose FX Brownian shock into exact component correlated with domestic GSR factors + orthogonal shock:
-            // Solve L u = rho and L^T c = u so Cov(c^T w, w) = R c = rho and Var(c^T w) = ||u||^2 = rho^T R^{-1} rho <= 1.
-            Vector_<> fxFactorWeights(nFactors, 0.0);
-            double orthVolScale = 1.0;
-            bool hasCorr = false;
-            if (!fxSpec.rateCorrelations_.empty()) {
-                REQUIRE(fxSpec.rateCorrelations_.size() == nFactors,
-                        "InvalidCollateralFxSpec: rateCorrelations size must match GSR factor count");
-                const Matrix_<> lower = AAD::CovarianceFactor(engine.FactorCorrelations());
-                Vector_<> u(nFactors, 0.0);
-                double uSqSum = 0.0;
-                for (size_t i = 0; i < nFactors; ++i) {
-                    double rhs = fxSpec.rateCorrelations_[i];
-                    for (size_t j = 0; j < i; ++j)
-                        rhs -= lower(static_cast<int>(i), static_cast<int>(j)) * u[j];
-                    const double diag = lower(static_cast<int>(i), static_cast<int>(i));
-                    if (diag > 1e-14)
-                        u[i] = rhs / diag;
-                    else
-                        REQUIRE(std::abs(rhs) <= 1e-12, "InvalidCollateralFxSpec: correlation inconsistent with singular rate correlation matrix");
-                    uSqSum += u[i] * u[i];
-                }
-                REQUIRE(uSqSum <= 1.0 + 1e-12, "InvalidCollateralFxSpec: joint rate-FX correlation matrix is not positive semi-definite");
-                for (size_t i = nFactors; i-- > 0;) {
-                    double rhs = u[i];
-                    for (size_t j = i + 1; j < nFactors; ++j)
-                        rhs -= lower(static_cast<int>(j), static_cast<int>(i)) * fxFactorWeights[j];
-                    const double diag = lower(static_cast<int>(i), static_cast<int>(i));
-                    fxFactorWeights[i] = diag > 1e-14 ? rhs / diag : 0.0;
-                }
-                orthVolScale = std::sqrt(std::max(0.0, 1.0 - uSqSum));
-                hasCorr = uSqSum > 0.0;
-            }
-
+            const size_t nSim = simTimes.size();
+            const auto decomp = DecomposeFxRateCorrelation(engine, fxSpec);
+            const auto stepFactorStd = BuildStepFactorStds(engine, simTimes, decomp.hasCorr_);
             const size_t nSteps = nSim > 1 ? nSim - 1 : 0;
-            std::unique_ptr<Random_> gen;
             Vector_<> normals;
-            if (nSteps > 0 && fxSpec.volatility_ > 0.0 && orthVolScale > 0.0) {
-                gen = CreateFxGenerator(engine.Settings(), fxSpec.seedOffset_, nSteps, chunk.pathOffset_);
-                normals.Resize(nSteps);
-            }
+            auto gen = MaybeCreateFxGenerator(engine, fxSpec, decomp.orthVolScale_, nSteps, chunk.pathOffset_, &normals);
 
-            // Precompute per-step GSR factor standard deviations for extracting standardized rate increments when correlated.
-            Vector_<Vector_<>> stepFactorStd(nSim);
-            if (hasCorr) {
-                for (size_t k = 1; k < nSim; ++k) {
-                    const auto vStep = engine.StateVariance(simTimes[k - 1], simTimes[k]);
-                    stepFactorStd[k].Resize(nFactors);
-                    for (size_t f = 0; f < nFactors; ++f)
-                        stepFactorStd[k][f] = std::sqrt(std::max(0.0, vStep(static_cast<int>(f), static_cast<int>(f))));
-                }
-            }
-
-            const double logSpot0 = std::log(fxSpec.spot_);
-            const double halfVolSq = 0.5 * fxSpec.volatility_ * fxSpec.volatility_;
             Vector_<> pathFxSim(nSim);
-
             for (size_t p = 0; p < nPaths; ++p) {
                 if (gen)
                     gen->FillNormal(&normals);
-
-                double logS = logSpot0;
-                pathFxSim[0] = fxSpec.spot_;
-                for (size_t k = 1; k < nSim; ++k) {
-                    const double dt = simTimes[k] - simTimes[k - 1];
-                    const double dLogNd = chunk.LogNumeraire(p, k) - chunk.LogNumeraire(p, k - 1);
-                    double zFx = 0.0;
-                    if (fxSpec.volatility_ > 0.0) {
-                        if (hasCorr) {
-                            const double* prevState = chunk.State(p, k - 1);
-                            const double* currState = chunk.State(p, k);
-                            for (size_t f = 0; f < nFactors; ++f)
-                                if (stepFactorStd[k][f] > 0.0)
-                                    zFx += fxFactorWeights[f] * ((currState[f] - prevState[f]) / stepFactorStd[k][f]);
-                        }
-                        if (gen)
-                            zFx += orthVolScale * normals[k - 1];
-                    }
-                    logS += dLogNd - (fxSpec.foreignFlatRate_ + halfVolSq) * dt + fxSpec.volatility_ * std::sqrt(dt) * zFx;
-                    pathFxSim[k] = std::exp(logS);
-                }
-
-                for (size_t o = 0; o < nObs; ++o)
-                    (*fxRatesOut)[p * nObs + o] = pathFxSim[obsSimIdx[o]];
+                SimulateOneFxPath(chunk, p, simTimes, obsSimIdx, fxSpec, decomp, stepFactorStd, normals, gen != nullptr, &pathFxSim, fxRatesOut);
             }
         }
     } // namespace Xva

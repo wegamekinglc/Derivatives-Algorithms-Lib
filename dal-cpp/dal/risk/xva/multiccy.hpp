@@ -153,6 +153,7 @@ namespace Dal::Xva {
         ScenarioIdentity_ identity_;
 
         [[nodiscard]] Vector_<> DiscountedStateMean(size_t ccyIdx, double time) const;
+        struct Detail_;
 
     public:
         MultiCcyPathEngine_(const MultiCcyGsrFxModel_& model,

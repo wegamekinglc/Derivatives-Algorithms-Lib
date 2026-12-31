@@ -79,6 +79,145 @@ namespace Dal::Xva {
             return dates;
         }
 
+        struct TrainingSamples_ {
+            Vector_<Vector_<Vector_<>>> exStates_;
+            Vector_<Vector_<>> exLogN_;
+            Vector_<Vector_<>> exIntrinsic_;
+            Vector_<Vector_<Vector_<>>> obsStates_;
+            Vector_<Vector_<>> obsLogN_;
+        };
+
+        void AllocateObsSampleStorage(const Vector_<bool>& needObsState, size_t nFactors, size_t nTrain, TrainingSamples_* samples) {
+            const size_t nObs = needObsState.size();
+            samples->obsStates_.Resize(nObs);
+            samples->obsLogN_.Resize(nObs);
+            for (size_t o = 0; o < nObs; ++o) {
+                if (!needObsState[o])
+                    continue;
+                samples->obsStates_[o].Resize(nFactors);
+                for (size_t f = 0; f < nFactors; ++f)
+                    samples->obsStates_[o][f].Resize(nTrain);
+                samples->obsLogN_[o].Resize(nTrain);
+            }
+        }
+
+        void CopyTrainingChunkSamples(const GsrPathChunk_& chunk,
+                                      const Vector_<>& exMtmBuf,
+                                      const Vector_<size_t>& exSimIdx,
+                                      const Vector_<size_t>& obsSimIdx,
+                                      const Vector_<bool>& needObsState,
+                                      size_t offset,
+                                      size_t nFactors,
+                                      TrainingSamples_* samples) {
+            const size_t nEx = exSimIdx.size();
+            const size_t nObs = obsSimIdx.size();
+            for (size_t p = 0; p < chunk.pathCount_; ++p) {
+                const size_t gp = offset + p;
+                for (size_t j = 0; j < nEx; ++j) {
+                    const double* st = chunk.State(p, exSimIdx[j]);
+                    for (size_t f = 0; f < nFactors; ++f)
+                        samples->exStates_[j][f][gp] = st[f];
+                    samples->exLogN_[j][gp] = chunk.LogNumeraire(p, exSimIdx[j]);
+                    samples->exIntrinsic_[j][gp] = exMtmBuf[(p * nEx + j) * nEx + j];
+                }
+                for (size_t o = 0; o < nObs; ++o) {
+                    if (!needObsState[o])
+                        continue;
+                    const double* st = chunk.State(p, obsSimIdx[o]);
+                    for (size_t f = 0; f < nFactors; ++f)
+                        samples->obsStates_[o][f][gp] = st[f];
+                    samples->obsLogN_[o][gp] = chunk.LogNumeraire(p, obsSimIdx[o]);
+                }
+            }
+        }
+
+        void UpdateOptDiscForExerciseStep(const TrainingSamples_& samples,
+                                          size_t exIdx,
+                                          size_t nTrain,
+                                          size_t nFactors,
+                                          const Script::ExerciseRegression_& reg,
+                                          Vector_<>* optDisc) {
+            std::array<double, 3> stBuf{0.0, 0.0, 0.0};
+            for (size_t p = 0; p < nTrain; ++p) {
+                const double u = samples.exIntrinsic_[exIdx][p];
+                if (u <= 0.0)
+                    continue;
+                for (size_t f = 0; f < nFactors; ++f)
+                    stBuf[f] = samples.exStates_[exIdx][f][p];
+                const double cont = std::max(0.0, PredictStateRegression(reg, stBuf.data(), nFactors));
+                if (u > cont)
+                    (*optDisc)[p] = u * std::exp(-samples.exLogN_[exIdx][p]);
+            }
+        }
+
+        void RunBackwardExerciseInduction(const TrainingSamples_& samples,
+                                          size_t nEx,
+                                          size_t nTrain,
+                                          size_t nFactors,
+                                          int degree,
+                                          TrainedBermudanPolicy_* policy,
+                                          Vector_<Vector_<>>* optDiscFrom) {
+            *optDiscFrom = Vector_<Vector_<>>(nEx, Vector_<>(nTrain, 0.0));
+            Vector_<> optDisc(nTrain, 0.0);
+            const size_t last = nEx - 1;
+            for (size_t p = 0; p < nTrain; ++p)
+                optDisc[p] = std::max(0.0, samples.exIntrinsic_[last][p]) * std::exp(-samples.exLogN_[last][p]);
+            (*optDiscFrom)[last] = optDisc;
+
+            Vector_<> targets(nTrain, 0.0);
+            Vector_<char> included(nTrain, 0);
+            for (size_t j = nEx - 1; j-- > 0;) {
+                size_t nItm = 0;
+                for (size_t p = 0; p < nTrain; ++p) {
+                    targets[p] = std::exp(samples.exLogN_[j][p]) * optDisc[p];
+                    const bool itm = samples.exIntrinsic_[j][p] > 0.0;
+                    included[p] = itm ? 1 : 0;
+                    nItm += itm ? 1 : 0;
+                }
+                if (nItm < 20)
+                    std::fill(included.begin(), included.end(), 1);
+                policy->exerciseRegressions_[j] = FitStateRegression(samples.exStates_[j], targets, included, nFactors, degree);
+                UpdateOptDiscForExerciseStep(samples, j, nTrain, nFactors, policy->exerciseRegressions_[j], &optDisc);
+                (*optDiscFrom)[j] = optDisc;
+            }
+        }
+
+        size_t FirstExerciseAfter(const Vector_<Date_>& exerciseDates, const Date_& obsDate) {
+            size_t jNext = 0;
+            while (jNext < exerciseDates.size() && exerciseDates[jNext] <= obsDate)
+                ++jNext;
+            return jNext;
+        }
+
+        void FitObsValueRegressions(const TrainingSamples_& samples,
+                                    const Vector_<Vector_<>>& optDiscFrom,
+                                    const Vector_<Date_>& exerciseDates,
+                                    const Vector_<Date_>& obsDates,
+                                    const Date_& valDate,
+                                    size_t nTrain,
+                                    size_t nFactors,
+                                    int degree,
+                                    TrainedBermudanPolicy_* policy) {
+            Vector_<> targets(nTrain, 0.0);
+            Vector_<char> allIncluded(nTrain, 1);
+            for (size_t o = 0; o < obsDates.size(); ++o) {
+                const size_t jNext = FirstExerciseAfter(exerciseDates, obsDates[o]);
+                if (jNext >= exerciseDates.size())
+                    continue;
+                if (obsDates[o] == valDate) {
+                    double sum = 0.0;
+                    for (size_t p = 0; p < nTrain; ++p)
+                        sum += optDiscFrom[jNext][p];
+                    policy->constantObsValues_[o] = sum / static_cast<double>(nTrain);
+                    continue;
+                }
+                for (size_t p = 0; p < nTrain; ++p)
+                    targets[p] = std::exp(samples.obsLogN_[o][p]) * optDiscFrom[jNext][p];
+                policy->obsRegressions_[o] = FitStateRegression(samples.obsStates_[o], targets, allIncluded, nFactors, degree);
+                policy->hasObsRegression_[o] = true;
+            }
+        }
+
         template <class ModelDataT_>
         TrainedBermudanPolicy_ TrainBermudanPolicy(const ModelDataT_& model,
                                                    const BermudanSwaptionSpec_& spec,
@@ -87,50 +226,30 @@ namespace Dal::Xva {
             const auto& obsDates = config.clockGrid_.observationDates_;
             const size_t nEx = spec.exerciseDates_.size();
             const size_t nObs = obsDates.size();
+            const size_t nTrain = spec.trainingPaths_;
 
-            XvaSimulationSettings_ trainSim;
-            trainSim.nPaths_ = spec.trainingPaths_;
-            trainSim.chunkSize_ = std::min(spec.trainingPaths_, std::max<size_t>(config.simulation_.chunkSize_, 1024));
-            trainSim.pathOffset_ = 0;
-            trainSim.rsg_ = spec.trainingRsg_;
-            trainSim.seed_ = config.simulation_.seed_ + spec.trainingSeedOffset_;
-
-            const auto trainDates = CollectBermudanDates(spec, obsDates, valDate);
-            const GsrPathEngine_ trainEngine(model, trainDates, trainSim, config.paymentBoundary_);
+            XvaSimulationSettings_ trainSim{nTrain, std::min(nTrain, std::max<size_t>(config.simulation_.chunkSize_, 1024)), 0, spec.trainingRsg_,
+                                            config.simulation_.seed_ + spec.trainingSeedOffset_};
+            const GsrPathEngine_ trainEngine(model, CollectBermudanDates(spec, obsDates, valDate), trainSim, config.paymentBoundary_);
             const size_t nFactors = trainEngine.NumFactors();
             REQUIRE(nFactors >= 1 && nFactors <= 3, "UnsupportedBermudanFactors: AMC exposure supports 1 to 3 GSR factors");
             const int degree = nFactors == 1 ? spec.basisDegree_ : std::min(spec.basisDegree_, 3);
-
             const LinearRevaluator_ exReval(trainEngine, spec.underlyingSwaps_, spec.exerciseDates_, config.paymentBoundary_);
 
-            Vector_<size_t> exSimIdx(nEx, 0);
+            Vector_<size_t> exSimIdx(nEx, 0), obsSimIdx(nObs, 0);
+            Vector_<bool> needObsState(nObs, false);
             for (size_t j = 0; j < nEx; ++j)
                 exSimIdx[j] = trainEngine.DateIndex(spec.exerciseDates_[j]);
-
-            // Identify observation dates that need option-value regression (valDate < obsDate < last exercise).
-            Vector_<size_t> obsSimIdx(nObs, 0);
-            Vector_<bool> needObsState(nObs, false);
             for (size_t o = 0; o < nObs; ++o) {
                 obsSimIdx[o] = trainEngine.DateIndex(obsDates[o]);
-                if (obsDates[o] > valDate && obsDates[o] < spec.exerciseDates_.back())
-                    needObsState[o] = true;
+                needObsState[o] = obsDates[o] > valDate && obsDates[o] < spec.exerciseDates_.back();
             }
 
-            const size_t nTrain = spec.trainingPaths_;
-            Vector_<Vector_<Vector_<>>> exStates(nEx, Vector_<Vector_<>>(nFactors, Vector_<>(nTrain, 0.0)));
-            Vector_<Vector_<>> exLogN(nEx, Vector_<>(nTrain, 0.0));
-            Vector_<Vector_<>> exIntrinsic(nEx, Vector_<>(nTrain, 0.0));
-
-            Vector_<Vector_<Vector_<>>> obsStates(nObs);
-            Vector_<Vector_<>> obsLogN(nObs);
-            for (size_t o = 0; o < nObs; ++o) {
-                if (needObsState[o]) {
-                    obsStates[o].Resize(nFactors);
-                    for (size_t f = 0; f < nFactors; ++f)
-                        obsStates[o][f].Resize(nTrain);
-                    obsLogN[o].Resize(nTrain);
-                }
-            }
+            TrainingSamples_ samples;
+            samples.exStates_ = Vector_<Vector_<Vector_<>>>(nEx, Vector_<Vector_<>>(nFactors, Vector_<>(nTrain, 0.0)));
+            samples.exLogN_ = Vector_<Vector_<>>(nEx, Vector_<>(nTrain, 0.0));
+            samples.exIntrinsic_ = Vector_<Vector_<>>(nEx, Vector_<>(nTrain, 0.0));
+            AllocateObsSampleStorage(needObsState, nFactors, nTrain, &samples);
 
             GsrPathChunk_ chunk;
             Vector_<> exMtmBuf;
@@ -138,111 +257,23 @@ namespace Dal::Xva {
                 const size_t batch = std::min(trainSim.chunkSize_, nTrain - offset);
                 trainEngine.GenerateChunk(offset, batch, &chunk);
                 exReval.EvaluateChunk(chunk, &exMtmBuf);
-
-                for (size_t p = 0; p < batch; ++p) {
-                    const size_t gp = offset + p;
-                    for (size_t j = 0; j < nEx; ++j) {
-                        const double* st = chunk.State(p, exSimIdx[j]);
-                        for (size_t f = 0; f < nFactors; ++f)
-                            exStates[j][f][gp] = st[f];
-                        exLogN[j][gp] = chunk.LogNumeraire(p, exSimIdx[j]);
-                        exIntrinsic[j][gp] = exMtmBuf[(p * nEx + j) * nEx + j];
-                    }
-                    for (size_t o = 0; o < nObs; ++o) {
-                        if (!needObsState[o])
-                            continue;
-                        const double* st = chunk.State(p, obsSimIdx[o]);
-                        for (size_t f = 0; f < nFactors; ++f)
-                            obsStates[o][f][gp] = st[f];
-                        obsLogN[o][gp] = chunk.LogNumeraire(p, obsSimIdx[o]);
-                    }
-                }
+                CopyTrainingChunkSamples(chunk, exMtmBuf, exSimIdx, obsSimIdx, needObsState, offset, nFactors, &samples);
             }
 
-            // Backward induction across exercise dates using Longstaff-Schwartz realized continuation payoffs.
             TrainedBermudanPolicy_ policy;
             policy.trainingPaths_ = nTrain;
             policy.exerciseRegressions_.Resize(nEx);
-            policy.hasObsRegression_.Resize(nObs);
-            std::fill(policy.hasObsRegression_.begin(), policy.hasObsRegression_.end(), false);
+            policy.hasObsRegression_ = Vector_<bool>(nObs, false);
             policy.obsRegressions_.Resize(nObs);
             policy.constantObsValues_.Resize(nObs);
 
-            Vector_<Vector_<>> optDiscFrom(nEx, Vector_<>(nTrain, 0.0));
-            Vector_<> optDisc(nTrain, 0.0);
-
-            // Last exercise date: continuation value is identically zero.
-            {
-                const size_t last = nEx - 1;
-                for (size_t p = 0; p < nTrain; ++p) {
-                    const double u = exIntrinsic[last][p];
-                    optDisc[p] = u > 0.0 ? u * std::exp(-exLogN[last][p]) : 0.0;
-                }
-                optDiscFrom[last] = optDisc;
-            }
-
-            Vector_<> targets(nTrain, 0.0);
-            Vector_<char> included(nTrain, 0);
-            std::array<double, 3> stBuf{0.0, 0.0, 0.0};
-
-            for (size_t j = nEx - 1; j-- > 0;) {
-                size_t nItm = 0;
-                for (size_t p = 0; p < nTrain; ++p) {
-                    targets[p] = std::exp(exLogN[j][p]) * optDisc[p];
-                    const bool itm = exIntrinsic[j][p] > 0.0;
-                    included[p] = itm ? 1 : 0;
-                    if (itm)
-                        ++nItm;
-                }
-                if (nItm < 20)
-                    std::fill(included.begin(), included.end(), 1);
-
-                policy.exerciseRegressions_[j] = FitStateRegression(exStates[j], targets, included, nFactors, degree);
-
-                for (size_t p = 0; p < nTrain; ++p) {
-                    const double u = exIntrinsic[j][p];
-                    if (u > 0.0) {
-                        for (size_t f = 0; f < nFactors; ++f)
-                            stBuf[f] = exStates[j][f][p];
-                        const double cont = std::max(0.0, PredictStateRegression(policy.exerciseRegressions_[j], stBuf.data(), nFactors));
-                        if (u > cont)
-                            optDisc[p] = u * std::exp(-exLogN[j][p]);
-                    }
-                }
-                optDiscFrom[j] = optDisc;
-            }
-
-            // Compute t = 0 holder option value as mean discounted payoff from exercise 0 onward.
+            Vector_<Vector_<>> optDiscFrom;
+            RunBackwardExerciseInduction(samples, nEx, nTrain, nFactors, degree, &policy, &optDiscFrom);
             double t0Sum = 0.0;
             for (size_t p = 0; p < nTrain; ++p)
                 t0Sum += optDiscFrom[0][p];
             policy.t0HolderOptionValue_ = t0Sum / static_cast<double>(nTrain);
-
-            // Fit observation-date conditional option value regressions across all training paths.
-            Vector_<char> allIncluded(nTrain, 1);
-            for (size_t o = 0; o < nObs; ++o) {
-                const Date_ obsDate = obsDates[o];
-                if (obsDate >= spec.exerciseDates_.back())
-                    continue;
-                size_t jNext = 0;
-                while (jNext < nEx && spec.exerciseDates_[jNext] <= obsDate)
-                    ++jNext;
-                if (jNext >= nEx)
-                    continue;
-
-                if (obsDate == valDate) {
-                    double sum = 0.0;
-                    for (size_t p = 0; p < nTrain; ++p)
-                        sum += optDiscFrom[jNext][p];
-                    policy.constantObsValues_[o] = sum / static_cast<double>(nTrain);
-                    continue;
-                }
-
-                for (size_t p = 0; p < nTrain; ++p)
-                    targets[p] = std::exp(obsLogN[o][p]) * optDiscFrom[jNext][p];
-                policy.obsRegressions_[o] = FitStateRegression(obsStates[o], targets, allIncluded, nFactors, degree);
-                policy.hasObsRegression_[o] = true;
-            }
+            FitObsValueRegressions(samples, optDiscFrom, spec.exerciseDates_, obsDates, valDate, nTrain, nFactors, degree, &policy);
             return policy;
         }
 
@@ -279,6 +310,47 @@ namespace Dal::Xva {
                     obsSimIdx_[o] = pricingEngine.DateIndex(obsDates[o]);
             }
 
+            int DetermineExerciseIndex(const GsrPathChunk_& chunk, const Vector_<>& exMtmBuf, size_t p, size_t nFactors, double* realizedDiscPayoff) {
+                const size_t nEx = spec_->exerciseDates_.size();
+                for (size_t j = 0; j < nEx; ++j) {
+                    const double u = exMtmBuf[(p * nEx + j) * nEx + j];
+                    const double cont = j + 1 < nEx ? std::max(0.0, PredictStateRegression(policy_.exerciseRegressions_[j], chunk.State(p, exSimIdx_[j]),
+                                                                                           nFactors))
+                                                    : 0.0;
+                    if (u > 0.0 && u > cont) {
+                        *realizedDiscPayoff = u * chunk.DiscountFactor(p, exSimIdx_[j]);
+                        exerciseCounts_[j] += 1;
+                        return static_cast<int>(j);
+                    }
+                }
+                return -1;
+            }
+
+            std::pair<double, double> HolderValueAtObs(const GsrPathChunk_& chunk,
+                                                       const Vector_<>& obsMtmBuf,
+                                                       const Vector_<>& obsMarginBuf,
+                                                       const Date_& obsDate,
+                                                       size_t p,
+                                                       size_t o,
+                                                       size_t nObs,
+                                                       size_t nFactors,
+                                                       int exercisedIdx) const {
+                const size_t nEx = spec_->exerciseDates_.size();
+                if (exercisedIdx >= 0 && obsDate >= spec_->exerciseDates_[static_cast<size_t>(exercisedIdx)]) {
+                    const size_t idx = (p * nObs + o) * nEx + static_cast<size_t>(exercisedIdx);
+                    const double mtm = obsMtmBuf[idx];
+                    return {mtm, obsMarginReval_.has_value() ? obsMarginBuf[idx] : mtm};
+                }
+                if (obsDate >= spec_->exerciseDates_.back())
+                    return {0.0, 0.0};
+                double holder = 0.0;
+                if (policy_.constantObsValues_[o].has_value())
+                    holder = *policy_.constantObsValues_[o];
+                else if (policy_.hasObsRegression_[o])
+                    holder = std::max(0.0, PredictStateRegression(policy_.obsRegressions_[o], chunk.State(p, obsSimIdx_[o]), nFactors));
+                return {holder, holder};
+            }
+
             void EvaluateIntoChunk(const GsrPathChunk_& chunk,
                                    const Vector_<Date_>& obsDates,
                                    size_t nFactors,
@@ -286,57 +358,27 @@ namespace Dal::Xva {
                                    size_t tradeStride,
                                    Vector_<>* mtmBuffer,
                                    Vector_<>* marginMtmBuffer) {
-                const size_t nPaths = chunk.pathCount_;
                 const size_t nObs = obsDates.size();
-                const size_t nEx = spec_->exerciseDates_.size();
                 const double positionSign = spec_->isLong_ ? 1.0 : -1.0;
 
-                Vector_<> exMtmBuf;
-                Vector_<> obsMtmBuf;
-                Vector_<> obsMarginBuf;
+                Vector_<> exMtmBuf, obsMtmBuf, obsMarginBuf;
                 exReval_.EvaluateChunk(chunk, &exMtmBuf);
                 obsReval_.EvaluateChunk(chunk, &obsMtmBuf);
                 if (obsMarginReval_.has_value())
                     obsMarginReval_->EvaluateChunk(chunk, &obsMarginBuf);
 
-                for (size_t p = 0; p < nPaths; ++p) {
-                    int exercisedIdx = -1;
+                for (size_t p = 0; p < chunk.pathCount_; ++p) {
                     double realizedDiscPayoff = 0.0;
-                    for (size_t j = 0; j < nEx; ++j) {
-                        const double u = exMtmBuf[(p * nEx + j) * nEx + j];
-                        double cont = 0.0;
-                        if (j + 1 < nEx)
-                            cont = std::max(0.0, PredictStateRegression(policy_.exerciseRegressions_[j], chunk.State(p, exSimIdx_[j]), nFactors));
-                        if (u > 0.0 && u > cont) {
-                            exercisedIdx = static_cast<int>(j);
-                            realizedDiscPayoff = u * chunk.DiscountFactor(p, exSimIdx_[j]);
-                            exerciseCounts_[j] += 1;
-                            break;
-                        }
-                    }
+                    const int exercisedIdx = DetermineExerciseIndex(chunk, exMtmBuf, p, nFactors, &realizedDiscPayoff);
                     pvStats_.Add(realizedDiscPayoff);
                     ++totalPricingPaths_;
-
                     for (size_t o = 0; o < nObs; ++o) {
-                        const Date_ obsDate = obsDates[o];
-                        double holderMtm = 0.0;
-                        double holderMarginMtm = 0.0;
-                        if (exercisedIdx >= 0 && obsDate >= spec_->exerciseDates_[static_cast<size_t>(exercisedIdx)]) {
-                            const size_t exIdx = static_cast<size_t>(exercisedIdx);
-                            holderMtm = obsMtmBuf[(p * nObs + o) * nEx + exIdx];
-                            holderMarginMtm = obsMarginReval_.has_value() ? obsMarginBuf[(p * nObs + o) * nEx + exIdx] : holderMtm;
-                        } else if (obsDate < spec_->exerciseDates_.back()) {
-                            if (policy_.constantObsValues_[o].has_value()) {
-                                holderMtm = *policy_.constantObsValues_[o];
-                            } else if (policy_.hasObsRegression_[o]) {
-                                holderMtm = std::max(0.0, PredictStateRegression(policy_.obsRegressions_[o], chunk.State(p, obsSimIdx_[o]), nFactors));
-                            }
-                            holderMarginMtm = holderMtm;
-                        }
+                        const auto [hMtm, hMargin] =
+                            HolderValueAtObs(chunk, obsMtmBuf, obsMarginBuf, obsDates[o], p, o, nObs, nFactors, exercisedIdx);
                         const size_t slot = (p * nObs + o) * tradeStride + targetTradeIdx;
-                        (*mtmBuffer)[slot] = positionSign * holderMtm;
+                        (*mtmBuffer)[slot] = positionSign * hMtm;
                         if (marginMtmBuffer != nullptr)
-                            (*marginMtmBuffer)[slot] = positionSign * holderMarginMtm;
+                            (*marginMtmBuffer)[slot] = positionSign * hMargin;
                     }
                 }
             }
@@ -384,6 +426,25 @@ namespace Dal::Xva {
             return latest;
         }
 
+        void CopyBermudanChunkToResult(const GsrPathChunk_& chunk,
+                                       const Vector_<>& chunkMtm,
+                                       const Vector_<>& chunkMargin,
+                                       const Vector_<size_t>& obsSimIdx,
+                                       size_t offset,
+                                       bool needMargin,
+                                       TradeExposureChunk_* out) {
+            const size_t nObs = obsSimIdx.size();
+            for (size_t p = 0; p < chunk.pathCount_; ++p) {
+                const size_t gp = offset + p;
+                for (size_t o = 0; o < nObs; ++o) {
+                    out->mtm_[gp * nObs + o] = chunkMtm[p * nObs + o];
+                    if (needMargin)
+                        out->marginMtm_[gp * nObs + o] = chunkMargin[p * nObs + o];
+                    out->discountFactors_[gp * nObs + o] = chunk.DiscountFactor(p, obsSimIdx[o]);
+                }
+            }
+        }
+
         template <class ModelDataT_>
         BermudanExposureResult_ RunBermudanExposure(const ModelDataT_& model,
                                                     const BermudanSwaptionSpec_& spec,
@@ -394,7 +455,6 @@ namespace Dal::Xva {
             spec.Validate(valDate);
 
             auto policy = TrainBermudanPolicy(model, spec, config);
-
             Vector_<Date_> pricingDates = CollectBermudanDates(spec, config.clockGrid_.observationDates_, valDate);
             for (const auto& d : extraRequiredDates)
                 pricingDates.push_back(d);
@@ -405,8 +465,6 @@ namespace Dal::Xva {
             const auto& obsDates = config.clockGrid_.observationDates_;
             const size_t nObs = obsDates.size();
             const size_t nPaths = config.simulation_.nPaths_;
-            const size_t chunkSize = config.simulation_.chunkSize_;
-
             const bool needMargin = config.paymentBoundary_ == PaymentBoundary_::Value_::PrePayment;
             BermudanPricingHandle_ handle(spec, std::move(policy), pricingEngine, obsDates, config.paymentBoundary_, needMargin);
 
@@ -421,30 +479,152 @@ namespace Dal::Xva {
             out.exposure_.discountFactors_.Resize(nPaths * nObs);
 
             GsrPathChunk_ chunk;
-            Vector_<> chunkMtm;
-            Vector_<> chunkMargin;
-            for (size_t offset = 0; offset < nPaths; offset += chunkSize) {
-                const size_t batch = std::min(chunkSize, nPaths - offset);
+            Vector_<> chunkMtm, chunkMargin;
+            for (size_t offset = 0; offset < nPaths; offset += config.simulation_.chunkSize_) {
+                const size_t batch = std::min(config.simulation_.chunkSize_, nPaths - offset);
                 pricingEngine.GenerateChunk(offset, batch, &chunk);
                 chunkMtm.Resize(batch * nObs);
                 if (needMargin)
                     chunkMargin.Resize(batch * nObs);
                 handle.EvaluateIntoChunk(chunk, obsDates, pricingEngine.NumFactors(), 0, 1, &chunkMtm, needMargin ? &chunkMargin : nullptr);
-
-                for (size_t p = 0; p < batch; ++p) {
-                    const size_t gp = offset + p;
-                    for (size_t o = 0; o < nObs; ++o) {
-                        out.exposure_.mtm_[gp * nObs + o] = chunkMtm[p * nObs + o];
-                        if (needMargin)
-                            out.exposure_.marginMtm_[gp * nObs + o] = chunkMargin[p * nObs + o];
-                        out.exposure_.discountFactors_[gp * nObs + o] = chunk.DiscountFactor(p, handle.obsSimIdx_[o]);
-                    }
-                }
+                CopyBermudanChunkToResult(chunk, chunkMtm, chunkMargin, handle.obsSimIdx_, offset, needMargin, &out.exposure_);
             }
-
             out.diagnostics_ = handle.BuildDiagnostics();
             out.exposure_.Validate();
             return out;
+        }
+
+        Vector_<std::optional<Date_>> InferMixedMaturities(const Vector_<NettingSetGrouping_>& groupings,
+                                                           const Vector_<XvaTrade_>& linearTrades,
+                                                           const Vector_<BermudanSwaptionSpec_>& bermudans) {
+            const size_t nLinear = linearTrades.size();
+            Vector_<std::optional<Date_>> out(groupings.size(), std::nullopt);
+            for (size_t g = 0; g < groupings.size(); ++g) {
+                for (const size_t idx : groupings[g].tradeIndices_) {
+                    const auto d = idx < nLinear ? InferTradeFinalMaturity(linearTrades[idx]) : InferBermudanFinalMaturity(bermudans[idx - nLinear]);
+                    if (d.has_value() && (!out[g].has_value() || *d > *out[g]))
+                        out[g] = *d;
+                }
+            }
+            return out;
+        }
+
+        bool HasDistinctCsaMarginBoundary(const StreamingXvaAggregator_& aggregator, PaymentBoundary_ boundary) {
+            for (size_t g = 0; g < aggregator.NumNettingSets(); ++g) {
+                const auto* csa = aggregator.CsaForNettingSet(g);
+                if (csa != nullptr && csa->marginCallBoundary_ != boundary)
+                    return true;
+            }
+            return false;
+        }
+
+        void ScatterLinearIntoCombined(const Vector_<>& linearBuf,
+                                       size_t batch,
+                                       size_t nObs,
+                                       size_t nLinear,
+                                       size_t nTotal,
+                                       Vector_<>* combined) {
+            for (size_t p = 0; p < batch; ++p)
+                for (size_t o = 0; o < nObs; ++o)
+                    std::copy_n(&linearBuf[(p * nObs + o) * nLinear], nLinear, &(*combined)[(p * nObs + o) * nTotal]);
+        }
+
+        void FillMixedChunkDiscountsAndFx(const GsrPathEngine_& engine,
+                                          const GsrPathChunk_& chunk,
+                                          const Vector_<Date_>& obsDates,
+                                          const Vector_<size_t>& obsSimIdx,
+                                          const StreamingXvaAggregator_& aggregator,
+                                          Vector_<>* discountFactors,
+                                          Vector_<Vector_<>>* fxBuffers,
+                                          Vector_<const Vector_<>*>* fxPtrs) {
+            const size_t nObs = obsDates.size();
+            discountFactors->Resize(chunk.pathCount_ * nObs);
+            for (size_t p = 0; p < chunk.pathCount_; ++p)
+                for (size_t o = 0; o < nObs; ++o)
+                    (*discountFactors)[p * nObs + o] = chunk.DiscountFactor(p, obsSimIdx[o]);
+            for (size_t g = 0; g < aggregator.NumNettingSets(); ++g) {
+                const auto* csa = aggregator.CsaForNettingSet(g);
+                if (csa != nullptr && csa->fxSpec_.has_value()) {
+                    SimulateCollateralFxChunk(engine, chunk, obsDates, *csa->fxSpec_, &(*fxBuffers)[g]);
+                    (*fxPtrs)[g] = &(*fxBuffers)[g];
+                } else {
+                    (*fxPtrs)[g] = nullptr;
+                }
+            }
+        }
+
+        void CollectMixedTradeMetadata(const Vector_<XvaTrade_>& linearTrades,
+                                       const Vector_<BermudanSwaptionSpec_>& bermudans,
+                                       const Date_& valDate,
+                                       Vector_<String_>* tradeIds,
+                                       Vector_<String_>* nettingSetIds) {
+            for (const auto& t : linearTrades) {
+                tradeIds->push_back(t.tradeId_);
+                nettingSetIds->push_back(t.nettingSetId_);
+            }
+            for (const auto& b : bermudans) {
+                b.Validate(valDate);
+                tradeIds->push_back(b.tradeId_);
+                nettingSetIds->push_back(b.nettingSetId_);
+            }
+        }
+
+        void EvaluateMixedChunkTrades(const GsrPathChunk_& chunk,
+                                      const Vector_<Date_>& obsDates,
+                                      size_t nFactors,
+                                      size_t nLinear,
+                                      size_t nTotal,
+                                      bool needMargin,
+                                      const std::optional<LinearRevaluator_>& linearReval,
+                                      const std::optional<LinearRevaluator_>& linearMarginReval,
+                                      Vector_<BermudanPricingHandle_>* bermHandles,
+                                      Vector_<>* linearMtmBuf,
+                                      Vector_<>* linearMarginBuf,
+                                      Vector_<>* combinedMtm,
+                                      Vector_<>* combinedMargin) {
+            const size_t nObs = obsDates.size();
+            combinedMtm->Resize(chunk.pathCount_ * nObs * nTotal);
+            combinedMtm->Fill(0.0);
+            if (needMargin) {
+                combinedMargin->Resize(chunk.pathCount_ * nObs * nTotal);
+                combinedMargin->Fill(0.0);
+            }
+            if (linearReval.has_value()) {
+                linearReval->EvaluateChunk(chunk, linearMtmBuf);
+                ScatterLinearIntoCombined(*linearMtmBuf, chunk.pathCount_, nObs, nLinear, nTotal, combinedMtm);
+                if (linearMarginReval.has_value()) {
+                    linearMarginReval->EvaluateChunk(chunk, linearMarginBuf);
+                    ScatterLinearIntoCombined(*linearMarginBuf, chunk.pathCount_, nObs, nLinear, nTotal, combinedMargin);
+                }
+            }
+            for (size_t b = 0; b < bermHandles->size(); ++b)
+                (*bermHandles)[b].EvaluateIntoChunk(chunk, obsDates, nFactors, nLinear + b, nTotal, combinedMtm,
+                                                    needMargin ? combinedMargin : nullptr);
+        }
+
+        template <class ModelDataT_>
+        void InitMixedRevaluators(const ModelDataT_& model,
+                                  const GsrPathEngine_& engine,
+                                  const Vector_<XvaTrade_>& linearTrades,
+                                  const Vector_<BermudanSwaptionSpec_>& bermudans,
+                                  const XvaEvaluationConfig_& config,
+                                  bool needMargin,
+                                  std::optional<LinearRevaluator_>* linearReval,
+                                  std::optional<LinearRevaluator_>* linearMarginReval,
+                                  Vector_<BermudanPricingHandle_>* bermHandles,
+                                  Vector_<size_t>* obsSimIdx) {
+            const auto& obsDates = config.clockGrid_.observationDates_;
+            if (!linearTrades.empty()) {
+                linearReval->emplace(engine, linearTrades, obsDates, config.paymentBoundary_);
+                if (needMargin)
+                    linearMarginReval->emplace(engine, linearTrades, obsDates, PaymentBoundary_::Value_::PostPayment);
+            }
+            bermHandles->reserve(bermudans.size());
+            for (const auto& spec : bermudans)
+                bermHandles->emplace_back(spec, TrainBermudanPolicy(model, spec, config), engine, obsDates, config.paymentBoundary_, needMargin);
+            *obsSimIdx = Vector_<size_t>(obsDates.size(), 0);
+            for (size_t o = 0; o < obsDates.size(); ++o)
+                (*obsSimIdx)[o] = engine.DateIndex(obsDates[o]);
         }
 
         template <class ModelDataT_>
@@ -456,138 +636,40 @@ namespace Dal::Xva {
             REQUIRE(!linearTrades.empty() || !bermudans.empty(),
                     "InvalidXvaPortfolio: at least one linear trade or Bermudan swaption is required");
             const Date_ valDate = config.clockGrid_.valuationDate_;
-            for (const auto& b : bermudans)
-                b.Validate(valDate);
-
             const auto& obsDates = config.clockGrid_.observationDates_;
-            const size_t nObs = obsDates.size();
             const size_t nLinear = linearTrades.size();
-            const size_t nBerm = bermudans.size();
-            const size_t nTotal = nLinear + nBerm;
+            const size_t nTotal = nLinear + bermudans.size();
 
-            Vector_<String_> tradeIds;
-            Vector_<String_> nettingSetIds;
-            tradeIds.reserve(nTotal);
-            nettingSetIds.reserve(nTotal);
-            for (const auto& t : linearTrades) {
-                tradeIds.push_back(t.tradeId_);
-                nettingSetIds.push_back(t.nettingSetId_);
-            }
-            for (const auto& b : bermudans) {
-                tradeIds.push_back(b.tradeId_);
-                nettingSetIds.push_back(b.nettingSetId_);
-            }
-
+            Vector_<String_> tradeIds, nettingSetIds;
+            CollectMixedTradeMetadata(linearTrades, bermudans, valDate, &tradeIds, &nettingSetIds);
             auto groupings = BuildNettingSetGroupings(tradeIds, nettingSetIds);
-            Vector_<std::optional<Date_>> inferredMat(groupings.size(), std::nullopt);
-            for (size_t g = 0; g < groupings.size(); ++g) {
-                for (const size_t idx : groupings[g].tradeIndices_) {
-                    const auto d = idx < nLinear ? InferTradeFinalMaturity(linearTrades[idx]) : InferBermudanFinalMaturity(bermudans[idx - nLinear]);
-                    if (d.has_value() && (!inferredMat[g].has_value() || *d > *inferredMat[g]))
-                        inferredMat[g] = *d;
-                }
-            }
-
-            const auto requiredDates = CollectRequiredSimulationDates(linearTrades, bermudans, obsDates, valDate);
-            const GsrPathEngine_ engine(model, requiredDates, config.simulation_, config.paymentBoundary_);
-
+            const auto inferredMat = InferMixedMaturities(groupings, linearTrades, bermudans);
+            const GsrPathEngine_ engine(model, CollectRequiredSimulationDates(linearTrades, bermudans, obsDates, valDate), config.simulation_,
+                                        config.paymentBoundary_);
             StreamingXvaAggregator_ aggregator(config, std::move(groupings), config.simulation_.nPaths_, nTotal, inferredMat);
+            const bool needMargin = HasDistinctCsaMarginBoundary(aggregator, config.paymentBoundary_);
 
-            bool needSeparateMarginMtm = false;
-            for (size_t g = 0; g < aggregator.NumNettingSets(); ++g) {
-                const auto* csa = aggregator.CsaForNettingSet(g);
-                if (csa != nullptr && csa->marginCallBoundary_ != config.paymentBoundary_)
-                    needSeparateMarginMtm = true;
-            }
-
-            std::optional<LinearRevaluator_> linearReval;
-            std::optional<LinearRevaluator_> linearMarginReval;
-            if (nLinear > 0) {
-                linearReval.emplace(engine, linearTrades, obsDates, config.paymentBoundary_);
-                if (needSeparateMarginMtm)
-                    linearMarginReval.emplace(engine, linearTrades, obsDates, PaymentBoundary_::Value_::PostPayment);
-            }
-
+            std::optional<LinearRevaluator_> linearReval, linearMarginReval;
             Vector_<BermudanPricingHandle_> bermHandles;
-            bermHandles.reserve(nBerm);
-            for (const auto& spec : bermudans) {
-                auto policy = TrainBermudanPolicy(model, spec, config);
-                bermHandles.emplace_back(spec, std::move(policy), engine, obsDates, config.paymentBoundary_, needSeparateMarginMtm);
-            }
-
-            Vector_<size_t> obsSimIdx(nObs, 0);
-            for (size_t o = 0; o < nObs; ++o)
-                obsSimIdx[o] = engine.DateIndex(obsDates[o]);
+            Vector_<size_t> obsSimIdx;
+            InitMixedRevaluators(model, engine, linearTrades, bermudans, config, needMargin, &linearReval, &linearMarginReval, &bermHandles,
+                                 &obsSimIdx);
 
             GsrPathChunk_ chunk;
-            Vector_<> linearMtmBuf;
-            Vector_<> linearMarginBuf;
-            Vector_<> combinedMtm;
-            Vector_<> combinedMargin;
-            Vector_<> discountFactors;
+            Vector_<> linearMtmBuf, linearMarginBuf, combinedMtm, combinedMargin, discountFactors;
             Vector_<Vector_<>> fxBuffers(aggregator.NumNettingSets());
             Vector_<const Vector_<>*> fxPtrs(aggregator.NumNettingSets(), nullptr);
 
-            const size_t nPaths = config.simulation_.nPaths_;
-            const size_t chunkSize = config.simulation_.chunkSize_;
-
-            for (size_t offset = 0; offset < nPaths; offset += chunkSize) {
-                const size_t batch = std::min(chunkSize, nPaths - offset);
+            for (size_t offset = 0; offset < config.simulation_.nPaths_; offset += config.simulation_.chunkSize_) {
+                const size_t batch = std::min(config.simulation_.chunkSize_, config.simulation_.nPaths_ - offset);
                 engine.GenerateChunk(offset, batch, &chunk);
-
-                combinedMtm.Resize(batch * nObs * nTotal);
-                std::fill(combinedMtm.begin(), combinedMtm.end(), 0.0);
-                if (needSeparateMarginMtm) {
-                    combinedMargin.Resize(batch * nObs * nTotal);
-                    std::fill(combinedMargin.begin(), combinedMargin.end(), 0.0);
-                }
-
-                if (linearReval.has_value()) {
-                    linearReval->EvaluateChunk(chunk, &linearMtmBuf);
-                    if (linearMarginReval.has_value())
-                        linearMarginReval->EvaluateChunk(chunk, &linearMarginBuf);
-                    for (size_t p = 0; p < batch; ++p) {
-                        for (size_t o = 0; o < nObs; ++o) {
-                            const double* src = &linearMtmBuf[(p * nObs + o) * nLinear];
-                            double* dst = &combinedMtm[(p * nObs + o) * nTotal];
-                            for (size_t t = 0; t < nLinear; ++t)
-                                dst[t] = src[t];
-                            if (needSeparateMarginMtm) {
-                                const double* mSrc = &linearMarginBuf[(p * nObs + o) * nLinear];
-                                double* mDst = &combinedMargin[(p * nObs + o) * nTotal];
-                                for (size_t t = 0; t < nLinear; ++t)
-                                    mDst[t] = mSrc[t];
-                            }
-                        }
-                    }
-                }
-
-                for (size_t b = 0; b < nBerm; ++b) {
-                    bermHandles[b].EvaluateIntoChunk(chunk, obsDates, engine.NumFactors(), nLinear + b, nTotal, &combinedMtm,
-                                                     needSeparateMarginMtm ? &combinedMargin : nullptr);
-                }
-
-                discountFactors.Resize(batch * nObs);
-                for (size_t p = 0; p < batch; ++p)
-                    for (size_t o = 0; o < nObs; ++o)
-                        discountFactors[p * nObs + o] = chunk.DiscountFactor(p, obsSimIdx[o]);
-
-                for (size_t g = 0; g < aggregator.NumNettingSets(); ++g) {
-                    const auto* csa = aggregator.CsaForNettingSet(g);
-                    if (csa != nullptr && csa->fxSpec_.has_value()) {
-                        SimulateCollateralFxChunk(engine, chunk, obsDates, *csa->fxSpec_, &fxBuffers[g]);
-                        fxPtrs[g] = &fxBuffers[g];
-                    } else {
-                        fxPtrs[g] = nullptr;
-                    }
-                }
-
-                aggregator.ConsumeChunk(batch, nTotal, combinedMtm, needSeparateMarginMtm ? combinedMargin : combinedMtm, discountFactors, fxPtrs);
+                EvaluateMixedChunkTrades(chunk, obsDates, engine.NumFactors(), nLinear, nTotal, needMargin, linearReval, linearMarginReval,
+                                         &bermHandles, &linearMtmBuf, &linearMarginBuf, &combinedMtm, &combinedMargin);
+                FillMixedChunkDiscountsAndFx(engine, chunk, obsDates, obsSimIdx, aggregator, &discountFactors, &fxBuffers, &fxPtrs);
+                aggregator.ConsumeChunk(batch, nTotal, combinedMtm, needMargin ? combinedMargin : combinedMtm, discountFactors, fxPtrs);
             }
-
             PortfolioWithBermudansResult_ res;
             res.xva_ = aggregator.Finalize(engine.Identity(), tradeIds);
-            res.bermudanDiagnostics_.reserve(nBerm);
             for (const auto& h : bermHandles)
                 res.bermudanDiagnostics_.push_back(h.BuildDiagnostics());
             return res;

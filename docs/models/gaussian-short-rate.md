@@ -825,12 +825,18 @@ opposing cross-tenor skews at the same expiry,
   cross-factor correlation collisions), and per-factor surfaces indexed by each
   factor's own coordinate $L_i(t, H_i(t) X_i)$ (allowing curve-shape twists at
   zero short-rate shift to alter relative factor volatility).
-- **Pricing and calibration**:
-  `PriceGSRSLVEnhanced` applies an unbiased $C^\infty$ smooth delta control
-  variate across strikes; `CalibrateGSRSLVEnhanced` supports spatial/temporal
-  leverage smoothing (`smoothingWeight_`), prior regularization, staged
-  leverage-first warm starts (`staged_`), and independent-seed half-step
-  numerical validation.
+- **Pricing, compiled JIT AAD, and calibration**:
+  `PriceGSRSLVEnhanced` compiles the whole-path `AndersenQE` /
+  `FullTruncationEuler` stepper and per-factor bilinear leverage surface into
+  an AVX2/AVX-512 SIMD JIT kernel (`AAD::Jit::RecordScope_` + `CompileWide()`,
+  reporting `usedCompiledJit_`) with an unbiased $C^\infty$ smooth delta
+  control variate across strikes and clean scalar fallback when `AADET` is
+  selected. `CalibrateGSRSLVEnhanced` computes exact pathwise reverse-mode
+  AAD Jacobians via that compiled SIMD kernel (`useJitAadJacobian_ = true` by
+  default, `2.5–3.2×` faster than finite differences on B1/B2 benchmarks),
+  supports spatial/temporal leverage smoothing (`smoothingWeight_`), prior
+  regularization, staged leverage-first warm starts (`staged_`), and
+  independent-seed half-step numerical validation.
 
 Regression coverage lives in `dal-cpp/tests/model/test_gsr_slv_enhanced.cpp`
 (scalar degeneracy, Feller-violation drift reduction, opposing cross-tenor skew

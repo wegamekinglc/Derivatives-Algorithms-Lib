@@ -65,9 +65,11 @@ ScenarioIdentity_ + GsrPathEngine_ / MultiCcyPathEngine_
   exposes `SurvivalCurve_::BootstrapFromCds` /
   `BuildSurvivalCurveFromCdsQuotes`.
 - **CDS quote Jacobian (`dal-cpp/dal/curve/survivaljacobian.hpp`)**:
-  `ComputeCdsHazardJacobian` computes the lower-triangular implicit-function
-  Jacobian $\partial \lambda / \partial q_{\mathrm{CDS}}$ for pulling hazard
-  sensitivities back to market par CDS spreads.
+  `BootstrapCdsHazardJacobian` computes the lower-triangular implicit-function
+  Jacobian $\partial \lambda / \partial q_{\mathrm{CDS}}$ on DAL's compiled
+  wide SIMD JIT path (`AAD::Jit::RecordScope_` + `CompileWide()`, reporting
+  `usedCompiledJit_`), with automatic `AADET` fallback on unsupported hosts.
+  This pulls hazard sensitivities back to market par CDS spreads.
 - **Default weights (`creditweights.hpp`)**:
   `DefaultWeightMode_::Unilateral` weights discounted EE / ENE by marginal
   survival differences; `BilateralFirstToDefault` multiplies counterparty and
@@ -84,14 +86,23 @@ ScenarioIdentity_ + GsrPathEngine_ / MultiCcyPathEngine_
   recurrence for affected netting sets rather than approximating with
   standalone risk or fixed-sign allocations.
 - **Layer-1 credit AAD (`ComputeCreditCurveRisk` in `risk.hpp`)**:
+  compiles the exposure-weighted survival integral once through
+  `AAD::Jit::RecordScope_` + `CompileWide()` (AVX2/AVX-512 SIMD) and
   differentiates CVA / DVA with respect to hazard knots and recovery rates
-  directly from cached discounted exposure profiles in sub-millisecond time and
-  optionally pulls hazard deltas back to CDS par spreads via
-  `CdsQuoteRiskContext_`.
+  directly from cached discounted exposure profiles in sub-millisecond time
+  (`~0.18 ms`), optionally pulling hazard deltas back to CDS par spreads via
+  `CdsQuoteRiskContext_`. Diagnostics are exported in `XvaAadDiagnostics_`
+  (`usedCompiledJit_`, `jitLanes_`, `jitCodeBytes_`, `jitCompileSeconds_`,
+  `aadEngine_`, `fallbackReason_`).
 - **Layer-2 market AAD (`EvaluateGsrPortfolioXvaMarketRisk` in `risk.hpp`)**:
-  uses per-chunk tape mark-and-rewind reverse-mode AAD over rate curve knots
-  and volatility parameters with optional smooth positive-part approximation
-  (`smoothEpsilon_`), achieving $O(1)$ runtime scaling in curve-knot count.
+  compiles a single whole-path SIMD JIT kernel (`AAD::Jit::RecordScope_` +
+  `CompileWide()`) covering path propagation, conditional trade revaluation,
+  netting, positive/negative exposure, and credit weighting, while hoisting
+  curve-node and GSR model backpropagation outside the path loop. This achieves
+  $O(1)$ runtime scaling in curve-knot count (4 to 40 curve knots in `~45–61 ms`
+  on 4,096 paths × 21 dates) with optional smooth positive-part approximation
+  (`smoothEpsilon_`) and automatic `AADET` fallback when JIT is disabled or
+  unavailable.
 
 ## Funding, Collateral, Margin, and Capital Policies
 
@@ -111,7 +122,13 @@ policy-driven adjustments on top of CVA/DVA profiles:
   `SaCcrProxy`, `ExternalProfile`) with zero-spread / zero-profile degeneracy
   to zero.
 
-## Benchmarks and Verification
+## Benchmarks, DiffFusion.jl Comparison, and Verification
+
+See [DAL vs DiffFusion.jl xVA Numerical Accuracy and Performance Comparison](xva-difffusion-comparison.md)
+for the complete six-suite head-to-head comparison against `DiffFusion.jl`
+(`v0.10`, commit `dadfb68ed`) covering netting, bilateral CSA return-call
+semantics, $O(1)$ compiled SIMD JIT AAD scaling, Bermudan AMC exposure,
+multi-currency GSR-FX, and enhanced GSR-SLV smile calibration.
 
 Enable benchmarks and run `xva_perf` to measure streaming exposure, CSA
 recurrence, Layer-1 credit AAD, Layer-2 $O(1)$ market AAD knot scaling, and

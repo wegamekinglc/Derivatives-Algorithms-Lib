@@ -204,6 +204,10 @@ def test_gsr_xva_phase3_credit_market_risk_ftd_and_bermudan():
     assert math.isclose(credit_risk["cva"], base["total_cva"], rel_tol=0.0, abs_tol=1e-10)
     assert np.asarray(credit_risk["cva_counterparty_hazard_delta"]).shape == (1,)
     assert np.asarray(credit_risk["cva_own_hazard_delta"]).shape == (1,)
+    assert "aad_diagnostics" in credit_risk
+    if credit_risk["aad_diagnostics"]["aad_engine"] == "JIT" and credit_risk["aad_diagnostics"]["used_compiled_jit"]:
+        assert credit_risk["aad_diagnostics"]["jit_code_bytes"] > 0
+        assert credit_risk["aad_diagnostics"]["jit_lanes"] >= 4
 
     mkt_risk = dal.EvaluateGsrPortfolioXvaMarketRisk(
         model,
@@ -214,6 +218,10 @@ def test_gsr_xva_phase3_credit_market_risk_ftd_and_bermudan():
     assert math.isclose(mkt_risk["cva"], base["total_cva"], rel_tol=1e-10, abs_tol=1e-10)
     assert mkt_risk["max_fd_cva_rel_error"] < 1e-5
     assert len(mkt_risk["parameter_labels"]) == np.asarray(mkt_risk["cva_sensitivities"]).shape[0]
+    assert "aad_diagnostics" in mkt_risk
+    if mkt_risk["aad_diagnostics"]["aad_engine"] == "JIT" and mkt_risk["aad_diagnostics"]["used_compiled_jit"]:
+        assert mkt_risk["aad_diagnostics"]["jit_code_bytes"] > 0
+        assert mkt_risk["aad_diagnostics"]["jit_lanes"] >= 4
 
     berm = {
         "trade_id": "BERM_3NC1",

@@ -73,6 +73,7 @@ namespace Dal {
     using Xva::TargetCollateralBalance;
     using Xva::TradeExposureChunk_;
     using Xva::XccyResettingCouponSpec_;
+    using Xva::XvaAadDiagnostics_;
     using Xva::XvaEvaluationConfig_;
     using Xva::XvaMarketRiskResult_;
     using Xva::XvaMarketRiskSettings_;

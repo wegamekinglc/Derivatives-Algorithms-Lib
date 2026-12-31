@@ -24,8 +24,9 @@ C++ implementation. Model and curve-specific mathematics lives in the
 - [Core script calibration contracts](script_calibration_contract.md) — immutable
   contract data, typed bindings, quote/observation axes and persistence.
 - [Counterparty credit risk and xVA](xva.md) — streaming single- and
-  multi-currency exposure, bilateral CSA, incremental xVA, two-layer AAD risk,
-  Bermudan AMC exposure, and FVA/ColVA/MVA/KVA policies.
+  multi-currency exposure, bilateral CSA, incremental xVA, compiled SIMD JIT
+  two-layer AAD risk, Bermudan AMC exposure, and FVA/ColVA/MVA/KVA policies.
+  See also the [DAL vs DiffFusion.jl accuracy and performance comparison](xva-difffusion-comparison.md).
 
 ## Numerical Routines
 

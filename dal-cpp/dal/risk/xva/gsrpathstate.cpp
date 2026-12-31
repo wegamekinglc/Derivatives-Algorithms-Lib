@@ -67,6 +67,51 @@ namespace Dal::Xva {
                 return NewDigitallyShiftedSobol(static_cast<int>(dim), absolutePathOffset, static_cast<std::uint64_t>(settings.seed_), true, false);
             THROW("InvalidXvaSimulationSettings: unsupported rsg '" + settings.rsg_ + "'");
         }
+        Vector_<Date_> BuildGsrTimeline(const AAD::GSR_<double>& kernel, const Date_& evaluationDate, const Vector_<Date_>& requiredDates) {
+            Date_ maxDate = evaluationDate;
+            for (const auto& d : requiredDates) {
+                REQUIRE(d.IsValid() && d >= evaluationDate, "InvalidGsrPathEngine: required date precedes evaluation date");
+                if (d > maxDate)
+                    maxDate = d;
+            }
+            Vector_<Date_> simDates;
+            simDates.push_back(evaluationDate);
+            for (const auto& d : requiredDates)
+                simDates.push_back(d);
+            const double maxTime = (maxDate - evaluationDate) / DAYS_PER_YEAR;
+            for (const double knot : kernel.RateKnots(maxTime)) {
+                const int days = static_cast<int>(std::llround(knot * DAYS_PER_YEAR));
+                REQUIRE(std::abs(knot * DAYS_PER_YEAR - days) <= 1e-7, "InvalidGsrPathEngine: GSR knot must align to whole ACT/365 calendar days");
+                const Date_ knotDate = evaluationDate.AddDays(days);
+                if (knotDate > evaluationDate && knotDate < maxDate)
+                    simDates.push_back(knotDate);
+            }
+            std::sort(simDates.begin(), simDates.end());
+            simDates.erase(std::unique(simDates.begin(), simDates.end()), simDates.end());
+            return simDates;
+        }
+
+        double ComputeNormalQuadratic(const Vector_<>& normals, const Matrix_<>& corrLower) {
+            const size_t n = normals.size();
+            double variance = 0.0;
+            for (size_t col = 0; col < n; ++col) {
+                double proj = 0.0;
+                for (size_t row = col; row < n; ++row)
+                    proj += normals[row] * corrLower(static_cast<int>(row), static_cast<int>(col));
+                variance += proj * proj;
+            }
+            return variance;
+        }
+
+        void CorrelateStepNormals(const Matrix_<>& corrLower, const double* z, Vector_<>* correlated) {
+            const size_t n = correlated->size();
+            for (size_t i = 0; i < n; ++i) {
+                double w = 0.0;
+                for (size_t j = 0; j <= i; ++j)
+                    w += corrLower(static_cast<int>(i), static_cast<int>(j)) * z[j];
+                (*correlated)[i] = w;
+            }
+        }
     } // namespace
 
     Vector_<> GsrPathEngine_::DiscountedStateMean(double time) const {
@@ -100,37 +145,13 @@ namespace Dal::Xva {
         REQUIRE(boundary != PaymentBoundary_::Value_::_NOT_SET, "InvalidXvaSimulationSettings: payment boundary must be set");
         REQUIRE(!requiredDates.empty(), "InvalidGsrPathEngine: required dates must be non-empty");
 
-        Date_ maxDate = evaluationDate_;
-        for (const auto& d : requiredDates) {
-            REQUIRE(d.IsValid() && d >= evaluationDate_, "InvalidGsrPathEngine: required date precedes evaluation date");
-            if (d > maxDate)
-                maxDate = d;
-        }
-
-        // Merge valuation date, all internal GSR g/h knots inside (0, maxTime), and caller dates
-        // so every sub-step has constant (g, H) and exact joint Gaussian (X_t, log N_t) stepping.
-        simDates_.push_back(evaluationDate_);
-        for (const auto& d : requiredDates)
-            simDates_.push_back(d);
-        const double maxTime = (maxDate - evaluationDate_) / DAYS_PER_YEAR;
-        for (const double knot : kernel_.RateKnots(maxTime)) {
-            const int days = static_cast<int>(std::llround(knot * DAYS_PER_YEAR));
-            REQUIRE(std::abs(knot * DAYS_PER_YEAR - days) <= 1e-7, "InvalidGsrPathEngine: GSR knot must align to whole ACT/365 calendar days");
-            const Date_ knotDate = evaluationDate_.AddDays(days);
-            if (knotDate > evaluationDate_ && knotDate < maxDate)
-                simDates_.push_back(knotDate);
-        }
-        std::sort(simDates_.begin(), simDates_.end());
-        simDates_.erase(std::unique(simDates_.begin(), simDates_.end()), simDates_.end());
-
+        simDates_ = BuildGsrTimeline(kernel_, evaluationDate_, requiredDates);
         simTimes_.Resize(simDates_.size());
         for (size_t i = 0; i < simDates_.size(); ++i)
             simTimes_[i] = Time(simDates_[i]);
 
         corrLower_ = AAD::CovarianceFactor(kernel_.FactorCorrelations());
         const size_t n = kernel_.NumFactors();
-        const auto& corr = kernel_.FactorCorrelations();
-
         steps_.Resize(simDates_.size());
         for (size_t k = 1; k < simDates_.size(); ++k) {
             const double from = simTimes_[k - 1];
@@ -149,20 +170,10 @@ namespace Dal::Xva {
                 step.stateVol_[i] = g[i] * sqrtDt;
                 step.normals_[i] = 0.5 * step.loading_[i] * step.stateVol_[i];
             }
-            // Compute eta^T R eta via Cholesky to guarantee non-negativity under rounding.
-            double variance = 0.0;
-            for (size_t col = 0; col < n; ++col) {
-                double proj = 0.0;
-                for (size_t row = col; row < n; ++row)
-                    proj += step.normals_[row] * corrLower_(static_cast<int>(row), static_cast<int>(col));
-                variance += proj * proj;
-            }
-            static_cast<void>(corr);
+            const double variance = ComputeNormalQuadratic(step.normals_, corrLower_);
             step.bridgeVol_ = variance > 0.0 ? std::sqrt(variance / 3.0) : 0.0;
-            const auto meanFrom = DiscountedStateMean(from);
-            const auto varFrom = kernel_.GaussianVariance(from);
-            step.drift_ = kernel_.InitialLogDiscount(from) - kernel_.InitialLogDiscount(to) - Dot(step.loading_, meanFrom) +
-                          0.5 * Quadratic(step.loading_, varFrom) + (2.0 / 3.0) * variance;
+            step.drift_ = kernel_.InitialLogDiscount(from) - kernel_.InitialLogDiscount(to) - Dot(step.loading_, DiscountedStateMean(from)) +
+                          0.5 * Quadratic(step.loading_, kernel_.GaussianVariance(from)) + (2.0 / 3.0) * variance;
             steps_[k] = std::move(step);
         }
 
@@ -276,37 +287,23 @@ namespace Dal::Xva {
             gen->FillNormal(&normals);
             std::fill(state.begin(), state.end(), 0.0);
             double logNumeraire = 0.0;
-
-            double* dst0 = chunk->MutableState(p, 0);
-            for (size_t f = 0; f < n; ++f)
-                dst0[f] = 0.0;
+            std::fill_n(chunk->MutableState(p, 0), n, 0.0);
             chunk->logNumeraires_[p * m] = 0.0;
 
             size_t slot = 0;
             for (size_t k = 1; k < m; ++k) {
                 const auto& step = steps_[k];
-                const double* z = &normals[slot];
+                CorrelateStepNormals(corrLower_, &normals[slot], &correlated);
                 const double zBridge = normals[slot + n];
                 slot += n + 1;
 
-                for (size_t i = 0; i < n; ++i) {
-                    double w = 0.0;
-                    for (size_t j = 0; j <= i; ++j)
-                        w += corrLower_(static_cast<int>(i), static_cast<int>(j)) * z[j];
-                    correlated[i] = w;
-                }
-
                 double dLogN = step.drift_ + step.bridgeVol_ * zBridge;
-                for (size_t i = 0; i < n; ++i)
+                for (size_t i = 0; i < n; ++i) {
                     dLogN += step.loading_[i] * state[i] + step.normals_[i] * correlated[i];
-                logNumeraire += dLogN;
-
-                for (size_t i = 0; i < n; ++i)
                     state[i] += step.stateVol_[i] * correlated[i];
-
-                double* dst = chunk->MutableState(p, k);
-                for (size_t f = 0; f < n; ++f)
-                    dst[f] = state[f];
+                }
+                logNumeraire += dLogN;
+                std::copy(state.begin(), state.end(), chunk->MutableState(p, k));
                 chunk->logNumeraires_[p * m + k] = logNumeraire;
             }
         }

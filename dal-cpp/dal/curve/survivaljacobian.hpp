@@ -42,6 +42,7 @@ namespace Dal {
         Vector_<HazardPillar_> hazards_;
         // Lower-triangular matrix: entry (i, j) = d(hazard_i) / d(spread_j).
         Matrix_<> dHazardDSpread_;
+        bool usedCompiledJit_ = false;
     };
 
     [[nodiscard]] CdsValue_ PriceCreditDefaultSwap(const CdsSchedule_& schedule,

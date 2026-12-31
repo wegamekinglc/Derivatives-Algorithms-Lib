@@ -116,6 +116,84 @@ namespace {
                                                         {0.0, -rate * static_cast<double>(endDate - valDate) / 365.0}, DayBasis_("ACT365F"),
                                                         LogDfScheme_::Value_::LOG_LINEAR));
     }
+    XccyResettingCouponSpec_ MakeResettingPrincipal(const Date_& reset, const Date_& payment, double weight) {
+        XccyResettingCouponSpec_ rc;
+        rc.fxResetDate_ = reset;
+        rc.paymentDate_ = payment;
+        rc.foreignNotionalScale_ = weight;
+        rc.isPrincipalExchange_ = true;
+        return rc;
+    }
+
+    XccyResettingCouponSpec_ MakeResettingFloat(const Date_& reset,
+                                                const Date_& payment,
+                                                double weight,
+                                                const Date_& fixing,
+                                                const Date_& accStart,
+                                                const Date_& accEnd,
+                                                double dcf,
+                                                const String_& route) {
+        XccyResettingCouponSpec_ rc;
+        rc.fxResetDate_ = reset;
+        rc.fixingDate_ = fixing;
+        rc.accrualStart_ = accStart;
+        rc.accrualEnd_ = accEnd;
+        rc.paymentDate_ = payment;
+        rc.foreignNotionalScale_ = weight;
+        rc.isPrincipalExchange_ = false;
+        rc.isFloating_ = true;
+        rc.fixedRateOrSpread_ = 1.0 / dcf;
+        rc.rateAccrual_ = dcf;
+        rc.payAccrual_ = dcf;
+        rc.projectionTenor_ = route;
+        return rc;
+    }
+
+    MultiCcyXvaTrade_ LowerXccyProgramToMultiCcyTrade(const Dal::XccyGaussianMomentProgram_& program, double eurSpread) {
+        MultiCcyXvaTrade_ mtmSwap;
+        mtmSwap.tradeId_ = "MTM_XCCY_18M";
+        mtmSwap.nettingSetId_ = "NS_XCCY";
+        mtmSwap.resettingForeignCurrency_ = "EUR";
+        XvaTrade_ usdLeg{"USD_LEG", "NS_XCCY", {}, {}, {}, {}};
+        XvaTrade_ eurLeg{"EUR_LEG", "NS_XCCY", {}, {}, {}, {}};
+
+        for (const auto& term : program.Terms()) {
+            const double w = term.annuity_ ? (term.weight_ * eurSpread) : term.weight_;
+            if (!term.growth_.has_value()) {
+                if (term.foreignPayment_)
+                    eurLeg.fixedCoupons_.push_back({term.payment_, w});
+                else if (!term.reset_.has_value())
+                    usdLeg.fixedCoupons_.push_back({term.payment_, w});
+                else
+                    mtmSwap.resettingDomesticCoupons_.push_back(MakeResettingPrincipal(*term.reset_, term.payment_, w));
+                continue;
+            }
+            const auto& per = *term.growth_;
+            const double dcf = per.accrual_.dcf_;
+            if (term.foreignPayment_)
+                eurLeg.floatCoupons_.push_back({per.rateFixingTime_.Date(), per.schedule_.accrualStart_, per.schedule_.accrualEnd_, term.payment_,
+                                                w, dcf, dcf, 1.0 / dcf, term.projectionRoute_, std::nullopt});
+            else if (!term.reset_.has_value())
+                usdLeg.floatCoupons_.push_back({per.rateFixingTime_.Date(), per.schedule_.accrualStart_, per.schedule_.accrualEnd_, term.payment_,
+                                                w, dcf, dcf, 1.0 / dcf, term.projectionRoute_, std::nullopt});
+            else
+                mtmSwap.resettingDomesticCoupons_.push_back(MakeResettingFloat(*term.reset_, term.payment_, w, per.rateFixingTime_.Date(),
+                                                                               per.schedule_.accrualStart_, per.schedule_.accrualEnd_, dcf,
+                                                                               term.projectionRoute_));
+        }
+        mtmSwap.currencyLegs_.push_back({"USD", std::move(usdLeg)});
+        mtmSwap.currencyLegs_.push_back({"EUR", std::move(eurLeg)});
+        return mtmSwap;
+    }
+
+    Matrix_<> MakeDefault3x3XccyCorr() {
+        Matrix_<> c(3, 3, 0.0);
+        const double vals[3][3] = {{1.0, 0.30, -0.20}, {0.30, 1.0, -0.25}, {-0.20, -0.25, 1.0}};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                c(i, j) = vals[i][j];
+        return c;
+    }
 } // namespace
 
 TEST(XvaPhase4MultiCcyFvaTest, TestMultiCurrencyMartingalesXccyMomentsParityAndThreeCcyCsa) {
@@ -144,11 +222,7 @@ TEST(XvaPhase4MultiCcyFvaTest, TestMultiCurrencyMartingalesXccyMomentsParityAndT
     xspec.dynamics_.foreignSigma_ = {0.009};
     xspec.dynamics_.fxSigma_ = {0.12};
     xspec.dynamics_.factorNames_ = {"rate:USD", "rate:EUR", "fx:EUR/USD"};
-    xspec.dynamics_.correlation_ = Matrix_<>(3, 3, 0.0);
-    const double corrVals[3][3] = {{1.0, 0.30, -0.20}, {0.30, 1.0, -0.25}, {-0.20, -0.25, 1.0}};
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 3; ++j)
-            xspec.dynamics_.correlation_(i, j) = corrVals[i][j];
+    xspec.dynamics_.correlation_ = MakeDefault3x3XccyCorr();
 
     const XccyGaussianModelData_ xccyData("usd_eur_xccy", Handle_<XccyGaussianMarket_>(new XccyGaussianMarket_("mkt", xspec.market_)),
                                           Handle_<XccyGaussianDynamics_>(new XccyGaussianDynamics_("dyn", xspec.dynamics_)));
@@ -247,59 +321,7 @@ TEST(XvaPhase4MultiCcyFvaTest, TestMultiCurrencyMartingalesXccyMomentsParityAndT
         const auto program = Dal::LowerXccyGaussianMoments(prepared);
         const auto oracle = EvaluateXccyGaussianMoments<double>(program, mData);
 
-        // Translate every lowered XCCY moment term 1-to-1 into MultiCcyXvaTrade_.
-        MultiCcyXvaTrade_ mtmSwap;
-        mtmSwap.tradeId_ = "MTM_XCCY_18M";
-        mtmSwap.nettingSetId_ = "NS_XCCY";
-        mtmSwap.resettingForeignCurrency_ = "EUR";
-        XvaTrade_ usdLeg{"USD_LEG", "NS_XCCY", {}, {}, {}, {}};
-        XvaTrade_ eurLeg{"EUR_LEG", "NS_XCCY", {}, {}, {}, {}};
-
-        for (const auto& term : program.Terms()) {
-            const double w = term.annuity_ ? (term.weight_ * eurSpread) : term.weight_;
-            if (!term.growth_.has_value()) {
-                if (term.foreignPayment_) {
-                    eurLeg.fixedCoupons_.push_back({term.payment_, w});
-                } else if (!term.reset_.has_value()) {
-                    usdLeg.fixedCoupons_.push_back({term.payment_, w});
-                } else {
-                    XccyResettingCouponSpec_ rc;
-                    rc.fxResetDate_ = *term.reset_;
-                    rc.paymentDate_ = term.payment_;
-                    rc.foreignNotionalScale_ = w;
-                    rc.isPrincipalExchange_ = true;
-                    mtmSwap.resettingDomesticCoupons_.push_back(std::move(rc));
-                }
-            } else {
-                const auto& per = *term.growth_;
-                const double dcf = per.accrual_.dcf_;
-                // Pays w * (1 + dcf * L) = w * dcf * (L + 1/dcf).
-                if (term.foreignPayment_) {
-                    eurLeg.floatCoupons_.push_back({per.rateFixingTime_.Date(), per.schedule_.accrualStart_, per.schedule_.accrualEnd_,
-                                                    term.payment_, w, dcf, dcf, 1.0 / dcf, term.projectionRoute_, std::nullopt});
-                } else if (!term.reset_.has_value()) {
-                    usdLeg.floatCoupons_.push_back({per.rateFixingTime_.Date(), per.schedule_.accrualStart_, per.schedule_.accrualEnd_,
-                                                    term.payment_, w, dcf, dcf, 1.0 / dcf, term.projectionRoute_, std::nullopt});
-                } else {
-                    XccyResettingCouponSpec_ rc;
-                    rc.fxResetDate_ = *term.reset_;
-                    rc.fixingDate_ = per.rateFixingTime_.Date();
-                    rc.accrualStart_ = per.schedule_.accrualStart_;
-                    rc.accrualEnd_ = per.schedule_.accrualEnd_;
-                    rc.paymentDate_ = term.payment_;
-                    rc.foreignNotionalScale_ = w;
-                    rc.isPrincipalExchange_ = false;
-                    rc.isFloating_ = true;
-                    rc.fixedRateOrSpread_ = 1.0 / dcf;
-                    rc.rateAccrual_ = dcf;
-                    rc.payAccrual_ = dcf;
-                    rc.projectionTenor_ = term.projectionRoute_;
-                    mtmSwap.resettingDomesticCoupons_.push_back(std::move(rc));
-                }
-            }
-        }
-        mtmSwap.currencyLegs_.push_back({"USD", std::move(usdLeg)});
-        mtmSwap.currencyLegs_.push_back({"EUR", std::move(eurLeg)});
+        const MultiCcyXvaTrade_ mtmSwap = LowerXccyProgramToMultiCcyTrade(program, eurSpread);
 
         XvaEvaluationConfig_ cfg;
         cfg.clockGrid_ = ExposureClockGrid_::Uniform(xToday, {xToday, xStart, Date_(2027, 11, 4), Date_(2028, 5, 4), xEnd.AddDays(5)});

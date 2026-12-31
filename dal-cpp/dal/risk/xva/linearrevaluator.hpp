@@ -174,6 +174,8 @@ namespace Dal::Xva {
 
         [[nodiscard]] bool IsCashflowAlive(const Date_& paymentDate, const Date_& obsDate) const noexcept;
 
+        struct Detail_;
+
     public:
         LinearRevaluator_(const GsrPathEngine_& engine,
                           const Vector_<XvaTrade_>& trades,

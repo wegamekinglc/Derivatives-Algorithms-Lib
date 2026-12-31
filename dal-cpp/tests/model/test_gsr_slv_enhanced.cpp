@@ -2,6 +2,9 @@
 
 #include <cmath>
 
+#include <dal/math/aad/engine.hpp>
+#include <dal/math/aad/jitrecord.hpp>
+#include <dal/math/aad/statistics.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/model/gsreuropean.hpp>
 #include <dal/model/gsrmarketcalibration.hpp>
@@ -84,6 +87,31 @@ namespace {
         const double T = (sw.expiry_ - curve.evaluationDate_) / 365.0;
         return Dal::Distribution::BachelierIV(mkt.forward_, sw.strike_, sw.type_, price / mkt.annuity_) / std::sqrt(T) * 1e4;
     }
+    void BuildExperimentB1Quotes(const Date_& today,
+                                 const MultiFactorGSRModelData_& gsr,
+                                 double fwd,
+                                 Vector_<VolQuote_>* qB1,
+                                 Vector_<VolQuote_>* hB1) {
+        const double atm1 = NormalIvBp(*gsr.curve_, MakeSwaption(today, 3, 1, fwd), PriceGSREuropeanOption(gsr, MakeSwaption(today, 3, 1, fwd), {32, true}).price_) * 1e-4;
+        const double atm5 = NormalIvBp(*gsr.curve_, MakeSwaption(today, 3, 5, fwd), PriceGSREuropeanOption(gsr, MakeSwaption(today, 3, 5, fwd), {32, true}).price_) * 1e-4;
+        const double atm10 = NormalIvBp(*gsr.curve_, MakeSwaption(today, 3, 10, fwd), PriceGSREuropeanOption(gsr, MakeSwaption(today, 3, 10, fwd), {32, true}).price_) * 1e-4;
+        const auto smileB1 = [&](int tenor, double rk) {
+            if (tenor == 1)
+                return atm1 + 0.15 * rk + 3.0 * rk * rk;
+            return (tenor == 10 ? atm10 - 0.12 * rk : atm5 + 0.015 * rk) + 3.0 * rk * rk;
+        };
+        for (const int tenor : {1, 10}) {
+            for (const double rk : {-0.010, -0.005, 0.0, 0.005, 0.010})
+                qB1->push_back({"3Yx" + String::FromInt(tenor) + "Y_" + String::FromInt(static_cast<int>(std::llround(rk * 1e4))),
+                                MakeSwaption(today, 3, tenor, fwd + rk), smileB1(tenor, rk), 0.0005});
+            for (const double rk : {-0.0075, 0.0075})
+                hB1->push_back({"H3Yx" + String::FromInt(tenor) + "Y_" + String::FromInt(static_cast<int>(std::llround(rk * 1e4))),
+                                MakeSwaption(today, 3, tenor, fwd + rk), smileB1(tenor, rk), 0.0005});
+        }
+        for (const double rk : {-0.010, 0.0, 0.010})
+            hB1->push_back({"H3Yx5Y_" + String::FromInt(static_cast<int>(std::llround(rk * 1e4))), MakeSwaption(today, 3, 5, fwd + rk),
+                            smileB1(5, rk), 0.0005});
+    }
 } // namespace
 
 TEST(GsrSlvEnhancedTest, TestScalarDegeneracyMatchesBaseGsrSlvAndPreservesMartingale) {
@@ -126,6 +154,11 @@ TEST(GsrSlvEnhancedTest, TestScalarDegeneracyMatchesBaseGsrSlvAndPreservesMartin
     const auto enhEuler = PriceGSRSLVEnhanced(enhModel, opts, 8192, 1729);
     enhModel.varianceScheme_ = GSRSLVVarianceScheme_::Value_::AndersenQE;
     const auto enhQe = PriceGSRSLVEnhanced(enhModel, opts, 8192, 1729);
+
+    if (Dal::AAD::Jit::Available() && Dal::AAD::CurrentEngine() == "JIT") {
+        ASSERT_TRUE(enhEuler.usedCompiledJit_);
+        ASSERT_TRUE(enhQe.usedCompiledJit_);
+    }
 
     ASSERT_LT(enhEuler.numeraireMartingaleError_, 2e-3);
     ASSERT_LT(enhQe.numeraireMartingaleError_, 2e-3);
@@ -215,7 +248,13 @@ TEST(GsrSlvEnhancedTest, TestExperimentB2AndersenQeEliminatesFellerViolationStep
         cal.maxIterations_ = 15;
         cal.smoothingWeight_ = 0.01;
 
+        const auto statsBefore = Dal::AAD::SweepStatistics();
         const auto res = CalibrateGSRSLVEnhanced(init, qB2, params, cal, hB2);
+        const auto statsAfter = Dal::AAD::SweepStatistics();
+        if (Dal::AAD::Jit::Available() && Dal::AAD::CurrentEngine() == "JIT") {
+            ASSERT_TRUE(res.usedCompiledJit_);
+            ASSERT_GT(statsAfter.jit_, statsBefore.jit_);
+        }
         ASSERT_TRUE(res.numericalValidationPassed_);
         ASSERT_GT(res.model_.volOfVol_, 0.5);
         ASSERT_LT(res.inSampleIvRmseBp_, 1.5);
@@ -227,35 +266,8 @@ TEST(GsrSlvEnhancedTest, TestExperimentB1PerFactorLeverageSolvesOpposingCrossTen
     const Date_ today(2026, 1, 2);
     const auto gsr = BuildAligned2FGsr(today, 15);
     const double fwd = std::expm1(0.02);
-
-    const Swaption_ sw1 = MakeSwaption(today, 3, 1, fwd);
-    const Swaption_ sw5 = MakeSwaption(today, 3, 5, fwd);
-    const Swaption_ sw10 = MakeSwaption(today, 3, 10, fwd);
-    const double atm1 = NormalIvBp(*gsr->curve_, sw1, PriceGSREuropeanOption(*gsr, sw1, {32, true}).price_) * 1e-4;
-    const double atm5 = NormalIvBp(*gsr->curve_, sw5, PriceGSREuropeanOption(*gsr, sw5, {32, true}).price_) * 1e-4;
-    const double atm10 = NormalIvBp(*gsr->curve_, sw10, PriceGSREuropeanOption(*gsr, sw10, {32, true}).price_) * 1e-4;
-
-    // Opposing cross-tenor skew: 3Yx1Y (+15bp/100bp) vs 3Yx10Y (-12bp/100bp).
-    const auto smileB1 = [&](int tenor, double rk) {
-        if (tenor == 1)
-            return atm1 + 0.15 * rk + 3.0 * rk * rk;
-        if (tenor == 10)
-            return atm10 - 0.12 * rk + 3.0 * rk * rk;
-        return atm5 + 0.015 * rk + 3.0 * rk * rk;
-    };
-
     Vector_<VolQuote_> qB1, hB1;
-    for (const int tenor : {1, 10}) {
-        for (const double rk : {-0.010, -0.005, 0.0, 0.005, 0.010})
-            qB1.push_back({"3Yx" + String::FromInt(tenor) + "Y_" + String::FromInt(static_cast<int>(std::llround(rk * 1e4))),
-                           MakeSwaption(today, 3, tenor, fwd + rk), smileB1(tenor, rk), 0.0005});
-        for (const double rk : {-0.0075, 0.0075})
-            hB1.push_back({"H3Yx" + String::FromInt(tenor) + "Y_" + String::FromInt(static_cast<int>(std::llround(rk * 1e4))),
-                           MakeSwaption(today, 3, tenor, fwd + rk), smileB1(tenor, rk), 0.0005});
-    }
-    for (const double rk : {-0.010, 0.0, 0.010})
-        hB1.push_back({"H3Yx5Y_" + String::FromInt(static_cast<int>(std::llround(rk * 1e4))), MakeSwaption(today, 3, 5, fwd + rk), smileB1(5, rk),
-                       0.0005});
+    BuildExperimentB1Quotes(today, *gsr, fwd, &qB1, &hB1);
 
     GSRSLVEnhancedCalibrationSettings_ cal;
     cal.pricingPaths_ = 4096;
@@ -343,4 +355,66 @@ TEST(GsrSlvEnhancedTest, TestOwnFactorCoordinateEnablesConstantShortRateCurveSha
     const double iv10Hi = NormalIvBp(*gsr->curve_, std::get<Swaption_>(opts[3]), res.prices_[3]);
     ASSERT_GT(iv10Hi - iv10Lo, 5.0);
     ASSERT_GT((iv10Hi - iv10Lo) - (iv1Hi - iv1Lo), 3.0);
+}
+
+TEST(GsrSlvEnhancedTest, TestCompiledJitAadMatchesScalarFallbackAndFdCalibration) {
+    const Date_ today(2026, 1, 2);
+    const auto gsr = BuildAligned2FGsr(today, 10);
+    const double fwd = std::expm1(0.02);
+
+    GSRSLVEnhancedModelData_ m;
+    m.name_ = "jit_parity";
+    m.gaussian_ = gsr;
+    m.leverage_ = GSRFactorLeverageData_::UniformPerFactor(2, {-0.02, 0.0, 0.02}, {0.0}, 1.0, false);
+    m.leverage_.factorSurfaces_[0](0, 0) = 1.2;
+    m.leverage_.factorSurfaces_[0](2, 0) = 0.85;
+    m.leverage_.factorSurfaces_[1](0, 0) = 0.9;
+    m.leverage_.factorSurfaces_[1](2, 0) = 1.15;
+    m.kappa_ = 0.6;
+    m.volOfVol_ = 0.45;
+    m.varianceCorrelations_ = {-0.15, 0.10};
+    m.maxStep_ = 0.25;
+    m.varianceScheme_ = GSRSLVVarianceScheme_::Value_::AndersenQE;
+
+    const Vector_<EuropeanRateOption_> opts{MakeSwaption(today, 3, 5, fwd - 0.01), MakeSwaption(today, 3, 5, fwd),
+                                            MakeSwaption(today, 3, 5, fwd + 0.01)};
+    const auto jitPx = PriceGSRSLVEnhanced(m, opts, 2048, 777);
+    {
+        Dal::AAD::EngineScope_ aadet("AADET");
+        const auto scalarPx = PriceGSRSLVEnhanced(m, opts, 2048, 777);
+        ASSERT_FALSE(scalarPx.usedCompiledJit_);
+        for (size_t i = 0; i < opts.size(); ++i)
+            ASSERT_NEAR(jitPx.prices_[i], scalarPx.prices_[i], 1e-12);
+    }
+
+    Vector_<VolQuote_> quotes;
+    for (size_t i = 0; i < opts.size(); ++i) {
+        const double iv = NormalIvBp(*gsr->curve_, std::get<Swaption_>(opts[i]), jitPx.prices_[i]) * 1e-4;
+        quotes.push_back({"Q_" + String::FromInt(static_cast<int>(i)), opts[i], iv, 0.0005});
+    }
+
+    GSRSLVEnhancedModelData_ init = m;
+    init.leverage_ = GSRFactorLeverageData_::UniformPerFactor(2, {-0.02, 0.0, 0.02}, {0.0}, 1.0, false);
+    Vector_<GSRSLVCalibrationParameter_> params{{"leverage:0:0:0", 0.2, 2.5, 1.0}, {"leverage:0:2:0", 0.2, 2.5, 1.0},
+                                                {"leverage:1:0:0", 0.2, 2.5, 1.0}, {"leverage:1:2:0", 0.2, 2.5, 1.0}};
+
+    GSRSLVEnhancedCalibrationSettings_ calJit;
+    calJit.pricingPaths_ = 2048;
+    calJit.validationPaths_ = 2048;
+    calJit.maxIterations_ = 12;
+    calJit.useJitAadJacobian_ = true;
+    const auto statsBefore = Dal::AAD::SweepStatistics();
+    const auto resJit = CalibrateGSRSLVEnhanced(init, quotes, params, calJit);
+    const auto statsAfter = Dal::AAD::SweepStatistics();
+
+    GSRSLVEnhancedCalibrationSettings_ calFd = calJit;
+    calFd.useJitAadJacobian_ = false;
+    const auto resFd = CalibrateGSRSLVEnhanced(init, quotes, params, calFd);
+
+    if (Dal::AAD::Jit::Available() && Dal::AAD::CurrentEngine() == "JIT") {
+        ASSERT_TRUE(resJit.usedCompiledJit_);
+        ASSERT_GT(statsAfter.jit_, statsBefore.jit_);
+    }
+    ASSERT_LT(resJit.inSampleIvRmseBp_, 0.25);
+    ASSERT_NEAR(resJit.inSampleIvRmseBp_, resFd.inSampleIvRmseBp_, 0.25);
 }

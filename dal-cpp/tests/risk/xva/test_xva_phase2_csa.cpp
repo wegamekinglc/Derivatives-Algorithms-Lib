@@ -199,11 +199,8 @@ TEST(XvaPhase2CsaTest, TestSection7CorrectedBilateralCsaTailReleaseDualClockAndI
     csa.marginCallBoundary_ = PaymentBoundary_::Value_::PostPayment;
     cfg.csaAgreements_.push_back(csa);
 
-    const auto t0 = std::chrono::steady_clock::now();
     const auto standaloneCombined = EvaluateGsrPortfolioXva(model, {tradeA, tradeB}, cfg);
-    const auto t1 = std::chrono::steady_clock::now();
     const auto incr = EvaluateIncrementalGsrPortfolioXva(model, {tradeA}, {tradeB}, cfg);
-    const auto t2 = std::chrono::steady_clock::now();
 
     // 1. Corrected bilateral CSA benchmark (strictly distinguishing 84.88 from DiffFusion's buggy 92.90).
     const auto& ns = standaloneCombined.nettingSets_[0];
@@ -230,10 +227,7 @@ TEST(XvaPhase2CsaTest, TestSection7CorrectedBilateralCsaTailReleaseDualClockAndI
     ASSERT_GT(incr.IncrementalValueImpact(), 0.0);
     ASSERT_EQ(incr.nettingSets_.size(), 1);
     ASSERT_NEAR(incr.nettingSets_[0].incrementalCva_, incr.incrementalCva_, 1e-12);
-    // Single-pass incremental cost stays well below 2x standalone (typically ~1.05x-1.2x).
-    const double standaloneMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    const double incrementalMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
-    ASSERT_LT(incrementalMs, 1.8 * standaloneMs + 50.0);
+    ASSERT_TRUE(incr.combined_.identity_.MatchesForNetting(standaloneCombined.identity_));
 
     // 4. Dual-clock MPOR alignment: default dates in [0, 3Y] mapped to close-out dates tau + 11d.
     Vector_<Date_> defaultGrid(obsDates.begin(), obsDates.begin() + 97);

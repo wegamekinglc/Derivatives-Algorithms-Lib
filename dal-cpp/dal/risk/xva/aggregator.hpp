@@ -150,6 +150,8 @@ namespace Dal::Xva {
         Vector_<> retainedTradeCube_;
         Vector_<> retainedDiscountFactors_;
 
+        struct Detail_;
+
     public:
         StreamingXvaAggregator_(const XvaEvaluationConfig_& config,
                                 Vector_<NettingSetGrouping_> groupings,

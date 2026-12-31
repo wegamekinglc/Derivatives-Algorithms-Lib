@@ -8,6 +8,69 @@
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal::Xva {
+    namespace {
+        void ValidateCsaFxMap(const std::map<String_, Vector_<>>& csaFxRates, size_t expectedSize) {
+            for (const auto& [nsId, fx] : csaFxRates) {
+                REQUIRE(!nsId.empty() && fx.size() == expectedSize, "InvalidTradeExposureChunk: csaFxRates size mismatch");
+                for (const double rate : fx)
+                    REQUIRE(std::isfinite(rate) && rate > 0.0, "InvalidTradeExposureChunk: FX spot must be finite and positive");
+            }
+        }
+
+        void InterleaveTradeBuffers(const Vector_<>& lhs,
+                                    const Vector_<>& rhs,
+                                    size_t nPaths,
+                                    size_t nObs,
+                                    size_t nL,
+                                    size_t nR,
+                                    Vector_<>* out) {
+            const size_t nTotal = nL + nR;
+            out->Resize(nPaths * nObs * nTotal);
+            for (size_t p = 0; p < nPaths; ++p) {
+                for (size_t o = 0; o < nObs; ++o) {
+                    const double* srcL = &lhs[(p * nObs + o) * nL];
+                    const double* srcR = &rhs[(p * nObs + o) * nR];
+                    double* dst = &(*out)[(p * nObs + o) * nTotal];
+                    for (size_t i = 0; i < nL; ++i)
+                        dst[i] = srcL[i];
+                    for (size_t i = 0; i < nR; ++i)
+                        dst[nL + i] = srcR[i];
+                }
+            }
+        }
+
+        void MergeCsaFxMaps(const std::map<String_, Vector_<>>& rhsFx, std::map<String_, Vector_<>>* mergedFx) {
+            for (const auto& [nsId, fx] : rhsFx) {
+                const auto it = mergedFx->find(nsId);
+                if (it == mergedFx->end()) {
+                    mergedFx->emplace(nsId, fx);
+                } else {
+                    for (size_t i = 0; i < fx.size(); ++i)
+                        REQUIRE(std::abs(it->second[i] - fx[i]) <= 1e-12 * std::max(1.0, std::abs(it->second[i])),
+                                "ScenarioIdentityMismatch: csaFxRates diverge between merged chunks for '" + nsId + "'");
+                }
+            }
+        }
+
+        void VerifyCreditWeightMatch(const Vector_<>& lhs, const Vector_<>& rhs, const char* msg) {
+            REQUIRE(lhs.size() == rhs.size(), "ScenarioIdentityMismatch: pathwise credit weights size mismatch between merged chunks");
+            for (size_t i = 0; i < lhs.size(); ++i)
+                REQUIRE(std::abs(lhs[i] - rhs[i]) <= 1e-12, msg);
+        }
+
+        std::optional<PathwiseCreditWeights_> MergePathwiseWeights(const std::optional<PathwiseCreditWeights_>& lhs,
+                                                                   const std::optional<PathwiseCreditWeights_>& rhs) {
+            if (lhs.has_value() && rhs.has_value()) {
+                VerifyCreditWeightMatch(lhs->counterpartyIntervalProb_, rhs->counterpartyIntervalProb_,
+                                        "ScenarioIdentityMismatch: pathwise counterparty credit weights diverge between merged chunks");
+                VerifyCreditWeightMatch(lhs->ownIntervalProb_, rhs->ownIntervalProb_,
+                                        "ScenarioIdentityMismatch: pathwise own credit weights diverge between merged chunks");
+                return lhs;
+            }
+            return lhs.has_value() ? lhs : rhs;
+        }
+    } // namespace
+
     void TradeExposureChunk_::Validate() const {
         REQUIRE(identity_.IsValid(), "InvalidTradeExposureChunk: invalid scenario identity");
         REQUIRE(!tradeIds_.empty() && tradeIds_.size() == nettingSetIds_.size(),
@@ -25,11 +88,7 @@ namespace Dal::Xva {
         if (!marginMtm_.empty())
             REQUIRE(marginMtm_.size() == mtm_.size(), "InvalidTradeExposureChunk: marginMtm buffer size mismatch");
         REQUIRE(discountFactors_.size() == nPaths * nObs, "InvalidTradeExposureChunk: discount factor buffer size mismatch");
-        for (const auto& [nsId, fx] : csaFxRates_) {
-            REQUIRE(!nsId.empty() && fx.size() == nPaths * nObs, "InvalidTradeExposureChunk: csaFxRates size mismatch");
-            for (const double rate : fx)
-                REQUIRE(std::isfinite(rate) && rate > 0.0, "InvalidTradeExposureChunk: FX spot must be finite and positive");
-        }
+        ValidateCsaFxMap(csaFxRates_, nPaths * nObs);
     }
 
     Vector_<NettingSetGrouping_> BuildNettingSetGroupings(const Vector_<String_>& tradeIds, const Vector_<String_>& nettingSetIds) {
@@ -75,12 +134,10 @@ namespace Dal::Xva {
         merged.identity_ = lhs.identity_;
         merged.observationDates_ = lhs.observationDates_;
         merged.discountFactors_ = lhs.discountFactors_;
-
         const size_t nL = lhs.NumTrades();
         const size_t nR = rhs.NumTrades();
-        const size_t nTotal = nL + nR;
-        merged.tradeIds_.reserve(nTotal);
-        merged.nettingSetIds_.reserve(nTotal);
+        merged.tradeIds_.reserve(nL + nR);
+        merged.nettingSetIds_.reserve(nL + nR);
         for (size_t i = 0; i < nL; ++i) {
             merged.tradeIds_.push_back(lhs.tradeIds_[i]);
             merged.nettingSetIds_.push_back(lhs.nettingSetIds_[i]);
@@ -90,65 +147,15 @@ namespace Dal::Xva {
             merged.nettingSetIds_.push_back(rhs.nettingSetIds_[i]);
         }
 
-        const size_t nPaths = lhs.NumPaths();
-        const size_t nObs = lhs.NumObservationDates();
-        merged.mtm_.Resize(nPaths * nObs * nTotal);
-        for (size_t p = 0; p < nPaths; ++p) {
-            for (size_t o = 0; o < nObs; ++o) {
-                const double* srcL = &lhs.mtm_[(p * nObs + o) * nL];
-                const double* srcR = &rhs.mtm_[(p * nObs + o) * nR];
-                double* dst = &merged.mtm_[(p * nObs + o) * nTotal];
-                for (size_t i = 0; i < nL; ++i)
-                    dst[i] = srcL[i];
-                for (size_t i = 0; i < nR; ++i)
-                    dst[nL + i] = srcR[i];
-            }
-        }
+        InterleaveTradeBuffers(lhs.mtm_, rhs.mtm_, lhs.NumPaths(), lhs.NumObservationDates(), nL, nR, &merged.mtm_);
         if (!lhs.marginMtm_.empty() || !rhs.marginMtm_.empty()) {
-            const Vector_<>& lhsMargin = lhs.marginMtm_.empty() ? lhs.mtm_ : lhs.marginMtm_;
-            const Vector_<>& rhsMargin = rhs.marginMtm_.empty() ? rhs.mtm_ : rhs.marginMtm_;
-            merged.marginMtm_.Resize(nPaths * nObs * nTotal);
-            for (size_t p = 0; p < nPaths; ++p) {
-                for (size_t o = 0; o < nObs; ++o) {
-                    const double* srcL = &lhsMargin[(p * nObs + o) * nL];
-                    const double* srcR = &rhsMargin[(p * nObs + o) * nR];
-                    double* dst = &merged.marginMtm_[(p * nObs + o) * nTotal];
-                    for (size_t i = 0; i < nL; ++i)
-                        dst[i] = srcL[i];
-                    for (size_t i = 0; i < nR; ++i)
-                        dst[nL + i] = srcR[i];
-                }
-            }
+            const Vector_<>& lhsM = lhs.marginMtm_.empty() ? lhs.mtm_ : lhs.marginMtm_;
+            const Vector_<>& rhsM = rhs.marginMtm_.empty() ? rhs.mtm_ : rhs.marginMtm_;
+            InterleaveTradeBuffers(lhsM, rhsM, lhs.NumPaths(), lhs.NumObservationDates(), nL, nR, &merged.marginMtm_);
         }
         merged.csaFxRates_ = lhs.csaFxRates_;
-        for (const auto& [nsId, fx] : rhs.csaFxRates_) {
-            const auto it = merged.csaFxRates_.find(nsId);
-            if (it == merged.csaFxRates_.end()) {
-                merged.csaFxRates_.emplace(nsId, fx);
-            } else {
-                for (size_t i = 0; i < fx.size(); ++i)
-                    REQUIRE(std::abs(it->second[i] - fx[i]) <= 1e-12 * std::max(1.0, std::abs(it->second[i])),
-                            "ScenarioIdentityMismatch: csaFxRates diverge between merged chunks for '" + nsId + "'");
-            }
-        }
-        if (lhs.pathwiseCreditWeights_.has_value() && rhs.pathwiseCreditWeights_.has_value()) {
-            const auto& lw = *lhs.pathwiseCreditWeights_;
-            const auto& rw = *rhs.pathwiseCreditWeights_;
-            REQUIRE(lw.counterpartyIntervalProb_.size() == rw.counterpartyIntervalProb_.size() &&
-                        lw.ownIntervalProb_.size() == rw.ownIntervalProb_.size(),
-                    "ScenarioIdentityMismatch: pathwise credit weights size mismatch between merged chunks");
-            for (size_t i = 0; i < lw.counterpartyIntervalProb_.size(); ++i)
-                REQUIRE(std::abs(lw.counterpartyIntervalProb_[i] - rw.counterpartyIntervalProb_[i]) <= 1e-12,
-                        "ScenarioIdentityMismatch: pathwise counterparty credit weights diverge between merged chunks");
-            for (size_t i = 0; i < lw.ownIntervalProb_.size(); ++i)
-                REQUIRE(std::abs(lw.ownIntervalProb_[i] - rw.ownIntervalProb_[i]) <= 1e-12,
-                        "ScenarioIdentityMismatch: pathwise own credit weights diverge between merged chunks");
-            merged.pathwiseCreditWeights_ = lhs.pathwiseCreditWeights_;
-        } else if (lhs.pathwiseCreditWeights_.has_value()) {
-            merged.pathwiseCreditWeights_ = lhs.pathwiseCreditWeights_;
-        } else if (rhs.pathwiseCreditWeights_.has_value()) {
-            merged.pathwiseCreditWeights_ = rhs.pathwiseCreditWeights_;
-        }
+        MergeCsaFxMaps(rhs.csaFxRates_, &merged.csaFxRates_);
+        merged.pathwiseCreditWeights_ = MergePathwiseWeights(lhs.pathwiseCreditWeights_, rhs.pathwiseCreditWeights_);
         merged.Validate();
         return merged;
     }

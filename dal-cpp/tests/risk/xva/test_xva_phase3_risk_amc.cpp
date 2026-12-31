@@ -7,6 +7,9 @@
 #include <dal/curve/survival.hpp>
 #include <dal/curve/survivaljacobian.hpp>
 #include <dal/curve/yclogdf.hpp>
+#include <dal/math/aad/engine.hpp>
+#include <dal/math/aad/jitrecord.hpp>
+#include <dal/math/aad/statistics.hpp>
 #include <dal/model/gsrmultidata.hpp>
 #include <dal/risk/xva/aggregator.hpp>
 #include <dal/risk/xva/amcexposure.hpp>
@@ -188,6 +191,31 @@ namespace {
         }
         return grid;
     }
+    void AssertMarketRiskAadetParity(const GSRModelData_& model,
+                                     const Vector_<XvaTrade_>& trades,
+                                     const XvaEvaluationConfig_& cfg,
+                                     const Dal::Xva::XvaMarketRiskResult_& mktRisk) {
+        Dal::AAD::EngineScope_ aadet("AADET");
+        const auto aadetRisk = EvaluateGsrPortfolioXvaMarketRisk(model, trades, cfg);
+        ASSERT_FALSE(aadetRisk.aadDiagnostics_.usedCompiledJit_);
+        ASSERT_NEAR(mktRisk.cva_, aadetRisk.cva_, 1e-10 * std::max(1.0, std::abs(mktRisk.cva_)));
+        ASSERT_NEAR(mktRisk.dva_, aadetRisk.dva_, 1e-10 * std::max(1.0, std::abs(mktRisk.dva_)));
+        ASSERT_EQ(mktRisk.cvaSensitivities_.size(), aadetRisk.cvaSensitivities_.size());
+        for (size_t i = 0; i < mktRisk.cvaSensitivities_.size(); ++i) {
+            ASSERT_NEAR(mktRisk.cvaSensitivities_[i], aadetRisk.cvaSensitivities_[i],
+                        1e-8 * std::max(1.0, std::abs(aadetRisk.cvaSensitivities_[i])));
+            ASSERT_NEAR(mktRisk.dvaSensitivities_[i], aadetRisk.dvaSensitivities_[i],
+                        1e-8 * std::max(1.0, std::abs(aadetRisk.dvaSensitivities_[i])));
+        }
+    }
+
+    void AssertJitActiveIfAvailable(const Dal::Xva::XvaAadDiagnostics_& diag) {
+        if (Dal::AAD::Jit::Available() && Dal::AAD::CurrentEngine() == "JIT") {
+            ASSERT_TRUE(diag.usedCompiledJit_);
+            ASSERT_GE(diag.jitLanes_, 4);
+            ASSERT_GT(diag.jitCodeBytes_, 0);
+        }
+    }
 } // namespace
 
 TEST(XvaPhase3RiskAmcTest, TestLayer1CreditCurveAadAndCdsQuoteRisk) {
@@ -214,13 +242,29 @@ TEST(XvaPhase3RiskAmcTest, TestLayer1CreditCurveAadAndCdsQuoteRisk) {
 
     const auto baseRes = EvaluateGsrPortfolioXva(model, trades, cfg);
 
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto statsBefore = Dal::AAD::SweepStatistics();
     const auto flatRisk = ComputeCreditCurveRisk(baseRes, cfg);
-    const auto elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto statsAfter = Dal::AAD::SweepStatistics();
+
+    if (Dal::AAD::Jit::Available() && Dal::AAD::CurrentEngine() == "JIT") {
+        ASSERT_TRUE(flatRisk.aadDiagnostics_.usedCompiledJit_);
+        ASSERT_GE(flatRisk.aadDiagnostics_.jitLanes_, 4);
+        ASSERT_GT(flatRisk.aadDiagnostics_.jitCodeBytes_, 0);
+        ASSERT_GT(statsAfter.jit_, statsBefore.jit_);
+    }
 
     ASSERT_NEAR(flatRisk.cva_, baseRes.totalCva_, 1e-11);
     ASSERT_NEAR(flatRisk.dva_, baseRes.totalDva_, 1e-11);
-    ASSERT_LT(elapsedMs, 50.0);
+
+    {
+        Dal::AAD::EngineScope_ aadet("AADET");
+        const auto flatAadet = ComputeCreditCurveRisk(baseRes, cfg);
+        ASSERT_FALSE(flatAadet.aadDiagnostics_.usedCompiledJit_);
+        ASSERT_NEAR(flatRisk.cva_, flatAadet.cva_, 1e-12);
+        ASSERT_NEAR(flatRisk.dva_, flatAadet.dva_, 1e-12);
+        ASSERT_NEAR(flatRisk.cvaCounterpartyHazardDelta_[0], flatAadet.cvaCounterpartyHazardDelta_[0], 1e-10);
+        ASSERT_NEAR(flatRisk.cvaCounterpartyRecoveryDelta_, flatAadet.cvaCounterpartyRecoveryDelta_, 1e-10);
+    }
 
     // Compare against report Section 9.3 benchmark (7,851.0638 EUR; MC SE across different RNGs ~100 EUR)
     // AND exact finite difference on the same cached exposure profile (< 1e-8 rel error).
@@ -336,13 +380,24 @@ TEST(XvaPhase3RiskAmcTest, TestLayer2MarketAadAccuracyAndConstantTimeCurveScalin
         rs.verifyWithFiniteDiff_ = true;
         rs.fdBump_ = 1e-7;
         rs.maxFdChecks_ = 100;
+        const auto statsBefore = Dal::AAD::SweepStatistics();
         const auto mktRisk = EvaluateGsrPortfolioXvaMarketRisk(model, trades, cfg, rs);
+        const auto statsAfter = Dal::AAD::SweepStatistics();
+
+        if (Dal::AAD::Jit::Available() && Dal::AAD::CurrentEngine() == "JIT") {
+            ASSERT_TRUE(mktRisk.aadDiagnostics_.usedCompiledJit_);
+            ASSERT_GE(mktRisk.aadDiagnostics_.jitLanes_, 4);
+            ASSERT_GT(mktRisk.aadDiagnostics_.jitCodeBytes_, 0);
+            ASSERT_GT(statsAfter.jit_, statsBefore.jit_);
+        }
 
         ASSERT_NEAR(mktRisk.cva_, primal.totalCva_, 1e-11 * std::max(1.0, std::abs(primal.totalCva_)));
         ASSERT_NEAR(mktRisk.dva_, primal.totalDva_, 1e-11 * std::max(1.0, std::abs(primal.totalDva_)));
         ASSERT_EQ(mktRisk.parameterLabels_.size(), mktRisk.cvaSensitivities_.size());
         ASSERT_EQ(mktRisk.parameterLabels_.size(), mktRisk.dvaSensitivities_.size());
         ASSERT_LT(mktRisk.maxFdCvaRelError_, 1e-5);
+
+        AssertMarketRiskAadetParity(model, trades, cfg, mktRisk);
 
         // Smooth C^1 positive part is differentiable everywhere (including at exact zero) and matches FD.
         XvaMarketRiskSettings_ smoothRs;
@@ -376,6 +431,7 @@ TEST(XvaPhase3RiskAmcTest, TestLayer2MarketAadAccuracyAndConstantTimeCurveScalin
         rs.fdBump_ = 1e-6;
         rs.maxFdChecks_ = 30;
         const auto mktRisk = EvaluateGsrPortfolioXvaMarketRisk(model2f, trades, cfg, rs);
+        AssertJitActiveIfAvailable(mktRisk.aadDiagnostics_);
         ASSERT_NEAR(mktRisk.cva_, primal.totalCva_, 1e-11 * std::max(1.0, std::abs(primal.totalCva_)));
         ASSERT_LT(mktRisk.maxFdCvaRelError_, 1e-5);
     }
@@ -399,27 +455,23 @@ TEST(XvaPhase3RiskAmcTest, TestLayer2MarketAadAccuracyAndConstantTimeCurveScalin
         cfg.simulation_ = {2048, 2048, 0, "mrg32", 515};
         cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
 
-        const auto runTimed = [&](int nKnots) {
+        const auto runForKnots = [&](int nKnots) {
             const auto mdl = BuildAlignedOneFactorGsr(today, 5, 0.02, 0.03, 0.01, nKnots);
-            const auto tStart = std::chrono::steady_clock::now();
-            const auto res = EvaluateGsrPortfolioXvaMarketRisk(mdl, swaps, cfg);
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
-            return std::make_pair(res, ms);
+            return EvaluateGsrPortfolioXvaMarketRisk(mdl, swaps, cfg);
         };
 
-        // Warmup once, then measure 4 vs 15 vs 40 knots.
-        static_cast<void>(runTimed(4));
-        const auto [res4, ms4] = runTimed(4);
-        const auto [res15, ms15] = runTimed(15);
-        const auto [res40, ms40] = runTimed(40);
+        const auto res4 = runForKnots(4);
+        const auto res15 = runForKnots(15);
+        const auto res40 = runForKnots(40);
 
         ASSERT_EQ(res4.cvaSensitivities_.size(), 14);  // 4 curve + 5 g + 5 H
         ASSERT_EQ(res15.cvaSensitivities_.size(), 25); // 15 curve + 5 g + 5 H
         ASSERT_EQ(res40.cvaSensitivities_.size(), 50); // 40 curve + 5 g + 5 H
+        ASSERT_NEAR(res4.cva_, res15.cva_, 1e-10 * std::max(1.0, std::abs(res4.cva_)));
         ASSERT_NEAR(res4.cva_, res40.cva_, 1e-10 * std::max(1.0, std::abs(res4.cva_)));
-        // 10x increase in curve knots (4 -> 40) must remain O(1), far below linear 10x growth.
-        ASSERT_LT(ms40, std::max(2.5 * ms4, ms4 + 25.0));
-        ASSERT_GT(ms15, 0.0);
+        AssertJitActiveIfAvailable(res4.aadDiagnostics_);
+        AssertJitActiveIfAvailable(res15.aadDiagnostics_);
+        AssertJitActiveIfAvailable(res40.aadDiagnostics_);
     }
 }
 

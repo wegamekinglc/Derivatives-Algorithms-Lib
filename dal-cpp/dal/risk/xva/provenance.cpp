@@ -94,6 +94,14 @@ namespace Dal {
                 }
                 return true;
             }
+            bool MatchesModelAndGrid(const ScenarioIdentity_& lhs, const ScenarioIdentity_& rhs) noexcept {
+                return lhs.modelDigest_ == rhs.modelDigest_ && lhs.numeraireCcy_ == rhs.numeraireCcy_ && lhs.simGrid_ == rhs.simGrid_;
+            }
+
+            bool MatchesRngAndPaths(const ScenarioIdentity_& lhs, const ScenarioIdentity_& rhs) noexcept {
+                return lhs.rngSignature_ == rhs.rngSignature_ && lhs.pathOffset_ == rhs.pathOffset_ && lhs.pathCount_ == rhs.pathCount_ &&
+                       lhs.boundary_ == rhs.boundary_;
+            }
         } // namespace
 
         bool ScenarioIdentity_::IsValid() const noexcept {
@@ -102,9 +110,7 @@ namespace Dal {
         }
 
         bool ScenarioIdentity_::MatchesForNetting(const ScenarioIdentity_& rhs) const noexcept {
-            return IsValid() && rhs.IsValid() && modelDigest_ == rhs.modelDigest_ && numeraireCcy_ == rhs.numeraireCcy_ &&
-                   simGrid_ == rhs.simGrid_ && rngSignature_ == rhs.rngSignature_ && pathOffset_ == rhs.pathOffset_ &&
-                   pathCount_ == rhs.pathCount_ && boundary_ == rhs.boundary_;
+            return IsValid() && rhs.IsValid() && MatchesModelAndGrid(*this, rhs) && MatchesRngAndPaths(*this, rhs);
         }
 
         String_ ScenarioIdentity_::CanonicalSummary() const {
