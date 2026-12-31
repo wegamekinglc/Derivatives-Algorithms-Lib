@@ -3,8 +3,15 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <optional>
+#include <variant>
 
+#include <dal/concurrency/threadpool.hpp>
+#include <dal/math/aad/detail/jit.hpp>
+#include <dal/math/aad/detail/tapejit.hpp>
+#include <dal/math/aad/jitrecord.hpp>
 #include <dal/math/optimization/boundedgn.hpp>
+#include <dal/model/gsr.hpp>
 #include <dal/model/gsrcalibration.hpp>
 #include <dal/model/gsreuropeaninternal.hpp>
 
@@ -54,6 +61,229 @@ namespace Dal {
             return pairs;
         }
 
+        using Rec_ = AAD::Jit::RecordNumber_;
+
+        Rec_ QuadraticForm(const Vector_<Rec_>& a, const Matrix_<Rec_>& m, const Vector_<Rec_>& b) {
+            Rec_ sum(0.0);
+            for (int i = 0; i < m.Rows(); ++i)
+                for (int j = 0; j < m.Cols(); ++j)
+                    sum = sum + a[static_cast<size_t>(i)] * m(i, j) * b[static_cast<size_t>(j)];
+            return sum;
+        }
+
+        Rec_ RecordBlackOption(const Rec_& fwd, const Rec_& stdDev, double strike, const OptionType_& type) {
+            const Rec_ dMinus = Dal::log(fwd / Rec_(strike)) / stdDev - Rec_(0.5) * stdDev;
+            const Rec_ dPlus = dMinus + stdDev;
+            if (type == OptionType_::Value_::CALL)
+                return fwd * AAD::Jit::NCDF(dPlus) - Rec_(strike) * AAD::Jit::NCDF(dMinus);
+            return Rec_(strike) * AAD::Jit::NCDF(-dMinus) - fwd * AAD::Jit::NCDF(-dPlus);
+        }
+
+        bool IsPositiveFinite(double value) { return std::isfinite(value) && value > 0.0; }
+
+        bool IsCallOrPut(const OptionType_& type) { return type == OptionType_::Value_::CALL || type == OptionType_::Value_::PUT; }
+
+        bool IsValidBondOptionForJit(const BondOption_& opt, const Date_& today, const Date_& lastDate) {
+            if (!IsCallOrPut(opt.type_) || !IsPositiveFinite(opt.strike_))
+                return false;
+            if (!opt.expiry_.IsValid() || !opt.maturity_.IsValid())
+                return false;
+            return opt.expiry_ > today && opt.maturity_ > opt.expiry_ && opt.maturity_ <= lastDate;
+        }
+
+        bool AreValidCapletDates(const Caplet_& opt, const Date_& today, const Date_& lastDate) {
+            if (!(opt.expiry_ > today) || !(opt.expiry_ <= opt.start_))
+                return false;
+            return opt.start_ < opt.end_ && opt.end_ <= opt.payment_ && opt.payment_ <= lastDate;
+        }
+
+        bool IsValidCapletForJit(const Caplet_& opt, const Date_& today, const Date_& lastDate) {
+            if (!IsCallOrPut(opt.type_) || !std::isfinite(opt.strike_))
+                return false;
+            if (!IsPositiveFinite(opt.indexAccrual_) || !IsPositiveFinite(opt.couponAccrual_))
+                return false;
+            if (!IsPositiveFinite(1.0 + opt.indexAccrual_ * opt.strike_))
+                return false;
+            if (opt.tenor_.empty() || PeriodLength_(opt.tenor_).Months() <= 0)
+                return false;
+            return AreValidCapletDates(opt, today, lastDate);
+        }
+
+        bool AllValidClosedFormQuotes(const Vector_<CalibrationQuote_>& quotes, const Date_& today, const Date_& lastDate) {
+            if (quotes.empty())
+                return false;
+            for (const auto& q : quotes) {
+                if (const auto* bo = std::get_if<BondOption_>(&q.option_)) {
+                    if (!IsValidBondOptionForJit(*bo, today, lastDate))
+                        return false;
+                } else if (const auto* cap = std::get_if<Caplet_>(&q.option_)) {
+                    if (!IsValidCapletForJit(*cap, today, lastDate))
+                        return false;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        std::optional<Rec_> RecordBondOptionPrice(const AAD::GSR_<Rec_>& model, const Date_& today, const BondOption_& opt) {
+            const double expiry = (opt.expiry_ - today) / DAYS_PER_YEAR;
+            const double maturity = (opt.maturity_ - today) / DAYS_PER_YEAR;
+            const auto loading = model.GaussianBondLoading(expiry, maturity);
+            const auto cov = model.GaussianVariance(expiry);
+            const Rec_ var = QuadraticForm(loading, cov, loading);
+            if (!(var.PrimalValue() > 0.0))
+                return std::nullopt;
+            const Rec_ forward = Dal::exp(model.InitialLogDiscount(maturity) - model.InitialLogDiscount(expiry));
+            const Rec_ discount = Dal::exp(model.InitialLogDiscount(expiry));
+            return discount * RecordBlackOption(forward, Dal::sqrt(var), opt.strike_, opt.type_);
+        }
+
+        std::optional<Rec_> RecordCapletPrice(const AAD::GSR_<Rec_>& model, const Date_& today, const Caplet_& opt) {
+            const double expiry = (opt.expiry_ - today) / DAYS_PER_YEAR;
+            const double start = (opt.start_ - today) / DAYS_PER_YEAR;
+            const double end = (opt.end_ - today) / DAYS_PER_YEAR;
+            const double pay = (opt.payment_ - today) / DAYS_PER_YEAR;
+            const auto covE = model.GaussianVariance(expiry);
+            const auto lStart = model.GaussianBondLoading(expiry, start);
+            const auto lEnd = model.GaussianBondLoading(expiry, end);
+            const auto lPay = model.GaussianBondLoading(expiry, pay);
+            Vector_<Rec_> diff(lStart.size());
+            for (size_t i = 0; i < diff.size(); ++i)
+                diff[i] = lStart[i] - lEnd[i];
+            const Rec_ var = QuadraticForm(diff, covE, diff);
+            if (!(var.PrimalValue() > 0.0))
+                return std::nullopt;
+            const Rec_ payCov = QuadraticForm(diff, covE, lPay);
+            const Rec_ sNorm = QuadraticForm(lStart, covE, lStart);
+            const Rec_ eNorm = QuadraticForm(lEnd, covE, lEnd);
+            const Rec_ logFwd = model.InitialLogProjection(start, opt.tenor_) - model.InitialLogProjection(end, opt.tenor_) -
+                                Rec_(0.5) * (sNorm - eNorm) + Rec_(0.5) * var + payCov;
+            const Rec_ payDF = Dal::exp(model.InitialLogDiscount(pay));
+            const double strike = 1.0 + opt.indexAccrual_ * opt.strike_;
+            return payDF * Rec_(opt.couponAccrual_ / opt.indexAccrual_) * RecordBlackOption(Dal::exp(logFwd), Dal::sqrt(var), strike, opt.type_);
+        }
+
+        bool RecordQuoteResiduals(const AAD::GSR_<Rec_>& model,
+                                  const Date_& today,
+                                  const Vector_<CalibrationQuote_>& quotes,
+                                  AAD::Jit::RecordScope_* scope) {
+            for (const auto& q : quotes) {
+                const auto price = std::holds_alternative<BondOption_>(q.option_)
+                                       ? RecordBondOptionPrice(model, today, std::get<BondOption_>(q.option_))
+                                       : RecordCapletPrice(model, today, std::get<Caplet_>(q.option_));
+                if (!price || !std::isfinite(price->PrimalValue()))
+                    return false;
+                scope->MarkOutput((*price - Rec_(q.price_)) / Rec_(q.priceScale_));
+            }
+            return true;
+        }
+
+        bool PositiveParameters(const Vector_<>& x) {
+            for (const double v : x)
+                if (!std::isfinite(v) || !(v > 0.0))
+                    return false;
+            return true;
+        }
+
+        struct CompiledGsrBlackKernel_ {
+            AAD::Jit::Kernel_ kernel_;
+            size_t nParams_ = 0;
+            size_t nQuotes_ = 0;
+
+            static std::optional<CompiledGsrBlackKernel_> TryBuild(const MultiFactorGSRModelData_& initial,
+                                                                   const Vector_<CalibrationQuote_>& quotes,
+                                                                   const Vector_<GSRCalibrationParameter_>& parameters,
+                                                                   const Vector_<>& guess,
+                                                                   double paramScale) {
+                const Date_ today = initial.curve_->evaluationDate_;
+                const Date_ lastDate = initial.curve_->nodeDates_.back();
+                if (!AAD::Jit::Available() || !AllValidClosedFormQuotes(quotes, today, lastDate))
+                    return std::nullopt;
+                try {
+                    const size_t gBase = (initial.curve_->nodeDates_.size() - 1) * (1 + initial.curve_->projectionTenors_.size());
+                    const size_t nGKnots = initial.vol_->gKnotDates_.size();
+                    AAD::Jit::RecordScope_ scope;
+                    scope.ShareOperations();
+                    AAD::GSR_<Rec_> model(initial);
+                    auto params = model.Parameters();
+                    for (size_t i = 0; i < parameters.size(); ++i) {
+                        const size_t idx = gBase + static_cast<size_t>(parameters[i].factor_) * nGKnots + static_cast<size_t>(parameters[i].knot_);
+                        const double probe = std::max(guess[i], 1e-4 / paramScale);
+                        *params[idx] = scope.MarkInput(probe) * Rec_(paramScale);
+                    }
+                    if (!RecordQuoteResiduals(model, today, quotes, &scope))
+                        return std::nullopt;
+                    return CompiledGsrBlackKernel_{scope.CompileWide(), parameters.size(), quotes.size()};
+                } catch (...) {
+                    return std::nullopt;
+                }
+            }
+
+            template <class PackT_> bool EvalForwardTyped(const Vector_<>& x, Vector_<>* out) const {
+                std::vector<PackT_> space(kernel_.workspacePacks_);
+                for (size_t i = 0; i < nParams_; ++i)
+                    space[i].fill(x[i]);
+                kernel_.Prepare(space.data());
+                kernel_.Forward(space.data());
+                out->Resize(nQuotes_);
+                for (size_t q = 0; q < nQuotes_; ++q) {
+                    const double v = space[kernel_.outputs_[q]][0];
+                    if (!std::isfinite(v))
+                        return false;
+                    (*out)[q] = v;
+                }
+                return true;
+            }
+
+            template <class PackT_> bool ExtractJacobianBatch(const std::vector<PackT_>& space, size_t baseQ, size_t count, Matrix_<>* jac) const {
+                for (size_t l = 0; l < count; ++l) {
+                    for (size_t p = 0; p < nParams_; ++p) {
+                        const double d = space[kernel_.primalPacks_ + p][l];
+                        if (!std::isfinite(d))
+                            return false;
+                        (*jac)(static_cast<int>(baseQ + l), static_cast<int>(p)) = d;
+                    }
+                }
+                return true;
+            }
+
+            template <class PackT_> bool EvalJacobianTyped(const Vector_<>& x, Matrix_<>* jac) const {
+                constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+                std::vector<PackT_> space(kernel_.workspacePacks_);
+                for (size_t i = 0; i < nParams_; ++i)
+                    space[i].fill(x[i]);
+                kernel_.Prepare(space.data());
+                kernel_.Forward(space.data());
+                kernel_.ClearSeeds(space.data());
+                for (size_t baseQ = 0; baseQ < nQuotes_; baseQ += LANES) {
+                    const size_t count = std::min(LANES, nQuotes_ - baseQ);
+                    for (size_t l = 0; l < count; ++l)
+                        space[kernel_.outputSeeds_[baseQ + l]][l] = 1.0;
+                    kernel_.ClearAdjoints(space.data());
+                    kernel_.Reverse(space.data());
+                    for (size_t l = 0; l < count; ++l)
+                        space[kernel_.outputSeeds_[baseQ + l]].fill(0.0);
+                    if (!ExtractJacobianBatch(space, baseQ, count, jac))
+                        return false;
+                }
+                AAD::Jit::CountSweep(true);
+                return true;
+            }
+
+            bool TryResiduals(const Vector_<>& x, Vector_<>* out) const {
+                if (!PositiveParameters(x))
+                    return false;
+                return kernel_.lanes_ == 8 ? EvalForwardTyped<AAD::Jit::Pack512_>(x, out) : EvalForwardTyped<AAD::Jit::Pack_>(x, out);
+            }
+
+            bool TryJacobian(const Vector_<>& x, Matrix_<>* jac) const {
+                if (!PositiveParameters(x))
+                    return false;
+                return kernel_.lanes_ == 8 ? EvalJacobianTyped<AAD::Jit::Pack512_>(x, jac) : EvalJacobianTyped<AAD::Jit::Pack_>(x, jac);
+            }
+        };
+
         class Problem_ {
             const MultiFactorGSRModelData_& initial_;
             const Vector_<CalibrationQuote_>& quotes_;
@@ -62,6 +292,75 @@ namespace Dal {
             const GSRCalibrationSettings_& settings_;
             Vector_<> guess_;
             Vector_<std::pair<int, int>> smoothPairs_;
+            std::optional<CompiledGsrBlackKernel_> compiled_;
+
+            void AppendPenaltyResiduals(const Vector_<>& x, Vector_<>* result) const {
+                if (settings_.priorWeight_ > 0.0) {
+                    const double rootW = std::sqrt(settings_.priorWeight_);
+                    for (size_t i = 0; i < x.size(); ++i)
+                        result->push_back(rootW * (x[i] - guess_[i]));
+                }
+                if (smoothPairs_.empty())
+                    return;
+                auto g = initial_.vol_->gValues_;
+                for (size_t i = 0; i < x.size(); ++i)
+                    g(parameters_[i].factor_, parameters_[i].knot_) = x[i] * settings_.parameterScale_;
+                for (const auto& pair : smoothPairs_) {
+                    const auto [factor, knot] = pair;
+                    const double gap = (initial_.vol_->gKnotDates_[knot] - initial_.vol_->gKnotDates_[knot - 1]) / DAYS_PER_YEAR;
+                    const double change = g(factor, knot) - initial_.vol_->gValues_(factor, knot);
+                    const double previous = g(factor, knot - 1) - initial_.vol_->gValues_(factor, knot - 1);
+                    result->push_back(std::sqrt(settings_.smoothingWeight_ / gap) * (change - previous) / settings_.parameterScale_);
+                }
+            }
+
+            void FillSmoothingJacobianRow(size_t row, int factor, int knot, Matrix_<>* jac) const {
+                const double gap = (initial_.vol_->gKnotDates_[knot] - initial_.vol_->gKnotDates_[knot - 1]) / DAYS_PER_YEAR;
+                const double weight = std::sqrt(settings_.smoothingWeight_ / gap);
+                for (size_t i = 0; i < parameters_.size(); ++i) {
+                    if (parameters_[i].factor_ != factor)
+                        continue;
+                    if (parameters_[i].knot_ == knot)
+                        (*jac)(static_cast<int>(row), static_cast<int>(i)) = weight;
+                    else if (parameters_[i].knot_ == knot - 1)
+                        (*jac)(static_cast<int>(row), static_cast<int>(i)) = -weight;
+                }
+            }
+
+            void FillPenaltyJacobian(size_t rows, Matrix_<>* jac) const {
+                size_t row = quotes_.size();
+                if (settings_.priorWeight_ > 0.0) {
+                    const double rootW = std::sqrt(settings_.priorWeight_);
+                    for (size_t i = 0; i < parameters_.size() && row < rows; ++i, ++row)
+                        (*jac)(static_cast<int>(row), static_cast<int>(i)) = rootW;
+                }
+                for (size_t s = 0; s < smoothPairs_.size() && row < rows; ++s, ++row)
+                    FillSmoothingJacobianRow(row, smoothPairs_[s].first, smoothPairs_[s].second, jac);
+            }
+
+            [[nodiscard]] Matrix_<> ParallelDifferenceJacobian(const Vector_<>& x, size_t rows) const {
+                auto* pool = ThreadPool_::GetInstance();
+                if (x.size() < 2 || pool->NumThreads() <= 1)
+                    return DifferenceJacobian(*this, x, rows, settings_.finiteDifferenceStep_);
+                Matrix_<> result(rows, x.size(), 0.0);
+                pool->ParallelFor(
+                    x.size(),
+                    [&](size_t begin, size_t end) {
+                        for (size_t col = begin; col < end; ++col) {
+                            auto up = x, down = x;
+                            const double step = settings_.finiteDifferenceStep_ * std::max(1.0, std::abs(x[col]));
+                            up[col] = std::min(Bound(col, true), x[col] + step);
+                            down[col] = std::max(Bound(col, false), x[col] - step);
+                            REQUIRE(std::isfinite(step) && up[col] > down[col],
+                                    "InvalidBoundedGaussNewton: difference step is unresolved or nonfinite");
+                            const auto high = Residuals(up), low = Residuals(down);
+                            for (size_t row = 0; row < rows; ++row)
+                                result(row, col) = (high[row] - low[row]) / (up[col] - down[col]);
+                        }
+                    },
+                    1U);
+                return result;
+            }
 
         public:
             Problem_(const MultiFactorGSRModelData_& initial,
@@ -86,6 +385,7 @@ namespace Dal {
                 }
                 if (settings.smoothingWeight_ > 0.0)
                     smoothPairs_ = SmoothingPairs(used, initial.vol_->gValues_.Rows(), initial.vol_->gValues_.Cols());
+                compiled_ = CompiledGsrBlackKernel_::TryBuild(initial, quotes, parameters, guess_, settings.parameterScale_);
             }
 
             [[nodiscard]] const Vector_<>& Guess() const { return guess_; }
@@ -109,29 +409,32 @@ namespace Dal {
             }
 
             [[nodiscard]] Vector_<> Residuals(const Vector_<>& x) const {
+                Vector_<> result;
+                if (compiled_ && compiled_->TryResiduals(x, &result)) {
+                    AppendPenaltyResiduals(x, &result);
+                    return result;
+                }
                 const auto model = Model(x);
                 auto pricing = settings_.pricing_;
                 pricing.estimateError_ = false;
                 const auto prices = GSRInternal::PriceEuropeanOptions(*model, options_, pricing);
-                Vector_<> result;
                 for (size_t i = 0; i < quotes_.size(); ++i)
                     result.push_back((prices[i].price_ - quotes_[i].price_) / quotes_[i].priceScale_);
-                if (settings_.priorWeight_ > 0.0)
-                    for (size_t i = 0; i < x.size(); ++i)
-                        result.push_back(std::sqrt(settings_.priorWeight_) * (x[i] - guess_[i]));
-                for (const auto& pair : smoothPairs_) {
-                    const auto [factor, knot] = pair;
-                    const double gap = (model->vol_->gKnotDates_[knot] - model->vol_->gKnotDates_[knot - 1]) / DAYS_PER_YEAR;
-                    const double change = model->vol_->gValues_(factor, knot) - initial_.vol_->gValues_(factor, knot);
-                    const double previous = model->vol_->gValues_(factor, knot - 1) - initial_.vol_->gValues_(factor, knot - 1);
-                    result.push_back(std::sqrt(settings_.smoothingWeight_ / gap) * (change - previous) / settings_.parameterScale_);
-                }
+                AppendPenaltyResiduals(x, &result);
                 return result;
             }
 
-            int JacobianEvaluations(size_t columns) const { return 2 * static_cast<int>(columns); }
+            int JacobianEvaluations(size_t columns) const { return compiled_ ? 1 : 2 * static_cast<int>(columns); }
+
             [[nodiscard]] Matrix_<> Jacobian(const Vector_<>& x, size_t rows) const {
-                return DifferenceJacobian(*this, x, rows, settings_.finiteDifferenceStep_);
+                if (compiled_) {
+                    Matrix_<> jac(rows, x.size(), 0.0);
+                    if (compiled_->TryJacobian(x, &jac)) {
+                        FillPenaltyJacobian(rows, &jac);
+                        return jac;
+                    }
+                }
+                return ParallelDifferenceJacobian(x, rows);
             }
         };
 

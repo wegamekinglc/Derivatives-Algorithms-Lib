@@ -4,6 +4,8 @@
 
 #include <dal/platform/platform.hpp>
 
+#include <dal/math/aad/detail/jit.hpp>
+#include <dal/math/aad/engine.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/random/base.hpp>
 #include <dal/math/random/sobol.hpp>
@@ -369,4 +371,102 @@ TEST(GSRCalibrationTest, TestBoundsAndNonConvergenceAreExplicit) {
     auto invalid = quotes;
     invalid[0].priceScale_ = 0.0;
     ASSERT_THROW(CalibrateGSRVolatility(initial, invalid, {{0, 0, 0.0, 0.1}}), Exception_);
+}
+
+TEST(GSRCalibrationTest, TestMultiKnotBondAndCapletCalibrationUsesJitAndMatchesFD) {
+    const auto original = EuropeanModel();
+    Matrix_<> g(1, 4);
+    g(0, 0) = 0.010;
+    g(0, 1) = 0.011;
+    g(0, 2) = 0.012;
+    g(0, 3) = 0.013;
+    const Vector_<Date_> gKnots{TODAY, TODAY.AddDays(365), TODAY.AddDays(730), TODAY.AddDays(1095)};
+    const Handle_<MultiFactorGSRVolData_> initVol(
+        new MultiFactorGSRVolData_("vol", {"level"}, gKnots, g, {TODAY}, Matrix_<>(1, 1, 1.0), Matrix_<>(1, 1, 1.0)));
+    const MultiFactorGSRModelData_ initial("initial", original.curve_, initVol);
+
+    Matrix_<> targetG(1, 4);
+    targetG(0, 0) = 0.014;
+    targetG(0, 1) = 0.019;
+    targetG(0, 2) = 0.016;
+    targetG(0, 3) = 0.022;
+    const Handle_<MultiFactorGSRVolData_> targetVol(
+        new MultiFactorGSRVolData_("vol", {"level"}, gKnots, targetG, {TODAY}, Matrix_<>(1, 1, 1.0), Matrix_<>(1, 1, 1.0)));
+    const MultiFactorGSRModelData_ targetModel("target", original.curve_, targetVol);
+
+    const Vector_<EuropeanRateOption_> options{
+        BondOption_{TODAY.AddDays(365), TODAY.AddDays(730), 0.97, OptionType_("CALL")},
+        Caplet_{TODAY.AddDays(730), TODAY.AddDays(730), TODAY.AddDays(1095), TODAY.AddDays(1278), 1.0, 0.75, "12M", 0.03, OptionType_("CALL")},
+        BondOption_{TODAY.AddDays(1095), TODAY.AddDays(1460), 0.96, OptionType_("PUT")},
+        Caplet_{TODAY.AddDays(1460), TODAY.AddDays(1460), TODAY.AddDays(1825), TODAY.AddDays(1825), 1.0, 1.0, "12M", 0.028, OptionType_("PUT")},
+    };
+    Vector_<CalibrationQuote_> quotes;
+    for (size_t i = 0; i < options.size(); ++i)
+        quotes.push_back({"q" + String::FromInt(static_cast<int>(i)), options[i], PriceGSREuropeanOption(targetModel, options[i]).price_, 1e-6});
+
+    const Vector_<GSRCalibrationParameter_> params{{0, 0, 0.0, 0.06}, {0, 1, 0.0, 0.06}, {0, 2, 0.0, 0.06}, {0, 3, 0.0, 0.06}};
+    const auto beforeSweeps = AAD::SweepStatistics().jit_;
+    const auto result = CalibrateGSRVolatility(initial, quotes, params);
+    const auto afterSweeps = AAD::SweepStatistics().jit_;
+    ASSERT_TRUE(result.converged_) << result.terminationReason_;
+    ASSERT_TRUE(result.fitWithinTolerance_);
+    ASSERT_EQ(result.jacobianRank_, 4);
+    if (AAD::Jit::Available())
+        ASSERT_GT(afterSweeps, beforeSweeps);
+    for (int k = 0; k < 4; ++k)
+        ASSERT_NEAR(result.parameters_[k], targetG(0, k), 1e-8);
+
+    const double eps = 1e-6;
+    for (int col = 0; col < 4; ++col) {
+        auto upG = result.model_->vol_->gValues_, dnG = result.model_->vol_->gValues_;
+        upG(0, col) += eps;
+        dnG(0, col) -= eps;
+        const MultiFactorGSRModelData_ upM("up", original.curve_,
+                                           Handle_<MultiFactorGSRVolData_>(new MultiFactorGSRVolData_("v", {"level"}, gKnots, upG, {TODAY},
+                                                                                                      Matrix_<>(1, 1, 1.0), Matrix_<>(1, 1, 1.0))));
+        const MultiFactorGSRModelData_ dnM("dn", original.curve_,
+                                           Handle_<MultiFactorGSRVolData_>(new MultiFactorGSRVolData_("v", {"level"}, gKnots, dnG, {TODAY},
+                                                                                                      Matrix_<>(1, 1, 1.0), Matrix_<>(1, 1, 1.0))));
+        for (size_t row = 0; row < options.size(); ++row) {
+            const double fd = (PriceGSREuropeanOption(upM, options[row]).price_ - PriceGSREuropeanOption(dnM, options[row]).price_) / (2.0 * eps);
+            ASSERT_NEAR(result.quoteJacobian_(static_cast<int>(row), col), fd, 1e-7);
+        }
+    }
+}
+
+TEST(GSRCalibrationTest, TestMultiKnotSwaptionCalibrationMatchesTarget) {
+    const auto original = EuropeanModel();
+    Matrix_<> g(1, 2);
+    g(0, 0) = 0.012;
+    g(0, 1) = 0.012;
+    const Vector_<Date_> gKnots{TODAY, TODAY.AddDays(365)};
+    const Handle_<MultiFactorGSRVolData_> initVol(
+        new MultiFactorGSRVolData_("vol", {"level"}, gKnots, g, {TODAY}, Matrix_<>(1, 1, 1.0), Matrix_<>(1, 1, 1.0)));
+    const MultiFactorGSRModelData_ initial("initial", original.curve_, initVol);
+
+    Matrix_<> targetG(1, 2);
+    targetG(0, 0) = 0.018;
+    targetG(0, 1) = 0.024;
+    const Handle_<MultiFactorGSRVolData_> targetVol(
+        new MultiFactorGSRVolData_("vol", {"level"}, gKnots, targetG, {TODAY}, Matrix_<>(1, 1, 1.0), Matrix_<>(1, 1, 1.0)));
+    const MultiFactorGSRModelData_ targetModel("target", original.curve_, targetVol);
+
+    Swaption_ s1 = Swaption();
+    Swaption_ s2;
+    s2.expiry_ = TODAY.AddDays(730);
+    s2.strike_ = 0.03;
+    for (int year = 3; year <= 5; ++year) {
+        s2.fixed_.push_back({TODAY.AddDays(365 * year), 1.0});
+        s2.floating_.push_back({TODAY.AddDays(365 * (year - 1)), TODAY.AddDays(365 * (year - 1)), TODAY.AddDays(365 * year),
+                                TODAY.AddDays(365 * year), 1.0, 1.0, "12M"});
+    }
+    const Vector_<CalibrationQuote_> quotes{
+        {"sw1", s1, PriceGSREuropeanOption(targetModel, s1).price_, 1e-6},
+        {"sw2", s2, PriceGSREuropeanOption(targetModel, s2).price_, 1e-6},
+    };
+    const auto result = CalibrateGSRVolatility(initial, quotes, {{0, 0, 0.0, 0.06}, {0, 1, 0.0, 0.06}});
+    ASSERT_TRUE(result.converged_) << result.terminationReason_;
+    ASSERT_TRUE(result.fitWithinTolerance_);
+    ASSERT_NEAR(result.parameters_[0], 0.018, 1e-7);
+    ASSERT_NEAR(result.parameters_[1], 0.024, 1e-7);
 }

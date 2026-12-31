@@ -134,3 +134,14 @@ def test_result_owns_inputs_and_returns_copies():
     assert_common(result)
     assert result.directions.to_rows() == DIRECTIONS
     assert result.hessian_products[0, 3] == pytest.approx(PRODUCTS[0][3], rel=0, abs=1e-5)
+
+
+def test_second_order_matrices_expose_zero_copy_numpy_buffers(plan):
+    np = pytest.importorskip("numpy")
+    seeds = dal.DoubleMatrix_(np.array(DIRECTIONS, dtype=np.float64))
+    result = dal.DupireQuoteSecondOrderResult_New(plan, input_axis=AXIS, directions=seeds)
+    hvp = result.hessian_products
+    arr = np.asarray(hvp, copy=False)
+    assert arr.dtype == np.float64 and arr.shape == hvp.shape and arr.flags["C_CONTIGUOUS"]
+    assert arr.__array_interface__["data"][0] == hvp.data_ptr
+    assert arr[0, 3] == pytest.approx(PRODUCTS[0][3], rel=0, abs=1e-5)

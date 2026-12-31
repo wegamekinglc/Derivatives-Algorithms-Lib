@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -472,6 +474,14 @@ namespace Dal::AAD::Jit {
         size_t evictions_ = 0;
     };
 
+    struct ExecutionStats_ {
+        size_t hits_ = 0;
+        size_t fallbacks_ = 0;
+        size_t compilations_ = 0;
+        double totalCompileSeconds_ = 0.0;
+        std::map<std::string, size_t> fallbacksByReason_;
+    };
+
     inline std::vector<double> CollectLoopStepParams(const Graph_& graph) {
         std::vector<double> out;
         if (!graph.runtimeStepParams_)
@@ -491,6 +501,10 @@ namespace Dal::AAD::Jit {
     [[nodiscard]] CacheStats_ KernelCacheStats();
     void ConfigureKernelCache(size_t maxEntries, size_t maxCodeBytes);
     void ClearKernelCache(bool resetStats = true);
+    void RecordExecutionHit();
+    void RecordExecutionFallback(const char* reason);
+    [[nodiscard]] ExecutionStats_ KernelExecutionStats();
+    void ResetKernelExecutionStats();
     [[nodiscard]] Kernel_ Compile(const Graph_& graph);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport = true);
     [[nodiscard]] Kernel_ Compile(const Graph_& graph, Isa_ isa, bool requireRuntimeSupport, EntryProfile_ profile);

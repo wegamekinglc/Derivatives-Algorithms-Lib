@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -6,7 +7,9 @@
 #include <initializer_list>
 #include <limits>
 #include <list>
+#include <map>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
@@ -35,6 +38,52 @@
 #endif
 
 namespace Dal::AAD::Jit {
+    namespace {
+        class ExecutionTelemetry_ {
+            std::mutex mutex_;
+            ExecutionStats_ stats_;
+
+        public:
+            static ExecutionTelemetry_& Instance() {
+                static ExecutionTelemetry_ telemetry;
+                return telemetry;
+            }
+
+            void RecordHit() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.hits_;
+            }
+
+            void RecordFallback(const char* reason) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.fallbacks_;
+                const std::string key = (reason && reason[0] != '\0') ? std::string(reason) : std::string("unknown");
+                ++stats_.fallbacksByReason_[key];
+            }
+
+            void RecordCompile(double seconds) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.compilations_;
+                stats_.totalCompileSeconds_ += seconds;
+            }
+
+            [[nodiscard]] ExecutionStats_ Stats() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return stats_;
+            }
+
+            void Reset() {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stats_ = {};
+            }
+        };
+    } // namespace
+
+    void RecordExecutionHit() { ExecutionTelemetry_::Instance().RecordHit(); }
+    void RecordExecutionFallback(const char* reason) { ExecutionTelemetry_::Instance().RecordFallback(reason); }
+    ExecutionStats_ KernelExecutionStats() { return ExecutionTelemetry_::Instance().Stats(); }
+    void ResetKernelExecutionStats() { ExecutionTelemetry_::Instance().Reset(); }
+
 #ifdef DAL_AAD_JIT_X64
     namespace {
         enum class Arity_ : std::uint8_t { ZERO, UNARY, BINARY, TERNARY };
@@ -5028,7 +5077,43 @@ namespace Dal::AAD::Jit {
                 ReverseNode(output, node, graph, plan, true, scratch);
             }
 
-            void LoadMultiReverseSource(size_t i, const Graph_& graph, const std::vector<size_t>& seeds, Scratch_* scratch) {
+            struct LoopRevPins_ {
+                std::vector<Slot_> prebound_;
+                std::vector<Slot_> carryReg_;
+                std::vector<Slot_> seedReg_;
+                std::vector<std::pair<size_t, Slot_>> invRegs_;
+                Slot_ bodyRegEnd_ = REV_REGS;
+                Slot_ maxRegEnd_ = REV_REGS;
+            };
+
+            void LoadSeed(const VReg& dst, size_t k, const LoopRevPins_* pins) {
+                if (pins && k < pins->seedReg_.size() && pins->seedReg_[k] != NO_SLOT)
+                    vmovapd(dst, Register(pins->seedReg_[k]));
+                else
+                    vmovapd(dst, SeedAddress(k));
+            }
+
+            void AddSeed(const VReg& dst, size_t k, const LoopRevPins_* pins) {
+                if (pins && k < pins->seedReg_.size() && pins->seedReg_[k] != NO_SLOT)
+                    vaddpd(dst, dst, Register(pins->seedReg_[k]));
+                else
+                    vaddpd(dst, dst, SeedAddress(k));
+            }
+
+            void AccumulateDirectOutputSeed(size_t s, size_t k, const LoopRevPins_* pins) {
+                const Slot_ dstSlot = (pins && pins->prebound_[s] != NO_SLOT) ? pins->prebound_[s] : static_cast<Slot_>(Scratch_::REGISTERS + s);
+                if (dstSlot < Scratch_::REGISTERS) {
+                    AddSeed(Register(dstSlot), k, pins);
+                    return;
+                }
+                const auto adjSlot = AdjointSlot(dstSlot);
+                LoadSeed(V(0), k, pins);
+                vaddpd(V(0), V(0), adjSlot);
+                vmovapd(adjSlot, V(0));
+            }
+
+            void LoadMultiReverseSource(
+                size_t i, const Graph_& graph, const std::vector<size_t>& seeds, Scratch_* scratch, const LoopRevPins_* pins = nullptr) {
                 if (!scratch->inV0_.empty() && scratch->inV0_[i])
                     return;
                 const Slot_ source = scratch->addresses_[i];
@@ -5039,13 +5124,13 @@ namespace Dal::AAD::Jit {
                         vmovapd(V(0), AdjointSlot(source));
                     scratch->Release(source);
                     for (const size_t k : seeds)
-                        vaddpd(V(0), V(0), SeedAddress(k));
+                        AddSeed(V(0), k, pins);
                     return;
                 }
                 Admit(!seeds.empty(), "Unreachable reverse node");
-                vmovapd(V(0), SeedAddress(seeds[0]));
+                LoadSeed(V(0), seeds[0], pins);
                 for (size_t idx = 1; idx < seeds.size(); ++idx)
-                    vaddpd(V(0), V(0), SeedAddress(seeds[idx]));
+                    AddSeed(V(0), seeds[idx], pins);
             }
 
             [[nodiscard]] bool ShouldSkipReverseNode(size_t i, const Primals_& plan, bool skipMarket) const {
@@ -5060,34 +5145,37 @@ namespace Dal::AAD::Jit {
                 return Scratch_(graph, seed, true, &plan, regLimit, planLoops, allowV0Pass, scope, prebound, extra);
             }
 
-            Scratch_ MakeMultiReverseScratch(const Graph_& graph, const Primals_& plan, bool skipMarket) const {
+            Scratch_ MakeMultiReverseScratch(
+                const Graph_& graph, const Primals_& plan, bool skipMarket, const LoopRevPins_* pins = nullptr) const {
+                if (pins)
+                    return Scratch_::Multi(graph, &plan, pins->bodyRegEnd_, true, Scratch_::RevScope_::ALL, &pins->prebound_, 0U);
                 const auto scope = skipMarket ? Scratch_::RevScope_::PATH_ONLY : Scratch_::RevScope_::ALL;
                 const auto* prebound = skipMarket ? &marketAdjSlot_ : nullptr;
                 const size_t extra = skipMarket ? frontierMarket_.size() : 0U;
                 return Scratch_::Multi(graph, &plan, Scratch_::REGISTERS, true, scope, prebound, extra);
             }
 
-            std::vector<std::vector<size_t>> CollectMultiOutputSeeds(const Graph_& graph) {
+            std::vector<std::vector<size_t>> CollectMultiOutputSeeds(const Graph_& graph, const LoopRevPins_* pins = nullptr) {
                 std::vector<std::vector<size_t>> seedsAt(graph.Slots());
                 for (size_t k = 0; k < graph.OutputCount(); ++k) {
                     const size_t s = graph.OutputAt(k);
                     seedsAt[s].push_back(k);
-                    if (s < graph.active_) {
-                        const auto adjSlot = AdjointSlot(static_cast<Slot_>(Scratch_::REGISTERS + s));
-                        vmovapd(V(0), SeedAddress(k));
-                        vaddpd(V(0), V(0), adjSlot);
-                        vmovapd(adjSlot, V(0));
-                    }
+                    if (s < graph.active_)
+                        AccumulateDirectOutputSeed(s, k, pins);
                 }
                 return seedsAt;
             }
 
-            void EmitMultiReverse(
-                const Graph_& graph, const Primals_& plan, bool streamNormals, size_t* maxAdjPacks = nullptr, bool skipMarket = false) {
+            void EmitMultiReverse(const Graph_& graph,
+                                  const Primals_& plan,
+                                  bool streamNormals,
+                                  size_t* maxAdjPacks = nullptr,
+                                  bool skipMarket = false,
+                                  const LoopRevPins_* pins = nullptr) {
                 const size_t first = graph.Inputs();
-                const auto seedsAt = CollectMultiOutputSeeds(graph);
+                const auto seedsAt = CollectMultiOutputSeeds(graph, pins);
                 activeRevInvs_ = nullptr;
-                Scratch_ scratch = MakeMultiReverseScratch(graph, plan, skipMarket);
+                Scratch_ scratch = MakeMultiReverseScratch(graph, plan, skipMarket, pins);
                 for (size_t i = graph.Slots(); i-- > first;) {
                     if (ShouldSkipReverseNode(i, plan, skipMarket))
                         continue;
@@ -5097,7 +5185,7 @@ namespace Dal::AAD::Jit {
                         continue;
                     }
                     FlushRevInvsIfContains(i, graph, plan, &scratch);
-                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratch);
+                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratch, pins);
                     ReverseNode(i, node, graph, plan, streamNormals, &scratch);
                 }
                 FlushActiveRevInvs(graph, plan, &scratch);
@@ -5879,28 +5967,6 @@ namespace Dal::AAD::Jit {
                 return maxEnd;
             }
 
-            static int BodyReverseClobberEnd(const LoopBody_& lb, const Primals_& bPlan) {
-                const Scratch_ chk = Scratch_::Multi(lb.body_, &bPlan, REV_REGS);
-                if (!chk.usePlanned_)
-                    return NUM_VREGS;
-                int maxEnd = 3;
-                for (const Slot_ reg : chk.plannedReg_)
-                    if (reg != NO_SLOT)
-                        maxEnd = std::max(maxEnd, 3 + static_cast<int>(reg) + 1);
-                return maxEnd;
-            }
-
-            static int BodyDualReverseRegCount(const LoopBody_& lb, const Primals_& bPlan) {
-                const Scratch_ chk = Scratch_::Multi(lb.body_, &bPlan, DUAL_REV_REGS);
-                if (!chk.usePlanned_)
-                    return static_cast<int>(DUAL_REV_REGS);
-                int count = 0;
-                for (const Slot_ reg : chk.plannedReg_)
-                    if (reg != NO_SLOT)
-                        count = std::max(count, static_cast<int>(reg) + 1);
-                return count;
-            }
-
             void EmitLoopFRegPrologue(int saveEnd) {
                 for (int r = 6; r < saveEnd; ++r)
                     vmovupd(ptr[rsp + (r - 6) * PB], VReg(r));
@@ -6094,21 +6160,162 @@ namespace Dal::AAD::Jit {
                     sub(qword[rsp + LOOP_REV_BRACKET_OFF], static_cast<std::int32_t>(cb.stepLookups_.size() * sizeof(StepBracket_)));
             }
 
-            void EmitLoopReverseStep(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
+            static void CountBodyNodeRevInputUses(
+                const Node_& node, const Primals_& bPlan, size_t activeLimit, std::vector<std::uint32_t>* uses) {
+                const auto bump = [&](Slot_ s) {
+                    if (s != NO_SLOT && s < activeLimit && bPlan.Active(s))
+                        ++(*uses)[s];
+                };
+                if (node.op_ == Op_::SELECT) {
+                    bump(node.right_);
+                    bump(node.third_);
+                    return;
+                }
+                if (node.op_ == Op_::LOOKUP2D) {
+                    bump(node.left_);
+                    return;
+                }
+                bump(node.left_);
+                bump(node.right_);
+            }
+
+            static std::vector<std::uint32_t> CountLoopRevInputUses(const LoopBody_& lb, const Primals_& bPlan) {
+                std::vector<std::uint32_t> uses(lb.body_.active_, 0);
+                const size_t first = lb.body_.Inputs();
+                for (size_t i = first; i < lb.body_.Slots(); ++i)
+                    if (bPlan.use_[i].reverse_)
+                        CountBodyNodeRevInputUses(lb.body_.nodes_[i - first], bPlan, lb.body_.active_, &uses);
+                for (size_t k = 0; k < lb.body_.OutputCount(); ++k) {
+                    const size_t out = lb.body_.OutputAt(k);
+                    if (out < lb.body_.active_ && bPlan.Active(static_cast<Slot_>(out)))
+                        ++uses[out];
+                }
+                return uses;
+            }
+
+            static void AssignCarryRevPins(
+                const LoopBody_& lb, const std::vector<std::uint32_t>& uses, Slot_ regLimit, Slot_* nextReg, LoopRevPins_* pins) {
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                std::vector<size_t> order;
+                order.reserve(lb.carries_);
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (uses[carryBase + k] > 0)
+                        order.push_back(k);
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return uses[carryBase + a] > uses[carryBase + b]; });
+                for (const size_t k : order) {
+                    if (*nextReg >= regLimit)
+                        return;
+                    const Slot_ cReg = (*nextReg)++;
+                    pins->carryReg_[k] = cReg;
+                    pins->prebound_[carryBase + k] = cReg;
+                    if (*nextReg < regLimit)
+                        pins->seedReg_[k] = (*nextReg)++;
+                }
+            }
+
+            static void AssignInvRevPins(
+                const LoopBody_& lb, const std::vector<std::uint32_t>& uses, Slot_ regLimit, Slot_* nextReg, LoopRevPins_* pins) {
+                std::vector<size_t> order;
+                order.reserve(lb.invariants_);
+                for (size_t j = 0; j < lb.invariants_; ++j)
+                    if (uses[j] > 0)
+                        order.push_back(j);
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return uses[a] > uses[b]; });
+                for (const size_t j : order) {
+                    if (*nextReg >= regLimit)
+                        return;
+                    const Slot_ reg = (*nextReg)++;
+                    pins->prebound_[j] = reg;
+                    pins->invRegs_.emplace_back(j, reg);
+                }
+            }
+
+            static LoopRevPins_ PlanLoopReversePins(const LoopBody_& lb, const Primals_& bPlan, Slot_ regLimit, bool allowV0Pass) {
+                LoopRevPins_ pins;
+                pins.prebound_.assign(lb.body_.Slots(), NO_SLOT);
+                pins.carryReg_.assign(lb.carries_, NO_SLOT);
+                pins.seedReg_.assign(lb.carries_, NO_SLOT);
+                const Scratch_ probe = Scratch_::Multi(lb.body_, &bPlan, regLimit, allowV0Pass);
+                if (!probe.usePlanned_) {
+                    pins.bodyRegEnd_ = regLimit;
+                    pins.maxRegEnd_ = regLimit;
+                    return pins;
+                }
+                Slot_ bodyEnd = 0;
+                for (const Slot_ reg : probe.plannedReg_)
+                    if (reg != NO_SLOT)
+                        bodyEnd = std::max<Slot_>(bodyEnd, static_cast<Slot_>(reg + 1));
+                pins.bodyRegEnd_ = bodyEnd;
+                Slot_ nextReg = bodyEnd;
+                if (nextReg < regLimit) {
+                    const auto uses = CountLoopRevInputUses(lb, bPlan);
+                    AssignCarryRevPins(lb, uses, regLimit, &nextReg, &pins);
+                    AssignInvRevPins(lb, uses, regLimit, &nextReg, &pins);
+                }
+                pins.maxRegEnd_ = nextReg;
+                return pins;
+            }
+
+            void LoadLoopRevPinsForPack(const LoopBody_& lb, const LoopRevPins_& pins, size_t adjBase) {
+                const size_t seedBase = lb.invariants_ + lb.stepInputs_ + lb.carries_;
+                for (const auto& [invSlot, reg] : pins.invRegs_)
+                    vmovapd(Register(reg), ptr[rbp + (adjBase + invSlot) * PACK_BYTES]);
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (pins.seedReg_[k] != NO_SLOT)
+                        vmovapd(Register(pins.seedReg_[k]), ptr[rbp + (adjBase + seedBase + k) * PACK_BYTES]);
+            }
+
+            void FlushLoopRevPinsForPack(const LoopBody_& lb, const LoopRevPins_& pins, size_t adjBase) {
+                const size_t seedBase = lb.invariants_ + lb.stepInputs_ + lb.carries_;
+                for (const auto& [invSlot, reg] : pins.invRegs_)
+                    vmovapd(ptr[rbp + (adjBase + invSlot) * PACK_BYTES], Register(reg));
+                for (size_t k = 0; k < lb.carries_; ++k)
+                    if (pins.seedReg_[k] != NO_SLOT)
+                        vmovapd(ptr[rbp + (adjBase + seedBase + k) * PACK_BYTES], Register(pins.seedReg_[k]));
+            }
+
+            void ZeroLoopRevCarriesForPack(const LoopBody_& lb, const LoopRevPins_& pins, size_t adjBase) {
+                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
+                bool zeroedV0 = false;
+                for (size_t k = 0; k < lb.carries_; ++k) {
+                    if (pins.carryReg_[k] != NO_SLOT) {
+                        const VReg reg = Register(pins.carryReg_[k]);
+                        vxorpd(reg, reg, reg);
+                        continue;
+                    }
+                    if (!zeroedV0) {
+                        vxorpd(V(0), V(0), V(0));
+                        zeroedV0 = true;
+                    }
+                    vmovapd(ptr[rbp + (adjBase + carryBase + k) * PACK_BYTES], V(0));
+                }
+            }
+
+            void CommitLoopRevCarriesForPack(const LoopBody_& lb, const LoopRevPins_& pins, size_t adjBase) {
                 const size_t carryBase = lb.invariants_ + lb.stepInputs_;
                 const size_t seedBase = carryBase + lb.carries_;
+                for (size_t k = 0; k < lb.carries_; ++k) {
+                    const Slot_ cReg = pins.carryReg_[k];
+                    const Slot_ sReg = pins.seedReg_[k];
+                    if (cReg != NO_SLOT && sReg != NO_SLOT) {
+                        vmovapd(Register(sReg), Register(cReg));
+                    } else if (cReg != NO_SLOT) {
+                        vmovapd(ptr[rbp + (adjBase + seedBase + k) * PACK_BYTES], Register(cReg));
+                    } else {
+                        vmovapd(V(0), ptr[rbp + (adjBase + carryBase + k) * PACK_BYTES]);
+                        vmovapd(ptr[rbp + (adjBase + seedBase + k) * PACK_BYTES], V(0));
+                    }
+                }
+            }
+
+            void EmitLoopReverseStep(const LoopBody_& lb, const Primals_& bPlan, const LoopRevPins_& pins, CompiledBody_* cb) {
                 if (lb.stepInputs_ && !cb->directStepIn_)
                     EmitLoopReverseGather(lb.invariants_, lb.stepInputs_);
-                vxorpd(V(0), V(0), V(0));
-                for (size_t k = 0; k < lb.carries_; ++k)
-                    vmovapd(ptr[rbp + (carryBase + k) * PACK_BYTES], V(0));
-                EmitMultiReverse(lb.body_, bPlan, true, &cb->adjPacks_);
+                ZeroLoopRevCarriesForPack(lb, pins, 0U);
+                EmitMultiReverse(lb.body_, bPlan, true, &cb->adjPacks_, false, &pins);
                 if (lb.stepInputs_ && !cb->directStepIn_)
                     EmitLoopReverseScatter(lb.invariants_, lb.stepInputs_);
-                for (size_t k = 0; k < lb.carries_; ++k) {
-                    vmovapd(V(0), ptr[rbp + (carryBase + k) * PACK_BYTES]);
-                    vmovapd(ptr[rbp + (seedBase + k) * PACK_BYTES], V(0));
-                }
+                CommitLoopRevCarriesForPack(lb, pins, 0U);
                 AdvanceLoopReversePtrs(lb, *cb);
             }
 
@@ -6139,7 +6346,8 @@ namespace Dal::AAD::Jit {
             void EmitLoopReverseBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
                 Xbyak::Label revLoop;
                 const int stackBytes = cb->needsOuter_ ? (LOOP_REV_OUTER_OFF + 40) : (LOOP_REV_OUTER_OFF + 8);
-                const int revEnd = BodyReverseClobberEnd(lb, bPlan);
+                const LoopRevPins_ pins = PlanLoopReversePins(lb, bPlan, REV_REGS, true);
+                const int revEnd = 3 + static_cast<int>(pins.maxRegEnd_);
                 L(cb->revLabel_);
                 push(rbx);
                 push(rbp);
@@ -6151,13 +6359,15 @@ namespace Dal::AAD::Jit {
                 for (int r = 3; r < revEnd; ++r)
                     vmovupd(ptr[rsp + (r - 3) * PB], VReg(r));
                 InitLoopReverseState(lb, *cb);
+                LoadLoopRevPinsForPack(lb, pins, 0U);
                 L(revLoop);
-                EmitLoopReverseStep(lb, bPlan, cb);
+                EmitLoopReverseStep(lb, bPlan, pins, cb);
                 if (cb->directStepIn_)
                     dec(qword[rsp + LOOP_REV_STEPIN_OFF]);
                 else
                     dec(r15);
                 jnz(revLoop, T_NEAR);
+                FlushLoopRevPinsForPack(lb, pins, 0U);
                 for (int r = 3; r < revEnd; ++r)
                     vmovupd(VReg(r), ptr[rsp + (r - 3) * PB]);
                 add(rsp, stackBytes);
@@ -6170,58 +6380,51 @@ namespace Dal::AAD::Jit {
                 ret();
             }
 
-            void EmitDualMultiReverse(const Graph_& graph, const Primals_& plan, size_t* maxAdjPacks) {
-                const size_t first = graph.Inputs();
-                const size_t slots = graph.Slots();
-                const size_t outCount = graph.OutputCount();
-                std::vector<std::vector<size_t>> seedsAt(slots);
-                for (size_t k = 0; k < outCount; ++k) {
+            std::vector<std::vector<size_t>> CollectDualOutputSeeds(const Graph_& graph, const LoopRevPins_& pins) {
+                std::vector<std::vector<size_t>> seedsAt(graph.Slots());
+                for (size_t k = 0; k < graph.OutputCount(); ++k) {
                     const size_t s = graph.OutputAt(k);
                     seedsAt[s].push_back(k);
                     if (s < graph.active_) {
                         dual_.SetPackA();
-                        const auto adjA = AdjointSlot(static_cast<Slot_>(Scratch_::REGISTERS + s));
-                        vmovapd(V(0), SeedAddress(k));
-                        vaddpd(V(0), V(0), adjA);
-                        vmovapd(adjA, V(0));
+                        AccumulateDirectOutputSeed(s, k, &pins);
                         dual_.SetPackB();
-                        const auto adjB = AdjointSlot(static_cast<Slot_>(Scratch_::REGISTERS + s));
-                        vmovapd(V(1), SeedAddress(k));
-                        vaddpd(V(1), V(1), adjB);
-                        vmovapd(adjB, V(1));
+                        AccumulateDirectOutputSeed(s, k, &pins);
                     }
                 }
-                Scratch_ scratchA = Scratch_::Multi(graph, &plan, DUAL_REV_REGS);
-                Scratch_ scratchB = Scratch_::Multi(graph, &plan, DUAL_REV_REGS);
+                return seedsAt;
+            }
+
+            void EmitDualMultiReverse(const Graph_& graph, const Primals_& plan, const LoopRevPins_& pins, size_t* maxAdjPacks) {
+                const size_t first = graph.Inputs();
+                const size_t slots = graph.Slots();
+                const auto seedsAt = CollectDualOutputSeeds(graph, pins);
+                Scratch_ scratchA = Scratch_::Multi(graph, &plan, pins.bodyRegEnd_, false, Scratch_::RevScope_::ALL, &pins.prebound_, 0U);
+                Scratch_ scratchB = Scratch_::Multi(graph, &plan, pins.bodyRegEnd_, false, Scratch_::RevScope_::ALL, &pins.prebound_, 0U);
                 for (size_t i = slots; i-- > first;) {
                     if (!plan.use_[i].reverse_)
                         continue;
                     const auto& node = graph.nodes_[i - first];
                     dual_.SetPackA();
-                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratchA);
+                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratchA, &pins);
                     ReverseNode(i, node, graph, plan, true, &scratchA);
                     dual_.SetPackB();
-                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratchB);
+                    LoadMultiReverseSource(i, graph, seedsAt[i], &scratchB, &pins);
                     ReverseNode(i, node, graph, plan, true, &scratchB);
                 }
                 *maxAdjPacks = std::max(*maxAdjPacks, static_cast<size_t>(scratchA.count_));
             }
 
-            void EmitLoopDualReverseStep(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
-                const size_t carryBase = lb.invariants_ + lb.stepInputs_;
-                const size_t seedBase = carryBase + lb.carries_;
-                vxorpd(V(0), V(0), V(0));
-                for (size_t k = 0; k < lb.carries_; ++k) {
-                    vmovapd(ptr[rbp + (carryBase + k) * PACK_BYTES], V(0));
-                    vmovapd(ptr[rbp + (loopAdjStride_ + carryBase + k) * PACK_BYTES], V(0));
-                }
-                EmitDualMultiReverse(lb.body_, bPlan, &cb->dualAdjPacks_);
-                for (size_t k = 0; k < lb.carries_; ++k) {
-                    vmovapd(V(0), ptr[rbp + (carryBase + k) * PACK_BYTES]);
-                    vmovapd(ptr[rbp + (seedBase + k) * PACK_BYTES], V(0));
-                    vmovapd(V(1), ptr[rbp + (loopAdjStride_ + carryBase + k) * PACK_BYTES]);
-                    vmovapd(ptr[rbp + (loopAdjStride_ + seedBase + k) * PACK_BYTES], V(1));
-                }
+            void EmitLoopDualReverseStep(const LoopBody_& lb, const Primals_& bPlan, const LoopRevPins_& pins, CompiledBody_* cb) {
+                dual_.SetPackA();
+                ZeroLoopRevCarriesForPack(lb, pins, 0U);
+                dual_.SetPackB();
+                ZeroLoopRevCarriesForPack(lb, pins, loopAdjStride_);
+                EmitDualMultiReverse(lb.body_, bPlan, pins, &cb->dualAdjPacks_);
+                dual_.SetPackA();
+                CommitLoopRevCarriesForPack(lb, pins, 0U);
+                dual_.SetPackB();
+                CommitLoopRevCarriesForPack(lb, pins, loopAdjStride_);
                 sub(rbx, static_cast<std::int32_t>(2 * cb->dualFramePacks_ * PACK_BYTES));
                 if (lb.stepNormals_)
                     sub(r12, static_cast<std::int32_t>(lb.stepNormals_ * PACK_BYTES));
@@ -6236,7 +6439,8 @@ namespace Dal::AAD::Jit {
             void EmitLoopDualReverseBody(const LoopBody_& lb, const Primals_& bPlan, CompiledBody_* cb) {
                 Xbyak::Label revLoop;
                 const int stackBytes = cb->needsOuter_ ? (LOOP_REV_OUTER_OFF + 40) : (LOOP_REV_OUTER_OFF + 8);
-                const int dualRegs = BodyDualReverseRegCount(lb, bPlan);
+                const LoopRevPins_ pins = PlanLoopReversePins(lb, bPlan, DUAL_REV_REGS, false);
+                const int dualRegs = static_cast<int>(pins.maxRegEnd_);
                 const auto saveRestoreDual = [&](bool save) {
                     const auto touch = [&](int r) {
                         if (save)
@@ -6259,13 +6463,21 @@ namespace Dal::AAD::Jit {
                 sub(rsp, stackBytes);
                 saveRestoreDual(true);
                 InitLoopReverseState(lb, *cb);
+                dual_.SetPackA();
+                LoadLoopRevPinsForPack(lb, pins, 0U);
+                dual_.SetPackB();
+                LoadLoopRevPinsForPack(lb, pins, loopAdjStride_);
                 L(revLoop);
-                EmitLoopDualReverseStep(lb, bPlan, cb);
+                EmitLoopDualReverseStep(lb, bPlan, pins, cb);
                 if (cb->directStepIn_)
                     dec(qword[rsp + LOOP_REV_STEPIN_OFF]);
                 else
                     dec(r15);
                 jnz(revLoop, T_NEAR);
+                dual_.SetPackA();
+                FlushLoopRevPinsForPack(lb, pins, 0U);
+                dual_.SetPackB();
+                FlushLoopRevPinsForPack(lb, pins, loopAdjStride_);
                 saveRestoreDual(false);
                 add(rsp, stackBytes);
                 pop(r15);
@@ -8931,7 +9143,10 @@ namespace Dal::AAD::Jit {
                     if (adaptivePaths)
                         Admit(ReadyToCompileLocked(hash, graph.nodes_.size(), adaptivePaths), "Adaptive JIT: small uncached request");
                 }
+                const auto compileStart = std::chrono::steady_clock::now();
                 auto compiled = BuildCode(graph, isa, profile);
+                const double compileSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - compileStart).count();
+                ExecutionTelemetry_::Instance().RecordCompile(compileSeconds);
                 const size_t codeBytes = compiled->CodeBytes();
                 {
                     std::lock_guard<std::mutex> lock(mutex_);

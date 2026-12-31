@@ -346,12 +346,15 @@ namespace Dal {
                                    const Vector_<Vector_<QuoteShift_>>& scenarios,
                                    Vector_<QuoteScenarioReport_>* reports,
                                    Vector_<QuoteScenarioPortfolio_>* shiftedBooks) {
-            for (size_t s = 0; s < scenarios.size(); ++s) {
-                (*reports)[s].base_ = baseBook;
-                (*shiftedBooks)[s] = baseBook;
-                for (const auto& shift : scenarios[s])
-                    (*reports)[s].steps_.push_back(std::visit([&](const auto& move) { return Apply(move, &(*shiftedBooks)[s]); }, shift));
-            }
+            const size_t n = scenarios.size();
+            ThreadPool_::GetInstance()->ParallelFor(n, [&](size_t begin, size_t end) {
+                for (size_t s = begin; s < end; ++s) {
+                    (*reports)[s].base_ = baseBook;
+                    (*shiftedBooks)[s] = baseBook;
+                    for (const auto& shift : scenarios[s])
+                        (*reports)[s].steps_.push_back(std::visit([&](const auto& move) { return Apply(move, &(*shiftedBooks)[s]); }, shift));
+                }
+            });
         }
 
         RatePricingMarket_ RefitScenarioCurves(const QuoteScenarioPortfolio_& baseBook,
@@ -430,17 +433,56 @@ namespace Dal {
             return out;
         }
 
-        Vector_<CachedTradeOutcome_> EvaluateScenarioAnalyticOptions(const QuoteScenarioPortfolio_& baseBook,
-                                                                     const QuoteScenarioPortfolio_& shifted,
-                                                                     const BaseQuoteCache_& baseCache,
-                                                                     const Date_& evalDate) {
-            Vector_<CachedTradeOutcome_> opts(baseBook.positions_.options_.size());
-            for (size_t i = 0; i < baseBook.positions_.options_.size(); ++i) {
+        void CollectScenarioAnalyticOptions(const QuoteScenarioPortfolio_& baseBook,
+                                            const QuoteScenarioPortfolio_& shiftedBook,
+                                            const BaseQuoteCache_& baseCache,
+                                            size_t scenarioIndex,
+                                            const Date_& evalDate,
+                                            std::vector<ScenarioDetail::BlackScenarioItem_>* batch,
+                                            std::vector<std::pair<size_t, size_t>>* coords,
+                                            Vector_<CachedTradeOutcome_>* opts) {
+            const size_t nOpts = baseBook.positions_.options_.size();
+            opts->Resize(nOpts);
+            for (size_t i = 0; i < nOpts; ++i) {
                 const auto& option = baseBook.positions_.options_[i];
-                if (option.contract_.exerciseDates_.size() <= 1)
-                    opts[i] = EvaluateSingleAnalyticOption(option, shifted.positions_.options_[i], baseCache.options_[i], evalDate, baseBook.paths_);
+                if (option.contract_.exerciseDates_.size() > 1)
+                    continue;
+                const auto& baseOpt = baseCache.options_[i];
+                const auto& shiftedOpt = shiftedBook.positions_.options_[i];
+                ScenarioDetail::BlackScenarioItem_ item;
+                if (baseOpt.ok_ && Changed(option, shiftedOpt) &&
+                    ScenarioDetail::TryPrepareEuropeanBlack(option, shiftedOpt.model_, evalDate, &item)) {
+                    batch->push_back(item);
+                    coords->emplace_back(scenarioIndex, i);
+                } else {
+                    (*opts)[i] = EvaluateSingleAnalyticOption(option, shiftedOpt, baseOpt, evalDate, baseBook.paths_);
+                }
             }
-            return opts;
+        }
+
+        void EvaluateChunkAnalyticOptionsSimd(const QuoteScenarioPortfolio_& baseBook,
+                                              const Vector_<QuoteScenarioPortfolio_>& shiftedBooks,
+                                              const BaseQuoteCache_& baseCache,
+                                              size_t begin,
+                                              size_t end,
+                                              const Date_& evalDate,
+                                              Vector_<Vector_<CachedTradeOutcome_>>* analyticOptionOutcomes) {
+            const size_t nOpts = baseBook.positions_.options_.size();
+            std::vector<ScenarioDetail::BlackScenarioItem_> batch;
+            std::vector<std::pair<size_t, size_t>> coords;
+            batch.reserve((end - begin) * nOpts);
+            coords.reserve((end - begin) * nOpts);
+            for (size_t s = begin; s < end; ++s)
+                CollectScenarioAnalyticOptions(baseBook, shiftedBooks[s], baseCache, s, evalDate, &batch, &coords, &(*analyticOptionOutcomes)[s]);
+            std::vector<double> prices;
+            ScenarioDetail::EvalBlackBatchSimd(batch, &prices);
+            for (size_t k = 0; k < coords.size(); ++k) {
+                const auto [s, i] = coords[k];
+                auto& out = (*analyticOptionOutcomes)[s][i];
+                out.base_ = baseCache.options_[i].value_;
+                out.value_ = prices[k];
+                out.ok_ = true;
+            }
         }
 
         std::map<String_, Handle_<ModelData_>> RefitScenarioSurfaces(const QuoteScenarioPortfolio_& baseBook,
@@ -579,12 +621,12 @@ namespace Dal {
         Vector_<Vector_<CachedTradeOutcome_>> analyticOptionOutcomes(n);
         Vector_<std::map<String_, Handle_<ModelData_>>> shiftedSurfaces(n);
 
-        // Phase 1 (parallel across scenarios): rate curve refits, swap pricing, analytic options, and MarketIV surface fits.
+        // Phase 1 (parallel across scenarios): rate curve refits, swap pricing, SIMD analytic options, and MarketIV surface fits.
         ThreadPool_::GetInstance()->ParallelFor(n, [&](size_t begin, size_t end) {
+            EvaluateChunkAnalyticOptionsSimd(baseBook, shiftedBooks, baseCache, begin, end, evalDate, &analyticOptionOutcomes);
             for (size_t s = begin; s < end; ++s) {
                 const auto market = RefitScenarioCurves(baseBook, shiftedBooks[s], baseCache.market_, &reports[s]);
                 swapOutcomes[s] = EvaluateScenarioSwaps(baseBook, baseCache, market, !reports[s].refittedCurves_.empty());
-                analyticOptionOutcomes[s] = EvaluateScenarioAnalyticOptions(baseBook, shiftedBooks[s], baseCache, evalDate);
                 shiftedSurfaces[s] = RefitScenarioSurfaces(baseBook, shiftedBooks[s], baseCache, &reports[s]);
             }
         });
