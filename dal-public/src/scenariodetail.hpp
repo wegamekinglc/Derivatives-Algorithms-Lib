@@ -76,7 +76,7 @@ namespace Dal::ScenarioDetail {
         const double forward = model->spot_ * std::exp((model->rate_ - model->div_) * t);
         const double discount = std::exp(-model->rate_ * t);
         const double stdDev = model->vol_ * std::sqrt(t);
-        if (!IsPositiveFinite(forward) || !std::isfinite(discount) || !IsPositiveFinite(stdDev))
+        if (!IsPositiveFinite(forward) || !std::isfinite(discount) || !IsPositiveFinite(stdDev) || IsZero(stdDev))
             return false;
         *item = {forward, stdDev, option.contract_.strike_, discount, isCall};
         return true;
