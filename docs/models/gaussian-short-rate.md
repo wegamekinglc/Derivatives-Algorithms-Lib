@@ -468,6 +468,21 @@ diagonal ratio, with infinity for deficient rank. It is an identifiability
 diagnostic, not a calibrated quote sensitivity. These pricing/calibration APIs
 use doubles; the script Monte Carlo API still supplies model-input AAD.
 
+`GSRCalibrationResult_::evaluations_` (`evaluations` in Python and Excel)
+counts each ordinary valuation of the full quote basket and each JIT forward
+pass once. The total includes initial and trial residuals, each iteration's
+Jacobian and the final `quoteJacobian_`. It excludes per-quote repricing for
+fit and numerical validation. The
+[script calibration](../methodology/script_calibration_contract.md#gaussian-script-price-mc-calibration)
+budget `maxBasketEvaluations_` does not apply to `CalibrateGSRVolatility`.
+
+A JIT Jacobian uses one forward pass for all quotes. Reverse batches add
+nothing to the count. For $N$ selected parameters, a finite-difference
+Jacobian requires $2N$ residual evaluations. If a JIT forward pass ran before
+fallback, it still counts, bringing the total to $1 + 2N$. If a residual
+calculation also needs ordinary basket pricing after a JIT forward pass,
+both calls count. This applies to finite-difference bumps as well.
+
 For example, with an existing multi-factor model:
 
 ```python
