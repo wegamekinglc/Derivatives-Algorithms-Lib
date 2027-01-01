@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
+#include <vector>
 
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/risk/xva/incremental.hpp>
+#include <dal/risk/xva/simdaccel.hpp>
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal::Xva {
@@ -24,6 +28,23 @@ namespace Dal::Xva {
                 m2_ += delta * delta2;
             }
 
+            void MergeFrom(const PairedRunningStats_& other) {
+                if (other.count_ == 0)
+                    return;
+                if (count_ == 0) {
+                    *this = other;
+                    return;
+                }
+                const size_t total = count_ + other.count_;
+                const double delta = other.mean_ - mean_;
+                const double nA = static_cast<double>(count_);
+                const double nB = static_cast<double>(other.count_);
+                const double nT = static_cast<double>(total);
+                mean_ += delta * (nB / nT);
+                m2_ += other.m2_ + delta * delta * (nA * nB / nT);
+                count_ = total;
+            }
+
             [[nodiscard]] double StdError() const {
                 if (count_ <= 1)
                     return 0.0;
@@ -39,16 +60,11 @@ namespace Dal::Xva {
             res.signConvention_ = config.signConvention_;
             res.observationDates_ = config.clockGrid_.observationDates_;
             res.defaultGrid_ = config.clockGrid_.defaultGrid_;
-            res.portfolioEe_.Resize(nObs);
-            res.portfolioEne_.Resize(nObs);
-            res.portfolioDiscountedEe_.Resize(nObs);
-            res.portfolioDiscountedEne_.Resize(nObs);
-            res.portfolioPfe_.Resize(nObs);
-            std::fill(res.portfolioEe_.begin(), res.portfolioEe_.end(), 0.0);
-            std::fill(res.portfolioEne_.begin(), res.portfolioEne_.end(), 0.0);
-            std::fill(res.portfolioDiscountedEe_.begin(), res.portfolioDiscountedEe_.end(), 0.0);
-            std::fill(res.portfolioDiscountedEne_.begin(), res.portfolioDiscountedEne_.end(), 0.0);
-            std::fill(res.portfolioPfe_.begin(), res.portfolioPfe_.end(), 0.0);
+            res.portfolioEe_ = Vector_<>(nObs, 0.0);
+            res.portfolioEne_ = Vector_<>(nObs, 0.0);
+            res.portfolioDiscountedEe_ = Vector_<>(nObs, 0.0);
+            res.portfolioDiscountedEne_ = Vector_<>(nObs, 0.0);
+            res.portfolioPfe_ = Vector_<>(nObs, 0.0);
             return res;
         }
 
@@ -84,10 +100,8 @@ namespace Dal::Xva {
             return mapping;
         }
 
-        std::optional<LinearRevaluator_> BuildIncrementalMarginRevaluator(const GsrPathEngine_& engine,
-                                                                          const Vector_<XvaTrade_>& allTrades,
-                                                                          const XvaEvaluationConfig_& config,
-                                                                          const StreamingXvaAggregator_& combinedAgg) {
+        std::optional<PaymentBoundary_> ResolveIncrementalMarginBoundary(const XvaEvaluationConfig_& config,
+                                                                         const StreamingXvaAggregator_& combinedAgg) {
             std::optional<PaymentBoundary_> distinct;
             for (size_t g = 0; g < combinedAgg.NumNettingSets(); ++g) {
                 const auto* csa = combinedAgg.CsaForNettingSet(g);
@@ -97,9 +111,7 @@ namespace Dal::Xva {
                         "InvalidXvaConfig: mixed PrePayment and PostPayment CSA marginCallBoundary values are unsupported in one run");
                 distinct = csa->marginCallBoundary_;
             }
-            if (!distinct.has_value())
-                return std::nullopt;
-            return LinearRevaluator_(engine, allTrades, config.clockGrid_.observationDates_, *distinct);
+            return distinct;
         }
 
         void SimulateIncrementalFx(const GsrPathEngine_& engine,
@@ -124,6 +136,24 @@ namespace Dal::Xva {
             }
         }
 
+        struct IncrementalPairedStats_ {
+            PairedRunningStats_ portCva_;
+            PairedRunningStats_ portDva_;
+            Vector_<PairedRunningStats_> nsCva_;
+            Vector_<PairedRunningStats_> nsDva_;
+
+            explicit IncrementalPairedStats_(size_t numCombNs = 0) : nsCva_(numCombNs), nsDva_(numCombNs) {}
+
+            void MergeFrom(const IncrementalPairedStats_& other) {
+                portCva_.MergeFrom(other.portCva_);
+                portDva_.MergeFrom(other.portDva_);
+                for (size_t g = 0; g < nsCva_.size(); ++g) {
+                    nsCva_[g].MergeFrom(other.nsCva_[g]);
+                    nsDva_[g].MergeFrom(other.nsDva_[g]);
+                }
+            }
+        };
+
         void RecordPairedChunkStats(size_t count,
                                     const Vector_<std::optional<size_t>>& combinedToBaseNs,
                                     const Vector_<double>& combPortCva,
@@ -134,18 +164,15 @@ namespace Dal::Xva {
                                     const Vector_<Vector_<double>>& combNsDva,
                                     const Vector_<Vector_<double>>& baseNsCva,
                                     const Vector_<Vector_<double>>& baseNsDva,
-                                    PairedRunningStats_* pairedPortCva,
-                                    PairedRunningStats_* pairedPortDva,
-                                    Vector_<PairedRunningStats_>* pairedNsCva,
-                                    Vector_<PairedRunningStats_>* pairedNsDva) {
+                                    IncrementalPairedStats_* stats) {
             for (size_t p = 0; p < count; ++p) {
-                pairedPortCva->Add(combPortCva[p] - basePortCva[p]);
-                pairedPortDva->Add(combPortDva[p] - basePortDva[p]);
+                stats->portCva_.Add(combPortCva[p] - basePortCva[p]);
+                stats->portDva_.Add(combPortDva[p] - basePortDva[p]);
                 for (size_t g = 0; g < combinedToBaseNs.size(); ++g) {
                     const double bCva = combinedToBaseNs[g].has_value() ? baseNsCva[*combinedToBaseNs[g]][p] : 0.0;
                     const double bDva = combinedToBaseNs[g].has_value() ? baseNsDva[*combinedToBaseNs[g]][p] : 0.0;
-                    (*pairedNsCva)[g].Add(combNsCva[g][p] - bCva);
-                    (*pairedNsDva)[g].Add(combNsDva[g][p] - bDva);
+                    stats->nsCva_[g].Add(combNsCva[g][p] - bCva);
+                    stats->nsDva_[g].Add(combNsDva[g][p] - bDva);
                 }
             }
         }
@@ -182,10 +209,7 @@ namespace Dal::Xva {
                                                         const Vector_<String_>& allTradeIds,
                                                         const Vector_<String_>& baseTradeIds,
                                                         const Vector_<std::optional<size_t>>& combinedToBaseNs,
-                                                        const PairedRunningStats_& pairedPortCvaStats,
-                                                        const PairedRunningStats_& pairedPortDvaStats,
-                                                        const Vector_<PairedRunningStats_>& pairedNsCvaStats,
-                                                        const Vector_<PairedRunningStats_>& pairedNsDvaStats,
+                                                        const IncrementalPairedStats_& pairedStats,
                                                         StreamingXvaAggregator_* combinedAgg,
                                                         std::optional<StreamingXvaAggregator_>* baseAgg) {
             IncrementalXvaResult_ out;
@@ -194,9 +218,9 @@ namespace Dal::Xva {
             out.incrementalCva_ = out.combined_.totalCva_ - out.base_.totalCva_;
             out.incrementalDva_ = out.combined_.totalDva_ - out.base_.totalDva_;
             if (config.counterpartyCredit_.has_value())
-                out.incrementalCvaStdError_ = pairedPortCvaStats.StdError();
+                out.incrementalCvaStdError_ = pairedStats.portCva_.StdError();
             if (config.ownCredit_.has_value())
-                out.incrementalDvaStdError_ = pairedPortDvaStats.StdError();
+                out.incrementalDvaStdError_ = pairedStats.portDva_.StdError();
 
             const size_t numObs = config.clockGrid_.observationDates_.size();
             out.incrementalEe_.Resize(numObs);
@@ -208,8 +232,8 @@ namespace Dal::Xva {
             out.nettingSets_.Resize(combinedToBaseNs.size());
             for (size_t g = 0; g < combinedToBaseNs.size(); ++g) {
                 const NettingSetResult_* bNs = combinedToBaseNs[g].has_value() ? &out.base_.nettingSets_[*combinedToBaseNs[g]] : nullptr;
-                out.nettingSets_[g] = BuildIncrementalNettingSetResult(out.combined_.nettingSets_[g], bNs, config, pairedNsCvaStats[g],
-                                                                       pairedNsDvaStats[g]);
+                out.nettingSets_[g] =
+                    BuildIncrementalNettingSetResult(out.combined_.nettingSets_[g], bNs, config, pairedStats.nsCva_[g], pairedStats.nsDva_[g]);
             }
             return out;
         }
@@ -218,11 +242,137 @@ namespace Dal::Xva {
                                    const LinearRevaluator_& revaluator,
                                    size_t count,
                                    size_t numObs,
+                                   Vector_<>* obsLogN,
                                    Vector_<>* obsDiscounts) {
-            obsDiscounts->Resize(count * numObs);
-            for (size_t p = 0; p < count; ++p)
+            const size_t total = count * numObs;
+            obsLogN->Resize(total);
+            obsDiscounts->Resize(total);
+            for (size_t p = 0; p < count; ++p) {
+                double* row = obsLogN->data() + p * numObs;
                 for (size_t o = 0; o < numObs; ++o)
-                    (*obsDiscounts)[p * numObs + o] = chunk.DiscountFactor(p, revaluator.ObservationSimDateIndex(o));
+                    row[o] = chunk.LogNumeraire(p, revaluator.ObservationSimDateIndex(o));
+            }
+            BatchNegExp(obsLogN->data(), obsDiscounts->data(), total);
+        }
+
+        struct IncrementalRunner_ {
+            const GsrPathEngine_& engine_;
+            const LinearRevaluator_& revaluator_;
+            const std::optional<LinearRevaluator_>& separateMarginReval_;
+            bool useDualBoundary_ = false;
+            const XvaEvaluationConfig_& config_;
+            const Vector_<std::optional<size_t>>& combinedToBaseNs_;
+            size_t nAll_ = 0;
+            size_t numObs_ = 0;
+            size_t numCombNs_ = 0;
+            size_t numBaseNs_ = 0;
+
+            void EvaluateOneChunk(size_t offset,
+                                  size_t count,
+                                  StreamingXvaAggregator_* combTarget,
+                                  StreamingXvaAggregator_* baseTarget,
+                                  IncrementalPairedStats_* pairedStats) const {
+                GsrPathChunk_ chunk;
+                Vector_<> mtmBuf, marginBuf, obsLogN, obsDisc;
+                Vector_<Vector_<>> combinedFxBuffers(numCombNs_);
+                Vector_<const Vector_<>*> combinedFxPtrs(numCombNs_, nullptr), baseFxPtrs(numBaseNs_, nullptr);
+                Vector_<double> basePortCva, basePortDva, combPortCva, combPortDva;
+                Vector_<Vector_<double>> baseNsCva, baseNsDva, combNsCva, combNsDva;
+
+                engine_.GenerateChunk(offset, count, &chunk);
+                const Vector_<>* marginBufPtr = &mtmBuf;
+                if (useDualBoundary_) {
+                    revaluator_.EvaluateChunkDualBoundary(chunk, &mtmBuf, &marginBuf);
+                    marginBufPtr = &marginBuf;
+                } else {
+                    revaluator_.EvaluateChunk(chunk, &mtmBuf);
+                    if (separateMarginReval_.has_value()) {
+                        separateMarginReval_->EvaluateChunk(chunk, &marginBuf);
+                        marginBufPtr = &marginBuf;
+                    }
+                }
+                FillObsDiscountBuffer(chunk, revaluator_, count, numObs_, &obsLogN, &obsDisc);
+                SimulateIncrementalFx(engine_, chunk, config_.clockGrid_.observationDates_, *combTarget, combinedToBaseNs_, &combinedFxBuffers,
+                                      &combinedFxPtrs, &baseFxPtrs);
+                combTarget->ConsumeChunk(count, nAll_, mtmBuf, *marginBufPtr, obsDisc, combinedFxPtrs, &combPortCva, &combPortDva, &combNsCva,
+                                         &combNsDva);
+                if (baseTarget != nullptr) {
+                    baseTarget->ConsumeChunk(count, nAll_, mtmBuf, *marginBufPtr, obsDisc, baseFxPtrs, &basePortCva, &basePortDva, &baseNsCva,
+                                             &baseNsDva);
+                } else {
+                    basePortCva = Vector_<double>(count, 0.0);
+                    basePortDva = Vector_<double>(count, 0.0);
+                }
+                RecordPairedChunkStats(count, combinedToBaseNs_, combPortCva, combPortDva, basePortCva, basePortDva, combNsCva, combNsDva, baseNsCva,
+                                       baseNsDva, pairedStats);
+            }
+        };
+
+        size_t ComputeIncrementalWorkChunk(size_t totalPaths, size_t chunkSize) {
+            if (!ShouldUseXvaParallel(totalPaths / 256))
+                return chunkSize;
+            const size_t targetChunks = std::max<size_t>(1, 4 * ThreadPool_::GetInstance()->NumThreads());
+            const size_t scaled = std::max<size_t>(256, ((totalPaths + targetChunks - 1) / targetChunks + 63) & ~size_t(63));
+            return std::min(chunkSize, scaled);
+        }
+
+        void ExecuteIncrementalParallel(const IncrementalRunner_& runner,
+                                        const XvaEvaluationConfig_& config,
+                                        const Vector_<NettingSetGrouping_>& combGroupings,
+                                        const Vector_<NettingSetGrouping_>& baseGroupings,
+                                        const Vector_<std::optional<Date_>>& combMat,
+                                        const Vector_<std::optional<Date_>>& baseMat,
+                                        size_t nAll,
+                                        size_t nBase,
+                                        size_t totalPaths,
+                                        size_t workChunk,
+                                        size_t nChunks,
+                                        StreamingXvaAggregator_* combinedAgg,
+                                        std::optional<StreamingXvaAggregator_>* baseAgg,
+                                        IncrementalPairedStats_* pairedStats) {
+            std::vector<std::unique_ptr<StreamingXvaAggregator_>> combParts(nChunks), baseParts(nChunks);
+            std::vector<IncrementalPairedStats_> statParts(nChunks, IncrementalPairedStats_(combinedAgg->NumNettingSets()));
+            ThreadPool_::GetInstance()->ParallelFor(
+                nChunks,
+                [&](size_t begin, size_t end) {
+                    for (size_t c = begin; c < end; ++c) {
+                        const size_t offset = c * workChunk;
+                        const size_t count = std::min(workChunk, totalPaths - offset);
+                        combParts[c] = std::make_unique<StreamingXvaAggregator_>(config, combGroupings, count, nAll, combMat, totalPaths);
+                        if (nBase > 0)
+                            baseParts[c] = std::make_unique<StreamingXvaAggregator_>(config, baseGroupings, count, nBase, baseMat, totalPaths);
+                        runner.EvaluateOneChunk(offset, count, combParts[c].get(), baseParts[c].get(), &statParts[c]);
+                    }
+                },
+                1U);
+            for (size_t c = 0; c < nChunks; ++c) {
+                combinedAgg->MergeFrom(*combParts[c], c * workChunk);
+                if (baseAgg->has_value())
+                    (*baseAgg)->MergeFrom(*baseParts[c], c * workChunk);
+                pairedStats->MergeFrom(statParts[c]);
+            }
+        }
+
+        void RunIncrementalSerial(const IncrementalRunner_& runner,
+                                  size_t totalPaths,
+                                  size_t workChunk,
+                                  StreamingXvaAggregator_* combinedAgg,
+                                  std::optional<StreamingXvaAggregator_>* baseAgg,
+                                  IncrementalPairedStats_* pairedStats) {
+            StreamingXvaAggregator_* basePtr = baseAgg->has_value() ? &(**baseAgg) : nullptr;
+            for (size_t offset = 0; offset < totalPaths; offset += workChunk)
+                runner.EvaluateOneChunk(offset, std::min(workChunk, totalPaths - offset), combinedAgg, basePtr, pairedStats);
+        }
+
+        std::optional<LinearRevaluator_> BuildOptionalSeparateMarginReval(const GsrPathEngine_& engine,
+                                                                          const Vector_<XvaTrade_>& allTrades,
+                                                                          const XvaEvaluationConfig_& config,
+                                                                          const std::optional<PaymentBoundary_>& distinctBoundary,
+                                                                          bool useDualBoundary) {
+            std::optional<LinearRevaluator_> out;
+            if (distinctBoundary.has_value() && !useDualBoundary)
+                out.emplace(engine, allTrades, config.clockGrid_.observationDates_, *distinctBoundary);
+            return out;
         }
 
         IncrementalXvaResult_ RunIncrementalEngine(const GsrPathEngine_& engine,
@@ -233,61 +383,37 @@ namespace Dal::Xva {
                     "InvalidXvaConfig: model evaluation date does not match clockGrid valuation date");
             const size_t nBase = baseTrades.size();
             const size_t nAll = allTrades.size();
-            const size_t numObs = config.clockGrid_.observationDates_.size();
-
-            auto combinedGroupings = BuildNettingSetGroupings(allTrades);
+            const auto combinedGroupings = BuildNettingSetGroupings(allTrades);
             const auto combinedMaturities = InferGroupingMaturities(allTrades, combinedGroupings);
-            Vector_<NettingSetGrouping_> baseGroupings = nBase > 0 ? BuildNettingSetGroupings(baseTrades) : Vector_<NettingSetGrouping_>{};
+            const Vector_<NettingSetGrouping_> baseGroupings = nBase > 0 ? BuildNettingSetGroupings(baseTrades) : Vector_<NettingSetGrouping_>{};
             const auto baseMaturities = InferGroupingMaturities(baseTrades, baseGroupings);
             const auto combinedToBaseNs = MapCombinedToBaseNettingSets(combinedGroupings, baseGroupings);
 
             const LinearRevaluator_ revaluator(engine, allTrades, config.clockGrid_.observationDates_, config.paymentBoundary_);
-            StreamingXvaAggregator_ combinedAgg(config, std::move(combinedGroupings), config.simulation_.nPaths_, nAll, combinedMaturities);
+            StreamingXvaAggregator_ combinedAgg(config, combinedGroupings, config.simulation_.nPaths_, nAll, combinedMaturities);
             std::optional<StreamingXvaAggregator_> baseAgg;
             if (nBase > 0)
-                baseAgg.emplace(config, std::move(baseGroupings), config.simulation_.nPaths_, nBase, baseMaturities);
-            const auto marginRevaluator = BuildIncrementalMarginRevaluator(engine, allTrades, config, combinedAgg);
+                baseAgg.emplace(config, baseGroupings, config.simulation_.nPaths_, nBase, baseMaturities);
+            const auto distinctBoundary = ResolveIncrementalMarginBoundary(config, combinedAgg);
+            const bool useDualBoundary = distinctBoundary.has_value() && config.paymentBoundary_ == PaymentBoundary_::Value_::PrePayment &&
+                                         *distinctBoundary == PaymentBoundary_::Value_::PostPayment;
+            const auto separateMarginReval = BuildOptionalSeparateMarginReval(engine, allTrades, config, distinctBoundary, useDualBoundary);
 
-            const size_t numCombNs = combinedAgg.NumNettingSets();
-            const size_t numBaseNs = baseAgg.has_value() ? baseAgg->NumNettingSets() : 0;
-            GsrPathChunk_ chunk;
-            Vector_<> mtmBuffer, marginMtmBuffer, obsDiscounts;
-            Vector_<Vector_<>> combinedFxBuffers(numCombNs);
-            Vector_<const Vector_<>*> combinedFxPtrs(numCombNs, nullptr), baseFxPtrs(numBaseNs, nullptr);
-            Vector_<double> basePortCva, basePortDva, combPortCva, combPortDva;
-            Vector_<Vector_<double>> baseNsCva, baseNsDva, combNsCva, combNsDva;
-            PairedRunningStats_ pairedPortCvaStats, pairedPortDvaStats;
-            Vector_<PairedRunningStats_> pairedNsCvaStats(numCombNs), pairedNsDvaStats(numCombNs);
+            const size_t totalPaths = config.simulation_.nPaths_;
+            const size_t workChunk = ComputeIncrementalWorkChunk(totalPaths, config.simulation_.chunkSize_);
+            const size_t nChunks = (totalPaths + workChunk - 1) / workChunk;
+            const size_t nBaseNs = baseAgg.has_value() ? baseAgg->NumNettingSets() : 0;
+            const IncrementalRunner_ runner{engine, revaluator, separateMarginReval, useDualBoundary, config, combinedToBaseNs, nAll,
+                                            config.clockGrid_.observationDates_.size(), combinedAgg.NumNettingSets(), nBaseNs};
+            IncrementalPairedStats_ pairedStats(combinedAgg.NumNettingSets());
 
-            for (size_t offset = 0; offset < config.simulation_.nPaths_; offset += config.simulation_.chunkSize_) {
-                const size_t count = std::min(config.simulation_.chunkSize_, config.simulation_.nPaths_ - offset);
-                engine.GenerateChunk(offset, count, &chunk);
-                revaluator.EvaluateChunk(chunk, &mtmBuffer);
-                const Vector_<>* marginBufPtr = &mtmBuffer;
-                if (marginRevaluator.has_value()) {
-                    marginRevaluator->EvaluateChunk(chunk, &marginMtmBuffer);
-                    marginBufPtr = &marginMtmBuffer;
-                }
-                FillObsDiscountBuffer(chunk, revaluator, count, numObs, &obsDiscounts);
-
-                SimulateIncrementalFx(engine, chunk, config.clockGrid_.observationDates_, combinedAgg, combinedToBaseNs, &combinedFxBuffers,
-                                      &combinedFxPtrs, &baseFxPtrs);
-                combinedAgg.ConsumeChunk(count, nAll, mtmBuffer, *marginBufPtr, obsDiscounts, combinedFxPtrs, &combPortCva, &combPortDva, &combNsCva,
-                                         &combNsDva);
-                if (baseAgg.has_value()) {
-                    baseAgg->ConsumeChunk(count, nAll, mtmBuffer, *marginBufPtr, obsDiscounts, baseFxPtrs, &basePortCva, &basePortDva, &baseNsCva,
-                                          &baseNsDva);
-                } else {
-                    basePortCva.Resize(count);
-                    basePortDva.Resize(count);
-                    basePortCva.Fill(0.0);
-                    basePortDva.Fill(0.0);
-                }
-                RecordPairedChunkStats(count, combinedToBaseNs, combPortCva, combPortDva, basePortCva, basePortDva, combNsCva, combNsDva, baseNsCva,
-                                       baseNsDva, &pairedPortCvaStats, &pairedPortDvaStats, &pairedNsCvaStats, &pairedNsDvaStats);
-            }
+            if (ShouldUseXvaParallel(nChunks))
+                ExecuteIncrementalParallel(runner, config, combinedGroupings, baseGroupings, combinedMaturities, baseMaturities, nAll, nBase,
+                                           totalPaths, workChunk, nChunks, &combinedAgg, &baseAgg, &pairedStats);
+            else
+                RunIncrementalSerial(runner, totalPaths, workChunk, &combinedAgg, &baseAgg, &pairedStats);
             return FinalizeIncrementalResult(engine.Identity(), config, ExtractTradeIds(allTrades), ExtractTradeIds(baseTrades), combinedToBaseNs,
-                                             pairedPortCvaStats, pairedPortDvaStats, pairedNsCvaStats, pairedNsDvaStats, &combinedAgg, &baseAgg);
+                                             pairedStats, &combinedAgg, &baseAgg);
         }
 
         Vector_<XvaTrade_> ConcatenateTrades(const Vector_<XvaTrade_>& baseTrades, const Vector_<XvaTrade_>& incrementalTrades) {

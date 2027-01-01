@@ -3,9 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <set>
+#include <vector>
 
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/risk/xva/aggregator.hpp>
+#include <dal/risk/xva/simdaccel.hpp>
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal::Xva {
@@ -54,10 +58,8 @@ namespace Dal::Xva {
             return maturities;
         }
 
-        std::optional<LinearRevaluator_> BuildOptionalMarginRevaluator(const GsrPathEngine_& engine,
-                                                                       const Vector_<XvaTrade_>& trades,
-                                                                       const XvaEvaluationConfig_& config,
-                                                                       const StreamingXvaAggregator_& aggregator) {
+        std::optional<PaymentBoundary_> ResolveDistinctMarginBoundary(const XvaEvaluationConfig_& config,
+                                                                      const StreamingXvaAggregator_& aggregator) {
             std::optional<PaymentBoundary_> distinctBoundary;
             for (size_t g = 0; g < aggregator.NumNettingSets(); ++g) {
                 const auto* csa = aggregator.CsaForNettingSet(g);
@@ -67,20 +69,24 @@ namespace Dal::Xva {
                         "InvalidXvaConfig: mixed PrePayment and PostPayment CSA marginCallBoundary values are unsupported in one run");
                 distinctBoundary = csa->marginCallBoundary_;
             }
-            if (!distinctBoundary.has_value())
-                return std::nullopt;
-            return LinearRevaluator_(engine, trades, config.clockGrid_.observationDates_, *distinctBoundary);
+            return distinctBoundary;
         }
 
         void FillObservationDiscounts(const GsrPathChunk_& chunk,
                                       const LinearRevaluator_& revaluator,
                                       size_t count,
                                       size_t numObs,
+                                      Vector_<>* obsLogN,
                                       Vector_<>* obsDiscounts) {
-            obsDiscounts->Resize(count * numObs);
-            for (size_t p = 0; p < count; ++p)
+            const size_t total = count * numObs;
+            obsLogN->Resize(total);
+            obsDiscounts->Resize(total);
+            for (size_t p = 0; p < count; ++p) {
+                double* row = obsLogN->data() + p * numObs;
                 for (size_t o = 0; o < numObs; ++o)
-                    (*obsDiscounts)[p * numObs + o] = chunk.DiscountFactor(p, revaluator.ObservationSimDateIndex(o));
+                    row[o] = chunk.LogNumeraire(p, revaluator.ObservationSimDateIndex(o));
+            }
+            BatchNegExp(obsLogN->data(), obsDiscounts->data(), total);
         }
 
         void SimulateChunkCsaFx(const GsrPathEngine_& engine,
@@ -100,6 +106,83 @@ namespace Dal::Xva {
             }
         }
 
+        struct GsrChunkRunner_ {
+            const GsrPathEngine_& engine_;
+            const LinearRevaluator_& revaluator_;
+            const std::optional<LinearRevaluator_>& separateMarginReval_;
+            bool useDualBoundary_ = false;
+            const XvaEvaluationConfig_& config_;
+            size_t numTrades_ = 0;
+            size_t numObs_ = 0;
+            size_t numNs_ = 0;
+
+            void EvaluateOneChunk(size_t offset,
+                                  size_t count,
+                                  GsrPathChunk_* chunk,
+                                  Vector_<>* mtmBuf,
+                                  Vector_<>* marginBuf,
+                                  Vector_<>* obsLogN,
+                                  Vector_<>* obsDisc,
+                                  Vector_<Vector_<>>* fxBufs,
+                                  Vector_<const Vector_<>*>* fxPtrs,
+                                  StreamingXvaAggregator_* target) const {
+                engine_.GenerateChunk(offset, count, chunk);
+                const Vector_<>* marginPtr = mtmBuf;
+                if (useDualBoundary_) {
+                    revaluator_.EvaluateChunkDualBoundary(*chunk, mtmBuf, marginBuf);
+                    marginPtr = marginBuf;
+                } else {
+                    revaluator_.EvaluateChunk(*chunk, mtmBuf);
+                    if (separateMarginReval_.has_value()) {
+                        separateMarginReval_->EvaluateChunk(*chunk, marginBuf);
+                        marginPtr = marginBuf;
+                    }
+                }
+                FillObservationDiscounts(*chunk, revaluator_, count, numObs_, obsLogN, obsDisc);
+                SimulateChunkCsaFx(engine_, *chunk, config_.clockGrid_.observationDates_, *target, fxBufs, fxPtrs);
+                target->ConsumeChunk(count, numTrades_, *mtmBuf, *marginPtr, *obsDisc, *fxPtrs);
+            }
+        };
+
+        void RunEngineXvaParallel(const GsrChunkRunner_& runner,
+                                  const Vector_<NettingSetGrouping_>& groupings,
+                                  const Vector_<std::optional<Date_>>& inferredMat,
+                                  size_t totalPaths,
+                                  size_t subChunkSize,
+                                  size_t nTasks,
+                                  StreamingXvaAggregator_* master) {
+            const size_t pathsPerTask = (totalPaths + nTasks - 1) / nTasks;
+            std::vector<std::unique_ptr<StreamingXvaAggregator_>> partials(nTasks);
+            std::vector<size_t> taskOffsets(nTasks, 0);
+            ThreadPool_::GetInstance()->ParallelFor(
+                nTasks,
+                [&](size_t begin, size_t end) {
+                    GsrPathChunk_ chunk;
+                    Vector_<> mtmBuf, marginBuf, obsLogN, obsDisc;
+                    Vector_<Vector_<>> fxBufs(runner.numNs_);
+                    Vector_<const Vector_<>*> fxPtrs(runner.numNs_, nullptr);
+                    for (size_t t = begin; t < end; ++t) {
+                        const size_t tStart = t * pathsPerTask;
+                        if (tStart >= totalPaths)
+                            continue;
+                        const size_t tCount = std::min(pathsPerTask, totalPaths - tStart);
+                        taskOffsets[t] = tStart;
+                        auto part = std::make_unique<StreamingXvaAggregator_>(runner.config_, groupings, tCount, runner.numTrades_, inferredMat,
+                                                                              totalPaths);
+                        for (size_t localOff = 0; localOff < tCount; localOff += subChunkSize) {
+                            const size_t subCount = std::min(subChunkSize, tCount - localOff);
+                            runner.EvaluateOneChunk(tStart + localOff, subCount, &chunk, &mtmBuf, &marginBuf, &obsLogN, &obsDisc, &fxBufs, &fxPtrs,
+                                                    part.get());
+                        }
+                        partials[t] = std::move(part);
+                    }
+                },
+                1U);
+            for (size_t t = 0; t < nTasks; ++t)
+                if (partials[t])
+                    master->MergeFrom(*partials[t], taskOffsets[t]);
+        }
+
         PortfolioXvaResult_ RunEngineXva(const GsrPathEngine_& engine, const Vector_<XvaTrade_>& trades, const XvaEvaluationConfig_& config) {
             REQUIRE(engine.EvaluationDate() == config.clockGrid_.valuationDate_,
                     "InvalidXvaConfig: model evaluation date does not match clockGrid valuation date");
@@ -111,31 +194,35 @@ namespace Dal::Xva {
 
             const auto inferredMaturities = InferMaturitiesForGroupings(trades, groupings);
             const LinearRevaluator_ revaluator(engine, trades, config.clockGrid_.observationDates_, config.paymentBoundary_);
-            StreamingXvaAggregator_ aggregator(config, std::move(groupings), config.simulation_.nPaths_, trades.size(), inferredMaturities);
-            const auto marginRevaluator = BuildOptionalMarginRevaluator(engine, trades, config, aggregator);
+            StreamingXvaAggregator_ aggregator(config, groupings, config.simulation_.nPaths_, trades.size(), inferredMaturities);
+            const auto distinctBoundary = ResolveDistinctMarginBoundary(config, aggregator);
+            const bool useDualBoundary = distinctBoundary.has_value() && config.paymentBoundary_ == PaymentBoundary_::Value_::PrePayment &&
+                                         *distinctBoundary == PaymentBoundary_::Value_::PostPayment;
+            std::optional<LinearRevaluator_> separateMarginReval;
+            if (distinctBoundary.has_value() && !useDualBoundary)
+                separateMarginReval.emplace(engine, trades, config.clockGrid_.observationDates_, *distinctBoundary);
 
             const size_t totalPaths = config.simulation_.nPaths_;
             const size_t chunkSize = config.simulation_.chunkSize_;
-            const size_t numObs = config.clockGrid_.observationDates_.size();
-            const size_t numNs = aggregator.NumNettingSets();
+            const size_t bytesPerPath = std::max<size_t>(1, config.clockGrid_.observationDates_.size() * trades.size()) * sizeof(double);
+            const size_t memCapPaths = std::max<size_t>(64, ((4U * 1024U * 1024U) / bytesPerPath) & ~size_t(63));
+            const size_t cappedChunk = std::min(chunkSize, memCapPaths);
+            const size_t nThreads = ThreadPool_::GetInstance()->NumThreads();
+            const size_t maxTasks = std::max<size_t>(1, std::min<size_t>(nThreads * 2, totalPaths / 128));
+            const GsrChunkRunner_ runner{engine, revaluator, separateMarginReval, useDualBoundary, config, trades.size(),
+                                         config.clockGrid_.observationDates_.size(), aggregator.NumNettingSets()};
 
-            GsrPathChunk_ chunk;
-            Vector_<> mtmBuffer, marginMtmBuffer, obsDiscounts;
-            Vector_<Vector_<>> fxBuffers(numNs);
-            Vector_<const Vector_<>*> fxPtrs(numNs, nullptr);
-
-            for (size_t offset = 0; offset < totalPaths; offset += chunkSize) {
-                const size_t count = std::min(chunkSize, totalPaths - offset);
-                engine.GenerateChunk(offset, count, &chunk);
-                revaluator.EvaluateChunk(chunk, &mtmBuffer);
-                const Vector_<>* marginBufPtr = &mtmBuffer;
-                if (marginRevaluator.has_value()) {
-                    marginRevaluator->EvaluateChunk(chunk, &marginMtmBuffer);
-                    marginBufPtr = &marginMtmBuffer;
+            if (ShouldUseXvaParallel(maxTasks)) {
+                RunEngineXvaParallel(runner, groupings, inferredMaturities, totalPaths, cappedChunk, maxTasks, &aggregator);
+            } else {
+                GsrPathChunk_ chunk;
+                Vector_<> mtmBuf, marginBuf, obsLogN, obsDisc;
+                Vector_<Vector_<>> fxBufs(runner.numNs_);
+                Vector_<const Vector_<>*> fxPtrs(runner.numNs_, nullptr);
+                for (size_t offset = 0; offset < totalPaths; offset += cappedChunk) {
+                    const size_t count = std::min(cappedChunk, totalPaths - offset);
+                    runner.EvaluateOneChunk(offset, count, &chunk, &mtmBuf, &marginBuf, &obsLogN, &obsDisc, &fxBufs, &fxPtrs, &aggregator);
                 }
-                FillObservationDiscounts(chunk, revaluator, count, numObs, &obsDiscounts);
-                SimulateChunkCsaFx(engine, chunk, config.clockGrid_.observationDates_, aggregator, &fxBuffers, &fxPtrs);
-                aggregator.ConsumeChunk(count, trades.size(), mtmBuffer, *marginBufPtr, obsDiscounts, fxPtrs);
             }
             return aggregator.Finalize(engine.Identity(), tradeIds);
         }
@@ -258,7 +345,116 @@ namespace Dal::Xva {
                 (*tradeAllocOut)[i] = sign * sumTrade[i] * invPaths;
             *collAllocOut = sign * sumCollateral * invPaths;
         }
+
+        void AddVectorInPlace(const Vector_<>& src, Vector_<>* dst) {
+            for (size_t i = 0; i < src.size(); ++i)
+                (*dst)[i] += src[i];
+        }
+        double HeapSecondElement(const Vector_<>& heap, size_t k, bool keepUpper) {
+            if (k < 3)
+                return heap[1];
+            return keepUpper ? std::min(heap[1], heap[2]) : std::max(heap[1], heap[2]);
+        }
     } // namespace
+
+    void ExactQuantileTracker_::SiftDownMin(size_t idx) {
+        const size_t n = heap_.size();
+        const double val = heap_[idx];
+        while (true) {
+            size_t child = 2 * idx + 1;
+            if (child >= n)
+                break;
+            if (child + 1 < n && heap_[child + 1] < heap_[child])
+                ++child;
+            if (val <= heap_[child])
+                break;
+            heap_[idx] = heap_[child];
+            idx = child;
+        }
+        heap_[idx] = val;
+    }
+
+    void ExactQuantileTracker_::SiftDownMax(size_t idx) {
+        const size_t n = heap_.size();
+        const double val = heap_[idx];
+        while (true) {
+            size_t child = 2 * idx + 1;
+            if (child >= n)
+                break;
+            if (child + 1 < n && heap_[child + 1] > heap_[child])
+                ++child;
+            if (val >= heap_[child])
+                break;
+            heap_[idx] = heap_[child];
+            idx = child;
+        }
+        heap_[idx] = val;
+    }
+
+    void ExactQuantileTracker_::Configure(size_t totalPaths, double quantile) {
+        targetTotal_ = totalPaths;
+        quantile_ = quantile;
+        heap_.clear();
+        heapBuilt_ = false;
+        if (totalPaths == 0) {
+            k_ = lo_ = hi_ = 0;
+            frac_ = 0.0;
+            keepUpper_ = true;
+            return;
+        }
+        const double pos = quantile * static_cast<double>(totalPaths - 1);
+        lo_ = static_cast<size_t>(std::floor(pos));
+        hi_ = static_cast<size_t>(std::ceil(pos));
+        frac_ = pos - static_cast<double>(lo_);
+        const size_t kUpper = totalPaths - lo_;
+        const size_t kLower = hi_ + 1;
+        keepUpper_ = (kUpper <= kLower);
+        k_ = keepUpper_ ? kUpper : kLower;
+        heap_.reserve(k_);
+    }
+
+    void ExactQuantileTracker_::Add(double x) {
+        if (k_ == 0)
+            return;
+        if (heap_.size() < k_) {
+            heap_.push_back(x);
+            if (heap_.size() == k_) {
+                if (keepUpper_)
+                    std::make_heap(heap_.begin(), heap_.end(), std::greater<double>{});
+                else
+                    std::make_heap(heap_.begin(), heap_.end());
+                heapBuilt_ = true;
+            }
+            return;
+        }
+        if (keepUpper_) {
+            if (x > heap_[0]) {
+                heap_[0] = x;
+                SiftDownMin(0);
+            }
+        } else if (x < heap_[0]) {
+            heap_[0] = x;
+            SiftDownMax(0);
+        }
+    }
+
+    void ExactQuantileTracker_::MergeFrom(const ExactQuantileTracker_& other) {
+        for (const double x : other.heap_)
+            Add(x);
+    }
+
+    double ExactQuantileTracker_::Quantile() const {
+        if (heap_.empty())
+            return 0.0;
+        if (!heapBuilt_ || heap_.size() < k_) {
+            Vector_<> copy = heap_;
+            return LinearQuantile(&copy, quantile_);
+        }
+        if (hi_ == lo_ || k_ == 1)
+            return heap_[0];
+        const double second = HeapSecondElement(heap_, k_, keepUpper_);
+        return keepUpper_ ? (heap_[0] + frac_ * (second - heap_[0])) : (second + frac_ * (heap_[0] - second));
+    }
 
     struct StreamingXvaAggregator_::Detail_ {
         struct ChunkContext_ {
@@ -310,6 +506,7 @@ namespace Dal::Xva {
                                         const std::map<String_, const CsaTerms_*>& csaByNs,
                                         const std::optional<Date_>& inferredMat,
                                         size_t totalPaths,
+                                        size_t quantileTotalPaths,
                                         size_t numObs,
                                         size_t nIntervals,
                                         bool retainNs,
@@ -332,7 +529,7 @@ namespace Dal::Xva {
             acc->sumTradeDva_ = Vector_<>(grp.tradeIndices_.size(), 0.0);
             acc->posExposureByObs_.Resize(numObs);
             for (size_t o = 0; o < numObs; ++o)
-                acc->posExposureByObs_[o].reserve(totalPaths);
+                acc->posExposureByObs_[o].Configure(quantileTotalPaths, config.pfeQuantile_);
             if (retainNs) {
                 acc->retainedMtm_.Resize(totalPaths * numObs);
                 if (acc->hasCsa_)
@@ -419,7 +616,7 @@ namespace Dal::Xva {
                 acc->sumDiscEne_[o] += sc->discNeg_[o];
                 acc->sumCollateral_[o] += effColl;
                 acc->sumDiscCollateral_[o] += df * effColl;
-                acc->posExposureByObs_[o].push_back(pos);
+                acc->posExposureByObs_[o].Add(pos);
 
                 const double cvaScale = (ctx.hasCva_ && pos > 0.0) ? activeCvaObsW[o] * df : 0.0;
                 const double dvaScale = (ctx.hasDva_ && neg < 0.0) ? activeDvaObsW[o] * df : 0.0;
@@ -538,9 +735,34 @@ namespace Dal::Xva {
                                    &acc.dvaStats_, &totalPathDva, outPathNsDva);
             }
             for (size_t o = 0; o < self->numObs_; ++o)
-                self->portfolioPosExposureByObs_[o].push_back(sc->portfolioPos_[o]);
+                self->portfolioPosExposureByObs_[o].Add(sc->portfolioPos_[o]);
             RecordPortfolioPathCredit(ctx.hasCva_, totalPathCva, p, &self->portfolioCvaStats_, outPathPortfolioCva);
             RecordPortfolioPathCredit(ctx.hasDva_, totalPathDva, p, &self->portfolioDvaStats_, outPathPortfolioDva);
+        }
+
+        static void MergeNettingSetAccum(const NsAccumulator_& src, size_t pathOffset, size_t numObs, bool retainNs, NsAccumulator_* dst) {
+            AddVectorInPlace(src.sumEe_, &dst->sumEe_);
+            AddVectorInPlace(src.sumEne_, &dst->sumEne_);
+            AddVectorInPlace(src.sumDiscEe_, &dst->sumDiscEe_);
+            AddVectorInPlace(src.sumDiscEne_, &dst->sumDiscEne_);
+            AddVectorInPlace(src.sumCollateral_, &dst->sumCollateral_);
+            AddVectorInPlace(src.sumDiscCollateral_, &dst->sumDiscCollateral_);
+            AddVectorInPlace(src.sumCvaPeriod_, &dst->sumCvaPeriod_);
+            AddVectorInPlace(src.sumDvaPeriod_, &dst->sumDvaPeriod_);
+            AddVectorInPlace(src.sumTradeCva_, &dst->sumTradeCva_);
+            AddVectorInPlace(src.sumTradeDva_, &dst->sumTradeDva_);
+            dst->sumCollateralCva_ += src.sumCollateralCva_;
+            dst->sumCollateralDva_ += src.sumCollateralDva_;
+            dst->cvaStats_.MergeFrom(src.cvaStats_);
+            dst->dvaStats_.MergeFrom(src.dvaStats_);
+            for (size_t o = 0; o < numObs; ++o)
+                dst->posExposureByObs_[o].MergeFrom(src.posExposureByObs_[o]);
+            if (retainNs) {
+                std::copy(src.retainedMtm_.begin(), src.retainedMtm_.end(), dst->retainedMtm_.begin() + static_cast<ptrdiff_t>(pathOffset * numObs));
+                if (dst->hasCsa_)
+                    std::copy(src.retainedCollateral_.begin(), src.retainedCollateral_.end(),
+                              dst->retainedCollateral_.begin() + static_cast<ptrdiff_t>(pathOffset * numObs));
+            }
         }
 
         static NettingSetResult_ FinalizeNettingSetResult(const XvaEvaluationConfig_& config,
@@ -573,7 +795,7 @@ namespace Dal::Xva {
                 ns.discountedEne_[o] = acc->sumDiscEne_[o] * invPaths;
                 ns.expectedCollateralBalance_[o] = acc->sumCollateral_[o] * invPaths;
                 ns.discountedExpectedCollateralBalance_[o] = acc->sumDiscCollateral_[o] * invPaths;
-                ns.pfe_[o] = LinearQuantile(&acc->posExposureByObs_[o], config.pfeQuantile_);
+                ns.pfe_[o] = acc->posExposureByObs_[o].Quantile();
                 result->portfolioEe_[o] += ns.ee_[o];
                 result->portfolioEne_[o] += ns.ene_[o];
                 result->portfolioDiscountedEe_[o] += ns.discountedEe_[o];
@@ -622,6 +844,23 @@ namespace Dal::Xva {
         m2_ += delta * delta2;
     }
 
+    void StreamingXvaAggregator_::RunningStats_::MergeFrom(const RunningStats_& other) {
+        if (other.count_ == 0)
+            return;
+        if (count_ == 0) {
+            *this = other;
+            return;
+        }
+        const size_t total = count_ + other.count_;
+        const double delta = other.mean_ - mean_;
+        const double nA = static_cast<double>(count_);
+        const double nB = static_cast<double>(other.count_);
+        const double nT = static_cast<double>(total);
+        mean_ += delta * (nB / nT);
+        m2_ += other.m2_ + delta * delta * (nA * nB / nT);
+        count_ = total;
+    }
+
     double StreamingXvaAggregator_::RunningStats_::StdError() const {
         if (count_ <= 1)
             return 0.0;
@@ -633,18 +872,18 @@ namespace Dal::Xva {
                                                      Vector_<NettingSetGrouping_> groupings,
                                                      size_t totalPaths,
                                                      size_t numTrades,
-                                                     const Vector_<std::optional<Date_>>& inferredFinalMaturities)
-        : config_(config), groupings_(std::move(groupings)), totalPaths_(totalPaths), numObs_(config.clockGrid_.observationDates_.size()),
+                                                     const Vector_<std::optional<Date_>>& inferredFinalMaturities,
+                                                     size_t quantileTotalPaths)
+        : config_(config), groupings_(std::move(groupings)), totalPaths_(totalPaths),
+          quantileTotalPaths_(quantileTotalPaths > 0 ? quantileTotalPaths : totalPaths), numObs_(config.clockGrid_.observationDates_.size()),
           numTrades_(numTrades) {
         cvaIntervalWeights_ =
             BuildCreditIntervalWeights(config_.counterpartyCredit_, config_.ownCredit_, config_.clockGrid_.defaultGrid_, config_.defaultWeightMode_);
         dvaIntervalWeights_ =
             BuildCreditIntervalWeights(config_.ownCredit_, config_.counterpartyCredit_, config_.clockGrid_.defaultGrid_, config_.defaultWeightMode_);
         const size_t nIntervals = config_.clockGrid_.defaultGrid_.size() > 1 ? config_.clockGrid_.defaultGrid_.size() - 1 : 0;
-        cvaObsWeights_ =
-            BuildObsCreditWeights(cvaIntervalWeights_, config_.clockGrid_.closeoutDateIndex_, numObs_, config_.integrationRightWeight_);
-        dvaObsWeights_ =
-            BuildObsCreditWeights(dvaIntervalWeights_, config_.clockGrid_.closeoutDateIndex_, numObs_, config_.integrationRightWeight_);
+        cvaObsWeights_ = BuildObsCreditWeights(cvaIntervalWeights_, config_.clockGrid_.closeoutDateIndex_, numObs_, config_.integrationRightWeight_);
+        dvaObsWeights_ = BuildObsCreditWeights(dvaIntervalWeights_, config_.clockGrid_.closeoutDateIndex_, numObs_, config_.integrationRightWeight_);
 
         std::map<String_, const CsaTerms_*> csaByNs;
         for (const auto& csa : config_.csaAgreements_)
@@ -654,13 +893,14 @@ namespace Dal::Xva {
         nsAcc_.Resize(groupings_.size());
         for (size_t g = 0; g < groupings_.size(); ++g) {
             const auto inferredMat = g < inferredFinalMaturities.size() ? inferredFinalMaturities[g] : std::nullopt;
-            Detail_::InitNettingSetAccum(config_, groupings_[g], csaByNs, inferredMat, totalPaths_, numObs_, nIntervals, retainNs, &nsAcc_[g]);
+            Detail_::InitNettingSetAccum(config_, groupings_[g], csaByNs, inferredMat, totalPaths_, quantileTotalPaths_, numObs_, nIntervals,
+                                         retainNs, &nsAcc_[g]);
         }
 
         sumDiscountFactors_ = Vector_<>(numObs_, 0.0);
         portfolioPosExposureByObs_.Resize(numObs_);
         for (size_t o = 0; o < numObs_; ++o)
-            portfolioPosExposureByObs_[o].reserve(totalPaths_);
+            portfolioPosExposureByObs_[o].Configure(quantileTotalPaths_, config_.pfeQuantile_);
         if (retainNs)
             retainedDiscountFactors_.Resize(totalPaths_ * numObs_);
         if (config_.cubeRetention_ == CubeRetentionPolicy_::Value_::FullTradeCube)
@@ -705,6 +945,28 @@ namespace Dal::Xva {
         pathsProcessed_ += chunkPaths;
     }
 
+    void StreamingXvaAggregator_::MergeFrom(const StreamingXvaAggregator_& partial, size_t pathOffset) {
+        REQUIRE(partial.numObs_ == numObs_ && partial.numTrades_ == numTrades_ && partial.nsAcc_.size() == nsAcc_.size(),
+                "InvalidXvaMerge: mismatched partial aggregator dimensions");
+        REQUIRE(pathOffset + partial.pathsProcessed_ <= totalPaths_, "InvalidXvaMerge: partial chunk exceeds master totalPaths");
+        const bool retainNs = config_.cubeRetention_ != CubeRetentionPolicy_::Value_::None;
+        const bool retainTrade = config_.cubeRetention_ == CubeRetentionPolicy_::Value_::FullTradeCube;
+        AddVectorInPlace(partial.sumDiscountFactors_, &sumDiscountFactors_);
+        for (size_t o = 0; o < numObs_; ++o)
+            portfolioPosExposureByObs_[o].MergeFrom(partial.portfolioPosExposureByObs_[o]);
+        portfolioCvaStats_.MergeFrom(partial.portfolioCvaStats_);
+        portfolioDvaStats_.MergeFrom(partial.portfolioDvaStats_);
+        for (size_t g = 0; g < nsAcc_.size(); ++g)
+            Detail_::MergeNettingSetAccum(partial.nsAcc_[g], pathOffset, numObs_, retainNs, &nsAcc_[g]);
+        if (retainNs)
+            std::copy(partial.retainedDiscountFactors_.begin(), partial.retainedDiscountFactors_.end(),
+                      retainedDiscountFactors_.begin() + static_cast<ptrdiff_t>(pathOffset * numObs_));
+        if (retainTrade)
+            std::copy(partial.retainedTradeCube_.begin(), partial.retainedTradeCube_.end(),
+                      retainedTradeCube_.begin() + static_cast<ptrdiff_t>(pathOffset * numObs_ * numTrades_));
+        pathsProcessed_ += partial.pathsProcessed_;
+    }
+
     PortfolioXvaResult_ StreamingXvaAggregator_::Finalize(const ScenarioIdentity_& identity, const Vector_<String_>& tradeIds) {
         REQUIRE(pathsProcessed_ == totalPaths_ && totalPaths_ > 0, "InvalidXvaAggregation: path count mismatch during finalization");
         const double invPaths = 1.0 / static_cast<double>(totalPaths_);
@@ -720,7 +982,7 @@ namespace Dal::Xva {
             result.totalDva_ += result.nettingSets_[g].dva_;
         }
         for (size_t o = 0; o < numObs_; ++o)
-            result.portfolioPfe_[o] = LinearQuantile(&portfolioPosExposureByObs_[o], config_.pfeQuantile_);
+            result.portfolioPfe_[o] = portfolioPosExposureByObs_[o].Quantile();
         result.totalCvaStdError_ = cvaIntervalWeights_.empty() ? 0.0 : portfolioCvaStats_.StdError();
         result.totalDvaStdError_ = dvaIntervalWeights_.empty() ? 0.0 : portfolioDvaStats_.StdError();
         result.retainedTradeCube_ = std::move(retainedTradeCube_);
