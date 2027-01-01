@@ -4,7 +4,9 @@
 
 #include <dal-public/src/assetcashflows.hpp>
 #include <dal/curve/survival.hpp>
+#include <dal/curve/survivaljacobian.hpp>
 #include <dal/model/base.hpp>
+#include <dal/model/gsrslvenhanced.hpp>
 #include <dal/risk/xva/aggregator.hpp>
 #include <dal/risk/xva/amcexposure.hpp>
 #include <dal/risk/xva/creditweights.hpp>
@@ -12,7 +14,9 @@
 #include <dal/risk/xva/fundingcapital.hpp>
 #include <dal/risk/xva/incremental.hpp>
 #include <dal/risk/xva/multiccy.hpp>
+#include <dal/risk/xva/quoteriskxva.hpp>
 #include <dal/risk/xva/risk.hpp>
+#include <dal/risk/xva/snapshot.hpp>
 
 namespace Dal {
     using Xva::AdvanceCollateralBalance;
@@ -20,6 +24,7 @@ namespace Dal {
     using Xva::BermudanAmcDiagnostics_;
     using Xva::BermudanExposureResult_;
     using Xva::BermudanSwaptionSpec_;
+    using Xva::BootstrapParSwapCurveJacobian;
     using Xva::BuildColvaSpreadCurve;
     using Xva::BuildCsaScheduleMap;
     using Xva::BuildFactorCoupledWwrIntervalProbs;
@@ -29,23 +34,29 @@ namespace Dal {
     using Xva::CollectRequiredSimulationDates;
     using Xva::ColvaConfig_;
     using Xva::ComputeCreditCurveRisk;
+    using Xva::ComputeFullXvaProfileRisk;
     using Xva::ComputeIntervalDefaultProbabilities;
     using Xva::CreditPartyInput_;
     using Xva::CreditRiskResult_;
     using Xva::CsaScheduleMap_;
     using Xva::CsaTerms_;
     using Xva::EvaluateBermudanSwaptionExposure;
+    using Xva::EvaluateFastIncrementalFromSnapshot;
     using Xva::EvaluateFundingAndCapitalXva;
     using Xva::EvaluateGsrPortfolioWithBermudansXva;
     using Xva::EvaluateGsrPortfolioXva;
     using Xva::EvaluateGsrPortfolioXvaMarketRisk;
     using Xva::EvaluateIncrementalGsrPortfolioXva;
     using Xva::EvaluateMultiCcyPortfolioXva;
+    using Xva::EvaluateMultiCcyPortfolioXvaMarketRisk;
+    using Xva::EvaluateMultiCcyPortfolioXvaSecondOrderRisk;
     using Xva::ExposureClockGrid_;
+    using Xva::FactorWwrSpec_;
     using Xva::FixedCouponSpec_;
     using Xva::FloatCouponSpec_;
     using Xva::ForeignCcySpec_;
     using Xva::FraSpec_;
+    using Xva::FullXvaProfileRiskResult_;
     using Xva::FullXvaSummary_;
     using Xva::FundingCapitalConfig_;
     using Xva::FvaConfig_;
@@ -61,24 +72,37 @@ namespace Dal {
     using Xva::MultiCcyPathEngine_;
     using Xva::MultiCcyXvaTrade_;
     using Xva::MvaConfig_;
+    using Xva::NettingSetAllocationResult_;
     using Xva::NettingSetGrouping_;
     using Xva::NettingSetResult_;
+    using Xva::NettingSetSnapshot_;
     using Xva::OisCouponSpec_;
     using Xva::OisObservationInput_;
+    using Xva::ParCurveJacobianResult_;
+    using Xva::ParRateQuoteInstrument_;
     using Xva::PathwiseCreditWeights_;
+    using Xva::PortfolioTradeAllocationResult_;
     using Xva::PortfolioWithBermudansResult_;
     using Xva::PortfolioXvaResult_;
+    using Xva::PullbackXvaMarketRiskToQuotes;
+    using Xva::PullbackXvaMarketRiskWithProvenance;
+    using Xva::PullbackXvaMarketRiskWithStagedRecord;
     using Xva::ScenarioIdentity_;
     using Xva::SpreadCurve_;
     using Xva::TargetCollateralBalance;
     using Xva::TradeExposureChunk_;
     using Xva::XccyResettingCouponSpec_;
     using Xva::XvaAadDiagnostics_;
+    using Xva::XvaAllocationMethod_;
     using Xva::XvaEvaluationConfig_;
     using Xva::XvaMarketRiskResult_;
     using Xva::XvaMarketRiskSettings_;
+    using Xva::XvaQuoteRiskResult_;
+    using Xva::XvaSecondOrderRiskResult_;
+    using Xva::XvaSecondOrderRiskSettings_;
     using Xva::XvaSimulationSettings_;
     using Xva::XvaTrade_;
+    using Xva::XvaTradeAllocationSettings_;
 
     [[nodiscard]] SurvivalCurve_ BuildSurvivalCurveFromCdsQuotes(const CdsSchedule_& schedule,
                                                                  const Vector_<CdsQuote_>& quotes,
@@ -107,4 +131,25 @@ namespace Dal {
                                                                                      const Vector_<XvaTrade_>& linearTrades,
                                                                                      const Vector_<BermudanSwaptionSpec_>& bermudans,
                                                                                      const XvaEvaluationConfig_& config);
+
+    [[nodiscard]] XvaMarketRiskResult_ EvaluatePortfolioWithBermudansMarketRisk(const Handle_<ModelData_>& model,
+                                                                                const Vector_<XvaTrade_>& linearTrades,
+                                                                                const Vector_<BermudanSwaptionSpec_>& bermudans,
+                                                                                const XvaEvaluationConfig_& config,
+                                                                                const XvaMarketRiskSettings_& riskSettings = {});
+
+    [[nodiscard]] XvaSecondOrderRiskResult_ EvaluateGsrPortfolioXvaSecondOrderRisk(const Handle_<ModelData_>& model,
+                                                                                   const Vector_<XvaTrade_>& trades,
+                                                                                   const XvaEvaluationConfig_& config,
+                                                                                   const XvaSecondOrderRiskSettings_& settings = {});
+
+    [[nodiscard]] NettingSetSnapshot_ BuildGsrNettingSetSnapshot(const Handle_<ModelData_>& model,
+                                                                 const Vector_<XvaTrade_>& baseTrades,
+                                                                 const XvaEvaluationConfig_& config,
+                                                                 const Vector_<Date_>& extraSimulationDates = {});
+
+    [[nodiscard]] PortfolioTradeAllocationResult_ ComputeXvaTradeAllocation(const Handle_<ModelData_>& model,
+                                                                            const Vector_<XvaTrade_>& trades,
+                                                                            const XvaEvaluationConfig_& config,
+                                                                            const XvaTradeAllocationSettings_& settings = {});
 } // namespace Dal

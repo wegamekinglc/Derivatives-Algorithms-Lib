@@ -1,6 +1,6 @@
 # DAL vs DiffFusion.jl: xVA Numerical Accuracy and Performance Comparison
 
-This benchmark note reports a seven-suite head-to-head comparison between DAL's
+This benchmark note reports an eight-suite head-to-head comparison between DAL's
 native C++17 xVA engine (`dal-cpp/dal/risk/xva/`, `dal-cpp/dal/curve/survival*`,
 and `dal-cpp/dal/model/gsrslvenhanced.*`) and
 [DiffFusion.jl](https://github.com/frame-consulting/DiffFusion.jl) (`v0.10`,
@@ -37,6 +37,7 @@ bit-exact parity against the `AADET` fallback.
 | 5 | Multi-currency 2-ccy EUR/USD FX forward (16,384 paths × 21 dates) | CVA agrees within `1.76` combined SE; DAL FX martingale error `6.4×` tighter (`2.84e-4` vs `1.81e-3`) | **`97.6 ms`** | `22.8 ms` / **`14.3 ms`** | `2,355.7 ms` (`638.9 MB` RSS) | **`24.1×`** (1T) / **`165×`** (32T) |
 | 6 | Enhanced GSR-SLV calibration (B1 opposing skews, B2 quartic wings) | B1 RMSE `7.25 / 6.14 bp` vs QG `10.06 / 8.26 bp`; B2 RMSE `1.12 / 1.64 bp` vs QG `5.40 / 2.62 bp` | **`627 ms`** (B1) / **`306 ms`** (B2) | `132 ms` / **`88.5 ms`** (B1), `69.4 ms` / **`54.2 ms`** (B2) | `93,560 ms` (B1 cold) / `43,100 ms` (B2 warm) | **`141×–149×`** (1T) / **`795×–1,057×`** (32T) |
 | 7 | Large-scale 200 swaps × 5 CSAs × 101 obs (16,384p passive/CSA + 4,096p L2 AAD) | Passive CVA `21,964` vs `21,700 EUR` (`4k`: `21,952` vs `21,947 EUR`, `0.023%`); DAL `45.75 MB` RSS vs DF `5,186 MB` (`113×` less RAM) | **`1,684 ms`** pass / **`1,716 ms`** CSA / **`65.1 ms`** AAD (`segs=1`) | `480 ms` / **`390 ms`** pass, `477 ms` / **`338 ms`** CSA, `17.1 ms` / **`10.8 ms`** AAD | `22,359 ms` pass / `20,655 ms` CSA / `225,415 ms` FD15 (`20,608 ms` 8T) | **`12–13×`** exp (1T) / **`57–61×`** (32T); **`3,460×`** (1T) / **`20,950×`** (32T) risk |
+| 8 | Phase 6 full-scope JIT AAD (CSA+FVA, Multi-Ccy, 2nd-order Cross-Gamma, 200-swap CSA AAD, Snapshot Incremental, Aumann–Shapley) | Central-FD parity `< 1e-4` across 1st- and 2nd-order JIT AAD; bit-exact snapshot incremental; `0.0` Aumann–Shapley efficiency residual; `394 MB` 1T RSS vs DF `2,513 MB` (`6.4×` less RAM) | **`17.1 ms`** CSA+FVA / **`15.3 ms`** Cross-Gamma / **`23.6 ms`** Multi-Ccy / **`101.8 ms`** Snap Inc | `5.5 ms` / **`3.6 ms`** CSA+FVA, `3.9 ms` / **`4.4 ms`** Cross-Gamma, `6.1 ms` / **`3.8 ms`** Multi-Ccy, **`47.0 ms`** / `51.4 ms` Snap Inc | `7,125 ms` CSA FD15 / `9,529 ms` Cross-Gamma FD / `197.3 ms` Multi-Ccy FD21 / `300.5 ms` cached inc (1 NS) | **`418×–621×`** (1T) / **`1,963×–2,151×`** (32T) CSA & Cross-Gamma; **`8.4× / 52×`** Multi-Ccy; **`3.0× / 6.4×`** (8T) Snapshot Inc |
 
 ---
 
@@ -196,16 +197,35 @@ parameters in DAL):
 | Market Risk (4,096 paths, CVA+DVA, all 35 params vs DF 15-knot FD) | **`65.14 ms`** (`segs=1`, `725.5 KB` JIT) | `17.11 ms` / **`10.76 ms`** | `225,414.9 ms` / `214,118.7 ms` | 4k CVA matches (`21,951.95` vs `21,946.97 EUR`, `0.023%`); **`3,460×` (1T) / `20,950×` (32T)** |
 | Peak Process RSS | **`45.75 MB`** *(all 7 suites)* | `207.3 MB` / `661.0 MB` | **`5,185.8 MB` (5.19 GB)** | **`113.4×` lower peak RAM (1T)** |
 
+## Suite 8: Phase 6 Full-Scope CSA / Multi-Ccy JIT AAD, Second-Order Cross-Gamma, Snapshot Incremental, and Aumann–Shapley Allocation
+
+Measured from three calibrated runs (`xva_perf`, medians reported) on pinned
+single P-core (`1T`), `8T`, and `32T`, compared directly against `DiffFusion.jl`
+(`v0.10`, pinned `1T`, `--gcthreads=1`) on matching portfolios:
+
+| Workload | DAL (1T Pinned) | DAL (8T / 32T Wall) | DiffFusion.jl (1T CPU / Wall) | Speedup & Correctness Notes |
+|---|---:|---:|---:|---|
+| 10 swaps CSA + FVA Layer-2 JIT AAD (4,096p × 21 obs, 15-knot curve + vol/loading + FVA) | **`17.06 ms`** (`jit=1`) | `5.50 ms` / **`3.63 ms`** | `7,124.8 ms` / `7,249.8 ms` *(15-knot CSA FD only)* | **`418×` (1T) / `1,963×` (32T)**; simultaneous CVA + DVA + FVA sensitivities on compiled AVX2 JIT |
+| 10 swaps 2nd-order Cross-Gamma (`BuildTangentGraph`, 4,096p × 21 obs) | **`15.34 ms`** (`jit=1`) | **`3.87 ms`** / `4.43 ms` | `9,529.2 ms` / `9,662.4 ms` *(1 credit × 15 IR FD)* | **`621×` (1T) / `2,151×` (32T)**; exact Forward-over-Reverse tangent graph with $C^2$ quintic smooth max (`< 1e-4` FD parity) |
+| Multi-currency 2-ccy EUR/USD FX Forward Layer-2 JIT AAD (4,096p × 21 obs) | **`23.57 ms`** (`jit=1`) | `6.08 ms` / **`3.81 ms`** | `30.1 ms` (FD3) / `197.3 ms` (FD21 curve+FX) | **`8.4×` (1T) / `51.8×` (32T)** vs FD21; simultaneous dom/for curves, vols, FX spot & FX vol |
+| Aumann–Shapley trade allocation under bilateral CSA (10 swaps, 4,096p, 16-pt Gauss–Legendre) | **`56.53 ms`** | `13.14 ms` / **`8.14 ms`** | Not supported natively | Closed-form 1D reverse CSA path adjoints; exact symmetric efficiency (`0.0` residual) |
+| 200 swaps × 5 CSAs × 101 obs staggered Segmented CSA Layer-2 JIT AAD (4,096p, `segs=5`) | **`314.90 ms`** (`jit=1`) | `119.70 ms` / **`101.47 ms`** | `>225,415 ms` *(Suite 7 passive 15-knot FD)* | **`>716×` (1T) / `>2,221×` (32T)**; checkpointed 5-segment compiled CSA JIT AAD |
+| 200 swaps × 5 CSAs × 101 obs Pre-Trade Snapshot Incremental (16,384p, +1 candidate swap) | **`101.79 ms`** *(build `3,986 ms`)* | **`47.04 ms`** / `51.36 ms` *(build `1,227` / `1,019 ms`)* | `300.5 ms` / `318.7 ms` *(cached 1 NS only)* | **`2.95×` (1T) / `6.39×` (8T)**; bit-exact with full incremental; DAL `393.8 MB` 1T / `589.6 MB` 8T RSS (`328.4 MB` snapshot for all 5 CSAs) vs DF **`2,513.1 MB` RSS** (`6.4×` less RAM) |
+
 ## Reproducibility
 
 Built-in regression and benchmark entry points in this repository cover all
 verified capabilities:
 
-- Native C++ throughput, $O(1)$ Layer-2 JIT AAD scaling, and 200-swap × 100-obs
-  large-scale benchmark:
+- Native C++ throughput, $O(1)$ Layer-2 JIT AAD scaling, full-scope Phase 6
+  CSA/Multi-Ccy/Cross-Gamma/Aumann–Shapley/Snapshot benchmarks, and 200-swap ×
+  100-obs large-scale benchmark:
   `./build/Release-linux/dal-cpp/benchmarks/xva_perf/xva_perf`
 - 200-entry HJM–GSR covariance parity and 30 European swaption / delayed caplet
   reference checks: `dal_cpp_tests --gtest_filter="GsrHjmParityTest.*"`
-- Phases 1–5 xVA, CSA, Layer-1/Layer-2 compiled SIMD JIT AAD (including
-  segmented JIT), Bermudan AMC, multi-currency, FVA/ColVA/MVA/KVA, and SLV
-  tests: `dal_cpp_tests --gtest_filter="Survival*:Xva*:GsrSlvEnhancedTest.*"`
+- Phases 1–6 xVA, CSA, Layer-1/Layer-2 compiled SIMD JIT AAD (including
+  segmented CSA, Multi-Ccy, Bermudan, FVA/ColVA, WWR), 2nd-order Cross-Gamma,
+  Snapshot incremental, Aumann–Shapley allocation, and SLV tests:
+  `dal_cpp_tests --gtest_filter="Survival*:Xva*:GsrSlvEnhancedTest.*"`,
+  `dal_public_tests --gtest_filter="*Xva*"`, and
+  `dal_excel_portable_tests --gtest_filter="*Xva*"`

@@ -13,7 +13,9 @@
 #include <dal/risk/xva/fundingcapital.hpp>
 #include <dal/risk/xva/incremental.hpp>
 #include <dal/risk/xva/multiccy.hpp>
+#include <dal/risk/xva/quoteriskxva.hpp>
 #include <dal/risk/xva/risk.hpp>
+#include <dal/risk/xva/snapshot.hpp>
 
 using namespace Dal;
 using namespace Dal::Xva;
@@ -94,10 +96,68 @@ namespace {
         XvaMarketRiskResult_ bigAad;
         const double msBigAad = TimeMs([&]() { bigAad = EvaluateGsrPortfolioXvaMarketRisk(mdlBig, swaps200, bigAadCfg); });
 
+        // Phase 6: 200-swap x 5-CSA x 101-obs segmented CSA Layer-2 JIT AAD!
+        auto bigCsaAadCfg = cfg;
+        bigCsaAadCfg.simulation_.nPaths_ = 4096;
+        XvaMarketRiskSettings_ csaRs;
+        csaRs.csaSmoothEpsilon_ = 50.0;
+        XvaMarketRiskResult_ bigCsaAad;
+        const double msBigCsaAad = TimeMs([&]() { bigCsaAad = EvaluateGsrPortfolioXvaMarketRisk(mdlBig, swaps200, bigCsaAadCfg, csaRs); });
+
+        // Phase 6: Sub-20ms Pre-Trade Incremental xVA via NettingSetSnapshot on 200-swap x 5-CSA x 101-obs x 16,384p!
+        const auto candSwap = BuildSwap("CAND_NEW", "NS_0", today, 0, 5, 2.0e6, kAtm + 0.001, true);
+        NettingSetSnapshot_ snap;
+        const double msSnapBuild = TimeMs([&]() { snap = BuildGsrNettingSetSnapshot(mdlBig, swaps200, cfg); });
+        IncrementalXvaResult_ fastInc;
+        const double msFastInc = TimeMs([&]() { fastInc = EvaluateFastIncrementalFromSnapshot(snap, {candSwap}); });
+
         std::cout << "XVA_BENCH_LARGE_200SWAPS_100OBS csa_16384p_ms=" << msBigCsa << " aad_4096p_ms=" << msBigAad
                   << " jit=" << (bigAad.aadDiagnostics_.usedCompiledJit_ ? 1 : 0) << " segs=" << bigAad.aadDiagnostics_.jitSegments_
                   << " code_kb=" << (static_cast<double>(bigAad.aadDiagnostics_.jitCodeBytes_) / 1024.0) << " csa_cva=" << bigRes.totalCva_
                   << " aad_cva=" << bigAad.cva_ << "\n";
+        std::cout << "XVA_BENCH_PHASE6_LARGE_200SWAPS_CSA_AAD_SNAP csa_aad_4096p_ms=" << msBigCsaAad
+                  << " jit=" << (bigCsaAad.aadDiagnostics_.usedCompiledJit_ ? 1 : 0) << " segs=" << bigCsaAad.aadDiagnostics_.jitSegments_
+                  << " snap_build_16384p_ms=" << msSnapBuild << " fast_inc_16384p_ms=" << msFastInc
+                  << " snap_mb=" << (static_cast<double>(snap.MemoryBytes()) / (1024.0 * 1024.0)) << " inc_cva=" << fastInc.incrementalCva_ << "\n";
+    }
+
+    void RunPhase6RiskBenchmarks(const Date_& today,
+                                 const GSRModelData_& mdl15,
+                                 const MultiCcyGsrFxModel_& mcModel,
+                                 const Vector_<XvaTrade_>& swaps,
+                                 const MultiCcyXvaTrade_& mcTrade,
+                                 const XvaEvaluationConfig_& baseCfg,
+                                 const XvaEvaluationConfig_& csaCfg) {
+        auto aadCsaCfg = csaCfg;
+        aadCsaCfg.simulation_.nPaths_ = 4096;
+        FundingCapitalConfig_ fc;
+        fc.fva_.enabled_ = true;
+        fc.fva_.borrowingSpread_ = SpreadCurve_::Flat(today, 0.01);
+        fc.fva_.lendingSpread_ = SpreadCurve_::Flat(today, 0.005);
+        XvaMarketRiskSettings_ csaRs;
+        csaRs.csaSmoothEpsilon_ = 50.0;
+        csaRs.fundingCapital_ = fc;
+
+        XvaMarketRiskResult_ csaAadRes;
+        const double msCsaAad = TimeMs([&]() { csaAadRes = EvaluateGsrPortfolioXvaMarketRisk(mdl15, swaps, aadCsaCfg, csaRs); });
+
+        auto mcAadCfg = baseCfg;
+        mcAadCfg.simulation_.nPaths_ = 4096;
+        XvaMarketRiskResult_ mcAadRes;
+        const double msMcAad = TimeMs([&]() { mcAadRes = EvaluateMultiCcyPortfolioXvaMarketRisk(mcModel, {mcTrade}, mcAadCfg); });
+
+        XvaSecondOrderRiskSettings_ so;
+        so.smoothEpsilon_ = 200.0;
+        XvaSecondOrderRiskResult_ cgRes;
+        const double msCrossGamma = TimeMs([&]() { cgRes = EvaluateGsrPortfolioXvaSecondOrderRisk(mdl15, swaps, mcAadCfg, so); });
+
+        PortfolioTradeAllocationResult_ asRes;
+        const double msAumann = TimeMs([&]() { asRes = ComputeXvaTradeAllocation(mdl15, swaps, aadCsaCfg); });
+
+        std::cout << "XVA_BENCH_PHASE6_RISK_4096P csa_fva_aad_ms=" << msCsaAad << " csa_jit=" << (csaAadRes.aadDiagnostics_.usedCompiledJit_ ? 1 : 0)
+                  << " multiccy_aad_ms=" << msMcAad << " mc_jit=" << (mcAadRes.aadDiagnostics_.usedCompiledJit_ ? 1 : 0)
+                  << " cross_gamma_ms=" << msCrossGamma << " cg_jit=" << (cgRes.aadDiagnostics_.usedCompiledJit_ ? 1 : 0)
+                  << " aumann_shapley_ms=" << msAumann << " csa_fva=" << csaAadRes.fva_ << " as_cva=" << asRes.totalCva_ << "\n";
     }
 } // namespace
 
@@ -173,6 +233,7 @@ int main() {
               << " ratio_40_over_4=" << (msAad40 / std::max(0.01, msAad4)) << " jit=" << (r40.aadDiagnostics_.usedCompiledJit_ ? 1 : 0)
               << " segs=" << r40.aadDiagnostics_.jitSegments_ << " cva=" << r40.cva_ << "\n";
     std::cout << "XVA_BENCH_MULTICCY_2CCY_16384P_21OBS ms=" << msMultiCcy << " cva=" << mcRes.totalCva_ << "\n";
+    RunPhase6RiskBenchmarks(today, mdl15, mcModel, swaps, mcTrade, cfg, csaCfg);
     RunLargeBookBenchmark(today, kAtm);
     return 0;
 }

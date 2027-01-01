@@ -212,3 +212,57 @@ TEST(XvaFacadeTest, TestPhase4MultiCcyAndFullFundingCapitalPipeline) {
     ASSERT_LT(full.kva_, 0.0);
     ASSERT_NEAR(full.AdjustedPortfolioValue(), full.TotalXvaValueImpact(), 1e-12);
 }
+
+TEST(XvaFacadeTest, TestPhase6SnapshotSecondOrderAllocationAndFullProfileRisk) {
+    const Date_ today(2026, 1, 5);
+    const Date_ y1 = today.AddDays(365);
+    const Date_ y2 = today.AddDays(730);
+    const Date_ y3 = today.AddDays(1095);
+
+    Handle_<GSRCurveData_> curve(
+        new GSRCurveData_("curve", today, "EUR", {today, y1, y2, y3}, {0.0, -0.02, -0.04, -0.06}, Vector_<String_>(), Matrix_<>()));
+    Handle_<GSRVolData_> vol(new GSRVolData_("vol", {today}, {0.01}, {today}, {1.0}));
+    Handle_<ModelData_> model(new GSRModelData_("gsr1f", curve, vol));
+
+    const double kAtm = std::expm1(0.02);
+    XvaTrade_ swapA, swapB;
+    swapA.tradeId_ = "A";
+    swapA.nettingSetId_ = "NS1";
+    swapA.fixedCoupons_.push_back({y3, -2.0e6 * (kAtm + 0.001)});
+    swapA.floatCoupons_.push_back({y2, y2, y3, y3, 2.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+    swapB.tradeId_ = "B";
+    swapB.nettingSetId_ = "NS1";
+    swapB.fixedCoupons_.push_back({y3, 1.0e6 * (kAtm - 0.001)});
+    swapB.floatCoupons_.push_back({y2, y2, y3, y3, -1.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+
+    XvaEvaluationConfig_ cfg;
+    cfg.clockGrid_ = ExposureClockGrid_::Uniform(today, {today, y1, y2, y3});
+    cfg.simulation_ = {1024, 512, 0, "mrg32", 55};
+    cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
+    cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
+    cfg.csaAgreements_.push_back(CsaTerms_::Symmetric("NS1", 3000.0, 500.0, 0));
+
+    const auto snap = BuildGsrNettingSetSnapshot(model, {swapA}, cfg);
+    const auto fastInc = EvaluateFastIncrementalFromSnapshot(snap, {swapB});
+    const auto refInc = EvaluateIncrementalGsrPortfolioXva(model, {swapA}, {swapB}, cfg);
+    ASSERT_NEAR(fastInc.incrementalCva_, refInc.incrementalCva_, 1e-10);
+
+    XvaSecondOrderRiskSettings_ so;
+    so.smoothEpsilon_ = 50.0;
+    const auto cg = EvaluateGsrPortfolioXvaSecondOrderRisk(model, {swapA, swapB}, cfg, so);
+    ASSERT_GT(cg.crossGamma_.Rows(), 0);
+    ASSERT_GT(cg.crossGamma_.Cols(), 0);
+
+    const auto alloc = ComputeXvaTradeAllocation(model, {swapA, swapB}, cfg);
+    ASSERT_EQ(alloc.nettingSets_.size(), 1);
+    const auto& ns = alloc.nettingSets_[0];
+    ASSERT_NEAR(ns.tradeCvaAllocation_[0] + ns.tradeCvaAllocation_[1] + ns.baselineCollateralCva_, ns.nettingSetCva_, 1e-9);
+
+    FundingCapitalConfig_ fc;
+    fc.fva_.enabled_ = true;
+    fc.fva_.borrowingSpread_ = SpreadCurve_::Flat(today, 0.01);
+    fc.fva_.lendingSpread_ = SpreadCurve_::Flat(today, 0.005);
+    const auto profRisk = ComputeFullXvaProfileRisk(refInc.combined_, cfg, fc);
+    ASSERT_FALSE(profRisk.parameterLabels_.empty());
+    ASSERT_EQ(profRisk.totalXvaSensitivities_.size(), profRisk.parameterLabels_.size());
+}

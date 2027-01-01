@@ -367,3 +367,67 @@ def test_gsr_xva_phase4_multiccy_and_funding_capital():
         rel_tol=0.0,
         abs_tol=1e-12,
     )
+
+
+def test_phase6_columnar_builder_snapshot_aad_cross_gamma_and_allocation():
+    import array
+
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+    y3 = today.AddDays(1095)
+    curve = dal.GSRCurveData_New("curve", today, "EUR", [today, y1, y2, y3], [0.0, -0.02, -0.04, -0.06], [], dal.DoubleMatrix_(0, 0))
+    vol = dal.GSRVolData_New("vol", [today], [0.01], [today], [1.0])
+    model = dal.GSRModelData_New("rates", curve, vol)
+
+    k_atm = math.expm1(0.02)
+    builder = dal.XvaPortfolioBuilder_()
+    idx0 = builder.add_trade("COL_A", "NS1")
+    builder.add_fixed_coupons_columnar(today, array.array("i", [idx0]), array.array("i", [1095]), array.array("d", [-2.0e6 * (k_atm + 0.001)]))
+    builder.add_float_coupons_columnar(
+        today,
+        array.array("i", [idx0]),
+        array.array("i", [730]),
+        array.array("i", [730]),
+        array.array("i", [1095]),
+        array.array("i", [1095]),
+        array.array("d", [2.0e6]),
+        array.array("d", [1.0]),
+        array.array("d", [1.0]),
+        array.array("d", [0.0]),
+    )
+    builder.add_vanilla_swap("VAN_B", "NS1", today, 3, 365, 1.0e6, k_atm - 0.001, False)
+    assert builder.size() == 2
+
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2, y3],
+        "n_paths": 1024,
+        "chunk_size": 512,
+        "rsg": "mrg32",
+        "seed": 55,
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+        "csa_agreements": [{"netting_set_id": "NS1", "counterparty_threshold": 3000.0, "own_threshold": 3000.0, "counterparty_mta": 500.0, "own_mta": 500.0}],
+    }
+
+    snap = dal.BuildGsrNettingSetSnapshot(model, builder, cfg)
+    assert snap.num_paths == 1024
+    assert snap.memory_bytes > 0
+    cand = dal.XvaPortfolioBuilder_()
+    cand.add_vanilla_swap("CAND", "NS1", today, 3, 365, 0.5e6, k_atm, True)
+    fast_inc = dal.EvaluateFastIncrementalFromSnapshot(snap, cand)
+    assert math.isfinite(fast_inc["incremental_cva"])
+
+    mr = dal.EvaluateGsrPortfolioXvaMarketRisk(model, builder, cfg, {"csa_smooth_epsilon": 50.0})
+    assert len(mr["parameter_labels"]) > 0
+    assert len(mr["cva_sensitivities"].tolist()) == len(mr["parameter_labels"])
+
+    so = dal.EvaluateGsrPortfolioXvaSecondOrderRisk(model, builder, cfg, {"smooth_epsilon": 100.0})
+    assert so["cross_gamma"].shape[0] > 0
+    assert so["cross_gamma"].shape[1] == len(so["all_parameter_labels"])
+
+    alloc = dal.ComputeXvaTradeAllocation(model, builder, cfg, {"method": dal.XvaAllocationMethod_.AumannShapley})
+    ns = alloc["netting_sets"][0]
+    shares = ns["trade_cva_allocation"].tolist()
+    assert math.isclose(sum(shares) + ns["baseline_collateral_cva"], ns["netting_set_cva"], rel_tol=1e-7, abs_tol=1e-7)
