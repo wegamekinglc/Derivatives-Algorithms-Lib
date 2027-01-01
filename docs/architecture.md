@@ -74,7 +74,7 @@ The main core namespaces live under `dal-cpp/dal/`:
 | `protocol/`             | Market and contract conventions: accrual, payment, coupon, option types, collateral                          |
 | `currency/`             | Currency definitions and static data                                                                         |
 | `indice/`               | Index interfaces, fixing stores and immutable snapshots, name-driven parsers                                 |
-| `risk/`                 | Risk reports, aggregation and [bounded quote hedging](yield-curves/quote-hedge.md)                           |
+| `risk/`                 | Risk reports, aggregation, [bounded quote hedging](yield-curves/quote-hedge.md), and [xVA exposure/valuation adjustments](methodology/xva.md) |
 | `storage/`              | Storables, archives, process-wide dates/fixings, and repository integration                                  |
 | `concurrency/`          | Lazy process-wide worker pool and synchronized task queue                                                    |
 | `platform/`             | Compile-time configuration, constants, host and process initialization                                       |

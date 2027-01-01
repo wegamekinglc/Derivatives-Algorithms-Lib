@@ -1,0 +1,369 @@
+import math
+import numpy as np
+import dal
+
+
+def test_gsr_xva_netting_and_zero_copy_buffers():
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+    y3 = today.AddDays(1095)
+
+    nodes = [today, y1, y2, y3]
+    log_df = [0.0, -0.02, -0.04, -0.06]
+    curve = dal.GSRCurveData_New("curve", today, "EUR", nodes, log_df, [], dal.DoubleMatrix_(0, 0))
+    vol = dal.GSRVolData_New("vol", [today], [0.01], [today], [1.0])
+    model = dal.GSRModelData_New("rates", curve, vol)
+
+    k_atm = math.expm1(0.02)
+    trade_a = {
+        "trade_id": "A",
+        "netting_set_id": "NS_AB",
+        "fixed_coupons": [{"payment_date": y3, "amount": -10.0e6 * k_atm}],
+        "float_coupons": [
+            {
+                "fixing_date": y2,
+                "accrual_start": y2,
+                "accrual_end": y3,
+                "payment_date": y3,
+                "notional": 10.0e6,
+                "rate_accrual": 1.0,
+            }
+        ],
+    }
+    trade_b = {
+        "trade_id": "B",
+        "netting_set_id": "NS_AB",
+        "fixed_coupons": [{"payment_date": y3, "amount": 8.0e6 * (k_atm - 0.001)}],
+        "float_coupons": [
+            {
+                "fixing_date": y2,
+                "accrual_start": y2,
+                "accrual_end": y3,
+                "payment_date": y3,
+                "notional": -8.0e6,
+                "rate_accrual": 1.0,
+            }
+        ],
+    }
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2, y3],
+        "n_paths": 1024,
+        "chunk_size": 256,
+        "rsg": "mrg32",
+        "seed": 42,
+        "cube_retention": dal.CubeRetentionPolicy_FullTradeCube(),
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+    }
+
+    res = dal.EvaluateGsrPortfolioXva(model, [trade_a, trade_b], cfg)
+    assert res["sign_convention"] == "ValueImpact"
+    assert res["total_cva"] < 0.0
+    assert res["total_dva"] > 0.0
+    assert math.isclose(res["cva_charge"], abs(res["total_cva"]), rel_tol=0.0, abs_tol=1e-12)
+
+    ee_buf = res["portfolio_ee"]
+    ee_arr = np.asarray(ee_buf)
+    assert ee_arr.shape == (4,)
+    assert ee_arr.ctypes.data == ee_buf.data_ptr
+
+    cube_buf = res["retained_trade_cube"]
+    cube_arr = np.asarray(cube_buf)
+    assert cube_arr.shape == (1024, 4, 2)
+    assert cube_arr.ctypes.data == cube_buf.data_ptr
+
+    ns = res["netting_sets"][0]
+    alloc = np.asarray(ns["trade_cva_allocation"])
+    assert math.isclose(float(alloc.sum()), ns["cva"], rel_tol=0.0, abs_tol=1e-10)
+
+
+def test_gsr_xva_bilateral_csa_and_incremental():
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+    y3 = today.AddDays(1095)
+    tail = y3.AddDays(14)
+
+    nodes = [today, y1, y2, y3, tail]
+    log_df = [0.0, -0.02, -0.04, -0.06, -0.06 * (1109.0 / 1095.0)]
+    curve = dal.GSRCurveData_New("curve", today, "EUR", nodes, log_df, [], dal.DoubleMatrix_(0, 0))
+    vol = dal.GSRVolData_New("vol", [today], [0.01], [today], [1.0])
+    model = dal.GSRModelData_New("rates", curve, vol)
+
+    k_atm = math.expm1(0.02)
+    trade_a = {
+        "trade_id": "A",
+        "netting_set_id": "NS_CSA",
+        "fixed_coupons": [{"payment_date": y3, "amount": -10.0e6 * k_atm}],
+        "float_coupons": [
+            {
+                "fixing_date": y2,
+                "accrual_start": y2,
+                "accrual_end": y3,
+                "payment_date": y3,
+                "notional": 10.0e6,
+                "rate_accrual": 1.0,
+            }
+        ],
+    }
+    trade_b = {
+        "trade_id": "B",
+        "netting_set_id": "NS_CSA",
+        "fixed_coupons": [{"payment_date": y3, "amount": 8.0e6 * (k_atm - 0.001)}],
+        "float_coupons": [
+            {
+                "fixing_date": y2,
+                "accrual_start": y2,
+                "accrual_end": y3,
+                "payment_date": y3,
+                "notional": -8.0e6,
+                "rate_accrual": 1.0,
+            }
+        ],
+    }
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2, y3],
+        "default_grid": [today, y1, y2, y3],
+        "mpor_days": 14,
+        "n_paths": 1024,
+        "chunk_size": 256,
+        "rsg": "mrg32",
+        "seed": 42,
+        "payment_boundary": dal.PaymentBoundary_PostPayment(),
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+        "csa_agreements": [
+            {
+                "netting_set_id": "NS_CSA",
+                "threshold": 5000.0,
+                "mta": 1000.0,
+                "mpor_days": 14,
+                "inside_threshold_policy": dal.InsideThresholdPolicy_RespectMta(),
+            }
+        ],
+    }
+
+    incr = dal.EvaluateIncrementalGsrPortfolioXva(model, [trade_a], [trade_b], cfg)
+    assert math.isclose(
+        incr["incremental_cva"],
+        incr["combined"]["total_cva"] - incr["base"]["total_cva"],
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )
+    ns = incr["combined"]["netting_sets"][0]
+    assert ns["has_csa"] is True
+    alloc_sum = float(np.asarray(ns["trade_cva_allocation"]).sum()) + ns["collateral_cva_allocation"]
+    assert math.isclose(alloc_sum, ns["cva"], rel_tol=0.0, abs_tol=1e-10)
+
+
+def test_gsr_xva_phase3_credit_market_risk_ftd_and_bermudan():
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+    y3 = today.AddDays(1095)
+
+    nodes = [today, y1, y2, y3]
+    log_df = [0.0, -0.02, -0.04, -0.06]
+    curve = dal.GSRCurveData_New("curve", today, "EUR", nodes, log_df, [], dal.DoubleMatrix_(0, 0))
+    vol = dal.GSRVolData_New("vol", [today], [0.01], [today], [1.0])
+    model = dal.GSRModelData_New("rates", curve, vol)
+
+    k_atm = math.expm1(0.02)
+    trade = {
+        "trade_id": "SWAP_1",
+        "netting_set_id": "NS_P3",
+        "fixed_coupons": [{"payment_date": y3, "amount": -1.0e6 * (k_atm + 0.001)}],
+        "float_coupons": [
+            {
+                "fixing_date": y2,
+                "accrual_start": y2,
+                "accrual_end": y3,
+                "payment_date": y3,
+                "notional": 1.0e6,
+                "rate_accrual": 1.0,
+            }
+        ],
+    }
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2, y3],
+        "n_paths": 1024,
+        "chunk_size": 512,
+        "rsg": "mrg32",
+        "seed": 42,
+        "default_weight_mode": dal.DefaultWeightMode_BilateralFirstToDefault(),
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+    }
+
+    base = dal.EvaluateGsrPortfolioXva(model, [trade], cfg)
+    credit_risk = dal.ComputeCreditCurveRisk(base, cfg)
+    assert math.isclose(credit_risk["cva"], base["total_cva"], rel_tol=0.0, abs_tol=1e-10)
+    assert np.asarray(credit_risk["cva_counterparty_hazard_delta"]).shape == (1,)
+    assert np.asarray(credit_risk["cva_own_hazard_delta"]).shape == (1,)
+    assert "aad_diagnostics" in credit_risk
+    if credit_risk["aad_diagnostics"]["aad_engine"] == "JIT" and credit_risk["aad_diagnostics"]["used_compiled_jit"]:
+        assert credit_risk["aad_diagnostics"]["jit_code_bytes"] > 0
+        assert credit_risk["aad_diagnostics"]["jit_lanes"] >= 4
+
+    mkt_risk = dal.EvaluateGsrPortfolioXvaMarketRisk(
+        model,
+        [trade],
+        cfg,
+        {"verify_with_finite_diff": True, "max_fd_checks": 8},
+    )
+    assert math.isclose(mkt_risk["cva"], base["total_cva"], rel_tol=1e-10, abs_tol=1e-10)
+    assert mkt_risk["max_fd_cva_rel_error"] < 1e-5
+    assert len(mkt_risk["parameter_labels"]) == np.asarray(mkt_risk["cva_sensitivities"]).shape[0]
+    assert "aad_diagnostics" in mkt_risk
+    if mkt_risk["aad_diagnostics"]["aad_engine"] == "JIT" and mkt_risk["aad_diagnostics"]["used_compiled_jit"]:
+        assert mkt_risk["aad_diagnostics"]["jit_code_bytes"] > 0
+        assert mkt_risk["aad_diagnostics"]["jit_lanes"] >= 4
+
+    berm = {
+        "trade_id": "BERM_3NC1",
+        "netting_set_id": "NS_P3",
+        "exercise_dates": [y1, y2],
+        "training_paths": 2048,
+        "underlying_swaps": [
+            {
+                "trade_id": "U1",
+                "netting_set_id": "NS_P3",
+                "fixed_coupons": [
+                    {"payment_date": y2, "amount": -1.0e6 * k_atm},
+                    {"payment_date": y3, "amount": -1.0e6 * k_atm},
+                ],
+                "float_coupons": [
+                    {
+                        "fixing_date": y1,
+                        "accrual_start": y1,
+                        "accrual_end": y2,
+                        "payment_date": y2,
+                        "notional": 1.0e6,
+                        "rate_accrual": 1.0,
+                    },
+                    {
+                        "fixing_date": y2,
+                        "accrual_start": y2,
+                        "accrual_end": y3,
+                        "payment_date": y3,
+                        "notional": 1.0e6,
+                        "rate_accrual": 1.0,
+                    },
+                ],
+            },
+            {
+                "trade_id": "U2",
+                "netting_set_id": "NS_P3",
+                "fixed_coupons": [{"payment_date": y3, "amount": -1.0e6 * k_atm}],
+                "float_coupons": [
+                    {
+                        "fixing_date": y2,
+                        "accrual_start": y2,
+                        "accrual_end": y3,
+                        "payment_date": y3,
+                        "notional": 1.0e6,
+                        "rate_accrual": 1.0,
+                    }
+                ],
+            },
+        ],
+    }
+
+    berm_res = dal.EvaluateBermudanSwaptionExposure(model, berm, cfg)
+    assert berm_res["diagnostics"]["pv"] > 0.0
+    assert np.asarray(berm_res["mtm"]).shape == (1024, 4)
+
+    port_res = dal.EvaluateGsrPortfolioWithBermudansXva(model, [trade], [berm], cfg)
+    assert len(port_res["bermudan_diagnostics"]) == 1
+    assert port_res["xva"]["total_cva"] < 0.0
+
+
+def test_gsr_xva_phase4_multiccy_and_funding_capital():
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+
+    eur_c = dal.GSRCurveData_New("eurc", today, "EUR", [today, y1, y2], [0.0, -0.02, -0.04], [], dal.DoubleMatrix_(0, 0))
+    eur_v = dal.GSRVolData_New("eurv", [today], [0.01], [today], [1.0])
+    eur_m = dal.GSRModelData_New("eur", eur_c, eur_v)
+
+    usd_c = dal.GSRCurveData_New("usdc", today, "USD", [today, y1, y2], [0.0, -0.04, -0.08], [], dal.DoubleMatrix_(0, 0))
+    usd_v = dal.GSRVolData_New("usdv", [today], [0.011], [today], [1.0])
+    usd_m = dal.GSRModelData_New("usd", usd_c, usd_v)
+
+    corr = dal.DoubleMatrix_(3, 3)
+    for i in range(3):
+        for j in range(3):
+            corr[i, j] = 1.0 if i == j else (0.3 if {i, j} == {0, 1} else 0.0)
+
+    mc_model = {
+        "name": "eur_usd",
+        "domestic_model": eur_m,
+        "foreign_currencies": [
+            {
+                "currency": "USD",
+                "rates_model": usd_m,
+                "fx_spot": 0.90,
+                "fx_vol_knot_dates": [today],
+                "fx_vol_values": [0.10],
+            }
+        ],
+        "joint_correlation": corr,
+    }
+    fwd_trade = {
+        "trade_id": "FX_FWD_2Y",
+        "netting_set_id": "NS_MC",
+        "fx_forwards": [
+            {
+                "foreign_currency": "USD",
+                "maturity_date": y2,
+                "foreign_notional": 1.0e6,
+                "domestic_notional": -0.90e6,
+            }
+        ],
+    }
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2],
+        "n_paths": 1024,
+        "chunk_size": 512,
+        "rsg": "mrg32",
+        "seed": 42,
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+    }
+
+    mc_res = dal.EvaluateMultiCcyPortfolioXva(mc_model, [fwd_trade], cfg)
+    assert mc_res["total_cva"] < 0.0
+    assert mc_res["multiccy_diagnostics"]["foreign_currencies"] == ["USD"]
+
+    fc_cfg = {
+        "fva": {
+            "borrowing_spread": 0.01,
+            "lending_spread": 0.005,
+            "stopping_rule": dal.FundingStoppingRule_FirstToDefault(),
+        },
+        "mva": {
+            "im_funding_spread": 0.008,
+            "mode": dal.MvaModelMode_StaticScalarScale(),
+            "im_scale_factor": 0.25,
+        },
+        "kva": {
+            "hurdle_rate": 0.10,
+            "mode": dal.KvaCapitalMode_ExposureProfileProxy(),
+        },
+    }
+    full = dal.EvaluateFundingAndCapitalXva(mc_res, cfg, fc_cfg, 0.0)
+    assert full["fca"] < 0.0
+    assert full["mva"] < 0.0
+    assert full["kva"] < 0.0
+    assert math.isclose(
+        full["total_xva_value_impact"],
+        full["cva"] + full["dva"] + full["fva"] + full["colva"] + full["mva"] + full["kva"],
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )

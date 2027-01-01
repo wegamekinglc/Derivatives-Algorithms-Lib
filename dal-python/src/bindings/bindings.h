@@ -36,3 +36,4 @@ void init_bindings_earlyexercisepderisk(py::module_& m);
 void init_bindings_marketivsurface(py::module_& m);
 void init_bindings_marketivlocalvol(py::module_& m);
 void init_bindings_valuationworkflows(py::module_& m);
+void init_bindings_xvaworkflows(py::module_& m);
