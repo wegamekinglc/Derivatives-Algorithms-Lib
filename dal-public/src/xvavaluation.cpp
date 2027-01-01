@@ -118,4 +118,18 @@ namespace Dal {
             return Xva::ComputeXvaTradeAllocation(*gsrmf, trades, config, settings);
         THROW("UnsupportedXvaModel: trade allocation requires a single- or multi-factor GSR model");
     }
+
+    PortfolioXvaResult_ EvaluateGsrPortfolioCirWwrXva(const Handle_<ModelData_>& model,
+                                                      const Vector_<XvaTrade_>& trades,
+                                                      const XvaEvaluationConfig_& config,
+                                                      const std::optional<CirPlusPlusCreditSpec_>& counterpartySpec,
+                                                      const std::optional<CirPlusPlusCreditSpec_>& ownSpec,
+                                                      CirPlusPlusWwrResult_* wwrDiagnostics) {
+        REQUIRE(bool(model), "InvalidXvaModel: null model handle");
+        if (const auto* gsr1f = dynamic_cast<const GSRModelData_*>(model.get()))
+            return Xva::EvaluateGsrPortfolioCirWwrXva(*gsr1f, trades, config, counterpartySpec, ownSpec, wwrDiagnostics);
+        if (const auto* gsrmf = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
+            return Xva::EvaluateGsrPortfolioCirWwrXva(*gsrmf, trades, config, counterpartySpec, ownSpec, wwrDiagnostics);
+        THROW("UnsupportedXvaModel: CIR++ WWR xVA requires a single- or multi-factor GSR model");
+    }
 } // namespace Dal

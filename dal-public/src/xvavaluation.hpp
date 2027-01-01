@@ -9,13 +9,18 @@
 #include <dal/model/gsrslvenhanced.hpp>
 #include <dal/risk/xva/aggregator.hpp>
 #include <dal/risk/xva/amcexposure.hpp>
+#include <dal/risk/xva/creditadvanced.hpp>
 #include <dal/risk/xva/creditweights.hpp>
+#include <dal/risk/xva/crossasset.hpp>
 #include <dal/risk/xva/csa.hpp>
 #include <dal/risk/xva/fundingcapital.hpp>
 #include <dal/risk/xva/incremental.hpp>
 #include <dal/risk/xva/multiccy.hpp>
+#include <dal/risk/xva/nonlinearxva.hpp>
 #include <dal/risk/xva/quoteriskxva.hpp>
 #include <dal/risk/xva/risk.hpp>
+#include <dal/risk/xva/scriptamcxva.hpp>
+#include <dal/risk/xva/slvbasisxva.hpp>
 #include <dal/risk/xva/snapshot.hpp>
 
 namespace Dal {
@@ -103,6 +108,52 @@ namespace Dal {
     using Xva::XvaSimulationSettings_;
     using Xva::XvaTrade_;
     using Xva::XvaTradeAllocationSettings_;
+    // Phase 7: GSR-SLV / Stochastic Basis / Cross-Asset Hybrid / Nonlinear / Script-AMC / Advanced Credit
+    using Xva::BuildCirPlusPlusWwrWeights;
+    using Xva::CapFloorCouponSpec_;
+    using Xva::CdsTradeSpec_;
+    using Xva::CirAnalyticSurvival;
+    using Xva::CirPlusPlusCreditSpec_;
+    using Xva::CirPlusPlusRiskResult_;
+    using Xva::CirPlusPlusWwrResult_;
+    using Xva::CloseoutValuationMode_;
+    using Xva::CmsCouponSpec_;
+    using Xva::CollectRequiredCrossAssetDates;
+    using Xva::ComputeCorrelatedBilateralDefaultProbs;
+    using Xva::CorrelatedBilateralDefaultSpec_;
+    using Xva::CorrelatedBilateralProbs_;
+    using Xva::CorrelatedBilateralXvaResult_;
+    using Xva::CrossAssetDiagnostics_;
+    using Xva::CrossAssetHybridModel_;
+    using Xva::CrossAssetPathChunk_;
+    using Xva::CrossAssetPathEngine_;
+    using Xva::CrossAssetXvaTrade_;
+    using Xva::EquityComponentSpec_;
+    using Xva::EquityForwardSpec_;
+    using Xva::EquityOptionSpec_;
+    using Xva::EquityVolModel_;
+    using Xva::EuropeanSwaptionSpec_;
+    using Xva::EvaluateCirPlusPlusWwrCreditRisk;
+    using Xva::EvaluateCorrelatedBilateralXva;
+    using Xva::EvaluateCrossAssetPortfolioXva;
+    using Xva::EvaluateGsrBasisPortfolioXva;
+    using Xva::EvaluateGsrSlvPortfolioXva;
+    using Xva::EvaluatePortfolioWithScriptExoticsXva;
+    using Xva::EvaluateReplacementCloseoutXva;
+    using Xva::EvaluateScriptExoticExposure;
+    using Xva::FxOptionSpec_;
+    using Xva::GsrBasisPathEngine_;
+    using Xva::GsrSlvPathChunk_;
+    using Xva::GsrSlvPathEngine_;
+    using Xva::GsrSlvXvaDiagnostics_;
+    using Xva::InflationComponentSpec_;
+    using Xva::InflationSwapSpec_;
+    using Xva::PortfolioWithScriptExoticsResult_;
+    using Xva::ReplacementCloseoutResult_;
+    using Xva::ScriptAmcDiagnostics_;
+    using Xva::ScriptExoticExposureResult_;
+    using Xva::ScriptExoticSpec_;
+    using Xva::SimultaneousDefaultConvention_;
 
     [[nodiscard]] SurvivalCurve_ BuildSurvivalCurveFromCdsQuotes(const CdsSchedule_& schedule,
                                                                  const Vector_<CdsQuote_>& quotes,
@@ -152,4 +203,11 @@ namespace Dal {
                                                                             const Vector_<XvaTrade_>& trades,
                                                                             const XvaEvaluationConfig_& config,
                                                                             const XvaTradeAllocationSettings_& settings = {});
+
+    [[nodiscard]] PortfolioXvaResult_ EvaluateGsrPortfolioCirWwrXva(const Handle_<ModelData_>& model,
+                                                                    const Vector_<XvaTrade_>& trades,
+                                                                    const XvaEvaluationConfig_& config,
+                                                                    const std::optional<CirPlusPlusCreditSpec_>& counterpartySpec,
+                                                                    const std::optional<CirPlusPlusCreditSpec_>& ownSpec,
+                                                                    CirPlusPlusWwrResult_* wwrDiagnostics = nullptr);
 } // namespace Dal

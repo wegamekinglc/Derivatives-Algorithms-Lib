@@ -212,6 +212,22 @@ single P-core (`1T`), `8T`, and `32T`, compared directly against `DiffFusion.jl`
 | 200 swaps × 5 CSAs × 101 obs staggered Segmented CSA Layer-2 JIT AAD (4,096p, `segs=5`) | **`314.90 ms`** (`jit=1`) | `119.70 ms` / **`101.47 ms`** | `>225,415 ms` *(Suite 7 passive 15-knot FD)* | **`>716×` (1T) / `>2,221×` (32T)**; checkpointed 5-segment compiled CSA JIT AAD |
 | 200 swaps × 5 CSAs × 101 obs Pre-Trade Snapshot Incremental (16,384p, +1 candidate swap) | **`101.79 ms`** *(build `3,986 ms`)* | **`47.04 ms`** / `51.36 ms` *(build `1,227` / `1,019 ms`)* | `300.5 ms` / `318.7 ms` *(cached 1 NS only)* | **`2.95×` (1T) / `6.39×` (8T)**; bit-exact with full incremental; DAL `393.8 MB` 1T / `589.6 MB` 8T RSS (`328.4 MB` snapshot for all 5 CSAs) vs DF **`2,513.1 MB` RSS** (`6.4×` less RAM) |
 
+## Suite 9: Phase 7 GSR-SLV Smile, Stochastic Basis, Cross-Asset Hybrid & Nonlinear Products, Script-AMC, and CIR++ WWR Compiled JIT AAD
+
+Measured from three calibrated runs (`xva_perf`, medians reported) on pinned
+single P-core (`1T`), `8T`, and `32T`, compared directly against `DiffFusion.jl`
+(`v0.10`, pinned `1T`, `--gcthreads=1`):
+
+| Workload | DAL (1T Pinned) | DAL (8T / 32T Wall) | DiffFusion.jl (1T Pinned) | Speedup & Capability Notes |
+|---|---:|---:|---:|---|
+| 2F Smile Exposure (10 swaps × 21 obs × 4,096p: DAL `GSRSLVEnhancedModelData_` per-factor + `AndersenQE` vs DF `QuasiGaussianMultiFactorModel` 2F + OU vol) | **`115.38 ms`** | **`23.54 ms`** / **`13.79 ms`** | `1,576.47 ms` (`1,576.65 ms`) | **`13.7×` (1T) / `67.0×` (8T) / `114.3×` (32T)**; DAL supports correlated CIR variance, while DF QG fast simulator requires state-independent OU vol |
+| Stochastic Tenor Basis Exposure (`GSRBasisModelData_` 2F OIS+6M, 10 swaps × 21 obs × 16,384p) | **`303.88 ms`** | **`67.12 ms`** / **`37.00 ms`** | Not supported *(deterministic curve ratio)* | Exact basis-adjusted forward loading and delayed-payment lag convexity; `8.2×` multi-core scaling |
+| Cross-Asset Hybrid + Nonlinear Products (16,384p × 21 obs: DAL 7-factor EUR+USD+FX+Dupire LV+CEV+JY Inflation & 11 product types vs DF `diagonal_model` EUR+USD+FX+BS+CEV & 4 product types) | **`485.04 ms`** | **`103.00 ms`** / **`54.58 ms`** | `2,841.85 ms` (`2,842.35 ms`) | **`5.86×` (1T) / `27.6×` (8T) / `52.1×` (32T)** even with more stochastic factors (Dupire LV + JY Inflation) and 11 product types |
+| Generic `dal/script → AMC` Exotic Exposure (Equity Autocallable with state feature `"alive"`, 4,096 train + 4,096 price) | **`7.51 ms`** | **`5.79 ms`** / `6.93 ms` | No generic payoff script engine | Out-of-sample multivariate ridge AMC with exact mirror-trade netting cancellation |
+| CIR++ WWR Exposure (10 swaps × 21 obs × 4,096p, Brigo–Mercurio shift + empirical calibration) | **`45.26 ms`** | `48.34 ms` / `52.51 ms` | `106.40 ms` *(custom `diagonal_simulation`, uncalibrated)* | **`2.35×` faster (1T)** with `< 1e-6` empirical survival calibration |
+| CIR++ WWR Credit Risk (all 7 params: `y0, kappa, theta, xi, rho_mkt0, recovery, hazard`, 4,096p × 21 obs) | **`30.61 ms`** (`jit=1`) | `33.71 ms` / `35.07 ms` | `1,702.33 ms` *(7-param central FD)* | **`55.6×` faster (1T)**; **`0.68×` primal** on compiled AVX2 SIMD JIT AAD (`< 1e-9` tape parity) |
+| Peak Process RSS | **`396.8 MB`** *(all 9 suites + 200-swap snapshot)* | `598.2 MB` / `1,306 MB` | `837.7 MB` *(Suite 9 alone)* | **`2.1×` lower peak RAM (1T)** across the full Phases 1–7 benchmark suite |
+
 ## Reproducibility
 
 Built-in regression and benchmark entry points in this repository cover all
@@ -223,9 +239,11 @@ verified capabilities:
   `./build/Release-linux/dal-cpp/benchmarks/xva_perf/xva_perf`
 - 200-entry HJM–GSR covariance parity and 30 European swaption / delayed caplet
   reference checks: `dal_cpp_tests --gtest_filter="GsrHjmParityTest.*"`
-- Phases 1–6 xVA, CSA, Layer-1/Layer-2 compiled SIMD JIT AAD (including
-  segmented CSA, Multi-Ccy, Bermudan, FVA/ColVA, WWR), 2nd-order Cross-Gamma,
-  Snapshot incremental, Aumann–Shapley allocation, and SLV tests:
+- Phases 1–7 xVA, CSA, Layer-1/Layer-2 compiled SIMD JIT AAD (including
+  segmented CSA, Multi-Ccy, Bermudan, FVA/ColVA, WWR, CIR++ WWR), 2nd-order
+  Cross-Gamma, Snapshot incremental, Aumann–Shapley allocation, GSR-SLV/Basis,
+  Cross-Asset Hybrid/Nonlinear, Script-AMC, Correlated Bilateral, and
+  Replacement Closeout tests:
   `dal_cpp_tests --gtest_filter="Survival*:Xva*:GsrSlvEnhancedTest.*"`,
   `dal_public_tests --gtest_filter="*Xva*"`, and
   `dal_excel_portable_tests --gtest_filter="*Xva*"`

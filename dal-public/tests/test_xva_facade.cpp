@@ -5,6 +5,7 @@
 #include <dal-public/src/curvedata.hpp>
 #include <dal-public/src/gsr.hpp>
 #include <dal-public/src/xvavaluation.hpp>
+#include <dal/model/blackscholes.hpp>
 
 using namespace Dal;
 
@@ -265,4 +266,68 @@ TEST(XvaFacadeTest, TestPhase6SnapshotSecondOrderAllocationAndFullProfileRisk) {
     const auto profRisk = ComputeFullXvaProfileRisk(refInc.combined_, cfg, fc);
     ASSERT_FALSE(profRisk.parameterLabels_.empty());
     ASSERT_EQ(profRisk.totalXvaSensitivities_.size(), profRisk.parameterLabels_.size());
+}
+
+TEST(XvaFacadeTest, TestPhase7CrossAssetScriptAndAdvancedCreditPipeline) {
+    const Date_ today(2026, 1, 5);
+    const Date_ y1 = today.AddDays(365);
+    const Date_ y2 = today.AddDays(730);
+
+    Handle_<GSRCurveData_> curve(
+        new GSRCurveData_("curve_p7", today, "EUR", {today, y1, y2}, {0.0, -0.02, -0.04}, Vector_<String_>(), Matrix_<>()));
+    Handle_<GSRVolData_> vol(new GSRVolData_("vol_p7", {today}, {0.01}, {today}, {1.0}));
+    Handle_<ModelData_> gsr1f(new GSRModelData_("gsr1f_p7", curve, vol));
+
+    XvaTrade_ swap;
+    swap.tradeId_ = "S_P7";
+    swap.nettingSetId_ = "NS_P7";
+    swap.fixedCoupons_.push_back({y2, -2.0e6 * std::expm1(0.02)});
+    swap.floatCoupons_.push_back({y1, y1, y2, y2, 2.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+
+    XvaEvaluationConfig_ cfg;
+    cfg.clockGrid_ = ExposureClockGrid_::Uniform(today, {today, y1, y2});
+    cfg.simulation_ = {512, 256, 0, "mrg32", 73};
+    cfg.cubeRetention_ = CubeRetentionPolicy_::Value_::NettingSetOnly;
+    cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
+    cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
+
+    // 1. CIR++ WWR, Correlated Bilateral, and Replacement Closeout via DAL::public.
+    CirPlusPlusCreditSpec_ cirSpec;
+    cirSpec.targetSurvival_ = SurvivalCurve_::Flat(today, 0.03);
+    cirSpec.marketCorrelations_ = {0.5};
+    CirPlusPlusWwrResult_ cirDiag;
+    const auto cirRes = EvaluateGsrPortfolioCirWwrXva(gsr1f, {swap}, cfg, cirSpec, std::nullopt, &cirDiag);
+    ASSERT_LT(cirDiag.maxCounterpartySurvivalError_, 1e-6);
+    ASSERT_LT(cirRes.totalCva_, 0.0);
+
+    const auto baseRes = EvaluateGsrPortfolioXva(gsr1f, {swap}, cfg);
+    const auto corrRes = EvaluateCorrelatedBilateralXva(baseRes, cfg, {0.0, 0.4, SimultaneousDefaultConvention_::Proportional});
+    ASSERT_LT(corrRes.cva_, 0.0);
+    const auto replRes = EvaluateReplacementCloseoutXva(baseRes, cfg, CloseoutValuationMode_::ReplacementCloseout);
+    ASSERT_TRUE(std::isfinite(replRes.replacementCva_));
+
+    // 2. Cross-Asset Hybrid (EUR rates + EUR Equity BS) & Generic Script AMC.
+    CrossAssetHybridModel_ crossModel;
+    crossModel.name_ = "facade_cross";
+    crossModel.ratesFx_.name_ = "facade_eur";
+    crossModel.ratesFx_.domesticModel_ = gsr1f;
+    crossModel.equities_.push_back({"EQ1", "EUR", 100.0, 0.01, EquityVolModel_::BlackScholes, {today}, {0.20}, {}, 1.0, 0.01, 3.0});
+    crossModel.jointCorrelation_ = Matrix_<>(2, 2, 0.0);
+    crossModel.jointCorrelation_(0, 0) = crossModel.jointCorrelation_(1, 1) = 1.0;
+    CrossAssetXvaTrade_ eqTr;
+    eqTr.tradeId_ = "EQ_OPT";
+    eqTr.nettingSetId_ = "NS_EQ";
+    eqTr.equityOptions_.push_back({"EQ1", y1, y1, 1000.0, 100.0, true, true});
+    const auto crossRes = EvaluateCrossAssetPortfolioXva(crossModel, {eqTr}, cfg);
+    ASSERT_GT(crossRes.portfolioEe_[0], 0.0);
+
+    const Handle_<ModelData_> bs(new BSModelData_("bs_facade", 100.0, 0.20, 0.03, 0.01));
+    const Handle_<Script::ScriptProductData_> prod(new Script::ScriptProductData_("call_facade", {Cell_(y1)}, {"n PAYS max(spot() - 100.0, 0.0)"}));
+    ScriptExoticSpec_ sp;
+    sp.tradeId_ = "SCRIPT_CALL";
+    sp.nettingSetId_ = "NS_SC";
+    sp.product_ = prod;
+    sp.trainingPaths_ = 512;
+    const auto scRes = EvaluateScriptExoticExposure(bs, sp, cfg);
+    ASSERT_GT(scRes.diagnostics_.t0Pv_, 5.0);
 }
