@@ -9,9 +9,11 @@
 #include <type_traits>
 #include <vector>
 
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/math/aad/detail/tapejit.hpp>
 #include <dal/math/aad/engine.hpp>
 #include <dal/math/aad/jitrecord.hpp>
+#include <dal/math/aad/profiling.hpp>
 #include <dal/math/distribution/black.hpp>
 #include <dal/math/matrix/cholesky.hpp>
 #include <dal/math/matrix/covariance.hpp>
@@ -88,18 +90,45 @@ namespace Dal {
             return (1.0 - ws) * atRow(hi - 1) + ws * atRow(hi);
         }
 
-        Rec_ BilinearLookupRec(const Vector_<>& shifts, const Vector_<>& times, const Matrix_<Rec_>& values, double time, const Rec_& shift) {
+        double BilinearLookupPrimal(const Vector_<>& shifts, const Vector_<>& times, const Matrix_<Rec_>& values, double time, double shift) {
             int c0 = 0, c1 = 0;
             double wt = 0.0;
             ResolveTimeBracket(times, time, &c0, &c1, &wt);
-            const int nRows = values.Rows();
-            Vector_<Rec_> col(static_cast<size_t>(nRows));
-            for (int r = 0; r < nRows; ++r)
+            const auto atRow = [&](int r) { return (1.0 - wt) * values(r, c0).PrimalValue() + wt * values(r, c1).PrimalValue(); };
+            if (shift <= shifts.front())
+                return atRow(0);
+            if (shift >= shifts.back())
+                return atRow(values.Rows() - 1);
+            const int hi = static_cast<int>(std::upper_bound(shifts.begin(), shifts.end(), shift) - shifts.begin());
+            const double ws = (shift - shifts[static_cast<size_t>(hi - 1)]) / (shifts[static_cast<size_t>(hi)] - shifts[static_cast<size_t>(hi - 1)]);
+            return (1.0 - ws) * atRow(hi - 1) + ws * atRow(hi);
+        }
+
+        Rec_ BilinearLookupRec(const Vector_<>& shifts, const Vector_<>& times, const Matrix_<Rec_>& values, double time, const Rec_& shift) {
+            const size_t nRows = static_cast<size_t>(values.Rows());
+            const size_t nCols = static_cast<size_t>(values.Cols());
+            if (auto* scope = AAD::Jit::RecordScope_::Current(); scope != nullptr && nRows > 0 && nCols > 0) {
+                size_t baseSlot = 0;
+                const bool contiguous = scope->TryContiguousActiveBase(
+                    nRows * nCols, [&](size_t idx) -> const Rec_& { return values(static_cast<int>(idx / nCols), static_cast<int>(idx % nCols)); },
+                    &baseSlot);
+                if (contiguous) {
+                    const double primalVal = BilinearLookupPrimal(shifts, times, values, time, shift.PrimalValue());
+                    return scope->RecordLookup2D(shift, time, baseSlot, nRows, nCols, std::vector<double>(shifts.begin(), shifts.end()),
+                                                 std::vector<double>(times.begin(), times.end()), primalVal);
+                }
+            }
+            int c0 = 0, c1 = 0;
+            double wt = 0.0;
+            ResolveTimeBracket(times, time, &c0, &c1, &wt);
+            const int iRows = values.Rows();
+            Vector_<Rec_> col(static_cast<size_t>(iRows));
+            for (int r = 0; r < iRows; ++r)
                 col[static_cast<size_t>(r)] = Rec_(1.0 - wt) * values(r, c0) + Rec_(wt) * values(r, c1);
-            if (nRows == 1)
+            if (iRows == 1)
                 return col[0];
-            Rec_ acc = col[static_cast<size_t>(nRows - 1)];
-            for (int r = nRows - 1; r-- > 0;) {
+            Rec_ acc = col[static_cast<size_t>(iRows - 1)];
+            for (int r = iRows - 1; r-- > 0;) {
                 const double x0 = shifts[static_cast<size_t>(r)];
                 const double x1 = shifts[static_cast<size_t>(r + 1)];
                 const Rec_ w = (shift - Rec_(x0)) / Rec_(x1 - x0);
@@ -810,30 +839,87 @@ namespace Dal {
                 }
             }
 
-            template <class PackT_>
-            GSRSLVEnhancedPricingResult_ EvalPricesTyped(const Vector_<>& activeVals, size_t nPaths, int seed) const {
-                constexpr size_t PAIRS_PER_PACK = (sizeof(PackT_) / sizeof(double)) / 2;
-                const size_t nPairs = (nPaths + 1) / 2;
-                auto gen = New(RNGType_("MRG32"), seed, dim_, true);
-                Vector_<> draw(dim_);
-                std::vector<PackT_> space(kernel_.workspacePacks_);
-                for (size_t i = 0; i < nActive_; ++i)
-                    space[i].fill(activeVals[i]);
-                kernel_.Prepare(space.data());
+            static bool ShouldParallelSlv(size_t tasks) noexcept {
+                const auto* pool = ThreadPool_::GetInstance();
+                return tasks > 1 && pool->NumThreads() > 1 && !AAD::ProfilingActive();
+            }
 
+            struct ChunkPriceAcc_ {
+                Vector_<> sumPay_;
+                Vector_<> sumPaySq_;
+                double sumDf_ = 0.0;
+            };
+
+            struct ChunkJacAcc_ {
+                Vector_<> prices_;
+                Matrix_<> jac_;
+            };
+
+            static std::pair<size_t, size_t> PlanSlvChunks(size_t nPairs, size_t pairsPerPack) {
+                const size_t target = ShouldParallelSlv(nPairs / 64) ? std::max<size_t>(1, 4 * ThreadPool_::GetInstance()->NumThreads()) : 1;
+                const size_t chunkPairs = target > 1 ? std::max<size_t>(pairsPerPack * 8, (nPairs + target - 1) / target) : nPairs;
+                return {chunkPairs, (nPairs + chunkPairs - 1) / chunkPairs};
+            }
+
+            template <class PackT_>
+            void EvalPriceChunkTyped(size_t pairStart,
+                                     size_t pairCount,
+                                     int seed,
+                                     Vector_<>* draw,
+                                     std::vector<PackT_>* space,
+                                     ChunkPriceAcc_* acc) const {
+                constexpr size_t PAIRS_PER_PACK = (sizeof(PackT_) / sizeof(double)) / 2;
+                auto gen = New(RNGType_("MRG32"), seed, dim_, true);
+                if (pairStart > 0)
+                    gen->SkipNormalTo(pairStart);
+                acc->sumPay_ = Vector_<>(nOpts_, 0.0);
+                acc->sumPaySq_ = Vector_<>(nOpts_, 0.0);
+                for (size_t done = 0; done < pairCount; done += PAIRS_PER_PACK) {
+                    const size_t cnt = std::min(PAIRS_PER_PACK, pairCount - done);
+                    FillAntitheticSlvPack(gen.get(), dim_, nActive_, cnt, draw, space->data());
+                    kernel_.Forward(space->data());
+                    for (size_t p = 0; p < cnt; ++p) {
+                        acc->sumDf_ += (*space)[kernel_.outputs_[nOpts_]][2 * p] + (*space)[kernel_.outputs_[nOpts_]][2 * p + 1];
+                        for (size_t o = 0; o < nOpts_; ++o) {
+                            const double pairVal = 0.5 * ((*space)[kernel_.outputs_[o]][2 * p] + (*space)[kernel_.outputs_[o]][2 * p + 1]);
+                            acc->sumPay_[o] += pairVal;
+                            acc->sumPaySq_[o] += pairVal * pairVal;
+                        }
+                    }
+                }
+            }
+
+            template <class PackT_>
+            void EvalJacChunkTyped(const Vector_<size_t>& activeSlots,
+                                   size_t pairStart,
+                                   size_t pairCount,
+                                   int seed,
+                                   Vector_<>* draw,
+                                   std::vector<PackT_>* space,
+                                   ChunkJacAcc_* acc) const {
+                constexpr size_t PAIRS_PER_PACK = (sizeof(PackT_) / sizeof(double)) / 2;
+                auto gen = New(RNGType_("MRG32"), seed, dim_, true);
+                if (pairStart > 0)
+                    gen->SkipNormalTo(pairStart);
+                acc->prices_ = Vector_<>(nOpts_, 0.0);
+                acc->jac_ = Matrix_<>(static_cast<int>(nOpts_), static_cast<int>(activeSlots.size()), 0.0);
+                for (size_t done = 0; done < pairCount; done += PAIRS_PER_PACK) {
+                    const size_t cnt = std::min(PAIRS_PER_PACK, pairCount - done);
+                    FillAntitheticSlvPack(gen.get(), dim_, nActive_, cnt, draw, space->data());
+                    kernel_.Forward(space->data());
+                    for (size_t o = 0; o < nOpts_; ++o)
+                        AccumulateSlvOptionAdjoints(kernel_, activeSlots, o, 2 * cnt, space, &acc->prices_[o], &acc->jac_);
+                }
+            }
+
+            GSRSLVEnhancedPricingResult_ FinalizePrices(const std::vector<ChunkPriceAcc_>& chunkAccs, size_t nPairs) const {
                 Vector_<> sumPay(nOpts_, 0.0), sumPaySq(nOpts_, 0.0);
                 double sumDf = 0.0;
-                for (size_t done = 0; done < nPairs; done += PAIRS_PER_PACK) {
-                    const size_t cnt = std::min(PAIRS_PER_PACK, nPairs - done);
-                    FillAntitheticSlvPack(gen.get(), dim_, nActive_, cnt, &draw, space.data());
-                    kernel_.Forward(space.data());
-                    for (size_t p = 0; p < cnt; ++p) {
-                        sumDf += space[kernel_.outputs_[nOpts_]][2 * p] + space[kernel_.outputs_[nOpts_]][2 * p + 1];
-                        for (size_t o = 0; o < nOpts_; ++o) {
-                            const double pairVal = 0.5 * (space[kernel_.outputs_[o]][2 * p] + space[kernel_.outputs_[o]][2 * p + 1]);
-                            sumPay[o] += pairVal;
-                            sumPaySq[o] += pairVal * pairVal;
-                        }
+                for (const auto& acc : chunkAccs) {
+                    sumDf += acc.sumDf_;
+                    for (size_t o = 0; o < nOpts_; ++o) {
+                        sumPay[o] += acc.sumPay_[o];
+                        sumPaySq[o] += acc.sumPaySq_[o];
                     }
                 }
                 GSRSLVEnhancedPricingResult_ out;
@@ -852,6 +938,52 @@ namespace Dal {
                 return out;
             }
 
+            void FinalizeJacobian(const std::vector<ChunkJacAcc_>& chunkAccs,
+                                  size_t nActiveSlots,
+                                  size_t nPairs,
+                                  Vector_<>* pricesOut,
+                                  Matrix_<>* jacOut) const {
+                pricesOut->Resize(nOpts_);
+                pricesOut->Fill(0.0);
+                *jacOut = Matrix_<>(static_cast<int>(nOpts_), static_cast<int>(nActiveSlots), 0.0);
+                for (const auto& acc : chunkAccs)
+                    for (size_t o = 0; o < nOpts_; ++o) {
+                        (*pricesOut)[o] += acc.prices_[o];
+                        for (size_t c = 0; c < nActiveSlots; ++c)
+                            (*jacOut)(static_cast<int>(o), static_cast<int>(c)) += acc.jac_(static_cast<int>(o), static_cast<int>(c));
+                    }
+                const double invTotal = 1.0 / static_cast<double>(2 * nPairs);
+                for (size_t o = 0; o < nOpts_; ++o) {
+                    (*pricesOut)[o] = std::max(0.0, (*pricesOut)[o] * invTotal);
+                    for (size_t c = 0; c < nActiveSlots; ++c)
+                        (*jacOut)(static_cast<int>(o), static_cast<int>(c)) *= invTotal;
+                }
+                AAD::Jit::CountSweep(true);
+                AAD::Jit::RecordExecutionHit();
+            }
+
+            template <class PackT_>
+            GSRSLVEnhancedPricingResult_ EvalPricesTyped(const Vector_<>& activeVals, size_t nPaths, int seed) const {
+                constexpr size_t PAIRS_PER_PACK = (sizeof(PackT_) / sizeof(double)) / 2;
+                const size_t nPairs = (nPaths + 1) / 2;
+                const auto [chunkPairs, nChunks] = PlanSlvChunks(nPairs, PAIRS_PER_PACK);
+                std::vector<ChunkPriceAcc_> chunkAccs(nChunks);
+                const auto runRange = [&](size_t begin, size_t end) {
+                    Vector_<> draw(dim_);
+                    std::vector<PackT_> space(kernel_.workspacePacks_);
+                    for (size_t i = 0; i < nActive_; ++i)
+                        space[i].fill(activeVals[i]);
+                    kernel_.Prepare(space.data());
+                    for (size_t c = begin; c < end; ++c)
+                        EvalPriceChunkTyped(c * chunkPairs, std::min(chunkPairs, nPairs - c * chunkPairs), seed, &draw, &space, &chunkAccs[c]);
+                };
+                if (ShouldParallelSlv(nChunks))
+                    ThreadPool_::GetInstance()->ParallelFor(nChunks, runRange, 1U);
+                else
+                    runRange(0, nChunks);
+                return FinalizePrices(chunkAccs, nPairs);
+            }
+
             template <class PackT_>
             void EvalJacobianTyped(const Vector_<>& activeVals,
                                    const Vector_<size_t>& activeSlots,
@@ -861,33 +993,24 @@ namespace Dal {
                                    Matrix_<>* jacOut) const {
                 constexpr size_t PAIRS_PER_PACK = (sizeof(PackT_) / sizeof(double)) / 2;
                 const size_t nPairs = (nPaths + 1) / 2;
-                auto gen = New(RNGType_("MRG32"), seed, dim_, true);
-                Vector_<> draw(dim_);
-                std::vector<PackT_> space(kernel_.workspacePacks_);
-                for (size_t i = 0; i < nActive_; ++i)
-                    space[i].fill(activeVals[i]);
-                kernel_.Prepare(space.data());
-                kernel_.ClearSeeds(space.data());
-
-                pricesOut->Resize(nOpts_);
-                pricesOut->Fill(0.0);
-                *jacOut = Matrix_<>(static_cast<int>(nOpts_), static_cast<int>(activeSlots.size()), 0.0);
-
-                for (size_t done = 0; done < nPairs; done += PAIRS_PER_PACK) {
-                    const size_t cnt = std::min(PAIRS_PER_PACK, nPairs - done);
-                    FillAntitheticSlvPack(gen.get(), dim_, nActive_, cnt, &draw, space.data());
-                    kernel_.Forward(space.data());
-                    for (size_t o = 0; o < nOpts_; ++o)
-                        AccumulateSlvOptionAdjoints(kernel_, activeSlots, o, 2 * cnt, &space, &(*pricesOut)[o], jacOut);
-                }
-                const double invTotal = 1.0 / static_cast<double>(2 * nPairs);
-                for (size_t o = 0; o < nOpts_; ++o) {
-                    (*pricesOut)[o] = std::max(0.0, (*pricesOut)[o] * invTotal);
-                    for (size_t c = 0; c < activeSlots.size(); ++c)
-                        (*jacOut)(static_cast<int>(o), static_cast<int>(c)) *= invTotal;
-                }
-                AAD::Jit::CountSweep(true);
-                AAD::Jit::RecordExecutionHit();
+                const auto [chunkPairs, nChunks] = PlanSlvChunks(nPairs, PAIRS_PER_PACK);
+                std::vector<ChunkJacAcc_> chunkAccs(nChunks);
+                const auto runRange = [&](size_t begin, size_t end) {
+                    Vector_<> draw(dim_);
+                    std::vector<PackT_> space(kernel_.workspacePacks_);
+                    for (size_t i = 0; i < nActive_; ++i)
+                        space[i].fill(activeVals[i]);
+                    kernel_.Prepare(space.data());
+                    kernel_.ClearSeeds(space.data());
+                    for (size_t c = begin; c < end; ++c)
+                        EvalJacChunkTyped(activeSlots, c * chunkPairs, std::min(chunkPairs, nPairs - c * chunkPairs), seed, &draw, &space,
+                                          &chunkAccs[c]);
+                };
+                if (ShouldParallelSlv(nChunks))
+                    ThreadPool_::GetInstance()->ParallelFor(nChunks, runRange, 1U);
+                else
+                    runRange(0, nChunks);
+                FinalizeJacobian(chunkAccs, activeSlots.size(), nPairs, pricesOut, jacOut);
             }
 
             GSRSLVEnhancedPricingResult_ EvalPrices(const GSRSLVEnhancedModelData_& model, size_t nPaths, int seed) const {

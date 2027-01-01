@@ -99,6 +99,31 @@ namespace Dal::Xva {
         }
     };
 
+    // Bounded-memory exact quantile tracker using a top-K min-heap (for q >= 0.5) or bottom-K max-heap (for q < 0.5).
+    // Bit-exact with linear interpolation on the full sorted sample while storing only min(N - lo, hi + 1) entries.
+    class ExactQuantileTracker_ {
+        size_t targetTotal_ = 0;
+        size_t k_ = 0;
+        size_t lo_ = 0;
+        size_t hi_ = 0;
+        double quantile_ = 0.95;
+        double frac_ = 0.0;
+        bool keepUpper_ = true;
+        bool heapBuilt_ = false;
+        Vector_<> heap_;
+
+        void SiftDownMin(size_t idx);
+        void SiftDownMax(size_t idx);
+
+    public:
+        void Configure(size_t totalPaths, double quantile);
+        void Add(double x);
+        void MergeFrom(const ExactQuantileTracker_& other);
+        [[nodiscard]] double Quantile() const;
+        [[nodiscard]] size_t Capacity() const noexcept { return k_; }
+        [[nodiscard]] size_t Size() const noexcept { return heap_.size(); }
+    };
+
     class StreamingXvaAggregator_ {
         struct RunningStats_ {
             size_t count_ = 0;
@@ -106,6 +131,7 @@ namespace Dal::Xva {
             double m2_ = 0.0;
 
             void Add(double x);
+            void MergeFrom(const RunningStats_& other);
             [[nodiscard]] double StdError() const;
         };
 
@@ -127,7 +153,7 @@ namespace Dal::Xva {
             double sumCollateralDva_ = 0.0;
             RunningStats_ cvaStats_;
             RunningStats_ dvaStats_;
-            Vector_<Vector_<>> posExposureByObs_;
+            Vector_<ExactQuantileTracker_> posExposureByObs_;
             Vector_<> retainedMtm_;
             Vector_<> retainedCollateral_;
         };
@@ -135,6 +161,7 @@ namespace Dal::Xva {
         const XvaEvaluationConfig_& config_;
         Vector_<NettingSetGrouping_> groupings_;
         size_t totalPaths_ = 0;
+        size_t quantileTotalPaths_ = 0;
         size_t numObs_ = 0;
         size_t numTrades_ = 0;
         size_t pathsProcessed_ = 0;
@@ -144,7 +171,7 @@ namespace Dal::Xva {
         Vector_<> dvaObsWeights_;
         Vector_<NsAccumulator_> nsAcc_;
         Vector_<> sumDiscountFactors_;
-        Vector_<Vector_<>> portfolioPosExposureByObs_;
+        Vector_<ExactQuantileTracker_> portfolioPosExposureByObs_;
         RunningStats_ portfolioCvaStats_;
         RunningStats_ portfolioDvaStats_;
         Vector_<> retainedTradeCube_;
@@ -157,7 +184,8 @@ namespace Dal::Xva {
                                 Vector_<NettingSetGrouping_> groupings,
                                 size_t totalPaths,
                                 size_t numTrades,
-                                const Vector_<std::optional<Date_>>& inferredFinalMaturities = {});
+                                const Vector_<std::optional<Date_>>& inferredFinalMaturities = {},
+                                size_t quantileTotalPaths = 0);
 
         [[nodiscard]] size_t NumNettingSets() const { return groupings_.size(); }
         [[nodiscard]] const Vector_<NettingSetGrouping_>& Groupings() const { return groupings_; }
@@ -175,6 +203,9 @@ namespace Dal::Xva {
                           Vector_<Vector_<double>>* outPathNsCva = nullptr,
                           Vector_<Vector_<double>>* outPathNsDva = nullptr,
                           const PathwiseCreditWeights_* pathwiseWeights = nullptr);
+
+        // Merges a worker chunk aggregator into this master aggregator in deterministic path order.
+        void MergeFrom(const StreamingXvaAggregator_& partial, size_t pathOffset);
 
         [[nodiscard]] PortfolioXvaResult_ Finalize(const ScenarioIdentity_& identity, const Vector_<String_>& tradeIds);
     };

@@ -24,6 +24,7 @@ namespace Dal::Xva {
         double jitCompileSeconds_ = 0.0;
         String_ aadEngine_;
         String_ fallbackReason_;
+        size_t jitSegments_ = 0;
     };
 
     struct CreditRiskResult_ {
@@ -48,6 +49,8 @@ namespace Dal::Xva {
         bool verifyWithFiniteDiff_ = false;
         double fdBump_ = 1e-7;
         size_t maxFdChecks_ = 6;
+        // Optional cap on observation dates per compiled JIT segment (0 = auto: single segment unless graph exceeds JIT slot budget).
+        size_t maxObsPerSegment_ = 0;
     };
 
     struct XvaMarketRiskResult_ {

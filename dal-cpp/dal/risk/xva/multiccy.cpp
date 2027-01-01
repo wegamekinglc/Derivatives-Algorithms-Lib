@@ -7,6 +7,7 @@
 #include <set>
 #include <sstream>
 
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/math/matrix/covariance.hpp>
 #include <dal/math/matrix/matrixutils.hpp>
 #include <dal/math/random/pseudorandom.hpp>
@@ -15,6 +16,7 @@
 #include <dal/model/gsrmultidata.hpp>
 #include <dal/platform/consts.hpp>
 #include <dal/risk/xva/multiccy.hpp>
+#include <dal/risk/xva/simdaccel.hpp>
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal::Xva {
@@ -1045,6 +1047,30 @@ namespace Dal::Xva {
             crossReval.AccumulateChunk(chunk, nTrades, mtmBuf);
         }
 
+        void AccumulateMultiCcyForeignDiag(const MultiCcyPathChunk_& chunk,
+                                           const Vector_<size_t>& obsSimIdx,
+                                           const Vector_<>& discBuf,
+                                           size_t m,
+                                           Vector_<>* forLogN,
+                                           Vector_<>* forBank,
+                                           Vector_<>* sumFx,
+                                           Vector_<>* sumBank) {
+            const size_t nObs = obsSimIdx.size();
+            const size_t total = chunk.pathCount_ * nObs;
+            for (size_t p = 0; p < chunk.pathCount_; ++p)
+                for (size_t o = 0; o < nObs; ++o)
+                    (*forLogN)[p * nObs + o] = chunk.currencyChunks_[m + 1].LogNumeraire(p, obsSimIdx[o]);
+            BatchExp(forLogN->data(), forBank->data(), total);
+            for (size_t p = 0; p < chunk.pathCount_; ++p) {
+                for (size_t o = 0; o < nObs; ++o) {
+                    const double dfDom = discBuf[p * nObs + o];
+                    const double fx = chunk.FxSpot(m, p, obsSimIdx[o]);
+                    (*sumFx)[o] += dfDom * fx;
+                    (*sumBank)[o] += dfDom * fx * (*forBank)[p * nObs + o];
+                }
+            }
+        }
+
         void ExtractMultiCcyChunkDiscountsAndDiag(const MultiCcyPathChunk_& chunk,
                                                   const Vector_<size_t>& obsSimIdx,
                                                   bool trackDiag,
@@ -1052,21 +1078,18 @@ namespace Dal::Xva {
                                                   Vector_<Vector_<>>* sumDiscFx,
                                                   Vector_<Vector_<>>* sumDiscBank) {
             const size_t nObs = obsSimIdx.size();
-            discBuf->Resize(chunk.pathCount_ * nObs);
-            for (size_t p = 0; p < chunk.pathCount_; ++p) {
-                for (size_t o = 0; o < nObs; ++o) {
-                    const size_t sIdx = obsSimIdx[o];
-                    const double dfDom = chunk.currencyChunks_[0].DiscountFactor(p, sIdx);
-                    (*discBuf)[p * nObs + o] = dfDom;
-                    if (!trackDiag)
-                        continue;
-                    for (size_t m = 0; m < sumDiscFx->size(); ++m) {
-                        const double fx = chunk.FxSpot(m, p, sIdx);
-                        (*sumDiscFx)[m][o] += dfDom * fx;
-                        (*sumDiscBank)[m][o] += dfDom * fx * std::exp(chunk.currencyChunks_[m + 1].LogNumeraire(p, sIdx));
-                    }
-                }
-            }
+            const size_t total = chunk.pathCount_ * nObs;
+            Vector_<> domLogN(total);
+            discBuf->Resize(total);
+            for (size_t p = 0; p < chunk.pathCount_; ++p)
+                for (size_t o = 0; o < nObs; ++o)
+                    domLogN[p * nObs + o] = chunk.currencyChunks_[0].LogNumeraire(p, obsSimIdx[o]);
+            BatchNegExp(domLogN.data(), discBuf->data(), total);
+            if (!trackDiag)
+                return;
+            Vector_<> forLogN(total), forBank(total);
+            for (size_t m = 0; m < sumDiscFx->size(); ++m)
+                AccumulateMultiCcyForeignDiag(chunk, obsSimIdx, *discBuf, m, &forLogN, &forBank, &(*sumDiscFx)[m], &(*sumDiscBank)[m]);
         }
 
         void ExtractMultiCcyChunkCsaFx(const MultiCcyPathChunk_& chunk,
@@ -1222,7 +1245,7 @@ namespace Dal::Xva {
                 std::fill_n(chunk->currencyChunks_[c].MutableState(p, 0), currencies[c].numFactors_, 0.0);
                 chunk->currencyChunks_[c].logNumeraires_[p * nDates] = 0.0;
                 if (c > 0)
-                    chunk->fxSpots_[c - 1][p * nDates] = currencies[c].fxSpot_;
+                    chunk->fxSpots_[c - 1][p * nDates] = std::log(currencies[c].fxSpot_);
             }
         }
 
@@ -1250,7 +1273,69 @@ namespace Dal::Xva {
                     const double sigX = step.fxVols_[c - 1];
                     const double dLogFx =
                         (*dLogN)[0] - incLogN - 0.5 * sigX * sigX * step.dt_ + sigX * step.sqrtDt_ * endCorrelated[currencies[c].globalFxIdx_];
-                    chunk->fxSpots_[c - 1][p * nDates + k] = chunk->fxSpots_[c - 1][p * nDates + k - 1] * std::exp(dLogFx);
+                    chunk->fxSpots_[c - 1][p * nDates + k] = chunk->fxSpots_[c - 1][p * nDates + k - 1] + dLogFx;
+                }
+            }
+        }
+
+        static void ResizeChunkStorage(const Vector_<CurrencyMeta_>& currencies,
+                                       size_t pathOffset,
+                                       size_t chunkPaths,
+                                       size_t nDates,
+                                       MultiCcyPathChunk_* chunk) {
+            const size_t nCcy = currencies.size();
+            chunk->pathOffset_ = pathOffset;
+            chunk->pathCount_ = chunkPaths;
+            chunk->numDates_ = nDates;
+            chunk->currencyChunks_.Resize(nCcy);
+            for (size_t c = 0; c < nCcy; ++c)
+                chunk->currencyChunks_[c].Resize(pathOffset, chunkPaths, currencies[c].numFactors_, nDates);
+            chunk->fxSpots_.Resize(nCcy - 1);
+            for (size_t m = 0; m + 1 < nCcy; ++m)
+                chunk->fxSpots_[m].Resize(chunkPaths * nDates);
+        }
+
+        static void AdvanceOneMultiCcyPath(const MultiCcyPathEngine_& self,
+                                           size_t p,
+                                           const double* normPtr,
+                                           Vector_<>* endCorrelated,
+                                           Vector_<>* bridgeCorrelated,
+                                           Vector_<>* dLogN,
+                                           MultiCcyPathChunk_* chunk) {
+            const size_t nCcy = self.currencies_.size();
+            const size_t nDates = self.simDates_.size();
+            InitPathOrigin(self.currencies_, p, nDates, chunk);
+            size_t slot = 0;
+            for (size_t k = 1; k < nDates; ++k) {
+                const auto& step = self.steps_[k];
+                MultiplyLowerTriangular(self.endCorrLower_, normPtr + slot, endCorrelated);
+                MultiplyLowerTriangular(step.bridgeLower_, normPtr + slot + self.totalEndFactors_, bridgeCorrelated);
+                slot += self.totalEndFactors_ + nCcy;
+                AdvanceStepCurrencies(self.currencies_, step, p, k, nDates, *endCorrelated, *bridgeCorrelated, dLogN, chunk);
+            }
+        }
+
+        static void FillMultiCcyPackedPaths(const MultiCcyPathEngine_& self,
+                                            Random_* gen,
+                                            size_t dim,
+                                            size_t fullPacks,
+                                            Vector_<>* normals,
+                                            Vector_<>* endCorrelated,
+                                            Vector_<>* bridgeCorrelated,
+                                            Vector_<>* dLogN,
+                                            MultiCcyPathChunk_* chunk) {
+            constexpr size_t LANES = 4;
+            constexpr size_t TILE_PACKS = 16;
+            std::vector<AAD::Jit::Pack_> tile(std::min(TILE_PACKS, fullPacks) * dim);
+            for (size_t done = 0; done < fullPacks; done += TILE_PACKS) {
+                const size_t packs = std::min(TILE_PACKS, fullPacks - done);
+                FillSimdNormalsTile(gen, dim, packs, normals, &tile);
+                for (size_t pk = 0; pk < packs; ++pk) {
+                    for (size_t l = 0; l < LANES; ++l) {
+                        for (size_t d = 0; d < dim; ++d)
+                            (*normals)[d] = tile[pk * dim + d][l];
+                        AdvanceOneMultiCcyPath(self, (done + pk) * LANES + l, normals->data(), endCorrelated, bridgeCorrelated, dLogN, chunk);
+                    }
                 }
             }
         }
@@ -1385,34 +1470,21 @@ namespace Dal::Xva {
         REQUIRE(chunk != nullptr, "InvalidMultiCcyPathChunk: null chunk output");
         const size_t nCcy = currencies_.size();
         const size_t nDates = simDates_.size();
-
-        chunk->pathOffset_ = settings_.pathOffset_ + localPathOffset;
-        chunk->pathCount_ = chunkPaths;
-        chunk->numDates_ = nDates;
-        chunk->currencyChunks_.Resize(nCcy);
-        for (size_t c = 0; c < nCcy; ++c)
-            chunk->currencyChunks_[c].Resize(chunk->pathOffset_, chunkPaths, currencies_[c].numFactors_, nDates);
-        chunk->fxSpots_.Resize(nCcy - 1);
-        for (size_t m = 0; m + 1 < nCcy; ++m)
-            chunk->fxSpots_[m].Resize(chunkPaths * nDates);
+        Detail_::ResizeChunkStorage(currencies_, settings_.pathOffset_ + localPathOffset, chunkPaths, nDates, chunk);
 
         const size_t dim = SimDim();
         auto gen = dim > 0 ? CreateMultiCcyGenerator(settings_, dim, chunk->pathOffset_) : nullptr;
         Vector_<> normals(dim), endCorrelated(totalEndFactors_), bridgeCorrelated(nCcy), dLogN(nCcy);
-
-        for (size_t p = 0; p < chunkPaths; ++p) {
+        const size_t fullPacks = (gen != nullptr) ? (chunkPaths / 4) : 0;
+        if (fullPacks > 0)
+            Detail_::FillMultiCcyPackedPaths(*this, gen.get(), dim, fullPacks, &normals, &endCorrelated, &bridgeCorrelated, &dLogN, chunk);
+        for (size_t p = fullPacks * 4; p < chunkPaths; ++p) {
             if (gen)
                 gen->FillNormal(&normals);
-            Detail_::InitPathOrigin(currencies_, p, nDates, chunk);
-            size_t slot = 0;
-            for (size_t k = 1; k < nDates; ++k) {
-                const auto& step = steps_[k];
-                MultiplyLowerTriangular(endCorrLower_, &normals[slot], &endCorrelated);
-                MultiplyLowerTriangular(step.bridgeLower_, &normals[slot + totalEndFactors_], &bridgeCorrelated);
-                slot += totalEndFactors_ + nCcy;
-                Detail_::AdvanceStepCurrencies(currencies_, step, p, k, nDates, endCorrelated, bridgeCorrelated, &dLogN, chunk);
-            }
+            Detail_::AdvanceOneMultiCcyPath(*this, p, normals.data(), &endCorrelated, &bridgeCorrelated, &dLogN, chunk);
         }
+        for (size_t m = 0; m + 1 < nCcy; ++m)
+            BatchExp(chunk->fxSpots_[m].data(), chunk->fxSpots_[m].data(), chunkPaths * nDates);
     }
 
     Vector_<Date_> CollectRequiredMultiCcyDates(const Vector_<MultiCcyXvaTrade_>& trades,
@@ -1430,6 +1502,92 @@ namespace Dal::Xva {
         return dates;
     }
 
+    namespace {
+        struct MultiCcyRunContext_ {
+            const MultiCcyPathEngine_& engine_;
+            const Vector_<std::optional<CurrencyLegRevaluator_>>& ccyRevals_;
+            const Vector_<std::optional<CurrencyLegRevaluator_>>& ccyMarginRevals_;
+            const CrossCcyRevaluator_& crossReval_;
+            const std::optional<CrossCcyRevaluator_>& crossMarginReval_;
+            const Vector_<size_t>& obsSimIdx_;
+            const Vector_<std::optional<size_t>>& csaForeignIdx_;
+            size_t nObs_ = 0;
+            size_t nTrades_ = 0;
+            bool needMargin_ = false;
+            bool trackDiag_ = false;
+
+            void RunChunk(size_t offset,
+                          size_t batch,
+                          StreamingXvaAggregator_* target,
+                          Vector_<Vector_<>>* fxSum,
+                          Vector_<Vector_<>>* bankSum) const {
+                MultiCcyPathChunk_ chunk;
+                Vector_<> mtmBuf, marginMtmBuf, discBuf;
+                Vector_<Vector_<>> csaFxBufs(target->NumNettingSets());
+                Vector_<const Vector_<>*> csaFxPtrs(target->NumNettingSets(), nullptr);
+                engine_.GenerateChunk(offset, batch, &chunk);
+                AccumulateMultiCcyChunkMtm(ccyRevals_, crossReval_, chunk, nObs_, nTrades_, &mtmBuf);
+                if (needMargin_)
+                    AccumulateMultiCcyChunkMtm(ccyMarginRevals_, *crossMarginReval_, chunk, nObs_, nTrades_, &marginMtmBuf);
+                ExtractMultiCcyChunkDiscountsAndDiag(chunk, obsSimIdx_, trackDiag_, &discBuf, fxSum, bankSum);
+                ExtractMultiCcyChunkCsaFx(chunk, obsSimIdx_, csaForeignIdx_, &csaFxBufs, &csaFxPtrs);
+                target->ConsumeChunk(batch, nTrades_, mtmBuf, needMargin_ ? marginMtmBuf : mtmBuf, discBuf, csaFxPtrs);
+            }
+        };
+
+        void MergeMultiCcyDiagVectors(const Vector_<Vector_<>>& srcFx,
+                                      const Vector_<Vector_<>>& srcBank,
+                                      Vector_<Vector_<>>* dstFx,
+                                      Vector_<Vector_<>>* dstBank) {
+            for (size_t m = 0; m < dstFx->size(); ++m)
+                for (size_t o = 0; o < (*dstFx)[m].size(); ++o) {
+                    (*dstFx)[m][o] += srcFx[m][o];
+                    (*dstBank)[m][o] += srcBank[m][o];
+                }
+        }
+
+        void ExecuteMultiCcyChunks(const MultiCcyRunContext_& ctx,
+                                   const XvaEvaluationConfig_& config,
+                                   const Vector_<NettingSetGrouping_>& groupings,
+                                   const Vector_<std::optional<Date_>>& inferredMat,
+                                   size_t nFor,
+                                   StreamingXvaAggregator_* aggregator,
+                                   Vector_<Vector_<>>* sumDiscFx,
+                                   Vector_<Vector_<>>* sumDiscBank) {
+            const size_t totalPaths = config.simulation_.nPaths_;
+            const size_t targetChunks = std::max<size_t>(1, 4 * ThreadPool_::GetInstance()->NumThreads());
+            const size_t workChunk = ShouldUseXvaParallel(totalPaths / 256)
+                                         ? std::min(config.simulation_.chunkSize_,
+                                                    std::max<size_t>(256, ((totalPaths + targetChunks - 1) / targetChunks + 63) & ~size_t(63)))
+                                         : config.simulation_.chunkSize_;
+            const size_t nChunks = (totalPaths + workChunk - 1) / workChunk;
+            if (!ShouldUseXvaParallel(nChunks)) {
+                for (size_t offset = 0; offset < totalPaths; offset += workChunk)
+                    ctx.RunChunk(offset, std::min(workChunk, totalPaths - offset), aggregator, sumDiscFx, sumDiscBank);
+                return;
+            }
+            std::vector<std::unique_ptr<StreamingXvaAggregator_>> parts(nChunks);
+            std::vector<Vector_<Vector_<>>> partFx(nChunks, Vector_<Vector_<>>(nFor, Vector_<>(ctx.nObs_, 0.0)));
+            std::vector<Vector_<Vector_<>>> partBank(nChunks, Vector_<Vector_<>>(nFor, Vector_<>(ctx.nObs_, 0.0)));
+            ThreadPool_::GetInstance()->ParallelFor(
+                nChunks,
+                [&](size_t begin, size_t end) {
+                    for (size_t c = begin; c < end; ++c) {
+                        const size_t offset = c * workChunk;
+                        const size_t batch = std::min(workChunk, totalPaths - offset);
+                        parts[c] = std::make_unique<StreamingXvaAggregator_>(config, groupings, batch, ctx.nTrades_, inferredMat, totalPaths);
+                        ctx.RunChunk(offset, batch, parts[c].get(), &partFx[c], &partBank[c]);
+                    }
+                },
+                1U);
+            for (size_t c = 0; c < nChunks; ++c) {
+                aggregator->MergeFrom(*parts[c], c * workChunk);
+                if (ctx.trackDiag_)
+                    MergeMultiCcyDiagVectors(partFx[c], partBank[c], sumDiscFx, sumDiscBank);
+            }
+        }
+    } // namespace
+
     PortfolioXvaResult_ EvaluateMultiCcyPortfolioXva(const MultiCcyGsrFxModel_& model,
                                                      const Vector_<MultiCcyXvaTrade_>& trades,
                                                      const XvaEvaluationConfig_& config,
@@ -1446,10 +1604,10 @@ namespace Dal::Xva {
             tradeIds.push_back(tr.tradeId_);
             nettingSetIds.push_back(tr.nettingSetId_);
         }
-        auto groupings = BuildNettingSetGroupings(tradeIds, nettingSetIds);
+        const auto groupings = BuildNettingSetGroupings(tradeIds, nettingSetIds);
         const auto inferredMat = InferMultiCcyGroupMaturities(groupings, trades);
         const MultiCcyPathEngine_ engine(model, CollectRequiredMultiCcyDates(trades, obsDates, valDate), config.simulation_, config.paymentBoundary_);
-        StreamingXvaAggregator_ aggregator(config, std::move(groupings), config.simulation_.nPaths_, nTrades, inferredMat);
+        StreamingXvaAggregator_ aggregator(config, groupings, config.simulation_.nPaths_, nTrades, inferredMat);
         const bool needMargin = HasDistinctMultiCcyMarginBoundary(aggregator, config.paymentBoundary_);
 
         Vector_<std::optional<CurrencyLegRevaluator_>> ccyRevals, ccyMarginRevals;
@@ -1466,21 +1624,9 @@ namespace Dal::Xva {
 
         const size_t nFor = engine.NumCurrencies() > 0 ? engine.NumCurrencies() - 1 : 0;
         Vector_<Vector_<>> sumDiscFx(nFor, Vector_<>(nObs, 0.0)), sumDiscBank(nFor, Vector_<>(nObs, 0.0));
-        MultiCcyPathChunk_ chunk;
-        Vector_<> mtmBuf, marginMtmBuf, discBuf;
-        Vector_<Vector_<>> csaFxBufs(aggregator.NumNettingSets());
-        Vector_<const Vector_<>*> csaFxPtrs(aggregator.NumNettingSets(), nullptr);
-
-        for (size_t offset = 0; offset < config.simulation_.nPaths_; offset += config.simulation_.chunkSize_) {
-            const size_t batch = std::min(config.simulation_.chunkSize_, config.simulation_.nPaths_ - offset);
-            engine.GenerateChunk(offset, batch, &chunk);
-            AccumulateMultiCcyChunkMtm(ccyRevals, crossReval, chunk, nObs, nTrades, &mtmBuf);
-            if (needMargin)
-                AccumulateMultiCcyChunkMtm(ccyMarginRevals, *crossMarginReval, chunk, nObs, nTrades, &marginMtmBuf);
-            ExtractMultiCcyChunkDiscountsAndDiag(chunk, obsSimIdx, diagnostics != nullptr, &discBuf, &sumDiscFx, &sumDiscBank);
-            ExtractMultiCcyChunkCsaFx(chunk, obsSimIdx, csaForeignIdx, &csaFxBufs, &csaFxPtrs);
-            aggregator.ConsumeChunk(batch, nTrades, mtmBuf, needMargin ? marginMtmBuf : mtmBuf, discBuf, csaFxPtrs);
-        }
+        const MultiCcyRunContext_ ctx{engine, ccyRevals, ccyMarginRevals, crossReval, crossMarginReval, obsSimIdx, csaForeignIdx, nObs, nTrades,
+                                      needMargin, diagnostics != nullptr};
+        ExecuteMultiCcyChunks(ctx, config, groupings, inferredMat, nFor, &aggregator, &sumDiscFx, &sumDiscBank);
         PopulateMultiCcyDiagnostics(engine, obsDates, config.simulation_.nPaths_, sumDiscFx, sumDiscBank, diagnostics);
         return aggregator.Finalize(engine.Identity(), tradeIds);
     }

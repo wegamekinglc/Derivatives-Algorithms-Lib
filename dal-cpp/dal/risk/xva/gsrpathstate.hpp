@@ -81,6 +81,7 @@ namespace Dal::Xva {
                        PaymentBoundary_ boundary);
 
         [[nodiscard]] Vector_<> DiscountedStateMean(double time) const;
+        struct Detail_;
 
     public:
         GsrPathEngine_(const GSRModelData_& model,
