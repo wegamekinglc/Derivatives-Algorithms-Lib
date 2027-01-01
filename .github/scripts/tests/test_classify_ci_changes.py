@@ -167,6 +167,8 @@ class CiWorkflowFastPathTest(unittest.TestCase):
                 self.assertEqual(len(legs), len(compilers))
                 self.assertTrue(all(leg["aad-backend"] == "aadet" for leg in legs))
                 self.assertEqual([leg["compiler"] for leg in legs if leg["coverage"]], ["gcc-14"])
+                for leg in legs:
+                    self.assertEqual(leg["save-cache"], event == "push" or leg["compiler"] not in expected["push"])
 
     def test_gcc15_uses_the_runner_toolchain_without_launchpad(self):
         build = self.job(self.workflow("cmake-linux.yml"), "build")
@@ -175,6 +177,35 @@ class CiWorkflowFastPathTest(unittest.TestCase):
         self.assertNotIn("add-apt-repository", build)
         self.assertNotIn("ubuntu-toolchain-r", build)
         self.assertEqual(build.count("CXXFLAGS:"), 1)
+
+    def test_shared_compiler_caches_are_published_by_push_only(self):
+        for platform, jobs in (
+            ("linux", ("build-extended", "warning-clean", "core-only-examples", "sanitizers")),
+            ("windows", ("build",)),
+        ):
+            workflow = self.workflow(f"cmake-{platform}.yml")
+            for job in jobs:
+                with self.subTest(platform=platform, job=job):
+                    setup = self.job(workflow, job).split("- name: Setup ccache", 1)[1].split("- name:", 1)[0]
+                    self.assertIn("save: ${{ github.event_name == 'push' }}", setup)
+                    self.assertIn("evict-old-files: job", setup)
+
+        build = self.job(self.workflow("cmake-linux.yml"), "build")
+        self.assertIn("save: ${{ matrix.save-cache }}", build)
+        for step in ("Setup ccache", "Enable ccache launcher"):
+            self.assertIn(f"- name: {step}\n        if: matrix.coverage == false", build)
+
+    def test_diagnostic_cache_restore_prefixes_do_not_overlap(self):
+        for platform, job_id, field in (("linux", "sanitizers", "slug"), ("windows", "build", "aad-backend")):
+            with self.subTest(platform=platform):
+                job = self.job(self.workflow(f"cmake-{platform}.yml"), job_id)
+                variants = re.findall(rf"^ +{field}: \[?([\w-]+)", job, re.MULTILINE)
+                self.assertGreater(len(variants), 1)
+                key = re.search(r"^ +key: (.+)$", job, re.MULTILINE).group(1)
+                # The action appends a hyphen and a timestamp to every saved key.
+                prefixes = [key.replace("${{ matrix." + field + " }}", variant) + "-" for variant in variants]
+                for prefix in prefixes:
+                    self.assertEqual([item for item in prefixes if item.startswith(prefix)], [prefix])
 
     def test_external_backend_jobs_and_gate_references_are_removed(self):
         for name in ("cmake-linux.yml", "cmake-windows.yml"):
@@ -253,6 +284,18 @@ class CiWorkflowFastPathTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn('--parallel "$CMAKE_BUILD_PARALLEL_LEVEL"', command)
 
+    def test_benchmark_compiler_cache_is_private_to_portable_comparison_workers(self):
+        workflow = self.workflow("benchmarks.yml")
+        workers = self.job(workflow, "linux").split(
+            "- name: Build native QuantLib and DAL comparison workers", 1
+        )[1].split("- name:", 1)[0]
+        self.assertIn('mktemp -d "$RUNNER_TEMP/', workers)
+        self.assertIn('ccache;cache_dir=$worker_cache;compiler_check=content;direct_mode=false', workers)
+        self.assertEqual(workers.count('-DCMAKE_CXX_COMPILER_LAUNCHER="$launcher"'), 2)
+        self.assertNotIn("CMAKE_CXX_COMPILER_LAUNCHER", workflow.replace(workers, ""))
+        self.assertNotIn("ccache-action@", workflow)
+        self.assertNotIn("actions/cache@", workflow)
+
     def test_workflows_classify_with_full_history(self):
         for name in ("cmake-linux.yml", "cmake-windows.yml"):
             with self.subTest(name=name):
@@ -286,6 +329,7 @@ class CiWorkflowFastPathTest(unittest.TestCase):
         self.assertNotIn("gh-action-pypi-publish", workflow)
         wheels = self.job(workflow, "wheels")
         self.assertIn("CIBW_BUILD: cp39-* cp314-*", wheels)
+        self.assertIn("CXXFLAGS: ${{ runner.os == 'Windows' && '/MP4' || env.CXXFLAGS }}", wheels)
         for platform in ("linux-x86_64", "windows-amd64", "macos-x86_64", "macos-arm64"):
             self.assertIn(f"platform: {platform}", wheels)
         self.assertIn("pypa/cibuildwheel@", wheels)

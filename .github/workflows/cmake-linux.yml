@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# PR caches compete with master for space and cannot seed other PRs.
+# Compress shared uploads more heavily and discard unused entries on save.
+env:
+  CCACHE_COMPRESSLEVEL: ${{ github.event_name == 'push' && '6' || '0' }}
+
 # Per-ref grouping: a new push cancels stale runs of the same ref only --
 # distinct PRs (refs/pull/N/merge) never cancel each other.
 concurrency:
@@ -80,6 +85,7 @@ jobs:
               leg = dict(entry)
               leg["aad-backend"] = "aadet"
               leg["coverage"] = entry["compiler"] == "gcc-14"
+              leg["save-cache"] = event == "push" or entry["compiler"] not in push_compilers
               if leg["coverage"]:
                   leg["gcov"] = "gcov-14"
               include.append(leg)
@@ -119,6 +125,8 @@ jobs:
         uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # @v1.2.27
         with:
           key: ${{ runner.os }}-${{ matrix.compiler }}-${{ matrix.aad-backend }}
+          save: ${{ matrix.save-cache }}
+          evict-old-files: job
 
       - name: Enable ccache launcher
         if: matrix.coverage == false
@@ -221,6 +229,8 @@ jobs:
         uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # @v1.2.27
         with:
           key: ${{ runner.os }}-extended-${{ matrix.lifetime_diagnostics }}-${{ matrix.profiling }}
+          save: ${{ github.event_name == 'push' }}
+          evict-old-files: job
 
       - name: Setup
         run: |
@@ -384,6 +394,8 @@ jobs:
         uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # @v1.2.27
         with:
           key: ${{ runner.os }}-warning-clean
+          save: ${{ github.event_name == 'push' }}
+          evict-old-files: job
 
       - name: Setup
         run: |
@@ -440,6 +452,8 @@ jobs:
         uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # @v1.2.27
         with:
           key: ${{ runner.os }}-core-only-examples
+          save: ${{ github.event_name == 'push' }}
+          evict-old-files: job
 
       - name: Setup
         run: |
@@ -524,7 +538,9 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # @v1.2.27
         with:
-          key: ${{ runner.os }}-sanitizer-${{ matrix.slug }}
+          key: ${{ runner.os }}-sanitizer-${{ matrix.slug }}-${{ runner.arch }}
+          save: ${{ github.event_name == 'push' }}
+          evict-old-files: job
 
       - name: Setup
         run: |

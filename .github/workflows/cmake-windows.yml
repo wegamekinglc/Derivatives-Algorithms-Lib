@@ -42,6 +42,7 @@ jobs:
     env:
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_COMPRESSLEVEL: ${{ github.event_name == 'push' && '6' || '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -71,12 +72,14 @@ jobs:
       - name: Check out pinned dependencies
         run: python .github/scripts/checkout_dependencies.py
 
-      # Same key rule as cmake-linux.yml: the action adds only a "ccache-"
-      # prefix plus timestamp, so the key carries OS and backend itself.
+      # End the prefix after the architecture so aadet cannot match aadet-*.
+      # PRs can read master's cache, but other PRs cannot use their uploads.
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # @v1.2.27
         with:
-          key: ${{ runner.os }}-${{ matrix.aad-backend }}
+          key: ${{ runner.os }}-${{ matrix.aad-backend }}-${{ runner.arch }}
+          save: ${{ github.event_name == 'push' }}
+          evict-old-files: job
 
       - name: Setup MSVC environment
         shell: pwsh

@@ -109,6 +109,9 @@ jobs:
           output-dir: wheelhouse
         env:
           CIBW_BUILD: cp39-* cp314-*
+          # MSBuild schedules projects, but dal_public waits for dal_cpp.
+          # Compile up to four translation units within each VS project.
+          CXXFLAGS: ${{ runner.os == 'Windows' && '/MP4' || env.CXXFLAGS }}
 
       - name: Smoke test installed Python 3.9 wheel
         run: >-
