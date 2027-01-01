@@ -3,53 +3,11 @@
 #include <optional>
 
 #include <dal/curve/discount.hpp>
+#include <dal/curve/survival.hpp>
+#include <dal/curve/survivaljacobian.hpp>
 #include <dal/time/datetime.hpp>
 
 namespace Dal {
-    struct CdsSchedule_ {
-        Date_ valuationDate_;
-        Vector_<Date_> premiumDates_;
-        double recovery_ = 0.4;
-        bool accrueOnDefault_ = true;
-        int settlementDays_ = 0;
-    };
-
-    struct HazardPillar_ {
-        Date_ through_;
-        double hazard_;
-    };
-
-    struct CdsQuote_ {
-        Date_ maturity_;
-        double spread_;
-    };
-
-    struct CdsPeriod_ {
-        Date_ end_;
-        double survival_;
-        double defaultProbability_;
-        double scheduledAnnuity_;
-        double accruedAnnuity_;
-        double protectionPv_;
-    };
-
-    struct CdsValue_ {
-        Vector_<CdsPeriod_> periods_;
-        double premiumAnnuity_;
-        double protectionPv_;
-        double fairSpread_;
-        double spreadPv01_;
-        double pv_;
-    };
-
-    CdsValue_ PriceCreditDefaultSwap(const CdsSchedule_& schedule,
-                                    double notional,
-                                    double spread,
-                                    const Vector_<HazardPillar_>& hazards,
-                                    const DiscountCurve_& discount);
-
-    Vector_<HazardPillar_> BootstrapCdsHazards(const CdsSchedule_& schedule, const Vector_<CdsQuote_>& quotes, const DiscountCurve_& discount);
-
     struct CpiMonth_ {
         Date_ month_;
         DateTime_ publication_;
