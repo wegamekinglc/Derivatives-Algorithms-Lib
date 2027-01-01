@@ -1894,7 +1894,7 @@ void init_bindings_xvaworkflows(py::module_& m) {
     m.def("EvaluateGsrPortfolioCirWwrXva", &PyEvaluateGsrPortfolioCirWwrXva, "model"_a, "trades"_a, "config"_a,
           "counterparty_cir"_a = py::none(), "own_cir"_a = py::none());
     m.def("EvaluateCorrelatedBilateralXva", &PyEvaluateCorrelatedBilateralXva, "model"_a, "trades"_a, "config"_a,
-          "common_shock_fraction"_a = 0.0, "convention"_a = "Proportional");
+          py::arg("common_shock_fraction") = 0.0, py::arg("convention") = "Proportional");
     m.def("EvaluateReplacementCloseoutXva", &PyEvaluateReplacementCloseoutXva, "model"_a, "trades"_a, "config"_a,
-          "replacement_closeout"_a = true);
+          py::arg("replacement_closeout") = true);
 }
