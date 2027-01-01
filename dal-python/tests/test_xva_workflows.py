@@ -492,3 +492,79 @@ def test_phase7_cross_asset_script_amc_and_advanced_credit():
         cfg,
     )
     assert sc_res["script_diagnostics"][0]["t0_pv"] > 5.0
+
+
+def test_phase8_simm_capital_collateral_and_serialization():
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+    y3 = today.AddDays(1095)
+    curve = dal.GSRCurveData_New("curve_p8", today, "EUR", [today, y1, y2, y3], [0.0, -0.02, -0.04, -0.06], [], dal.DoubleMatrix_(0, 0))
+    vol = dal.GSRVolData_New("vol_p8", [today], [0.01], [today], [1.0])
+    gsr = dal.GSRModelData_New("gsr_p8", curve, vol)
+
+    builder = dal.XvaPortfolioBuilder_()
+    builder.add_vanilla_swap("SW1", "NS1", today, 3, 365, 5.0e6, math.expm1(0.02) - 0.003, True)
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2, y3],
+        "n_paths": 256,
+        "chunk_size": 256,
+        "rsg": "mrg32",
+        "seed": 88,
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+    }
+
+    static_im = dal.ComputeStaticSimmIm([{"risk_class": "IR", "bucket": "EUR", "tenor_years": 5.0, "amount": 10000.0}])
+    assert static_im["total_im"] > 0.0
+
+    mva_res = dal.EvaluateDynamicSimmMva(gsr, builder, cfg, {"im_funding_spread": 0.008}, True)
+    assert mva_res["mva"] < 0.0 and mva_res["t0_im"] > 0.0
+    assert mva_res["aad_diagnostics"]["used_compiled_jit"] is True
+
+    sa = dal.ComputeSaCcrEad(
+        [{"trade_id": "T1", "netting_set_id": "NS1", "asset_class": "IR", "hedging_set": "EUR", "adjusted_notional": 1.0e7, "supervisory_delta": 1.0, "start_years": 0.0, "end_years": 5.0, "current_mtm": 50000.0}]
+    )
+    assert sa["ead"] > 0.0
+
+    ba = dal.ComputeBaCvaCapital([{"counterparty_id": "CP1", "risk_weight": 0.05, "ead": sa["ead"], "effective_maturity_years": 5.0}])
+    assert ba["k_reduced"] > 0.0
+
+    rec = dal.EvaluateRegulatoryKvaAndRecursiveXva(gsr, builder, cfg, {"capital_funding_offset_fraction": 1.0})
+    assert rec["converged"] is True and rec["funding_capital_relief"] > 0.0
+
+    ctd = dal.SelectCheapestToDeliverCollateral(
+        [
+            {"asset_id": "EUR_CASH", "currency": "EUR", "asset_haircut": 0.0, "fx_mismatch_haircut": 0.0, "carry_spread": 0.002},
+            {"asset_id": "USD_CASH", "currency": "USD", "asset_haircut": 0.0, "fx_mismatch_haircut": 0.08, "carry_spread": 0.0005},
+        ],
+        today,
+    )
+    assert ctd["posted_asset_id"] == "USD_CASH"
+
+    adv = dal.EvaluateAdvancedCollateralXva(
+        gsr,
+        builder,
+        cfg,
+        {
+            "netting_set_id": "NS1",
+            "threshold": 5000.0,
+            "mta": 1000.0,
+            "mpor_days": 14,
+            "eligible_assets": [{"asset_id": "BOND", "currency": "USD", "asset_haircut": 0.05, "fx_mismatch_haircut": 0.08, "carry_spread": 0.003}],
+            "received_im": [50000.0] * 4,
+            "posted_im": [50000.0] * 4,
+            "dispute_policy": {"enabled": True, "dispute_threshold_amount": 1000.0, "dispute_lag_days": 60, "undisputed_delivery_fraction": 0.5},
+        },
+    )
+    assert adv["cva_im_benefit"] > 0.0 and adv["cva_haircut_cost"] > 0.0
+
+    snap = dal.BuildGsrNettingSetSnapshot(gsr, builder, cfg)
+    raw64 = dal.SerializeNettingSetSnapshot(snap, False)
+    raw32 = dal.SerializeNettingSetSnapshot(snap, True)
+    assert len(raw32) < len(raw64)
+    snap2 = dal.DeserializeNettingSetSnapshot(raw64, gsr, cfg, True)
+    inc1 = dal.EvaluateFastIncrementalFromSnapshot(snap, builder)
+    inc2 = dal.EvaluateFastIncrementalFromSnapshot(snap2, builder)
+    assert math.isclose(inc1["incremental_cva"], inc2["incremental_cva"], rel_tol=1e-10, abs_tol=1e-10)

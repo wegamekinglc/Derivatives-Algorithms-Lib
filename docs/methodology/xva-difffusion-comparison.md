@@ -1,6 +1,6 @@
 # DAL vs DiffFusion.jl: xVA Numerical Accuracy and Performance Comparison
 
-This benchmark note reports an eight-suite head-to-head comparison between DAL's
+This benchmark note reports a ten-suite head-to-head comparison between DAL's
 native C++17 xVA engine (`dal-cpp/dal/risk/xva/`, `dal-cpp/dal/curve/survival*`,
 and `dal-cpp/dal/model/gsrslvenhanced.*`) and
 [DiffFusion.jl](https://github.com/frame-consulting/DiffFusion.jl) (`v0.10`,
@@ -38,6 +38,8 @@ bit-exact parity against the `AADET` fallback.
 | 6 | Enhanced GSR-SLV calibration (B1 opposing skews, B2 quartic wings) | B1 RMSE `7.25 / 6.14 bp` vs QG `10.06 / 8.26 bp`; B2 RMSE `1.12 / 1.64 bp` vs QG `5.40 / 2.62 bp` | **`627 ms`** (B1) / **`306 ms`** (B2) | `132 ms` / **`88.5 ms`** (B1), `69.4 ms` / **`54.2 ms`** (B2) | `93,560 ms` (B1 cold) / `43,100 ms` (B2 warm) | **`141×–149×`** (1T) / **`795×–1,057×`** (32T) |
 | 7 | Large-scale 200 swaps × 5 CSAs × 101 obs (16,384p passive/CSA + 4,096p L2 AAD) | Passive CVA `21,964` vs `21,700 EUR` (`4k`: `21,952` vs `21,947 EUR`, `0.023%`); DAL `45.75 MB` RSS vs DF `5,186 MB` (`113×` less RAM) | **`1,684 ms`** pass / **`1,716 ms`** CSA / **`65.1 ms`** AAD (`segs=1`) | `480 ms` / **`390 ms`** pass, `477 ms` / **`338 ms`** CSA, `17.1 ms` / **`10.8 ms`** AAD | `22,359 ms` pass / `20,655 ms` CSA / `225,415 ms` FD15 (`20,608 ms` 8T) | **`12–13×`** exp (1T) / **`57–61×`** (32T); **`3,460×`** (1T) / **`20,950×`** (32T) risk |
 | 8 | Phase 6 full-scope JIT AAD (CSA+FVA, Multi-Ccy, 2nd-order Cross-Gamma, 200-swap CSA AAD, Snapshot Incremental, Aumann–Shapley) | Central-FD parity `< 1e-4` across 1st- and 2nd-order JIT AAD; bit-exact snapshot incremental; `0.0` Aumann–Shapley efficiency residual; `394 MB` 1T RSS vs DF `2,513 MB` (`6.4×` less RAM) | **`17.1 ms`** CSA+FVA / **`15.3 ms`** Cross-Gamma / **`23.6 ms`** Multi-Ccy / **`101.8 ms`** Snap Inc | `5.5 ms` / **`3.6 ms`** CSA+FVA, `3.9 ms` / **`4.4 ms`** Cross-Gamma, `6.1 ms` / **`3.8 ms`** Multi-Ccy, **`47.0 ms`** / `51.4 ms` Snap Inc | `7,125 ms` CSA FD15 / `9,529 ms` Cross-Gamma FD / `197.3 ms` Multi-Ccy FD21 / `300.5 ms` cached inc (1 NS) | **`418×–621×`** (1T) / **`1,963×–2,151×`** (32T) CSA & Cross-Gamma; **`8.4× / 52×`** Multi-Ccy; **`3.0× / 6.4×`** (8T) Snapshot Inc |
+| 9 | Phase 7 GSR-SLV smile, Stochastic Basis, Cross-Asset Hybrid (11 products), Script-AMC, and CIR++ WWR JIT AAD | `< 1e-6` CIR++ survival calibration; `< 1e-9` JIT vs tape parity; 7-factor cross-asset with Dupire LV & JY Inflation | **`115.4 ms`** SLV2F / **`303.9 ms`** Basis / **`485.0 ms`** Cross / **`30.6 ms`** CIR JIT | `23.5` / **`13.8 ms`** SLV2F, `67.1` / **`37.0 ms`** Basis, `103.0` / **`54.6 ms`** Cross | `1,576 ms` QG2F / `2,842 ms` Cross / `1,702 ms` CIR FD7 | **`13.7× / 114×`** SLV2F; **`5.9× / 52×`** Cross; **`55.6×`** CIR AAD |
+| 10 | Phase 8 Dynamic ISDA SIMM v2.6 MVA + JIT AAD, Basel III Capital & Recursive Solver, Advanced Collateral, and Binary Snapshot Persistence | Exact 12-tenor SIMM v2.6 + JIT AAD (`< 1e-9` tape parity); Picard convergence `< 1e-8`; `2.00×` F32 snapshot compression with FNV-1a-64 checksum + model digest verification; `1,034 MB` 1T RSS vs DF `2,472 MB` (`2.4×` less RAM) | **`81.6 ms`** SIMM MVA / **`0.31 ms`** MVA JIT / **`0.04 ms`** Reg+Picard / **`4.91 ms`** AdvCSA / **`102/140 ms`** F32 Ser/Deser | `18.5` / **`11.2 ms`** SIMM MVA, `103/142` / **`100/138 ms`** F32 Ser/Deser | `740.4 ms` scalar bump proxy; `66.3/392.7 ms` unverified F64 Julia `Serialization` (`328.3 MB`) | **`9.1×` (1T) / `66.4×` (32T)** SIMM MVA; **`1.5×–2.8×`** faster verified snapshot reload |
 
 ---
 
@@ -228,6 +230,22 @@ single P-core (`1T`), `8T`, and `32T`, compared directly against `DiffFusion.jl`
 | CIR++ WWR Credit Risk (all 7 params: `y0, kappa, theta, xi, rho_mkt0, recovery, hazard`, 4,096p × 21 obs) | **`30.61 ms`** (`jit=1`) | `33.71 ms` / `35.07 ms` | `1,702.33 ms` *(7-param central FD)* | **`55.6×` faster (1T)**; **`0.68×` primal** on compiled AVX2 SIMD JIT AAD (`< 1e-9` tape parity) |
 | Peak Process RSS | **`396.8 MB`** *(all 9 suites + 200-swap snapshot)* | `598.2 MB` / `1,306 MB` | `837.7 MB` *(Suite 9 alone)* | **`2.1×` lower peak RAM (1T)** across the full Phases 1–7 benchmark suite |
 
+## Suite 10: Phase 8 Dynamic ISDA SIMM v2.6 MVA, Basel III Capital & Recursive Solver, Advanced Collateral, and Binary Snapshot Persistence
+
+Measured from three zero-contention calibrated runs (`xva_perf`, medians
+reported) on pinned single P-core (`1T`), `8T`, and `32T`, compared directly
+against `DiffFusion.jl` (`v0.10`, pinned `1T`, `--gcthreads=1`):
+
+| Workload | DAL (1T Pinned) | DAL (8T / 32T Wall) | DiffFusion.jl (1T Pinned) | Speedup & Capability Notes |
+|---|---:|---:|---:|---|
+| Dynamic ISDA SIMM v2.6 MVA (10 swaps × 21 obs × 16,384p: DAL deduplicated 12-tenor `AnalyticForwardDelta` vs DF 1bp bump-and-revalue scalar SIMM proxy) | **`81.64 ms`** | **`18.49 ms`** / **`11.15 ms`** | `740.43 ms` (`740.47 ms`) | **`9.07×` (1T) / `40.0×` (8T) / `66.4×` (32T)**; full 12-tenor SIMM v2.6 correlation + concentration (`t0_im=216.71`, `mva=-3.04 EUR`) |
+| Dynamic SIMM MVA Risk (`ComputeDynamicSimmMvaRisk`: IM funding spread + bilateral hazard + `riskWeightScale_`, Compiled AVX2 SIMD JIT AAD) | **`0.31 ms`** (`jit=1`) | `0.38 ms` / `0.36 ms` | Not supported natively | Bit-exact `< 1e-9` parity vs `AADET` tape and `< 1e-4` vs central FD |
+| Basel III Capital (SA-CCR + IMM IRB + BA-CVA) & Coupled Recursive FVA/KVA/MVA Picard Solver (`34` damped iterations to `< 1e-8`) | **`0.04 ms`** | `0.05 ms` / `0.05 ms` | Not supported natively | `sa_ccr_ead=30,967.89`, `kva=-648.72`, capital funding relief `+94.98 EUR` (`phi_K=1.0`) |
+| Advanced Collateralized xVA (Multi-Ccy CTD Basket + Non-Cash/FX Haircuts + Segregated IM vs Rehypothecable VM + Margin Dispute Lag, 16,384p × 21 obs) | **`4.91 ms`** | `6.30 ms` / `5.89 ms` | Not supported *(single-ccy cash VM only)* | Exact cash-only CSA parity (`< 1e-10`); decomposed `cva_im_benefit=+7.03`, `cva_haircut_cost=+27.47 EUR` |
+| Enterprise Snapshot Serialization (`200 swaps × 5 CSAs × 101 obs × 16,384p`, `Float64Lossless` `328.43 MB`, 4-lane FNV-1a-64 + model digest) | **`257.83 ms`** ser / **`258.74 ms`** deser | `199.07` / `224.37 ms` (8T), **`177.04`** / `236.02 ms` (32T) | `66.25 ms` ser / `392.70 ms` deser *(Julia `Serialization`, `328.25 MB`, unverified)* | **`1.52×` faster verified reload (1T)** (`1.27–1.86 GB/s`) with cryptographic-grade checksum & model digest verification |
+| Enterprise Snapshot Serialization (`Float32Compact` `164.24 MB`, exact `2.00×` size reduction + reload-to-incremental `inc32_cva=-83.21 EUR`) | **`102.07 ms`** ser / **`139.64 ms`** deser | `102.66` / `141.67 ms` (8T), **`100.15`** / **`138.29 ms`** (32T) | No compact precision mode | **`2.81×` faster verified reload vs DF F64** at **`2.00×` smaller payload** (`1.61 GB/s` write, `1.18 GB/s` read) |
+| Peak Process RSS | **`1,034.4 MB`** *(all 10 suites + 2× 328 MB snapshot serialization)* | `1,241 MB` / `1,859 MB` | `2,471.9 MB` *(Suite 10 alone)* | **`2.39×` lower peak RAM (1T)** across the full Phases 1–8 benchmark suite |
+
 ## Reproducibility
 
 Built-in regression and benchmark entry points in this repository cover all
@@ -239,11 +257,13 @@ verified capabilities:
   `./build/Release-linux/dal-cpp/benchmarks/xva_perf/xva_perf`
 - 200-entry HJM–GSR covariance parity and 30 European swaption / delayed caplet
   reference checks: `dal_cpp_tests --gtest_filter="GsrHjmParityTest.*"`
-- Phases 1–7 xVA, CSA, Layer-1/Layer-2 compiled SIMD JIT AAD (including
+- Phases 1–8 xVA, CSA, Layer-1/Layer-2 compiled SIMD JIT AAD (including
   segmented CSA, Multi-Ccy, Bermudan, FVA/ColVA, WWR, CIR++ WWR), 2nd-order
   Cross-Gamma, Snapshot incremental, Aumann–Shapley allocation, GSR-SLV/Basis,
-  Cross-Asset Hybrid/Nonlinear, Script-AMC, Correlated Bilateral, and
-  Replacement Closeout tests:
+  Cross-Asset Hybrid/Nonlinear, Script-AMC, Correlated Bilateral, Replacement
+  Closeout, Dynamic ISDA SIMM v2.6 MVA + JIT AAD, Basel III SA-CCR / IMM /
+  BA-CVA / SA-CVA & Coupled Recursive FVA/KVA/MVA, Advanced CTD/Haircut/IM/
+  Dispute Collateral, and Binary Snapshot Persistence tests:
   `dal_cpp_tests --gtest_filter="Survival*:Xva*:GsrSlvEnhancedTest.*"`,
   `dal_public_tests --gtest_filter="*Xva*"`, and
   `dal_excel_portable_tests --gtest_filter="*Xva*"`
