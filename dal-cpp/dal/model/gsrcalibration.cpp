@@ -1,6 +1,7 @@
 #include <dal/platform/platform.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <numeric>
 #include <optional>
@@ -272,16 +273,17 @@ namespace Dal {
             }
 
             bool TryResiduals(const Vector_<>& x, Vector_<>* out) const {
-                if (!PositiveParameters(x))
-                    return false;
                 return kernel_.lanes_ == 8 ? EvalForwardTyped<AAD::Jit::Pack512_>(x, out) : EvalForwardTyped<AAD::Jit::Pack_>(x, out);
             }
 
             bool TryJacobian(const Vector_<>& x, Matrix_<>* jac) const {
-                if (!PositiveParameters(x))
-                    return false;
                 return kernel_.lanes_ == 8 ? EvalJacobianTyped<AAD::Jit::Pack512_>(x, jac) : EvalJacobianTyped<AAD::Jit::Pack_>(x, jac);
             }
+        };
+
+        struct EvaluationCounts_ {
+            int lastJacobian_ = 0;
+            std::atomic<int> residualReprices_{0};
         };
 
         class Problem_ {
@@ -293,6 +295,9 @@ namespace Dal {
             Vector_<> guess_;
             Vector_<std::pair<int, int>> smoothPairs_;
             std::optional<CompiledGsrBlackKernel_> compiled_;
+            EvaluationCounts_* counts_;
+
+            [[nodiscard]] bool CanRunJit(const Vector_<>& x) const { return compiled_ && PositiveParameters(x); }
 
             void AppendPenaltyResiduals(const Vector_<>& x, Vector_<>* result) const {
                 if (settings_.priorWeight_ > 0.0) {
@@ -366,8 +371,9 @@ namespace Dal {
             Problem_(const MultiFactorGSRModelData_& initial,
                      const Vector_<CalibrationQuote_>& quotes,
                      const Vector_<GSRCalibrationParameter_>& parameters,
-                     const GSRCalibrationSettings_& settings)
-                : initial_(initial), quotes_(quotes), parameters_(parameters), settings_(settings) {
+                     const GSRCalibrationSettings_& settings,
+                     EvaluationCounts_* counts)
+                : initial_(initial), quotes_(quotes), parameters_(parameters), settings_(settings), counts_(counts) {
                 REQUIRE(!parameters.empty(), "InvalidGSRCalibration: selected parameters must be nonempty");
                 options_.reserve(quotes.size());
                 for (const auto& quote : quotes)
@@ -408,32 +414,39 @@ namespace Dal {
                     initial_.name_, initial_.curve_, Handle_<MultiFactorGSRVolData_>(new MultiFactorGSRVolData_(initial_.vol_->name_, vol))));
             }
 
+            // Fit counts one basket per residual. Parallel bumps can each require a second basket.
             [[nodiscard]] Vector_<> Residuals(const Vector_<>& x) const {
                 Vector_<> result;
-                if (compiled_ && compiled_->TryResiduals(x, &result)) {
-                    AppendPenaltyResiduals(x, &result);
-                    return result;
+                const bool useJit = CanRunJit(x);
+                if (!useJit || !compiled_->TryResiduals(x, &result)) {
+                    if (useJit)
+                        counts_->residualReprices_.fetch_add(1, std::memory_order_relaxed);
+                    const auto model = Model(x);
+                    auto pricing = settings_.pricing_;
+                    pricing.estimateError_ = false;
+                    const auto prices = GSRInternal::PriceEuropeanOptions(*model, options_, pricing);
+                    result.Resize(quotes_.size());
+                    for (size_t i = 0; i < quotes_.size(); ++i)
+                        result[i] = (prices[i].price_ - quotes_[i].price_) / quotes_[i].priceScale_;
                 }
-                const auto model = Model(x);
-                auto pricing = settings_.pricing_;
-                pricing.estimateError_ = false;
-                const auto prices = GSRInternal::PriceEuropeanOptions(*model, options_, pricing);
-                for (size_t i = 0; i < quotes_.size(); ++i)
-                    result.push_back((prices[i].price_ - quotes_[i].price_) / quotes_[i].priceScale_);
                 AppendPenaltyResiduals(x, &result);
                 return result;
             }
 
-            int JacobianEvaluations(size_t columns) const { return compiled_ ? 1 : 2 * static_cast<int>(columns); }
+            [[nodiscard]] int JacobianEvaluations(size_t) const { return counts_->lastJacobian_; }
 
+            // Fit queries the cost after each Jacobian, including any forward discarded before differencing.
             [[nodiscard]] Matrix_<> Jacobian(const Vector_<>& x, size_t rows) const {
-                if (compiled_) {
+                const bool useJit = CanRunJit(x);
+                counts_->lastJacobian_ = useJit ? 1 : 0;
+                if (useJit) {
                     Matrix_<> jac(rows, x.size(), 0.0);
                     if (compiled_->TryJacobian(x, &jac)) {
                         FillPenaltyJacobian(rows, &jac);
                         return jac;
                     }
                 }
+                counts_->lastJacobian_ += 2 * static_cast<int>(x.size());
                 return ParallelDifferenceJacobian(x, rows);
             }
         };
@@ -446,7 +459,8 @@ namespace Dal {
                                                  const GSRCalibrationSettings_& settings) {
         ValidateSettings(settings);
         ValidateQuotes(quotes);
-        const Problem_ problem(initial, quotes, parameters, settings);
+        EvaluationCounts_ counts;
+        const Problem_ problem(initial, quotes, parameters, settings, &counts);
         GSRCalibrationResult_ result;
         auto x = problem.Guess();
         Fit(problem, {settings.maxIterations_, settings.gradientTolerance_, settings.stepTolerance_}, &x, &result);
@@ -472,7 +486,7 @@ namespace Dal {
             result.numericalValidationPassed_ = result.numericalValidationPassed_ && error <= settings.numericalErrorFraction_ * quote.priceScale_;
         }
         const auto jacobian = problem.Jacobian(x, quotes.size());
-        result.evaluations_ += 2 * static_cast<int>(x.size());
+        result.evaluations_ += counts.lastJacobian_ + counts.residualReprices_.load(std::memory_order_relaxed);
         RankDiagnostics(jacobian, &result);
         result.quoteJacobian_ = jacobian;
         for (int row = 0; row < jacobian.Rows(); ++row)
