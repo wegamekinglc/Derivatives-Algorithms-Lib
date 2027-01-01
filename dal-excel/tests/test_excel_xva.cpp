@@ -87,6 +87,26 @@ TEST(ExcelXvaTest, TestPortfolioSnapshotIncrementalMarketRiskSecondOrderAndAlloc
     XVA_Allocation_Get(allocRes, "baselineCollateralCva", &baseColl);
     ASSERT_EQ(allocVals.Rows(), 2);
     ASSERT_NEAR(Cell::ToDouble(allocVals(0, 0)) + Cell::ToDouble(allocVals(1, 0)) + Cell::ToDouble(baseColl(0, 0)), totalCva, 1e-8);
+
+    Matrix_<Cell_> cirParams(2, 2);
+    cirParams(0, 0) = Cell_("rhoMkt0");
+    cirParams(0, 1) = Cell_(0.5);
+    cirParams(1, 0) = Cell_("xi");
+    cirParams(1, 1) = Cell_(0.08);
+    Handle_<StorableXvaPortfolioResult_> cirRes;
+    XVA_EvaluateCirWwrPortfolio(model, bothTrades, obsDates, cirParams, settings, &cirRes);
+    Matrix_<Cell_> cirCva;
+    XVA_Result_Get(cirRes, "totalCva", &cirCva);
+    ASSERT_TRUE(std::isfinite(Cell::ToDouble(cirCva(0, 0))));
+
+    Matrix_<Cell_> corrTbl, replTbl;
+    XVA_EvaluateCorrelatedBilateral(model, bothTrades, obsDates, 0.4, "", settings, &corrTbl);
+    ASSERT_EQ(corrTbl.Rows(), 5);
+    ASSERT_LT(Cell::ToDouble(corrTbl(0, 1)), 0.0);
+
+    XVA_EvaluateReplacementCloseout(model, bothTrades, obsDates, "", settings, &replTbl);
+    ASSERT_EQ(replTbl.Rows(), 6);
+    ASSERT_TRUE(std::isfinite(Cell::ToDouble(replTbl(2, 1))));
 }
 
 TEST(ExcelXvaTest, TestGsrSlvEnhancedPricing) {

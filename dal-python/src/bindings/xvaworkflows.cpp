@@ -682,7 +682,8 @@ namespace {
             ReadOptDoubleVec(row, "xccy_basis_log_df", &fc.xccyBasisLogDf_);
             m.foreignCurrencies_.push_back(std::move(fc));
         }
-        m.jointCorrelation_ = py::cast<Matrix_<>>(src["joint_correlation"]);
+        if (src.contains("joint_correlation") && !src["joint_correlation"].is_none())
+            m.jointCorrelation_ = py::cast<Matrix_<>>(src["joint_correlation"]);
         return m;
     }
 
@@ -1470,6 +1471,366 @@ namespace {
         m.def("KvaCapitalMode_ExposureProfileProxy", []() { return KvaCapitalMode_(KvaCapitalMode_::Value_::ExposureProfileProxy); });
         m.def("KvaCapitalMode_CustomProfile", []() { return KvaCapitalMode_(KvaCapitalMode_::Value_::CustomProfile); });
     }
+
+    // -------------------- Phase 7 Python Bindings --------------------
+
+    EquityVolModel_ ParsePyEquityVolModel(const std::string& s) {
+        if (s == "BlackScholes" || s == "bs")
+            return EquityVolModel_::BlackScholes;
+        if (s == "DupireLocalVol" || s == "dupire")
+            return EquityVolModel_::DupireLocalVol;
+        if (s == "Cev" || s == "cev")
+            return EquityVolModel_::Cev;
+        THROW("InvalidCrossAssetEquity: unknown vol_model '" + String_(s) + "'");
+    }
+
+    EquityComponentSpec_ ReadPyEquityComponent(const py::dict& d) {
+        EquityComponentSpec_ sp;
+        sp.equityId_ = String_(py::cast<std::string>(d["equity_id"]));
+        sp.currency_ = String_(py::cast<std::string>(d["currency"]));
+        ReadOpt(d, "spot", &sp.spot_);
+        ReadOpt(d, "dividend_yield", &sp.dividendYield_);
+        if (d.contains("vol_model"))
+            sp.volModel_ = ParsePyEquityVolModel(py::cast<std::string>(d["vol_model"]));
+        if (d.contains("vol_knot_dates"))
+            sp.volKnotDates_ = ReadDates(d["vol_knot_dates"]);
+        ReadOptDoubleVec(d, "vol_values", &sp.volValues_);
+        if (d.contains("local_vol_surface") && !d["local_vol_surface"].is_none())
+            sp.localVolSurface_ = Handle_<LocalVolSurfaceData_>(py::cast<std::shared_ptr<LocalVolSurfaceData_>>(d["local_vol_surface"]));
+        ReadOpt(d, "cev_beta", &sp.cevBeta_);
+        ReadOpt(d, "min_local_vol", &sp.minLocalVol_);
+        ReadOpt(d, "max_local_vol", &sp.maxLocalVol_);
+        return sp;
+    }
+
+    InflationComponentSpec_ ReadPyInflationComponent(const py::dict& d) {
+        InflationComponentSpec_ sp;
+        sp.indexId_ = String_(py::cast<std::string>(d["index_id"]));
+        sp.currency_ = String_(py::cast<std::string>(d["currency"]));
+        ReadOpt(d, "initial_index", &sp.initialIndex_);
+        sp.realRatesModel_ = Handle_<ModelData_>(py::cast<std::shared_ptr<ModelData_>>(d["real_rates_model"]));
+        sp.cpiVolKnotDates_ = ReadDates(d["cpi_vol_knot_dates"]);
+        sp.cpiVolValues_ = ReadDoubleVector(d["cpi_vol_values"]);
+        return sp;
+    }
+
+    CrossAssetHybridModel_ ReadPyCrossAssetModel(const py::dict& src) {
+        CrossAssetHybridModel_ m;
+        ReadOptString(src, "name", &m.name_);
+        m.ratesFx_ = ReadMultiCcyModel(py::cast<py::dict>(src["rates_fx"]));
+        if (src.contains("equities"))
+            for (const auto& item : py::cast<py::iterable>(src["equities"]))
+                m.equities_.push_back(ReadPyEquityComponent(py::cast<py::dict>(item)));
+        if (src.contains("inflations"))
+            for (const auto& item : py::cast<py::iterable>(src["inflations"]))
+                m.inflations_.push_back(ReadPyInflationComponent(py::cast<py::dict>(item)));
+        if (src.contains("joint_correlation") && !src["joint_correlation"].is_none())
+            m.jointCorrelation_ = py::cast<Matrix_<>>(src["joint_correlation"]);
+        ReadOpt(src, "max_step_days", &m.maxStepDays_);
+        return m;
+    }
+
+    CapFloorCouponSpec_ ReadPyCapFloor(const py::dict& d) {
+        CapFloorCouponSpec_ c;
+        c.currency_ = String_(py::cast<std::string>(d["currency"]));
+        c.fixingDate_ = py::cast<Date_>(d["fixing_date"]);
+        c.accrualStart_ = py::cast<Date_>(d["accrual_start"]);
+        c.accrualEnd_ = py::cast<Date_>(d["accrual_end"]);
+        c.paymentDate_ = py::cast<Date_>(d["payment_date"]);
+        c.notional_ = py::cast<double>(d["notional"]);
+        c.strike_ = py::cast<double>(d["strike"]);
+        ReadOpt(d, "rate_accrual", &c.rateAccrual_);
+        ReadOpt(d, "pay_accrual", &c.payAccrual_);
+        ReadOpt(d, "is_cap", &c.isCap_);
+        ReadOpt(d, "is_long", &c.isLong_);
+        ReadOptString(d, "projection_tenor", &c.projectionTenor_);
+        ReadOptOptional(d, "historical_fixing", &c.historicalFixing_);
+        return c;
+    }
+
+    EuropeanSwaptionSpec_ ReadPyEuroSwaption(const py::dict& d) {
+        EuropeanSwaptionSpec_ s;
+        s.currency_ = String_(py::cast<std::string>(d["currency"]));
+        s.expiryDate_ = py::cast<Date_>(d["expiry_date"]);
+        s.fixedPayDates_ = ReadDates(d["fixed_pay_dates"]);
+        s.fixedAccruals_ = ReadDoubleVector(d["fixed_accruals"]);
+        s.floatFixDates_ = ReadDates(d["float_fix_dates"]);
+        s.floatStartDates_ = ReadDates(d["float_start_dates"]);
+        s.floatEndDates_ = ReadDates(d["float_end_dates"]);
+        s.floatPayDates_ = ReadDates(d["float_pay_dates"]);
+        s.floatAccruals_ = ReadDoubleVector(d["float_accruals"]);
+        s.notional_ = py::cast<double>(d["notional"]);
+        s.strike_ = py::cast<double>(d["strike"]);
+        ReadOpt(d, "is_payer", &s.isPayer_);
+        ReadOpt(d, "is_long", &s.isLong_);
+        ReadOpt(d, "physical_settlement", &s.physicalSettlement_);
+        ReadOptString(d, "projection_tenor", &s.projectionTenor_);
+        return s;
+    }
+
+    InflationSwapSpec_ ReadPyInflationSwap(const py::dict& d) {
+        InflationSwapSpec_ s;
+        s.indexId_ = String_(py::cast<std::string>(d["index_id"]));
+        ReadOpt(d, "is_year_on_year", &s.isYearOnYear_);
+        s.notional_ = py::cast<double>(d["notional"]);
+        s.fixedRate_ = py::cast<double>(d["fixed_rate"]);
+        ReadOpt(d, "base_index", &s.baseIndex_);
+        ReadOpt(d, "zcis_tenor_years", &s.zcisTenorYears_);
+        if (d.contains("maturity_date"))
+            s.maturityDate_ = py::cast<Date_>(d["maturity_date"]);
+        if (d.contains("period_start_dates"))
+            s.periodStartDates_ = ReadDates(d["period_start_dates"]);
+        if (d.contains("period_end_dates"))
+            s.periodEndDates_ = ReadDates(d["period_end_dates"]);
+        if (d.contains("period_pay_dates"))
+            s.periodPayDates_ = ReadDates(d["period_pay_dates"]);
+        ReadOptDoubleVec(d, "period_accruals", &s.periodAccruals_);
+        ReadOpt(d, "receive_inflation", &s.receiveInflation_);
+        return s;
+    }
+
+    FxOptionSpec_ ReadPyFxOption(const py::dict& d) {
+        FxOptionSpec_ o;
+        o.foreignCurrency_ = String_(py::cast<std::string>(d["foreign_currency"]));
+        o.expiryDate_ = py::cast<Date_>(d["expiry_date"]);
+        o.paymentDate_ = py::cast<Date_>(d["payment_date"]);
+        o.foreignNotional_ = py::cast<double>(d["foreign_notional"]);
+        o.strike_ = py::cast<double>(d["strike"]);
+        ReadOpt(d, "is_call", &o.isCall_);
+        ReadOpt(d, "is_long", &o.isLong_);
+        return o;
+    }
+
+    EquityOptionSpec_ ReadPyEquityOption(const py::dict& d) {
+        EquityOptionSpec_ o;
+        o.equityId_ = String_(py::cast<std::string>(d["equity_id"]));
+        o.expiryDate_ = py::cast<Date_>(d["expiry_date"]);
+        o.paymentDate_ = py::cast<Date_>(d["payment_date"]);
+        o.notionalUnits_ = py::cast<double>(d["notional_units"]);
+        o.strike_ = py::cast<double>(d["strike"]);
+        ReadOpt(d, "is_call", &o.isCall_);
+        ReadOpt(d, "is_long", &o.isLong_);
+        return o;
+    }
+
+    CdsTradeSpec_ ReadPyCdsTrade(const py::dict& d, const Date_& valDate) {
+        CdsTradeSpec_ c{String_(py::cast<std::string>(d["currency"])),
+                        ReadSurvivalCurve(valDate, py::cast<py::dict>(d["reference_survival"])),
+                        0.4,
+                        py::cast<double>(d["notional"]),
+                        py::cast<double>(d["running_spread"]),
+                        ReadDates(d["fee_start_dates"]),
+                        ReadDates(d["fee_end_dates"]),
+                        ReadDoubleVector(d["fee_accruals"]),
+                        true,
+                        true};
+        ReadOpt(d, "reference_recovery", &c.referenceRecovery_);
+        ReadOpt(d, "is_protection_buyer", &c.isProtectionBuyer_);
+        ReadOpt(d, "weight_by_reference_survival", &c.weightByReferenceSurvival_);
+        return c;
+    }
+
+    void ReadPyCrossTradeOptions(const py::dict& src, const Date_& valDate, CrossAssetXvaTrade_* tr) {
+        AppendDictList(src, "cap_floor_coupons", ReadPyCapFloor, &tr->capFloorCoupons_);
+        AppendDictList(src, "european_swaptions", ReadPyEuroSwaption, &tr->europeanSwaptions_);
+        AppendDictList(src, "fx_options", ReadPyFxOption, &tr->fxOptions_);
+        AppendDictList(src, "equity_options", ReadPyEquityOption, &tr->equityOptions_);
+        AppendDictList(src, "inflation_swaps", ReadPyInflationSwap, &tr->inflationSwaps_);
+        AppendDictList(src, "cds_trades", [&](const py::dict& d) { return ReadPyCdsTrade(d, valDate); }, &tr->cdsTrades_);
+    }
+
+    CrossAssetXvaTrade_ ReadPyCrossTrade(const py::dict& src, const Date_& valDate) {
+        CrossAssetXvaTrade_ tr;
+        tr.tradeId_ = String_(py::cast<std::string>(src["trade_id"]));
+        tr.nettingSetId_ = String_(py::cast<std::string>(src["netting_set_id"]));
+        if (src.contains("currency_legs"))
+            for (const auto& item : py::cast<py::iterable>(src["currency_legs"]))
+                tr.currencyLegs_.push_back(ReadCcyLegPair(py::cast<py::dict>(item)));
+        if (src.contains("fx_forwards"))
+            for (const auto& item : py::cast<py::iterable>(src["fx_forwards"]))
+                tr.fxForwards_.push_back(ReadFxForwardSpec(py::cast<py::dict>(item)));
+        if (src.contains("equity_forwards"))
+            for (const auto& item : py::cast<py::iterable>(src["equity_forwards"])) {
+                const auto d = py::cast<py::dict>(item);
+                tr.equityForwards_.push_back({String_(py::cast<std::string>(d["equity_id"])), py::cast<Date_>(d["maturity_date"]),
+                                              py::cast<double>(d["notional_units"]), py::cast<double>(d["strike"])});
+            }
+        ReadPyCrossTradeOptions(src, valDate, &tr);
+        return tr;
+    }
+
+    ScriptExoticSpec_ ReadPyScriptSpec(const py::dict& d) {
+        ScriptExoticSpec_ sp;
+        sp.tradeId_ = String_(py::cast<std::string>(d["trade_id"]));
+        sp.nettingSetId_ = String_(py::cast<std::string>(d["netting_set_id"]));
+        sp.product_ = Handle_<Script::ScriptProductData_>(py::cast<std::shared_ptr<Script::ScriptProductData_>>(d["product"]));
+        if (d.contains("state_variable_features"))
+            for (const auto& s : py::cast<py::iterable>(d["state_variable_features"]))
+                sp.stateVariableFeatures_.push_back(String_(py::cast<std::string>(s)));
+        ReadOpt(d, "is_long", &sp.isLong_);
+        ReadOpt(d, "basis_degree", &sp.basisDegree_);
+        ReadOpt(d, "training_paths", &sp.trainingPaths_);
+        ReadOpt(d, "training_seed_offset", &sp.trainingSeedOffset_);
+        ReadOptString(d, "training_rsg", &sp.trainingRsg_);
+        return sp;
+    }
+
+    py::dict ScriptDiagDict(const ScriptAmcDiagnostics_& d) {
+        py::dict out;
+        out["trade_id"] = std::string(d.tradeId_.c_str());
+        out["t0_pv"] = d.t0Pv_;
+        out["t0_pv_std_error"] = d.t0PvStdError_;
+        out["training_paths"] = d.trainingPaths_;
+        out["pricing_paths"] = d.pricingPaths_;
+        const auto sObs = static_cast<py::ssize_t>(d.observationDates_.size());
+        out["mean_predicted_mtm"] = XvaBuffer_(d.meanPredictedMtm_, {sObs});
+        out["mean_realized_mtm"] = XvaBuffer_(d.meanRealizedMtm_, {sObs});
+        out["out_of_sample_rmse"] = XvaBuffer_(d.outOfSampleRmse_, {sObs});
+        return out;
+    }
+
+    CirPlusPlusCreditSpec_ ReadPyCirSpec(const Date_& valDate, const py::dict& d) {
+        CirPlusPlusCreditSpec_ sp;
+        sp.targetSurvival_ = ReadSurvivalCurve(valDate, py::cast<py::dict>(d["target_survival"]));
+        ReadOpt(d, "recovery_rate", &sp.recoveryRate_);
+        ReadOpt(d, "y0", &sp.y0_);
+        ReadOpt(d, "kappa", &sp.kappa_);
+        ReadOpt(d, "theta", &sp.theta_);
+        ReadOpt(d, "xi", &sp.xi_);
+        ReadOptDoubleVec(d, "market_correlations", &sp.marketCorrelations_);
+        ReadOpt(d, "max_step_years", &sp.maxStepYears_);
+        ReadOpt(d, "seed_offset", &sp.seedOffset_);
+        ReadOpt(d, "calibrate_empirical_survival", &sp.calibrateEmpiricalSurvival_);
+        return sp;
+    }
+
+    SimultaneousDefaultConvention_ ParsePySimultaneousRule(const std::string& s) {
+        if (s.empty() || s == "Proportional")
+            return SimultaneousDefaultConvention_::Proportional;
+        if (s == "CounterpartyFirst")
+            return SimultaneousDefaultConvention_::CounterpartyFirst;
+        if (s == "OwnFirst")
+            return SimultaneousDefaultConvention_::OwnFirst;
+        if (s == "NoCloseoutLoss")
+            return SimultaneousDefaultConvention_::NoCloseoutLoss;
+        THROW("InvalidCorrelatedBilateral: unknown convention '" + String_(s) + "'");
+    }
+
+    py::dict PyEvaluateCrossAssetPortfolioXva(const py::dict& crossModel, const py::iterable& trades, const py::dict& config) {
+        const auto cfg = ReadConfig(config);
+        const auto mdl = ReadPyCrossAssetModel(crossModel);
+        Vector_<CrossAssetXvaTrade_> trList;
+        for (const auto& item : trades)
+            trList.push_back(ReadPyCrossTrade(py::cast<py::dict>(item), cfg.clockGrid_.valuationDate_));
+        PortfolioXvaResult_ res;
+        CrossAssetDiagnostics_ diag;
+        {
+            py::gil_scoped_release release;
+            res = EvaluateCrossAssetPortfolioXva(mdl, trList, cfg, &diag);
+        }
+        py::dict out = ResultDict(res);
+        py::dict dOut;
+        dOut["max_fx_martingale_error"] = XvaBuffer_(diag.maxFxMartingaleError_, {static_cast<py::ssize_t>(diag.maxFxMartingaleError_.size())});
+        dOut["max_equity_martingale_error"] =
+            XvaBuffer_(diag.maxEquityMartingaleError_, {static_cast<py::ssize_t>(diag.maxEquityMartingaleError_.size())});
+        dOut["max_cpi_martingale_error"] = XvaBuffer_(diag.maxCpiMartingaleError_, {static_cast<py::ssize_t>(diag.maxCpiMartingaleError_.size())});
+        out["cross_asset_diagnostics"] = std::move(dOut);
+        return out;
+    }
+
+    py::dict PyEvaluatePortfolioWithScriptExoticsXva(const std::shared_ptr<ModelData_>& model, const py::iterable& scripts, const py::dict& config) {
+        const auto cfg = ReadConfig(config);
+        Vector_<ScriptExoticSpec_> spList;
+        for (const auto& item : scripts)
+            spList.push_back(ReadPyScriptSpec(py::cast<py::dict>(item)));
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        PortfolioWithScriptExoticsResult_ res;
+        {
+            py::gil_scoped_release release;
+            res = EvaluatePortfolioWithScriptExoticsXva(handle, spList, cfg);
+        }
+        py::list diags;
+        for (const auto& d : res.scriptDiagnostics_)
+            diags.append(ScriptDiagDict(d));
+        py::dict out;
+        out["xva"] = ResultDict(res.xva_);
+        out["script_diagnostics"] = std::move(diags);
+        return out;
+    }
+
+    py::dict PyEvaluateGsrPortfolioCirWwrXva(const std::shared_ptr<ModelData_>& model,
+                                             const py::object& trades,
+                                             const py::dict& config,
+                                             const py::object& cptyCir,
+                                             const py::object& ownCir) {
+        const auto trList = ReadTradesFromObj(trades);
+        const auto cfg = ReadConfig(config);
+        std::optional<CirPlusPlusCreditSpec_> cSp, oSp;
+        if (!cptyCir.is_none())
+            cSp = ReadPyCirSpec(cfg.clockGrid_.valuationDate_, py::cast<py::dict>(cptyCir));
+        if (!ownCir.is_none())
+            oSp = ReadPyCirSpec(cfg.clockGrid_.valuationDate_, py::cast<py::dict>(ownCir));
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        PortfolioXvaResult_ res;
+        CirPlusPlusWwrResult_ diag;
+        {
+            py::gil_scoped_release release;
+            res = EvaluateGsrPortfolioCirWwrXva(handle, trList, cfg, cSp, oSp, &diag);
+        }
+        py::dict out = ResultDict(res);
+        out["max_counterparty_survival_error"] = diag.maxCounterpartySurvivalError_;
+        out["max_own_survival_error"] = diag.maxOwnSurvivalError_;
+        return out;
+    }
+
+    py::dict PyEvaluateCorrelatedBilateralXva(const std::shared_ptr<ModelData_>& model,
+                                              const py::object& trades,
+                                              const py::dict& config,
+                                              double commonShockFraction,
+                                              const std::string& convention) {
+        const auto trList = ReadTradesFromObj(trades);
+        auto cfg = ReadConfig(config);
+        cfg.defaultWeightMode_ = DefaultWeightMode_::Value_::BilateralFirstToDefault;
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        CorrelatedBilateralXvaResult_ res;
+        {
+            py::gil_scoped_release release;
+            const auto base = EvaluateGsrPortfolioXva(handle, trList, cfg);
+            res = EvaluateCorrelatedBilateralXva(base, cfg, {0.0, commonShockFraction, ParsePySimultaneousRule(convention)});
+        }
+        py::dict out;
+        out["cva"] = res.cva_;
+        out["dva"] = res.dva_;
+        out["total_bilateral_impact"] = res.totalBilateralImpact_;
+        out["simultaneous_cva_component"] = res.simultaneousCvaComponent_;
+        out["simultaneous_dva_component"] = res.simultaneousDvaComponent_;
+        return out;
+    }
+
+    py::dict PyEvaluateReplacementCloseoutXva(const std::shared_ptr<ModelData_>& model,
+                                              const py::object& trades,
+                                              const py::dict& config,
+                                              bool replacementCloseout) {
+        const auto trList = ReadTradesFromObj(trades);
+        auto cfg = ReadConfig(config);
+        cfg.cubeRetention_ = CubeRetentionPolicy_::Value_::NettingSetOnly;
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        ReplacementCloseoutResult_ res;
+        {
+            py::gil_scoped_release release;
+            const auto base = EvaluateGsrPortfolioXva(handle, trList, cfg);
+            res = EvaluateReplacementCloseoutXva(
+                base, cfg, replacementCloseout ? CloseoutValuationMode_::ReplacementCloseout : CloseoutValuationMode_::RiskFreeCloseout);
+        }
+        py::dict out;
+        out["risk_free_cva"] = res.riskFreeCva_;
+        out["risk_free_dva"] = res.riskFreeDva_;
+        out["replacement_cva"] = res.replacementCva_;
+        out["replacement_dva"] = res.replacementDva_;
+        out["cva_closeout_adjustment"] = res.cvaCloseoutAdjustment_;
+        out["dva_closeout_adjustment"] = res.dvaCloseoutAdjustment_;
+        return out;
+    }
 } // namespace
 
 void init_bindings_xvaworkflows(py::module_& m) {
@@ -1527,4 +1888,13 @@ void init_bindings_xvaworkflows(py::module_& m) {
     m.def("EvaluateGsrPortfolioWithBermudansXva", &PyEvaluateGsrPortfolioWithBermudansXva, "model"_a, "linear_trades"_a, "bermudans"_a, "config"_a);
     m.def("EvaluateMultiCcyPortfolioXva", &PyEvaluateMultiCcyPortfolioXva, "model"_a, "trades"_a, "config"_a);
     m.def("EvaluateFundingAndCapitalXva", &PyEvaluateFundingAndCapitalXva, "credit_result"_a, "credit_config"_a, "fc_config"_a, "base_risk_free_pv"_a = 0.0);
+    m.def("CirAnalyticSurvival", &CirAnalyticSurvival, "y0"_a, "kappa"_a, "theta"_a, "xi"_a, "t"_a);
+    m.def("EvaluateCrossAssetPortfolioXva", &PyEvaluateCrossAssetPortfolioXva, "model"_a, "trades"_a, "config"_a);
+    m.def("EvaluatePortfolioWithScriptExoticsXva", &PyEvaluatePortfolioWithScriptExoticsXva, "model"_a, "scripts"_a, "config"_a);
+    m.def("EvaluateGsrPortfolioCirWwrXva", &PyEvaluateGsrPortfolioCirWwrXva, "model"_a, "trades"_a, "config"_a,
+          "counterparty_cir"_a = py::none(), "own_cir"_a = py::none());
+    m.def("EvaluateCorrelatedBilateralXva", &PyEvaluateCorrelatedBilateralXva, "model"_a, "trades"_a, "config"_a,
+          "common_shock_fraction"_a = 0.0, "convention"_a = "Proportional");
+    m.def("EvaluateReplacementCloseoutXva", &PyEvaluateReplacementCloseoutXva, "model"_a, "trades"_a, "config"_a,
+          "replacement_closeout"_a = true);
 }

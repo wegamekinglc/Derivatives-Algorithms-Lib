@@ -5,16 +5,24 @@
 
 #include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/survival.hpp>
+#include <dal/model/blackscholes.hpp>
 #include <dal/model/gsrmultidata.hpp>
+#include <dal/model/gsrslvenhanced.hpp>
+#include <dal/model/surface/lvmodel.hpp>
 #include <dal/platform/initall.hpp>
 #include <dal/risk/xva/aggregator.hpp>
 #include <dal/risk/xva/amcexposure.hpp>
+#include <dal/risk/xva/creditadvanced.hpp>
+#include <dal/risk/xva/crossasset.hpp>
 #include <dal/risk/xva/csa.hpp>
 #include <dal/risk/xva/fundingcapital.hpp>
 #include <dal/risk/xva/incremental.hpp>
 #include <dal/risk/xva/multiccy.hpp>
+#include <dal/risk/xva/nonlinearxva.hpp>
 #include <dal/risk/xva/quoteriskxva.hpp>
 #include <dal/risk/xva/risk.hpp>
+#include <dal/risk/xva/scriptamcxva.hpp>
+#include <dal/risk/xva/slvbasisxva.hpp>
 #include <dal/risk/xva/snapshot.hpp>
 
 using namespace Dal;
@@ -159,6 +167,163 @@ namespace {
                   << " cross_gamma_ms=" << msCrossGamma << " cg_jit=" << (cgRes.aadDiagnostics_.usedCompiledJit_ ? 1 : 0)
                   << " aumann_shapley_ms=" << msAumann << " csa_fva=" << csaAadRes.fva_ << " as_cva=" << asRes.totalCva_ << "\n";
     }
+
+    Handle_<MultiFactorGSRModelData_> BuildBenchGsr2F(const Date_& today, int maxYears) {
+        Vector_<Date_> nodes, knots;
+        Vector_<> logDf;
+        for (int y = 0; y <= maxYears; ++y) {
+            nodes.push_back(today.AddDays(y * 365));
+            logDf.push_back(-0.02 * static_cast<double>(y));
+        }
+        Handle_<GSRCurveData_> curve(new GSRCurveData_("c2f", today, "EUR", nodes, logDf, Vector_<String_>(), Matrix_<>()));
+        Matrix_<> g(2, maxYears), h(2, maxYears);
+        const double mr[2] = {0.03, 0.25}, sig[2] = {0.010, 0.008};
+        for (int y = 0; y < maxYears; ++y) {
+            knots.push_back(today.AddDays(y * 365));
+            const double t = static_cast<double>(y);
+            for (int f = 0; f < 2; ++f) {
+                h(f, y) = std::exp(-mr[f] * t) * ExpM1Ratio(-mr[f]);
+                g(f, y) = sig[f] * std::exp(mr[f] * t) * std::sqrt(ExpM1Ratio(2.0 * mr[f]));
+            }
+        }
+        Matrix_<> corr(2, 2, -0.35);
+        corr(0, 0) = corr(1, 1) = 1.0;
+        Handle_<MultiFactorGSRVolData_> vol(new MultiFactorGSRVolData_("v2f", {"f0", "f1"}, knots, g, knots, h, corr));
+        return Handle_<MultiFactorGSRModelData_>(new MultiFactorGSRModelData_("gsr2f_b", curve, vol));
+    }
+
+    CrossAssetHybridModel_ BuildBenchCrossAssetModel(const Date_& today, const MultiCcyGsrFxModel_& mcModel) {
+        CrossAssetHybridModel_ m;
+        m.name_ = "bench_cross";
+        m.ratesFx_ = mcModel;
+        const Vector_<> spots{60.0, 80.0, 100.0, 120.0, 140.0}, times{0.5, 2.0, 5.0};
+        Matrix_<> lv(5, 3, 0.20);
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 3; ++j)
+                lv(i, j) = 0.20 + 0.04 * (100.0 - spots[static_cast<size_t>(i)]) / 40.0;
+        Handle_<LocalVolSurfaceData_> lvSurf(new LocalVolSurfaceData_("lv_b", spots, times, lv));
+        m.equities_.push_back({"EQ_LV", "EUR", 100.0, 0.01, EquityVolModel_::DupireLocalVol, {today}, {0.20}, lvSurf, 1.0, 0.01, 3.0});
+        m.equities_.push_back({"EQ_CEV", "USD", 100.0, 0.015, EquityVolModel_::Cev, {today}, {0.22}, {}, 0.75, 0.05, 1.5});
+        Handle_<GSRCurveData_> rc(new GSRCurveData_("rc", today, "EUR", {today, today.AddDays(5 * 365)}, {0.0, -0.025}, Vector_<String_>(), Matrix_<>()));
+        Handle_<GSRVolData_> rv(new GSRVolData_("rv", {today}, {0.006}, {today}, {1.0}));
+        m.inflations_.push_back({"EUR_HICP", "EUR", 100.0, Handle_<ModelData_>(new GSRModelData_("real", rc, rv)), {today}, {0.04}});
+        Matrix_<> corr(7, 7, 0.0);
+        for (int i = 0; i < 7; ++i)
+            corr(i, i) = 1.0;
+        corr(0, 1) = corr(1, 0) = 0.30;
+        corr(2, 4) = corr(4, 2) = -0.25;
+        corr(0, 5) = corr(5, 0) = 0.40;
+        m.jointCorrelation_ = corr;
+        m.maxStepDays_ = 91;
+        return m;
+    }
+
+    CrossAssetXvaTrade_ BuildBenchCrossTrade(const Date_& today, const Vector_<XvaTrade_>& swaps) {
+        CrossAssetXvaTrade_ tr;
+        tr.tradeId_ = "CROSS_BOOK";
+        tr.nettingSetId_ = "NS_CROSS";
+        tr.currencyLegs_.push_back({"EUR", swaps[0]});
+        tr.fxForwards_.push_back({"USD", today.AddDays(5 * 365), 1.0e6, -0.90e6});
+        tr.capFloorCoupons_.push_back({"EUR", today.AddDays(365), today.AddDays(365), today.AddDays(730), today.AddDays(730), 2.0e6, 0.02, 1.0, 1.0,
+                                       true, true, String_(), std::nullopt});
+        tr.europeanSwaptions_.push_back({"EUR", today.AddDays(365), {today.AddDays(730), today.AddDays(1095)}, {1.0, 1.0},
+                                         {today.AddDays(365), today.AddDays(730)}, {today.AddDays(365), today.AddDays(730)},
+                                         {today.AddDays(730), today.AddDays(1095)}, {today.AddDays(730), today.AddDays(1095)}, {1.0, 1.0}, 2.0e6,
+                                         0.02, true, true, true, String_()});
+        tr.cmsCoupons_.push_back(
+            {"EUR", today.AddDays(365), today.AddDays(730), {today.AddDays(730), today.AddDays(1095)}, {1.0, 1.0}, 1.0e6, 1.0, 0.0, 1.0, std::nullopt});
+        tr.fxOptions_.push_back({"USD", today.AddDays(365), today.AddDays(365), 1.0e6, 0.90, true, true});
+        tr.equityForwards_.push_back({"EQ_LV", today.AddDays(730), 5000.0, 100.0});
+        tr.equityOptions_.push_back({"EQ_CEV", today.AddDays(365), today.AddDays(365), 5000.0, 100.0, true, true});
+        tr.inflationSwaps_.push_back({"EUR_HICP", false, 1.0e6, 0.015, 100.0, 5.0, today.AddDays(5 * 365), {}, {}, {}, {}, true});
+        tr.inflationSwaps_.push_back({"EUR_HICP", true, 1.0e6, 0.015, 100.0, 1.0, today.AddDays(730), {today, today.AddDays(365)},
+                                      {today.AddDays(365), today.AddDays(730)}, {today.AddDays(365), today.AddDays(730)}, {1.0, 1.0}, true});
+        tr.cdsTrades_.push_back({"EUR", SurvivalCurve_::Flat(today, 0.025), 0.4, 1.0e6, 0.01, {today, today.AddDays(365)},
+                                 {today.AddDays(365), today.AddDays(730)}, {1.0, 1.0}, true, true});
+        return tr;
+    }
+
+    void RunPhase7Benchmarks(const Date_& today,
+                             const GSRModelData_& mdl4,
+                             const MultiCcyGsrFxModel_& mcModel,
+                             const Vector_<XvaTrade_>& swaps,
+                             const XvaEvaluationConfig_& cfg) {
+        // 1. 2F GSR-SLV (per-factor leverage + AndersenQE) 10 swaps x 21 obs x 4,096p
+        const auto gsr2f = BuildBenchGsr2F(today, 5);
+        Vector_<Matrix_<>> pf(2, Matrix_<>(3, 1, 1.0));
+        pf[0](0, 0) = pf[0](2, 0) = 1.35;
+        pf[1](0, 0) = pf[1](2, 0) = 1.20;
+        const GSRSLVEnhancedModelData_ slv{"slv_b", gsr2f, {true, true, {-0.02, 0.0, 0.02}, {0.0}, pf}, 0.8, 0.55, {-0.3, -0.15}, 0.25,
+                                           GSRSLVVarianceScheme_::Value_::AndersenQE};
+        auto cfg4k = cfg;
+        cfg4k.simulation_.nPaths_ = 4096;
+        PortfolioXvaResult_ slvRes;
+        const double msSlv = TimeMs([&]() { slvRes = EvaluateGsrSlvPortfolioXva(slv, swaps, cfg4k); });
+
+        // 2. Stochastic Basis GSR (2F OIS + 6M) 10 swaps x 21 obs x 16,384p
+        Matrix_<> proj(1, 2, 0.0);
+        proj(0, 1) = -0.115;
+        Handle_<GSRCurveData_> bc(new GSRCurveData_("bc", today, "EUR", {today, today.AddDays(5 * 365)}, {0.0, -0.10}, {"6M"}, proj));
+        Matrix_<> bg(2, 1, 0.01), bh(2, 1, 1.0), bcorr(2, 2, 0.35);
+        bg(1, 0) = 0.008;
+        bh(1, 0) = 0.0;
+        bcorr(0, 0) = bcorr(1, 1) = 1.0;
+        Handle_<MultiFactorGSRModelData_> bgm(
+            new MultiFactorGSRModelData_("bgm", bc, Handle_<MultiFactorGSRVolData_>(new MultiFactorGSRVolData_("bv", {"ois", "b6"}, {today}, bg, {today}, bh, bcorr))));
+        const GSRBasisModelData_ basisMdl("basis_b", bgm, {"6M"}, {"b6"});
+        auto basisSwaps = swaps;
+        for (auto& tr : basisSwaps)
+            for (auto& fl : tr.floatCoupons_)
+                fl.projectionTenor_ = "6M";
+        PortfolioXvaResult_ basisRes;
+        const double msBasis = TimeMs([&]() { basisRes = EvaluateGsrBasisPortfolioXva(basisMdl, basisSwaps, cfg); });
+
+        // 3. Cross-Asset Hybrid (EUR+USD+FX+Dupire+CEV+JY Inflation + 11 product types) 16,384p
+        const auto crossMdl = BuildBenchCrossAssetModel(today, mcModel);
+        const auto crossTr = BuildBenchCrossTrade(today, swaps);
+        PortfolioXvaResult_ crossRes;
+        const double msCross = TimeMs([&]() { crossRes = EvaluateCrossAssetPortfolioXva(crossMdl, {crossTr}, cfg); });
+
+        // 4. Generic Script-AMC Exotic (equity autocallable, 4,096 train + 4,096 price)
+        const Handle_<ModelData_> bs(new BSModelData_("bs_b", 100.0, 0.22, 0.03, 0.01));
+        const Handle_<Script::ScriptProductData_> prod(new Script::ScriptProductData_(
+            "ac_b", {Cell_(today), Cell_(today.AddDays(365)), Cell_(today.AddDays(730))},
+            {"alive = 1.0", "IF spot() >= 105.0 THEN\n n PAYS 106.0\n alive = 0.0\nEND", "IF alive > 0.5 THEN\n n PAYS max(spot() - 95.0, 0.0)\nEND"}));
+        ScriptExoticSpec_ scSp{"AC_1", "NS_AC", prod, {}, {}, {}, {"alive"}, true, 2, 4096, 13579, "rqmc"};
+        auto scCfg = cfg4k;
+        Vector_<Date_> obs9;
+        for (int q = 0; q <= 8; ++q)
+            obs9.push_back(today.AddDays(static_cast<int>(std::llround(q * 365.0 / 4.0))));
+        scCfg.clockGrid_ = ExposureClockGrid_::Uniform(today, obs9);
+        ScriptExoticExposureResult_ scRes;
+        const double msScript = TimeMs([&]() { scRes = EvaluateScriptExoticExposure(bs, scSp, scCfg); });
+
+        // 5. CIR++ WWR Exposure + Compiled SIMD JIT AAD Credit Risk (10 swaps x 21 obs x 4,096p)
+        CirPlusPlusCreditSpec_ cirSp;
+        cirSp.targetSurvival_ = SurvivalCurve_::Flat(today, 0.03);
+        cirSp.y0_ = 0.015;
+        cirSp.kappa_ = 0.5;
+        cirSp.theta_ = 0.015;
+        cirSp.xi_ = 0.10;
+        cirSp.marketCorrelations_ = {0.60};
+        PortfolioXvaResult_ cirRes;
+        const double msCirWwr = TimeMs([&]() { cirRes = EvaluateGsrPortfolioCirWwrXva(mdl4, swaps, cfg4k, cirSp, std::nullopt); });
+        auto cubeCfg = cfg4k;
+        cubeCfg.cubeRetention_ = CubeRetentionPolicy_::Value_::NettingSetOnly;
+        const auto baseCube = EvaluateGsrPortfolioXva(mdl4, swaps, cubeCfg);
+        const GsrPathEngine_ eng4(mdl4, CollectRequiredSimulationDates(swaps, cubeCfg.clockGrid_.observationDates_, today), cubeCfg.simulation_,
+                                  cubeCfg.paymentBoundary_);
+        CirPlusPlusRiskResult_ cirRisk;
+        const double msCirJit = TimeMs([&]() { cirRisk = EvaluateCirPlusPlusWwrCreditRisk(eng4, baseCube, cubeCfg, cirSp, std::nullopt); });
+
+        std::cout << "XVA_BENCH_PHASE7_SLV_BASIS slv2f_4096p_ms=" << msSlv << " basis_16384p_ms=" << msBasis << " slv_cva=" << slvRes.totalCva_
+                  << " basis_cva=" << basisRes.totalCva_ << "\n";
+        std::cout << "XVA_BENCH_PHASE7_CROSS_SCRIPT cross_16384p_ms=" << msCross << " script_amc_4096p_ms=" << msScript
+                  << " cross_cva=" << crossRes.totalCva_ << " script_pv=" << scRes.diagnostics_.t0Pv_ << " script_cva=" << scRes.xva_.totalCva_ << "\n";
+        std::cout << "XVA_BENCH_PHASE7_CIR_WWR cir_wwr_4096p_ms=" << msCirWwr << " cir_jit_aad_4096p_ms=" << msCirJit
+                  << " jit=" << (cirRisk.aadDiagnostics_.usedCompiledJit_ ? 1 : 0) << " n_params=" << cirRisk.parameterLabels_.size()
+                  << " cir_cva=" << cirRes.totalCva_ << " risk_cva=" << cirRisk.cva_ << "\n";
+    }
 } // namespace
 
 int main() {
@@ -234,6 +399,7 @@ int main() {
               << " segs=" << r40.aadDiagnostics_.jitSegments_ << " cva=" << r40.cva_ << "\n";
     std::cout << "XVA_BENCH_MULTICCY_2CCY_16384P_21OBS ms=" << msMultiCcy << " cva=" << mcRes.totalCva_ << "\n";
     RunPhase6RiskBenchmarks(today, mdl15, mcModel, swaps, mcTrade, cfg, csaCfg);
+    RunPhase7Benchmarks(today, mdl4, mcModel, swaps, cfg);
     RunLargeBookBenchmark(today, kAtm);
     return 0;
 }

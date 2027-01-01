@@ -1,0 +1,41 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>XVA_EvaluateReplacementCloseout</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>XVA_EvaluateReplacementCloseout (in Excel: XVA.EVALUATEREPLACEMENTCLOSEOUT)</h1>
+Evaluate ISDA 2009 replacement-cost closeout CVA and DVA
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>model</td><td>handle of type ModelData</td><td></td><td>Single- or multi-factor GSR model</td></tr>
+<tr><td>trades</td><td>vector of handles</td><td></td><td>XVA trade handles</td></tr>
+<tr><td>observationDates</td><td>vector of dates</td><td></td><td>Observation grid dates</td></tr>
+<tr><td>mode</td><td>string</td><td>yes</td><td>Closeout mode: ReplacementCloseout (default when omitted) or RiskFreeCloseout</td></tr>
+<tr><td>settings</td><td>matrix of cells</td><td>yes</td><td>Key/value xVA configuration rows</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>result</td><td>matrix of cells</td><td>Key/value summary table: riskFreeCva, riskFreeDva, replacementCva, replacementDva, cvaCloseoutAdjustment, dvaCloseoutAdjustment</td></tr>
+</table>
+
+
+
+
+
+

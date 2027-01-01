@@ -431,3 +431,64 @@ def test_phase6_columnar_builder_snapshot_aad_cross_gamma_and_allocation():
     ns = alloc["netting_sets"][0]
     shares = ns["trade_cva_allocation"].tolist()
     assert math.isclose(sum(shares) + ns["baseline_collateral_cva"], ns["netting_set_cva"], rel_tol=1e-7, abs_tol=1e-7)
+
+
+def test_phase7_cross_asset_script_amc_and_advanced_credit():
+    today = dal.Date_(2026, 1, 5)
+    y1 = today.AddDays(365)
+    y2 = today.AddDays(730)
+    curve = dal.GSRCurveData_New("curve_p7", today, "EUR", [today, y1, y2], [0.0, -0.02, -0.04], [], dal.DoubleMatrix_(0, 0))
+    vol = dal.GSRVolData_New("vol_p7", [today], [0.01], [today], [1.0])
+    gsr = dal.GSRModelData_New("gsr_p7", curve, vol)
+
+    builder = dal.XvaPortfolioBuilder_()
+    builder.add_vanilla_swap("S1", "NS_P7", today, 2, 365, 2.0e6, math.expm1(0.02), True)
+    cfg = {
+        "valuation_date": today,
+        "observation_dates": [today, y1, y2],
+        "n_paths": 512,
+        "chunk_size": 256,
+        "rsg": "mrg32",
+        "seed": 83,
+        "counterparty_credit": {"flat_hazard": 0.03, "recovery_rate": 0.4},
+        "own_credit": {"flat_hazard": 0.02, "recovery_rate": 0.4},
+    }
+
+    assert 0.90 < dal.CirAnalyticSurvival(0.02, 0.5, 0.02, 0.08, 3.0) < 1.0
+    cir = dal.EvaluateGsrPortfolioCirWwrXva(
+        gsr,
+        builder,
+        cfg,
+        {"target_survival": {"flat_hazard": 0.03}, "market_correlations": [0.5], "xi": 0.08},
+        None,
+    )
+    assert cir["max_counterparty_survival_error"] < 1e-6
+    assert cir["total_cva"] < 0.0
+
+    corr = dal.EvaluateCorrelatedBilateralXva(gsr, builder, cfg, 0.4, "CounterpartyFirst")
+    assert corr["cva"] < 0.0 and corr["dva"] > 0.0
+
+    repl = dal.EvaluateReplacementCloseoutXva(gsr, builder, cfg, True)
+    assert math.isfinite(repl["replacement_cva"])
+
+    corr_mat = dal.DoubleMatrix_(2, 2)
+    corr_mat[0, 0] = 1.0
+    corr_mat[1, 1] = 1.0
+    cross_model = {
+        "name": "py_cross",
+        "rates_fx": {"name": "eur", "domestic_model": gsr, "foreign_currencies": []},
+        "equities": [{"equity_id": "EQ1", "currency": "EUR", "spot": 100.0, "dividend_yield": 0.01, "vol_model": "BlackScholes", "vol_knot_dates": [today], "vol_values": [0.20]}],
+        "joint_correlation": corr_mat,
+    }
+    cross_trades = [{"trade_id": "EQ_OPT", "netting_set_id": "NS_EQ", "equity_options": [{"equity_id": "EQ1", "expiry_date": y1, "payment_date": y1, "notional_units": 1000.0, "strike": 100.0, "is_call": True, "is_long": True}]}]
+    cross_res = dal.EvaluateCrossAssetPortfolioXva(cross_model, cross_trades, cfg)
+    assert cross_res["portfolio_ee"].tolist()[0] > 0.0
+
+    bs = dal.BSModelData_New(100.0, 0.20, 0.03, 0.01)
+    prod = dal.Product_New([dal.Cell_(y1)], ["n PAYS max(spot() - 100.0, 0.0)"])
+    sc_res = dal.EvaluatePortfolioWithScriptExoticsXva(
+        bs,
+        [{"trade_id": "SC1", "netting_set_id": "NS_SC", "product": prod, "training_paths": 512}],
+        cfg,
+    )
+    assert sc_res["script_diagnostics"][0]["t0_pv"] > 5.0
