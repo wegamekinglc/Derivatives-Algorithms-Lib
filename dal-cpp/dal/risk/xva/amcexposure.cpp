@@ -9,6 +9,7 @@
 
 #include <dal/concurrency/threadpool.hpp>
 #include <dal/risk/xva/amcexposure.hpp>
+#include <dal/risk/xva/amcpolicy_internal.hpp>
 #include <dal/risk/xva/csa.hpp>
 #include <dal/risk/xva/simdaccel.hpp>
 #include <dal/script/lsmc.hpp>
@@ -79,15 +80,7 @@ namespace Dal::Xva {
             return Script::RegressionPredict(reg, features);
         }
 
-        struct TrainedBermudanPolicy_ {
-            Vector_<Script::ExerciseRegression_> exerciseRegressions_;
-            Vector_<bool> hasObsRegression_;
-            Vector_<Script::ExerciseRegression_> obsRegressions_;
-            // For obsDate == valuationDate with jNext < K, constant conditional value at t = 0.
-            Vector_<std::optional<double>> constantObsValues_;
-            double t0HolderOptionValue_ = 0.0;
-            size_t trainingPaths_ = 0;
-        };
+        using TrainedBermudanPolicy_ = Detail::TrainedBermudanPolicy_;
 
         Vector_<Date_> CollectBermudanDates(const BermudanSwaptionSpec_& spec, const Vector_<Date_>& obsDates, const Date_& valDate) {
             Vector_<Date_> dates = CollectRequiredSimulationDates(spec.underlyingSwaps_, obsDates, valDate);
@@ -907,4 +900,18 @@ namespace Dal::Xva {
                                                                        const XvaEvaluationConfig_& config) {
         return RunPortfolioWithBermudans(model, linearTrades, bermudans, config);
     }
+
+    namespace Detail {
+        TrainedBermudanPolicy_ TrainBermudanPolicy1F(const GSRModelData_& model,
+                                                     const BermudanSwaptionSpec_& spec,
+                                                     const XvaEvaluationConfig_& config) {
+            return TrainBermudanPolicy(model, spec, config);
+        }
+
+        TrainedBermudanPolicy_ TrainBermudanPolicyMF(const MultiFactorGSRModelData_& model,
+                                                     const BermudanSwaptionSpec_& spec,
+                                                     const XvaEvaluationConfig_& config) {
+            return TrainBermudanPolicy(model, spec, config);
+        }
+    } // namespace Detail
 } // namespace Dal::Xva

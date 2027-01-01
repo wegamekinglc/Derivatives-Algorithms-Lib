@@ -514,6 +514,7 @@ namespace {
         out["jit_compile_seconds"] = diag.jitCompileSeconds_;
         out["aad_engine"] = std::string(diag.aadEngine_.c_str());
         out["fallback_reason"] = std::string(diag.fallbackReason_.c_str());
+        out["jit_segments"] = diag.jitSegments_;
         return out;
     }
 
@@ -542,9 +543,15 @@ namespace {
         py::dict out;
         out["cva"] = res.cva_;
         out["dva"] = res.dva_;
+        out["fva"] = res.fva_;
+        out["colva"] = res.colva_;
+        out["total_xva_value_impact"] = res.totalXvaValueImpact_;
         out["parameter_labels"] = StringList(res.parameterLabels_);
         out["cva_sensitivities"] = XvaBuffer_(res.cvaSensitivities_, {static_cast<py::ssize_t>(res.cvaSensitivities_.size())});
         out["dva_sensitivities"] = XvaBuffer_(res.dvaSensitivities_, {static_cast<py::ssize_t>(res.dvaSensitivities_.size())});
+        out["fva_sensitivities"] = XvaBuffer_(res.fvaSensitivities_, {static_cast<py::ssize_t>(res.fvaSensitivities_.size())});
+        out["colva_sensitivities"] = XvaBuffer_(res.colvaSensitivities_, {static_cast<py::ssize_t>(res.colvaSensitivities_.size())});
+        out["total_xva_sensitivities"] = XvaBuffer_(res.totalXvaSensitivities_, {static_cast<py::ssize_t>(res.totalXvaSensitivities_.size())});
         out["max_fd_cva_abs_error"] = res.maxFdCvaAbsError_;
         out["max_fd_cva_rel_error"] = res.maxFdCvaRelError_;
         out["aad_diagnostics"] = AadDiagnosticsDict(res.aadDiagnostics_);
@@ -736,15 +743,255 @@ namespace {
         out["capital_profile"] = XvaBuffer_(s.capitalProfile_, {static_cast<py::ssize_t>(s.capitalProfile_.size())});
         return out;
     }
-    Vector_<XvaTrade_> ReadTradeList(const py::iterable& items) {
+    class XvaPortfolioBuilder_ {
+        Vector_<XvaTrade_> trades_;
+
+        static void ReadInt32Span(const py::buffer& buf, const int32_t** ptr, size_t* n) {
+            const py::buffer_info info = buf.request();
+            REQUIRE(info.ndim == 1 && info.itemsize == sizeof(int32_t), "XvaPortfolioBuilder: expected contiguous 1D int32 buffer");
+            *ptr = static_cast<const int32_t*>(info.ptr);
+            *n = static_cast<size_t>(info.shape[0]);
+        }
+
+        static void ReadDoubleSpan(const py::buffer& buf, const double** ptr, size_t* n) {
+            const py::buffer_info info = buf.request();
+            REQUIRE(info.ndim == 1 && info.itemsize == sizeof(double), "XvaPortfolioBuilder: expected contiguous 1D float64 buffer");
+            *ptr = static_cast<const double*>(info.ptr);
+            *n = static_cast<size_t>(info.shape[0]);
+        }
+
+    public:
+        size_t AddTrade(const std::string& tradeId, const std::string& nettingSetId) {
+            XvaTrade_ tr;
+            tr.tradeId_ = String_(tradeId);
+            tr.nettingSetId_ = String_(nettingSetId);
+            trades_.push_back(std::move(tr));
+            return trades_.size() - 1;
+        }
+
+        size_t AddVanillaSwap(const std::string& tradeId,
+                              const std::string& nettingSetId,
+                              const Date_& startDate,
+                              int numPeriods,
+                              int periodDays,
+                              double notional,
+                              double fixedRate,
+                              bool payFixed) {
+            REQUIRE(numPeriods > 0 && periodDays > 0, "XvaPortfolioBuilder: numPeriods and periodDays must be positive");
+            XvaTrade_ tr;
+            tr.tradeId_ = String_(tradeId);
+            tr.nettingSetId_ = String_(nettingSetId);
+            const double sgn = payFixed ? 1.0 : -1.0;
+            const double acc = static_cast<double>(periodDays) / 365.0;
+            for (int p = 0; p < numPeriods; ++p) {
+                const Date_ s = startDate.AddDays(p * periodDays);
+                const Date_ e = startDate.AddDays((p + 1) * periodDays);
+                tr.fixedCoupons_.push_back({e, -sgn * notional * fixedRate * acc});
+                tr.floatCoupons_.push_back({s, s, e, e, sgn * notional, acc, acc, 0.0, String_(), std::nullopt});
+            }
+            trades_.push_back(std::move(tr));
+            return trades_.size() - 1;
+        }
+
+        void AddFixedCouponsColumnar(const Date_& baseDate,
+                                     const py::buffer& tradeIndices,
+                                     const py::buffer& payDayOffsets,
+                                     const py::buffer& amounts) {
+            const int32_t *tPtr = nullptr, *dPtr = nullptr;
+            const double* aPtr = nullptr;
+            size_t nT = 0, nD = 0, nA = 0;
+            ReadInt32Span(tradeIndices, &tPtr, &nT);
+            ReadInt32Span(payDayOffsets, &dPtr, &nD);
+            ReadDoubleSpan(amounts, &aPtr, &nA);
+            REQUIRE(nT == nD && nT == nA, "XvaPortfolioBuilder: fixed coupon column length mismatch");
+            for (size_t i = 0; i < nT; ++i) {
+                const size_t idx = static_cast<size_t>(tPtr[i]);
+                REQUIRE(idx < trades_.size(), "XvaPortfolioBuilder: trade index out of range");
+                trades_[idx].fixedCoupons_.push_back({baseDate.AddDays(dPtr[i]), aPtr[i]});
+            }
+        }
+
+        void AddFloatCouponsColumnar(const Date_& baseDate,
+                                     const py::buffer& tradeIndices,
+                                     const py::buffer& fixDayOffsets,
+                                     const py::buffer& startDayOffsets,
+                                     const py::buffer& endDayOffsets,
+                                     const py::buffer& payDayOffsets,
+                                     const py::buffer& notionals,
+                                     const py::buffer& rateAccruals,
+                                     const py::buffer& payAccruals,
+                                     const py::buffer& spreads) {
+            const int32_t *tPtr = nullptr, *fPtr = nullptr, *sPtr = nullptr, *ePtr = nullptr, *pPtr = nullptr;
+            const double *nPtr = nullptr, *raPtr = nullptr, *paPtr = nullptr, *spPtr = nullptr;
+            size_t sizes[9] = {};
+            ReadInt32Span(tradeIndices, &tPtr, &sizes[0]);
+            ReadInt32Span(fixDayOffsets, &fPtr, &sizes[1]);
+            ReadInt32Span(startDayOffsets, &sPtr, &sizes[2]);
+            ReadInt32Span(endDayOffsets, &ePtr, &sizes[3]);
+            ReadInt32Span(payDayOffsets, &pPtr, &sizes[4]);
+            ReadDoubleSpan(notionals, &nPtr, &sizes[5]);
+            ReadDoubleSpan(rateAccruals, &raPtr, &sizes[6]);
+            ReadDoubleSpan(payAccruals, &paPtr, &sizes[7]);
+            ReadDoubleSpan(spreads, &spPtr, &sizes[8]);
+            const size_t nT = sizes[0];
+            for (size_t k = 1; k < 9; ++k)
+                REQUIRE(sizes[k] == nT, "XvaPortfolioBuilder: float coupon column length mismatch");
+            for (size_t i = 0; i < nT; ++i) {
+                const size_t idx = static_cast<size_t>(tPtr[i]);
+                REQUIRE(idx < trades_.size(), "XvaPortfolioBuilder: trade index out of range");
+                trades_[idx].floatCoupons_.push_back({baseDate.AddDays(fPtr[i]), baseDate.AddDays(sPtr[i]), baseDate.AddDays(ePtr[i]),
+                                                      baseDate.AddDays(pPtr[i]), nPtr[i], raPtr[i], paPtr[i], spPtr[i], String_(), std::nullopt});
+            }
+        }
+
+        size_t Size() const { return trades_.size(); }
+        void Clear() { trades_.clear(); }
+        const Vector_<XvaTrade_>& Trades() const { return trades_; }
+    };
+
+    Vector_<XvaTrade_> ReadTradesFromObj(const py::object& obj) {
+        if (py::isinstance<XvaPortfolioBuilder_>(obj))
+            return py::cast<const XvaPortfolioBuilder_&>(obj).Trades();
         Vector_<XvaTrade_> out;
-        for (const auto& item : items)
+        for (const auto& item : py::cast<py::iterable>(obj))
             out.push_back(ReadTrade(py::cast<py::dict>(item)));
         return out;
     }
 
-    py::dict PyEvaluateGsrPortfolioXva(const std::shared_ptr<ModelData_>& model, const py::iterable& trades, const py::dict& config) {
-        const auto tradeList = ReadTradeList(trades);
+    XvaMarketRiskSettings_ ReadMarketRiskSettings(const Date_& valDate, const py::object& riskSettings) {
+        XvaMarketRiskSettings_ settings;
+        if (riskSettings.is_none())
+            return settings;
+        const auto rs = py::cast<py::dict>(riskSettings);
+        ReadOpt(rs, "smooth_epsilon", &settings.smoothEpsilon_);
+        ReadOpt(rs, "csa_smooth_epsilon", &settings.csaSmoothEpsilon_);
+        ReadOpt(rs, "verify_with_finite_diff", &settings.verifyWithFiniteDiff_);
+        ReadOpt(rs, "fd_bump", &settings.fdBump_);
+        ReadOpt(rs, "max_fd_checks", &settings.maxFdChecks_);
+        ReadOpt(rs, "max_obs_per_segment", &settings.maxObsPerSegment_);
+        if (HasNonNone(rs, "funding_capital"))
+            settings.fundingCapital_ = ReadFundingCapitalConfig(valDate, py::cast<py::dict>(rs["funding_capital"]));
+        if (HasNonNone(rs, "wwr_coupling")) {
+            const auto wd = py::cast<py::dict>(rs["wwr_coupling"]);
+            FactorWwrSpec_ w;
+            ReadOptDoubleVec(wd, "counterparty_beta", &w.counterpartyBeta_);
+            ReadOptDoubleVec(wd, "own_beta", &w.ownBeta_);
+            settings.wwrCoupling_ = std::move(w);
+        }
+        return settings;
+    }
+
+    XvaSecondOrderRiskSettings_ ReadSecondOrderSettings(const py::object& obj) {
+        XvaSecondOrderRiskSettings_ s;
+        if (obj.is_none())
+            return s;
+        const auto d = py::cast<py::dict>(obj);
+        ReadOpt(d, "smooth_epsilon", &s.smoothEpsilon_);
+        ReadOpt(d, "csa_smooth_epsilon", &s.csaSmoothEpsilon_);
+        ReadOpt(d, "compute_dva", &s.computeDva_);
+        ReadOpt(d, "verify_with_finite_diff", &s.verifyWithFiniteDiff_);
+        ReadOpt(d, "fd_bump", &s.fdBump_);
+        ReadOpt(d, "max_fd_checks", &s.maxFdChecks_);
+        if (HasNonNone(d, "tangent_parameter_indices")) {
+            for (const auto& item : py::cast<py::iterable>(d["tangent_parameter_indices"]))
+                s.tangentParameterIndices_.push_back(py::cast<size_t>(item));
+        }
+        return s;
+    }
+
+    py::dict SecondOrderRiskDict(const XvaSecondOrderRiskResult_& res) {
+        py::dict out;
+        out["value"] = res.value_;
+        out["all_parameter_labels"] = StringList(res.allParameterLabels_);
+        out["first_order_sensitivities"] =
+            XvaBuffer_(res.firstOrderSensitivities_, {static_cast<py::ssize_t>(res.firstOrderSensitivities_.size())});
+        py::list tIdx;
+        for (const size_t i : res.tangentParameterIndices_)
+            tIdx.append(i);
+        out["tangent_parameter_indices"] = std::move(tIdx);
+        out["tangent_parameter_labels"] = StringList(res.tangentParameterLabels_);
+        Vector_<> flat(static_cast<size_t>(res.crossGamma_.Rows() * res.crossGamma_.Cols()));
+        for (int r = 0; r < res.crossGamma_.Rows(); ++r)
+            for (int c = 0; c < res.crossGamma_.Cols(); ++c)
+                flat[static_cast<size_t>(r * res.crossGamma_.Cols() + c)] = res.crossGamma_(r, c);
+        out["cross_gamma"] =
+            XvaBuffer_(flat, {static_cast<py::ssize_t>(res.crossGamma_.Rows()), static_cast<py::ssize_t>(res.crossGamma_.Cols())});
+        out["max_fd_abs_error"] = res.maxFdAbsError_;
+        out["max_fd_rel_error"] = res.maxFdRelError_;
+        out["aad_diagnostics"] = AadDiagnosticsDict(res.aadDiagnostics_);
+        return out;
+    }
+
+    py::dict FullProfileRiskDict(const FullXvaProfileRiskResult_& res) {
+        py::dict out;
+        out["cva"] = res.cva_;
+        out["dva"] = res.dva_;
+        out["fca"] = res.fca_;
+        out["fba"] = res.fba_;
+        out["fva"] = res.fva_;
+        out["colva"] = res.colva_;
+        out["mva"] = res.mva_;
+        out["kva"] = res.kva_;
+        out["total_xva_value_impact"] = res.totalXvaValueImpact_;
+        out["parameter_labels"] = StringList(res.parameterLabels_);
+        out["total_xva_sensitivities"] = XvaBuffer_(res.totalXvaSensitivities_, {static_cast<py::ssize_t>(res.totalXvaSensitivities_.size())});
+        out["cva_sensitivities"] = XvaBuffer_(res.cvaSensitivities_, {static_cast<py::ssize_t>(res.cvaSensitivities_.size())});
+        out["dva_sensitivities"] = XvaBuffer_(res.dvaSensitivities_, {static_cast<py::ssize_t>(res.dvaSensitivities_.size())});
+        out["fva_sensitivities"] = XvaBuffer_(res.fvaSensitivities_, {static_cast<py::ssize_t>(res.fvaSensitivities_.size())});
+        out["colva_sensitivities"] = XvaBuffer_(res.colvaSensitivities_, {static_cast<py::ssize_t>(res.colvaSensitivities_.size())});
+        out["mva_sensitivities"] = XvaBuffer_(res.mvaSensitivities_, {static_cast<py::ssize_t>(res.mvaSensitivities_.size())});
+        out["kva_sensitivities"] = XvaBuffer_(res.kvaSensitivities_, {static_cast<py::ssize_t>(res.kvaSensitivities_.size())});
+        out["total_counterparty_cs01"] = XvaBuffer_(res.totalCounterpartyCs01_, {static_cast<py::ssize_t>(res.totalCounterpartyCs01_.size())});
+        out["total_own_cs01"] = XvaBuffer_(res.totalOwnCs01_, {static_cast<py::ssize_t>(res.totalOwnCs01_.size())});
+        out["aad_diagnostics"] = AadDiagnosticsDict(res.aadDiagnostics_);
+        return out;
+    }
+
+    py::dict AllocationResultDict(const PortfolioTradeAllocationResult_& res) {
+        py::dict out;
+        out["method"] = res.method_ == XvaAllocationMethod_::Euler ? "Euler" : "AumannShapley";
+        out["total_cva"] = res.totalCva_;
+        out["total_dva"] = res.totalDva_;
+        py::list nsList;
+        for (const auto& ns : res.nettingSets_) {
+            py::dict d;
+            d["netting_set_id"] = std::string(ns.nettingSetId_.c_str());
+            d["trade_ids"] = StringList(ns.tradeIds_);
+            d["netting_set_cva"] = ns.nettingSetCva_;
+            d["netting_set_dva"] = ns.nettingSetDva_;
+            d["baseline_collateral_cva"] = ns.baselineCollateralCva_;
+            d["baseline_collateral_dva"] = ns.baselineCollateralDva_;
+            d["trade_cva_allocation"] = XvaBuffer_(ns.tradeCvaAllocation_, {static_cast<py::ssize_t>(ns.tradeCvaAllocation_.size())});
+            d["trade_dva_allocation"] = XvaBuffer_(ns.tradeDvaAllocation_, {static_cast<py::ssize_t>(ns.tradeDvaAllocation_.size())});
+            d["residual_cva"] = ns.residualCva_;
+            d["residual_dva"] = ns.residualDva_;
+            nsList.append(std::move(d));
+        }
+        out["netting_sets"] = std::move(nsList);
+        return out;
+    }
+
+    Vector_<ParRateQuoteInstrument_> ReadParRateInstruments(const py::iterable& items) {
+        Vector_<ParRateQuoteInstrument_> out;
+        for (const auto& item : items) {
+            const auto d = py::cast<py::dict>(item);
+            ParRateQuoteInstrument_ inst;
+            inst.instrumentId_ = String_(py::cast<std::string>(d["instrument_id"]));
+            if (HasNonNone(d, "start_date"))
+                inst.startDate_ = py::cast<Date_>(d["start_date"]);
+            inst.maturityDate_ = py::cast<Date_>(d["maturity_date"]);
+            if (HasNonNone(d, "payment_dates"))
+                inst.paymentDates_ = ReadDates(d["payment_dates"]);
+            ReadOptDoubleVec(d, "accruals", &inst.accruals_);
+            ReadOpt(d, "is_swap", &inst.isSwap_);
+            ReadOptString(d, "projection_tenor", &inst.projectionTenor_);
+            out.push_back(std::move(inst));
+        }
+        return out;
+    }
+
+    py::dict PyEvaluateGsrPortfolioXva(const std::shared_ptr<ModelData_>& model, const py::object& trades, const py::dict& config) {
+        const auto tradeList = ReadTradesFromObj(trades);
         const auto cfg = ReadConfig(config);
         const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
         PortfolioXvaResult_ result;
@@ -756,11 +1003,11 @@ namespace {
     }
 
     py::dict PyEvaluateIncrementalGsrPortfolioXva(const std::shared_ptr<ModelData_>& model,
-                                                  const py::iterable& baseTrades,
-                                                  const py::iterable& incrementalTrades,
+                                                  const py::object& baseTrades,
+                                                  const py::object& incrementalTrades,
                                                   const py::dict& config) {
-        const auto baseList = ReadTradeList(baseTrades);
-        const auto incrList = ReadTradeList(incrementalTrades);
+        const auto baseList = ReadTradesFromObj(baseTrades);
+        const auto incrList = ReadTradesFromObj(incrementalTrades);
         const auto cfg = ReadConfig(config);
         const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
         IncrementalXvaResult_ result;
@@ -794,20 +1041,54 @@ namespace {
         return CreditRiskDict(result);
     }
 
+    py::dict PyComputeFullXvaProfileRisk(const py::dict& baseResult,
+                                         const py::dict& config,
+                                         const py::dict& fcConfig,
+                                         const py::object& counterpartyCds,
+                                         const py::object& ownCds) {
+        const auto cfg = ReadConfig(config);
+        const auto fc = ReadFundingCapitalConfig(cfg.clockGrid_.valuationDate_, fcConfig);
+        PortfolioXvaResult_ base;
+        base.signConvention_ = cfg.signConvention_;
+        base.observationDates_ = ReadDates(baseResult["observation_dates"]);
+        base.portfolioEe_ = ReadDoubleVector(baseResult["portfolio_ee"]);
+        base.portfolioEne_ = ReadDoubleVector(baseResult["portfolio_ene"]);
+        base.portfolioDiscountedEe_ = ReadDoubleVector(baseResult["portfolio_discounted_ee"]);
+        base.portfolioDiscountedEne_ = ReadDoubleVector(baseResult["portfolio_discounted_ene"]);
+        base.portfolioPfe_ = ReadDoubleVector(baseResult["portfolio_pfe"]);
+        ReadOptDoubleVec(baseResult, "mean_discount_factors", &base.meanDiscountFactors_);
+        base.totalCva_ = py::cast<double>(baseResult["total_cva"]);
+        base.totalDva_ = py::cast<double>(baseResult["total_dva"]);
+        if (baseResult.contains("netting_sets")) {
+            for (const auto& item : baseResult["netting_sets"]) {
+                const auto nsDict = py::cast<py::dict>(item);
+                NettingSetResult_ ns;
+                ns.nettingSetId_ = String_(py::cast<std::string>(nsDict["netting_set_id"]));
+                ns.hasCsa_ = py::cast<bool>(nsDict["has_csa"]);
+                ReadOptDoubleVec(nsDict, "discounted_expected_collateral_balance", &ns.discountedExpectedCollateralBalance_);
+                base.nettingSets_.push_back(std::move(ns));
+            }
+        }
+        std::optional<CdsQuoteRiskContext_> cCds, oCds;
+        if (!counterpartyCds.is_none())
+            cCds = ReadCdsQuoteContext(cfg.clockGrid_.valuationDate_, py::cast<py::dict>(counterpartyCds));
+        if (!ownCds.is_none())
+            oCds = ReadCdsQuoteContext(cfg.clockGrid_.valuationDate_, py::cast<py::dict>(ownCds));
+        FullXvaProfileRiskResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = ComputeFullXvaProfileRisk(base, cfg, fc, cCds, oCds);
+        }
+        return FullProfileRiskDict(result);
+    }
+
     py::dict PyEvaluateGsrPortfolioXvaMarketRisk(const std::shared_ptr<ModelData_>& model,
-                                                 const py::iterable& trades,
+                                                 const py::object& trades,
                                                  const py::dict& config,
                                                  const py::object& riskSettings) {
-        const auto tradeList = ReadTradeList(trades);
+        const auto tradeList = ReadTradesFromObj(trades);
         const auto cfg = ReadConfig(config);
-        XvaMarketRiskSettings_ settings;
-        if (!riskSettings.is_none()) {
-            const auto rs = py::cast<py::dict>(riskSettings);
-            ReadOpt(rs, "smooth_epsilon", &settings.smoothEpsilon_);
-            ReadOpt(rs, "verify_with_finite_diff", &settings.verifyWithFiniteDiff_);
-            ReadOpt(rs, "fd_bump", &settings.fdBump_);
-            ReadOpt(rs, "max_fd_checks", &settings.maxFdChecks_);
-        }
+        const auto settings = ReadMarketRiskSettings(cfg.clockGrid_.valuationDate_, riskSettings);
         const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
         XvaMarketRiskResult_ result;
         {
@@ -815,6 +1096,223 @@ namespace {
             result = EvaluateGsrPortfolioXvaMarketRisk(handle, tradeList, cfg, settings);
         }
         return MarketRiskDict(result);
+    }
+
+    py::dict PyEvaluateMultiCcyPortfolioXvaMarketRisk(const py::dict& multiCcyModel,
+                                                      const py::iterable& trades,
+                                                      const py::dict& config,
+                                                      const py::object& riskSettings) {
+        const auto mdl = ReadMultiCcyModel(multiCcyModel);
+        Vector_<MultiCcyXvaTrade_> tradeList;
+        for (const auto& item : trades)
+            tradeList.push_back(ReadMultiCcyTrade(py::cast<py::dict>(item)));
+        const auto cfg = ReadConfig(config);
+        const auto settings = ReadMarketRiskSettings(cfg.clockGrid_.valuationDate_, riskSettings);
+        XvaMarketRiskResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = EvaluateMultiCcyPortfolioXvaMarketRisk(mdl, tradeList, cfg, settings);
+        }
+        return MarketRiskDict(result);
+    }
+
+    py::dict PyEvaluatePortfolioWithBermudansMarketRisk(const std::shared_ptr<ModelData_>& model,
+                                                        const py::object& linearTrades,
+                                                        const py::iterable& bermudans,
+                                                        const py::dict& config,
+                                                        const py::object& riskSettings) {
+        const auto linearList = ReadTradesFromObj(linearTrades);
+        Vector_<BermudanSwaptionSpec_> bermList;
+        for (const auto& item : bermudans)
+            bermList.push_back(ReadBermudan(py::cast<py::dict>(item)));
+        const auto cfg = ReadConfig(config);
+        const auto settings = ReadMarketRiskSettings(cfg.clockGrid_.valuationDate_, riskSettings);
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        XvaMarketRiskResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = EvaluatePortfolioWithBermudansMarketRisk(handle, linearList, bermList, cfg, settings);
+        }
+        return MarketRiskDict(result);
+    }
+
+    py::dict PyEvaluateGsrPortfolioXvaSecondOrderRisk(const std::shared_ptr<ModelData_>& model,
+                                                      const py::object& trades,
+                                                      const py::dict& config,
+                                                      const py::object& settings) {
+        const auto tradeList = ReadTradesFromObj(trades);
+        const auto cfg = ReadConfig(config);
+        const auto so = ReadSecondOrderSettings(settings);
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        XvaSecondOrderRiskResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = EvaluateGsrPortfolioXvaSecondOrderRisk(handle, tradeList, cfg, so);
+        }
+        return SecondOrderRiskDict(result);
+    }
+
+    py::dict PyEvaluateMultiCcyPortfolioXvaSecondOrderRisk(const py::dict& multiCcyModel,
+                                                           const py::iterable& trades,
+                                                           const py::dict& config,
+                                                           const py::object& settings) {
+        const auto mdl = ReadMultiCcyModel(multiCcyModel);
+        Vector_<MultiCcyXvaTrade_> tradeList;
+        for (const auto& item : trades)
+            tradeList.push_back(ReadMultiCcyTrade(py::cast<py::dict>(item)));
+        const auto cfg = ReadConfig(config);
+        const auto so = ReadSecondOrderSettings(settings);
+        XvaSecondOrderRiskResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = EvaluateMultiCcyPortfolioXvaSecondOrderRisk(mdl, tradeList, cfg, so);
+        }
+        return SecondOrderRiskDict(result);
+    }
+
+    std::shared_ptr<NettingSetSnapshot_> PyBuildGsrNettingSetSnapshot(const std::shared_ptr<ModelData_>& model,
+                                                                      const py::object& baseTrades,
+                                                                      const py::dict& config,
+                                                                      const py::object& extraSimDates) {
+        const auto tradeList = ReadTradesFromObj(baseTrades);
+        const auto cfg = ReadConfig(config);
+        Vector_<Date_> extra;
+        if (!extraSimDates.is_none())
+            extra = ReadDates(py::cast<py::iterable>(extraSimDates));
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        NettingSetSnapshot_ snap;
+        {
+            py::gil_scoped_release release;
+            snap = BuildGsrNettingSetSnapshot(handle, tradeList, cfg, extra);
+        }
+        return std::make_shared<NettingSetSnapshot_>(std::move(snap));
+    }
+
+    py::dict PyEvaluateFastIncrementalFromSnapshot(const std::shared_ptr<NettingSetSnapshot_>& snapshot, const py::object& candidateTrades) {
+        REQUIRE(bool(snapshot), "InvalidSnapshotIncremental: null snapshot");
+        const auto candList = ReadTradesFromObj(candidateTrades);
+        IncrementalXvaResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = EvaluateFastIncrementalFromSnapshot(*snapshot, candList);
+        }
+        return IncrementalResultDict(result);
+    }
+
+    py::dict PyComputeXvaTradeAllocation(const std::shared_ptr<ModelData_>& model,
+                                         const py::object& trades,
+                                         const py::dict& config,
+                                         const py::object& settings) {
+        const auto tradeList = ReadTradesFromObj(trades);
+        const auto cfg = ReadConfig(config);
+        XvaTradeAllocationSettings_ as;
+        if (!settings.is_none()) {
+            const auto d = py::cast<py::dict>(settings);
+            if (HasNonNone(d, "method")) {
+                if (py::isinstance<XvaAllocationMethod_>(d["method"]))
+                    as.method_ = py::cast<XvaAllocationMethod_>(d["method"]);
+                else {
+                    const std::string m = py::cast<std::string>(d["method"]);
+                    as.method_ = (m == "Euler" || m == "euler") ? XvaAllocationMethod_::Euler : XvaAllocationMethod_::AumannShapley;
+                }
+            }
+            ReadOpt(d, "quadrature_order", &as.quadratureOrder_);
+            ReadOpt(d, "csa_smooth_epsilon", &as.csaSmoothEpsilon_);
+            ReadOpt(d, "exact_efficiency_reconciliation", &as.exactEfficiencyReconciliation_);
+        }
+        const Handle_<ModelData_> handle{std::shared_ptr<const ModelData_>(model)};
+        PortfolioTradeAllocationResult_ result;
+        {
+            py::gil_scoped_release release;
+            result = ComputeXvaTradeAllocation(handle, tradeList, cfg, as);
+        }
+        return AllocationResultDict(result);
+    }
+
+    const GSRCurveData_& ExtractGsrCurveForJacobian(const std::shared_ptr<ModelData_>& model) {
+        if (const auto* g1 = dynamic_cast<const GSRModelData_*>(model.get())) {
+            if (g1->curve_)
+                return *g1->curve_;
+        } else if (const auto* gm = dynamic_cast<const MultiFactorGSRModelData_*>(model.get())) {
+            if (gm->curve_)
+                return *gm->curve_;
+        }
+        THROW("InvalidParCurveJacobian: requires GSRModelData_ or MultiFactorGSRModelData_");
+    }
+
+    py::dict PyBootstrapParSwapCurveJacobian(const std::shared_ptr<ModelData_>& model, const py::iterable& instruments) {
+        const auto insts = ReadParRateInstruments(instruments);
+        const GSRCurveData_& curve = ExtractGsrCurveForJacobian(model);
+        ParCurveJacobianResult_ jac;
+        {
+            py::gil_scoped_release release;
+            jac = BootstrapParSwapCurveJacobian(curve, insts);
+        }
+        py::dict out;
+        out["instrument_ids"] = StringList(jac.instrumentIds_);
+        out["par_rates"] = XvaBuffer_(jac.parRates_, {static_cast<py::ssize_t>(jac.parRates_.size())});
+        out["invertible"] = jac.invertible_;
+        auto matBuf = [](const Matrix_<>& m) {
+            Vector_<> flat(static_cast<size_t>(m.Rows() * m.Cols()));
+            for (int r = 0; r < m.Rows(); ++r)
+                for (int c = 0; c < m.Cols(); ++c)
+                    flat[static_cast<size_t>(r * m.Cols() + c)] = m(r, c);
+            return XvaBuffer_(flat, {static_cast<py::ssize_t>(m.Rows()), static_cast<py::ssize_t>(m.Cols())});
+        };
+        out["d_par_rate_d_log_df"] = matBuf(jac.dParRateDLogDf_);
+        out["d_log_df_d_par_rate"] = matBuf(jac.dLogDfDParRate_);
+        out["aad_diagnostics"] = AadDiagnosticsDict(jac.aadDiagnostics_);
+        return out;
+    }
+
+    py::dict PyBootstrapCdsHazardJacobian(const Date_& valDate, const py::dict& cdsCtxDict) {
+        const auto ctx = ReadCdsQuoteContext(valDate, cdsCtxDict);
+        CdsHazardJacobian_ jac;
+        {
+            py::gil_scoped_release release;
+            jac = BootstrapCdsHazardJacobian(ctx.schedule_, ctx.quotes_, *ctx.discount_);
+        }
+        Vector_<Date_> dates;
+        Vector_<> hazVals;
+        for (const auto& hp : jac.hazards_) {
+            dates.push_back(hp.through_);
+            hazVals.push_back(hp.hazard_);
+        }
+        py::dict out;
+        out["pillar_dates"] = DateList(dates);
+        out["hazards"] = XvaBuffer_(hazVals, {static_cast<py::ssize_t>(hazVals.size())});
+        out["used_compiled_jit"] = jac.usedCompiledJit_;
+        Vector_<> flat(static_cast<size_t>(jac.dHazardDSpread_.Rows() * jac.dHazardDSpread_.Cols()));
+        for (int r = 0; r < jac.dHazardDSpread_.Rows(); ++r)
+            for (int c = 0; c < jac.dHazardDSpread_.Cols(); ++c)
+                flat[static_cast<size_t>(r * jac.dHazardDSpread_.Cols() + c)] = jac.dHazardDSpread_(r, c);
+        out["d_hazard_d_spread"] = XvaBuffer_(
+            flat, {static_cast<py::ssize_t>(jac.dHazardDSpread_.Rows()), static_cast<py::ssize_t>(jac.dHazardDSpread_.Cols())});
+        return out;
+    }
+
+    py::dict PyAggregatePrecomputedExposures(const py::dict& exposureChunk, const py::dict& config) {
+        const auto cfg = ReadConfig(config);
+        TradeExposureChunk_ chunk;
+        chunk.observationDates_ = ReadDates(exposureChunk["observation_dates"]);
+        for (const auto& s : py::cast<py::iterable>(exposureChunk["trade_ids"]))
+            chunk.tradeIds_.push_back(String_(py::cast<std::string>(s)));
+        for (const auto& s : py::cast<py::iterable>(exposureChunk["netting_set_ids"]))
+            chunk.nettingSetIds_.push_back(String_(py::cast<std::string>(s)));
+        chunk.mtm_ = ReadDoubleVector(exposureChunk["mtm"]);
+        chunk.discountFactors_ = ReadDoubleVector(exposureChunk["discount_factors"]);
+        chunk.identity_.modelDigest_ = String_("precomputed");
+        chunk.identity_.numeraireCcy_ = String_("EUR");
+        chunk.identity_.simGrid_ = chunk.observationDates_;
+        chunk.identity_.rngSignature_ = String_("precomputed");
+        chunk.identity_.pathCount_ = chunk.NumPaths();
+        chunk.identity_.boundary_ = cfg.paymentBoundary_;
+        PortfolioXvaResult_ res;
+        {
+            py::gil_scoped_release release;
+            res = AggregatePrecomputedExposures(chunk, cfg);
+        }
+        return ResultDict(res);
     }
 
     py::dict PyEvaluateBermudanSwaptionExposure(const std::shared_ptr<ModelData_>& model, const py::dict& bermudan, const py::dict& config) {
@@ -838,10 +1336,10 @@ namespace {
     }
 
     py::dict PyEvaluateGsrPortfolioWithBermudansXva(const std::shared_ptr<ModelData_>& model,
-                                                    const py::iterable& linearTrades,
+                                                    const py::object& linearTrades,
                                                     const py::iterable& bermudans,
                                                     const py::dict& config) {
-        const auto linearList = ReadTradeList(linearTrades);
+        const auto linearList = ReadTradesFromObj(linearTrades);
         Vector_<BermudanSwaptionSpec_> bermList;
         for (const auto& item : bermudans)
             bermList.push_back(ReadBermudan(py::cast<py::dict>(item)));
@@ -981,12 +1479,50 @@ void init_bindings_xvaworkflows(py::module_& m) {
         .def_property_readonly("data_ptr", &XvaBuffer_::DataPtr)
         .def("tolist", &XvaBuffer_::ToList);
 
+    py::class_<XvaPortfolioBuilder_>(m, "XvaPortfolioBuilder_")
+        .def(py::init<>())
+        .def("add_trade", &XvaPortfolioBuilder_::AddTrade, "trade_id"_a, "netting_set_id"_a)
+        .def("add_vanilla_swap", &XvaPortfolioBuilder_::AddVanillaSwap, "trade_id"_a, "netting_set_id"_a, "start_date"_a, "num_periods"_a,
+             "period_days"_a, "notional"_a, "fixed_rate"_a, "pay_fixed"_a)
+        .def("add_fixed_coupons_columnar", &XvaPortfolioBuilder_::AddFixedCouponsColumnar, "base_date"_a, "trade_indices"_a, "pay_day_offsets"_a,
+             "amounts"_a)
+        .def("add_float_coupons_columnar", &XvaPortfolioBuilder_::AddFloatCouponsColumnar, "base_date"_a, "trade_indices"_a, "fix_day_offsets"_a,
+             "start_day_offsets"_a, "end_day_offsets"_a, "pay_day_offsets"_a, "notionals"_a, "rate_accruals"_a, "pay_accruals"_a, "spreads"_a)
+        .def("size", &XvaPortfolioBuilder_::Size)
+        .def("clear", &XvaPortfolioBuilder_::Clear);
+
+    py::class_<NettingSetSnapshot_, std::shared_ptr<NettingSetSnapshot_>>(m, "NettingSetSnapshot_")
+        .def_property_readonly("num_paths", [](const NettingSetSnapshot_& s) { return s.numPaths_; })
+        .def_property_readonly("num_factors", [](const NettingSetSnapshot_& s) { return s.numFactors_; })
+        .def_property_readonly("memory_bytes", &NettingSetSnapshot_::MemoryBytes)
+        .def_property_readonly("netting_set_ids", [](const NettingSetSnapshot_& s) { return StringList(s.nettingSetIds_); });
+
+    py::enum_<XvaAllocationMethod_>(m, "XvaAllocationMethod_")
+        .value("Euler", XvaAllocationMethod_::Euler)
+        .value("AumannShapley", XvaAllocationMethod_::AumannShapley);
+
     BindXvaEnums(m);
 
     m.def("EvaluateGsrPortfolioXva", &PyEvaluateGsrPortfolioXva, "model"_a, "trades"_a, "config"_a);
     m.def("EvaluateIncrementalGsrPortfolioXva", &PyEvaluateIncrementalGsrPortfolioXva, "model"_a, "base_trades"_a, "incremental_trades"_a, "config"_a);
     m.def("ComputeCreditCurveRisk", &PyComputeCreditCurveRisk, "base_result"_a, "config"_a, "counterparty_cds"_a = py::none(), "own_cds"_a = py::none());
+    m.def("ComputeFullXvaProfileRisk", &PyComputeFullXvaProfileRisk, "base_result"_a, "config"_a, "fc_config"_a,
+          "counterparty_cds"_a = py::none(), "own_cds"_a = py::none());
     m.def("EvaluateGsrPortfolioXvaMarketRisk", &PyEvaluateGsrPortfolioXvaMarketRisk, "model"_a, "trades"_a, "config"_a, "risk_settings"_a = py::none());
+    m.def("EvaluateMultiCcyPortfolioXvaMarketRisk", &PyEvaluateMultiCcyPortfolioXvaMarketRisk, "model"_a, "trades"_a, "config"_a,
+          "risk_settings"_a = py::none());
+    m.def("EvaluatePortfolioWithBermudansMarketRisk", &PyEvaluatePortfolioWithBermudansMarketRisk, "model"_a, "linear_trades"_a, "bermudans"_a,
+          "config"_a, "risk_settings"_a = py::none());
+    m.def("EvaluateGsrPortfolioXvaSecondOrderRisk", &PyEvaluateGsrPortfolioXvaSecondOrderRisk, "model"_a, "trades"_a, "config"_a,
+          "settings"_a = py::none());
+    m.def("EvaluateMultiCcyPortfolioXvaSecondOrderRisk", &PyEvaluateMultiCcyPortfolioXvaSecondOrderRisk, "model"_a, "trades"_a, "config"_a,
+          "settings"_a = py::none());
+    m.def("BuildGsrNettingSetSnapshot", &PyBuildGsrNettingSetSnapshot, "model"_a, "base_trades"_a, "config"_a, "extra_sim_dates"_a = py::none());
+    m.def("EvaluateFastIncrementalFromSnapshot", &PyEvaluateFastIncrementalFromSnapshot, "snapshot"_a, "candidate_trades"_a);
+    m.def("ComputeXvaTradeAllocation", &PyComputeXvaTradeAllocation, "model"_a, "trades"_a, "config"_a, "settings"_a = py::none());
+    m.def("BootstrapParSwapCurveJacobian", &PyBootstrapParSwapCurveJacobian, "model"_a, "instruments"_a);
+    m.def("BootstrapCdsHazardJacobian", &PyBootstrapCdsHazardJacobian, "valuation_date"_a, "cds_context"_a);
+    m.def("AggregatePrecomputedExposures", &PyAggregatePrecomputedExposures, "exposure_chunk"_a, "config"_a);
     m.def("EvaluateBermudanSwaptionExposure", &PyEvaluateBermudanSwaptionExposure, "model"_a, "bermudan"_a, "config"_a);
     m.def("EvaluateGsrPortfolioWithBermudansXva", &PyEvaluateGsrPortfolioWithBermudansXva, "model"_a, "linear_trades"_a, "bermudans"_a, "config"_a);
     m.def("EvaluateMultiCcyPortfolioXva", &PyEvaluateMultiCcyPortfolioXva, "model"_a, "trades"_a, "config"_a);

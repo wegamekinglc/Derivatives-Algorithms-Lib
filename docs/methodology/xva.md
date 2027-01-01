@@ -1,10 +1,13 @@
 # Counterparty Credit Risk and xVA
 
 DAL implements native counterparty exposure, bilateral variation margin,
-incremental xVA, two-layer reverse-mode AAD sensitivities, Bermudan AMC
-exposure, multi-currency GSR-FX simulation, and funding/capital adjustments
-under `dal-cpp/dal/risk/xva/` (`namespace Dal::Xva`), with public facade entry
-points in `<dal-public/src/xvavaluation.hpp>` and Python bindings in
+incremental xVA, cached netting-set snapshots, trade-level Aumann–Shapley
+allocation, full-scope two-layer reverse-mode AAD and second-order cross-Gamma
+sensitivities, Bermudan AMC exposure, multi-currency GSR-FX simulation, and
+funding/capital adjustments under `dal-cpp/dal/risk/xva/` (`namespace Dal::Xva`),
+with public facade entry points in `<dal-public/src/xvavaluation.hpp>`, Excel
+worksheet bindings in `dal-excel/src/__xva.cpp`, and Python bindings (including
+zero-copy buffer-protocol portfolio construction via `XvaPortfolioBuilder_`) in
 `dal-python/src/bindings/xvaworkflows.cpp`.
 
 ## Streaming Chunk Architecture
@@ -87,33 +90,74 @@ ScenarioIdentity_ + GsrPathEngine_ / MultiCcyPathEngine_
   coupled to market state factors while recalibrating each interval so path
   averages reproduce the target marginal survival curve.
 
-## Incremental xVA and Two-Layer AAD Risk
+## Incremental xVA, Snapshots, Allocation, and Full-Scope AAD Risk
 
 - **True incremental xVA (`incremental.hpp`)**:
   `EvaluateIncrementalGsrPortfolioXva` evaluates base and `base + incremental`
   portfolios on the exact same streamed path chunks, re-running CSA margin
   recurrence for affected netting sets rather than approximating with
   standalone risk or fixed-sign allocations.
-- **Layer-1 credit AAD (`ComputeCreditCurveRisk` in `risk.hpp`)**:
-  compiles the exposure-weighted survival integral once through
-  `AAD::Jit::RecordScope_` + `CompileWide()` (AVX2/AVX-512 SIMD) and
-  differentiates CVA / DVA with respect to hazard knots and recovery rates
-  directly from cached discounted exposure profiles in sub-millisecond time
-  (`~0.18 ms`), optionally pulling hazard deltas back to CDS par spreads via
-  `CdsQuoteRiskContext_`. Diagnostics are exported in `XvaAadDiagnostics_`
-  (`usedCompiledJit_`, `jitLanes_`, `jitCodeBytes_`, `jitCompileSeconds_`,
-  `aadEngine_`, `fallbackReason_`).
-- **Layer-2 market AAD (`EvaluateGsrPortfolioXvaMarketRisk` in `risk.hpp`,
-  `riskmarket.cpp`)**: compiles a single multi-output (CVA + DVA) whole-path
-  SIMD JIT kernel (`EntryProfile_::AAD_BATCH`) using algebraic netting-set
-  cashflow folding, `Op_::LOOP` for contiguous GSR evolution segments, and
-  automatic checkpointed multi-segment JIT (`jitSegments_`) whenever large
-  portfolios would otherwise exceed the per-kernel slot limit. This achieves
-  exact $O(1)$ runtime scaling in curve-knot count (4 to 40 curve knots in
-  `~10 ms` 1T / `~1.9 ms` 32T on 4,096 paths × 21 dates; 200 swaps × 101 dates
-  in `~65 ms` 1T / `~10.8 ms` 32T) with optional smooth positive-part
-  approximation (`smoothEpsilon_`) and automatic `AADET` fallback when JIT is
-  disabled or unavailable.
+- **Cached pre-trade incremental snapshots (`snapshot.hpp`, `snapshot.cpp`)**:
+  `BuildGsrNettingSetSnapshot` caches shared GSR path states, discount factors,
+  netting-set MTMs, optional foreign CSA FX, and base exposure profiles using
+  cache-bounded worker chunks. `EvaluateFastIncrementalFromSnapshot` revalues
+  only candidate trades and updates only affected netting sets and their CSAs,
+  preserving exact parity with full incremental evaluation while cutting
+  200-swap × 5-CSA × 101-date × 16,384-path pre-trade latency to `~47 ms` (8T).
+- **Trade-level xVA allocation (`snapshot.hpp`, `snapshot.cpp`)**:
+  `ComputeXvaTradeAllocation` supports both `Euler` and `AumannShapley`
+  allocations. Under nonlinear bilateral CSAs, `AumannShapley` integrates
+  closed-form 1D reverse-mode CSA path adjoints along the scaling ray
+  $s \in [0, 1]$ via 16-point Gauss–Legendre quadrature with symmetric
+  efficiency reconciliation so trade allocations plus baseline collateral sum
+  exactly to netting-set CVA/DVA (`0.0` residual).
+- **Layer-1 credit and full-profile AAD (`ComputeCreditCurveRisk`,
+  `ComputeFullXvaProfileRisk` in `risk.hpp`, `risk.cpp`)**:
+  compiles the exposure-weighted survival and funding/collateral/margin/capital
+  integrals once through `AAD::Jit::RecordScope_` + `CompileWide()` (AVX2/AVX-512
+  SIMD) and differentiates CVA, DVA, FVA, ColVA, MVA, KVA, and
+  `TotalXvaValueImpact` with respect to hazard knots, recovery rates, funding
+  spreads, collateral spreads, IM funding spreads, and capital hurdle rates in
+  sub-millisecond time (`~0.27 ms`), optionally pulling hazard deltas back to
+  CDS par spreads via `CdsQuoteRiskContext_`. Diagnostics are exported in
+  `XvaAadDiagnostics_` (`usedCompiledJit_`, `jitLanes_`, `jitCodeBytes_`,
+  `jitCompileSeconds_`, `aadEngine_`, `fallbackReason_`, `jitSegments_`).
+- **Layer-2 full-scope market AAD (`risk.hpp`, `riskmarket.cpp`,
+  `xvariskextended.cpp`, `multiccyrisk.cpp`)**:
+  compiles whole-path multi-output (CVA + DVA + optional FVA + ColVA) SIMD JIT
+  kernels (`EntryProfile_::AAD_BATCH`) with algebraic netting-set cashflow
+  folding, `Op_::LOOP` for contiguous GSR evolution segments, and automatic
+  checkpointed multi-segment JIT (`jitSegments_`) for large books:
+  - `EvaluateGsrPortfolioXvaMarketRisk` covers passive books (`~11 ms` 1T /
+    `~2.2 ms` 32T, exact $O(1)$ across 4 to 40 curve knots) and full bilateral
+    CSA + dual-clock MPOR + foreign cash CSA FX + FVA/ColVA + factor-coupled
+    WWR (`~17 ms` 1T / `~3.6 ms` 32T on 10 swaps × 4,096 paths; `~315 ms` 1T /
+    `~101 ms` 32T on 200 swaps × 5 CSAs × 101 dates across 5 JIT segments).
+  - `EvaluatePortfolioWithBermudansMarketRisk` propagates frozen AMC exercise
+    boundaries inside the compiled SIMD JIT kernel alongside linear trades.
+  - `EvaluateMultiCcyPortfolioXvaMarketRisk` differentiates domestic and
+    foreign GSR curves/vols/loadings, FX spots/vols, explicit cross-currency
+    basis curves (`xccy_basis:<CCY>:log_df:<i>`), FX forwards, and multi-currency
+    CSA + MPOR + FVA/ColVA on the same compiled SIMD JIT backend (`~24 ms` 1T /
+    `~3.8 ms` 32T).
+  - All Layer-2 paths support optional smooth max / CSA transitions
+    (`smoothEpsilon_`, `csaSmoothEpsilon_`) and automatic `AADET` fallback when
+    JIT is disabled or unavailable.
+- **Quote-risk pullback and second-order cross-Gamma (`quoteriskxva.hpp`,
+  `quoteriskxva.cpp`)**:
+  - `BootstrapParSwapCurveJacobian` differentiates deposit/par-swap rates with
+    respect to curve log-DF knots on compiled JIT and inverts the Jacobian for
+    `PullbackXvaMarketRiskToQuotes` (par-swap DV01, FX 1% Delta / 1-vol-pt
+    Vega, CDS CS01). `PullbackXvaMarketRiskWithProvenance` and
+    `PullbackXvaMarketRiskWithStagedRecord` bridge directly into
+    `RateQuoteRiskProvenance_` and `StagedMultiCurveCalibrationRecord_`.
+  - `EvaluateGsrPortfolioXvaSecondOrderRisk` and
+    `EvaluateMultiCcyPortfolioXvaSecondOrderRisk` construct exact
+    Forward-over-Reverse tangent graphs via `AAD::Jit::BuildTangentGraph` with
+    a $C^2$ convex quintic smooth max (`SmoothC2PosPart`) to compute IR×Credit,
+    IR×IR, IR×FX, and FX×FX cross-Gamma matrices on compiled wide SIMD JIT
+    (`~15 ms` 1T / `~3.9 ms` 8T on 10 swaps × 4,096 paths), with a portable
+    scalar graph interpreter fallback on non-JIT hosts.
 
 ## Funding, Collateral, Margin, and Capital Policies
 
@@ -136,14 +180,17 @@ policy-driven adjustments on top of CVA/DVA profiles:
 ## Benchmarks, DiffFusion.jl Comparison, and Verification
 
 See [DAL vs DiffFusion.jl xVA Numerical Accuracy and Performance Comparison](xva-difffusion-comparison.md)
-for the complete six-suite head-to-head comparison against `DiffFusion.jl`
+for the complete eight-suite head-to-head comparison against `DiffFusion.jl`
 (`v0.10`, commit `dadfb68ed`) covering netting, bilateral CSA return-call
 semantics, $O(1)$ compiled SIMD JIT AAD scaling, Bermudan AMC exposure,
-multi-currency GSR-FX, and enhanced GSR-SLV smile calibration.
+multi-currency GSR-FX, enhanced GSR-SLV smile calibration, 200-swap large-scale
+portfolios, and full-scope CSA/Multi-Ccy AAD, second-order cross-Gamma,
+snapshot pre-trade incremental, and Aumann–Shapley allocation.
 
 Enable benchmarks and run `xva_perf` to measure streaming exposure, CSA
-recurrence, Layer-1 credit AAD, Layer-2 $O(1)$ market AAD knot scaling, and
-multi-currency throughput:
+recurrence, Layer-1 credit AAD, Layer-2 $O(1)$ market AAD knot scaling,
+CSA+FVA/Multi-Ccy/2nd-order cross-Gamma JIT AAD, Aumann–Shapley allocation,
+and 200-swap snapshot incremental throughput:
 
 ```bash
 cmake --preset=Release-linux -S . -B build/Release-linux -DDAL_CPP_BUILD_BENCHMARKS=ON
@@ -154,6 +201,7 @@ cmake --build build/Release-linux --target xva_perf
 Unit and integration coverage lives in:
 
 - `dal-cpp/tests/curve/test_survival.cpp` and `test_survival_jacobian.cpp`
-- `dal-cpp/tests/risk/xva/test_xva_phase1.cpp` through `test_xva_phase5_perf_jit.cpp`
+- `dal-cpp/tests/risk/xva/test_xva_phase1.cpp` through `test_xva_phase6_full_aad.cpp`
 - `dal-public/tests/test_xva_facade.cpp`
+- `dal-excel/tests/test_excel_xva.cpp`
 - `dal-python/tests/test_xva_workflows.py`

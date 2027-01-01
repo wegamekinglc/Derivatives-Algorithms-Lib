@@ -69,4 +69,53 @@ namespace Dal {
             return Xva::EvaluateGsrPortfolioWithBermudansXva(*gsrmf, linearTrades, bermudans, config);
         THROW("UnsupportedXvaModel: portfolio with Bermudans requires a single- or multi-factor GSR model");
     }
+
+    XvaMarketRiskResult_ EvaluatePortfolioWithBermudansMarketRisk(const Handle_<ModelData_>& model,
+                                                                  const Vector_<XvaTrade_>& linearTrades,
+                                                                  const Vector_<BermudanSwaptionSpec_>& bermudans,
+                                                                  const XvaEvaluationConfig_& config,
+                                                                  const XvaMarketRiskSettings_& riskSettings) {
+        REQUIRE(bool(model), "InvalidXvaModel: null model handle");
+        if (const auto* gsr1f = dynamic_cast<const GSRModelData_*>(model.get()))
+            return Xva::EvaluatePortfolioWithBermudansMarketRisk(*gsr1f, linearTrades, bermudans, config, riskSettings);
+        if (const auto* gsrmf = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
+            return Xva::EvaluatePortfolioWithBermudansMarketRisk(*gsrmf, linearTrades, bermudans, config, riskSettings);
+        THROW("UnsupportedXvaModel: Bermudan market risk requires a single- or multi-factor GSR model");
+    }
+
+    XvaSecondOrderRiskResult_ EvaluateGsrPortfolioXvaSecondOrderRisk(const Handle_<ModelData_>& model,
+                                                                     const Vector_<XvaTrade_>& trades,
+                                                                     const XvaEvaluationConfig_& config,
+                                                                     const XvaSecondOrderRiskSettings_& settings) {
+        REQUIRE(bool(model), "InvalidXvaModel: null model handle");
+        if (const auto* gsr1f = dynamic_cast<const GSRModelData_*>(model.get()))
+            return Xva::EvaluateGsrPortfolioXvaSecondOrderRisk(*gsr1f, trades, config, settings);
+        if (const auto* gsrmf = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
+            return Xva::EvaluateGsrPortfolioXvaSecondOrderRisk(*gsrmf, trades, config, settings);
+        THROW("UnsupportedXvaModel: xVA second-order risk requires a single- or multi-factor GSR model");
+    }
+
+    NettingSetSnapshot_ BuildGsrNettingSetSnapshot(const Handle_<ModelData_>& model,
+                                                   const Vector_<XvaTrade_>& baseTrades,
+                                                   const XvaEvaluationConfig_& config,
+                                                   const Vector_<Date_>& extraSimulationDates) {
+        REQUIRE(bool(model), "InvalidXvaModel: null model handle");
+        if (const auto* gsr1f = dynamic_cast<const GSRModelData_*>(model.get()))
+            return Xva::BuildGsrNettingSetSnapshot(*gsr1f, baseTrades, config, extraSimulationDates);
+        if (const auto* gsrmf = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
+            return Xva::BuildGsrNettingSetSnapshot(*gsrmf, baseTrades, config, extraSimulationDates);
+        THROW("UnsupportedXvaModel: netting set snapshot requires a single- or multi-factor GSR model");
+    }
+
+    PortfolioTradeAllocationResult_ ComputeXvaTradeAllocation(const Handle_<ModelData_>& model,
+                                                              const Vector_<XvaTrade_>& trades,
+                                                              const XvaEvaluationConfig_& config,
+                                                              const XvaTradeAllocationSettings_& settings) {
+        REQUIRE(bool(model), "InvalidXvaModel: null model handle");
+        if (const auto* gsr1f = dynamic_cast<const GSRModelData_*>(model.get()))
+            return Xva::ComputeXvaTradeAllocation(*gsr1f, trades, config, settings);
+        if (const auto* gsrmf = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
+            return Xva::ComputeXvaTradeAllocation(*gsrmf, trades, config, settings);
+        THROW("UnsupportedXvaModel: trade allocation requires a single- or multi-factor GSR model");
+    }
 } // namespace Dal
