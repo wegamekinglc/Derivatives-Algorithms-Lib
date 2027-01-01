@@ -91,6 +91,7 @@ class CheckoutDependenciesTests(unittest.TestCase):
         update = next(call for call in calls if "update" in call)
         self.assertIn("--recursive", update)
         self.assertIn("--init", update)
+        self.assertIn("--jobs=4", update)
         self.assertIn("submodule.dal-cpp/externals/eigen.update=none", update)
         self.assertIn("url.https://github.com/.insteadOf=git@github.com:", update)
         eigen.assert_called_once_with(root)

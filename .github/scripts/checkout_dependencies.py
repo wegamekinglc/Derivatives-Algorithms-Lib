@@ -52,7 +52,7 @@ def checkout_dependencies(root):
     git(root, "submodule", "sync", "--recursive")
     git(root, "-c", "url.https://github.com/.insteadOf=git@github.com:",
         "-c", "submodule.dal-cpp/externals/eigen.update=none",
-        "submodule", "update", "--init", "--recursive")
+        "submodule", "update", "--init", "--recursive", "--jobs=4")
     checkout_eigen(root)
 
 
