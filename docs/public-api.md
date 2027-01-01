@@ -70,6 +70,7 @@ do not define a public calling contract.
 | `<dal-public/src/marketivearlyexercisepde.hpp>` | `EvaluateMarketIvEarlyExercisePde`, `EvaluateMarketIvEarlyExercisePdeQuoteRisk`, `EvaluateMarketIvEarlyExercisePdePortfolioQuoteRisk`              |
 | `<dal-public/src/value.hpp>`                    | Monte Carlo value, named second-order selection, scalar/weighted/blocked risk, and script diagnostics                                              |
 | `<dal-public/src/portfoliorisk.hpp>`            | Ordered portfolio axes and owning weighted/Jacobian results                                                                                        |
+| `<dal-public/src/xvavaluation.hpp>`             | [Counterparty exposure, CSA, incremental xVA, AAD xVA risk, Bermudan AMC exposure, and multi-currency/FVA workflows](methodology/xva.md)           |
 | `<dal-public/src/calibrationrisk.hpp>`          | Owning common calibration pullback and quote-risk results                                                                                          |
 | `<dal-public/src/calibrationinstrument.hpp>`    | Calibration instrument construction, script contracts and fitting                                                                                  |
 | `<dal-public/src/calibrationriskrequest.hpp>`   | `CalibrationRiskRequest_` and request validation                                                                                                   |

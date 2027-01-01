@@ -21,7 +21,8 @@ set(DAL_BENCHMARK_TARGETS
     threadpool_perf
     stacks_perf
     rate_risk_perf
-    quote_risk_perf)
+    quote_risk_perf
+    xva_perf)
 
 foreach(benchmark_target IN LISTS DAL_BENCHMARK_TARGETS)
     add_subdirectory(${benchmark_target})
