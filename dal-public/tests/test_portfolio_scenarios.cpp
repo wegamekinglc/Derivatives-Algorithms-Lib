@@ -3,6 +3,7 @@
 #include <dal-public/src/curvedata.hpp>
 #include <dal-public/src/models.hpp>
 #include <dal-public/src/portfolioscenarios.hpp>
+#include <dal-public/src/quotescenarios.hpp>
 
 using namespace Dal;
 
@@ -24,6 +25,43 @@ namespace {
                                  IrsTradeTerms_{terms}});
         result.options_.push_back({"put", Ccy_("USD"), {OptionType_("PUT"), 100.0, {END}}, NewBSModelData("BS", 100.0, 0.2, 0.05, 0.0)});
         return result;
+    }
+
+    void CheckBatchPrices(int count, double strike, double vol, int daysToExpiry = 365) {
+        SCOPED_TRACE(testing::Message() << "count=" << count << " vol=" << vol << " days=" << daysToExpiry);
+        const Date_ today(2026, 1, 15);
+        const auto expiry = today.AddDays(daysToExpiry);
+        QuoteScenarioPortfolio_ book;
+        auto& portfolio = book.positions_;
+        portfolio.market_.valuationTime_ = DateTime_(today, 9);
+        portfolio.market_.resultCurrency_ = Ccy_("USD");
+        Vector_<ScenarioShift_> shifts;
+        Vector_<QuoteShift_> quoteShifts;
+        for (int i = 0; i < count; ++i) {
+            const auto id = "opt" + String::FromInt(i);
+            const auto model = NewBSModelData("BS", strike - 1.0, vol, 0.0, 0.0);
+            portfolio.options_.push_back({id, Ccy_("USD"), {OptionType_(i % 2 ? "PUT" : "CALL"), strike, {expiry}}, model});
+            const SpotShift_ shift{id, 1.0, 1.0};
+            shifts.push_back(shift);
+            quoteShifts.push_back(shift);
+        }
+
+        const auto check = [&](const auto& batch, const auto& single) {
+            ASSERT_EQ(batch.size(), 2u);
+            ASSERT_EQ(single.trades_.size(), portfolio.options_.size());
+            ASSERT_EQ(batch[0].trades_.size(), single.trades_.size());
+            for (size_t i = 0; i < single.trades_.size(); ++i) {
+                SCOPED_TRACE(i);
+                const auto& actual = batch[0].trades_[i];
+                const auto& expected = single.trades_[i];
+                ASSERT_TRUE(actual.value_) << actual.error_;
+                ASSERT_TRUE(expected.value_) << expected.error_;
+                ASSERT_NEAR(*actual.value_, *expected.value_, 1e-11);
+            }
+        };
+        // A single scenario would bypass batch pricing.
+        ASSERT_NO_FATAL_FAILURE(check(RevaluePortfolioBatch(portfolio, {shifts, {}}), RevaluePortfolio(portfolio, shifts)));
+        ASSERT_NO_FATAL_FAILURE(check(RevaluePortfolioWithRefitBatch(book, {quoteShifts, {}}), RevaluePortfolioWithRefit(book, quoteShifts)));
     }
 } // namespace
 
@@ -140,6 +178,21 @@ TEST(PortfolioScenarioTest, TestBatchRevalueAndFirstOrderMatchPerScenarioAndIsol
         ASSERT_EQ(brokenBatch[s].changesByCurrency_.count("EUR"), 1u);
     }
     ASSERT_THROW((void)RevaluePortfolioBatch(portfolio, {{}, {SpotShift_{"unknown", 1.0, 0.01}}}), Exception_);
+}
+
+TEST(PortfolioScenarioTest, TestBatchBoundaries) {
+    for (int count : {1, 3, 4, 5, 7, 8, 9})
+        for (double vol : {0.0, 0.2})
+            ASSERT_NO_FATAL_FAILURE(CheckBatchPrices(count, 100.0, vol));
+}
+
+TEST(PortfolioScenarioTest, TestSmallPositiveVolatility) {
+    ASSERT_NO_FATAL_FAILURE(CheckBatchPrices(1, 100'000.0, 1e-14));
+    ASSERT_NO_FATAL_FAILURE(CheckBatchPrices(9, 100'000.0, 1e-14));
+}
+
+TEST(PortfolioScenarioTest, TestSmallStandardDeviationAtShortExpiry) {
+    ASSERT_NO_FATAL_FAILURE(CheckBatchPrices(9, 100'000.0, 1e-13, 1));
 }
 
 TEST(PortfolioScenarioTest, TestLargeBatchSimdOptionsMatchSingleScenario) {
