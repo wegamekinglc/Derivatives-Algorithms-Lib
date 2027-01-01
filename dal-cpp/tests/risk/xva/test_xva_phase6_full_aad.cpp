@@ -263,6 +263,41 @@ TEST(XvaPhase6FullAadTest, TestMultiCcyAndBermudanJitAadMatchFdAndTape) {
     ASSERT_EQ(bRes.cvaSensitivities_.size(), bRes.parameterLabels_.size());
 }
 
+namespace {
+    size_t FindLabelIndexOrSize(const Vector_<String_>& labels, const String_& target) {
+        for (size_t i = 0; i < labels.size(); ++i)
+            if (labels[i] == target)
+                return i;
+        return labels.size();
+    }
+
+    void VerifyJacobianInverseIdentity(const Matrix_<>& j, const Matrix_<>& jInv) {
+        for (int r = 0; r < j.Rows(); ++r)
+            for (int c = 0; c < jInv.Cols(); ++c) {
+                double s = 0.0;
+                for (int k = 0; k < j.Cols(); ++k)
+                    s += j(r, k) * jInv(k, c);
+                ASSERT_NEAR(s, r == c ? 1.0 : 0.0, 1e-12);
+            }
+    }
+
+    GSRModelData_ ShiftGsrCurveLogDf(const GSRModelData_& mdl, const Date_& today, const Vector_<>& deltaLogDf, double sign, const String_& tag) {
+        auto shifted = mdl.curve_->discountLogDF_;
+        for (size_t k = 0; k < deltaLogDf.size(); ++k)
+            shifted[1 + k] += sign * deltaLogDf[k];
+        return GSRModelData_(tag, Handle_<GSRCurveData_>(new GSRCurveData_(tag, today, "EUR", mdl.curve_->nodeDates_, shifted, {}, Matrix_<>())),
+                             mdl.vol_);
+    }
+
+    Vector_<> SumJacobianColumnsScaled(const Matrix_<>& jInv, double scale) {
+        Vector_<> out(static_cast<size_t>(jInv.Rows()), 0.0);
+        for (int k = 0; k < jInv.Rows(); ++k)
+            for (int m = 0; m < jInv.Cols(); ++m)
+                out[static_cast<size_t>(k)] += jInv(k, m) * scale;
+        return out;
+    }
+} // namespace
+
 TEST(XvaPhase6FullAadTest, TestLayer1FullProfileRiskAndParQuoteRiskPullback) {
     const Date_ today(2026, 1, 5);
     const Date_ y1 = today.AddDays(365), y2 = today.AddDays(730), y3 = today.AddDays(1095);
@@ -291,21 +326,16 @@ TEST(XvaPhase6FullAadTest, TestLayer1FullProfileRiskAndParQuoteRiskPullback) {
 
     const auto profJit = ComputeFullXvaProfileRisk(base, cfg, fc);
     ASSERT_TRUE(profJit.aadDiagnostics_.usedCompiledJit_);
-    // FD check on borrowing spread sensitivity.
     auto fcUp = fc, fcDn = fc;
     const double h = 1e-6;
     fcUp.fva_.borrowingSpread_ = SpreadCurve_::Flat(today, 0.01 + h);
     fcDn.fva_.borrowingSpread_ = SpreadCurve_::Flat(today, 0.01 - h);
     const double fdFva = (EvaluateFundingAndCapitalXva(base, cfg, fcUp, 0.0).fva_ - EvaluateFundingAndCapitalXva(base, cfg, fcDn, 0.0).fva_) /
                          (2.0 * h);
-    size_t bIdx = profJit.parameterLabels_.size();
-    for (size_t i = 0; i < profJit.parameterLabels_.size(); ++i)
-        if (profJit.parameterLabels_[i] == "fva:borrow:0")
-            bIdx = i;
+    const size_t bIdx = FindLabelIndexOrSize(profJit.parameterLabels_, "fva:borrow:0");
     ASSERT_LT(bIdx, profJit.parameterLabels_.size());
     ASSERT_NEAR(profJit.fvaSensitivities_[bIdx], fdFva, 1e-6 * std::max(1.0, std::abs(fdFva)));
 
-    // Par swap curve Jacobian + quote-risk pullback vs direct bumped par-swap FD.
     Vector_<ParRateQuoteInstrument_> insts{
         {"SWAP_1Y", today, y1, {y1}, {1.0}, true, ""},
         {"SWAP_2Y", today, y2, {y1, y2}, {1.0, 1.0}, true, ""},
@@ -314,34 +344,16 @@ TEST(XvaPhase6FullAadTest, TestLayer1FullProfileRiskAndParQuoteRiskPullback) {
     const auto jac = BootstrapParSwapCurveJacobian(*mdl.curve_, insts);
     ASSERT_TRUE(jac.invertible_);
     ASSERT_TRUE(jac.aadDiagnostics_.usedCompiledJit_);
-    // Verify J * J^-1 == I.
-    for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 3; ++c) {
-            double s = 0.0;
-            for (int k = 0; k < 3; ++k)
-                s += jac.dParRateDLogDf_(r, k) * jac.dLogDfDParRate_(k, c);
-            ASSERT_NEAR(s, r == c ? 1.0 : 0.0, 1e-12);
-        }
+    VerifyJacobianInverseIdentity(jac.dParRateDLogDf_, jac.dLogDfDParRate_);
 
     auto cfgNoCsa = cfg;
     cfgNoCsa.csaAgreements_.clear();
     const auto mktRisk = EvaluateGsrPortfolioXvaMarketRisk(mdl, {swap}, cfgNoCsa);
     const auto qr = PullbackXvaMarketRiskToQuotes(mktRisk, *mdl.curve_, insts);
     ASSERT_EQ(qr.cvaDv01_.size(), 3U);
-    // Parallel 1 bp shift of all 3 par swap rates: check chain-rule sum against bumping logDF along J^-1 * 1.
-    Vector_<> dLogDf(3, 0.0);
-    for (int k = 0; k < 3; ++k)
-        for (int m = 0; m < 3; ++m)
-            dLogDf[static_cast<size_t>(k)] += jac.dLogDfDParRate_(k, m) * 1e-4;
-    auto cUp = mdl.curve_->discountLogDF_, cDn = mdl.curve_->discountLogDF_;
-    for (size_t k = 0; k < 3; ++k) {
-        cUp[1 + k] += dLogDf[k];
-        cDn[1 + k] -= dLogDf[k];
-    }
-    const GSRModelData_ mdlUp("u", Handle_<GSRCurveData_>(new GSRCurveData_("u", today, "EUR", mdl.curve_->nodeDates_, cUp, {}, Matrix_<>())),
-                              mdl.vol_);
-    const GSRModelData_ mdlDn("d", Handle_<GSRCurveData_>(new GSRCurveData_("d", today, "EUR", mdl.curve_->nodeDates_, cDn, {}, Matrix_<>())),
-                              mdl.vol_);
+    const auto dLogDf = SumJacobianColumnsScaled(jac.dLogDfDParRate_, 1e-4);
+    const auto mdlUp = ShiftGsrCurveLogDf(mdl, today, dLogDf, 1.0, "u");
+    const auto mdlDn = ShiftGsrCurveLogDf(mdl, today, dLogDf, -1.0, "d");
     const double fdPar1bp = 0.5 * (EvaluateGsrPortfolioXva(mdlUp, {swap}, cfgNoCsa).totalCva_ -
                                    EvaluateGsrPortfolioXva(mdlDn, {swap}, cfgNoCsa).totalCva_);
     const double sumDv01 = qr.cvaDv01_[0] + qr.cvaDv01_[1] + qr.cvaDv01_[2];

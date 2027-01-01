@@ -18,7 +18,7 @@ ENV_SEED_TYPE(ObjectAccess_);
         argName = "settings (input #4)";
         const Matrix_<Cell_> settings = Excel::ToCellMatrix(xl_settings, true);
         argName = "method (input #5)";
-        const String_ method = Excel::ToString(xl_method, true).value_or("AumannShapley");
+        const String_ method = Excel::ToString(xl_method, true);
         argName = 0;
 		Handle_<StorableXvaAllocationResult_> result;
         XVA_TradeAllocation(model, trades, observationDates, settings, method, &result);
@@ -45,7 +45,7 @@ struct XlRegister_XVA_TradeAllocation_
         argHelp.push_back("XVA trade handles");
         argHelp.push_back("Observation grid dates");
         argHelp.push_back("Key/value xVA configuration rows");
-        argHelp.push_back("Allocation method: AumannShapley or Euler");
+        argHelp.push_back("Allocation method: AumannShapley (default when omitted) or Euler");
         Excel::Register("Base", "xl_XVA_TradeAllocation", "XVA.TRADEALLOCATION", "Allocate netting-set CVA/DVA to trades via Euler or Aumann-Shapley", "QQQQQQ", "model,trades,observationDates,[settings],[method]", argHelp, false);
     }
 };

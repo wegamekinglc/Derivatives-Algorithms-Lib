@@ -131,8 +131,8 @@ observationDates is date[]
 &optional
 settings is cell[][]
     Key/value xVA configuration rows
-method is string ("AumannShapley")
-    Allocation method: AumannShapley or Euler
+method is string
+    Allocation method: AumannShapley (default when omitted) or Euler
 &outputs
 result is handle StorableXvaAllocationResult
     Trade allocation result handle

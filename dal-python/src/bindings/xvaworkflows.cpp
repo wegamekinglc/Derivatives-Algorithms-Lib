@@ -1229,18 +1229,24 @@ namespace {
         return AllocationResultDict(result);
     }
 
+    const GSRCurveData_& ExtractGsrCurveForJacobian(const std::shared_ptr<ModelData_>& model) {
+        if (const auto* g1 = dynamic_cast<const GSRModelData_*>(model.get())) {
+            if (g1->curve_)
+                return *g1->curve_;
+        } else if (const auto* gm = dynamic_cast<const MultiFactorGSRModelData_*>(model.get())) {
+            if (gm->curve_)
+                return *gm->curve_;
+        }
+        THROW("InvalidParCurveJacobian: requires GSRModelData_ or MultiFactorGSRModelData_");
+    }
+
     py::dict PyBootstrapParSwapCurveJacobian(const std::shared_ptr<ModelData_>& model, const py::iterable& instruments) {
         const auto insts = ReadParRateInstruments(instruments);
-        const GSRCurveData_* curve = nullptr;
-        if (const auto* g1 = dynamic_cast<const GSRModelData_*>(model.get()))
-            curve = g1->curve_.get();
-        else if (const auto* gm = dynamic_cast<const MultiFactorGSRModelData_*>(model.get()))
-            curve = gm->curve_.get();
-        REQUIRE(curve != nullptr, "InvalidParCurveJacobian: requires GSRModelData_ or MultiFactorGSRModelData_");
+        const GSRCurveData_& curve = ExtractGsrCurveForJacobian(model);
         ParCurveJacobianResult_ jac;
         {
             py::gil_scoped_release release;
-            jac = BootstrapParSwapCurveJacobian(*curve, insts);
+            jac = BootstrapParSwapCurveJacobian(curve, insts);
         }
         py::dict out;
         out["instrument_ids"] = StringList(jac.instrumentIds_);
