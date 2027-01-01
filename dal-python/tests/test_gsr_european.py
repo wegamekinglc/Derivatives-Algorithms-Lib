@@ -50,3 +50,21 @@ def test_public_errors_identify_invalid_inputs():
     quote = dal.CalibrationQuote_("bond", bond_option(), 0.01, 0.0)
     with pytest.raises(RuntimeError, match="price scales"):
         dal.Calibrate_GSRVolatility(model(), [quote], [dal.GSRCalibrationParameter_(0, 0, 0.0, 0.1)])
+
+
+@pytest.mark.parametrize("hidden", [0.02, 0.2])
+def test_masked_volatility_is_rejected_before_pricing(hidden):
+    np = pytest.importorskip("numpy")
+    today = dal.Date_(2026, 10, 2)
+    unit = dal.DoubleMatrix_([[1.0]])
+    values = np.ma.array([[hidden]], mask=[[True]])
+    g = dal.DoubleMatrix_(values)
+    assert g.shape == (1, 1)
+    assert np.isnan(g[0, 0])
+    with pytest.raises(RuntimeError, match="InvalidGSRVol"):
+        dal.MultiFactorGSRVolData_New("vol", ["level"], [today], g, [today], unit, unit)
+
+    values.mask = False
+    unmasked = dal.DoubleMatrix_(values)
+    assert unmasked[0, 0] == hidden
+    dal.MultiFactorGSRVolData_New("vol", ["level"], [today], unmasked, [today], unit, unit)

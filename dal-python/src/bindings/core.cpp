@@ -78,10 +78,10 @@ namespace {
             throw py::value_error("DoubleMatrix_ rows must form a rectangular matrix");
     }
 
-    std::vector<double> ConvertMatrixRow(const py::sequence& row, size_t rowSize) {
+    template <class T_> std::vector<double> ConvertDoubles(const T_& values, size_t sizeHint) {
         std::vector<double> converted;
-        converted.reserve(rowSize);
-        for (const py::handle value : row)
+        converted.reserve(sizeHint);
+        for (const py::handle value : values)
             converted.push_back(py::cast<double>(value));
         return converted;
     }
@@ -95,40 +95,71 @@ namespace {
         return result;
     }
 
-    bool IsDouble2DBuffer(const py::buffer_info& info) {
-        return info.ndim == 2 && info.itemsize == static_cast<py::ssize_t>(sizeof(double)) &&
-               info.format == py::format_descriptor<double>::format();
+    template <class T_> bool IsPlainArray(const py::handle& source) {
+        // Subclasses can mask or replace values. Check exact type without importing optional NumPy.
+        const auto type = py::type::handle_of(source);
+        if (type.is(py::type::handle_of<T_>()))
+            return true;
+        PyObject* numpy = PyDict_GetItemString(PyImport_GetModuleDict(), "numpy");
+        return numpy && PyModule_Check(numpy) && type.ptr() == PyDict_GetItemString(PyModule_GetDict(numpy), "ndarray");
     }
 
-    void CopyStridedDoubleBuffer(const py::buffer_info& info, const MatrixDimensions_& dims, Matrix_<>* result) {
-        const auto* base = static_cast<const char*>(info.ptr);
-        for (int i = 0; i < dims.rows_; ++i) {
-            const char* rowPtr = base + static_cast<py::ssize_t>(i) * info.strides[0];
-            for (int j = 0; j < dims.cols_; ++j) {
-                double val = 0.0;
-                std::memcpy(&val, rowPtr + static_cast<py::ssize_t>(j) * info.strides[1], sizeof(double));
-                (*result)(i, j) = val;
-            }
+    bool IsDoubleBuffer(const py::buffer_info& info) {
+        return info.itemsize == static_cast<py::ssize_t>(sizeof(double)) && info.format == py::format_descriptor<double>::format();
+    }
+
+    bool IsDoubleVectorBuffer(const py::buffer_info& info) {
+        return info.ndim == 1 && IsDoubleBuffer(info) && info.strides[0] % static_cast<py::ssize_t>(sizeof(double)) == 0;
+    }
+
+    void CopyDoubleBuffer(const py::buffer_info& info, py::ssize_t rows, py::ssize_t cols, double* result) {
+        if (rows == 0 || cols == 0)
+            return;
+        const auto elem = static_cast<py::ssize_t>(sizeof(double));
+        const auto colStride = info.strides.back();
+        if (colStride == elem && (rows == 1 || info.strides[0] == cols * elem)) {
+            std::memcpy(result, info.ptr, static_cast<size_t>(info.size) * sizeof(double));
+            return;
         }
+        const auto* base = static_cast<const char*>(info.ptr);
+        for (py::ssize_t i = 0; i < rows; ++i) {
+            const char* row = base + i * info.strides[0];
+            for (py::ssize_t j = 0; j < cols; ++j)
+                std::memcpy(result + i * cols + j, row + j * colStride, sizeof(double));
+        }
+    }
+
+    std::vector<double> VectorFromValues(const py::handle& source) {
+        // Probing iterability would discard the first iterator and clear any creation error.
+        const bool bufferOnly = !Py_TYPE(source.ptr())->tp_iter && !PySequence_Check(source.ptr());
+        if (PyObject_CheckBuffer(source.ptr()) && (bufferOnly || IsPlainArray<std::vector<double>>(source))) {
+            const auto info = py::reinterpret_borrow<py::buffer>(source).request();
+            if (IsDoubleVectorBuffer(info)) {
+                std::vector<double> result(static_cast<size_t>(info.shape[0]));
+                CopyDoubleBuffer(info, 1, info.shape[0], result.data());
+                return result;
+            }
+            if (bufferOnly)
+                throw py::type_error("DoubleVector requires a one-dimensional native double buffer with a whole-element stride");
+        }
+        return ConvertDoubles(source, py::len_hint(source));
     }
 
     bool TryMatrixFromBuffer(const py::handle& source, Matrix_<>* out) {
         if (!PyObject_CheckBuffer(source.ptr()))
             return false;
+        if (PyMemoryView_Check(source.ptr())) {
+            // Some Python versions can create a 2D view iterator but cannot yield its rows.
+            if (!py::isinstance<py::iterable>(source))
+                throw py::type_error("DoubleMatrix_ rows must be iterable");
+        } else if (!IsPlainArray<Matrix_<>>(source))
+            return false;
         const auto info = py::reinterpret_borrow<py::buffer>(source).request();
-        if (!IsDouble2DBuffer(info))
+        if (info.ndim != 2 || !IsDoubleBuffer(info))
             return false;
         const auto dims = ValidateMatrixDimensions(static_cast<size_t>(info.shape[0]), static_cast<size_t>(info.shape[1]));
         Matrix_<> result(dims.rows_, dims.cols_);
-        const py::ssize_t rowBytes = static_cast<py::ssize_t>(dims.cols_) * static_cast<py::ssize_t>(sizeof(double));
-        const bool cContig = info.strides[1] == static_cast<py::ssize_t>(sizeof(double)) && info.strides[0] == rowBytes;
-        if (cContig) {
-            const size_t total = static_cast<size_t>(dims.rows_) * static_cast<size_t>(dims.cols_);
-            if (total > 0)
-                std::memcpy(result.Data(), info.ptr, total * sizeof(double));
-        } else {
-            CopyStridedDoubleBuffer(info, dims, &result);
-        }
+        CopyDoubleBuffer(info, dims.rows_, dims.cols_, result.Data());
         *out = std::move(result);
         return true;
     }
@@ -140,7 +171,7 @@ namespace {
         return py::buffer_info(mat.Data(), elem, py::format_descriptor<double>::format(), 2, {rows, cols}, {cols * elem, elem});
     }
 
-    Matrix_<> MatrixFromRows(const py::iterable& rows) {
+    Matrix_<> MatrixFromRows(const py::handle& rows) {
         Matrix_<> fromBuf;
         if (TryMatrixFromBuffer(rows, &fromBuf))
             return fromBuf;
@@ -151,7 +182,10 @@ namespace {
             const size_t rowSize = static_cast<size_t>(py::len(row));
             SetOrValidateColumnCount(values.size(), rowSize, &nCols);
             ValidateMatrixDimensions(values.size() + 1, nCols);
-            values.push_back(ConvertMatrixRow(row, rowSize));
+            auto& converted = values.emplace_back();
+            converted.reserve(rowSize);
+            for (size_t j = 0; j < rowSize; ++j)
+                converted.push_back(row[j].cast<double>());
         }
 
         return MatrixFromValues(values, ValidateMatrixDimensions(values.size(), nCols));
@@ -224,7 +258,7 @@ void init_bindings_core(py::module_& m) {
         .def(py::init<const String_&>(), py::arg("s"))
         .def(py::init<const char*>(), py::arg("s"));
 
-    py::bind_vector<std::vector<double>>(m, "DoubleVector", py::buffer_protocol());
+    py::bind_vector<std::vector<double>>(m, "DoubleVector", py::buffer_protocol()).def(py::init(&VectorFromValues), py::prepend());
     py::bind_vector<std::vector<std::string>>(m, "StrVector");
     py::bind_vector<std::vector<Date_>>(m, "DateVector");
     py::bind_vector<std::vector<Cell_>>(m, "CellVector");
