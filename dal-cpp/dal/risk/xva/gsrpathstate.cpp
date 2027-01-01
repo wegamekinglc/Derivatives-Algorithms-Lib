@@ -11,6 +11,7 @@
 #include <dal/math/random/sobol.hpp>
 #include <dal/platform/consts.hpp>
 #include <dal/risk/xva/gsrpathstate.hpp>
+#include <dal/risk/xva/simdaccel.hpp>
 #include <dal/utilities/exceptions.hpp>
 
 namespace Dal::Xva {
@@ -113,6 +114,61 @@ namespace Dal::Xva {
             }
         }
     } // namespace
+
+    struct GsrPathEngine_::Detail_ {
+        static void AdvanceSinglePathSteps(const Vector_<Step_>& steps,
+                                           const Matrix_<>& corrLower,
+                                           size_t n,
+                                           size_t m,
+                                           size_t p,
+                                           const double* stepNorms,
+                                           Vector_<>* correlated,
+                                           Vector_<>* state,
+                                           GsrPathChunk_* chunk) {
+            std::fill(state->begin(), state->end(), 0.0);
+            double logNumeraire = 0.0;
+            std::fill_n(chunk->MutableState(p, 0), n, 0.0);
+            chunk->logNumeraires_[p * m] = 0.0;
+            size_t slot = 0;
+            for (size_t k = 1; k < m; ++k) {
+                const auto& step = steps[k];
+                CorrelateStepNormals(corrLower, stepNorms + slot, correlated);
+                const double zBridge = stepNorms[slot + n];
+                slot += n + 1;
+                double dLogN = step.drift_ + step.bridgeVol_ * zBridge;
+                for (size_t i = 0; i < n; ++i) {
+                    dLogN += step.loading_[i] * (*state)[i] + step.normals_[i] * (*correlated)[i];
+                    (*state)[i] += step.stateVol_[i] * (*correlated)[i];
+                }
+                logNumeraire += dLogN;
+                std::copy(state->begin(), state->end(), chunk->MutableState(p, k));
+                chunk->logNumeraires_[p * m + k] = logNumeraire;
+            }
+        }
+
+        template <class PackT_>
+        static void AdvancePackedTileSteps(const Vector_<Step_>& steps,
+                                           const Matrix_<>& corrLower,
+                                           const std::vector<PackT_>& tile,
+                                           size_t dim,
+                                           size_t packs,
+                                           size_t basePath,
+                                           size_t n,
+                                           size_t m,
+                                           Vector_<>* correlated,
+                                           Vector_<>* state,
+                                           Vector_<>* laneNorms,
+                                           GsrPathChunk_* chunk) {
+            constexpr size_t LANES = sizeof(PackT_) / sizeof(double);
+            for (size_t pk = 0; pk < packs; ++pk) {
+                for (size_t l = 0; l < LANES; ++l) {
+                    for (size_t d = 0; d < dim; ++d)
+                        (*laneNorms)[d] = tile[pk * dim + d][l];
+                    AdvanceSinglePathSteps(steps, corrLower, n, m, basePath + pk * LANES + l, laneNorms->data(), correlated, state, chunk);
+                }
+            }
+        }
+    };
 
     Vector_<> GsrPathEngine_::DiscountedStateMean(double time) const {
         const size_t n = kernel_.NumFactors();
@@ -282,30 +338,20 @@ namespace Dal::Xva {
         Vector_<> normals(dim);
         Vector_<> correlated(n);
         Vector_<> state(n);
-
-        for (size_t p = 0; p < chunkPaths; ++p) {
-            gen->FillNormal(&normals);
-            std::fill(state.begin(), state.end(), 0.0);
-            double logNumeraire = 0.0;
-            std::fill_n(chunk->MutableState(p, 0), n, 0.0);
-            chunk->logNumeraires_[p * m] = 0.0;
-
-            size_t slot = 0;
-            for (size_t k = 1; k < m; ++k) {
-                const auto& step = steps_[k];
-                CorrelateStepNormals(corrLower_, &normals[slot], &correlated);
-                const double zBridge = normals[slot + n];
-                slot += n + 1;
-
-                double dLogN = step.drift_ + step.bridgeVol_ * zBridge;
-                for (size_t i = 0; i < n; ++i) {
-                    dLogN += step.loading_[i] * state[i] + step.normals_[i] * correlated[i];
-                    state[i] += step.stateVol_[i] * correlated[i];
-                }
-                logNumeraire += dLogN;
-                std::copy(state.begin(), state.end(), chunk->MutableState(p, k));
-                chunk->logNumeraires_[p * m + k] = logNumeraire;
+        constexpr size_t LANES = 4;
+        constexpr size_t TILE_PACKS = 16;
+        const size_t fullPacks = chunkPaths / LANES;
+        if (fullPacks > 0) {
+            std::vector<AAD::Jit::Pack_> tile(std::min(TILE_PACKS, fullPacks) * dim);
+            for (size_t done = 0; done < fullPacks; done += TILE_PACKS) {
+                const size_t packs = std::min(TILE_PACKS, fullPacks - done);
+                FillSimdNormalsTile(gen.get(), dim, packs, &normals, &tile);
+                Detail_::AdvancePackedTileSteps(steps_, corrLower_, tile, dim, packs, done * LANES, n, m, &correlated, &state, &normals, chunk);
             }
+        }
+        for (size_t p = fullPacks * LANES; p < chunkPaths; ++p) {
+            gen->FillNormal(&normals);
+            Detail_::AdvanceSinglePathSteps(steps_, corrLower_, n, m, p, normals.data(), &correlated, &state, chunk);
         }
     }
 } // namespace Dal::Xva

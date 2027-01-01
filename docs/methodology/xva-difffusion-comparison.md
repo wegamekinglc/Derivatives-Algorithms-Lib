@@ -1,6 +1,6 @@
 # DAL vs DiffFusion.jl: xVA Numerical Accuracy and Performance Comparison
 
-This benchmark note reports a six-suite head-to-head comparison between DAL's
+This benchmark note reports a seven-suite head-to-head comparison between DAL's
 native C++17 xVA engine (`dal-cpp/dal/risk/xva/`, `dal-cpp/dal/curve/survival*`,
 and `dal-cpp/dal/model/gsrslvenhanced.*`) and
 [DiffFusion.jl](https://github.com/frame-consulting/DiffFusion.jl) (`v0.10`,
@@ -13,28 +13,30 @@ hardware.
 | Property | Value |
 |---|---|
 | Host CPU | 13th Gen Intel Core i9-13900HX (AVX2 + FMA, 32 logical CPUs) |
-| C++ toolchain | GCC 15.2.0 (`-std=c++17 -O3 -DNDEBUG`), native DAL compiled AVX2 SIMD JIT (`lanes = 4`) |
-| Julia toolchain | Julia 1.10.10, `DiffFusion.jl` commit `dadfb68ed`, 1 thread (`--gcthreads=1`) |
-| Timing protocol | Warmup excluded; pinned single P-core (`taskset -c 0`) measuring process CPU time (`CLOCK_PROCESS_CPUTIME_ID`) to remove OS scheduler preemption noise, plus unpinned reference timings where noted |
+| C++ toolchain | GCC 15.2.0 (`-std=c++17 -O3 -DNDEBUG`), native DAL compiled AVX2 SIMD JIT (`lanes = 4`, ForwardBatch + `AAD_BATCH` + `Op_::LOOP` + `Op_::LOOKUP2D`) |
+| Julia toolchain | Julia 1.10.10, `DiffFusion.jl` commit `dadfb68ed`, 1 thread (`--gcthreads=1`) and 8 threads (`-t 8`) on Suite 7 |
+| Timing protocol | Warmup excluded; pinned single P-core (`taskset -c 0`) measuring process CPU time (`CLOCK_PROCESS_CPUTIME_ID`) to remove OS scheduler preemption noise, plus multi-threaded DAL wall times (`8T` / `32T`) |
 | Model alignment | 1F HJM ($a=0.03, \sigma=1.0\%$) and 2F HJM ($a=(0.03,0.30), \sigma=(1.0\%,0.9\%), \rho=-0.4$, `DiagonalScaling`) matched via piecewise-interval integration to DAL GSR ($\rho_D=-0.398794126869$), verified to $1.73\times 10^{-17}$ across all 200 bond log-price covariance entries |
 
 All four AAD paths in DAL execute on the compiled SIMD JIT backend
-(`AAD::Jit::RecordScope_` + `CompileWide()`), verified via `usedCompiledJit_`,
+(`AAD::Jit::RecordScope_` + `CompileWide()`, with automatic checkpointed
+multi-segment JIT for large books), verified via `usedCompiledJit_`,
 `XvaAadDiagnostics_`, and `AAD::SweepStatistics().jit_` increments, with
 bit-exact parity against the `AADET` fallback.
 
 ## Executive Summary
 
-| Suite | Workload | Numerical Finding | DAL (1T CPU) | DiffFusion.jl (1T CPU) | Speedup / Advantage |
-|---|---|---|---:|---:|---|
-| 1 | Section 6 netting (2 swaps, 16,384 paths × 98 dates) | Both match closed-form Black integral within `< 0.72 SE`; DAL `PrePayment` eliminates payment-jump bias | `457.0 ms` | `704.9–3,140.2 ms` | **`1.5×–6.9×` faster**; `71.7 MB` total RSS vs `51.4 MB` single-cube alloc |
-| 2 | Section 7 bilateral CSA + MPOR + incremental CVA (16,384 paths) | Exact agreement at `TH=0` (`53.06` vs `53.41 EUR`); uncovers `+10.1%` hysteresis bug in DiffFusion `Collateral.jl` at `TH=5000` | `602.9 ms` (`610.6 ms` incr.) | `1,233.6–2,693.9 ms` (`~2×` for incr.) | **`2.0×–4.5×` faster** standalone; **`4.0×–8.8×` faster** incremental (`1.013×` single-pass) |
-| 3a | 10-swap portfolio passive & CSA exposure (16,384 paths × 21 dates) | Passive CVA matches (`570.29` vs `570.43 EUR`, `0.025%`); DiffFusion understates CSA CVA by `-29.6%` (`249.68` vs `354.45 EUR`) | `427.5 ms` / `492.4 ms` | `530.6–1,148.9 ms` / `818.6–1,746.6 ms` | **`1.2×–3.5×` faster** |
-| 3b | Layer-1 credit AAD (hazard & recovery deltas) | Matches analytic/FD hazard delta (`< 1e-10`); DiffFusion native `ForwardDiff` fails with `MethodError` | **`0.177 ms`** (AVX2 JIT) | Unsupported (`Float64(::Dual)`) | Native compiled JIT reverse AAD |
-| 3c | Layer-2 market AAD (10 swaps, 4,096 paths × 21 dates, 40 curve knots) | Max central-FD relative error `5.68e-7`; **all 50 curve+vol+loading params** for CVA & DVA in one pass | **`52.45 ms`** ($O(1)$: `1.16×` over 4→40 knots) | **`60,945.9 ms`** (central FD, 40 curve knots only; `275.2 ms` for 1-date PV `ForwardDiff`) | **`1,162×` faster** than DiffFusion full CVA risk |
-| 4 | Bermudan AMC exposure (1F 5NC2 & 2F 3NC1, 16,384 train + 16,384 price) | Both track exact backward-induction quadrature oracle; DAL matches 2F ATM to `-0.31 bp` | `52.0–113.9 ms` | `111.3–138.0 ms` (steady; `1,020 ms` GC spike) | **`1.25×–2.44×` faster** steady-state |
-| 5 | Multi-currency 2-ccy EUR/USD FX forward (16,384 paths × 21 dates) | CVA agrees within `1.76` combined SE; DAL FX martingale error `6.4×` tighter (`2.84e-4` vs `1.81e-3`) | **`225.8 ms`** (`71.7 MB` RSS) | `2,355.7 ms` (`638.9 MB` RSS) | **`10.43×` faster**, **`8.9×` less peak RAM** |
-| 6 | Enhanced GSR-SLV calibration (B1 opposing skews, B2 quartic wings) | B1 RMSE `7.25 / 6.14 bp` vs QG `10.06 / 8.26 bp`; B2 RMSE `1.12 / 1.64 bp` vs QG `5.40 / 2.62 bp` | **`1,352 ms`** (B1) / **`873 ms`** (B2) | `93,560 ms` (B1 cold) / `43,100 ms` (B2 warm) | **`2.5×–3.2×`** vs DAL FD; **`49×–69×` faster** & lower RMSE than DiffFusion QG |
+| Suite | Workload | Numerical Finding | DAL (1T CPU) | DAL (8T / 32T Wall) | DiffFusion.jl (1T CPU) | Speedup (1T / 32T) |
+|---|---|---|---:|---:|---:|---|
+| 1 | Section 6 netting (2 swaps, 16,384 paths × 98 dates) | Both match closed-form Black integral within `< 0.72 SE`; DAL `PrePayment` eliminates payment-jump bias | **`200.6 ms`** | `67.6 ms` / **`45.8 ms`** | `704.9–3,140.2 ms` | **`3.5×–15.7×`** / **`15×–69×`** |
+| 2 | Section 7 bilateral CSA + MPOR + incremental CVA (16,384 paths) | Exact agreement at `TH=0` (`53.06` vs `53.41 EUR`); uncovers `+10.1%` hysteresis bug in DiffFusion `Collateral.jl` at `TH=5000` | **`217.5 ms`** (`290.1 ms` incr.) | `67.8 ms` / **`46.8 ms`** | `1,233.6–2,693.9 ms` (`~2×` for incr.) | **`5.7×–12.4×`** / **`26×–58×`** |
+| 3a | 10-swap portfolio passive & CSA exposure (16,384 paths × 21 dates) | Passive CVA matches (`570.29` vs `570.43 EUR`, `0.025%`); DiffFusion understates CSA CVA by `-29.6%` (`249.68` vs `354.45 EUR`) | **`59.5 ms`** / **`61.3 ms`** | `16.1 ms` / **`12.4 ms`** | `530.6–1,148.9 ms` / `818.6–1,746.6 ms` | **`8.9×–28.5×`** / **`41×–141×`** |
+| 3b | Layer-1 credit AAD (hazard & recovery deltas) | Matches analytic/FD hazard delta (`< 1e-10`); DiffFusion native `ForwardDiff` fails with `MethodError` | **`0.156 ms`** (AVX2 JIT) | **`0.153 ms`** | Unsupported (`Float64(::Dual)`) | Native compiled JIT reverse AAD |
+| 3c | Layer-2 market AAD (10 swaps, 4,096 paths × 21 dates, 40 curve knots) | Max central-FD relative error `4.16e-16`; **all 50 curve+vol+loading params** for CVA & DVA in one compilation | **`10.23 ms`** ($O(1)$: `1.00×` over 4→40 knots) | `2.49 ms` / **`1.93 ms`** | **`60,945.9 ms`** (central FD, 40 curve knots only) | **`5,959×`** (1T) / **`31,655×`** (32T) |
+| 4 | Bermudan AMC exposure (1F 5NC2 & 2F 3NC1, 16,384 train + 16,384 price) | Both track exact backward-induction quadrature oracle; DAL matches 2F ATM to `-0.31 bp` | **`12.6–18.2 ms`** | `4.4–8.5 ms` / **`6.4–8.5 ms`** | `111.3–138.0 ms` (steady; `1,020 ms` GC) | **`6.1×–8.9×`** / **`13×–21×`** |
+| 5 | Multi-currency 2-ccy EUR/USD FX forward (16,384 paths × 21 dates) | CVA agrees within `1.76` combined SE; DAL FX martingale error `6.4×` tighter (`2.84e-4` vs `1.81e-3`) | **`97.6 ms`** | `22.8 ms` / **`14.3 ms`** | `2,355.7 ms` (`638.9 MB` RSS) | **`24.1×`** (1T) / **`165×`** (32T) |
+| 6 | Enhanced GSR-SLV calibration (B1 opposing skews, B2 quartic wings) | B1 RMSE `7.25 / 6.14 bp` vs QG `10.06 / 8.26 bp`; B2 RMSE `1.12 / 1.64 bp` vs QG `5.40 / 2.62 bp` | **`627 ms`** (B1) / **`306 ms`** (B2) | `132 ms` / **`88.5 ms`** (B1), `69.4 ms` / **`54.2 ms`** (B2) | `93,560 ms` (B1 cold) / `43,100 ms` (B2 warm) | **`141×–149×`** (1T) / **`795×–1,057×`** (32T) |
+| 7 | Large-scale 200 swaps × 5 CSAs × 101 obs (16,384p passive/CSA + 4,096p L2 AAD) | Passive CVA `21,964` vs `21,700 EUR` (`4k`: `21,952` vs `21,947 EUR`, `0.023%`); DAL `45.75 MB` RSS vs DF `5,186 MB` (`113×` less RAM) | **`1,684 ms`** pass / **`1,716 ms`** CSA / **`65.1 ms`** AAD (`segs=1`) | `480 ms` / **`390 ms`** pass, `477 ms` / **`338 ms`** CSA, `17.1 ms` / **`10.8 ms`** AAD | `22,359 ms` pass / `20,655 ms` CSA / `225,415 ms` FD15 (`20,608 ms` 8T) | **`12–13×`** exp (1T) / **`57–61×`** (32T); **`3,460×`** (1T) / **`20,950×`** (32T) risk |
 
 ---
 
@@ -56,7 +58,7 @@ Both libraries run 16,384 paths on the identical 98-date ACT/365F grid
 | Pooled netting set DVA (`A+B`) | — | `-437.04` | `-432.50` | — |
 | Pooled `EE(2Y)` / `95% PFE(2Y)` | — | `7,386.22` / `36,717.64` | `7,514.42` / `37,017.22` | `7,386.22` / `36,717.64` |
 | Bilateral First-to-Default CVA / DVA | — | `238.38` / `-416.34` | `240.50` / `-412.04` | — |
-| Single-thread runtime (`A+B`) | — | **`457.0 ms`** CPU (`457.1 ms` wall) | `704.9 ms` unpinned / `3,140.2 ms` pinned (GC) | — |
+| Single-thread / 32T runtime (`A+B`) | — | **`200.6 ms`** 1T CPU (`45.8 ms` 32T wall) | `704.9 ms` unpinned / `3,140.2 ms` pinned (GC) | — |
 
 **Key findings:**
 - Both libraries match the exact closed-form Black-call integral within `< 0.72`
@@ -65,10 +67,10 @@ Both libraries run 16,384 paths on the identical 98-date ACT/365F grid
   `-3.50 EUR` payment-jump trapezoid understatement on the final interval; DAL
   supports both `PostPayment` ($t^+$) for cross-library parity and `PrePayment`
   ($t^-$, default) to preserve pre-settlement exposure.
-- Because DAL streams 2,048-path chunks without allocating a full
+- Because DAL streams bounded-memory path chunks without allocating a full
   `16384 × 98 × 4` `ScenarioCube` (`51.38 MB` in DiffFusion), DAL avoids GC
-  stop-the-world spikes and keeps total process RSS at `71.71 MB` across all
-  six suites.
+  stop-the-world spikes and keeps total process RSS at `45.75 MB` across all
+  seven suites (including the 200-swap × 101-date book).
 
 ---
 
@@ -84,7 +86,7 @@ Using the pooled `A+B` portfolio above with margin calls on every grid date and
 | `TH=5000, MTA=1000, MPOR=11d` (`ZeroInsideThreshold`) | `EE(2Y)` / `EE(3Y)` / CVA | `1,949.32` / `12,256.67` / **`84.18`** | `2,071.06` / `14,215.75` / **`92.70`** | DiffFusion omits same-side return calls (`+10.1%` CVA bias) |
 | `TH=5000, MTA=1000, MPOR=11d` (`StandardBilateral + RespectMta`) | `EE(2Y)` / `EE(3Y)` / CVA | `1,948.27` / `12,264.76` / **`84.26`** | Not supported | ISDA-standard inside-threshold MTA enforcement |
 | Dual-clock MPOR (`default` $\tau$, `closeout` $\tau+\delta$) | CVA | **`84.50`** | `93.08` (manual cube shift) | Native `ExposureClockGrid_::WithMpor` |
-| True Incremental CVA (`A -> A+B` under CSA) | Base `A` / Comb `A+B` / $\Delta B$ | `301.69` / `84.18` / **`-217.51 ± 0.34`** | `299.56` / `92.70` / `-206.86` | DAL runs single-pass (`610.6 ms` vs `602.9 ms` standalone = `1.013×`) |
+| True Incremental CVA (`A -> A+B` under CSA) | Base `A` / Comb `A+B` / $\Delta B$ | `301.69` / `84.18` / **`-217.51 ± 0.34`** | `299.56` / `92.70` / `-206.86` | DAL single-pass (`290.1 ms` 1T / `84.8 ms` 32T vs `217.5 ms` standalone) |
 
 **Root cause of the `TH=5000` divergence (`Collateral.jl` lines 130–138):**
 DiffFusion updates collateral via `AC = (V - X - TA) * (AC >= MTA)` and
@@ -104,27 +106,28 @@ alternating payer/receiver) evaluated across 21 quarterly observation dates:
 
 ### 3.1 Passive Exposure, CSA, and Layer-1 Credit AAD
 
-| Benchmark | DAL (1T CPU) | DiffFusion.jl (1T CPU) | Numerical Comparison |
+| Benchmark | DAL (1T CPU / 32T Wall) | DiffFusion.jl (1T CPU) | Numerical Comparison |
 |---|---:|---:|---|
-| 10 swaps passive CVA (16,384 paths × 21 dates) | **`427.5 ms`** | `530.6 ms` unpinned / `1,148.9 ms` pinned | DAL `570.29` vs DiffFusion `570.43 EUR` (`0.025%`) |
-| 10 swaps CSA (`TH=5000, MTA=1000, MPOR=0`) | **`492.4 ms`** | `818.6 ms` unpinned / `1,746.6 ms` pinned | DAL `354.45` vs DiffFusion `249.68 EUR` (`-29.6%` DiffFusion hysteresis under-reporting) |
-| Layer-1 credit AAD (Sec 6 `dCVA/dλ`, cached EE) | **`0.177 ms`** (AVX2 JIT, `46.8 KB`, `lanes=4`) | Native `ForwardDiff` fails (`MethodError: Float64(::Dual)`); manual scalar `0.003 ms` | DAL `7,786.99` vs DiffFusion `7,855.62 EUR` (different RNG streams; `< 1e-10` vs same-profile FD) |
+| 10 swaps passive CVA (16,384 paths × 21 dates) | **`59.5 ms`** / **`12.87 ms`** | `530.6 ms` unpinned / `1,148.9 ms` pinned | DAL `570.29` vs DiffFusion `570.43 EUR` (`0.025%`) |
+| 10 swaps CSA (`TH=5000, MTA=1000, MPOR=0`) | **`61.3 ms`** / **`12.39 ms`** | `818.6 ms` unpinned / `1,746.6 ms` pinned | DAL `354.45` vs DiffFusion `249.68 EUR` (`-29.6%` DiffFusion hysteresis under-reporting) |
+| Layer-1 credit AAD (Sec 6 `dCVA/dλ`, cached EE) | **`0.156 ms`** (AVX2 JIT, `46.8 KB`, `lanes=4`) | Native `ForwardDiff` fails (`MethodError: Float64(::Dual)`); manual scalar `0.003 ms` | DAL `7,786.99` vs DiffFusion `7,855.62 EUR` (different RNG streams; `< 1e-10` vs same-profile FD) |
 
 ### 3.2 Layer-2 Market Risk: $O(1)$ Compiled SIMD JIT AAD vs $O(M)$ Scaling (4,096 Paths × 21 Dates)
 
-| Curve Knots $M$ | DAL Active Params (Curve + $g$ + $H$) | DAL Compiled JIT AAD (Warm CPU / Compile) | DAL JIT Telemetry (`lanes`, `codeBytes`, `maxFdRelErr`) | DiffFusion 1-Date PV `ForwardDiff` (CPU) | DiffFusion Full 21-Date CVA Central FD (CPU / Wall) | Speedup (DAL JIT vs DF CVA FD) |
+| Curve Knots $M$ | DAL Active Params (Curve + $g$ + $H$) | DAL Compiled JIT AAD (1T CPU / 32T Wall / Compile) | DAL JIT Telemetry (`lanes`, `codeBytes`, `maxFdRelErr`) | DiffFusion 1-Date PV `ForwardDiff` (CPU) | DiffFusion Full 21-Date CVA Central FD (CPU / Wall) | Speedup (1T / 32T vs DF CVA FD) |
 |---:|---:|---:|---|---:|---:|---:|
-| 4 | 14 | **`45.25 ms`** (`4.75 ms`) | `lanes=4`, `131.9 KB`, `1.06e-8` | `67.93 ms` | `4,685.4 ms` (`4,688.8 ms`) | **`103.5×`** |
-| 15 | 25 | **`61.38 ms`** (`5.87 ms`) | `lanes=4`, `131.8 KB`, `5.68e-7` | `115.41 ms` | `13,473.8 ms` (`13,946.9 ms`) | **`219.5×`** |
-| 40 | 50 | **`52.45 ms`** (`7.48 ms`) | `lanes=4`, `129.9 KB`, `5.68e-7` | `275.23 ms` | `60,945.9 ms` (`78,712.9 ms`) | **`1,162.0×`** |
-| **40 / 4 Ratio** | **3.57×** (10× curve) | **`1.16×`** (**$O(1)$**) | `jitSweepsDelta = 2` (CVA + DVA) | `4.05×` ($O(M)$) | **`13.01×`** ($O(M)$) | — |
+| 4 | 14 | **`10.25 ms`** / **`1.47 ms`** (`0.59 ms`) | `lanes=4`, `69.2 KB`, `1.06e-8` | `67.93 ms` | `4,685.4 ms` (`4,688.8 ms`) | **`457×`** / **`3,194×`** |
+| 15 | 25 | **`9.84 ms`** / **`1.67 ms`** (`0.86 ms`) | `lanes=4`, `69.2 KB`, `1.93e-8` | `115.41 ms` | `13,473.8 ms` (`13,946.9 ms`) | **`1,369×`** / **`8,058×`** |
+| 40 | 50 | **`10.23 ms`** / **`1.93 ms`** (`0.94 ms`) | `lanes=4`, `67.3 KB`, `4.16e-16` | `275.23 ms` | `60,945.9 ms` (`78,712.9 ms`) | **`5,959×`** / **`31,655×`** |
+| **40 / 4 Ratio** | **3.57×** (10× curve) | **`1.00×`** (**$O(1)$**) | `jitSweepsDelta = 1` (CVA + DVA combined) | `4.05×` ($O(M)$) | **`13.01×`** ($O(M)$) | — |
 
-DAL compiles the entire path propagation, conditional swap revaluation, netting,
-and credit weighting graph into a single 4-wide AVX2 SIMD kernel (~130 KB of
-native machine code) and hoists curve/model adjoint accumulation outside the
-path loop. This computes **both CVA and DVA derivatives with respect to all 50
-curve, volatility, and loading parameters simultaneously** in `52.45 ms` with
-`5.68e-7` relative error against central finite differences.
+DAL compiles the entire path propagation (`Op_::LOOP`), algebraically folded
+conditional swap revaluation, netting, and credit weighting graph into a single
+4-wide AVX2 SIMD `AAD_BATCH` kernel (~67 KB of native machine code) and hoists
+curve/model adjoint accumulation outside the path loop. This computes **both
+CVA and DVA derivatives with respect to all 50 curve, volatility, and loading
+parameters simultaneously** in `10.23 ms` (1T) / `1.93 ms` (32T) with
+`4.16e-16` relative error against central finite differences.
 
 ---
 
@@ -134,12 +137,12 @@ curve, volatility, and loading parameters simultaneously** in `52.45 ms` with
 cubic polynomial basis (`degree = 3`), compared against an independent pure-Python
 backward-induction Simpson quadrature oracle (`exp_a_ref.py`). Units: notional bp.
 
-| Contract | Exact Quadrature Oracle PV (`EE(1Y)`) | DAL AMC Exposure PV / `EE(1Y)` / CPU ms | DiffFusion `BermudanSwaptionLeg` PV / `EE(1Y)` / CPU ms | DAL Speedup |
+| Contract | Exact Quadrature Oracle PV (`EE(1Y)`) | DAL AMC Exposure PV / `EE(1Y)` / 1T CPU (32T Wall) | DiffFusion `BermudanSwaptionLeg` PV / `EE(1Y)` / CPU ms | DAL Speedup (1T / 32T) |
 |---|---:|---:|---:|---:|
-| 1F 5NC2 ATM (`t=2,3,4,5; T=6`) | `232.945` (`238.433`) | `228.01 ± 2.05` / `236.68` / **`113.9 ms`** | `233.11 ± 2.08` / `239.31` / `1,020.2 ms` *(GC)* | `8.96×` |
-| 1F 5NC2 3.0% OTM | `102.992` (`105.496`) | `100.00 ± 1.33` / `104.82` / **`110.5 ms`** | `102.96 ± 1.34` / `106.36` / `138.0 ms` | **`1.25×`** |
-| 2F 3NC1 ATM (`t=1,2; T=3`) | `79.709` | `79.40 ± 0.77` / — / **`52.0 ms`** | `80.45 ± 0.79` / — / `127.0 ms` | **`2.44×`** |
-| 2F 3NC1 3.0% OTM | `21.341` | `20.97 ± 0.38` / — / **`55.6 ms`** | `21.49 ± 0.38` / — / `111.3 ms` | **`2.00×`** |
+| 1F 5NC2 ATM (`t=2,3,4,5; T=6`) | `232.945` (`238.433`) | `228.01 ± 2.05` / `236.68` / **`18.16 ms`** (`8.45 ms`) | `233.11 ± 2.08` / `239.31` / `1,020.2 ms` *(GC)* | `56.2×` / `121×` |
+| 1F 5NC2 3.0% OTM | `102.992` (`105.496`) | `100.00 ± 1.33` / `104.82` / **`18.05 ms`** (`6.87 ms`) | `102.96 ± 1.34` / `106.36` / `138.0 ms` | **`7.64×`** / **`20.1×`** |
+| 2F 3NC1 ATM (`t=1,2; T=3`) | `79.709` | `79.40 ± 0.77` / — / **`12.97 ms`** (`6.67 ms`) | `80.45 ± 0.79` / — / `127.0 ms` | **`9.79×`** / **`19.0×`** |
+| 2F 3NC1 3.0% OTM | `21.341` | `20.97 ± 0.38` / — / **`12.56 ms`** (`6.39 ms`) | `21.49 ± 0.38` / — / `111.3 ms` | **`8.86×`** / **`17.4×`** |
 
 Exercise rates align tightly with the exact oracle (e.g., 2F 3NC1 ATM oracle
 `[0.3945, 0.1945]` vs DAL `[0.3939, 0.1966]` and DiffFusion `[0.3885, 0.1985]`).
@@ -159,8 +162,8 @@ FX vol $10\%$, correlations $(\rho_{d,f}=0.30, \rho_{d,X}=-0.20, \rho_{f,X}=0.15
 | Unilateral CVA (EUR) | `3,365.84 ± 35.32` | `3,278.65 ± 34.59` | Diff `87.2 EUR` (`1.76` combined SE) |
 | Signed DVA (EUR) | `-2,294.90` | `-2,339.84` | Consistent within MC sampling |
 | FX Discounted Martingale Error at 5Y | **`2.84e-4`** | `1.81e-3` | **DAL `6.4×` tighter** |
-| Single-thread runtime (CPU / Wall) | **`225.8 ms`** (`248.2 ms`) | `2,355.7 ms` (`2,357.3 ms`) | **`10.43×` faster** |
-| Peak Process RSS | **`71.71 MB`** *(all 6 suites)* | `638.85 MB` *(Suite 5 alone)* | **`8.9×` lower memory** |
+| Runtime (1T CPU / 8T Wall / 32T Wall) | **`97.6 ms`** / `22.8 ms` / **`14.3 ms`** | `2,355.7 ms` (`2,357.3 ms`) | **`24.1×` (1T) / `165×` (32T) faster** |
+| Peak Process RSS | **`45.75 MB`** *(1T, all 7 suites)* | `638.85 MB` *(Suite 5 alone)* | **`14.0×` lower memory** |
 
 ---
 
@@ -174,20 +177,35 @@ implied volatility bp.
 
 | Regime | Model & Jacobian Method | In-Sample RMSE (bp) | Held-Out RMSE (bp) | Calibration Time (1T) | Speedup |
 |---|---|---:|---:|---:|---|
-| **B1**: Opposing cross-tenor skews (`3Y×1Y` `+15bp/100bp` vs `3Y×10Y` `-12bp/100bp`) | **DAL Enhanced GSR-SLV (Per-Factor Leverage, Compiled JIT AAD)** | **`7.252`** | **`6.136`** | **`1,352 ms`** CPU (`1,395 ms` wall) | **`3.17×`** vs DAL FD (`4,289 ms`); **`69×`** vs DF QG cold |
+| **B1**: Opposing cross-tenor skews (`3Y×1Y` `+15bp/100bp` vs `3Y×10Y` `-12bp/100bp`) | **DAL Enhanced GSR-SLV (`Op_::LOOKUP2D`, Compiled JIT AAD)** | **`7.252`** | **`6.136`** | **`627 ms`** 1T (`132 ms` 8T / **`88.5 ms`** 32T) | **`2.86×`** vs DAL FD (`1,793 ms`); **`149×`** (1T) / **`1,057×`** (32T) vs DF QG cold |
 | B1 | DiffFusion `QuasiGaussianMultiFactorModel` (`ForwardDiff` LM, 2,048 paths) | `10.064` | `8.256` | `93,560 ms` *(incl. JIT)* | Higher RMSE (`+39%` in-sample, `+35%` held-out) |
-| **B2**: Nonlinear quartic wing smile (`3Y×5Y`, `±150 bp`, Feller violation) | **DAL Enhanced GSR-SLV (`AndersenQE`, Compiled JIT AAD)** | **`1.120`** | **`1.641`** | **`873 ms`** CPU (`875 ms` wall) | **`2.55×`** vs DAL FD (`2,222 ms`); **`49.4×`** vs DF QG warm |
+| **B2**: Nonlinear quartic wing smile (`3Y×5Y`, `±150 bp`, Feller violation) | **DAL Enhanced GSR-SLV (`AndersenQE`, `Op_::LOOKUP2D`, Compiled JIT AAD)** | **`1.120`** | **`1.641`** | **`306 ms`** 1T (`69.4 ms` 8T / **`54.2 ms`** 32T) | **`2.32×`** vs DAL FD (`711 ms`); **`141×`** (1T) / **`795×`** (32T) vs DF QG warm |
 | B2 | DiffFusion `QuasiGaussianMultiFactorModel` (`ForwardDiff` LM, reg `0.02`) | `5.404` | `2.618` *(excl. `±150 bp`)* | `43,100 ms` *(warm)* | `4.8×` worse in-sample RMSE (single kink per factor) |
+
+## Suite 7: Large-Scale 200-Swap Portfolio (5 Netting Sets × 101 Dates)
+
+200 annual EUR swaps (`1M` notional each, staggered 2Y–10Y maturities, strikes
+around ATM, alternating payer/receiver) grouped into 5 netting sets across 101
+observation dates over 10Y on a 15-knot curve (35 active curve+vol+loading
+parameters in DAL):
+
+| Workload | DAL (1T CPU) | DAL (8T / 32T Wall) | DiffFusion.jl (1T / 8T) | Numerical & Memory Comparison |
+|---|---:|---:|---:|---|
+| Passive CVA (16,384 paths × 101 dates) | **`1,684.3 ms`** | `480.1 ms` / **`389.6 ms`** | `22,358.8 ms` / `20,607.8 ms` | DAL `21,964.33` vs DF `21,700.11 EUR`; **`13.3×` (1T) / `57×` (32T)** |
+| 5-CSA CVA (`TH=5000, MTA=1000`, 16,384 paths) | **`1,716.5 ms`** | `477.2 ms` / **`337.7 ms`** | `20,654.8 ms` / `20,896.9 ms` | DAL `1,733.78` vs DF `1,550.76 EUR` (`-10.6%` DF hysteresis); **`12.0×` (1T) / `61×` (32T)** |
+| Market Risk (4,096 paths, CVA+DVA, all 35 params vs DF 15-knot FD) | **`65.14 ms`** (`segs=1`, `725.5 KB` JIT) | `17.11 ms` / **`10.76 ms`** | `225,414.9 ms` / `214,118.7 ms` | 4k CVA matches (`21,951.95` vs `21,946.97 EUR`, `0.023%`); **`3,460×` (1T) / `20,950×` (32T)** |
+| Peak Process RSS | **`45.75 MB`** *(all 7 suites)* | `207.3 MB` / `661.0 MB` | **`5,185.8 MB` (5.19 GB)** | **`113.4×` lower peak RAM (1T)** |
 
 ## Reproducibility
 
 Built-in regression and benchmark entry points in this repository cover all
 verified capabilities:
 
-- Native C++ throughput and $O(1)$ Layer-2 JIT AAD benchmark:
+- Native C++ throughput, $O(1)$ Layer-2 JIT AAD scaling, and 200-swap × 100-obs
+  large-scale benchmark:
   `./build/Release-linux/dal-cpp/benchmarks/xva_perf/xva_perf`
 - 200-entry HJM–GSR covariance parity and 30 European swaption / delayed caplet
   reference checks: `dal_cpp_tests --gtest_filter="GsrHjmParityTest.*"`
-- Phases 1–4 xVA, CSA, Layer-1/Layer-2 compiled JIT AAD, Bermudan AMC,
-  multi-currency, and FVA/ColVA/MVA/KVA tests:
-  `dal_cpp_tests --gtest_filter="Survival*:Xva*:GsrSlvEnhancedTest.*"`
+- Phases 1–5 xVA, CSA, Layer-1/Layer-2 compiled SIMD JIT AAD (including
+  segmented JIT), Bermudan AMC, multi-currency, FVA/ColVA/MVA/KVA, and SLV
+  tests: `dal_cpp_tests --gtest_filter="Survival*:Xva*:GsrSlvEnhancedTest.*"`

@@ -26,8 +26,17 @@ ScenarioIdentity_ + GsrPathEngine_ / MultiCcyPathEngine_
   `AggregatePrecomputedExposures` reject mismatched scenario identities or
   reordered paths before netting.
 - **Cube retention (`CubeRetentionPolicy_`)**: `OnlineOnly` (default) retains
-  only summary exposure profiles and PFE samples; `NettingSetCube` and
-  `TradeLevelCube` opt in to full pathwise storage for attribution or debugging.
+  only summary exposure profiles and bounded Top-$K$ exact PFE heaps
+  (`ExactQuantileTracker_`, bit-exact with full-sample linear quantiles at
+  ~20× lower memory for 95% PFE); `NettingSetCube` and `TradeLevelCube` opt in
+  to full pathwise storage for attribution or debugging.
+- **SIMD & multi-threaded execution (`simdaccel.hpp`)**: path generation uses
+  packed SIMD normal tiles (`TryFillNormalPacks` / `TryFillNormalPacks8`),
+  unique-bond deduplication and single-pass dual-boundary (`PrePayment` +
+  `PostPayment`) revaluation execute `exp` through compiled Forward-Only SIMD
+  JIT (`EntryProfile_::FORWARD_BATCH`, AVX2 4-wide / AVX-512 8-wide), and all
+  chunk pipelines parallelize across `ThreadPool_::ParallelFor` with
+  deterministic chunk-ordered reductions.
 
 ## Conventions
 
@@ -94,15 +103,17 @@ ScenarioIdentity_ + GsrPathEngine_ / MultiCcyPathEngine_
   `CdsQuoteRiskContext_`. Diagnostics are exported in `XvaAadDiagnostics_`
   (`usedCompiledJit_`, `jitLanes_`, `jitCodeBytes_`, `jitCompileSeconds_`,
   `aadEngine_`, `fallbackReason_`).
-- **Layer-2 market AAD (`EvaluateGsrPortfolioXvaMarketRisk` in `risk.hpp`)**:
-  compiles a single whole-path SIMD JIT kernel (`AAD::Jit::RecordScope_` +
-  `CompileWide()`) covering path propagation, conditional trade revaluation,
-  netting, positive/negative exposure, and credit weighting, while hoisting
-  curve-node and GSR model backpropagation outside the path loop. This achieves
-  $O(1)$ runtime scaling in curve-knot count (4 to 40 curve knots in `~45–61 ms`
-  on 4,096 paths × 21 dates) with optional smooth positive-part approximation
-  (`smoothEpsilon_`) and automatic `AADET` fallback when JIT is disabled or
-  unavailable.
+- **Layer-2 market AAD (`EvaluateGsrPortfolioXvaMarketRisk` in `risk.hpp`,
+  `riskmarket.cpp`)**: compiles a single multi-output (CVA + DVA) whole-path
+  SIMD JIT kernel (`EntryProfile_::AAD_BATCH`) using algebraic netting-set
+  cashflow folding, `Op_::LOOP` for contiguous GSR evolution segments, and
+  automatic checkpointed multi-segment JIT (`jitSegments_`) whenever large
+  portfolios would otherwise exceed the per-kernel slot limit. This achieves
+  exact $O(1)$ runtime scaling in curve-knot count (4 to 40 curve knots in
+  `~10 ms` 1T / `~1.9 ms` 32T on 4,096 paths × 21 dates; 200 swaps × 101 dates
+  in `~65 ms` 1T / `~10.8 ms` 32T) with optional smooth positive-part
+  approximation (`smoothEpsilon_`) and automatic `AADET` fallback when JIT is
+  disabled or unavailable.
 
 ## Funding, Collateral, Margin, and Capital Policies
 
@@ -143,6 +154,6 @@ cmake --build build/Release-linux --target xva_perf
 Unit and integration coverage lives in:
 
 - `dal-cpp/tests/curve/test_survival.cpp` and `test_survival_jacobian.cpp`
-- `dal-cpp/tests/risk/xva/test_xva_phase1.cpp` through `test_xva_phase4_multiccy_fva.cpp`
+- `dal-cpp/tests/risk/xva/test_xva_phase1.cpp` through `test_xva_phase5_perf_jit.cpp`
 - `dal-public/tests/test_xva_facade.cpp`
 - `dal-python/tests/test_xva_workflows.py`

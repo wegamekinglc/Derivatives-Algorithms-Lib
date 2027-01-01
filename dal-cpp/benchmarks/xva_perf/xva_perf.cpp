@@ -3,6 +3,7 @@
 #include <iomanip>
 #include <iostream>
 
+#include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/survival.hpp>
 #include <dal/model/gsrmultidata.hpp>
 #include <dal/platform/initall.hpp>
@@ -10,6 +11,7 @@
 #include <dal/risk/xva/amcexposure.hpp>
 #include <dal/risk/xva/csa.hpp>
 #include <dal/risk/xva/fundingcapital.hpp>
+#include <dal/risk/xva/incremental.hpp>
 #include <dal/risk/xva/multiccy.hpp>
 #include <dal/risk/xva/risk.hpp>
 
@@ -43,14 +45,15 @@ namespace {
         return GSRModelData_("gsr1f", curve, vol);
     }
 
-    XvaTrade_ BuildSwap(const String_& id, const String_& ns, const Date_& today, int startY, int endY, double notional, double strike, bool payFix) {
+    XvaTrade_ BuildSwap(const String_& id, const String_& ns, const Date_& today, int startOffsetDays, int nYears, double notional, double strike,
+                        bool payFix) {
         const double fltSign = payFix ? 1.0 : -1.0;
         XvaTrade_ tr;
         tr.tradeId_ = id;
         tr.nettingSetId_ = ns;
-        for (int y = startY; y < endY; ++y) {
-            const Date_ s = today.AddDays(y * 365);
-            const Date_ e = today.AddDays((y + 1) * 365);
+        for (int y = 0; y < nYears; ++y) {
+            const Date_ s = today.AddDays(startOffsetDays + y * 365);
+            const Date_ e = today.AddDays(startOffsetDays + (y + 1) * 365);
             tr.fixedCoupons_.push_back({e, -fltSign * notional * strike});
             tr.floatCoupons_.push_back({s, s, e, e, fltSign * notional, 1.0, 1.0, 0.0, String_(), std::nullopt});
         }
@@ -61,6 +64,40 @@ namespace {
         const auto t0 = std::chrono::steady_clock::now();
         fn();
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    void RunLargeBookBenchmark(const Date_& today, double kAtm) {
+        const auto mdlBig = BuildBenchGsr(today, 6, 20);
+        Vector_<Date_> obs100;
+        for (int k = 0; k <= 100; ++k)
+            obs100.push_back(today.AddDays(static_cast<int>(std::llround(k * 5.0 * 365.0 / 100.0))));
+        Vector_<XvaTrade_> swaps200;
+        swaps200.reserve(200);
+        for (int i = 0; i < 200; ++i)
+            swaps200.push_back(BuildSwap("S200_" + String_(std::to_string(i)), "NS_" + String_(std::to_string(i % 5)), today, (i % 10) * 14, 5,
+                                         1.0e6, kAtm + ((i % 11) - 5) * 0.0004, (i % 2) == 0));
+
+        XvaEvaluationConfig_ cfg;
+        cfg.clockGrid_ = ExposureClockGrid_::Uniform(today, obs100);
+        cfg.simulation_ = {16384, 2048, 0, "mrg32", 42};
+        cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
+        cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
+        for (int g = 0; g < 5; ++g)
+            cfg.csaAgreements_.push_back(CsaTerms_::Symmetric("NS_" + String_(std::to_string(g)), 5000.0, 1000.0, 11));
+
+        PortfolioXvaResult_ bigRes;
+        const double msBigCsa = TimeMs([&]() { bigRes = EvaluateGsrPortfolioXva(mdlBig, swaps200, cfg); });
+
+        auto bigAadCfg = cfg;
+        bigAadCfg.csaAgreements_.clear();
+        bigAadCfg.simulation_.nPaths_ = 4096;
+        XvaMarketRiskResult_ bigAad;
+        const double msBigAad = TimeMs([&]() { bigAad = EvaluateGsrPortfolioXvaMarketRisk(mdlBig, swaps200, bigAadCfg); });
+
+        std::cout << "XVA_BENCH_LARGE_200SWAPS_100OBS csa_16384p_ms=" << msBigCsa << " aad_4096p_ms=" << msBigAad
+                  << " jit=" << (bigAad.aadDiagnostics_.usedCompiledJit_ ? 1 : 0) << " segs=" << bigAad.aadDiagnostics_.jitSegments_
+                  << " code_kb=" << (static_cast<double>(bigAad.aadDiagnostics_.jitCodeBytes_) / 1024.0) << " csa_cva=" << bigRes.totalCva_
+                  << " aad_cva=" << bigAad.cva_ << "\n";
     }
 } // namespace
 
@@ -84,6 +121,13 @@ int main() {
     cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
 
     const auto mdl15 = BuildBenchGsr(today, 5, 15);
+    // Warm up thread pool and shared forward JIT math kernels outside timed regions.
+    {
+        auto warmCfg = cfg;
+        warmCfg.simulation_.nPaths_ = 512;
+        (void)EvaluateGsrPortfolioXva(mdl15, swaps, warmCfg);
+    }
+
     PortfolioXvaResult_ baseRes;
     const double msPassive = TimeMs([&]() { baseRes = EvaluateGsrPortfolioXva(mdl15, swaps, cfg); });
 
@@ -126,7 +170,9 @@ int main() {
     std::cout << "XVA_BENCH_10SWAPS_16384P_21OBS passive_ms=" << msPassive << " csa_ms=" << msCsa << " layer1_credit_aad_ms=" << msCreditAad
               << " cva=" << baseRes.totalCva_ << " csa_cva=" << csaRes.totalCva_ << " cred_dh=" << credRes.cvaCounterpartyHazardDelta_[0] << "\n";
     std::cout << "XVA_BENCH_LAYER2_AAD_4096P knots4_ms=" << msAad4 << " knots15_ms=" << msAad15 << " knots40_ms=" << msAad40
-              << " ratio_40_over_4=" << (msAad40 / std::max(0.01, msAad4)) << " cva=" << r40.cva_ << "\n";
+              << " ratio_40_over_4=" << (msAad40 / std::max(0.01, msAad4)) << " jit=" << (r40.aadDiagnostics_.usedCompiledJit_ ? 1 : 0)
+              << " segs=" << r40.aadDiagnostics_.jitSegments_ << " cva=" << r40.cva_ << "\n";
     std::cout << "XVA_BENCH_MULTICCY_2CCY_16384P_21OBS ms=" << msMultiCcy << " cva=" << mcRes.totalCva_ << "\n";
+    RunLargeBookBenchmark(today, kAtm);
     return 0;
 }

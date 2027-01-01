@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <map>
 #include <optional>
 
@@ -80,15 +81,22 @@ namespace Dal::Xva {
                                                               const Date_& valuationDate);
 
     class LinearRevaluator_ {
+        static constexpr size_t UNIT_BOND_IDX = std::numeric_limits<size_t>::max();
+
+        struct IndexedFixBond_ {
+            size_t simDateIdx_ = 0;
+            PreparedBond_ bond_;
+        };
+
         struct PreparedFixedAtObs_ {
             size_t tradeIndex_ = 0;
             double amount_ = 0.0;
-            PreparedBond_ payBond_;
+            size_t payBondIdx_ = UNIT_BOND_IDX;
+            bool paysOnObsDate_ = false;
         };
 
         struct PreparedFloatFixedAtObs_ {
             size_t tradeIndex_ = 0;
-            size_t fixingSimDateIdx_ = 0;
             bool hasKnownRate_ = false;
             double knownRate_ = 0.0;
             double notional_ = 0.0;
@@ -96,9 +104,10 @@ namespace Dal::Xva {
             double payAccrual_ = 0.0;
             double spread_ = 0.0;
             double scale_ = 1.0;
-            PreparedBond_ fixStartBond_;
-            PreparedBond_ fixEndBond_;
-            PreparedBond_ payBond_;
+            size_t fixStartBondIdx_ = UNIT_BOND_IDX;
+            size_t fixEndBondIdx_ = UNIT_BOND_IDX;
+            size_t payBondIdx_ = UNIT_BOND_IDX;
+            bool paysOnObsDate_ = false;
         };
 
         struct PreparedFloatUnfixedAtObs_ {
@@ -108,13 +117,13 @@ namespace Dal::Xva {
             double payAccrual_ = 0.0;
             double spread_ = 0.0;
             double scaledConvexity_ = 1.0;
-            PreparedBond_ forwardRatioBond_;
-            PreparedBond_ payBond_;
+            size_t fwdRatioBondIdx_ = UNIT_BOND_IDX;
+            size_t payBondIdx_ = UNIT_BOND_IDX;
+            bool paysOnObsDate_ = false;
         };
 
         struct PreparedFraFixedAtObs_ {
             size_t tradeIndex_ = 0;
-            size_t fixingSimDateIdx_ = 0;
             bool hasKnownRate_ = false;
             double knownRate_ = 0.0;
             bool inAdvanceDiscounted_ = true;
@@ -122,9 +131,10 @@ namespace Dal::Xva {
             double fixedRate_ = 0.0;
             double accrual_ = 0.0;
             double scale_ = 1.0;
-            PreparedBond_ fixStartBond_;
-            PreparedBond_ fixEndBond_;
-            PreparedBond_ payBond_;
+            size_t fixStartBondIdx_ = UNIT_BOND_IDX;
+            size_t fixEndBondIdx_ = UNIT_BOND_IDX;
+            size_t payBondIdx_ = UNIT_BOND_IDX;
+            bool paysOnObsDate_ = false;
         };
 
         struct PreparedFraUnfixedAtObs_ {
@@ -133,15 +143,15 @@ namespace Dal::Xva {
             double fixedRate_ = 0.0;
             double accrual_ = 0.0;
             double scaledConvexity_ = 1.0;
-            PreparedBond_ forwardRatioBond_;
-            PreparedBond_ payBond_;
+            size_t fwdRatioBondIdx_ = UNIT_BOND_IDX;
+            size_t payBondIdx_ = UNIT_BOND_IDX;
+            bool paysOnObsDate_ = false;
         };
 
         struct PreparedOisSimFixing_ {
-            size_t simDateIdx_ = 0;
             double rateAccrual_ = 0.0;
             double compoundingAccrual_ = 0.0;
-            PreparedBond_ overnightBond_;
+            size_t overnightBondIdx_ = UNIT_BOND_IDX;
         };
 
         struct PreparedOisAtObs_ {
@@ -153,12 +163,16 @@ namespace Dal::Xva {
             size_t bankStartSimIdx_ = 0;
             size_t bankEndSimIdx_ = 0;
             Vector_<PreparedOisSimFixing_> realizedSimFixings_;
-            PreparedBond_ tailExpectedBond_;
-            PreparedBond_ payBond_;
+            size_t tailBondIdx_ = UNIT_BOND_IDX;
+            size_t payBondIdx_ = UNIT_BOND_IDX;
+            bool paysOnObsDate_ = false;
         };
 
         struct ObsPlan_ {
             size_t obsSimDateIdx_ = 0;
+            bool hasOnObsPayments_ = false;
+            Vector_<PreparedBond_> obsUniqueBonds_;
+            Vector_<IndexedFixBond_> fixUniqueBonds_;
             Vector_<PreparedFixedAtObs_> fixed_;
             Vector_<PreparedFloatFixedAtObs_> floatFixed_;
             Vector_<PreparedFloatUnfixedAtObs_> floatUnfixed_;
@@ -169,6 +183,8 @@ namespace Dal::Xva {
 
         size_t numTrades_ = 0;
         size_t numObsDates_ = 0;
+        size_t maxObsBonds_ = 0;
+        size_t maxFixBonds_ = 0;
         PaymentBoundary_ boundary_ = PaymentBoundary_::Value_::PrePayment;
         Vector_<ObsPlan_> obsPlans_;
 
@@ -189,5 +205,9 @@ namespace Dal::Xva {
 
         // Writes signed undiscounted MTM into flat layout [(localPath * numObsDates + obsIdx) * numTrades + tradeIdx].
         void EvaluateChunk(const GsrPathChunk_& chunk, Vector_<>* mtmBuffer) const;
+
+        // Evaluates both PrePayment (mtmBuffer) and PostPayment (postPaymentMtmBuffer) in a single shared-bond pass.
+        // Requires boundary_ == PaymentBoundary_::PrePayment.
+        void EvaluateChunkDualBoundary(const GsrPathChunk_& chunk, Vector_<>* mtmBuffer, Vector_<>* postPaymentMtmBuffer) const;
     };
 } // namespace Dal::Xva
