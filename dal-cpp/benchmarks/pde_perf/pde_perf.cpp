@@ -30,21 +30,22 @@ namespace {
     constexpr double kRate = 0.05;
     constexpr double kDiv = 0.03;
     constexpr double kVol = 0.15;
-    constexpr double kT = 3.0;
 
     struct SchemeCase_ {
         const char* name;
         double theta;
         int timeSteps;
+        double maturity;
     };
 
     const SchemeCase_ kSchemeCases[] = {
-        {"ThetaScheme rollback (200x2000 explicit)", 0.0, kExplicitTimeSteps},
-        {"ThetaScheme rollback (200x200 CN)", 0.5, kTimeSteps},
-        {"ThetaScheme rollback (200x200 implicit)", 1.0, kTimeSteps},
+        // At 2,000 steps the explicit stencil has nonnegative weights for two years, but not three.
+        {"ThetaScheme rollback (200x2000 explicit)", 0.0, kExplicitTimeSteps, 2.0},
+        {"ThetaScheme rollback (200x200 CN)", 0.5, kTimeSteps, 3.0},
+        {"ThetaScheme rollback (200x200 implicit)", 1.0, kTimeSteps, 3.0},
     };
 
-    double PriceEuropeanCall(double theta, int timeSteps) {
+    double PriceEuropeanCall(const SchemeCase_& schemeCase) {
         const double minX = 0.0;
         const double maxX = 500.0;
         const int numX = kSpaceSteps + 1;
@@ -60,10 +61,10 @@ namespace {
         const Handle_<ScalarCoeff_> disc(NewConstCoeff(kRate));
         const Handle_<VectorCoeff_> mu(NewVectorCoeff([](double s) { return (kRate - kDiv) * s; }));
         const Handle_<MatrixCoeff_> var(NewMatrixCoeff([](double s) { return kVol * kVol * s * s; }));
-        ThetaScheme_ scheme(theta);
-        const double dt = kT / timeSteps;
+        ThetaScheme_ scheme(schemeCase.theta);
+        const double dt = schemeCase.maturity / schemeCase.timeSteps;
         scheme.Prepare(dt, grids, *disc, *mu, *var);
-        for (int n = 0; n < timeSteps; ++n) {
+        for (int n = 0; n < schemeCase.timeSteps; ++n) {
             (*next[0])(0, 0, 0) = 0.0;
             (*next[0])(0, 0, numX - 1) = maxX * std::exp(-kDiv * (n + 1) * dt) - std::exp(-kRate * (n + 1) * dt) * kStrike;
             scheme(dt, grids, vals, *disc, *mu, *var, &next);
@@ -127,9 +128,16 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    constexpr int kWarmups = 2;
     for (const SchemeCase_& schemeCase : kSchemeCases) {
         double sink = 0.0;
-        auto r = Bench::Run(schemeCase.name, [&]() { sink += PriceEuropeanCall(schemeCase.theta, schemeCase.timeSteps); }, 2, kRepeats);
+        auto r = Bench::Run(schemeCase.name, [&]() { sink += PriceEuropeanCall(schemeCase); }, kWarmups, kRepeats);
+        if (schemeCase.theta == 0.0) {
+            // Black-Scholes at the grid midpoint (S = 250, T = 2). The grid error is about 7.6e-5.
+            constexpr double kReference = 126.86172549938209;
+            const double price = sink / (kWarmups + kRepeats);
+            REQUIRE(std::isfinite(price) && std::abs(price - kReference) <= 1e-4, "Explicit rollback failed the Black-Scholes price check");
+        }
         Bench::Print(r);
         Bench::DoNotOptimize(&sink);
     }

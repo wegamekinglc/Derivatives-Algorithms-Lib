@@ -461,8 +461,13 @@ local_vol_model = dal.BSLocalVolModelData_New(
 - `dal.Date_(year, month, day)` — Date object with arithmetic operations
 - `dal.String_(value)` — String wrapper
 - `dal.Cell_(value)` — Polymorphic value container (bool, double, Date, String)
-- `dal.DoubleVector()` — Vector of doubles
+- `dal.DoubleVector()` or `dal.DoubleVector(values)` — mutable vector of doubles
 - `dal.DoubleMatrix_(rows, cols, fill=0.0)` or `dal.DoubleMatrix_(nested_rows)` — mutable 2D matrix of doubles
+
+`DoubleVector` and `DoubleMatrix_` copy their inputs. Masked NumPy elements
+become `NaN` by default. For a writable zero-copy view of either container,
+use `memoryview(obj)` or `np.asarray(obj)`. Keep the vector length fixed
+while a view exists. See [vector and matrix inputs and views](../docs/python/README.md#vector-and-matrix-inputs-and-views).
 
 ### Models
 
