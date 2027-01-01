@@ -199,7 +199,9 @@ TEST(XvaPhase8EnterpriseTest, DynamicSimmMvaCompiledJitAadMatchesAadetAndFd) {
         tapeRisk = ComputeDynamicSimmMvaRisk(mvaRes, cfg, simmCfg);
     }
 
-    EXPECT_TRUE(jitRisk.aadDiagnostics_.usedCompiledJit_);
+    if (AAD::JitAvailable()) {
+        EXPECT_TRUE(jitRisk.aadDiagnostics_.usedCompiledJit_);
+    }
     EXPECT_FALSE(tapeRisk.aadDiagnostics_.usedCompiledJit_);
     EXPECT_NEAR(jitRisk.mva_, mvaRes.mva_, 1e-9);
     ASSERT_EQ(jitRisk.mvaSensitivities_.size(), tapeRisk.mvaSensitivities_.size());

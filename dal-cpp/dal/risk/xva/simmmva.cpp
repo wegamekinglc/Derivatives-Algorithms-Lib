@@ -311,30 +311,37 @@ namespace Dal::Xva {
         // Exact analytic forward zero-rate DV01 per 1 bp (1e-4) mapped onto the 12 ISDA SIMM IR tenor buckets.
         // Note: when floats are merged, fl.notional_ holds sum(notional*payAcc) and fl.spread_ holds sum(notional*payAcc*spread).
         void AccumulateAnalyticForwardDv01(const SimmObsDeltaPlan_& plan,
-                                           const double* obsBondVals,
-                                           const double* fixBondVals,
+                                           const Vector_<>& obsBondVals,
+                                           size_t obsOffset,
+                                           const Vector_<>& fixBondVals,
+                                           size_t fixOffset,
                                            Vector_<>* bucketDv01) {
             constexpr double BP = 1e-4;
             std::fill(bucketDv01->begin(), bucketDv01->end(), 0.0);
             for (const auto& fc : plan.fixed_) {
-                const double dv01 = -fc.ttmYears_ * (fc.amount_ * obsBondVals[fc.bondIdx_]) * BP;
+                const double dv01 = -fc.ttmYears_ * (fc.amount_ * obsBondVals[obsOffset + fc.bondIdx_]) * BP;
                 (*bucketDv01)[fc.b0_] += dv01 * fc.w0_;
                 (*bucketDv01)[fc.b1_] += dv01 * fc.w1_;
             }
             for (const auto& fl : plan.floats_) {
-                const double dfPay = obsBondVals[fl.payBondIdx_];
+                const double dfPay = obsBondVals[obsOffset + fl.payBondIdx_];
                 const double effNot = fl.notional_;
                 const double effSpd = fl.spread_;
                 if (fl.isHist_ || fl.isFixed_) {
-                    const double rate = fl.isHist_ ? fl.histVal_
-                                                   : (fl.scaleConv_ * (fixBondVals[fl.startBondIdx_] / fixBondVals[fl.endBondIdx_]) - 1.0) /
-                                                         fl.rateAcc_;
+                    const double rate =
+                        fl.isHist_
+                            ? fl.histVal_
+                            : (fl.scaleConv_ *
+                                   (fixBondVals[fixOffset + fl.startBondIdx_] / fixBondVals[fixOffset + fl.endBondIdx_]) -
+                               1.0) /
+                                  fl.rateAcc_;
                     const double dv01 = -fl.ttmPay_ * ((effNot * rate + effSpd) * dfPay) * BP;
                     (*bucketDv01)[fl.p0_] += dv01 * fl.wp0_;
                     (*bucketDv01)[fl.p1_] += dv01 * fl.wp1_;
                     continue;
                 }
-                const double ratio = fl.scaleConv_ * (obsBondVals[fl.startBondIdx_] / obsBondVals[fl.endBondIdx_]);
+                const double ratio =
+                    fl.scaleConv_ * (obsBondVals[obsOffset + fl.startBondIdx_] / obsBondVals[obsOffset + fl.endBondIdx_]);
                 const double cpnBase = (effNot * ((ratio - 1.0) / fl.rateAcc_) + effSpd) * dfPay;
                 const double payDv01 = -fl.ttmPay_ * cpnBase * BP;
                 const double ratioScale = (effNot / fl.rateAcc_) * ratio * dfPay * BP;
@@ -505,9 +512,7 @@ namespace Dal::Xva {
             const size_t nFB = plan.fixBonds_.size();
             EvalChunkBondsForObs(plan, chunk, cnt, obsSimIdx, &sc->obsVals_, &sc->fixVals_);
             for (size_t p = 0; p < cnt; ++p) {
-                const double* obPtr = nOB > 0 ? &sc->obsVals_[p * nOB] : nullptr;
-                const double* fbPtr = nFB > 0 ? &sc->fixVals_[p * nFB] : nullptr;
-                AccumulateAnalyticForwardDv01(plan, obPtr, fbPtr, &sc->dv01_);
+                AccumulateAnalyticForwardDv01(plan, sc->obsVals_, p * nOB, sc->fixVals_, p * nFB, &sc->dv01_);
                 const double rawIm = ComputeFastIrSimmFromDv01(sc->dv01_, simmCfg.simmParams_, wCorr);
                 (*pathImOut)[(pStart + p) * nObs + o] = std::max(0.0, rawIm - simmCfg.imThreshold_);
             }
@@ -587,7 +592,7 @@ namespace Dal::Xva {
                 return 0.0;
             const double pos = std::clamp(q, 0.0, 1.0) * static_cast<double>(vals->size() - 1);
             const size_t idx = static_cast<size_t>(std::floor(pos));
-            std::nth_element(vals->begin(), vals->begin() + static_cast<ptrdiff_t>(idx), vals->end());
+            std::nth_element(vals->begin(), vals->begin() + static_cast<std::ptrdiff_t>(idx), vals->end());
             return (*vals)[idx];
         }
 
@@ -742,18 +747,18 @@ namespace Dal::Xva {
                                const Vector_<T_>& act) {
             size_t pos = 0;
             const size_t nSp = simmCfg.imFundingSpread_.rates_.size();
-            Vector_<T_> sp(act.begin() + static_cast<ptrdiff_t>(pos), act.begin() + static_cast<ptrdiff_t>(pos + nSp));
+            Vector_<T_> sp(act.begin() + static_cast<std::ptrdiff_t>(pos), act.begin() + static_cast<std::ptrdiff_t>(pos + nSp));
             pos += nSp;
             std::optional<Tape::SurvivalCurve_<T_>> cCurve, oCurve;
             if (cfg.counterpartyCredit_.has_value()) {
                 const size_t nC = cfg.counterpartyCredit_->survivalCurve_.Hazards().size();
-                Vector_<T_> ch(act.begin() + static_cast<ptrdiff_t>(pos), act.begin() + static_cast<ptrdiff_t>(pos + nC));
+                Vector_<T_> ch(act.begin() + static_cast<std::ptrdiff_t>(pos), act.begin() + static_cast<std::ptrdiff_t>(pos + nC));
                 pos += nC;
                 cCurve.emplace(cfg.counterpartyCredit_->survivalCurve_.ValuationDate(), cfg.counterpartyCredit_->survivalCurve_.PillarDates(), ch);
             }
             if (cfg.ownCredit_.has_value()) {
                 const size_t nO = cfg.ownCredit_->survivalCurve_.Hazards().size();
-                Vector_<T_> oh(act.begin() + static_cast<ptrdiff_t>(pos), act.begin() + static_cast<ptrdiff_t>(pos + nO));
+                Vector_<T_> oh(act.begin() + static_cast<std::ptrdiff_t>(pos), act.begin() + static_cast<std::ptrdiff_t>(pos + nO));
                 pos += nO;
                 oCurve.emplace(cfg.ownCredit_->survivalCurve_.ValuationDate(), cfg.ownCredit_->survivalCurve_.PillarDates(), oh);
             }
