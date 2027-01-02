@@ -238,13 +238,19 @@ namespace Dal {
         void Write(Archive::Store_&) const override {}
     };
 
-    // Lay a double vector down as an Nx1 cell column, used by the calibration
-    // result Get accessors to return rate vectors to Excel.
-    inline Matrix_<Cell_> AsCellColumn(const Vector_<>& v) {
-        Matrix_<Cell_> m(v.size(), 1);
-        for (int i = 0; i < v.size(); ++i)
-            m(i, 0) = Cell_(v[i]);
-        return m;
+    template <class T_> Matrix_<Cell_> AsCellColumn(const Vector_<T_>& source) {
+        Matrix_<Cell_> result(source.size(), 1);
+        for (int row = 0; row < result.Rows(); ++row)
+            result(row, 0) = Cell_(source[row]);
+        return result;
+    }
+
+    inline Matrix_<Cell_> AsCellMatrix(const Matrix_<>& source) {
+        Matrix_<Cell_> result(source.Rows(), source.Cols());
+        for (int row = 0; row < source.Rows(); ++row)
+            for (int col = 0; col < source.Cols(); ++col)
+                result(row, col) = Cell_(source(row, col));
+        return result;
     }
 
 } // namespace Dal

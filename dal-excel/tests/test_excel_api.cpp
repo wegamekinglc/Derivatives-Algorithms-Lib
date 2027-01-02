@@ -572,6 +572,8 @@ TEST(ExcelApiTest, TestStagedCalibrationExposesFrozenSensitivityViews) {
     ASSERT_EQ(instrumentNames.Cols(), 1);
     ASSERT_TRUE(Cell::IsString(instrumentNames(0, 0)));
     ASSERT_EQ(knotDates.Rows(), 1);
+    ASSERT_EQ(knotDates.Cols(), 1);
+    ASSERT_TRUE(Cell::IsDate(knotDates(0, 0)));
     ASSERT_EQ(Cell::ToDate(knotDates(0, 0)), Today().AddDays(2 * 365));
     ASSERT_EQ(jacobian.Rows(), instrumentNames.Rows());
     ASSERT_EQ(jacobian.Cols(), knotDates.Rows());
@@ -640,6 +642,29 @@ TEST(ExcelApiTest, TestJointAndStagedQuoteRiskProvenanceHandlesUsePublicFactorie
     }
 }
 
+TEST(ExcelApiTest, TestStagedRectangularJacobianAndEmptyColumn) {
+    const auto base = StagedResult();
+    auto calibration = base->val_;
+    auto& diag = calibration.diagnostics_;
+    diag.instrumentNames_.clear();
+    diag.jacobian_.Resize(2, 3);
+    for (int row = 0; row < 2; ++row)
+        for (int col = 0; col < 3; ++col)
+            diag.jacobian_(row, col) = 10.0 * row + col;
+    const Handle_<StorableCrossCurrencyCalibrationResult_> result(
+        new StorableCrossCurrencyCalibrationResult_(calibration, base->spec_, base->options_, base->basisCurve_));
+    Matrix_<Cell_> cells;
+    XccyCalibrationResult_Get(result, "jacobian", &cells);
+    ASSERT_EQ(cells.Rows(), 2);
+    ASSERT_EQ(cells.Cols(), 3);
+    for (int row = 0; row < 2; ++row)
+        for (int col = 0; col < 3; ++col)
+            ASSERT_DOUBLE_EQ(Cell::ToDouble(cells(row, col)), diag.jacobian_(row, col));
+    XccyCalibrationResult_Get(result, "instrumentNames", &cells);
+    ASSERT_EQ(cells.Rows(), 0);
+    ASSERT_EQ(cells.Cols(), 1);
+}
+
 TEST(ExcelApiTest, TestStagedAvailabilitySeparatesRequestFlagsAndMode) {
     const auto disabled = StagedResult(StagedSettings({
         {"computeForwardJacobian", Cell_(false)},
@@ -654,8 +679,12 @@ TEST(ExcelApiTest, TestStagedAvailabilitySeparatesRequestFlagsAndMode) {
     Matrix_<Cell_> matrix;
     XccyCalibrationResult_Get(disabled, "jacobian", &matrix);
     ASSERT_TRUE(matrix.Empty());
+    ASSERT_EQ(matrix.Rows(), 0);
+    ASSERT_EQ(matrix.Cols(), 0);
     XccyCalibrationResult_Get(disabled, "effJacobianInverse", &matrix);
     ASSERT_TRUE(matrix.Empty());
+    ASSERT_EQ(matrix.Rows(), 0);
+    ASSERT_EQ(matrix.Cols(), 0);
 
     const auto bumped = StagedResult(StagedSettings({{"jacobianMode", Cell_("BUMPED")}}));
     Matrix_<Cell_> forwardAvailability;
