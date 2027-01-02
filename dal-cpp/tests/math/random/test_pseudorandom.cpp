@@ -440,7 +440,7 @@ TEST(PseudoRandomTest, TestNewPseudoRandomMRG32SkipTo) {
 }
 
 TEST(PseudoRandomTest, TestUniformAntitheticPairAndNextPathMatchLegacy) {
-    constexpr int SEED = 1024;
+    static constexpr int SEED = 1024;
     const auto check = [](const char* name, auto reference) {
         SCOPED_TRACE(name);
         constexpr size_t DIM = 100;
