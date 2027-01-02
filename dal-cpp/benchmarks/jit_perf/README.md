@@ -1,10 +1,13 @@
 # DAL JIT and AADET comparison
 
 Build from the repository root on Linux x86-64 with AVX2.
+Disable [portable Excel tests](../../../docs/installation.md#optional-excel-targets)
+because they require the public facade when the core tests provide Google Test.
 
 ```bash
 cmake -S . -B build/jit -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_CPP_BUILD_TESTS=ON -DDAL_BUILD_PUBLIC=OFF
+  -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_CPP_BUILD_TESTS=ON \
+  -DDAL_BUILD_PUBLIC=OFF -DDAL_BUILD_EXCEL_PORTABLE_TESTS=OFF
 cmake --build build/jit --target jit_perf dal_cpp_tests -j 8
 ctest --test-dir build/jit -R '^(jit_perf$|AadEngineTest\.|ScriptJitTest\.)' --output-on-failure
 python3 -B dal-cpp/benchmarks/jit_perf/compare.py build/jit build/jit-perf --cpus 0 2 4 6 8 10 12 14
@@ -117,8 +120,18 @@ Each arm runs in a fresh process. Cold time includes the first valuation or
 derivative request. Warm time averages repeated requests, including script
 preparation and LSMC fitting. The model data and static fixture are set up
 before the clock. The runner rejects the wrong engine, missing code, nonfinite
-outputs, or differences exceeding 1e-9 in mean PV or 1e-8 in risk. Curve
-unit tests use a tighter 1e-12 tolerance.
+outputs and mismatched output dimensions.
+
+For each case, `compare.py` takes the first sample of the first arm as the
+reference. The absolute tolerance for each component is its coefficient
+times `max(1, abs(reference))`. The coefficient is `1e-9` for mean PV and
+`1e-8` for subsequent components, rising to `1e-7` for those components in
+wave cases. The curve unit tests use an absolute tolerance of `1e-12`.
+
+The no-argument `jit_perf` smoke check uses the same scale with JIT as the
+reference. It uses `1e-9` for mean PV and `1e-8` for first-order risk even
+in wave cases. For second-order risk the absolute tolerance is
+`max(1e-7, 1e-8 * abs(JIT risk))`.
 
 - `raw.jsonl` contains every observation and numeric output. `compile_us`
   measures runtime graph construction and emission for full-path scripts,

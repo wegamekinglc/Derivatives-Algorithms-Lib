@@ -25,8 +25,12 @@ the tag-only [release workflow](.github/workflows/dal-python-release.yml).
 Benchmarks run in a separate [scheduled workflow](.github/workflows/benchmarks.yml)
 at 06:00 and 18:00 Asia/Shanghai every day, with manual dispatch available.
 Linux compares the current `master` commit with its first parent and runs the
-Python and native regression checks; Windows runs benchmark executables on
-MSVC/AADet. Results remain in the workflow summaries and 30-day artifacts.
+Python and native regression checks. Windows runs benchmarks built with MSVC.
+Both jobs request JIT by default. Individual cases can select AADET or fall
+back to it. The Windows `environment.json` records a fixed `aad_backend` label
+of `aadet`. Use [execution diagnostics](docs/methodology/aad/engines.md#observing-execution)
+to identify the backend used by a case.
+Results remain in the workflow summaries and 30-day artifacts.
 Benchmark failures do not block pull-request or push CI.
 
 | Platform                   | Compiler | Native AAD |
@@ -46,6 +50,9 @@ Benchmark failures do not block pull-request or push CI.
   build, and ASan/UBSan/TSan spot tests.
 
 ## Quick Start
+
+The Linux script [clears the staging directory](docs/installation.md#linux-workspace-build)
+before installing if the prefix resolves under `build/`.
 
 ```bash
 git clone --recursive git@github.com:wegamekinglc/Derivatives-Algorithms-Lib.git
