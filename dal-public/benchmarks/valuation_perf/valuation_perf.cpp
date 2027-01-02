@@ -87,6 +87,16 @@ namespace {
         Measure("Revalue" + suffix, 64 / count, full);
     }
 
+    void CheckScenarioPrices(const ScenarioReport_& actual, const ScenarioReport_& expected, size_t count) {
+        REQUIRE(actual.trades_.size() == count && expected.trades_.size() == count, "Missing option price");
+        for (size_t i = 0; i < count; ++i) {
+            const auto& row = actual.trades_[i];
+            const auto& reference = expected.trades_[i];
+            REQUIRE(row.id_ == reference.id_ && row.value_ && reference.value_ && std::abs(*row.value_ - *reference.value_) <= 1e-11,
+                    "Batch price differs from single scenario for " + reference.id_);
+        }
+    }
+
     void BatchScenarios(size_t count, double vol, const std::string& path) {
         ScenarioPortfolio_ portfolio;
         portfolio.market_.valuationTime_ = DateTime_(TODAY, 9);
@@ -110,15 +120,8 @@ namespace {
         const auto actual = batch();
         const auto expected = separate();
         REQUIRE(actual.size() == scenarios.size(), "Missing batch scenario");
-        for (size_t s = 0; s < scenarios.size(); ++s) {
-            REQUIRE(actual[s].trades_.size() == count && expected[s].trades_.size() == count, "Missing option price");
-            for (size_t i = 0; i < count; ++i) {
-                const auto& row = actual[s].trades_[i];
-                const auto& reference = expected[s].trades_[i];
-                REQUIRE(row.id_ == reference.id_ && row.value_ && reference.value_ && std::abs(*row.value_ - *reference.value_) <= 1e-11,
-                        "Batch price differs from single scenario for " + reference.id_);
-            }
-        }
+        for (size_t s = 0; s < scenarios.size(); ++s)
+            CheckScenarioPrices(actual[s], expected[s], count);
         const auto suffix = " options=" + std::to_string(count) + (IsZero(vol) ? " near-zero vol" : " vol=0.2");
         Measure("Batch " + path + suffix, 64, batch);
         Measure("Separate" + suffix, 64, separate);

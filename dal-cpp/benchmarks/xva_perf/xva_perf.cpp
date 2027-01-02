@@ -146,6 +146,13 @@ namespace {
         REQUIRE(result.converged_ && result.finalResidual_ <= cfg.convergenceTolerance_, "Recursive xVA did not converge");
     }
 
+    void CheckSaCvaCapital(const SaCvaResult_& capital) {
+        REQUIRE(capital.irCapital_ > 0.0 && capital.creditCapital_ > 0.0 &&
+                    std::abs(capital.totalCapital_ - (capital.irCapital_ + capital.creditCapital_)) <= 1e-12 &&
+                    std::abs(capital.totalCapital_ - (capital.deltaCapital_ + capital.vegaCapital_)) <= 1e-12,
+                "SA-CVA capital mismatch");
+    }
+
     void CapitalBenchmarks(const Date_& today, double kAtm, XvaEvaluationConfig_ cfg) {
         const auto model = BuildBenchGsr(today, 6, 6);
         const Vector_<XvaTrade_> trades{BuildSwap("SW4Y", "NS1", today, 0, 4, 1e7, kAtm - 0.005, true)};
@@ -171,11 +178,7 @@ namespace {
         const auto recursive = [&]() { return EvaluateRegulatoryKvaAndRecursiveXva(base, cfg, rec, inputs); };
         const auto exposure = saCcr();
         REQUIRE(exposure.ead_ > 0.0 && std::abs(exposure.ead_ - 1.4 * (exposure.replacementCost_ + exposure.pfe_)) <= 1e-10, "SA-CCR EAD mismatch");
-        const auto capital = saCva();
-        REQUIRE(capital.irCapital_ > 0.0 && capital.creditCapital_ > 0.0 &&
-                    std::abs(capital.totalCapital_ - (capital.irCapital_ + capital.creditCapital_)) <= 1e-12 &&
-                    std::abs(capital.totalCapital_ - (capital.deltaCapital_ + capital.vegaCapital_)) <= 1e-12,
-                "SA-CVA capital mismatch");
+        CheckSaCvaCapital(saCva());
         const auto coupled = recursive();
         CheckConvergence(coupled, rec);
         REQUIRE(coupled.t0RegulatoryCapital_ > 0.0 && coupled.kva_ < 0.0 && coupled.fundingCapitalRelief_ > 0.0, "Invalid recursive capital");
