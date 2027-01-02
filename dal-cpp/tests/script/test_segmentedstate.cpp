@@ -10,6 +10,7 @@
 #include <dal/script/detail/segmentedstate.hpp>
 #include <dal/script/detail/segmentedtrace.hpp>
 #include <dal/script/preparation.hpp>
+#include <dal/storage/globals.hpp>
 
 using Dal::Cell_;
 using Dal::Date_;
@@ -321,6 +322,7 @@ namespace {
 } // namespace
 
 TEST(SegmentedScriptStateTest, TestTraceObservesExtremumTiesAndFuzzyBoundaryInputs) {
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(Date_(2026, 10, 1));
     Script::ScriptProduct_ product({Cell_(Date_(2027, 1, 1))},
                                    {"x = MAX(spot(), 100) y = MIN(spot(), 100) IF spot() > 100:2 THEN pay PAYS x ELSE pay PAYS y END"});
     const auto nested = product.PreProcess(true, false);
@@ -347,6 +349,7 @@ TEST(SegmentedScriptStateTest, TestTraceObservesExtremumTiesAndFuzzyBoundaryInpu
 }
 
 TEST(SegmentedScriptStateTest, TestBoundedTraceStorageHasExactChoices) {
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(Date_(2026, 10, 1));
     Script::ScriptProduct_ product({Cell_(Date_(2027, 1, 1))},
                                    {"x = MAX(spot(), 100) y = MIN(spot(), 100) IF spot() > 100:2 THEN pay PAYS x ELSE pay PAYS y END"});
     const auto nested = product.PreProcess(true, false);
@@ -398,6 +401,7 @@ namespace {
 } // namespace
 
 TEST(SegmentedScriptStateTest, TestSkippedBranchesKeepSentinelsAndInteriorVisitsBoth) {
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(Date_(2026, 10, 1));
     Script::ScriptProduct_ product({Cell_(Date_(2027, 1, 1))},
                                    {"IF spot() > 100:2 THEN pay PAYS MAX(spot(), 100) ELSE pay PAYS MIN(spot(), 100) END"});
     const auto nested = product.PreProcess(true, false);
@@ -410,6 +414,7 @@ TEST(SegmentedScriptStateTest, TestSkippedBranchesKeepSentinelsAndInteriorVisits
 }
 
 TEST(SegmentedScriptStateTest, TestEqualWeightsOnOppositeEqualitySlopesHaveDifferentTraces) {
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(Date_(2026, 10, 1));
     Script::ScriptProduct_ product({Cell_(Date_(2027, 1, 1))}, {"IF spot() = 100:2 THEN pay PAYS 1 ELSE pay PAYS 0 END"});
     const auto nested = product.PreProcess(true, false);
     const auto program = product.Compile(true);
@@ -421,6 +426,7 @@ TEST(SegmentedScriptStateTest, TestEqualWeightsOnOppositeEqualitySlopesHaveDiffe
 }
 
 TEST(SegmentedScriptStateTest, TestVectorTraceKeepsLengthsIndividualChoicesAndSampleOffsets) {
+    const auto date = Dal::XGLOBAL::SetEvaluationDateInScope(Date_(2026, 10, 1));
     Script::ScriptProduct_ product({Cell_(Date_(2027, 1, 1)), Cell_(Date_(2027, 1, 2))},
                                    {"APPEND(v, 2) APPEND(v, 1) APPEND(v, 2) x = MAX(v) y = MIN(v) z = SUM(v) w = AVERAGE(v)",
                                     "IF spot() > 100:2 THEN pay PAYS x ELSE pay PAYS y END"});
