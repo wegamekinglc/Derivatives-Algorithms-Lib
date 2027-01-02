@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 
 #include <dal/platform/platform.hpp>
@@ -64,6 +65,17 @@ TEST(RandomTest, TestBridgePseudoSeekingMatchesSequentialPaths) {
             }
         }
     }
+}
+
+TEST(RandomTest, TestTwoStepBridgeReturnsOppositeIncrements) {
+    const BrownianBridgeTransform_ bridge(2);
+    Vector_<> increments;
+    bridge.Apply({0., 1.}, &increments);
+
+    const double midpoint = 1. / std::sqrt(2.);
+    ASSERT_EQ(increments.size(), 2U);
+    ASSERT_DOUBLE_EQ(increments[0], midpoint);
+    ASSERT_DOUBLE_EQ(increments[1], -midpoint);
 }
 
 TEST(RandomTest, TestBrownBridgeFillNormal) {
@@ -191,13 +203,27 @@ namespace {
     }
 
     void CheckBridgePackRejectionAndExhaustion() {
-        auto irnSingle = NewTestBridge("IRN", false);
-        auto irnFactor = NewTestBridge("IRN", true);
+        for (const bool factor : {false, true}) {
+            auto irnBatched = NewTestBridge("IRN", factor);
+            auto irnScalar = NewTestBridge("IRN", factor);
+            const size_t dim = irnBatched->NDim();
+            Vector_<> buf4(dim * 4);
+            ASSERT_TRUE(Detail::TryFillNormalPacks(irnBatched.get(), buf4.data(), 1));
+            Vector_<> draw(dim);
+            for (size_t lane = 0; lane < 4; ++lane) {
+                irnScalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_NEAR(buf4[k * 4 + lane], draw[k], 1e-13);
+            }
+            Vector_<> buf8(dim * 8);
+            ASSERT_TRUE(Detail::TryFillNormalPacks8(irnBatched.get(), buf8.data(), 1));
+            for (size_t lane = 0; lane < 8; ++lane) {
+                irnScalar->FillNormal(&draw);
+                for (size_t k = 0; k < dim; ++k)
+                    ASSERT_NEAR(buf8[k * 8 + lane], draw[k], 1e-13);
+            }
+        }
         Vector_<> tmp(48);
-        ASSERT_FALSE(Detail::TryFillNormalPacks(irnSingle.get(), tmp.data(), 1));
-        ASSERT_FALSE(Detail::TryFillNormalPacks(irnFactor.get(), tmp.data(), 1));
-        ASSERT_FALSE(Detail::TryFillNormalPacks8(irnSingle.get(), tmp.data(), 1));
-        ASSERT_FALSE(Detail::TryFillNormalPacks8(irnFactor.get(), tmp.data(), 1));
         auto sobolBridge = MakeBridgeForPackTest(true, false, false, 4, 1);
         ASSERT_FALSE(Detail::TryFillNormalPacks(sobolBridge.get(), tmp.data(), 0));
         ASSERT_FALSE(Detail::TryFillNormalPacks8(sobolBridge.get(), tmp.data(), 0));
@@ -222,7 +248,7 @@ namespace {
 
 TEST(RandomTest, TestBridgeBatchedNormalPacksMatchScalarDraws) {
     for (const bool precise : {false, true}) {
-        for (const size_t nSteps : {size_t{1}, size_t{4}, size_t{12}}) {
+        for (const size_t nSteps : {size_t{1}, size_t{4}, size_t{10}, size_t{12}}) {
             for (const size_t nPacks : {size_t{1}, size_t{4}}) {
                 ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(true, false, precise, nSteps, 1, nPacks));
                 ASSERT_NO_FATAL_FAILURE(CheckBridgeNormalPacksCase(true, true, precise, nSteps, 2, nPacks));

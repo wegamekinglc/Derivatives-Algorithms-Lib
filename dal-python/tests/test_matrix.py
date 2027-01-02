@@ -229,3 +229,48 @@ def test_matrix_negative_indices_follow_python_conventions():
         _ = m[-3, 0]
     with pytest.raises(IndexError):
         _ = m[0, -3]
+
+
+def test_matrix_and_vector_zero_copy_numpy_buffer_protocol():
+    """DoubleMatrix_ and DoubleVector expose zero-copy PEP 3118 buffers and fast NumPy construction."""
+    np = pytest.importorskip("numpy")
+    options = {"copy": False} if np.lib.NumpyVersion(np.__version__) >= "2.0.0" else {}
+
+    src = np.array([[1.5, 2.5, 3.5], [4.5, 5.5, 6.5]], dtype=np.float64)
+    m = dal.DoubleMatrix_(src)
+    assert m.shape == (2, 3)  # nosec B101
+    mv = memoryview(m)
+    assert mv.format == "d" and mv.shape == (2, 3) and mv.c_contiguous  # nosec B101
+    arr = np.asarray(m, **options)
+    assert arr.dtype == np.float64 and arr.shape == (2, 3) and arr.flags["C_CONTIGUOUS"]  # nosec B101
+    assert arr.__array_interface__["data"][0] == m.data_ptr  # nosec B101
+    assert np.array_equal(arr, src)  # nosec B101
+
+    arr[0, 0] = 7.0
+    assert m[0, 0] == 7.0  # nosec B101
+    m[0, 1] = 8.0
+    assert arr[0, 1] == 8.0  # nosec B101
+
+    # Zero-sized buffer round-trip.
+    for shape in ((0, 4), (4, 0), (0, 0)):
+        empty = dal.DoubleMatrix_(np.empty(shape, dtype=np.float64))
+        assert empty.shape == shape  # nosec B101
+        assert empty.to_rows() == np.empty(shape).tolist()  # nosec B101
+        assert np.asarray(empty, **options).shape == shape  # nosec B101
+    with pytest.raises(ValueError, match="dimensions|storage"):
+        dal.DoubleMatrix_(np.empty((0, 2**31), dtype=np.float64))
+
+    vec = dal.DoubleVector([1.0, 2.0, 3.0])
+    vec_arr = np.asarray(vec, **options)
+    assert vec_arr.dtype == np.float64 and vec_arr.shape == (3,) and vec_arr.flags.c_contiguous  # nosec B101
+    assert np.array_equal(vec_arr, np.array([1.0, 2.0, 3.0]))  # nosec B101
+    vec_arr[0] = 7.0
+    assert vec[0] == 7.0  # nosec B101
+    vec[1] = 8.0
+    assert vec_arr[1] == 8.0  # nosec B101
+
+    for view in (src.T, src[::-1, ::-2], np.broadcast_to(2.5, (2, 3))):
+        matrix = dal.DoubleMatrix_(view)
+        assert matrix.shape == view.shape  # nosec B101
+        assert matrix.to_rows() == view.tolist()  # nosec B101
+        assert np.array_equal(np.asarray(matrix, **options), view)  # nosec B101

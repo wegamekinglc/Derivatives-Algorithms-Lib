@@ -16,6 +16,21 @@ Each entry is a short bullet under a dated heading, in the form:
 
 Only add a heading when a qualifying change ships. Do not create empty future headings.
 
+## 2026-12-31
+
+- Add native [counterparty credit risk and xVA engine](docs/methodology/xva.md)
+  in C++ (`dal-cpp/dal/risk/xva/`, `<dal-public/src/xvavaluation.hpp>`) and
+  Python (`dal-python`), covering streaming GSR and multi-currency $\mathbb{Q}^d$
+  GSR-FX exposure (swaps, FRAs, compounded OIS, FX forwards, MTM resetting XCCY,
+  and Bermudan AMC swaptions), bilateral CSA with dual-clock MPOR and foreign
+  cash collateral, true single-pass incremental xVA, CDS IFT quote Jacobians,
+  bilateral first-to-default and factor-coupled WWR weights, two-layer
+  reverse-mode AAD sensitivities, and FVA/ColVA/MVA/KVA policy adjustments.
+- Add [enhanced GSR-SLV](docs/models/gaussian-short-rate.md#enhanced-gsr-slv-andersen-qe-m-and-per-factor-leverage)
+  with Andersen (2008) QE-M drift-free CIR variance discretization and optional
+  per-factor local leverage surfaces for Feller-violating smiles and opposing
+  cross-tenor skews.
+
 ## 2026-12-27
 
 - Run [compiled script benchmarks](dal-cpp/benchmarks/script_mc_perf/README.md)

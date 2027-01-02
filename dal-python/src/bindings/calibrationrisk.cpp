@@ -1,9 +1,12 @@
 #include "bindings.h"
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 #include <pybind11/stl.h>
 
@@ -16,6 +19,7 @@
 
 using namespace Dal;
 using namespace Dal::Python;
+using namespace pybind11::literals;
 
 namespace {
     thread_local bool scriptRiskBarrierArmed = false;
@@ -233,6 +237,125 @@ namespace {
                 return ValueCalibrationInstrumentWithQuoteRisk(contract, source, spec, selection);
             },
             py::arg("instrument"), py::arg("snapshot"), py::arg("context"), py::kw_only(), py::arg("request") = py::none());
+
+        struct CurveRiskBuffer_ {
+            std::vector<double> data_;
+            std::vector<py::ssize_t> shape_;
+
+            CurveRiskBuffer_(std::vector<double> data, std::vector<py::ssize_t> shape) : data_(std::move(data)), shape_(std::move(shape)) {}
+
+            py::buffer_info BufferInfo() {
+                std::vector<py::ssize_t> strides(shape_.size(), static_cast<py::ssize_t>(sizeof(double)));
+                for (size_t i = shape_.size(); i-- > 1;)
+                    strides[i - 1] = strides[i] * shape_[i];
+                return py::buffer_info(data_.data(), sizeof(double), py::format_descriptor<double>::format(),
+                                       static_cast<py::ssize_t>(shape_.size()), shape_, strides);
+            }
+
+            py::tuple Shape() const {
+                py::tuple t(shape_.size());
+                for (size_t i = 0; i < shape_.size(); ++i)
+                    t[i] = shape_[i];
+                return t;
+            }
+
+            py::list ToList() const {
+                py::list out;
+                if (shape_.size() == 1) {
+                    for (double v : data_)
+                        out.append(v);
+                    return out;
+                }
+                const size_t rows = static_cast<size_t>(shape_[0]);
+                const size_t cols = static_cast<size_t>(shape_[1]);
+                for (size_t r = 0; r < rows; ++r) {
+                    py::list row;
+                    for (size_t c = 0; c < cols; ++c)
+                        row.append(data_[r * cols + c]);
+                    out.append(std::move(row));
+                }
+                return out;
+            }
+
+            std::uintptr_t DataPtr() const { return reinterpret_cast<std::uintptr_t>(data_.data()); }
+        };
+        py::class_<CurveRiskBuffer_>(m, "CurveRiskBuffer_", py::buffer_protocol())
+            .def_buffer(&CurveRiskBuffer_::BufferInfo)
+            .def_property_readonly("shape", &CurveRiskBuffer_::Shape)
+            .def_property_readonly("data_ptr", &CurveRiskBuffer_::DataPtr)
+            .def("tolist", &CurveRiskBuffer_::ToList);
+
+        m.def(
+            "CalibrationInstruments_ValueWithQuoteRiskBatch",
+            [](const py::iterable& instruments, const py::object& snapshot, const py::object& context, const py::object& request) {
+                Vector_<Handle_<CalibrationInstrument_>> contracts;
+                for (const auto& item : instruments)
+                    contracts.push_back(Input_<Handle_<CalibrationInstrument_>>::Read(
+                        py::reinterpret_borrow<py::object>(item), "CalibrationInstruments_ValueWithQuoteRiskBatch; instruments"));
+                const auto source = Input_<ScriptCurveQuoteRiskSnapshot_>::Read(snapshot, "CalibrationInstruments_ValueWithQuoteRiskBatch; snapshot");
+                const auto spec = Input_<CurveInstrumentCalibrationSpec_>::Read(context, "CalibrationInstruments_ValueWithQuoteRiskBatch; context");
+                const auto selection = request.is_none()
+                                           ? ScriptCurveQuoteRiskRequest_()
+                                           : Input_<ScriptCurveQuoteRiskRequest_>::Read(request, "CalibrationInstruments_ValueWithQuoteRiskBatch; request");
+                auto results = [&]() {
+                    py::gil_scoped_release release;
+                    return ValueCalibrationInstrumentsWithQuoteRiskBatch(contracts, source, spec, selection);
+                }();
+                py::list out;
+                for (auto& r : results)
+                    out.append(std::move(r));
+                return out;
+            },
+            py::arg("instruments"), py::arg("snapshot"), py::arg("context"), py::kw_only(), py::arg("request") = py::none());
+
+        m.def(
+            "CalibrationInstruments_ValueWithQuoteRiskBatchMatrix",
+            [](const py::iterable& instruments, const py::object& snapshot, const py::object& context, const py::object& request) {
+                Vector_<Handle_<CalibrationInstrument_>> contracts;
+                for (const auto& item : instruments)
+                    contracts.push_back(Input_<Handle_<CalibrationInstrument_>>::Read(
+                        py::reinterpret_borrow<py::object>(item), "CalibrationInstruments_ValueWithQuoteRiskBatchMatrix; instruments"));
+                const auto source =
+                    Input_<ScriptCurveQuoteRiskSnapshot_>::Read(snapshot, "CalibrationInstruments_ValueWithQuoteRiskBatchMatrix; snapshot");
+                const auto spec = Input_<CurveInstrumentCalibrationSpec_>::Read(context, "CalibrationInstruments_ValueWithQuoteRiskBatchMatrix; context");
+                const auto selection =
+                    request.is_none()
+                        ? ScriptCurveQuoteRiskRequest_()
+                        : Input_<ScriptCurveQuoteRiskRequest_>::Read(request, "CalibrationInstruments_ValueWithQuoteRiskBatchMatrix; request");
+                auto results = [&]() {
+                    py::gil_scoped_release release;
+                    return ValueCalibrationInstrumentsWithQuoteRiskBatch(contracts, source, spec, selection);
+                }();
+                const size_t nInst = results.size();
+                const size_t nQuotes = results.empty() ? source.QuoteAxis().size() : results.front().Axes().quotes_.size();
+                const double qnan = std::numeric_limits<double>::quiet_NaN();
+                std::vector<double> pvs(nInst, qnan);
+                std::vector<double> raws(nInst * nQuotes, qnan);
+                std::vector<double> dv01s(nInst * nQuotes, qnan);
+                py::list avail, currencies, quoteIds;
+                const auto& qAxis = results.empty() ? source.QuoteAxis() : results.front().Axes().quotes_;
+                for (const auto& q : qAxis)
+                    quoteIds.append(Text(q.id_));
+                for (size_t i = 0; i < nInst; ++i) {
+                    const auto& r = results[i];
+                    avail.append(r.Available());
+                    currencies.append(r.Currency().String());
+                    if (r.Available()) {
+                        pvs[i] = r.PV();
+                        for (size_t q = 0; q < nQuotes && q < r.RawSensitivity().size(); ++q) {
+                            raws[i * nQuotes + q] = r.RawSensitivity()[q];
+                            dv01s[i * nQuotes + q] = r.DV01()[q];
+                        }
+                    }
+                }
+                const auto sRows = static_cast<py::ssize_t>(nInst);
+                const auto sCols = static_cast<py::ssize_t>(nQuotes);
+                return py::dict("available"_a = std::move(avail), "currencies"_a = std::move(currencies), "quote_ids"_a = std::move(quoteIds),
+                                "pv"_a = CurveRiskBuffer_(std::move(pvs), {sRows}),
+                                "raw_sensitivity"_a = CurveRiskBuffer_(std::move(raws), {sRows, sCols}),
+                                "dv01"_a = CurveRiskBuffer_(std::move(dv01s), {sRows, sCols}));
+            },
+            py::arg("instruments"), py::arg("snapshot"), py::arg("context"), py::kw_only(), py::arg("request") = py::none());
     }
     void ParRateRiskResult(py::module_& m) {
         using namespace Dal::Python::Calibration;

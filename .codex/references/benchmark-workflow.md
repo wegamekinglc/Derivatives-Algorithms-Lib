@@ -138,8 +138,7 @@ builds.
 
 ## Release Builds
 
-For a historical baseline containing the generic joint single-process timing assertion,
-prepare that isolated checkout before configuring it:
+Prepare the isolated baseline checkout before configuring it:
 
 ```bash
 python3 "$head_source/.github/scripts/prepare_benchmark_baseline.py" \
@@ -147,10 +146,16 @@ python3 "$head_source/.github/scripts/prepare_benchmark_baseline.py" \
   --evidence-dir "$perf_root/baseline-timing-adjustment"
 ```
 
-The preparation removes only the recognized timing assertion from the benchmark driver.
-It preserves native library code, workloads, numerical checks and operation counters, and
-retains the exact patch and before/after source hashes. An unfamiliar assertion fails
-preparation. An already prepared source needs no adjustment.
+Preparation leaves the baseline core library untouched. It removes the recognized generic
+joint single-process timing assertion and preserves numerical checks and operation counters.
+For the known unstable explicit rollback driver it applies the exact corrected driver so both
+cores price the same two-year call in 2,000 steps. CN and implicit retain three years and
+200 steps. The explicit price is checked against Black-Scholes outside the timed region.
+Do not compare corrected timings with historical non-finite results.
+
+An unfamiliar timing assertion or an unrecognized difference between PDE drivers fails
+preparation. Matching PDE drivers require no edit. The evidence directory retains each
+patch and both source hashes, with the PDE records under `pde/`.
 
 Configure both sides as Release builds with benchmarks explicitly enabled. Keep `-S` and `-B`
 visible so there is no ambiguity about which source produced which binary:
@@ -306,7 +311,7 @@ modules have identical SHA-256 hashes. It preserves the initial verdict and raw 
 the original interleaved sampling and paired-support checks, and rejects native, interpreter or
 thread-configuration drift between attempts. Changed modules and repeated failures remain fatal.
 
-Linux also retains any historical timing-assertion adjustment in
+Linux also retains historical benchmark driver adjustments in
 `baseline-timing-adjustment/`. Smoke runs retain numerical and operation-counter checks;
 the generic joint timing ceiling is enforced by the paired Linux gate.
 

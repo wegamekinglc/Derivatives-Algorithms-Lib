@@ -57,6 +57,7 @@ namespace {
     Script::MonteCarloSettings_ ReplaySettings(bool compiled, size_t validation = 0) {
         Script::MonteCarloSettings_ settings;
         settings.enableAad_ = true;
+        settings.aadEngine_ = "AADET";
         settings.compiled_ = compiled;
         settings.smooth_ = 2.0;
         settings.lsmcBasisDegree_ = 1;

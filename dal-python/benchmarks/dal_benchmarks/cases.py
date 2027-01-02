@@ -98,6 +98,10 @@ CPP_COVERAGE = {
         "status": "indirect",
         "detail": "Block-list/stack primitives are unbound; native AAD workloads use them internally.",
     },
+    "xva_perf": {
+        "status": "indirect",
+        "detail": "Streaming single/multi-currency xVA, CSA, and compiled JIT Layer-1/Layer-2 AAD workflows are exposed through dal-python and tested in test_xva_workflows.py; native C++ microtiming stays in xva_perf.",
+    },
 }
 
 

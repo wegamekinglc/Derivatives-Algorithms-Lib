@@ -83,3 +83,49 @@ TEST(ScriptCurveQuoteRiskPublicTest, TestBasisSpreadAxisUsesDecimalSpreadAndSign
     ASSERT_NE(result.RawSensitivity()[0], 0.);
     ASSERT_DOUBLE_EQ(result.DV01()[0], result.RawSensitivity()[0] * 1e-4);
 }
+
+TEST(ScriptCurveQuoteRiskPublicTest, TestBatchValueCalibrationInstrumentsMatchesSingleAndBuildsTables) {
+    const auto spec = Dal::Test::ScriptQuoteRiskSpec();
+    const auto fit = CalibrateCurveInstruments(spec);
+    const auto snapshot = NewScriptCurveQuoteRiskSnapshot(fit, {{1e-12, 1e-12}, 1e-10, 1e-12});
+    ASSERT_TRUE(snapshot.RiskAvailable());
+    Vector_<Handle_<CalibrationInstrument_>> instruments;
+    for (int rep = 0; rep < 4; ++rep) {
+        instruments.push_back(spec.observations_[0]->Instrument());
+        instruments.push_back(spec.observations_[1]->Instrument());
+    }
+    const ScriptCurveQuoteRiskRequest_ req{{"last", "first"}};
+    const auto batch = ValueCalibrationInstrumentsWithQuoteRiskBatch(instruments, snapshot, spec, req);
+    ASSERT_EQ(batch.size(), instruments.size());
+    for (size_t i = 0; i < 2; ++i) {
+        const auto single = ValueCalibrationInstrumentWithQuoteRisk(instruments[i], snapshot, spec, req);
+        ASSERT_TRUE(batch[i].Available());
+        ASSERT_DOUBLE_EQ(batch[i].PV(), single.PV());
+        ASSERT_EQ(batch[i].RawSensitivity().size(), single.RawSensitivity().size());
+        for (size_t q = 0; q < single.RawSensitivity().size(); ++q) {
+            ASSERT_NEAR(batch[i].RawSensitivity()[q], single.RawSensitivity()[q], 1e-12);
+            ASSERT_NEAR(batch[i].DV01()[q], single.DV01()[q], 1e-16);
+        }
+        // Repeated instruments across threads must match identically.
+        ASSERT_DOUBLE_EQ(batch[i + 2].PV(), batch[i].PV());
+        ASSERT_DOUBLE_EQ(batch[i + 6].DV01()[1], batch[i].DV01()[1]);
+    }
+    const auto summary = ScriptCurveQuoteRiskBatchTable(batch, "Summary");
+    ASSERT_EQ(summary.Rows(), static_cast<int>(instruments.size()) + 1);
+    ASSERT_EQ(Cell::ToString(summary(1, 1)), "Available");
+    const auto dv01Table = ScriptCurveQuoteRiskBatchTable(batch, "DV01");
+    ASSERT_EQ(dv01Table.Rows(), static_cast<int>(instruments.size()) + 1);
+    ASSERT_EQ(dv01Table.Cols(), 5);
+    ASSERT_EQ(Cell::ToString(dv01Table(0, 3)), "last");
+    ASSERT_EQ(Cell::ToString(dv01Table(0, 4)), "first");
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(dv01Table(1, 4)), batch[0].DV01()[1]);
+
+    auto stale = spec;
+    stale.solver_.maxEvaluations_ += 1;
+    const auto staleBatch = ValueCalibrationInstrumentsWithQuoteRiskBatch(instruments, snapshot, stale, req);
+    ASSERT_EQ(staleBatch.size(), instruments.size());
+    for (const auto& r : staleBatch) {
+        ASSERT_FALSE(r.Available());
+        ASSERT_EQ(r.Diagnostics()[0].code_, "ScriptCurveQuoteRiskIdentityMismatch");
+    }
+}

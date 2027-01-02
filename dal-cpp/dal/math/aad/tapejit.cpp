@@ -704,6 +704,7 @@ namespace Dal::AAD {
             protected:
                 using Node = SharedSecondOrderDetail::Node_;
                 static constexpr size_t STRIDE = L_ * sizeof(double);
+                static constexpr int FULL_MASK = (1 << L_) - 1;
                 static constexpr int R_ZERO = 12;
                 static constexpr int R_ABS = 13;
                 static constexpr int R_SIGN = 14;
@@ -1142,12 +1143,24 @@ namespace Dal::AAD {
 
                 // Adds dot={R0, R1} into product[rcx] on lanes where dot.high_ != 0. Preserves R0..R3.
                 void EmitAccumDotOnlySub() {
-                    Xbyak::Label doneSub, retrySub;
+                    Xbyak::Label partial, doneSub, retrySub;
                     L(accumDotOnlyLabel_);
                     vcmppd(Reg(7), Reg(0), Reg(R_ZERO), CMP_NEQ_UQ);
                     vmovmskpd(eax, Reg(7));
                     test(eax, eax);
                     jz(doneSub);
+                    cmp(eax, FULL_MASK);
+                    jne(partial);
+                    LoadLanes(10, r14, rcx, 9);
+                    LoadLanes(11, r15, rcx, 9);
+                    EmitTwoSum(10, 11, 0, 1, 4, 5, 6, 7, -1, retrySub);
+                    EmitNormalizeReverse(4, 5, 6, 7, 8);
+                    StoreLanes(r14, rcx, 4, 6);
+                    StoreLanes(r15, rcx, 5, 6);
+                    xor_(eax, eax);
+                    ret();
+
+                    L(partial);
                     vmovupd(ptr[rsp + 8], Reg(7));
                     LoadLanes(10, r14, rcx, 9);
                     LoadLanes(11, r15, rcx, 9);
@@ -1174,7 +1187,7 @@ namespace Dal::AAD {
 
                 // Full Accumulate(product, rcx, weight=R4, dot={R0,R1}, bar={R2,R3}, local={R5,R6}). Preserves R0..R3.
                 void EmitAccumProdSub() {
-                    Xbyak::Label skipSaveLocal, skipProp, skipCurv, doneSub, retrySub;
+                    Xbyak::Label checkFastPropOnly, checkFastCurvOnly, slowMasked, skipSaveLocal, skipProp, skipCurv, doneSub, retrySub;
                     L(accumProdLabel_);
                     vcmppd(Reg(7), Reg(4), Reg(R_ZERO), CMP_NEQ_UQ);
                     vcmppd(Reg(8), Reg(0), Reg(R_ZERO), CMP_NEQ_UQ);
@@ -1189,6 +1202,57 @@ namespace Dal::AAD {
                     mov(eax, r10d);
                     or_(eax, r11d);
                     jz(doneSub);
+
+                    // Fast paths when every active lane takes the same branch: avoid mask spills and blends.
+                    cmp(r10d, FULL_MASK);
+                    jne(checkFastCurvOnly);
+                    cmp(r11d, FULL_MASK);
+                    jne(checkFastPropOnly);
+                    vmovupd(ptr[rsp + 104], Reg(5));
+                    vmovupd(ptr[rsp + 136], Reg(6));
+                    LoadLanes(10, r14, rcx, 9);
+                    LoadLanes(11, r15, rcx, 9);
+                    EmitMulScalarTwofold(4, 0, 1, 5, 6, false, 9);
+                    EmitTwoSum(10, 11, 5, 6, 4, 7, 8, 9, -1, retrySub);
+                    vmovupd(Reg(5), ptr[rsp + 104]);
+                    vmovupd(Reg(6), ptr[rsp + 136]);
+                    EmitMulTwofoldTwofold(2, 3, 5, 6, 8, 9);
+                    EmitTwoSum(4, 7, 8, 9, 10, 11, 5, 6, -1, retrySub);
+                    EmitNormalizeReverse(10, 11, 4, 5, 6);
+                    StoreLanes(r14, rcx, 10, 5);
+                    StoreLanes(r15, rcx, 11, 5);
+                    xor_(eax, eax);
+                    ret();
+
+                    L(checkFastPropOnly);
+                    test(r11d, r11d);
+                    jnz(slowMasked);
+                    LoadLanes(10, r14, rcx, 9);
+                    LoadLanes(11, r15, rcx, 9);
+                    EmitMulScalarTwofold(4, 0, 1, 5, 6, false, 9);
+                    EmitTwoSum(10, 11, 5, 6, 4, 7, 8, 9, -1, retrySub);
+                    EmitNormalizeReverse(4, 7, 5, 6, 8);
+                    StoreLanes(r14, rcx, 4, 6);
+                    StoreLanes(r15, rcx, 7, 6);
+                    xor_(eax, eax);
+                    ret();
+
+                    L(checkFastCurvOnly);
+                    test(r10d, r10d);
+                    jnz(slowMasked);
+                    cmp(r11d, FULL_MASK);
+                    jne(slowMasked);
+                    LoadLanes(10, r14, rcx, 9);
+                    LoadLanes(11, r15, rcx, 9);
+                    EmitMulTwofoldTwofold(2, 3, 5, 6, 8, 9);
+                    EmitTwoSum(10, 11, 8, 9, 4, 5, 6, 7, -1, retrySub);
+                    EmitNormalizeReverse(4, 5, 6, 7, 8);
+                    StoreLanes(r14, rcx, 4, 6);
+                    StoreLanes(r15, rcx, 5, 6);
+                    xor_(eax, eax);
+                    ret();
+
+                    L(slowMasked);
                     vorpd(Reg(9), Reg(7), Reg(8));
                     vmovupd(ptr[rsp + 8], Reg(7));
                     vmovupd(ptr[rsp + 40], Reg(8));
@@ -1456,7 +1520,7 @@ namespace Dal::AAD {
                 }
             };
 
-            constexpr size_t SHARED_KERNEL_CAPACITY = 8192;
+            constexpr size_t SHARED_KERNEL_CAPACITY = 12288;
 
             template <class Code_, class Fn_, size_t Capacity_ = KERNEL_CAPACITY, auto... Args_> Fn_ Build() {
                 static const auto code = []() -> std::unique_ptr<Xbyak::CodeArray> {

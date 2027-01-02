@@ -174,7 +174,7 @@ r_i(x) = q_i^{\mathrm{model}}(x) - q_i^{\mathrm{market}},
 $$
 
 the market quote is passive and the solver parameters are the independent AAD
-variables. A current curve-calibration `Gradient` evaluation follows this sequence:
+variables. On the tape path, a curve-calibration `Gradient` evaluation proceeds as follows.
 
 1. Obtain the thread-local AAD tape and enter `TapeGuard_`. The guard rewinds the tape
    on entry and exit, including exceptional exit, so allocated tape blocks can be reused
@@ -186,8 +186,8 @@ variables. A current curve-calibration `Gradient` evaluation follows this sequen
    active parameters, and reprice all instruments with active arithmetic. This records
    the graph from $x$ through discount factors, forecast/discount routing, and instrument
    formulas to the active residuals $r_i$.
-4. For each residual row $i$, seed its adjoint with one, propagate adjoints back to the
-   start of the recording, and read the adjoint of every independent parameter:
+4. Set the seed for residual $r_i$ to one and read the adjoints of all
+   independent parameters after any required propagation.
 
    $$
    \bar r_i = 1
@@ -195,9 +195,10 @@ variables. A current curve-calibration `Gradient` evaluation follows this sequen
    \bar x_j = \frac{\partial r_i}{\partial x_j} = J_{ij}.
    $$
 
-   The current `HarvestCurveJacobian` implementation performs one single-output reverse
-   sweep per residual row. Its backend-neutral zeroing logic prevents adjoints from one
-   row leaking into the next.
+   `HarvestCurveJacobian` clears the input adjoints after extraction. In scalar
+   mode the first row uses the full recording. Later rows can use shorter
+   sweeps or skip propagation for leaves. Vector mode batches rows. See the
+   [curve recording contract](aad/curve-calibration.md#recording-contract-for-the-joint-path).
 5. Store the harvested $m \times n$ matrix in `XCurveJacobian_` and leave the tape guard.
    No live `AAD::Number_` crosses this boundary; the solver receives ordinary doubles.
 
@@ -254,16 +255,14 @@ gradient evaluations. Approximate mode does not expose these exact-solution diag
 ### Why Reverse Mode Fits an Underdetermined System
 
 A dense bump Jacobian requires a baseline residual evaluation plus one forward
-evaluation for each of the $n$ parameters. The AAD path records the residual calculation
-once and performs one reverse sweep for each of the $m$ residuals. Since the defining
-case is $n>m$, differentiating from the smaller output side is a natural fit. It also
+evaluation for each of the $n$ parameters. The tape path records the residuals
+once and uses one seed for each of the $m$ outputs. Since $n>m$,
+differentiating from the smaller output side is a natural fit. It also
 avoids bump-size selection and subtractive cancellation, so the local model is normally
 more accurate near a tight calibration tolerance.
 
-The comparison is not simply $m$ versus $n$ function calls: a reverse sweep traverses
-the recorded graph and the tape consumes memory. The practical benefit depends on graph
-size and sparsity, but the dimensional advantage and derivative accuracy are why AAD is
-the default analytic route for eligible curve calibrations.
+The practical cost depends on the length of each reverse sweep, the number
+of rows processed together and the memory needed for the tape.
 
 ## Approximate Fit
 

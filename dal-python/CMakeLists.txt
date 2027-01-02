@@ -225,6 +225,7 @@ pybind11_add_module(_dal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bindings/global.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bindings/gsr.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bindings/valuationworkflows.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/bindings/xvaworkflows.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bindings/gsrinstrument.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bindings/models.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/bindings/random.cpp

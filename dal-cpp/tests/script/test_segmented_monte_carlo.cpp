@@ -7,6 +7,7 @@
 
 #include <dal/model/blackscholes.hpp>
 #include <dal/platform/platform.hpp>
+#include <dal/script/detail/jitsegmented.hpp>
 #include <dal/script/segmentedmontecarlo.hpp>
 #include <dal/script/simulation.hpp>
 
@@ -531,4 +532,21 @@ TEST(SegmentedMonteCarloTest, TestJitMatchesAadetForStraightLineAndLoopedWithRun
     const auto looped = PrepareMonteCarloProduct(Script::ScriptProductData_("looped_barrier", dates, events));
     const Script::BlackScholesSegmentedPath_ loopedKernel(looped);
     AssertSegmentedJitMatchesAadet(loopedKernel, {102.0, 0.24, 0.03, 0.01, 95.0, 138.0}, 45, settings);
+}
+
+TEST(SegmentedMonteCarloTest, TestIrnUsesSegmentedJitKernel) {
+    if (!AAD::JitAvailable())
+        GTEST_SKIP();
+    const ScopedThreads_ threads(2);
+    Script::SegmentedMonteCarloSettings_ settings;
+    settings.rsg_ = "irn";
+    settings.firstPath_ = 5;
+    settings.path_.segmentSteps_ = 2;
+
+    const auto straight = PrepareMonteCarlo();
+    const Script::BlackScholesSegmentedPath_ straightKernel(straight);
+    const Vector_<> params{105.0, 0.25, 0.04, 0.015, 3.5};
+    const auto compiled = Script::Detail::TryCompileSegmentedJit(*straightKernel.PreparedHandle(), params, settings);
+    ASSERT_NE(compiled, nullptr);
+    AssertSegmentedJitMatchesAadet(straightKernel, params, 37, settings);
 }

@@ -466,3 +466,37 @@ TEST(RandomTest, TestNewPseudoRandomMRG32Performance) {
         sum += dst[0];
     }
 }
+
+namespace {
+    void VerifyIrnNormalPacks(bool precise, size_t dim, size_t lanes) {
+        constexpr size_t nPacks = 3;
+        auto packed = New(RNGType_("IRN"), 1024, dim, precise);
+        auto scalar = New(RNGType_("IRN"), 1024, dim, precise);
+        Vector_<> buf(nPacks * dim * lanes, 0.0);
+        const bool ok = lanes == 4 ? packed->FillNormalPacks(&buf[0], nPacks) : packed->FillNormalPacks8(&buf[0], nPacks);
+        ASSERT_TRUE(ok);
+        Vector_<> draws(dim);
+        for (size_t p = 0; p < nPacks; ++p) {
+            for (size_t l = 0; l < lanes; ++l) {
+                scalar->FillNormal(&draws);
+                for (size_t d = 0; d < dim; ++d)
+                    ASSERT_NEAR(buf[p * dim * lanes + d * lanes + l], draws[d], 1e-14);
+            }
+        }
+        Vector_<> nextPacked(dim), nextScalar(dim);
+        packed->FillNormal(&nextPacked);
+        scalar->FillNormal(&nextScalar);
+        for (size_t d = 0; d < dim; ++d)
+            ASSERT_DOUBLE_EQ(nextPacked[d], nextScalar[d]);
+    }
+} // namespace
+
+TEST(PseudoRandomTest, TestIRNFillNormalPacksMatchesScalarStream) {
+    for (bool precise : {false, true}) {
+        for (size_t dim : {size_t{1}, size_t{5}, size_t{40}}) {
+            SCOPED_TRACE(::testing::Message() << "precise=" << precise << " dim=" << dim);
+            for (size_t lanes : {size_t{4}, size_t{8}})
+                VerifyIrnNormalPacks(precise, dim, lanes);
+        }
+    }
+}

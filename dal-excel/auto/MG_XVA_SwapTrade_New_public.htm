@@ -1,0 +1,44 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>XVA_SwapTrade_New</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>XVA_SwapTrade_New (in Excel: XVA.SWAPTRADE.NEW)</h1>
+Create a vanilla interest-rate swap trade for xVA portfolio simulation
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>tradeId</td><td>string</td><td></td><td>Unique trade identifier</td></tr>
+<tr><td>nettingSetId</td><td>string</td><td></td><td>Netting set identifier</td></tr>
+<tr><td>startDate</td><td>date</td><td></td><td>First accrual start date</td></tr>
+<tr><td>numPeriods</td><td>integer</td><td></td><td>Number of accrual periods</td></tr>
+<tr><td>periodDays</td><td>integer</td><td></td><td>Days per accrual period (e.g. 180 or 365)</td></tr>
+<tr><td>notional</td><td>number</td><td></td><td>Notional amount</td></tr>
+<tr><td>fixedRate</td><td>number</td><td></td><td>Fixed coupon rate (decimal)</td></tr>
+<tr><td>payFixed</td><td>boolean</td><td></td><td>True to pay fixed and receive floating, false to receive fixed</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>trade</td><td>handle of type StorableXvaTrade</td><td>XVA trade handle</td></tr>
+</table>
+
+
+
+
+
+

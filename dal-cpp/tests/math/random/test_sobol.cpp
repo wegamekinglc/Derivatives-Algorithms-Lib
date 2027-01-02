@@ -503,9 +503,21 @@ TEST(RandomTest, TestMrg32BatchedNormalPacksMatchScalarDraws) {
         }
     }
     auto irn = New(RNGType_("IRN"), 1024, 4, false);
+    auto irnScalar = New(RNGType_("IRN"), 1024, 4, false);
     Vector_<> tmp(32);
-    ASSERT_FALSE(Detail::TryFillNormalPacks(irn.get(), tmp.data(), 1));
+    ASSERT_TRUE(Detail::TryFillNormalPacks(irn.get(), tmp.data(), 1));
+    Vector_<> draw(4);
+    for (size_t lane = 0; lane < 4; ++lane) {
+        irnScalar->FillNormal(&draw);
+        for (size_t k = 0; k < 4; ++k)
+            ASSERT_NEAR(tmp[k * 4 + lane], draw[k], 1e-13);
+    }
+    ASSERT_TRUE(Detail::TryFillNormalPacks8(irn.get(), tmp.data(), 1));
+    for (size_t lane = 0; lane < 8; ++lane) {
+        irnScalar->FillNormal(&draw);
+        for (size_t k = 0; k < 4; ++k)
+            ASSERT_NEAR(tmp[k * 8 + lane], draw[k], 1e-13);
+    }
     ASSERT_FALSE(Detail::TryFillNormalPacks(nullptr, tmp.data(), 1));
-    ASSERT_FALSE(Detail::TryFillNormalPacks8(irn.get(), tmp.data(), 1));
     ASSERT_FALSE(Detail::TryFillNormalPacks8(nullptr, tmp.data(), 1));
 }

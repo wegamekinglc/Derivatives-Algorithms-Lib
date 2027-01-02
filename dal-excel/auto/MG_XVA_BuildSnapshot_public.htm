@@ -1,0 +1,41 @@
+
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>XVA_BuildSnapshot</title>
+<link href="tablecloth/tablecloth.css" rel="stylesheet" type="text/css" media="screen" />
+<link href="hbk.css" rel="stylesheet" type="text/css" media="screen" />
+<script type="text/javascript" src="tablecloth/tablecloth.js"></script>
+</head>
+<body>
+<h1>XVA_BuildSnapshot (in Excel: XVA.BUILDSNAPSHOT)</h1>
+Build a cached netting-set snapshot for fast pre-trade incremental xVA
+
+<h2>Inputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th>Optional?</th><th></th></tr>
+
+<tr><td>model</td><td>handle of type ModelData</td><td></td><td>Single- or multi-factor GSR model</td></tr>
+<tr><td>baseTrades</td><td>vector of handles</td><td></td><td>Base portfolio XVA trade handles</td></tr>
+<tr><td>observationDates</td><td>vector of dates</td><td></td><td>Observation grid dates starting on valuation date</td></tr>
+<tr><td>settings</td><td>matrix of cells</td><td>yes</td><td>Key/value xVA configuration rows</td></tr>
+<tr><td>extraSimDates</td><td>vector of dates</td><td>yes</td><td>Optional extra simulation dates for future candidate trade fixings</td></tr>
+
+</table>
+
+
+
+
+
+<h2>Outputs:</h2>
+<table border="1" cellpadding="3">
+<tr><th>Name</th><th style="width:120px">Type</th><th></th></tr>
+
+<tr><td>snapshot</td><td>handle of type StorableXvaSnapshot</td><td>Cached netting-set snapshot handle</td></tr>
+</table>
+
+
+
+
+
+

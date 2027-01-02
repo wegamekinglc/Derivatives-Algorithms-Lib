@@ -965,7 +965,8 @@ namespace Dal::Script {
                                                           &ctx.storage_.pays_,
                                                           &ctx.storage_.xByDay_,
                                                           &ctx.storage_.hByDay_,
-                                                          &ctx.storage_.discountByEvent_};
+                                                          &ctx.storage_.discountByEvent_,
+                                                          &ctx.storage_.condByDay_};
             return Detail::TryJitLsmcTraining(request);
         }
 

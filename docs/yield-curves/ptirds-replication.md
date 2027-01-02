@@ -364,8 +364,8 @@ numerical validation lives in the core C++ test suite.
 - `YieldCurveCalibrationFunc_::Gradient` overrides the bumped default with an
   AAD-derived Jacobian (`dal-cpp/dal/curve/calibration.cpp`). The harvester retains
   full width: log-linear rows are locally supported, whereas natural-cubic and mixed-tail
-  weights can make a row dense. AAD delivers each row by reverse sweep without bump
-  noise, using the same typed interpolation as passive pricing.
+  weights can make a row dense. Reverse-mode AAD differentiates the same
+  typed interpolation as passive pricing without bump noise.
 
 ### 7. C++ public API facade
 - `dal-public/src/curve{protocol,instrument,data,spec}.hpp` exposes the convention,

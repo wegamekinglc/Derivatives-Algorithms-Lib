@@ -972,15 +972,13 @@ namespace Dal::PDE {
             const auto& input = state.input_;
             const size_t workers = state.envelope_.workers_;
             Vector_<size_t> peaks(workers, 0);
-            Vector_<TaskHandle_> tasks;
-            tasks.reserve(workers);
             auto* pool = ThreadPool_::GetInstance();
             std::atomic<size_t> next{1};
             const auto run = [&](size_t slot) {
                 for (;;) {
                     const size_t i = next.fetch_add(1, std::memory_order_relaxed);
                     if (i >= scenarios->size())
-                        return true;
+                        return;
                     const auto& market = state.markets_[i - 1];
                     if (SamePdeMarket(base.Request().market_, market))
                         continue;
@@ -990,24 +988,17 @@ namespace Dal::PDE {
                     peaks[slot] = std::max(peaks[slot], RollbackBytes(scenario, result, false));
                 }
             };
-            try {
-                for (size_t slot = 0; slot < workers; ++slot)
-                    tasks.push_back(pool->SpawnTask([&, slot] { return run(slot); }));
-                for (auto& task : tasks) {
-                    pool->ActiveWait(task);
-                    task.get();
-                }
-            } catch (...) {
-                // A failed submission or worker must not outlive any captured state.
-                for (auto& task : tasks)
-                    if (task.valid())
-                        pool->ActiveWait(task);
-                throw;
-            }
+            pool->ParallelFor(
+                workers,
+                [&](size_t begin, size_t end) {
+                    for (size_t slot = begin; slot < end; ++slot)
+                        run(slot);
+                },
+                1U);
             // Reduce in scenario order after releasing every full bump result.
             // Any admitted worker can claim the largest bump, even if one task drains the queue.
             const size_t rollbacks = Mul(workers, *std::max_element(peaks.begin(), peaks.end()));
-            const size_t shared = Add(Add(state.setupBytes_, state.plan_.StorageBytes()), Add(Bytes(tasks), Bytes(peaks)));
+            const size_t shared = Add(Add(state.setupBytes_, state.plan_.StorageBytes()), Bytes(peaks));
             const size_t temporary = Add(shared, rollbacks);
             e->peakWorkspaceBytes_ = std::max(e->peakWorkspaceBytes_, temporary);
             for (size_t i = 1; i < scenarios->size(); ++i) {

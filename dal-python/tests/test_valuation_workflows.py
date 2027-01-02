@@ -3,6 +3,7 @@
 import math
 
 import dal
+import numpy as np
 import pytest
 
 
@@ -151,3 +152,97 @@ def test_scenarios_replay_order_and_withhold_partial_totals():
     assert failure["changes_by_currency"] == {}
     with pytest.raises(RuntimeError):
         dal.RevaluePortfolio(book, [dal.SpotShift_New("missing", 1.0, 1.0)])
+
+
+def test_batch_scenarios_matrix_buffer_and_jit_cache_controls():
+    book = portfolio(dal.Date_(2026, 10, 1))
+    scenarios = [
+        [dal.SpotShift_New("put", 0.95, 0.0)],
+        [dal.LogDiscountShift_New("usd", END, -0.005)],
+        [dal.SpotShift_New("put", 1.05, 0.0), dal.LogDiscountShift_New("usd", END, 0.005)],
+        [],
+    ]
+    batch_full = dal.RevaluePortfolioBatch(book, scenarios)
+    batch_first = dal.EstimatePortfolioChangeBatch(book, scenarios)
+    assert len(batch_full) == len(scenarios)
+    assert len(batch_first) == len(scenarios)
+    for idx, shifts in enumerate(scenarios):
+        ref = dal.RevaluePortfolio(book, shifts)
+        assert batch_full[idx]["changes_by_currency"]["USD"] == pytest.approx(ref["changes_by_currency"]["USD"], abs=1e-12)
+
+    mat = dal.RevaluePortfolioBatchMatrix(book, scenarios)
+    assert mat["trade_ids"] == ["swap", "put"]
+    assert mat["currencies"] == ["USD", "USD"]
+    assert mat["values"].shape == (4, 2)
+    assert mat["changes"].shape == (4, 2)
+    assert mat["base"].shape == (2,)
+    mv = memoryview(mat["changes"])
+    assert mv.format == "d"
+    assert mv.shape == (4, 2)
+    assert mv.c_contiguous
+    arr = np.asarray(mat["changes"], copy=False)
+    assert arr.dtype == np.float64 and arr.shape == (4, 2) and arr.flags["C_CONTIGUOUS"]
+    assert arr.__array_interface__["data"][0] == mat["changes"].data_ptr
+    for s in range(4):
+        for t in range(2):
+            assert mv[s, t] == pytest.approx(batch_full[s]["trades"][t]["change"], abs=1e-12)
+            assert arr[s, t] == pytest.approx(batch_full[s]["trades"][t]["change"], abs=1e-12)
+
+    prev = dal.Jit_KernelCacheStats()
+    assert isinstance(dal.Jit_Available(), bool)
+    assert isinstance(dal.Jit_Avx512Available(), bool)
+    dal.Jit_ConfigureKernelCache(32, 8 * 1024 * 1024)
+    stats = dal.Jit_KernelCacheStats()
+    if dal.Jit_Available():
+        assert stats["max_entries"] == 32
+        assert stats["max_code_bytes"] == 8 * 1024 * 1024
+    else:
+        assert stats["max_entries"] == 0
+        assert stats["max_code_bytes"] == 0
+    dal.Jit_ClearKernelCache(True)
+    cleared = dal.Jit_KernelCacheStats()
+    assert cleared["entries"] == 0 and cleared["hits"] == 0
+    dal.Jit_ConfigureKernelCache(prev["max_entries"], prev["max_code_bytes"])
+
+    dal.Jit_ResetExecutionStats()
+    reset_exec = dal.Jit_ExecutionStats()
+    assert reset_exec["hits"] == 0 and reset_exec["fallbacks"] == 0 and reset_exec["compilations"] == 0
+    assert reset_exec["fallbacks_by_reason"] == {}
+    mc_req = dal.PricingRequest_New(equity(), model(), TODAY, paths=1024)
+    assert dal.ValueByPricingMethod(mc_req, "MonteCarlo")["price"] > 0.0
+    exec_stats = dal.Jit_ExecutionStats()
+    if dal.Jit_Available():
+        assert exec_stats["hits"] >= 1
+        assert exec_stats["compilations"] >= 1
+        assert exec_stats["total_compile_seconds"] >= 0.0
+    dal.Jit_ResetExecutionStats()
+    assert dal.Jit_ExecutionStats()["hits"] == 0
+
+
+def test_quote_scenario_refit_batch_and_zero_copy_matrix():
+    today = dal.Date_(2026, 10, 1)
+    book = portfolio(today)
+    qbook = dal.QuoteScenarioPortfolio_New(book, [], [], [], 1024)
+    scenarios = [
+        [dal.SpotShift_New("put", 0.95, 0.0)],
+        [dal.VolatilityShift_New("put", 0.02)],
+        [dal.SpotShift_New("put", 1.05, 0.0), dal.VolatilityShift_New("put", -0.01)],
+        [],
+    ]
+    batch = dal.RevaluePortfolioWithRefitBatch(qbook, scenarios)
+    assert len(batch) == len(scenarios)
+    for idx, shifts in enumerate(scenarios):
+        ref = dal.RevaluePortfolioWithRefit(qbook, shifts)
+        assert batch[idx]["changes_by_currency"]["USD"] == pytest.approx(ref["changes_by_currency"]["USD"], abs=1e-12)
+    mat = dal.RevaluePortfolioWithRefitBatchMatrix(qbook, scenarios)
+    assert mat["values"].shape == (4, 2)
+    assert mat["changes"].shape == (4, 2)
+    mv = memoryview(mat["changes"])
+    assert mv.format == "d" and mv.c_contiguous
+    arr = np.asarray(mat["changes"], copy=False)
+    assert arr.dtype == np.float64 and arr.shape == (4, 2) and arr.flags["C_CONTIGUOUS"]
+    assert arr.__array_interface__["data"][0] == mat["changes"].data_ptr
+    for s in range(4):
+        for t in range(2):
+            assert mv[s, t] == pytest.approx(batch[s]["trades"][t]["change"], abs=1e-12)
+            assert arr[s, t] == pytest.approx(batch[s]["trades"][t]["change"], abs=1e-12)

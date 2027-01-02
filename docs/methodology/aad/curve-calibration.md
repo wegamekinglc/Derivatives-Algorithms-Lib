@@ -6,9 +6,9 @@ Beyond the scalar arithmetic operators and special functions that record
 derivatives for pricing, the library provides **templated curve types** under
 `namespace Dal::Tape` that extend the tape into yield-curve construction itself.
 Each records the dependence of discount factors on the curve's free parameters
-so that the reverse sweep produces a Jacobian of calibration residuals with
-respect to the selected curve coordinates -- the input the underdetermined solver
-consumes.
+so that reverse-mode AAD gives the Jacobian of calibration residuals with
+respect to the selected curve coordinates. The underdetermined solver uses
+this matrix to compute a step.
 
 ### Piecewise-Constant Forward Curve — `Tape::DiscountPWC_<T_, B_>`
 
@@ -103,36 +103,45 @@ inherited `Swap_::PrecomputeT<T_>`.
 
 ### Recording Contract for the Joint Path
 
-The native recording contract for a correct Jacobian is
-the same as the single-curve path:
+Single and joint calibration read all parameter columns. Both can use a
+[compiled kernel](engines.md#execution-and-limits) that computes Jacobian
+rows in batches. On the tape path, `TapeResidualJacobian`
+rewinds through `TapeGuard_`, registers the free parameters in
+[layout order](../../yield-curves/jacobian-risk.md#supported-representations-and-column-layouts)
+and records all residuals in one forward pass. It calls `HarvestCurveJacobian`
+without row widths and returns a dense `XCurveJacobian_`.
 
-$$\text{Rewind}(\textit{tape}) \rightarrow
-\text{RegisterIndependent}(x_k)\;\forall k \rightarrow
-\text{NewRecording}(\textit{tape}) \rightarrow
-\text{forward pass (build curves, price residuals)} \rightarrow
-\text{per row } \{\bar{r}_i = 1,\;
-\text{PropagateToStart},\; \text{harvest } \bar{x}_j,\;
-\text{zero each } \bar{x}_j\}.$$
+In scalar mode, the harvester sets $\bar r_i = 1$ for each row. The first row
+always calls `PropagateToStart` over the full recording, even for a leaf.
+This consumes outstanding intermediate seeds, so direct callers should
+start with clear adjoints to isolate the first residual's derivative.
 
-Independent registration follows `CurveParameterLayout_`: PWC contributes one value per
-knot, PWL contributes interleaved left/right values, and log-DF contributes future-node
-ordinates while its pinned storage anchor is excluded. `HarvestCurveJacobian` performs
-the per-row seed/propagate/harvest/leaf-clear loop. Consumed intermediate seeds
-clear during native reverse. The harvested adjoints form a dense
-`XCurveJacobian_` (`dal-cpp/dal/curve/curvejacobian.hpp`) with exact structural
-zeros where an instrument has no parametric dependence on a given knot.
+For multiple rows and at least one column, the harvester can cache one
+input adjoint pointer per column for the duration of the call. This requires
+the current scalar tape, no reverse-event state, disabled lifetime diagnostics
+and no active buffer budget. Reverse events can rebind inputs. Without the
+cache, each row calls `PropagateToStart`. With the cache, later rows follow
+these rules.
 
-For multiple scalar rows on the current tape, the harvester can reuse
-validated input slots within a single call. This takes one pointer per
-column. Reverse events can rebind inputs, so their recordings validate
-each row separately. Lifetime diagnostics and active buffer budgets also
-use the per-row path. Duplicate columns are read before any leaf is cleared.
+- A leaf (`NumArguments() == 0`) needs no sweep, even on a multi-block tape.
+- If the recording's begin and end iterators refer to the same node block
+  and the non-leaf root lies in `[begin, end)`, the sweep runs from that root
+  (inclusive) back to `begin`. Reverse edges reach only earlier nodes.
+- Other non-leaf rows use the full recording, including when the end
+  iterator has advanced from a full block to the next block.
+
+Each scalar row reads the requested columns, including aliases, before
+clearing every independent input adjoint. An explicit `rowWidths` entry
+limits only the number of leading columns copied. The remaining entries
+stay zero. Even a zero-width row follows the same propagation and clearing
+rules.
 
 ## Vector Jacobian Harvesting
 
 Core C++ calibrators that use `HarvestCurveJacobian` can select a fixed vector
 width with `AAD::SetNumResultsForAAD(true, width)` before recording. The
-harvester seeds one output per channel and preserves output row order.
+harvester requires the current tape, seeds one output per active channel
+and calls `PropagateToStart` once per batch in output order.
 For dense rows it copies the active channels of each input together.
 It clears the input channels and output roots before the next block.
 Short rows and a partial last block retain the same

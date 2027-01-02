@@ -47,4 +47,39 @@ void init_bindings_global(py::module_& m) {
         py::gil_scoped_release release;
         return IsEvaluationDateMutationAvailable();
     });
+
+    m.def("Jit_Available", []() { return JitAvailable(); });
+    m.def("Jit_Avx512Available", []() { return JitAvx512Available(); });
+    m.def("Jit_KernelCacheStats", []() {
+        const auto stats = JitKernelCacheStats();
+        py::dict out;
+        out["entries"] = stats.entries_;
+        out["code_bytes"] = stats.codeBytes_;
+        out["max_entries"] = stats.maxEntries_;
+        out["max_code_bytes"] = stats.maxCodeBytes_;
+        out["hits"] = stats.hits_;
+        out["misses"] = stats.misses_;
+        out["evictions"] = stats.evictions_;
+        return out;
+    });
+    m.def("Jit_ConfigureKernelCache",
+          [](size_t maxEntries, size_t maxCodeBytes) { ConfigureJitKernelCache(maxEntries, maxCodeBytes); },
+          py::arg("max_entries"), py::arg("max_code_bytes"));
+    m.def("Jit_ClearKernelCache",
+          [](bool resetStats) { ClearJitKernelCache(resetStats); },
+          py::arg("reset_stats") = true);
+    m.def("Jit_ExecutionStats", []() {
+        const auto stats = JitExecutionStats();
+        py::dict out;
+        out["hits"] = stats.hits_;
+        out["fallbacks"] = stats.fallbacks_;
+        out["compilations"] = stats.compilations_;
+        out["total_compile_seconds"] = stats.totalCompileSeconds_;
+        py::dict reasons;
+        for (const auto& [reason, count] : stats.fallbacksByReason_)
+            reasons[py::str(reason.c_str(), reason.size())] = count;
+        out["fallbacks_by_reason"] = std::move(reasons);
+        return out;
+    });
+    m.def("Jit_ResetExecutionStats", []() { ResetJitExecutionStats(); });
 }
