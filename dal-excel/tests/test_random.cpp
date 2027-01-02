@@ -32,7 +32,12 @@ TEST(ExcelRandomTest, TestFactoriesRejectInvalidNumbersWithoutReplacingHandles) 
     for (int seed : {0, -1, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()})
         ASSERT_NO_THROW(PseudoRSG_New("MRG32k32a", seed, 0., &pseudo));
     ASSERT_NO_THROW(SobolRSG_New("label", std::numeric_limits<int>::max(), 0., true, true, &sobol));
+    SobolRSG_New("label", 0., 21200., false, false, &sobol);
+    ASSERT_NE(sobol, nullptr);
+    ASSERT_EQ(sobol->NDim(), 21200U);
+    const auto atLimit = sobol;
     ASSERT_THROW(SobolRSG_New("label", 0., 21201., false, false, &sobol), Exception_);
+    ASSERT_EQ(sobol.get(), atLimit.get());
 }
 
 namespace {

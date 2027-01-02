@@ -71,19 +71,28 @@ TEST(InterpTest, TestInterp2Linear) {
     ASSERT_DOUBLE_EQ(f(0, 1), interp(x[0], y[1]));
 }
 
-TEST(InterpTest, TestInterp2LinearWithUnorderedX) {
-    Vector_<> x = {1., 2.};
-    Vector_<> y = {2., 1.};
-    Matrix_<> f(2, 2);
-    ASSERT_THROW(Interp2Linear_ interp("interp", x, y, f);, Dal::Exception_);
+TEST(InterpTest, TestInterp2LinearRejectsUnorderedAxes) {
+    const Vector_<> ordered{1., 2.}, reversed{2., 1.};
+    const Matrix_<> f(2, 2);
+    ASSERT_THROW(Interp2Linear_("interp", reversed, ordered, f), Dal::Exception_);
+    ASSERT_THROW(Interp2Linear_("interp", ordered, reversed, f), Dal::Exception_);
+}
+
+TEST(InterpTest, TestNewLinear2RejectsMismatchedGridDimensions) {
+    const Vector_<> x{1., 2.}, y{1., 2., 3.};
+    ASSERT_THROW(NewLinear2("rows", x, y, Matrix_<>(1, 3)), Dal::Exception_);
+    ASSERT_THROW(NewLinear2("columns", x, y, Matrix_<>(2, 2)), Dal::Exception_);
 }
 
 TEST(InterpTest, TestNewLinear2) {
     Vector_<> x = {1., 2.};
     Vector_<> y = {1., 2.};
     Matrix_<> f(2, 2);
-    Handle_<Interp2_> interp(NewLinear2("interp", x ,y, f));
+    f(0, 1) = 4.;
+    f(1, 0) = 8.;
+    Handle_<Interp2_> interp(NewLinear2("interp", x, y, f));
 
     ASSERT_EQ(interp->name_, "interp");
     ASSERT_DOUBLE_EQ(f(0, 1), (*interp)(x[0], y[1]));
+    ASSERT_DOUBLE_EQ(f(1, 0), (*interp)(x[1], y[0]));
 }

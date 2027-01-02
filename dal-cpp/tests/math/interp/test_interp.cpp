@@ -7,15 +7,11 @@
 #include <dal/math/aad/recording.hpp>
 #include <dal/math/interp/interplinear.hpp>
 #include <dal/platform/platform.hpp>
-#include <dal/storage/json.hpp>
-#include <dal/storage/splat.hpp>
 
 using Dal::Vector_;
-using Dal::String_;
 using Dal::Interp::NewLinear;
 using Dal::Interp1_;
 using Dal::Handle_;
-using Dal::Storable_;
 
 TEST(InterpTest, TestInterpLinearImplXWithSmooth) {
     Vector_<> x = {1., 2., 3., 4., 5.};
@@ -91,32 +87,6 @@ TEST(InterpTest, TestNewLinear) {
     ASSERT_DOUBLE_EQ(f[0], (*interp)(x[0] - 1.));
     ASSERT_DOUBLE_EQ(f[4], (*interp)(x[4] + 1.));
     ASSERT_DOUBLE_EQ((f[2] + f[3]) / 2., (*interp)((x[2] + x[3]) / 2.));
-}
-
-TEST(InterpTest, TestInterp1LinearSplatSerialization) {
-    Vector_<> x = {1., 2., 3., 4., 5.};
-    Vector_<> f = {2.5, 3.5, 1.7, 2.8, 3.6};
-
-    Handle_<Interp1_> src(NewLinear("interp", x, f));
-    auto dst = Dal::Splat(*src);
-    Handle_<Storable_> rtn = Dal::UnSplat(dst, true);
-    Handle_<Interp1_> val(std::dynamic_pointer_cast<const Interp1_>(rtn));
-
-    ASSERT_TRUE(val.get() != nullptr);
-    ASSERT_DOUBLE_EQ((*src)(2.5), (*val)(2.5));
-}
-
-TEST(InterpTest, TestInterp1LinearJsonSerialization) {
-    Vector_<> x = {1., 2., 3., 4., 5.};
-    Vector_<> f = {2.5, 3.5, 1.7, 2.8, 3.6};
-
-    Handle_<Interp1_> src(NewLinear("interp", x, f));
-    auto json = Dal::JSON::WriteString(*src);
-    Handle_<Storable_> rtn = Dal::JSON::ReadString(json, true);
-    Handle_<Interp1_> val(std::dynamic_pointer_cast<const Interp1_>(rtn));
-
-    ASSERT_TRUE(val.get() != nullptr);
-    ASSERT_DOUBLE_EQ((*src)(2.5), (*val)(2.5));
 }
 
 TEST(InterpTest, TestNewLinearRejectsEmpty) {

@@ -143,7 +143,19 @@ TEST(InterpTest, TestBilinearCartesianEvaluationReusesOutputWithoutScratch) {
 TEST(InterpTest, TestRejectsInvalidHandlesAndSplineSettings) {
     ASSERT_THROW(Dal::Interp1Get({}, {0.0}), Dal::Exception_);
     ASSERT_THROW(Dal::Interp2Get({}, {0.0}, {0.0}), Dal::Exception_);
-    ASSERT_THROW(Dal::Interp1NewCubic("bad", {0.0, 1.0}, {0.0, 1.0}, {0}, {}), Dal::Exception_);
-    ASSERT_THROW(Dal::Interp1NewCubic("bad", {0.0, 1.0}, {0.0, 1.0}, {}, {1.0}), Dal::Exception_);
     ASSERT_THROW(Dal::Interp1NewLinearSmoothed("bad", {0.0, 1.0}, {0.0, 1.0}, -1.0), Dal::Exception_);
+
+    const auto rejectBoundary = [](const Vector_<int>& orders, const Vector_<>& values, const char* reason) {
+        try {
+            Dal::Interp1NewCubic("bad", {0., 1., 2.}, {0., 1., 0.}, orders, values);
+            FAIL() << "Accepted invalid spline boundary";
+        } catch (const Dal::Exception_& error) {
+            ASSERT_NE(String_(error.what()).find(reason), String_::npos) << error.what();
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(rejectBoundary({0}, {}, "Boundary order must be in the range"));
+    ASSERT_NO_FATAL_FAILURE(rejectBoundary({2, 4}, {}, "Boundary order must be in the range"));
+    ASSERT_NO_FATAL_FAILURE(rejectBoundary({}, {1.0}, "without specifying order"));
+    ASSERT_NO_FATAL_FAILURE(rejectBoundary({1, 2, 3}, {}, "two boundary conditions"));
+    ASSERT_NO_FATAL_FAILURE(rejectBoundary({2}, {0., 1., 2.}, "two boundary conditions"));
 }

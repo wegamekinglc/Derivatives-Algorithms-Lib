@@ -411,15 +411,20 @@ def test_zero_and_direct_only_contributions_preserve_each_quote(curve):
 @pytest.mark.parametrize("curve", [False, True])
 def test_finite_seeds_that_overflow_native_mapping_fail_and_recover(curve):
     boundary = dal.CalibrationPullback_New(captured_single()[3] if curve else flat_calibration())
+    good = dal.CalibrationParameterAdjoints_New(
+        boundary, [[0.25] * boundary.parameter_cols for _ in range(boundary.parameter_rows)],
+    )
+    expected = dal.PullbackCalibration(boundary, good).total_adjoints.to_rows()
     bad = dal.CalibrationParameterAdjoints_New(
         boundary, [[1e308] * boundary.parameter_cols for _ in range(boundary.parameter_rows)],
     )
     with pytest.raises(RuntimeError, match="InvalidCalibrationPullback"):
         dal.PullbackCalibration(boundary, bad)
-    good = dal.CalibrationParameterAdjoints_New(
-        boundary, [[0.25] * boundary.parameter_cols for _ in range(boundary.parameter_rows)],
-    )
-    assert all(math.isfinite(value) for row in dal.PullbackCalibration(boundary, good).total_adjoints.to_rows() for value in row)
+    recovered = dal.PullbackCalibration(boundary, good).total_adjoints.to_rows()
+    assert len(recovered) == boundary.quote_rows > 0
+    assert all(len(row) == boundary.quote_cols > 0 for row in recovered)
+    assert all(math.isfinite(value) for row in recovered for value in row)
+    assert recovered == expected
 
 
 @pytest.mark.parametrize("factory,rows,role", [
