@@ -15,4 +15,5 @@ install(TARGETS xva_perf
                     WORLD_READ WORLD_EXECUTE)
 
 add_test(NAME xva_perf COMMAND xva_perf)
-set_tests_properties(xva_perf PROPERTIES LABELS "benchmark")
+add_test(NAME xva_perf_focused COMMAND xva_perf --focused)
+set_tests_properties(xva_perf xva_perf_focused PROPERTIES LABELS "benchmark")
