@@ -9,31 +9,31 @@
 
 namespace Dal {
     namespace Detail {
+        inline int FirstCubicKnot(const Vector_<>& yf, LogDfScheme_ scheme) {
+            REQUIRE(yf.size() >= 2, "LogDfInterpolation_: need at least 2 abscissae");
+            REQUIRE(IsMonotonic(yf), "LogDfInterpolation_: abscissae must be strictly increasing");
+            switch (scheme.Switch()) {
+            case LogDfScheme_::Value_::LOG_LINEAR:
+                return -1;
+            case LogDfScheme_::Value_::LOG_CUBIC_NATURAL:
+                REQUIRE(yf.size() >= 3, "LogDfInterpolation_: natural cubic requires at least 3 abscissae");
+                return 0;
+            case LogDfScheme_::Value_::MIXED:
+                REQUIRE(yf.size() >= 4, "LogDfInterpolation_: mixed interpolation requires at least 4 abscissae");
+                return std::max(1, static_cast<int>(yf.size()) - 5);
+            default:
+                THROW(String_("LogDfInterpolation_: unknown scheme: ") + scheme.String());
+            }
+        }
+
+        inline double SecantExcess(const Vector_<>& yf, double query) {
+            return (query - yf.back()) / (yf.back() - yf[yf.size() - 2]);
+        }
+
         template <class T_> class PreparedLogDfInterpolation_ {
             int firstCubicKnot_;
             Vector_<> upper_;
             Vector_<T_> curvature_;
-
-            static int FirstCubicKnot(const Vector_<>& yf, LogDfScheme_ scheme) {
-                REQUIRE(yf.size() >= 2, "LogDfInterpolation_: need at least 2 abscissae");
-                REQUIRE(IsMonotonic(yf), "LogDfInterpolation_: abscissae must be strictly increasing");
-                switch (scheme.Switch()) {
-                case LogDfScheme_::Value_::LOG_LINEAR:
-                    return -1;
-                case LogDfScheme_::Value_::LOG_CUBIC_NATURAL:
-                    REQUIRE(yf.size() >= 3, "LogDfInterpolation_: natural cubic requires at least 3 abscissae");
-                    return 0;
-                case LogDfScheme_::Value_::MIXED:
-                    REQUIRE(yf.size() >= 4, "LogDfInterpolation_: mixed interpolation requires at least 4 abscissae");
-                    return std::max(1, static_cast<int>(yf.size()) - 5);
-                default:
-                    THROW(String_("LogDfInterpolation_: unknown scheme: ") + scheme.String());
-                }
-            }
-
-            static double SecantExcess(const Vector_<>& yf, double query) {
-                return (query - yf.back()) / (yf.back() - yf[yf.size() - 2]);
-            }
 
             [[nodiscard]] T_ EvaluateSegment(const Vector_<>& yf, const Vector_<T_>& values, double query) const {
                 const auto knot = std::lower_bound(yf.begin(), yf.end(), query);
