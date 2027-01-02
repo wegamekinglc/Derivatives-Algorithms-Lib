@@ -303,6 +303,12 @@ recursive IMM plus BA-CVA solver. The output identifies the JIT use of each
 sensitivity calculation. Exposure, capital and convergence checks run before
 the corresponding timings.
 
+The focused SA-CVA benchmark uses a synthetic Delta mapping. It treats all
+GSR market sensitivities of CVA, including those to `g` and `H`, as EUR
+interest rate Delta. It assigns counterparty hazard rate sensitivities to
+credit Delta for `CP1`. All Vega inputs are zero, so the timings and capital
+decomposition checks do not cover nonzero Vega.
+
 Unit and integration coverage lives in:
 
 - `dal-cpp/tests/curve/test_survival.cpp` and `test_survival_jacobian.cpp`
