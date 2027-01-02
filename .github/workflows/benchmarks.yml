@@ -88,8 +88,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'scheduled' }}
     name: Linux benchmarks
     runs-on: ubuntu-latest
-    # No ccache here: this job builds with -march=native, and cached objects
-    # restored on a different runner CPU generation crash with SIGILL.
+    # Keep both -march=native builds uncached. Objects from another CPU can SIGILL.
     env:
       # Bare Make -j is unbounded; keep compiler memory within hosted-runner limits.
       CMAKE_BUILD_PARALLEL_LEVEL: 2
@@ -330,10 +329,16 @@ jobs:
         id: native-workers
         if: ${{ !cancelled() && steps.infine-build.outcome == 'success' && steps.quantlib-source.outcome == 'success' }}
         run: |
+          sudo apt install -y ccache
           mkdir -p benchmark-results/tools/boost-deb benchmark-results/tools/boost
           (cd benchmark-results/tools/boost-deb && apt-get download libboost1.83-dev)
           dpkg-deb -x benchmark-results/tools/boost-deb/*.deb benchmark-results/tools/boost
+          # The native controller clean-builds these two targets again after pytest.
+          # Recheck preprocessed inputs and keep the cache local to these build trees.
+          worker_cache=$(mktemp -d "$RUNNER_TEMP/native-workers.XXXXXXXX")
+          launcher="ccache;cache_dir=$worker_cache;compiler_check=content;direct_mode=false"
           cmake -S benchmark-results/quantlib-source -B benchmark-results/quantlib-build \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
             -DQL_BUILD_EXAMPLES=OFF -DQL_BUILD_TEST_SUITE=OFF \
             -DQL_INSTALL_BENCHMARK=OFF -DQL_INSTALL_EXAMPLES=OFF \
@@ -343,6 +348,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$PWD/benchmark-results/quantlib-install"
           cmake --build benchmark-results/quantlib-build --target install --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
           cmake --preset=Release-linux -S . -B build/Release-native-queries \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" \
             -DDAL_CPP_BUILD_BENCHMARKS=ON -DDAL_ENABLE_AAD_JIT=ON -DDAL_CPP_BUILD_NATIVE_COMPARISONS=ON \
             -DQuantLib_DIR="$PWD/benchmark-results/quantlib-install/lib/cmake/QuantLib" \
             -DDAL_BUILD_PUBLIC=OFF -DDAL_BUILD_PYTHON=OFF -DDAL_BUILD_EXCEL=OFF \
