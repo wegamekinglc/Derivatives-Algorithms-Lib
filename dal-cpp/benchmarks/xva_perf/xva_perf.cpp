@@ -12,6 +12,7 @@
 #include <dal/platform/initall.hpp>
 #include <dal/risk/xva/aggregator.hpp>
 #include <dal/risk/xva/amcexposure.hpp>
+#include <dal/risk/xva/collateraladvanced.hpp>
 #include <dal/risk/xva/creditadvanced.hpp>
 #include <dal/risk/xva/crossasset.hpp>
 #include <dal/risk/xva/csa.hpp>
@@ -20,8 +21,11 @@
 #include <dal/risk/xva/multiccy.hpp>
 #include <dal/risk/xva/nonlinearxva.hpp>
 #include <dal/risk/xva/quoteriskxva.hpp>
+#include <dal/risk/xva/regulatorycapital.hpp>
 #include <dal/risk/xva/risk.hpp>
 #include <dal/risk/xva/scriptamcxva.hpp>
+#include <dal/risk/xva/serialization.hpp>
+#include <dal/risk/xva/simmmva.hpp>
 #include <dal/risk/xva/slvbasisxva.hpp>
 #include <dal/risk/xva/snapshot.hpp>
 
@@ -127,6 +131,30 @@ namespace {
                   << " jit=" << (bigCsaAad.aadDiagnostics_.usedCompiledJit_ ? 1 : 0) << " segs=" << bigCsaAad.aadDiagnostics_.jitSegments_
                   << " snap_build_16384p_ms=" << msSnapBuild << " fast_inc_16384p_ms=" << msFastInc
                   << " snap_mb=" << (static_cast<double>(snap.MemoryBytes()) / (1024.0 * 1024.0)) << " inc_cva=" << fastInc.incrementalCva_ << "\n";
+
+        // Phase 8D: Binary Serialization & Deserialization of the 200-swap x 5-CSA x 101-obs x 16,384p snapshot
+        const Handle_<ModelData_> bigMdlH(new GSRModelData_("gsr1f_big", mdlBig.curve_, mdlBig.vol_));
+        BinarySerializationStats_ st64, st32;
+        double msSer64 = 0.0, msDeser64 = 0.0, msSer32 = 0.0, msDeser32 = 0.0;
+        {
+            std::vector<std::uint8_t> bytes64;
+            msSer64 = TimeMs([&]() { bytes64 = SerializeNettingSetSnapshot(snap, BinaryPrecisionMode_::Float64Lossless, &st64); });
+            NettingSetSnapshot_ load64;
+            msDeser64 = TimeMs([&]() { load64 = DeserializeNettingSetSnapshot(bytes64, bigMdlH, cfg, true); });
+        }
+        IncrementalXvaResult_ inc32;
+        {
+            std::vector<std::uint8_t> bytes32;
+            msSer32 = TimeMs([&]() { bytes32 = SerializeNettingSetSnapshot(snap, BinaryPrecisionMode_::Float32Compact, &st32); });
+            NettingSetSnapshot_ load32;
+            msDeser32 = TimeMs([&]() { load32 = DeserializeNettingSetSnapshot(bytes32, bigMdlH, cfg, true); });
+            inc32 = EvaluateFastIncrementalFromSnapshot(load32, {candSwap});
+        }
+        std::cout << "XVA_BENCH_PHASE8_SERIALIZATION ser64_ms=" << msSer64 << " deser64_ms=" << msDeser64
+                  << " mb64=" << (static_cast<double>(st64.serializedBytes_) / (1024.0 * 1024.0))
+                  << " ser32_ms=" << msSer32 << " deser32_ms=" << msDeser32
+                  << " mb32=" << (static_cast<double>(st32.serializedBytes_) / (1024.0 * 1024.0))
+                  << " inc32_cva=" << inc32.incrementalCva_ << "\n";
     }
 
     void RunPhase6RiskBenchmarks(const Date_& today,
@@ -324,6 +352,61 @@ namespace {
                   << " jit=" << (cirRisk.aadDiagnostics_.usedCompiledJit_ ? 1 : 0) << " n_params=" << cirRisk.parameterLabels_.size()
                   << " cir_cva=" << cirRes.totalCva_ << " risk_cva=" << cirRisk.cva_ << "\n";
     }
+
+    void RunPhase8Benchmarks(const Date_& today,
+                             const GSRModelData_& mdl15,
+                             const Vector_<XvaTrade_>& swaps,
+                             const XvaEvaluationConfig_& cfg,
+                             const PortfolioXvaResult_& baseRes) {
+        // 8A: Dynamic ISDA SIMM v2.6 MVA (AnalyticForwardDelta on 10 swaps x 21 obs x 16,384p + Compiled SIMD JIT AAD)
+        DynamicSimmMvaConfig_ simmCfg;
+        simmCfg.mode_ = DynamicSimmMode_::AnalyticForwardDelta;
+        simmCfg.imFundingSpread_ = SpreadCurve_::Flat(today, 0.008);
+        simmCfg.retainPathwiseIm_ = true;
+        DynamicSimmMvaResult_ mvaRes;
+        const double msSimmMva = TimeMs([&]() { mvaRes = EvaluateDynamicSimmMva(mdl15, swaps, cfg, simmCfg); });
+        DynamicSimmMvaRiskResult_ mvaRisk;
+        const double msSimmJit = TimeMs([&]() { mvaRisk = ComputeDynamicSimmMvaRisk(mvaRes, cfg, simmCfg); });
+
+        // 8B: Basel III SA-CCR + IMM + BA-CVA + SA-CVA + Coupled Recursive FVA/KVA/MVA Solver
+        Vector_<XvaTrade_> dirSwaps(swaps.begin(), swaps.begin() + 7);
+        const auto saInputs = BuildSaCcrInputsFromXvaTrades(dirSwaps, today, "EUR");
+        RecursiveXvaConfig_ recCfg;
+        recCfg.capitalMode_ = RegulatoryCapitalMode_::CombinedImmPlusBaCva;
+        recCfg.postedImProfile_ = mvaRes.expectedPostedImProfile_;
+        recCfg.capitalFundingOffsetFraction_ = 1.0;
+        RecursiveXvaResult_ recRes;
+        SaCcrResult_ saRes;
+        const double msRegRec = TimeMs([&]() {
+            saRes = ComputeSaCcrEad(saInputs);
+            recRes = EvaluateRegulatoryKvaAndRecursiveXva(baseRes, cfg, recCfg, saInputs);
+        });
+
+        // 8C: Advanced Collateral (CTD Basket + Non-Cash/FX Haircuts + Segregated IM + Dispute Lag) on 16,384p
+        auto cubeCfg = cfg;
+        cubeCfg.cubeRetention_ = CubeRetentionPolicy_::Value_::NettingSetOnly;
+        const auto cubeRes = EvaluateGsrPortfolioXva(mdl15, swaps, cubeCfg);
+        AdvancedCsaSpec_ advCsa;
+        advCsa.baseVmCsa_ = CsaTerms_::Symmetric("NS_10", 5000.0, 1000.0, 14);
+        advCsa.eligibleAssets_.push_back({"EUR_CASH", "EUR", CollateralAssetType_::Cash, 0.0, 0.0, SpreadCurve_::Flat(today, 0.002)});
+        advCsa.eligibleAssets_.push_back(
+            {"USD_BOND", "USD", CollateralAssetType_::SovereignBond, 0.02, 0.08, SpreadCurve_::Flat(today, 0.004)});
+        advCsa.postedImProfileOrCube_ = mvaRes.pathwisePostedIm_;
+        advCsa.receivedImProfileOrCube_ = mvaRes.pathwisePostedIm_;
+        advCsa.disputePolicy_.enabled_ = true;
+        advCsa.disputePolicy_.disputeThresholdAmount_ = 5000.0;
+        advCsa.disputePolicy_.disputeLagDays_ = 14;
+        advCsa.disputePolicy_.undisputedDeliveryFraction_ = 0.5;
+        AdvancedCollateralXvaResult_ advRes;
+        const double msAdvColl = TimeMs([&]() { advRes = EvaluateAdvancedCollateralXva(cubeRes, cubeCfg, advCsa); });
+
+        std::cout << "XVA_BENCH_PHASE8_SIMM_MVA simm_mva_16384p_ms=" << msSimmMva << " simm_jit_aad_ms=" << msSimmJit
+                  << " jit=" << (mvaRisk.aadDiagnostics_.usedCompiledJit_ ? 1 : 0) << " t0_im=" << mvaRes.t0Im_ << " mva=" << mvaRes.mva_ << "\n";
+        std::cout << "XVA_BENCH_PHASE8_CAPITAL_COLLAT reg_recursive_ms=" << msRegRec << " iters=" << recRes.iterations_
+                  << " adv_collat_16384p_ms=" << msAdvColl << " sa_ccr_ead=" << saRes.ead_ << " kva=" << recRes.kva_
+                  << " relief=" << recRes.fundingCapitalRelief_ << " adv_cva=" << advRes.cva_
+                  << " im_benefit=" << advRes.cvaImBenefit_ << " hc_cost=" << advRes.cvaHaircutCost_ << "\n";
+    }
 } // namespace
 
 int main() {
@@ -400,6 +483,7 @@ int main() {
     std::cout << "XVA_BENCH_MULTICCY_2CCY_16384P_21OBS ms=" << msMultiCcy << " cva=" << mcRes.totalCva_ << "\n";
     RunPhase6RiskBenchmarks(today, mdl15, mcModel, swaps, mcTrade, cfg, csaCfg);
     RunPhase7Benchmarks(today, mdl4, mcModel, swaps, cfg);
+    RunPhase8Benchmarks(today, mdl15, swaps, cfg, baseRes);
     RunLargeBookBenchmark(today, kAtm);
     return 0;
 }

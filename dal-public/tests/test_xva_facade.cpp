@@ -331,3 +331,72 @@ TEST(XvaFacadeTest, TestPhase7CrossAssetScriptAndAdvancedCreditPipeline) {
     const auto scRes = EvaluateScriptExoticExposure(bs, sp, cfg);
     ASSERT_GT(scRes.diagnostics_.t0Pv_, 5.0);
 }
+
+TEST(XvaFacadeTest, TestPhase8SimmCapitalCollateralAndSerializationPipeline) {
+    const Date_ today(2026, 1, 5);
+    const Date_ y1 = today.AddDays(365);
+    const Date_ y2 = today.AddDays(730);
+    const Date_ y3 = today.AddDays(1095);
+
+    Handle_<GSRCurveData_> curve(
+        new GSRCurveData_("curve_p8", today, "EUR", {today, y1, y2, y3}, {0.0, -0.02, -0.04, -0.06}, Vector_<String_>(), Matrix_<>()));
+    Handle_<GSRVolData_> vol(new GSRVolData_("vol_p8", {today}, {0.01}, {today}, {1.0}));
+    Handle_<ModelData_> gsr1f(new GSRModelData_("gsr1f_p8", curve, vol));
+
+    XvaTrade_ swap;
+    swap.tradeId_ = "S_P8";
+    swap.nettingSetId_ = "NS_P8";
+    const double kPar = std::expm1(0.02);
+    for (int y = 0; y < 3; ++y) {
+        const Date_ s = today.AddDays(y * 365);
+        const Date_ e = today.AddDays((y + 1) * 365);
+        swap.fixedCoupons_.push_back({e, -5.0e6 * (kPar - 0.003)});
+        swap.floatCoupons_.push_back({s, s, e, e, 5.0e6, 1.0, 1.0, 0.0, String_(), std::nullopt});
+    }
+
+    XvaEvaluationConfig_ cfg;
+    cfg.clockGrid_ = ExposureClockGrid_::Uniform(today, {today, y1, y2, y3});
+    cfg.simulation_ = {256, 256, 0, "mrg32", 88};
+    cfg.cubeRetention_ = CubeRetentionPolicy_::Value_::NettingSetOnly;
+    cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
+    cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
+
+    // 1. Dynamic SIMM MVA + JIT AAD
+    DynamicSimmMvaConfig_ simmCfg;
+    simmCfg.imFundingSpread_ = SpreadCurve_::Flat(today, 0.008);
+    const auto mvaRes = EvaluateDynamicSimmMva(gsr1f, {swap}, cfg, simmCfg);
+    ASSERT_GT(mvaRes.t0Im_, 0.0);
+    ASSERT_LT(mvaRes.mva_, 0.0);
+    const auto mvaRisk = ComputeDynamicSimmMvaRisk(mvaRes, cfg, simmCfg);
+    ASSERT_FALSE(mvaRisk.mvaSensitivities_.empty());
+
+    // 2. SA-CCR + IMM + BA-CVA + Coupled Recursive FVA/KVA/MVA
+    const auto baseXva = EvaluateGsrPortfolioXva(gsr1f, {swap}, cfg);
+    const auto saInputs = BuildSaCcrInputsFromXvaTrades({swap}, today, "EUR");
+    const auto saRes = ComputeSaCcrEad(saInputs);
+    ASSERT_GT(saRes.ead_, 0.0);
+    RecursiveXvaConfig_ recCfg;
+    recCfg.postedImProfile_ = mvaRes.expectedPostedImProfile_;
+    const auto recRes = EvaluateRegulatoryKvaAndRecursiveXva(baseXva, cfg, recCfg, saInputs);
+    ASSERT_TRUE(recRes.converged_);
+    ASSERT_LT(recRes.kva_, 0.0);
+    ASSERT_GT(recRes.fundingCapitalRelief_, 0.0);
+
+    // 3. Advanced Collateral (CTD + Haircut + Segregated IM + Disputes)
+    AdvancedCsaSpec_ advCsa;
+    advCsa.baseVmCsa_ = CsaTerms_::Symmetric("NS_P8", 5000.0, 1000.0, 14);
+    advCsa.receivedImProfileOrCube_ = mvaRes.expectedReceivedImProfile_;
+    advCsa.postedImProfileOrCube_ = mvaRes.expectedPostedImProfile_;
+    advCsa.eligibleAssets_.push_back({"BOND", "USD", CollateralAssetType_::SovereignBond, 0.02, 0.08, SpreadCurve_::Flat(today, 0.003)});
+    const auto advRes = EvaluateAdvancedCollateralXva(baseXva, cfg, advCsa);
+    ASSERT_GT(advRes.cvaImBenefit_, 0.0);
+    ASSERT_GT(advRes.cvaHaircutCost_, 0.0);
+
+    // 4. Snapshot Binary Persistence + Reload-to-Incremental
+    const auto snap = BuildGsrNettingSetSnapshot(gsr1f, {swap}, cfg);
+    const auto bytes = SerializeNettingSetSnapshot(snap, BinaryPrecisionMode_::Float64Lossless);
+    const auto reloaded = DeserializeNettingSetSnapshot(bytes, gsr1f, cfg, true);
+    const auto incOrig = EvaluateFastIncrementalFromSnapshot(snap, {swap});
+    const auto incLoad = EvaluateFastIncrementalFromSnapshot(reloaded, {swap});
+    ASSERT_NEAR(incLoad.incrementalCva_, incOrig.incrementalCva_, 1e-10);
+}

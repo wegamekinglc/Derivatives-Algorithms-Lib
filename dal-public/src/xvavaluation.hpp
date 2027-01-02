@@ -9,6 +9,7 @@
 #include <dal/model/gsrslvenhanced.hpp>
 #include <dal/risk/xva/aggregator.hpp>
 #include <dal/risk/xva/amcexposure.hpp>
+#include <dal/risk/xva/collateraladvanced.hpp>
 #include <dal/risk/xva/creditadvanced.hpp>
 #include <dal/risk/xva/creditweights.hpp>
 #include <dal/risk/xva/crossasset.hpp>
@@ -18,8 +19,11 @@
 #include <dal/risk/xva/multiccy.hpp>
 #include <dal/risk/xva/nonlinearxva.hpp>
 #include <dal/risk/xva/quoteriskxva.hpp>
+#include <dal/risk/xva/regulatorycapital.hpp>
 #include <dal/risk/xva/risk.hpp>
 #include <dal/risk/xva/scriptamcxva.hpp>
+#include <dal/risk/xva/serialization.hpp>
+#include <dal/risk/xva/simmmva.hpp>
 #include <dal/risk/xva/slvbasisxva.hpp>
 #include <dal/risk/xva/snapshot.hpp>
 
@@ -154,6 +158,57 @@ namespace Dal {
     using Xva::ScriptExoticExposureResult_;
     using Xva::ScriptExoticSpec_;
     using Xva::SimultaneousDefaultConvention_;
+    // Phase 8: Dynamic SIMM MVA, Basel III Capital & Recursive Solver, Advanced Collateral, Binary Persistence
+    using Xva::AdvancedCollateralXvaResult_;
+    using Xva::AdvancedCsaSpec_;
+    using Xva::BaCvaCounterpartyInput_;
+    using Xva::BaCvaIndexHedgeInput_;
+    using Xva::BaCvaResult_;
+    using Xva::BinaryPrecisionMode_;
+    using Xva::BinarySerializationStats_;
+    using Xva::BuildSaCcrInputsFromXvaTrades;
+    using Xva::CollateralAssetSpec_;
+    using Xva::CollateralAssetType_;
+    using Xva::ComputeBaCvaCapital;
+    using Xva::ComputeDynamicSimmMvaRisk;
+    using Xva::ComputeForwardSaCcrEadProfile;
+    using Xva::ComputeImmCcrCapital;
+    using Xva::ComputeSaCcrEad;
+    using Xva::ComputeSaCvaCapital;
+    using Xva::ComputeStaticSimmIm;
+    using Xva::CtdSelection_;
+    using Xva::DeserializeNettingSetSnapshot;
+    using Xva::DeserializeTradeExposureChunk;
+    using Xva::DisputePolicySpec_;
+    using Xva::DynamicSimmMode_;
+    using Xva::DynamicSimmMvaConfig_;
+    using Xva::DynamicSimmMvaResult_;
+    using Xva::DynamicSimmMvaRiskResult_;
+    using Xva::EvaluateAdvancedCollateralXva;
+    using Xva::EvaluateDynamicSimmMva;
+    using Xva::EvaluateRegulatoryKvaAndRecursiveXva;
+    using Xva::ImmCapitalConfig_;
+    using Xva::ImmCapitalResult_;
+    using Xva::LoadNettingSetSnapshotFromFile;
+    using Xva::LoadTradeExposureChunkFromFile;
+    using Xva::RecursiveXvaConfig_;
+    using Xva::RecursiveXvaResult_;
+    using Xva::RegulatoryCapitalMode_;
+    using Xva::SaCcrAssetClass_;
+    using Xva::SaCcrMarginTerms_;
+    using Xva::SaCcrResult_;
+    using Xva::SaCcrTradeInput_;
+    using Xva::SaCvaResult_;
+    using Xva::SaCvaSensitivity_;
+    using Xva::SaveNettingSetSnapshotToFile;
+    using Xva::SaveTradeExposureChunkToFile;
+    using Xva::SelectCheapestToDeliverCollateral;
+    using Xva::SerializeNettingSetSnapshot;
+    using Xva::SerializeTradeExposureChunk;
+    using Xva::SimmParams_;
+    using Xva::SimmRiskClass_;
+    using Xva::SimmSensitivityEntry_;
+    using Xva::SimmStaticResult_;
 
     [[nodiscard]] SurvivalCurve_ BuildSurvivalCurveFromCdsQuotes(const CdsSchedule_& schedule,
                                                                  const Vector_<CdsQuote_>& quotes,
@@ -210,4 +265,9 @@ namespace Dal {
                                                                     const std::optional<CirPlusPlusCreditSpec_>& counterpartySpec,
                                                                     const std::optional<CirPlusPlusCreditSpec_>& ownSpec,
                                                                     CirPlusPlusWwrResult_* wwrDiagnostics = nullptr);
+
+    [[nodiscard]] DynamicSimmMvaResult_ EvaluateDynamicSimmMva(const Handle_<ModelData_>& model,
+                                                               const Vector_<XvaTrade_>& trades,
+                                                               const XvaEvaluationConfig_& config,
+                                                               const DynamicSimmMvaConfig_& simmConfig);
 } // namespace Dal

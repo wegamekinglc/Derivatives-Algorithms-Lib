@@ -103,6 +103,27 @@ namespace Dal {
                                                            const String_& mode,
                                                            const Matrix_<Cell_>& settings,
                                                            Matrix_<Cell_>* result);
+
+    DAL_EXCEL_XVA_API void XVA_DynamicSimmMva(const Handle_<ModelData_>& model,
+                                              const Vector_<Handle_<Storable_>>& trades,
+                                              const Vector_<Date_>& observationDates,
+                                              const Matrix_<Cell_>& simmSettings,
+                                              const Matrix_<Cell_>& settings,
+                                              Matrix_<Cell_>* result);
+
+    DAL_EXCEL_XVA_API void XVA_SaCcrAndRegulatoryCapital(const Handle_<ModelData_>& model,
+                                                         const Vector_<Handle_<Storable_>>& trades,
+                                                         const Vector_<Date_>& observationDates,
+                                                         const Matrix_<Cell_>& capitalSettings,
+                                                         const Matrix_<Cell_>& settings,
+                                                         Matrix_<Cell_>* result);
+
+    DAL_EXCEL_XVA_API void XVA_AdvancedCollateral(const Handle_<ModelData_>& model,
+                                                  const Vector_<Handle_<Storable_>>& trades,
+                                                  const Vector_<Date_>& observationDates,
+                                                  const Matrix_<Cell_>& collateralSettings,
+                                                  const Matrix_<Cell_>& settings,
+                                                  Matrix_<Cell_>* result);
 } // namespace Dal
 
 #undef DAL_EXCEL_XVA_API
