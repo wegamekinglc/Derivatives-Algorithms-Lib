@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <set>
 #include <variant>
@@ -240,16 +241,13 @@ namespace Dal {
 
     template <class T_> Matrix_<Cell_> AsCellColumn(const Vector_<T_>& source) {
         Matrix_<Cell_> result(source.size(), 1);
-        for (int row = 0; row < result.Rows(); ++row)
-            result(row, 0) = Cell_(source[row]);
+        std::copy(source.begin(), source.end(), result.Data());
         return result;
     }
 
     inline Matrix_<Cell_> AsCellMatrix(const Matrix_<>& source) {
         Matrix_<Cell_> result(source.Rows(), source.Cols());
-        for (int row = 0; row < source.Rows(); ++row)
-            for (int col = 0; col < source.Cols(); ++col)
-                result(row, col) = Cell_(source(row, col));
+        std::copy(source.begin(), source.end(), result.Data());
         return result;
     }
 
