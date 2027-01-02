@@ -28,7 +28,14 @@ git submodule update --init --recursive
 
 ## Linux Workspace Build
 
-The supported automated workflow is:
+> [!WARNING]
+> Before installing, `build_linux.sh` recursively deletes the install prefix
+> if its resolved path is under the repository's `build/` directory. This
+> includes custom `DAL_INSTALL_DIR` paths and symlink targets. Use a disposable
+> staging directory separate from the build tree (`DAL_BUILD_DIR`). Elsewhere,
+> the script keeps the directory but installation can overwrite files.
+
+Run the script from the repository root:
 
 ```bash
 bash ./build_linux.sh
@@ -80,7 +87,7 @@ Useful environment overrides are:
 |--------------------------|------------------------------------------------------------------|
 | `BUILD_TYPE`             | `Release` by default; `Debug` selects the matching legacy preset |
 | `DAL_BUILD_DIR`          | Override the build-tree path                                     |
-| `DAL_INSTALL_DIR`        | Override the staging prefix                                      |
+| `DAL_INSTALL_DIR`        | Override the staging prefix (see the deletion warning above)     |
 | `NUM_CORES`              | Override parallel build jobs                                     |
 | `ADDITIONAL_CMAKE_FLAGS` | Append simple `-D...` cache overrides                            |
 | `VERBOSE=1`              | Run CTest verbosely                                              |
@@ -268,6 +275,12 @@ cmake --install build/Release-windows
 `Release-windows` enables the Excel add-in. Use `Debug-windows` for a Debug
 configuration. The staged prefix is `build/stage/Release-windows` or
 `build/stage/Debug-windows`.
+
+> [!WARNING]
+> Even with `--configure-only`, `build_windows.bat` recursively deletes `bin`,
+> `lib` and `dal-cpp\externals\machinist\build` under `DAL_DIR` (the current
+> directory by default). Check `DAL_DIR` before running the script. Use the
+> CMake commands above if you need to keep these directories.
 
 Run `build_windows.bat` from the repository root to regenerate sources, build,
 install, and run tests. The script uses the active x64 developer shell's

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <set>
 #include <variant>
@@ -238,13 +239,16 @@ namespace Dal {
         void Write(Archive::Store_&) const override {}
     };
 
-    // Lay a double vector down as an Nx1 cell column, used by the calibration
-    // result Get accessors to return rate vectors to Excel.
-    inline Matrix_<Cell_> AsCellColumn(const Vector_<>& v) {
-        Matrix_<Cell_> m(v.size(), 1);
-        for (int i = 0; i < v.size(); ++i)
-            m(i, 0) = Cell_(v[i]);
-        return m;
+    template <class T_> Matrix_<Cell_> AsCellColumn(const Vector_<T_>& source) {
+        Matrix_<Cell_> result(source.size(), 1);
+        std::copy(source.begin(), source.end(), result.Data());
+        return result;
+    }
+
+    inline Matrix_<Cell_> AsCellMatrix(const Matrix_<>& source) {
+        Matrix_<Cell_> result(source.Rows(), source.Cols());
+        std::copy(source.begin(), source.end(), result.Data());
+        return result;
     }
 
 } // namespace Dal

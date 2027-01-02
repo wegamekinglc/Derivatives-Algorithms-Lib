@@ -4,7 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <iterator>
+
 #include <dal/math/aad/aad.hpp>
+#include <dal/math/aad/recording.hpp>
 #include <dal/math/aad/statistics.hpp>
 #include <dal/math/aad/tapecapacity.hpp>
 #include <dal/platform/platform.hpp>
@@ -347,6 +350,30 @@ TEST(AADTest, TestNumberPowPreservesRealDomainBoundaries) {
         ASSERT_FALSE(std::isfinite(Adjoint(base)));
         ASSERT_FALSE(std::isfinite(Adjoint(exponent)));
     }
+}
+
+TEST(AADTest, TestNumberMinMaxTiesHaveZeroAdjoints) {
+    Clear(*Tape());
+    RecordingScope_ recording;
+    Number_ left, right;
+    recording.RegisterInput(left, 2.0);
+    recording.RegisterInput(right, 2.0);
+    recording.StartRecording();
+    Number_ outputs[] = {min(left, right), min(left, 2.0), min(2.0, right), max(left, right), max(left, 2.0), max(2.0, right)};
+    recording.FinishRecording();
+
+    for (size_t i = 0; i < std::size(outputs); ++i) {
+        SCOPED_TRACE(i);
+        auto& output = outputs[i];
+        recording.ClearAdjoints();
+        Adjoint(output) = 1.0;
+        recording.Reverse();
+        ASSERT_DOUBLE_EQ(Value(output), 2.0);
+        ASSERT_DOUBLE_EQ(Adjoint(left), 0.0);
+        ASSERT_DOUBLE_EQ(Adjoint(right), 0.0);
+    }
+    recording.Close();
+    Clear(*Tape());
 }
 
 TEST(AADTest, TestNumberMax) {

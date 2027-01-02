@@ -170,14 +170,6 @@ namespace Dal {
             return options;
         }
 
-        Matrix_<Cell_> JointMatrix(const Matrix_<>& source) {
-            Matrix_<Cell_> result(source.Rows(), source.Cols());
-            for (int row = 0; row < source.Rows(); ++row)
-                for (int col = 0; col < source.Cols(); ++col)
-                    result(row, col) = Cell_(source(row, col));
-            return result;
-        }
-
         Matrix_<Cell_> JointRanges(const Vector_<JointCurveCalibrationRange_>& ranges) {
             Matrix_<Cell_> result(static_cast<int>(ranges.size()), 3);
             for (int row = 0; row < static_cast<int>(ranges.size()); ++row) {
@@ -293,9 +285,9 @@ namespace Dal {
                                               Matrix_<Cell_>* value) {
         REQUIRE(result, "Invalid generic joint result handle");
         if (attribute == "jacobian")
-            *value = JointMatrix(result->val_.jacobianAtSolution_);
+            *value = AsCellMatrix(result->val_.jacobianAtSolution_);
         else if (attribute == "effJacobianInverse")
-            *value = JointMatrix(result->val_.effJacobianInverse_);
+            *value = AsCellMatrix(result->val_.effJacobianInverse_);
         else if (attribute == "parameterRanges")
             *value = JointRanges(result->val_.parameterRanges_);
         else if (attribute == "residualRanges")

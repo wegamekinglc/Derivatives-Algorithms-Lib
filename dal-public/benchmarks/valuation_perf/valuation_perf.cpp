@@ -8,6 +8,7 @@
 #include <dal-public/src/global.hpp>
 #include <dal-public/src/models.hpp>
 #include <dal-public/src/portfolioscenarios.hpp>
+#include <dal-public/src/scenariodetail.hpp>
 #include <dal/benchmarks/bench.hpp>
 #include <dal/indice/indexpath.hpp>
 #include <dal/model/blackscholes.hpp>
@@ -85,12 +86,52 @@ namespace {
         Measure("Estimate" + suffix, 64 / count, estimate);
         Measure("Revalue" + suffix, 64 / count, full);
     }
+
+    void CheckScenarioPrices(const ScenarioReport_& actual, const ScenarioReport_& expected, size_t count) {
+        REQUIRE(actual.trades_.size() == count && expected.trades_.size() == count, "Missing option price");
+        for (size_t i = 0; i < count; ++i) {
+            const auto& row = actual.trades_[i];
+            const auto& reference = expected.trades_[i];
+            REQUIRE(row.id_ == reference.id_ && row.value_ && reference.value_ && std::abs(*row.value_ - *reference.value_) <= 1e-11,
+                    "Batch price differs from single scenario for " + reference.id_);
+        }
+    }
+
+    void BatchScenarios(size_t count, double vol, const std::string& path) {
+        ScenarioPortfolio_ portfolio;
+        portfolio.market_.valuationTime_ = DateTime_(TODAY, 9);
+        portfolio.market_.resultCurrency_ = Ccy_("USD");
+        Vector_<Vector_<ScenarioShift_>> scenarios(2);
+        for (size_t i = 0; i < count; ++i) {
+            const auto id = "opt" + String::FromInt(static_cast<int>(i));
+            const double strike = 100.0 + i;
+            const auto model = NewBSModelData("BS", strike - 1.0, vol, 0.0, 0.0);
+            portfolio.options_.push_back({id, Ccy_("USD"), {OptionType_(i % 2 ? "PUT" : "CALL"), strike, {END}}, model});
+            scenarios[0].push_back(SpotShift_{id, 1.0, 1.0});
+        }
+        const auto batch = [&]() { return RevaluePortfolioBatch(portfolio, scenarios); };
+        const auto separate = [&]() {
+            Vector_<ScenarioReport_> reports;
+            reports.reserve(scenarios.size());
+            for (const auto& shifts : scenarios)
+                reports.push_back(RevaluePortfolio(portfolio, shifts));
+            return reports;
+        };
+        const auto actual = batch();
+        const auto expected = separate();
+        REQUIRE(actual.size() == scenarios.size(), "Missing batch scenario");
+        for (size_t s = 0; s < scenarios.size(); ++s)
+            CheckScenarioPrices(actual[s], expected[s], count);
+        const auto suffix = " options=" + std::to_string(count) + (IsZero(vol) ? " near-zero vol" : " vol=0.2");
+        Measure("Batch " + path + suffix, 64, batch);
+        Measure("Separate" + suffix, 64, separate);
+    }
 } // namespace
 
 int main(int argc, char* argv[]) {
     const std::string mode = argc == 2 ? argv[1] : "";
-    if (mode != "history" && mode != "preparation" && mode != "portfolio") {
-        std::cerr << "Usage: valuation_perf history|preparation|portfolio\n";
+    if (mode != "history" && mode != "preparation" && mode != "portfolio" && mode != "batch") {
+        std::cerr << "Usage: valuation_perf history|preparation|portfolio|batch\n";
         return 1;
     }
     InitGlobalData();
@@ -101,6 +142,12 @@ int main(int argc, char* argv[]) {
     } else if (mode == "preparation") {
         Preparation(false);
         Preparation(true);
+    } else if (mode == "batch") {
+        const auto* kernel = ScenarioDetail::CachedBlackBatchKernel();
+        const size_t lanes = kernel ? kernel->lanes_ : sizeof(AAD::Jit::Pack_) / sizeof(double);
+        BatchScenarios(lanes - 1, 0.2, "scalar");
+        BatchScenarios(lanes + 1, 0.2, kernel ? "SIMD" : "scalar");
+        BatchScenarios(lanes + 1, 1e-14, "fallback");
     } else {
         Scenarios(1);
         Scenarios(32);

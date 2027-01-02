@@ -110,6 +110,8 @@ TEST(MatrixTest, TestCholeskyDecomposition) {
             m(i, j) = tmp[i][j];
 
     Handle_<SquareMatrixDecomposition_> de_comp(CholeskyDecomposition(m));
+    ASSERT_NE(de_comp, nullptr);
+    ASSERT_EQ(de_comp->Size(), n);
 }
 
 TEST(MatrixTest, TestCholeskyDecompositionV2) {

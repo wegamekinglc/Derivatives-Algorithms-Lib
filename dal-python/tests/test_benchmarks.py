@@ -162,6 +162,30 @@ def test_cpp_target_inventory_has_no_unexplained_gaps():
     json.dumps([case.description() for case in cases], allow_nan=False)
 
 
+def test_xva_retention_changes_only_the_requested_buffers(monkeypatch):
+    import numpy as np
+
+    cases = {case.name: case for case in build_cases() if case.cpp_target == "xva_perf"}
+    assert set(cases) == {"xva.gsr.none", "xva.gsr.full_trade_cube"}
+    streaming = cases["xva.gsr.none"].prepare()
+    retained = cases["xva.gsr.full_trade_cube"].prepare()
+    result = retained.run()
+    retained.validate(result)
+    with pytest.raises(ValueError, match="retention"):
+        streaming.validate(result)
+    with pytest.raises(ValueError, match="retention"):
+        retained.validate(streaming.run())
+    for key in ("total_cva", "total_dva"):
+        with pytest.raises(ValueError, match=key):
+            retained.validate(dict(result, **{key: result[key] + 1.0}))
+    with pytest.raises(ValueError, match="shape"):
+        retained.validate(dict(result, retained_trade_cube=result["portfolio_ee"]))
+    asarray = np.asarray
+    monkeypatch.setattr(np, "asarray", lambda buffer: asarray(buffer).copy())
+    with pytest.raises(ValueError, match="copied"):
+        retained.validate(result)
+
+
 @pytest.mark.parametrize("case", build_cases(smoke=True), ids=lambda case: case.name)
 def test_smoke_workload_validates_through_python_api(case):
     # This verifies real native results without introducing timing thresholds in CI.
@@ -243,6 +267,10 @@ def test_full_profile_preserves_native_path_and_portfolio_sizes():
     assert cases["calibration.PWC.BUMPED.diagnostics"]["swaps"] == 23
     assert cases["nodes.batch"]["trades"] == 120
     assert cases["nodes.xccy"]["trades"] == 24
+    for name in ("xva.gsr.none", "xva.gsr.full_trade_cube"):
+        case = cases[name]
+        assert (case["paths"], case["dates"], case["trades"]) == (1024, 4, 2)
+        assert (case["chunk_size"], case["seed"]) == (256, 42)
     for width in (5, 10, 16):
         assert cases[f"quotes.generic.n{width}.t1000"]["trades"] == 1000
         assert cases[f"quotes.generic.n{width}.t1000"]["quotes"] == width
@@ -328,7 +356,7 @@ def test_comparison_gate_needs_no_third_party_packages(monkeypatch):
 
 def test_mc_and_calibration_comparisons_are_gated_without_removing_cases():
     inventory = build_cases()
-    assert len(inventory) == 116
+    assert len(inventory) == 118
     assert len([c for c in inventory if c.name.startswith("comparison.")]) == 26
     cases = [c for c in inventory if c.name.startswith("mc.frozen_lsmc.second_order.")]
     assert {c.name.rsplit(".", 1)[-1] for c in cases} == {"put", "swaption"}

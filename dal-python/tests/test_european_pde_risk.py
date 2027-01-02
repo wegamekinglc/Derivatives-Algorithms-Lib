@@ -78,7 +78,9 @@ def test_owning_small_grid_matches_accepted_financial_prices_and_every_risk():
     assert result.prices == pytest.approx([4.153690693968586, 10.770781220697858], abs=1e-10)
     expected = [[40.40684028445804, 27.8766807705311, -0.0907395605282994],
                 [-64.1496803210784, 27.87666960963085, 0.8605082862555484]]
-    for actual, risk in zip(result.jacobian.to_rows(), expected):
+    rows = result.jacobian.to_rows()
+    assert [len(row) for row in rows] == [3, 3]
+    for actual, risk in zip(rows, expected):
         assert actual == pytest.approx(risk, abs=1e-9)
     assert result.point == POINT
     assert result.payoff_labels == ["Call", "Put"]

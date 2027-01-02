@@ -82,6 +82,7 @@ TEST(StorageTest, TestSplatAndUnSplat) {
     Handle_<Interp1_> val(std::dynamic_pointer_cast<const Interp1_>(rtn));
     ASSERT_TRUE(val.get() != nullptr);
     ASSERT_DOUBLE_EQ((*src)(2.5), (*val)(2.5));
+    ASSERT_DOUBLE_EQ((*val)(2.5), 2.6);
 }
 
 TEST(StorageTest, TestSplatEmptyRateProjectionFields) {

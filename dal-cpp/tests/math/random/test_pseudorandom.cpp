@@ -439,32 +439,23 @@ TEST(PseudoRandomTest, TestNewPseudoRandomMRG32SkipTo) {
         ASSERT_DOUBLE_EQ(data[k], data2[k]);
 }
 
-TEST(RandomTest, TestNewPseudoRandomIRNPerformance) {
-    int dim = 100;
-    int seed = 1024;
-    std::unique_ptr<Random_> gen(New(RNGType_("IRN"), seed, dim));
-
-    int num_path = 2000000;
-    Vector_<> dst(dim);
-    double sum = 0.0;
-    for (int i = 0; i < num_path; ++i) {
-        gen->FillUniform(&dst);
-        sum += dst[0];
-    }
-}
-
-TEST(RandomTest, TestNewPseudoRandomMRG32Performance) {
-    int dim = 100;
-    int seed = 1024;
-    std::unique_ptr<Random_> gen(New(RNGType_("MRG32"), seed, dim));
-
-    int num_path = 2000000;
-    Vector_<> dst(dim);
-    double sum = 0.0;
-    for (int i = 0; i < num_path; ++i) {
-        gen->FillUniform(&dst);
-        sum += dst[0];
-    }
+TEST(PseudoRandomTest, TestUniformAntitheticPairAndNextPathMatchLegacy) {
+    static constexpr int SEED = 1024;
+    const auto check = [](const char* name, auto reference) {
+        SCOPED_TRACE(name);
+        constexpr size_t DIM = 100;
+        auto generator = New(RNGType_(name), SEED, DIM);
+        Vector_<> actual(DIM), expected(DIM);
+        for (int path = 0; path < 3; ++path) {
+            SCOPED_TRACE(path);
+            for (double& value : expected)
+                value = path == 1 ? 1.0 - value : reference.Next();
+            generator->FillUniform(&actual);
+            ASSERT_EQ(actual, expected);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(check("IRN", LegacyIRN_(SEED)));
+    ASSERT_NO_FATAL_FAILURE(check("MRG32", LegacyMRG_(SEED)));
 }
 
 namespace {

@@ -13,10 +13,10 @@ Write Google Test unit tests that follow this project's
 - [Error-handling tests](#exception--error-handling-tests)
 - [Prohibited patterns](#what-not-to-do)
 
-Core tests are compiled into `dal_cpp_tests`; public and Excel tests use their
-own component targets. `dal-cpp/CMakeLists.txt` uses
-`file(GLOB_RECURSE ... CONFIGURE_DEPENDS)`, so new core test files are picked
-up through CMake regeneration without manual build-file edits.
+`dal-cpp/CMakeLists.txt` uses `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)` to
+include new `dal-cpp/tests/*.cpp` files in `dal_cpp_tests` on regeneration.
+Some core probes have [separate targets](#4-build-and-verify). Public and
+Excel tests use their own component targets.
 
 ## Workflow
 
@@ -112,10 +112,31 @@ cmake --preset=Release-linux -S . -B build/Release-linux
 cmake --build build/Release-linux --target dal_cpp_tests -j$(nproc)
 ```
 
-Then run the new tests:
+Replace the example filter with your suite and test name:
 
 ```bash
-./build/Release-linux/dal-cpp/dal_cpp_tests --gtest_filter=<SuiteName>.<TestName>
+./build/Release-linux/dal-cpp/dal_cpp_tests --gtest_filter=DateTest.TestNullDate --gtest_fail_if_no_test_selected
+```
+
+For a dedicated probe, check `dal-cpp/CMakeLists.txt` for the executable and
+CTest name. Building `dal_cpp_tests` alone misses these targets:
+
+- `dal_cpp_jit_barrier_tests` requires a static Linux x86-64 JIT build with
+  GCC or Clang. `dal_cpp_hidden_recording_tests` requires a shared Linux build.
+  Both register unprefixed Google Test names.
+- `dal_cpp_dupire_replay_rounding_tests` uses `dupire_rounding::` on
+  supported FMA builds.
+- `dal_cpp_<name>_allocation_tests` uses `<name>_allocation::` for
+  `forward_over_reverse`, `pwl`, `schedule` and `script_observation`.
+- `dal_cpp_bcg_workspace_boundary_tests` registers both
+  `bcg_workspace_boundary::` and `bcg_allocation_boundary::`.
+
+Build the relevant executable before listing its tests. For example:
+
+```bash
+cmake --build build/Release-linux --target dal_cpp_schedule_allocation_tests
+ctest --test-dir build/Release-linux -N -R '^schedule_allocation::'
+ctest --test-dir build/Release-linux -R '^schedule_allocation::' --no-tests=error --output-on-failure
 ```
 
 If the build fails, the most common causes are:
@@ -131,8 +152,14 @@ When testing AAD-aware code, the test must manage the tape explicitly. Scoped
 blocks within a TEST can isolate tape operations and other sub-cases:
 
 ```cpp
+#include <gtest/gtest.h>
+#include <dal/platform/platform.hpp>
+#include <dal/math/aad/aad.hpp>
+
+using Dal::AAD::Number_;
+
 TEST(AADTest, TestGradient) {
-    auto* tape = AAD::Tape();
+    auto* tape = Dal::AAD::Tape();
     Clear(*tape);
 
     Number_ x0 = 1.0, x1 = 2.0;
@@ -144,8 +171,8 @@ TEST(AADTest, TestGradient) {
     Adjoint(y) = 1.0;
     PropagateToMark(*tape);
 
-    ASSERT_NEAR(Adjoint(x0), x1 + 1.0 / x0, 1e-10);
-    ASSERT_NEAR(Adjoint(x1), x0, 1e-10);
+    ASSERT_NEAR(Adjoint(x0), Value(x1) + 1.0 / Value(x0), 1e-10);
+    ASSERT_NEAR(Adjoint(x1), Value(x0), 1e-10);
 
     Clear(*tape);
 }

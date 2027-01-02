@@ -477,7 +477,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  # Representative MSVC/AADet run, independent of the Windows CI gate.
+  # Representative MSVC run with JIT preferred, independent of the Windows CI gate.
   windows:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'scheduled' }}
     name: Windows benchmarks
@@ -570,7 +570,7 @@ jobs:
             --build-root build/Release-windows \
             --results-dir benchmark-results \
             --summary-file "$GITHUB_STEP_SUMMARY" \
-            --configuration "msvc, native/AADet backend."
+            --configuration "MSVC /arch:AVX2, JIT-preferred AAD, Release."
 
       - name: Upload benchmark evidence
         if: always()

@@ -1,6 +1,6 @@
 # DAL Python interface benchmarks
 
-This suite runs 116 workloads through `import dal`, with a coverage entry for every
+This suite runs 118 workloads through `import dal`, with a coverage entry for every
 target in [the C++ benchmark inventory](../../dal-cpp/benchmarks/CMakeLists.txt).
 Use a current DAL Python build on a [supported CPython version](../../docs/installation.md)
 (3.9–3.14). The third-party comparison lock targets Python 3.13. A package
@@ -19,6 +19,7 @@ python benchmarks/run_benchmarks.py --smoke --output-dir ../benchmark-results/py
 python benchmarks/run_benchmarks.py --samples 10 --warmups 2 --output-dir ../benchmark-results/python
 python benchmarks/run_benchmarks.py --group script_mc_perf --group curve_calibration_perf
 python benchmarks/run_benchmarks.py --group rate_risk_perf --filter generic
+python benchmarks/run_benchmarks.py --group xva_perf
 python benchmarks/run_benchmarks.py --group curve_calibration_perf --filter calibration.generic.
 ```
 
@@ -67,6 +68,7 @@ The runner reports missing APIs as errors.
 | `xccy_perf`              | 12           | Eight native-aligned joint/staged/Jacobian/diagnostic cases plus staged and joint XCCY comparisons at 5/15 quotes per block                                |
 | `rate_risk_perf`         | 21           | 120-IRS batch and 240 single-component calls; five-year OIS; 24-XCCY batch; nine quote portfolios; six generic-joint portfolios; 32/256-IRS AAD node DV01  |
 | `quote_risk_perf`        | 9            | Single, joint XCCY and staged provenance at N=8/16; additional generic joint provenance at total N=5/10/16                                                 |
+| `xva_perf`               | 2            | GSR portfolio xVA with None or FullTradeCube retention, 1,024 paths, four observations and two trades in one netting set                                   |
 
 All these target mappings are marked `partial`: the timed boundary is the Python
 interface, and some native-only subcases remain inaccessible. This is not a claim
@@ -202,13 +204,20 @@ per trade. Conversion to zero-rate DV01 is included in timing. These two cases n
 only DAL and the standard library; third-party packages are not needed by the
 base/head gate. Their shared adapter and oracle files are included in suite hashes.
 
+The two `xva.gsr.` cases use MRG32 with seed 42 and chunks of 256 paths.
+Each times the complete `EvaluateGsrPortfolioXva` call with prebuilt Python
+inputs, including native cube allocation and copies into owning Python buffers
+when requested. The difference includes the cost of retaining paths in the
+engine. Outside timing, both cases compare CVA and DVA with the other policy
+and check NumPy views against buffer shapes and data pointers.
+
 Native targets without direct Python kernel timing are listed individually by
 `--coverage` and in every report:
 
-| Coverage                          | Native targets                                                                                                                             |
-|-----------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------|
-| Indirect through another workload | `tape_perf`, `jacobian_perf`, `interp_perf`, `krylov_perf`, `specialfunctions_perf`, `ycinstrument_perf`, `threadpool_perf`, `stacks_perf` |
-| No corresponding bound operation  | `matrix_perf`, `pde_perf`, `json_perf`, `banded_perf`, `cholesky_perf`, `black_perf`, `iv_brent_perf`                                      |
+| Coverage                          | Native targets                                                                                                                                         |
+|-----------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Indirect through another workload | `tape_perf`, `jit_perf`, `jacobian_perf`, `interp_perf`, `krylov_perf`, `specialfunctions_perf`, `ycinstrument_perf`, `threadpool_perf`, `stacks_perf` |
+| No corresponding bound operation  | `matrix_perf`, `pde_perf`, `json_perf`, `banded_perf`, `cholesky_perf`, `black_perf`, `iv_brent_perf`                                                  |
 
 Additional gaps within covered families include isolated script preprocessing and
 parsing, direct BrownianBridge/IRN RNG fills, XCCY precompute/price/reset-aware and

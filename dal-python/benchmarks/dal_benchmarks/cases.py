@@ -99,15 +99,15 @@ CPP_COVERAGE = {
         "detail": "Block-list/stack primitives are unbound; native AAD workloads use them internally.",
     },
     "xva_perf": {
-        "status": "indirect",
-        "detail": "Streaming single/multi-currency xVA, CSA, and compiled JIT Layer-1/Layer-2 AAD workflows are exposed through dal-python and tested in test_xva_workflows.py; native C++ microtiming stays in xva_perf.",
+        "status": "partial",
+        "detail": "GSR portfolio xVA with None and FullTradeCube retention, including native allocation and Python result copies. Snapshot replay, capital and AAD timings remain native.",
     },
 }
 
 
 def build_cases(smoke=False):
     # --coverage reads the mapping without importing the native extension.
-    from . import calibration, compoundedois, frozen_lsmc, marketivlocalvol, risk, simulation, xccy
+    from . import calibration, compoundedois, frozen_lsmc, marketivlocalvol, risk, simulation, xccy, xva
 
     cases = []
 
@@ -184,6 +184,21 @@ def build_cases(smoke=False):
                 "boundary": "owning structured valuation including script preparation, training, replay and result conversion",
             },
             partial(frozen_lsmc.prepare, kind),
+        )
+    for name, retention in (("none", "None"), ("full_trade_cube", "FullTradeCube")):
+        add(
+            f"xva.gsr.{name}",
+            "xva_perf",
+            {
+                "paths": xva.PATHS,
+                "dates": 4,
+                "trades": 2,
+                "chunk_size": xva.CHUNK_SIZE,
+                "seed": xva.SEED,
+                "cube_retention": retention,
+                "boundary": "EvaluateGsrPortfolioXva including input conversion and owning result buffers",
+            },
+            partial(xva.prepare, retention),
         )
     return cases
 

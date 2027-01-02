@@ -2,7 +2,9 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <string>
 
+#include <dal/benchmarks/bench.hpp>
 #include <dal/concurrency/threadpool.hpp>
 #include <dal/curve/survival.hpp>
 #include <dal/model/blackscholes.hpp>
@@ -80,6 +82,113 @@ namespace {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
+    template <class F_> void Measure(const std::string& label, const F_& evaluate, int loops = 1) {
+        Bench::Print(Bench::Run(label, [&]() {
+            const auto result = evaluate();
+            Bench::DoNotOptimize(&result);
+        }, 3, 10, loops));
+    }
+
+    void CheckIncremental(const IncrementalXvaResult_& actual, const IncrementalXvaResult_& reference, size_t dates) {
+        REQUIRE(std::abs(actual.incrementalCva_ - reference.incrementalCva_) <= 1e-10, "Snapshot CVA mismatch");
+        REQUIRE(std::abs(actual.incrementalDva_ - reference.incrementalDva_) <= 1e-10, "Snapshot DVA mismatch");
+        REQUIRE(actual.incrementalEe_.size() == dates && reference.incrementalEe_.size() == dates &&
+                    actual.incrementalPfe_.size() == dates && reference.incrementalPfe_.size() == dates,
+                "Incomplete incremental exposure profile");
+        for (size_t i = 0; i < dates; ++i) {
+            REQUIRE(std::abs(actual.incrementalEe_[i] - reference.incrementalEe_[i]) <= 1e-9, "Snapshot EE mismatch");
+            REQUIRE(std::abs(actual.incrementalPfe_[i] - reference.incrementalPfe_[i]) <= 1e-9, "Snapshot PFE mismatch");
+        }
+    }
+
+    void CheckCompact(const IncrementalXvaResult_& actual, const IncrementalXvaResult_& reference) {
+        REQUIRE(std::abs(actual.incrementalCva_ - reference.incrementalCva_) <= 1e-3 * (1.0 + std::abs(reference.incrementalCva_)),
+                "Compact snapshot CVA mismatch");
+        REQUIRE(std::abs(actual.incrementalDva_ - reference.incrementalDva_) <= 1e-3 * (1.0 + std::abs(reference.incrementalDva_)),
+                "Compact snapshot DVA mismatch");
+    }
+
+    void SnapshotBenchmarks(const Date_& today, double kAtm, XvaEvaluationConfig_ cfg) {
+        const auto model = BuildBenchGsr(today, 5, 5);
+        cfg.simulation_ = {4096, 1024, 0, "mrg32", 83};
+        for (int g = 0; g < 3; ++g)
+            cfg.csaAgreements_.push_back(CsaTerms_::Symmetric("NS_" + String::FromInt(g), 5000.0, 1000.0, 0));
+        Vector_<XvaTrade_> base;
+        for (int i = 0; i < 20; ++i)
+            base.push_back(BuildSwap("BASE_" + String::FromInt(i), "NS_" + String::FromInt(i % 3), today, 0, 5, 1.0e6,
+                                     kAtm + ((i % 5) - 2) * 0.0005, (i % 2) == 0));
+        const Vector_<XvaTrade_> candidate{BuildSwap("CAND", "NS_0", today, 0, 5, 2.5e6, kAtm + 0.001, true)};
+        const auto build = [&]() { return BuildGsrNettingSetSnapshot(model, base, cfg); };
+        const auto snap = build();
+        const auto restore = [&](BinaryPrecisionMode_ mode) {
+            return DeserializeNettingSetSnapshot(SerializeNettingSetSnapshot(snap, mode), snap.model_, cfg, true);
+        };
+        const auto lossless = restore(BinaryPrecisionMode_::Float64Lossless);
+        const auto compact = restore(BinaryPrecisionMode_::Float32Compact);
+        const auto reuse = [&]() { return EvaluateFastIncrementalFromSnapshot(snap, candidate); };
+        const auto replay64 = [&]() { return EvaluateFastIncrementalFromSnapshot(lossless, candidate); };
+        const auto replay32 = [&]() { return EvaluateFastIncrementalFromSnapshot(compact, candidate); };
+        const auto full = [&]() { return EvaluateIncrementalGsrPortfolioXva(model, base, candidate, cfg); };
+        const auto reference = full();
+        const auto fast = reuse();
+        const auto dates = cfg.clockGrid_.observationDates_.size();
+        CheckIncremental(fast, reference, dates);
+        CheckIncremental(replay64(), fast, dates);
+        CheckCompact(replay32(), fast);
+        Measure("Snapshot build 20 swaps 3 CSAs 4096 paths", build);
+        Measure("Incremental reuse", reuse);
+        Measure("Incremental replay Float64", replay64);
+        Measure("Incremental replay Float32", replay32);
+        Measure("Incremental full", full);
+    }
+
+    void CheckConvergence(const RecursiveXvaResult_& result, const RecursiveXvaConfig_& cfg) {
+        REQUIRE(result.converged_ && result.finalResidual_ <= cfg.convergenceTolerance_, "Recursive xVA did not converge");
+    }
+
+    void CheckSaCvaCapital(const SaCvaResult_& capital) {
+        REQUIRE(capital.irCapital_ > 0.0 && capital.creditCapital_ > 0.0 &&
+                    std::abs(capital.totalCapital_ - (capital.irCapital_ + capital.creditCapital_)) <= 1e-12 &&
+                    std::abs(capital.totalCapital_ - (capital.deltaCapital_ + capital.vegaCapital_)) <= 1e-12,
+                "SA-CVA capital mismatch");
+    }
+
+    void CapitalBenchmarks(const Date_& today, double kAtm, XvaEvaluationConfig_ cfg) {
+        const auto model = BuildBenchGsr(today, 6, 6);
+        const Vector_<XvaTrade_> trades{BuildSwap("SW4Y", "NS1", today, 0, 4, 1e7, kAtm - 0.005, true)};
+        Vector_<Date_> dates;
+        for (int i = 0; i <= 16; ++i)
+            dates.push_back(today.AddDays(i * 365 / 4));
+        cfg.clockGrid_ = ExposureClockGrid_::Uniform(today, dates);
+        cfg.simulation_ = {512, 512, 0, "mrg32", 20270108};
+        const auto base = EvaluateGsrPortfolioXva(model, trades, cfg);
+        const auto market = EvaluateGsrPortfolioXvaMarketRisk(model, trades, cfg);
+        const auto credit = ComputeCreditCurveRisk(base, cfg);
+        Vector_<SaCvaSensitivity_> sensitivities;
+        for (double delta : market.cvaSensitivities_)
+            sensitivities.push_back({"IR", "EUR", delta});
+        for (double delta : credit.cvaCounterpartyHazardDelta_)
+            sensitivities.push_back({"CounterpartyCredit", "CP1", delta});
+        const auto inputs = BuildSaCcrInputsFromXvaTrades(trades, today, "EUR");
+        RecursiveXvaConfig_ rec;
+        rec.borrowingSpread_ = SpreadCurve_::Flat(today, 0.015);
+        rec.lendingSpread_ = SpreadCurve_::Flat(today, 0.005);
+        const auto saCcr = [&]() { return ComputeSaCcrEad(inputs); };
+        const auto saCva = [&]() { return ComputeSaCvaCapital(sensitivities); };
+        const auto recursive = [&]() { return EvaluateRegulatoryKvaAndRecursiveXva(base, cfg, rec, inputs); };
+        const auto exposure = saCcr();
+        REQUIRE(exposure.ead_ > 0.0 && std::abs(exposure.ead_ - 1.4 * (exposure.replacementCost_ + exposure.pfe_)) <= 1e-10, "SA-CCR EAD mismatch");
+        CheckSaCvaCapital(saCva());
+        const auto coupled = recursive();
+        CheckConvergence(coupled, rec);
+        REQUIRE(coupled.t0RegulatoryCapital_ > 0.0 && coupled.kva_ < 0.0 && coupled.fundingCapitalRelief_ > 0.0, "Invalid recursive capital");
+        std::cout << "SA-CVA market_jit=" << market.aadDiagnostics_.usedCompiledJit_
+                  << " credit_jit=" << credit.aadDiagnostics_.usedCompiledJit_ << " recursive_residual=" << coupled.finalResidual_ << '\n';
+        Measure("SA-CCR EAD", saCcr, 100);
+        Measure("SA-CVA capital from prepared sensitivities", saCva, 100);
+        Measure("Recursive IMM + BA-CVA", recursive, 10);
+    }
+
     void RunLargeBookBenchmark(const Date_& today, double kAtm) {
         const auto mdlBig = BuildBenchGsr(today, 6, 20);
         Vector_<Date_> obs100;
@@ -141,6 +250,7 @@ namespace {
             msSer64 = TimeMs([&]() { bytes64 = SerializeNettingSetSnapshot(snap, BinaryPrecisionMode_::Float64Lossless, &st64); });
             NettingSetSnapshot_ load64;
             msDeser64 = TimeMs([&]() { load64 = DeserializeNettingSetSnapshot(bytes64, bigMdlH, cfg, true); });
+            CheckIncremental(EvaluateFastIncrementalFromSnapshot(load64, {candSwap}), fastInc, obs100.size());
         }
         IncrementalXvaResult_ inc32;
         {
@@ -149,6 +259,7 @@ namespace {
             NettingSetSnapshot_ load32;
             msDeser32 = TimeMs([&]() { load32 = DeserializeNettingSetSnapshot(bytes32, bigMdlH, cfg, true); });
             inc32 = EvaluateFastIncrementalFromSnapshot(load32, {candSwap});
+            CheckCompact(inc32, fastInc);
         }
         std::cout << "XVA_BENCH_PHASE8_SERIALIZATION ser64_ms=" << msSer64 << " deser64_ms=" << msDeser64
                   << " mb64=" << (static_cast<double>(st64.serializedBytes_) / (1024.0 * 1024.0))
@@ -368,7 +479,7 @@ namespace {
         DynamicSimmMvaRiskResult_ mvaRisk;
         const double msSimmJit = TimeMs([&]() { mvaRisk = ComputeDynamicSimmMvaRisk(mvaRes, cfg, simmCfg); });
 
-        // 8B: Basel III SA-CCR + IMM + BA-CVA + SA-CVA + Coupled Recursive FVA/KVA/MVA Solver
+        // 8B: SA-CCR and coupled IMM + BA-CVA.
         Vector_<XvaTrade_> dirSwaps(swaps.begin(), swaps.begin() + 7);
         const auto saInputs = BuildSaCcrInputsFromXvaTrades(dirSwaps, today, "EUR");
         RecursiveXvaConfig_ recCfg;
@@ -381,6 +492,7 @@ namespace {
             saRes = ComputeSaCcrEad(saInputs);
             recRes = EvaluateRegulatoryKvaAndRecursiveXva(baseRes, cfg, recCfg, saInputs);
         });
+        CheckConvergence(recRes, recCfg);
 
         // 8C: Advanced Collateral (CTD Basket + Non-Cash/FX Haircuts + Segregated IM + Dispute Lag) on 16,384p
         auto cubeCfg = cfg;
@@ -409,7 +521,11 @@ namespace {
     }
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc > 2 || (argc == 2 && std::string(argv[1]) != "--focused")) {
+        std::cerr << "Usage: xva_perf [--focused]\n";
+        return 1;
+    }
     RegisterAll_::Init();
     const Date_ today(2026, 1, 5);
     const double kAtm = std::expm1(0.02);
@@ -428,6 +544,12 @@ int main() {
     cfg.counterpartyCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.03), 0.4};
     cfg.ownCredit_ = CreditPartyInput_{SurvivalCurve_::Flat(today, 0.02), 0.4};
 
+    if (argc == 2) {
+        Bench::PrintHeader();
+        SnapshotBenchmarks(today, kAtm, cfg);
+        CapitalBenchmarks(today, kAtm, cfg);
+        return 0;
+    }
     const auto mdl15 = BuildBenchGsr(today, 5, 15);
     // Warm up thread pool and shared forward JIT math kernels outside timed regions.
     {

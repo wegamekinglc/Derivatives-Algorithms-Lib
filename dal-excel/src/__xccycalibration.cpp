@@ -392,28 +392,6 @@ namespace Dal {
             }
         }
 
-        Matrix_<Cell_> AsCellMatrix(const Matrix_<>& source) {
-            Matrix_<Cell_> result(source.Rows(), source.Cols());
-            for (int row = 0; row < source.Rows(); ++row)
-                for (int col = 0; col < source.Cols(); ++col)
-                    result(row, col) = Cell_(source(row, col));
-            return result;
-        }
-
-        Matrix_<Cell_> StringsAsCells(const Vector_<String_>& source) {
-            Matrix_<Cell_> result(source.size(), 1);
-            for (int row = 0; row < source.size(); ++row)
-                result(row, 0) = Cell_(source[row]);
-            return result;
-        }
-
-        Matrix_<Cell_> DatesAsCells(const Vector_<Date_>& source) {
-            Matrix_<Cell_> result(source.size(), 1);
-            for (int row = 0; row < source.size(); ++row)
-                result(row, 0) = Cell_(source[row]);
-            return result;
-        }
-
         Matrix_<Cell_> FxForwardsAsCells(const CrossCurrencyFxForwardCurve_& forwards) {
             REQUIRE(forwards.dates_.size() == forwards.forwards_.size(), "Joint XCCY FX-forward dates and values have inconsistent lengths");
             Matrix_<Cell_> result(forwards.dates_.size(), 2);
@@ -487,9 +465,9 @@ namespace Dal {
             {"rmsResidual", [](const CrossCurrencyCalibrationResult_&,
                                const CrossCurrencyCalibrationDiagnostics_& diag) { return Matrix_<Cell_>(1, 1, Cell_(diag.rmsResidual_)); }},
             {"instrumentNames", [](const CrossCurrencyCalibrationResult_&,
-                                   const CrossCurrencyCalibrationDiagnostics_& diag) { return StringsAsCells(diag.instrumentNames_); }},
+                                   const CrossCurrencyCalibrationDiagnostics_& diag) { return AsCellColumn(diag.instrumentNames_); }},
             {"parameterKnotDates", [](const CrossCurrencyCalibrationResult_&,
-                                      const CrossCurrencyCalibrationDiagnostics_& diag) { return DatesAsCells(diag.parameterKnotDates_); }},
+                                      const CrossCurrencyCalibrationDiagnostics_& diag) { return AsCellColumn(diag.parameterKnotDates_); }},
             {"jacobian", [](const CrossCurrencyCalibrationResult_& result,
                             const CrossCurrencyCalibrationDiagnostics_&) { return AsCellMatrix(XccyResultJacobian(result)); }},
             {"effJacobianInverse", [](const CrossCurrencyCalibrationResult_& result,

@@ -73,10 +73,13 @@ TEST(DateTimeTest, TestDateTimeWithHMS) {
 }
 
 TEST(DateTimeTest, TestDateTestWithMSEC) {
-    long long msec = 1514808915000;
-    DateTime_ src(msec);
-    DateTime_ exp(Date_(2018, 1, 1), 12, 15, 15);
-    ASSERT_EQ(MSec(src), MSec(exp));
+    constexpr long long msec = 1514808915000LL;
+    const DateTime_ src(msec);
+    ASSERT_EQ(src, DateTime_(Date_(2018, 1, 1), 12, 15, 15));
+    ASSERT_EQ(MSec(src), msec);
+    // The binary64 day fraction for 31 ms scales back to just below 31.
+    ASSERT_EQ(MSec(DateTime_(31LL)), 30LL);
+    ASSERT_EQ(MSec(DateTime_(32LL)), 32LL);
 }
 
 TEST(DateTimeTest, TestDateTimeSub) {

@@ -291,7 +291,23 @@ and 200-swap snapshot incremental throughput:
 cmake --preset=Release-linux -S . -B build/Release-linux -DDAL_CPP_BUILD_BENCHMARKS=ON
 cmake --build build/Release-linux --target xva_perf
 ./build/Release-linux/dal-cpp/benchmarks/xva_perf/xva_perf
+./build/Release-linux/dal-cpp/benchmarks/xva_perf/xva_perf --focused
 ```
+
+The focused mode compares snapshot construction, reuse, replay after
+Float64 and Float32 decoding, and full incremental valuation for 20 swaps
+and one candidate across three CSAs, 21 dates and 4,096 paths. Serialization
+and decoding are outside the replay timers. Separate capital rows measure
+SA-CCR, SA-CVA with precomputed market and credit sensitivities, and the
+recursive IMM plus BA-CVA solver. The output identifies the JIT use of each
+sensitivity calculation. Exposure, capital and convergence checks run before
+the corresponding timings.
+
+The focused SA-CVA benchmark uses a synthetic Delta mapping. It treats all
+GSR market sensitivities of CVA, including those to `g` and `H`, as EUR
+interest rate Delta. It assigns counterparty hazard rate sensitivities to
+credit Delta for `CP1`. All Vega inputs are zero, so the timings and capital
+decomposition checks do not cover nonzero Vega.
 
 Unit and integration coverage lives in:
 
