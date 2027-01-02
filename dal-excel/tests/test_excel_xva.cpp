@@ -87,6 +87,26 @@ TEST(ExcelXvaTest, TestPortfolioSnapshotIncrementalMarketRiskSecondOrderAndAlloc
     XVA_Allocation_Get(allocRes, "baselineCollateralCva", &baseColl);
     ASSERT_EQ(allocVals.Rows(), 2);
     ASSERT_NEAR(Cell::ToDouble(allocVals(0, 0)) + Cell::ToDouble(allocVals(1, 0)) + Cell::ToDouble(baseColl(0, 0)), totalCva, 1e-8);
+
+    Matrix_<Cell_> cirParams(2, 2);
+    cirParams(0, 0) = Cell_("rhoMkt0");
+    cirParams(0, 1) = Cell_(0.5);
+    cirParams(1, 0) = Cell_("xi");
+    cirParams(1, 1) = Cell_(0.08);
+    Handle_<StorableXvaPortfolioResult_> cirRes;
+    XVA_EvaluateCirWwrPortfolio(model, bothTrades, obsDates, cirParams, settings, &cirRes);
+    Matrix_<Cell_> cirCva;
+    XVA_Result_Get(cirRes, "totalCva", &cirCva);
+    ASSERT_TRUE(std::isfinite(Cell::ToDouble(cirCva(0, 0))));
+
+    Matrix_<Cell_> corrTbl, replTbl;
+    XVA_EvaluateCorrelatedBilateral(model, bothTrades, obsDates, 0.4, "", settings, &corrTbl);
+    ASSERT_EQ(corrTbl.Rows(), 5);
+    ASSERT_LT(Cell::ToDouble(corrTbl(0, 1)), 0.0);
+
+    XVA_EvaluateReplacementCloseout(model, bothTrades, obsDates, "", settings, &replTbl);
+    ASSERT_EQ(replTbl.Rows(), 6);
+    ASSERT_TRUE(std::isfinite(Cell::ToDouble(replTbl(2, 1))));
 }
 
 TEST(ExcelXvaTest, TestGsrSlvEnhancedPricing) {
@@ -118,4 +138,56 @@ TEST(ExcelXvaTest, TestGsrSlvEnhancedPricing) {
     GSRSLVEnhanced_PriceOptions(model, optList, settings, &priced);
     ASSERT_EQ(priced.Rows(), 1);
     ASSERT_GT(Cell::ToDouble(priced(0, 0)), 0.0);
+}
+
+TEST(ExcelXvaTest, Phase8SimmCapitalAndAdvancedCollateralWorksheets) {
+    const Date_ today(2026, 1, 5);
+    const Date_ y1 = today.AddDays(365);
+    const Date_ y2 = today.AddDays(730);
+    const Date_ y3 = today.AddDays(1095);
+    const auto curve =
+        NewGSRCurveData("eur_p8", today, "EUR", {today, y1, y2, y3}, {0.0, -0.02, -0.04, -0.06}, {}, Matrix_<>(0, 0));
+    MultiFactorGSRVolSettings_ vol;
+    vol.factorNames_ = {"f1"};
+    vol.gKnotDates_ = vol.hKnotDates_ = {today};
+    vol.gValues_ = Matrix_<>(1, 1, 0.01);
+    vol.hValues_ = vol.correlations_ = Matrix_<>(1, 1, 1.0);
+    const Handle_<ModelData_> model = NewMultiFactorGSRModelData("gsr1f_p8", curve, NewMultiFactorGSRVolData("vol_p8", vol));
+
+    Handle_<StorableXvaTrade_> swap;
+    XVA_SwapTrade_New("SW1", "NS1", today, 3, 365, 5.0e6, std::expm1(0.02) - 0.003, true, &swap);
+    const Vector_<Handle_<Storable_>> trades{Handle_<Storable_>(swap)};
+    const Vector_<Date_> obs{today, y1, y2, y3};
+
+    Matrix_<Cell_> settings(4, 2);
+    settings(0, 0) = Cell_("paths");
+    settings(0, 1) = Cell_(256.0);
+    settings(1, 0) = Cell_("seed");
+    settings(1, 1) = Cell_(88.0);
+    settings(2, 0) = Cell_("cptyHazard");
+    settings(2, 1) = Cell_(0.03);
+    settings(3, 0) = Cell_("ownHazard");
+    settings(3, 1) = Cell_(0.02);
+
+    Matrix_<Cell_> simmOut, capOut, collOut;
+    XVA_DynamicSimmMva(model, trades, obs, Matrix_<Cell_>(), settings, &simmOut);
+    ASSERT_EQ(simmOut.Rows(), 6);
+    ASSERT_LT(Cell::ToDouble(simmOut(0, 1)), 0.0);
+    ASSERT_GT(Cell::ToDouble(simmOut(1, 1)), 0.0);
+
+    XVA_SaCcrAndRegulatoryCapital(model, trades, obs, Matrix_<Cell_>(), settings, &capOut);
+    ASSERT_EQ(capOut.Rows(), 8);
+    ASSERT_GT(Cell::ToDouble(capOut(0, 1)), 0.0);
+    ASSERT_DOUBLE_EQ(Cell::ToDouble(capOut(7, 1)), 1.0);
+
+    Matrix_<Cell_> collCfg(3, 2);
+    collCfg(0, 0) = Cell_("assetHaircut");
+    collCfg(0, 1) = Cell_(0.08);
+    collCfg(1, 0) = Cell_("receivedIm");
+    collCfg(1, 1) = Cell_(50000.0);
+    collCfg(2, 0) = Cell_("disputeLagDays");
+    collCfg(2, 1) = Cell_(30.0);
+    XVA_AdvancedCollateral(model, trades, obs, collCfg, settings, &collOut);
+    ASSERT_EQ(collOut.Rows(), 9);
+    ASSERT_GT(Cell::ToDouble(collOut(5, 1)), 0.0);
 }

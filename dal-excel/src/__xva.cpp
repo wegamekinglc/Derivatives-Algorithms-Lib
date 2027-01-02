@@ -218,6 +218,128 @@ settings is cell[][]
 result is cell[][]
     One row per option: price, standard error
 -IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public XVA_EvaluateCirWwrPortfolio
+    Evaluate portfolio xVA under stochastic CIR++ wrong-way-risk credit dynamics
+&inputs
+model is handle ModelData
+    Single- or multi-factor GSR model
+trades is handle[]
+    XVA trade handles
+observationDates is date[]
+    Observation grid dates starting on valuation date
+&optional
+cirSettings is cell[][]
+    Key/value rows: y0, kappa, theta, xi, rhoMkt0, recovery, maxStepYears, calibrateEmpirical
+settings is cell[][]
+    Key/value xVA configuration rows
+&outputs
+result is handle StorableXvaPortfolioResult
+    Portfolio xVA result handle
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public XVA_EvaluateCorrelatedBilateral
+    Evaluate Marshall-Olkin correlated common-shock bilateral CVA and DVA
+&inputs
+model is handle ModelData
+    Single- or multi-factor GSR model
+trades is handle[]
+    XVA trade handles
+observationDates is date[]
+    Observation grid dates
+commonShockFraction is number
+    Common-shock coupling fraction in [0, 1]
+&optional
+convention is string
+    Simultaneous default rule: Proportional (default when omitted), CounterpartyFirst, OwnFirst, or NoCloseoutLoss
+settings is cell[][]
+    Key/value xVA configuration rows
+&outputs
+result is cell[][]
+    Key/value summary table: cva, dva, totalBilateralImpact, simultaneousCvaComponent, simultaneousDvaComponent
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public XVA_EvaluateReplacementCloseout
+    Evaluate ISDA 2009 replacement-cost closeout CVA and DVA
+&inputs
+model is handle ModelData
+    Single- or multi-factor GSR model
+trades is handle[]
+    XVA trade handles
+observationDates is date[]
+    Observation grid dates
+&optional
+mode is string
+    Closeout mode: ReplacementCloseout (default when omitted) or RiskFreeCloseout
+settings is cell[][]
+    Key/value xVA configuration rows
+&outputs
+result is cell[][]
+    Key/value summary table: riskFreeCva, riskFreeDva, replacementCva, replacementDva, cvaCloseoutAdjustment, dvaCloseoutAdjustment
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public XVA_DynamicSimmMva
+    Evaluate pathwise dynamic ISDA SIMM v2.6 initial margin and MVA
+&inputs
+model is handle ModelData
+    Single- or multi-factor GSR model
+trades is handle[]
+    XVA trade handles
+observationDates is date[]
+    Observation grid dates
+&optional
+simmSettings is cell[][]
+    Key/value rows: mode, imFundingSpread, imThreshold, riskWeightScale, bilateralIm
+settings is cell[][]
+    Key/value xVA configuration rows
+&outputs
+result is cell[][]
+    Key/value summary table: mva, t0Im, peakExpectedIm, peakQuantileIm, mvaRiskScaleSens, usedCompiledJit
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public XVA_SaCcrAndRegulatoryCapital
+    Evaluate Basel III SA-CCR, IMM, BA-CVA, KVA, and coupled recursive FVA/KVA/MVA
+&inputs
+model is handle ModelData
+    Single- or multi-factor GSR model
+trades is handle[]
+    XVA trade handles
+observationDates is date[]
+    Observation grid dates
+&optional
+capitalSettings is cell[][]
+    Key/value rows: capitalMode, pd, lgd, baCvaRiskWeight, hurdleRate, borrowingSpread, lendingSpread, capitalFundingOffset
+settings is cell[][]
+    Key/value xVA configuration rows
+&outputs
+result is cell[][]
+    Key/value summary table: saCcrEad, immCcrCapital, baCvaReduced, uncoupledFva, coupledFva, kva, fundingCapitalRelief, converged
+-IF-------------------------------------------------------------------------*/
+
+/*IF--------------------------------------------------------------------------
+public XVA_AdvancedCollateral
+    Evaluate multi-currency CTD, haircuts, segregated IM, and dispute-lag collateralized xVA
+&inputs
+model is handle ModelData
+    Single- or multi-factor GSR model
+trades is handle[]
+    XVA trade handles
+observationDates is date[]
+    Observation grid dates
+&optional
+collateralSettings is cell[][]
+    Key/value rows: nettingSetId, threshold, mta, mporDays, assetHaircut, fxHaircut, carrySpread, receivedIm, postedIm, disputeLagDays
+settings is cell[][]
+    Key/value xVA configuration rows
+&outputs
+result is cell[][]
+    Key/value summary table: cva, dva, fva, colva, mva, cvaImBenefit, cvaHaircutCost, cvaDisputeCost, disputeEventCount
+-IF-------------------------------------------------------------------------*/
 // clang-format on
 
 namespace Dal {
@@ -654,17 +776,318 @@ namespace Dal {
         }
     }
 
+    namespace {
+        bool ApplyCirCoreParam(const String_& k, const Cell_& v, CirPlusPlusCreditSpec_* sp) {
+            if (k == "y0")
+                sp->y0_ = Cell::ToDouble(v);
+            else if (k == "kappa")
+                sp->kappa_ = Cell::ToDouble(v);
+            else if (k == "theta")
+                sp->theta_ = Cell::ToDouble(v);
+            else if (k == "xi")
+                sp->xi_ = Cell::ToDouble(v);
+            else
+                return false;
+            return true;
+        }
+
+        void ApplyCirWwrSetting(const String_& k, const Cell_& v, CirPlusPlusCreditSpec_* sp) {
+            if (ApplyCirCoreParam(k, v, sp))
+                return;
+            if (k == "rhoMkt0")
+                sp->marketCorrelations_ = {Cell::ToDouble(v)};
+            else if (k == "recovery")
+                sp->recoveryRate_ = Cell::ToDouble(v);
+            else if (k == "maxStepYears")
+                sp->maxStepYears_ = Cell::ToDouble(v);
+            else if (k == "calibrateEmpirical")
+                sp->calibrateEmpiricalSurvival_ = Cell::ToBool(v);
+            else
+                THROW("InvalidXvaCirWwrWorksheet: unknown setting '" + k + "'");
+        }
+
+        SimultaneousDefaultConvention_ ParseSimultaneousConv(const String_& convention) {
+            if (convention.empty() || String::Equivalent(convention, "Proportional"))
+                return SimultaneousDefaultConvention_::Proportional;
+            if (String::Equivalent(convention, "CounterpartyFirst"))
+                return SimultaneousDefaultConvention_::CounterpartyFirst;
+            if (String::Equivalent(convention, "OwnFirst"))
+                return SimultaneousDefaultConvention_::OwnFirst;
+            if (String::Equivalent(convention, "NoCloseoutLoss"))
+                return SimultaneousDefaultConvention_::NoCloseoutLoss;
+            THROW("InvalidXvaWorksheet: unknown simultaneous default convention '" + convention + "'");
+        }
+
+        Matrix_<Cell_> MakeKeyValueTable(const Vector_<std::pair<String_, double>>& rows) {
+            Matrix_<Cell_> out(static_cast<int>(rows.size()), 2);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                out(static_cast<int>(i), 0) = Cell_(rows[i].first);
+                out(static_cast<int>(i), 1) = Cell_(rows[i].second);
+            }
+            return out;
+        }
+    } // namespace
+
+    void XVA_EvaluateCirWwrPortfolio(const Handle_<ModelData_>& model,
+                                     const Vector_<Handle_<Storable_>>& trades,
+                                     const Vector_<Date_>& observationDates,
+                                     const Matrix_<Cell_>& cirSettings,
+                                     const Matrix_<Cell_>& settings,
+                                     Handle_<StorableXvaPortfolioResult_>* result) {
+        const auto cfg = BuildXvaConfigFromCells(observationDates, settings);
+        REQUIRE(cfg.counterpartyCredit_.has_value(), "InvalidXvaCirWwrWorksheet: counterparty credit must be enabled");
+        CirPlusPlusCreditSpec_ spec;
+        spec.targetSurvival_ = cfg.counterpartyCredit_->survivalCurve_;
+        spec.recoveryRate_ = cfg.counterpartyCredit_->recoveryRate_;
+        for (const auto& [k, v] : ParseXvaDict(cirSettings))
+            ApplyCirWwrSetting(k, v, &spec);
+        *result = Handle_<StorableXvaPortfolioResult_>(
+            new StorableXvaPortfolioResult_("XvaPortfolioResult", EvaluateGsrPortfolioCirWwrXva(model, Values<XvaTrade_>(trades), cfg, spec, std::nullopt)));
+    }
+
+    void XVA_EvaluateCorrelatedBilateral(const Handle_<ModelData_>& model,
+                                         const Vector_<Handle_<Storable_>>& trades,
+                                         const Vector_<Date_>& observationDates,
+                                         double commonShockFraction,
+                                         const String_& convention,
+                                         const Matrix_<Cell_>& settings,
+                                         Matrix_<Cell_>* result) {
+        auto cfg = BuildXvaConfigFromCells(observationDates, settings);
+        cfg.defaultWeightMode_ = DefaultWeightMode_::Value_::BilateralFirstToDefault;
+        const auto base = EvaluateGsrPortfolioXva(model, Values<XvaTrade_>(trades), cfg);
+        const CorrelatedBilateralDefaultSpec_ spec{0.0, commonShockFraction, ParseSimultaneousConv(convention)};
+        const auto corr = EvaluateCorrelatedBilateralXva(base, cfg, spec);
+        *result = MakeKeyValueTable({{"cva", corr.cva_},
+                                     {"dva", corr.dva_},
+                                     {"totalBilateralImpact", corr.totalBilateralImpact_},
+                                     {"simultaneousCvaComponent", corr.simultaneousCvaComponent_},
+                                     {"simultaneousDvaComponent", corr.simultaneousDvaComponent_}});
+    }
+
+    void XVA_EvaluateReplacementCloseout(const Handle_<ModelData_>& model,
+                                         const Vector_<Handle_<Storable_>>& trades,
+                                         const Vector_<Date_>& observationDates,
+                                         const String_& mode,
+                                         const Matrix_<Cell_>& settings,
+                                         Matrix_<Cell_>* result) {
+        auto cfg = BuildXvaConfigFromCells(observationDates, settings);
+        cfg.cubeRetention_ = CubeRetentionPolicy_::Value_::NettingSetOnly;
+        const auto base = EvaluateGsrPortfolioXva(model, Values<XvaTrade_>(trades), cfg);
+        const bool isRiskFree = !mode.empty() && String::Equivalent(mode, "RiskFreeCloseout");
+        REQUIRE(isRiskFree || mode.empty() || String::Equivalent(mode, "ReplacementCloseout"),
+                "InvalidXvaWorksheet: unknown closeout mode '" + mode + "'");
+        const auto repl = EvaluateReplacementCloseoutXva(
+            base, cfg, isRiskFree ? CloseoutValuationMode_::RiskFreeCloseout : CloseoutValuationMode_::ReplacementCloseout);
+        *result = MakeKeyValueTable({{"riskFreeCva", repl.riskFreeCva_},
+                                     {"riskFreeDva", repl.riskFreeDva_},
+                                     {"replacementCva", repl.replacementCva_},
+                                     {"replacementDva", repl.replacementDva_},
+                                     {"cvaCloseoutAdjustment", repl.cvaCloseoutAdjustment_},
+                                     {"dvaCloseoutAdjustment", repl.dvaCloseoutAdjustment_}});
+    }
+
+    namespace {
+        void ApplySimmSettingRow(const String_& k, const Cell_& v, const Date_& today, DynamicSimmMvaConfig_* cfg) {
+            if (k == "mode")
+                cfg->mode_ = String::Equivalent(Cell::ToString(v), "AmcRegressionForwardDelta")
+                                 ? DynamicSimmMode_::AmcRegressionForwardDelta
+                                 : DynamicSimmMode_::AnalyticForwardDelta;
+            else if (k == "imFundingSpread")
+                cfg->imFundingSpread_ = SpreadCurve_::Flat(today, Cell::ToDouble(v));
+            else if (k == "imThreshold")
+                cfg->imThreshold_ = Cell::ToDouble(v);
+            else if (k == "riskWeightScale")
+                cfg->simmParams_.riskWeightScale_ = Cell::ToDouble(v);
+            else if (k == "bilateralIm")
+                cfg->bilateralIm_ = Cell::ToBool(v);
+            else
+                THROW("InvalidXvaSimmWorksheet: unknown setting '" + k + "'");
+        }
+
+        RegulatoryCapitalMode_ ParseCapitalModeCell(const String_& s) {
+            if (String::Equivalent(s, "SaCcrIrb"))
+                return RegulatoryCapitalMode_::SaCcrIrb;
+            if (String::Equivalent(s, "ImmIrb"))
+                return RegulatoryCapitalMode_::ImmIrb;
+            if (String::Equivalent(s, "BaCva"))
+                return RegulatoryCapitalMode_::BaCva;
+            if (String::Equivalent(s, "SaCva"))
+                return RegulatoryCapitalMode_::SaCva;
+            return RegulatoryCapitalMode_::CombinedImmPlusBaCva;
+        }
+
+        bool ApplyCapitalCoreRow(const String_& k, const Cell_& v, RecursiveXvaConfig_* cfg) {
+            if (k == "capitalMode")
+                cfg->capitalMode_ = ParseCapitalModeCell(Cell::ToString(v));
+            else if (k == "pd")
+                cfg->immConfig_.pd_ = Cell::ToDouble(v);
+            else if (k == "lgd")
+                cfg->immConfig_.lgd_ = Cell::ToDouble(v);
+            else if (k == "baCvaRiskWeight")
+                cfg->baCvaRiskWeight_ = Cell::ToDouble(v);
+            else
+                return false;
+            return true;
+        }
+
+        void ApplyCapitalSettingRow(const String_& k, const Cell_& v, const Date_& today, RecursiveXvaConfig_* cfg) {
+            if (ApplyCapitalCoreRow(k, v, cfg))
+                return;
+            if (k == "hurdleRate")
+                cfg->capitalHurdleRate_ = Cell::ToDouble(v);
+            else if (k == "borrowingSpread")
+                cfg->borrowingSpread_ = SpreadCurve_::Flat(today, Cell::ToDouble(v));
+            else if (k == "lendingSpread")
+                cfg->lendingSpread_ = SpreadCurve_::Flat(today, Cell::ToDouble(v));
+            else if (k == "capitalFundingOffset")
+                cfg->capitalFundingOffsetFraction_ = Cell::ToDouble(v);
+            else
+                THROW("InvalidXvaCapitalWorksheet: unknown setting '" + k + "'");
+        }
+
+        struct AdvCollParams_ {
+            String_ nsId_ = "NS1";
+            double threshold_ = 0.0, mta_ = 0.0, assetHc_ = 0.0, fxHc_ = 0.0, carry_ = 0.0;
+            double recIm_ = 0.0, postIm_ = 0.0;
+            int mporDays_ = 0, dispLag_ = 0;
+        };
+
+        bool ApplyAdvCollVmRow(const String_& k, const Cell_& v, AdvCollParams_* p) {
+            if (k == "nettingSetId")
+                p->nsId_ = Cell::ToString(v);
+            else if (k == "threshold")
+                p->threshold_ = Cell::ToDouble(v);
+            else if (k == "mta")
+                p->mta_ = Cell::ToDouble(v);
+            else if (k == "mporDays")
+                p->mporDays_ = Cell::ToInt(v);
+            else if (k == "assetHaircut")
+                p->assetHc_ = Cell::ToDouble(v);
+            else
+                return false;
+            return true;
+        }
+
+        void ApplyAdvCollRow(const String_& k, const Cell_& v, AdvCollParams_* p) {
+            if (ApplyAdvCollVmRow(k, v, p))
+                return;
+            if (k == "fxHaircut")
+                p->fxHc_ = Cell::ToDouble(v);
+            else if (k == "carrySpread")
+                p->carry_ = Cell::ToDouble(v);
+            else if (k == "receivedIm")
+                p->recIm_ = Cell::ToDouble(v);
+            else if (k == "postedIm")
+                p->postIm_ = Cell::ToDouble(v);
+            else if (k == "disputeLagDays")
+                p->dispLag_ = Cell::ToInt(v);
+            else
+                THROW("InvalidXvaAdvancedCollateralWorksheet: unknown setting '" + k + "'");
+        }
+    } // namespace
+
+    void XVA_DynamicSimmMva(const Handle_<ModelData_>& model,
+                            const Vector_<Handle_<Storable_>>& trades,
+                            const Vector_<Date_>& observationDates,
+                            const Matrix_<Cell_>& simmSettings,
+                            const Matrix_<Cell_>& settings,
+                            Matrix_<Cell_>* result) {
+        const auto cfg = BuildXvaConfigFromCells(observationDates, settings);
+        DynamicSimmMvaConfig_ simmCfg;
+        for (const auto& [k, v] : ParseXvaDict(simmSettings))
+            ApplySimmSettingRow(k, v, cfg.clockGrid_.valuationDate_, &simmCfg);
+        const auto mva = EvaluateDynamicSimmMva(model, Values<XvaTrade_>(trades), cfg, simmCfg);
+        const auto risk = ComputeDynamicSimmMvaRisk(mva, cfg, simmCfg);
+        const double rwSens = risk.mvaSensitivities_.empty() ? 0.0 : risk.mvaSensitivities_.back();
+        *result = MakeKeyValueTable({{"mva", mva.mva_},
+                                     {"t0Im", mva.t0Im_},
+                                     {"peakExpectedIm", mva.peakExpectedIm_},
+                                     {"peakQuantileIm", mva.peakQuantileIm_},
+                                     {"mvaRiskScaleSens", rwSens},
+                                     {"usedCompiledJit", risk.aadDiagnostics_.usedCompiledJit_ ? 1.0 : 0.0}});
+    }
+
+    void XVA_SaCcrAndRegulatoryCapital(const Handle_<ModelData_>& model,
+                                       const Vector_<Handle_<Storable_>>& trades,
+                                       const Vector_<Date_>& observationDates,
+                                       const Matrix_<Cell_>& capitalSettings,
+                                       const Matrix_<Cell_>& settings,
+                                       Matrix_<Cell_>* result) {
+        const auto cfg = BuildXvaConfigFromCells(observationDates, settings);
+        const auto trVals = Values<XvaTrade_>(trades);
+        const auto baseXva = EvaluateGsrPortfolioXva(model, trVals, cfg);
+        RecursiveXvaConfig_ recCfg;
+        for (const auto& [k, v] : ParseXvaDict(capitalSettings))
+            ApplyCapitalSettingRow(k, v, cfg.clockGrid_.valuationDate_, &recCfg);
+        const auto saInputs = BuildSaCcrInputsFromXvaTrades(trVals, cfg.clockGrid_.valuationDate_, "EUR");
+        const auto saRes = ComputeSaCcrEad(saInputs);
+        const auto immRes = ComputeImmCcrCapital(baseXva.observationDates_, baseXva.portfolioEe_, recCfg.immConfig_);
+        BaCvaCounterpartyInput_ cp{"CP", recCfg.baCvaRiskWeight_, immRes.ead_, immRes.effectiveMaturity_, 0.0, 5.0, 1.0};
+        const auto baRes = ComputeBaCvaCapital({cp});
+        const auto recRes = EvaluateRegulatoryKvaAndRecursiveXva(baseXva, cfg, recCfg, saInputs);
+        *result = MakeKeyValueTable({{"saCcrEad", saRes.ead_},
+                                     {"immCcrCapital", immRes.ccrCapital_},
+                                     {"baCvaReduced", baRes.kReduced_},
+                                     {"uncoupledFva", recRes.uncoupledFva_},
+                                     {"coupledFva", recRes.coupledFva_},
+                                     {"kva", recRes.kva_},
+                                     {"fundingCapitalRelief", recRes.fundingCapitalRelief_},
+                                     {"converged", recRes.converged_ ? 1.0 : 0.0}});
+    }
+
+    void XVA_AdvancedCollateral(const Handle_<ModelData_>& model,
+                                const Vector_<Handle_<Storable_>>& trades,
+                                const Vector_<Date_>& observationDates,
+                                const Matrix_<Cell_>& collateralSettings,
+                                const Matrix_<Cell_>& settings,
+                                Matrix_<Cell_>* result) {
+        auto cfg = BuildXvaConfigFromCells(observationDates, settings);
+        cfg.cubeRetention_ = CubeRetentionPolicy_::Value_::NettingSetOnly;
+        const auto baseXva = EvaluateGsrPortfolioXva(model, Values<XvaTrade_>(trades), cfg);
+        AdvCollParams_ p;
+        for (const auto& [k, v] : ParseXvaDict(collateralSettings))
+            ApplyAdvCollRow(k, v, &p);
+        AdvancedCsaSpec_ adv;
+        adv.baseVmCsa_ = CsaTerms_::Symmetric(p.nsId_, p.threshold_, p.mta_, p.mporDays_);
+        adv.eligibleAssets_.push_back({"COLL", "EUR", CollateralAssetType_::SovereignBond, p.assetHc_, p.fxHc_,
+                                       SpreadCurve_::Flat(cfg.clockGrid_.valuationDate_, p.carry_)});
+        if (p.recIm_ > 0.0)
+            adv.receivedImProfileOrCube_ = Vector_<>(baseXva.observationDates_.size(), p.recIm_);
+        if (p.postIm_ > 0.0)
+            adv.postedImProfileOrCube_ = Vector_<>(baseXva.observationDates_.size(), p.postIm_);
+        if (p.dispLag_ > 0) {
+            adv.disputePolicy_.enabled_ = true;
+            adv.disputePolicy_.disputeLagDays_ = p.dispLag_;
+        }
+        const auto advRes = EvaluateAdvancedCollateralXva(baseXva, cfg, adv);
+        *result = MakeKeyValueTable({{"cva", advRes.cva_},
+                                     {"dva", advRes.dva_},
+                                     {"fva", advRes.fva_},
+                                     {"colva", advRes.colva_},
+                                     {"mva", advRes.mva_},
+                                     {"cvaImBenefit", advRes.cvaImBenefit_},
+                                     {"cvaHaircutCost", advRes.cvaHaircutCost_},
+                                     {"cvaDisputeCost", advRes.cvaDisputeCost_},
+                                     {"disputeEventCount", static_cast<double>(advRes.disputeEventCount_)}});
+    }
+
 #ifdef _WIN32
 #include <dal-excel/auto/MG_GSRSLVEnhanced_PriceOptions_public.inc>
+#include <dal-excel/auto/MG_XVA_AdvancedCollateral_public.inc>
 #include <dal-excel/auto/MG_XVA_Allocation_Get_public.inc>
 #include <dal-excel/auto/MG_XVA_BuildSnapshot_public.inc>
+#include <dal-excel/auto/MG_XVA_DynamicSimmMva_public.inc>
+#include <dal-excel/auto/MG_XVA_EvaluateCirWwrPortfolio_public.inc>
+#include <dal-excel/auto/MG_XVA_EvaluateCorrelatedBilateral_public.inc>
 #include <dal-excel/auto/MG_XVA_EvaluatePortfolio_public.inc>
+#include <dal-excel/auto/MG_XVA_EvaluateReplacementCloseout_public.inc>
 #include <dal-excel/auto/MG_XVA_FastIncremental_public.inc>
 #include <dal-excel/auto/MG_XVA_IncrementalResult_Get_public.inc>
 #include <dal-excel/auto/MG_XVA_MarketRisk_Get_public.inc>
 #include <dal-excel/auto/MG_XVA_PortfolioMarketRisk_public.inc>
 #include <dal-excel/auto/MG_XVA_PortfolioSecondOrderRisk_public.inc>
 #include <dal-excel/auto/MG_XVA_Result_Get_public.inc>
+#include <dal-excel/auto/MG_XVA_SaCcrAndRegulatoryCapital_public.inc>
 #include <dal-excel/auto/MG_XVA_SecondOrderRisk_Get_public.inc>
 #include <dal-excel/auto/MG_XVA_SwapTrade_New_public.inc>
 #include <dal-excel/auto/MG_XVA_TradeAllocation_public.inc>

@@ -69,6 +69,34 @@ ScenarioIdentity_ + GsrPathEngine_ / MultiCcyPathEngine_
   drift terms, foreign cash CSA balances converted at closeout FX, FX forwards,
   multi-currency swaps, and mark-to-market resetting cross-currency swaps
   (`XccyResettingCouponSpec_`) verified against `EvaluateXccyGaussianMoments`.
+- **GSR-SLV smile and stochastic tenor basis (`slvbasisxva.hpp`,
+  `slvbasisxva.cpp`)**:
+  - `GsrSlvPathEngine_` streams `(X_t, sym Y_t, v_t, log N_t)` under
+    `GSRSLVEnhancedModelData_` (per-factor or shared leverage + `AndersenQE` /
+    `FullTruncationEuler` CIR variance) and revalues conditional bonds
+    $P(t, T; X_t, Y_t)$ via precomputed coupon plans.
+  - `GsrBasisPathEngine_` streams stochastic multiplicative tenor basis factors
+    (`GSRBasisModelData_`) with basis-adjusted forward loadings
+    $q = B(t, E) - B(t, S) + e_b$ and exact delayed-payment lag convexity.
+- **Cross-asset hybrid engine and nonlinear product revaluation
+  (`crossasset.hpp`, `crossasset.cpp`, `nonlinearxva.hpp`, `nonlinearxva.cpp`)**:
+  - `CrossAssetHybridModel_` and `CrossAssetPathEngine_` unify multi-currency
+    GSR rates, FX spots/vols, Equities (`BlackScholes`, `DupireLocalVol` via
+    `LocalVolSurfaceData_`, and `Cev` with FX quanto drift), and Inflation
+    (Jarrow–Yildirim real-rate GSR + CPI with exact CPI quanto drift and YoY
+    convexity) under a single joint PSD correlation matrix in $\mathbb{Q}^d$.
+  - `EvaluateCrossAssetPortfolioXva` revalues Caps/Floors (exact payment-measure
+    Black with lag convexity), European Swaptions (multi-factor Bachelier
+    pre-expiry + physical/cash delivery switch post-expiry), CMS coupons
+    (first-order Gaussian convexity), FX Options (stochastic-rate
+    Garman–Kohlhagen), Equity Forwards/Options, ZCIS/YYIS inflation swaps, and
+    single-name CDS trades.
+- **Generic script-exotic AMC bridge (`scriptamcxva.hpp`, `scriptamcxva.cpp`)**:
+  `EvaluateScriptExoticExposure` and `EvaluatePortfolioWithScriptExoticsXva`
+  bridge arbitrary `Script::ScriptProductData_` payoffs (autocallables,
+  barriers, TARNs, snowballs) under any `ModelData_` into xVA netting via
+  out-of-sample multivariate polynomial ridge regressions (with optional script
+  state-variable features) and out-of-sample RMSE diagnostics.
 
 ## Credit Curves, Default Weights, and Wrong-Way Risk
 
@@ -89,6 +117,19 @@ ScenarioIdentity_ + GsrPathEngine_ / MultiCcyPathEngine_
   `BuildFactorCoupledWwrIntervalProbs` constructs pathwise default weights
   coupled to market state factors while recalibrating each interval so path
   averages reproduce the target marginal survival curve.
+- **Stochastic CIR++ WWR, correlated bilateral default, and ISDA replacement
+  closeout (`creditadvanced.hpp`, `creditadvanced.cpp`)**:
+  - `BuildCirPlusPlusWwrWeights` and `EvaluateGsrPortfolioCirWwrXva` simulate
+    CIR++ hazard intensity via Andersen QE with Brigo–Mercurio analytic shift
+    $\psi(t)$ and `< 1e-6` empirical survival calibration;
+    `EvaluateCirPlusPlusWwrCreditRisk` computes sensitivities w.r.t.
+    `(y0, kappa, theta, xi, rho, recovery, hazard knots)` on compiled wide SIMD
+    JIT AAD (`~30.6 ms` 1T, `0.68×` primal) with automatic `AADET` fallback.
+  - `EvaluateCorrelatedBilateralXva` models common-shock bilateral default via
+    a Marshall–Olkin copula with configurable simultaneous-default convention,
+    degenerating exactly to `BilateralFirstToDefault` when $\lambda_{\text{joint}} = 0$.
+  - `EvaluateReplacementCloseoutXva` implements ISDA 2009 replacement-cost
+    closeout incorporating surviving-party residual DVA / CVA.
 
 ## Incremental xVA, Snapshots, Allocation, and Full-Scope AAD Risk
 
@@ -177,15 +218,69 @@ policy-driven adjustments on top of CVA/DVA profiles:
   `SaCcrProxy`, `ExternalProfile`) with zero-spread / zero-profile degeneracy
   to zero.
 
+## Enterprise SIMM MVA, Basel III Capital, Advanced Collateral, and Snapshot Persistence
+
+- **Dynamic ISDA SIMM v2.6 MVA and JIT AAD (`simmmva.hpp`, `simmmva.cpp`)**:
+  - `ComputeStaticSimmIm` implements ISDA SIMM v2.6 delta aggregation across
+    12 IR tenors (with intra-currency correlations and concentration factors),
+    FX, Equity, Qualifying Credit, Inflation, and cross-class correlation.
+  - `EvaluateDynamicSimmMva` computes pathwise bilateral IM trajectories and
+    MVA on 1F and multi-factor GSR portfolios via either deduplicated
+    `AnalyticForwardDelta` (`~81.6 ms` 1T / `~11.2 ms` 32T on 10 swaps × 21 obs
+    × 16,384 paths) or `AmcRegressionForwardDelta` polynomial-derivative mode,
+    with optional regulatory IM thresholds (`imThreshold_`) and retained
+    `[path x obs]` IM cubes.
+  - `ComputeDynamicSimmMvaRisk` differentiates MVA with respect to IM funding
+    spread knots, bilateral survival hazard knots, and `riskWeightScale_` on
+    compiled wide SIMD JIT AAD (`~0.31 ms`, automatic `AADET` fallback).
+- **Basel III regulatory capital and coupled recursive xVA solver
+  (`regulatorycapital.hpp`, `regulatorycapital.cpp`)**:
+  - Exact BCBS 279 / CRE52 `ComputeSaCcrEad`, `BuildSaCcrInputsFromXvaTrades`,
+    and `ComputeForwardSaCcrEadProfile` (3-bucket IR correlation, FX/Credit/EQ/
+    Commodity add-ons, over-collateralization multiplier floor `0.05`).
+  - Exact MAR50 `ComputeBaCvaCapital` (Reduced & Full BA-CVA with single-name
+    and index CDS hedges) and `ComputeSaCvaCapital` consuming DAL Layer-1 /
+    Layer-2 AAD sensitivities directly.
+  - Exact CRE53 / CRE31 `ComputeImmCcrCapital` (non-decreasing Effective EE,
+    EEPE, effective maturity, and Basel III Corporate IRB capital with LFI
+    asset-correlation scaling).
+  - `EvaluateRegulatoryKvaAndRecursiveXva` projects forward regulatory capital
+    $K(t)$ across all five modes (`SaCcrIrb`, `ImmIrb`, `BaCva`, `SaCva`,
+    `CombinedImmPlusBaCva`) and solves the coupled balance-sheet FVA/KVA/MVA
+    Picard fixed-point system (`~0.04 ms`, `capitalFundingOffsetFraction_`
+    $\phi_K \in [0, 1]$ capturing capital funding relief).
+- **Multi-currency CTD baskets, haircuts, segregated IM, and margin disputes
+  (`collateraladvanced.hpp`, `collateraladvanced.cpp`)**:
+  `SelectCheapestToDeliverCollateral` and `EvaluateAdvancedCollateralXva`
+  extend bilateral cash CSAs to multi-currency eligible collateral baskets
+  (cash, sovereign/corporate bonds, equities), asset and FX-mismatch haircuts,
+  segregated IM vs rehypothecable VM split (received IM reduces CVA without
+  reducing FVA; posted IM is funded via MVA), margin dispute lag policies
+  (`DisputePolicySpec_`), and decomposed CVA/ColVA attribution
+  (`cvaImBenefit_`, `cvaHaircutCost_`, `cvaDisputeCost_`,
+  `ctdColvaOptionality_`, `~4.9 ms` on 16,384 paths × 21 obs).
+- **Versioned binary snapshot and cube persistence (`serialization.hpp`,
+  `serialization.cpp`)**:
+  `SerializeTradeExposureChunk` / `DeserializeTradeExposureChunk` and
+  `SerializeNettingSetSnapshot` / `DeserializeNettingSetSnapshot` (with file
+  I/O helpers) persist exposure cubes and pre-trade incremental snapshots in
+  `Float64Lossless` (`~258 ms` for 328.4 MB, `1.27 GB/s`) or `Float32Compact`
+  (`~102 ms` serialize / `~140 ms` deserialize for 164.2 MB, exact `2.00×`
+  size reduction) protected by a 4-lane 64-bit FNV-1a checksum and strict
+  `ScenarioIdentity_` / `ComputeModelDigest` provenance verification.
+
 ## Benchmarks, DiffFusion.jl Comparison, and Verification
 
 See [DAL vs DiffFusion.jl xVA Numerical Accuracy and Performance Comparison](xva-difffusion-comparison.md)
-for the complete eight-suite head-to-head comparison against `DiffFusion.jl`
+for the complete ten-suite head-to-head comparison against `DiffFusion.jl`
 (`v0.10`, commit `dadfb68ed`) covering netting, bilateral CSA return-call
 semantics, $O(1)$ compiled SIMD JIT AAD scaling, Bermudan AMC exposure,
 multi-currency GSR-FX, enhanced GSR-SLV smile calibration, 200-swap large-scale
-portfolios, and full-scope CSA/Multi-Ccy AAD, second-order cross-Gamma,
-snapshot pre-trade incremental, and Aumann–Shapley allocation.
+portfolios, Phase 6 full-scope CSA/Multi-Ccy AAD / second-order cross-Gamma /
+snapshot incremental / Aumann–Shapley allocation, Phase 7 GSR-SLV smile /
+stochastic basis / cross-asset hybrid & nonlinear products / script-AMC /
+CIR++ WWR compiled JIT AAD, and Phase 8 dynamic SIMM v2.6 MVA, Basel III
+capital & recursive solver, advanced collateral, and binary snapshot persistence.
 
 Enable benchmarks and run `xva_perf` to measure streaming exposure, CSA
 recurrence, Layer-1 credit AAD, Layer-2 $O(1)$ market AAD knot scaling,
@@ -201,7 +296,7 @@ cmake --build build/Release-linux --target xva_perf
 Unit and integration coverage lives in:
 
 - `dal-cpp/tests/curve/test_survival.cpp` and `test_survival_jacobian.cpp`
-- `dal-cpp/tests/risk/xva/test_xva_phase1.cpp` through `test_xva_phase6_full_aad.cpp`
+- `dal-cpp/tests/risk/xva/test_xva_phase1.cpp` through `test_xva_phase8_enterprise.cpp`
 - `dal-public/tests/test_xva_facade.cpp`
 - `dal-excel/tests/test_excel_xva.cpp`
 - `dal-python/tests/test_xva_workflows.py`
