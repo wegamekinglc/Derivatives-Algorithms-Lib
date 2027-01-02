@@ -12,13 +12,19 @@ ctest --test-dir build/core-dev -R '^valuation_perf_' --output-on-failure
 DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf history
 DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf preparation
 DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf portfolio
+DAL_NUM_THREADS=4 build/core-dev/dal-public/benchmarks/valuation_perf/valuation_perf batch
 ```
 
-| Mode          | Timed operations                                                              | Inputs built before timing                        |
-|---------------|-------------------------------------------------------------------------------|---------------------------------------------------|
-| `history`     | Historical maximum and owning fixing snapshot construction                    | One or 250 observations                           |
-| `preparation` | Script preparation with a future fixing or a known but unpaid amount          | Product, model, valuation date and fixing history |
-| `portfolio`   | Linear estimate and full revaluation under simultaneous curve and spot shifts | One or 32 pairs of IRS and equity puts            |
+| Mode          | Timed operations                                                              | Inputs built before timing                         |
+|---------------|-------------------------------------------------------------------------------|----------------------------------------------------|
+| `history`     | Historical maximum and owning fixing snapshot construction                    | One or 250 observations                            |
+| `preparation` | Script preparation with a future fixing or a known but unpaid amount          | Product, model, valuation date and fixing history  |
+| `portfolio`   | Linear estimate and full revaluation under simultaneous curve and spot shifts | One or 32 pairs of IRS and equity puts             |
+| `batch`       | Batch and separate revaluations for a spot shift on every option and no shift | L−1 or L+1 options, including near-zero volatility |
+
+The batch mode checks both reports against single-scenario prices trade by
+trade. L is the active Black kernel width. Without JIT the scalar comparisons
+use L = 4. The near-zero case exercises the pricing fallback at L+1.
 
 The CTest filter also selects `valuation_perf_invalid`, which passes when
 `valuation_perf unknown` rejects the mode with a nonzero exit. This
